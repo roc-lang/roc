@@ -5,6 +5,7 @@ const downstream_package = @import("src/build/downstream_package.zig");
 const modules = @import("src/build/modules.zig");
 const zig_test_suites = @import("src/build/zig_test_suites.zig");
 const arm32_eval = @import("src/build/arm32_eval.zig");
+const arm32_unit = @import("src/build/arm32_unit.zig");
 const glibc_stub_build = @import("src/build/glibc_stub.zig");
 const ci_steps = @import("src/build/ci_steps.zig");
 const cache_roots = @import("src/build/cache_roots.zig");
@@ -954,6 +955,9 @@ const TestSuiteRegistry = struct {
     wiring_run: ?*Step.Run,
     /// Args forwarded from `zig build -- <args>`, e.g. `--test-filter`.
     run_args: []const []const u8,
+    /// Whether the build is configured for arm32 Linux, so that its suites
+    /// join the steps `arm32_unit` names.
+    targets_arm32_linux: bool,
 
     fn register(self: TestSuiteRegistry, spec: TestSuiteSpec) void {
         const b = self.b;
@@ -985,12 +989,15 @@ const TestSuiteRegistry = struct {
             spec.description,
         );
         public_step.dependOn(&self.configuredRun(spec).step);
+        if (self.targets_arm32_linux) {
+            if (arm32_unit.stepFor(spec.step_suffix)) |name| b.top_level_steps.get(name).?.step.dependOn(public_step);
+        }
     }
 
     /// Both runs are produced by this one function from one spec, so there is
     /// never a second copy of the configuration to fall out of sync.
     fn configuredRun(self: TestSuiteRegistry, spec: TestSuiteSpec) *Step.Run {
-        const run = self.b.addRunArtifact(spec.compile);
+        const run = if (spec.compile.rootModuleTarget().cpu.arch == .arm) addArm32Run(self.b, spec.compile) else self.b.addRunArtifact(spec.compile);
         if (spec.namespace) |namespace| {
             run.setName(self.b.fmt("run test {s} {s}", .{ spec.compile.name, spec.step_suffix }));
             run.addArg(self.b.fmt("--roc-test-suite={s}", .{namespace}));
@@ -1007,6 +1014,27 @@ const TestSuiteRegistry = struct {
         return run;
     }
 };
+
+/// Runs a binary built for arm32 Linux: directly on an arm32 host, and
+/// elsewhere under qemu-arm-static on the arm32 CPU floor.
+fn addArm32Run(b: *std.Build, compile: *Step.Compile) *Step.Run {
+    if (builtin.cpu.arch == .arm) return b.addRunArtifact(compile);
+    const run = b.addSystemCommand(&.{ "qemu-arm-static", "-cpu", "cortex-a9" });
+    run.setName(b.fmt("run {s} under qemu-arm-static", .{compile.name}));
+    run.producer = compile;
+    run.addArtifactArg(compile);
+    if (compile.kind == .@"test") run.enableTestRunnerMode();
+    // Puts the child processes that tests start on the CPU floor too.
+    run.setEnvironmentVariable("QEMU_CPU", "cortex-a9");
+    // A 16 KiB page size, as a Raspberry Pi 5 kernel reports, so base's
+    // page-size test can fail here.
+    run.setEnvironmentVariable("QEMU_PAGESIZE", "16384");
+    // Zig's startup code raises the stack limit to the size the binary asks
+    // for, but qemu's main stack keeps the size it started with.
+    if (compile.stack_size) |size| run.setEnvironmentVariable("QEMU_STACK_SIZE", b.fmt("{d}", .{size}));
+    run.has_side_effects = true;
+    return run;
+}
 
 fn runHasArtifactArg(run: *Step.Run, artifact: *Step.Compile) bool {
     for (run.argv.items) |arg| {
@@ -2529,7 +2557,7 @@ pub fn build(b: *std.Build) void {
     const run_check_arm32_linked_step = b.step("run-check-arm32-linked", "Run small Roc programs the arm32 dev backend compiles, under qemu-arm-static");
     const run_check_arm32_linked_kept_step = b.step("run-check-arm32-linked-kept", "Run the executables build-arm32-linked keeps, with their run.sh, under qemu-arm-static on the CPU floor");
     const build_arm32_linked_step = b.step("build-arm32-linked", "Build the arm32 linked tests' executables, their expected output and a script that runs them, into zig-out/arm32-linked, without running them");
-    const run_test_arm32_unit_step = b.step("run-test-arm32-unit", "Run the sljmp, base, fast_mem, relocatable loader and machine-code shim unit tests for arm32musl, under qemu-arm-static");
+    const run_test_arm32_unit_step = b.step(arm32_unit.small_step, "Run the Zig unit tests built for arm32 Linux, except the large suites, under qemu-arm-static on the arm32 CPU floor");
     const run_check_arm32_programs_step = b.step("run-check-arm32-programs", "Build Roc programs for arm32musl with the dev backend and check what they print under qemu-arm-static");
     const run_check_str_eq_same_allocation_step = b.step("run-check-str-eq-same-allocation", "Check that comparing a string against itself does not read its bytes");
     const run_check_record_consumer_copies_step = b.step("run-check-record-consumer-copies", "Check that a record costs the same copies whether its consumer is applied to it or passed down to it");
@@ -5060,6 +5088,20 @@ pub fn build(b: *std.Build) void {
         tests_summary.setRunSerialization();
     }
 
+    // The Zig unit tests on a 32-bit host. Each suite joins the step
+    // src/build/arm32_unit.zig names, which also says which suites are left
+    // out and why. Only a build configured for arm32 Linux builds them (see
+    // `arm32_unit_jobs` in src/build/minici.zig).
+    const targets_arm32_linux = target.result.cpu.arch == .arm and target.result.os.tag == .linux;
+    for (arm32_unit.large_steps) |large| {
+        _ = b.step(large.name, b.fmt("Run the {s} Zig unit tests built for arm32 Linux, under qemu-arm-static on the arm32 CPU floor", .{large.suite}));
+    }
+    if (!targets_arm32_linux) {
+        const wrong_target = b.addFail("the arm32 unit test steps run test binaries built for arm32 Linux: configure the build with -Dtarget=arm-linux-musleabihf -Dcpu=generic+v7a+vfp3+neon");
+        run_test_arm32_unit_step.dependOn(&wrong_target.step);
+        for (arm32_unit.large_steps) |large| b.top_level_steps.get(large.name).?.step.dependOn(&wrong_target.step);
+    }
+
     const test_suites = TestSuiteRegistry{
         .b = b,
         .summary = tests_summary,
@@ -5067,6 +5109,7 @@ pub fn build(b: *std.Build) void {
         .unit_test_runner = unit_test_runner,
         .wiring_run = if (enumerate_tests_for_wiring_check) run_test_wiring else null,
         .run_args = run_args,
+        .targets_arm32_linux = targets_arm32_linux,
     };
 
     if (main_exe_result.machine_code_shim_test) |machine_code_shim_test| {
@@ -5334,56 +5377,14 @@ pub fn build(b: *std.Build) void {
         .compile = relocatable_loader_test,
     });
 
-    // The host runtime's arm32 paths (sljmp's setjmp and longjmp, base's
-    // evaluation stack and signal handler), the C memory routines `roc`
-    // exports, the relocatable loader's arm32 relocations and the machine-code shim's arm32 symbol binding and jump
-    // stubs, as unit tests built for arm32musl and run under
-    // qemu-arm-static on the arm32 CPU floor. `QEMU_CPU` puts the child
-    // processes that base's stack overflow and death tests start on that
-    // floor too. MiniCI runs the step in its `linux-arm32` shard.
-    {
-        const arm32_target = b.resolveTargetQuery(roc_target.RocTarget.arm32musl.llvmTargetQuery());
-        const arm32_stack_overflow_test_helper = addStackOverflowTestHelper(b, roc_modules, arm32_target, optimize);
-        const arm32_stack_overflow_test_options = b.addOptions();
-        arm32_stack_overflow_test_options.addOptionPath("helper_path", arm32_stack_overflow_test_helper.getEmittedBin());
-        const arm32_base_test = roc_modules.createModuleTest(b, .base, arm32_target, optimize, null, &.{});
-        arm32_base_test.root_module.addImport("compiler_version", compiler_version_module);
-        arm32_base_test.root_module.addImport("stack_overflow_test_options", arm32_stack_overflow_test_options.createModule());
-        const arm32_builtins_target = withoutSha256Floor(b, arm32_target);
-        const arm32_machine_code_shim_test = addMachineCodeShimTest(
-            b,
-            roc_modules,
-            arm32_target,
-            optimize,
-            createShimHostAbiModule(b, roc_modules),
-            compiled_builtins_module,
-            write_compiled_builtins,
-            addBuiltinsObject(b, roc_modules, "roc_builtins", "src/builtins/static_lib.zig", arm32_builtins_target, optimize, false, false),
-            addMachineCodeShimTestHost(b, roc_modules, arm32_target, optimize),
-            &.{},
-        );
-        const arm32_tests = [_]*Step.Compile{
-            roc_modules.createModuleTest(b, .sljmp, arm32_target, optimize, null, &.{}),
-            arm32_base_test,
-            // Optimized, because only optimized code relies on the upper bits
-            // of a C argument narrower than a register.
-            roc_modules.createModuleTest(b, .fast_mem, arm32_target, .ReleaseFast, null, &.{}),
-            addRelocatableLoaderTest(b, arm32_target, optimize, &.{}),
-            arm32_machine_code_shim_test,
-        };
-        for (arm32_tests) |arm32_test| {
-            unit_test_runner.configure(arm32_test);
-            build_test_zig_step.dependOn(&arm32_test.step);
-            const run = b.addSystemCommand(&.{ "qemu-arm-static", "-cpu", "cortex-a9" });
-            run.setName(b.fmt("run test {s} under qemu-arm-static", .{arm32_test.name}));
-            run.addArtifactArg(arm32_test);
-            run.setEnvironmentVariable("QEMU_CPU", "cortex-a9");
-            // A 16 KiB page size, as a Raspberry Pi 5 kernel reports, so base's
-            // page-size test can fail here.
-            run.setEnvironmentVariable("QEMU_PAGESIZE", "16384");
-            run.has_side_effects = true;
-            run_test_arm32_unit_step.dependOn(&run.step);
-        }
+    // fast_mem again, optimized: only optimized code relies on the upper bits
+    // of a C argument narrower than a register.
+    if (targets_arm32_linux) {
+        const optimized_fast_mem_test = roc_modules.createModuleTest(b, .fast_mem, target, .ReleaseFast, null, &.{});
+        unit_test_runner.configure(optimized_fast_mem_test);
+        const run = addArm32Run(b, optimized_fast_mem_test);
+        run.setName("run test fast_mem, optimized, for arm32");
+        run_test_arm32_unit_step.dependOn(&run.step);
     }
 
     const lsp_integration_test_harness_module = createTestHarnessModule(b, roc_modules);
@@ -5406,7 +5407,7 @@ pub fn build(b: *std.Build) void {
     lsp_integration_runner_exe.step.dependOn(&write_compiled_builtins.step);
     build_test_lsp_integration_runner_step.dependOn(&lsp_integration_runner_exe.step);
 
-    const run_lsp_integration = b.addRunArtifact(lsp_integration_runner_exe);
+    const run_lsp_integration = if (targets_arm32_linux) addArm32Run(b, lsp_integration_runner_exe) else b.addRunArtifact(lsp_integration_runner_exe);
     run_lsp_integration.stdio = .inherit;
     for (test_filters) |filter| {
         run_lsp_integration.addArg("--filter");
@@ -5420,6 +5421,9 @@ pub fn build(b: *std.Build) void {
         "Run LSP integration tests in parallel",
     );
     run_lsp_integration_step.dependOn(&run_lsp_integration.step);
+    if (targets_arm32_linux) {
+        if (arm32_unit.stepFor("module-lsp_integration")) |name| b.top_level_steps.get(name).?.step.dependOn(run_lsp_integration_step);
+    }
 
     b.default_step.dependOn(&lsp_integration_runner_exe.step);
     build_test_zig_step.dependOn(&lsp_integration_runner_exe.step);

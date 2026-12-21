@@ -7,6 +7,7 @@ const target = @import("roc_target");
 const modules = @import("modules.zig");
 const zig_test_suites = @import("zig_test_suites.zig");
 const arm32_eval = @import("arm32_eval.zig");
+const arm32_unit = @import("arm32_unit.zig");
 
 const out_dir = "zig-out/minici";
 const raw_dir = out_dir ++ "/raw";
@@ -167,8 +168,8 @@ pub const Shard = struct {
 /// and two backends, which alone takes most of a 120-minute job on the slowest
 /// host, so it is the last job in `jobs` and each host runs it as a shard of
 /// its own. The arm32 jobs run on Linux x86_64 only (see `arm32_jobs`): one
-/// shard for those that build arm32 code and run it under qemu, and one for
-/// each part of the eval corpus run there. The
+/// shard for those that build arm32 code and run it under qemu, one for the
+/// Zig unit tests run there, and one for each part of the eval corpus. The
 /// "MiniCI shards cover" test proves that, for each host, the shards run every
 /// job of the host's `coverage` lane exactly once. The nightly hosts split the
 /// secondary lane like macOS, and each of their shards takes at most about
@@ -179,7 +180,8 @@ pub const shards = [_]Shard{
     .{ .name = "linux-eval", .host = .linux, .lane = .primary, .selection = .{ .from = "run-test-eval", .to = "run-test-eval" } },
     .{ .name = "linux-simd", .host = .linux, .lane = .primary, .selection = .{ .from = "run-test-simd-differential", .to = "run-test-eval-host-effects" } },
     .{ .name = "linux-harness", .host = .linux, .lane = .primary, .selection = .{ .after = "run-test-eval-host-effects", .before = first_arm32_job } },
-    .{ .name = "linux-arm32", .host = .linux, .lane = .primary, .selection = .{ .from = first_arm32_job, .before = arm32_eval.part_steps[0] } },
+    .{ .name = "linux-arm32", .host = .linux, .lane = .primary, .selection = .{ .from = first_arm32_job, .before = arm32_unit.small_step } },
+    .{ .name = "linux-arm32-unit", .host = .linux, .lane = .primary, .selection = .{ .from = arm32_unit.small_step, .before = arm32_eval.part_steps[0] } },
     .{ .name = "linux-arm32-eval-1", .host = .linux, .lane = .primary, .selection = .{ .from = arm32_eval.part_steps[0], .to = arm32_eval.part_steps[0] } },
     .{ .name = "linux-arm32-eval-2", .host = .linux, .lane = .primary, .selection = .{ .from = arm32_eval.part_steps[1], .to = arm32_eval.part_steps[1] } },
     .{ .name = "linux-arm32-eval-3", .host = .linux, .lane = .primary, .selection = .{ .from = arm32_eval.part_steps[2], .to = last_arm32_job } },
@@ -318,7 +320,6 @@ const last_arm32_job = arm32_eval.part_steps[arm32_eval.parts - 1];
 const arm32_jobs = [_]Job{
     .{ .name = first_arm32_job, .placement = .primary_host, .skip_reason = arm32_skip_reason, .fast_skip_reason = arm32_fast_skip_reason },
     .{ .name = "run-check-arm32-linked-kept", .placement = .primary_host, .skip_reason = arm32_skip_reason, .fast_skip_reason = arm32_fast_skip_reason },
-    .{ .name = "run-test-arm32-unit", .placement = .primary_host, .skip_reason = arm32_skip_reason, .fast_skip_reason = arm32_fast_skip_reason },
     // These two build without running (see build.zig).
     .{ .name = "run-test-cli-platforms-arm32musl", .kind = .harness, .placement = .primary_host, .skip_reason = arm32_skip_reason, .fast_skip_reason = arm32_fast_skip_reason },
     .{ .name = "run-test-cli-platforms-arm32linux", .kind = .harness, .placement = .primary_host, .skip_reason = arm32_skip_reason, .fast_skip_reason = arm32_fast_skip_reason },
@@ -330,7 +331,26 @@ const arm32_jobs = [_]Job{
         .skip_reason = if (host_is_linux_x86_64) null else "needs a Linux x86-64 host (see ci/check_arm32_programs.sh)\n",
         .fast_skip_reason = arm32_fast_skip_reason,
     },
-} ++ arm32_eval_jobs;
+} ++ arm32_unit_jobs ++ arm32_eval_jobs;
+
+/// What configures the build for arm32 Linux.
+const arm32_build_args = [_][]const u8{ "-Dtarget=arm-linux-musleabihf", "-Dcpu=generic+v7a+vfp3+neon" };
+
+/// The Zig unit tests run under qemu (see src/build/arm32_unit.zig). Each job
+/// compiles its own test binaries for arm32 Linux. One large binary takes up
+/// to 14 GB to compile, so a job that builds one compiles little beside it.
+const arm32_unit_jobs = arm32_unit_jobs: {
+    var list: [1 + arm32_unit.large_steps.len]Job = undefined;
+    for (&list, 0..) |*job, index| job.* = .{
+        .name = if (index == 0) arm32_unit.small_step else arm32_unit.large_steps[index - 1].name,
+        .placement = .primary_host,
+        .build_args = &arm32_build_args,
+        .build_jobs = if (index == 0) null else 2,
+        .skip_reason = arm32_skip_reason,
+        .fast_skip_reason = arm32_fast_skip_reason,
+    };
+    break :arm32_unit_jobs list;
+};
 
 /// One job per part of the eval corpus run under qemu (see
 /// src/build/arm32_eval.zig). Each builds its own runner for arm32 Linux,
@@ -343,7 +363,7 @@ const arm32_eval_jobs = arm32_eval_jobs: {
         .name = step,
         .kind = .harness,
         .placement = .primary_host,
-        .build_args = &.{ "-Dtarget=arm-linux-musleabihf", "-Dcpu=generic+v7a+vfp3+neon", "-Doptimize=ReleaseSafe" },
+        .build_args = &(arm32_build_args ++ [_][]const u8{"-Doptimize=ReleaseSafe"}),
         .build_jobs = 2,
         .skip_reason = arm32_skip_reason,
         .fast_skip_reason = arm32_fast_skip_reason,
@@ -2970,6 +2990,10 @@ test "the suite inventory's own tests run with MiniCI's" {
     std.testing.refAllDecls(zig_test_suites);
 }
 
+test "the arm32 unit test list's own tests run with MiniCI's" {
+    std.testing.refAllDecls(arm32_unit);
+}
+
 test "the shard artifact selection's tests run with MiniCI's" {
     std.testing.refAllDecls(@import("cache_closure.zig"));
 }
@@ -4281,8 +4305,13 @@ test "appendCacheReuseSummary keeps a job's own configuration out of the reuse t
 test "only a job with build options of its own is exempt from the cache-reuse canary" {
     // Every job listed here compiles a configuration `build-ci` does not build.
     // Adding one is a decision to compile in a shard, so it is made here.
-    // The arm32 eval parts need a runner for another target.
-    const exempt = [_][]const u8{ "run-check-machine-code-shim-archive", "run-test-builtin-unit" } ++ arm32_eval.part_steps;
+    // The arm32 unit tests and eval parts need binaries for another target.
+    const arm32_unit_steps = [_][]const u8{arm32_unit.small_step} ++ comptime large_steps: {
+        var names: [arm32_unit.large_steps.len][]const u8 = undefined;
+        for (&names, arm32_unit.large_steps) |*name, step| name.* = step.name;
+        break :large_steps names;
+    };
+    const exempt = [_][]const u8{ "run-check-machine-code-shim-archive", "run-test-builtin-unit" } ++ arm32_unit_steps ++ arm32_eval.part_steps;
     var with_build_args: usize = 0;
     for (jobs) |job| {
         if (job.build_args.len == 0) continue;

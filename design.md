@@ -35103,9 +35103,11 @@ out, but qemu's Cortex-A9 has it.
   `run.sh`, which runs them on arm32 hardware. A few cases crash, and link a
   C++ host whose `roc_crashed` throws an exception. Its `main` must catch it
   with its own registers unchanged, which tests the unwind tables.
-- `zig build run-test-arm32-unit` runs the sljmp, base, fast_mem,
-  relocatable loader and machine-code shim unit tests, built for `arm32musl`,
-  under qemu.
+- `zig build run-test-arm32-unit -Dtarget=arm-linux-musleabihf
+  -Dcpu=generic+v7a+vfp3+neon` runs the Zig unit tests, built for `arm32musl`,
+  under qemu. `src/build/arm32_unit.zig` gives the suites with a large binary
+  steps of their own (`run-test-arm32-unit-<name>`) and lists the suites left
+  out, with reasons.
 - The eval test runner, built for `arm32musl` and run under qemu, runs the
   eval corpus on a 4-byte-word host, where compile-time evaluation runs native
   arm32 code. `zig build run-test-eval-arm32 -Doptimize=ReleaseSafe
@@ -35143,10 +35145,11 @@ out, but qemu's Cortex-A9 has it.
 
 MiniCI runs every check above on every pull request. The encoding-oracle check
 and link smoke are source checks. The rest need qemu-arm-static, so they run
-on Linux x86_64 only, in the `linux-arm32` shard and one `linux-arm32-eval-<k>`
-shard per eval part. Other hosts skip them. `ci_cross_compile.yml` builds the
-int and fx apps for `arm32musl` from the macOS and Windows hosts each night
-through `nightly_gate.yml`, and runs those int apps under qemu.
+on Linux x86_64 only, in the `linux-arm32` and `linux-arm32-unit` shards and
+one `linux-arm32-eval-<k>` shard per eval part. Other hosts skip them.
+`ci_cross_compile.yml` builds the int and fx apps for `arm32musl` from the
+macOS and Windows hosts each night through `nightly_gate.yml`, and runs those
+int apps under qemu.
 
 ### arm32 Limits
 

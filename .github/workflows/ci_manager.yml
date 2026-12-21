@@ -513,6 +513,9 @@ jobs:
           - minici_shard: linux-arm32
             valgrind: false
             qemu: true
+          - minici_shard: linux-arm32-unit
+            valgrind: false
+            qemu: true
           - minici_shard: linux-arm32-eval-1
             valgrind: false
             qemu: true
