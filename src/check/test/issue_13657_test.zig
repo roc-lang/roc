@@ -185,7 +185,7 @@ fn expectMismatches(source: []const u8, comptime count: usize) TestEnv.TestEnvEr
     var env = try TestEnv.init("Repro", source);
     defer env.deinit();
 
-    try env.assertTypeErrorTitles(&(.{"Type Mismatch"} ** count));
+    try env.assertTypeErrorTitles(&@as([count][]const u8, @splat("Type Mismatch")));
 }
 
 test "issue 13657 - a nominal applied to a number for its record's rest is a type error" {
@@ -261,9 +261,10 @@ test "issue 13657 - a formal reaching a record's rest through an alias is held t
         \\Repro :: [].{}
         \\
         \\Same(a) : a
-        \\T(b) := { x : U8, ..Same(b) }
+        \\T(b) := { x : U8, ..b }
+        \\Outer(b) := [Inner(T(Same(b)))]
         \\
-        \\f : T(U8) -> U8
+        \\f : Outer(U8) -> U8
         \\f = |_| 0
     , 1);
 }

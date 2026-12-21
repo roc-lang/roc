@@ -245,8 +245,8 @@ pub fn Solver(comptime Adapter: type) type {
             }
             if (self.invalid) return;
             // Least fixed point: positions only grow, each formal has two
-            // sides and two row facts to gain, and a declaration is re-solved only when one it
-            // references grew.
+            // sides and two row facts to gain, and a declaration is re-solved
+            // only when one it references grew.
             for (0..self.declarations.items.len) |decl_index| try self.enqueue(decl_index);
             while (self.worklist.pop()) |decl_index| {
                 self.declarations.items[decl_index].queued = false;

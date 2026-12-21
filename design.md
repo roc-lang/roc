@@ -7338,8 +7338,8 @@ types, and `Wrap(U8)` is a Type Mismatch at the application
 when its backing is a record. Which formals these are is part of the formal's
 declaration positions (`base.annotation_positions`, `Positions.record_row`):
 a formal is one when the declaration's body names it after a record's `..`,
-passes it for such a formal of another declaration, or places either inside
-a transparent alias there. The positions are solved over the declarations'
+or passes it for such a formal of another declaration, there directly or
+through an alias that stands for its argument (`Same(b)` where `Same(a) : a`). The positions are solved over the declarations'
 source, so the answer does not depend on which declaration is generated first,
 and holds for a recursive reference, an alias naming a nominal declared after
 it, and an imported declaration.
