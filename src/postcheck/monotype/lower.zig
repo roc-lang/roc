@@ -60477,12 +60477,11 @@ const BodyContext = struct {
     }
 
     /// Whether two requests for one binding's entry are the same request: one
-    /// graph class, or two closed requests of one type.
+    /// graph class, or two requests specialization keys on one type.
     fn sameEntryRequest(self: *BodyContext, left: NodeId, right: NodeId) Allocator.Error!bool {
         if (self.graph.sameClass(left, right)) return true;
-        if (!try self.graph.typeIsResolved(left) or !try self.graph.typeIsResolved(right)) return false;
-        const left_ty = try self.graph.activeTypeViewForNode(left);
-        const right_ty = try self.graph.activeTypeViewForNode(right);
+        const left_ty = (try self.specializationLookupTypeForNode(left)) orelse return false;
+        const right_ty = (try self.specializationLookupTypeForNode(right)) orelse return false;
         return left_ty == right_ty or try self.typeStore().typeEql(self.nameStore(), left_ty, right_ty);
     }
 
