@@ -142,6 +142,13 @@ pub const CliProblem = union(enum) {
         limit: u32,
     },
 
+    /// The program, or `module` alone, has more code than arm32's branches
+    /// reach
+    arm32_code_too_large: struct {
+        module: ?[]const u8,
+        limit: u64,
+    },
+
     // File I/O Problems
 
     /// File was not found at the specified path
@@ -502,6 +509,7 @@ pub const CliProblem = union(enum) {
             // Fatal errors - cannot continue
             .invalid_arguments,
             .wasm_host_parameter_limit,
+            .arm32_code_too_large,
             .file_not_found,
             .no_platform_found,
             .isolated_effects_unsupported,
@@ -569,6 +577,7 @@ pub const CliProblem = union(enum) {
         return switch (self) {
             .invalid_arguments => |problem| try createInvalidArgumentsReport(allocator, problem),
             .wasm_host_parameter_limit => |info| try createWasmHostParameterLimitReport(allocator, info),
+            .arm32_code_too_large => |info| try createArm32CodeTooLargeReport(allocator, info),
             .file_not_found => |info| try createFileNotFoundReport(allocator, info),
             .file_read_failed => |info| try createFileReadFailedReport(allocator, info),
             .file_write_failed => |info| try createFileWriteFailedReport(allocator, info),
@@ -1024,6 +1033,21 @@ fn createWasmHostParameterLimitReport(allocator: Allocator, info: anytype) Alloc
     try report.document.addLineBreak();
     try report.document.addLineBreak();
     try report.document.addText("Roc passes extra arguments in memory between its own functions, but the host fixes this function's signature. Grouping arguments into a record crosses the boundary as a single parameter.");
+
+    return report;
+}
+
+fn createArm32CodeTooLargeReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
+    const headline = if (info.module) |module|
+        try std.fmt.allocPrint(allocator, "Module {s} has more code than arm32's branches reach.", .{module})
+    else
+        try allocator.dupe(u8, "This program, or one module of it, has more code than arm32's branches reach.");
+    defer allocator.free(headline);
+    var report = try Report.init(allocator, "Program Too Large", headline, .fatal, .build);
+
+    const limit = try std.fmt.allocPrint(allocator, "The limit is {d} bytes, or less when the compiler runs the code itself.", .{info.limit});
+    defer allocator.free(limit);
+    try report.document.addText(limit);
 
     return report;
 }
@@ -1925,6 +1949,24 @@ const test_opt_choices = [_]cli_args.Choice{
     .{ .name = "speed", .description = "LLVM, optimized for execution speed" },
     .{ .name = "size", .description = "LLVM, optimized for binary size" },
 };
+
+test "arm32_code_too_large names the module that alone is over the limit" {
+    const module = try renderPlainForTest(.{ .arm32_code_too_large = .{ .module = "Big", .limit = 100 } });
+    defer std.testing.allocator.free(module);
+    try std.testing.expectEqualStrings(
+        \\── ✗ program too large ─────────────────────────────────────────────────────────
+        \\
+        \\Module Big has more code than arm32's branches reach.
+        \\
+        \\The limit is 100 bytes, or less when the compiler runs the code itself.
+        \\
+        \\
+    , module);
+
+    const program = try renderPlainForTest(.{ .arm32_code_too_large = .{ .module = null, .limit = 100 } });
+    defer std.testing.allocator.free(program);
+    try std.testing.expect(std.mem.find(u8, program, "This program, or one module of it, has more code than arm32's branches reach.") != null);
+}
 
 test "invalid_flag_value lists every valid value when none is close" {
     const rendered = try renderPlainForTest(.{ .invalid_arguments = .{ .invalid_flag_value = .{

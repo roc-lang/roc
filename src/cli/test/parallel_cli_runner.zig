@@ -711,6 +711,7 @@ const CustomCase = enum {
     default_platform_build_x64freebsd,
     default_platform_build_x64netbsd,
     default_platform_build_arm32musl,
+    arm32_code_too_large,
     default_platform_build_arm32linux,
     default_platform_float_libcalls_x64musl,
     default_platform_float_libcalls_arm64musl,
@@ -1002,6 +1003,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .default_platform_float_libcalls_x64netbsd,
         => .{ .target = .x64netbsd },
         .default_platform_build_arm32musl,
+        .arm32_code_too_large,
         .default_platform_float_libcalls_arm32musl,
         => .{ .target = .arm32musl },
         .default_platform_build_arm32linux,
@@ -5178,6 +5180,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64v1musl links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_x64v1musl } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64freebsd links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_x64freebsd } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64netbsd links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_x64netbsd } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc build names the module over the arm32 code limit", .timeout_ms = 600_000, .backend = .dev, .body = .{ .custom = .arm32_code_too_large } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform arm32musl links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_arm32musl } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform arm32linux links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_arm32linux } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64openbsd succeeds", .body = .{ .custom = .default_platform_build_x64openbsd } },
@@ -8568,6 +8571,7 @@ fn runCustomCase(
         .default_platform_build_arm64glibc => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .arm64glibc),
         .default_platform_build_x64freebsd => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .x64freebsd),
         .default_platform_build_x64netbsd => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .x64netbsd),
+        .arm32_code_too_large => customArm32CodeTooLarge(io, allocator, &env, &timer, timeout_ms),
         .default_platform_build_arm32musl => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .arm32musl),
         .default_platform_build_arm32linux => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .arm32linux),
         .default_platform_float_libcalls_x64musl => customDefaultPlatformFloatLibcallsBuild(io, allocator, &env, &timer, timeout_ms, .x64musl),
@@ -12803,6 +12807,51 @@ const default_platform_echo_app =
     \\}
     \\
 ;
+
+/// A module with more code than arm32's branches reach is the user's to
+/// split, so the build names it and never calls it a compiler bug.
+fn customArm32CodeTooLarge(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    // Each checked multiplication and addition takes about 190 bytes of A32
+    // code, so these functions take about 37 MB.
+    const function_count = 1000;
+    var terms: std.ArrayList(u8) = .empty;
+    terms.appendSlice(allocator, "x * x") catch |err|
+        return customInfraFailure(allocator, timer, "failed to write the large module: {}", .{err});
+    for (0..199) |_| terms.appendSlice(allocator, " + x * x") catch |err|
+        return customInfraFailure(allocator, timer, "failed to write the large module: {}", .{err});
+    var source: std.ArrayList(u8) = .empty;
+    source.appendSlice(allocator, "main! = |args| {\n    echo!(f0(List.len(args)).to_str())\n    Ok({})\n}\n") catch |err|
+        return customInfraFailure(allocator, timer, "failed to write the large module: {}", .{err});
+    for (0..function_count) |index| {
+        source.print(allocator, "\nf{d} : U64 -> U64\nf{d} = |x| f{d}({s})\n", .{ index, index, index + 1, terms.items }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to write the large module: {}", .{err});
+    }
+    source.print(allocator, "\nf{d} : U64 -> U64\nf{d} = |x| x\n", .{ function_count, function_count }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to write the large module: {}", .{err});
+
+    const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "large.roc" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate the large module's path: {}", .{err});
+    const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "large" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate the output path: {}", .{err});
+    const out_arg = outputArg(allocator, output_path) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate the output argument: {}", .{err});
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = source.items }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to write the large module: {}", .{err});
+
+    return runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = &.{ "build", "--opt=dev", "--target=arm32musl", out_arg },
+        .roc_file = app_path,
+        .exit = .{ .code = 1 },
+        .contains = &.{.{ .stream = .stderr, .text = "Module large has more code than arm32's branches reach" }},
+        .not_contains = &.{ .{ .stream = .stderr, .text = "did not say why" }, .{ .stream = .stderr, .text = "bug in the compiler" } },
+    });
+}
 
 fn customDefaultPlatformBuild(
     io: std.Io,

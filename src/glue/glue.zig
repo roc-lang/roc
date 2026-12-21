@@ -510,9 +510,12 @@ fn checkGlueSpec(
         return error.BuildEnvInit;
     };
 
-    build_env.build(glue_spec_abs) catch {
+    build_env.build(glue_spec_abs) catch |err| {
         _ = try build_env.renderDiagnostics(stderr, report_config);
-        return error.CompilationFailed;
+        return switch (err) {
+            error.CodeTooLarge => error.CodeTooLarge,
+            else => error.CompilationFailed,
+        };
     };
     // A spec with errors does not say what files it means to generate.
     const diagnostics = try build_env.renderDiagnostics(stderr, report_config);

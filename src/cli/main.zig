@@ -6857,7 +6857,7 @@ fn lowerDiscoveredLir(
     compileDiscoveredInPhases(ctx.arena, ctx.reportConfig(.stderr), build_env, reporter) catch |err| {
         if (reporter) |r| r.fail();
         _ = try renderDrainedBuildEnvReports(ctx, build_env, display_path);
-        return err;
+        return failChecking(ctx, err);
     };
 
     const counts = try renderDrainedBuildEnvReports(ctx, build_env, display_path);
@@ -8058,7 +8058,7 @@ fn discoverAndAddBundleInputs(
     // Run the build—the Coordinator discovers all transitive module dependencies
     build_env.build(abs_entry) catch |build_err| {
         _ = try build_env.renderDiagnostics(stderr, ctx.reportConfig(.stderr));
-        return build_err;
+        return failChecking(ctx, build_err);
     };
     const diagnostics = try build_env.renderDiagnostics(stderr, ctx.reportConfig(.stderr));
     if (diagnostics.errors != 0) return error.CliError;
@@ -10857,7 +10857,7 @@ fn typeCheckBuildCommand(
     compileDiscoveredInPhases(ctx.arena, ctx.reportConfig(.stderr), build_env, reporter) catch |err| {
         reporter.fail();
         try renderDiagnostics(ctx, build_env);
-        return err;
+        return failChecking(ctx, err);
     };
 
     const diag = try build_env.renderDiagnostics(ctx.io.stderr(), ctx.reportConfig(.stderr));
@@ -11280,7 +11280,14 @@ fn buildBoxyLibraryObjects(
         switch (task.outcome) {
             .pending => base.invariant("roc build invariant violated: a .boxy unit completed without an outcome", .{}),
             .failed => |err| {
-                if (first_error == null) first_error = err;
+                if (first_error == null) first_error = switch (err) {
+                    error.CodeTooLarge => too_large: {
+                        reporter.fail();
+                        const name = task.artifact.canonical_names.moduleNameText(task.artifact.module_identity.module_name);
+                        break :too_large ctx.fail(codeTooLargeProblem(try ctx.arena.dupe(u8, name)));
+                    },
+                    else => err,
+                };
                 continue;
             },
             // An object compile-time evaluation built or restored under
@@ -11473,8 +11480,7 @@ fn composeBoxyProgramObject(
         .seeds = seeds,
     }) catch |err| {
         reporter.fail();
-        logProgramObjectFailure("Composing the program's object", err);
-        return error.NativeCompilationFailed;
+        return failProgramObject(ctx, "Composing the program's object", err);
     };
     defer composed.deinit();
     reporter.endWithBreakdown(&devBackendBreakdown(timing.snapshot()));
@@ -13131,8 +13137,7 @@ fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs, start: BuildStart) Cli
             target,
         ) catch |err| {
             reporter.fail();
-            logProgramObjectFailure("Native compilation", err);
-            return error.NativeCompilationFailed;
+            return failProgramObject(ctx, "Native compilation", err);
         };
         defer root_pieces.deinit();
         reporter.endWithBreakdown(&devBackendBreakdown(backend_timing.snapshot()));
@@ -13205,8 +13210,7 @@ fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs, start: BuildStart) Cli
         target,
     ) catch |err| {
         reporter.fail();
-        logProgramObjectFailure("Native compilation", err);
-        return error.NativeCompilationFailed;
+        return failProgramObject(ctx, "Native compilation", err);
     };
     defer written.deinit();
     reporter.endWithBreakdown(&devBackendBreakdown(backend_timing.snapshot()));
@@ -13235,13 +13239,41 @@ fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs, start: BuildStart) Cli
 /// "arm32 Limits").
 const code_too_large_format = "This program, or one module of it, has more code than arm32's branches reach: at most {d} bytes, or less when the compiler runs the code itself.";
 
-/// Log why the dev backend could not build a program's object or its root
-/// module's pieces: `step` failed, or the program is one arm32 refuses
+/// The problem to report when the program, or `module` alone, has more code
+/// than arm32 allows. A recorded problem's `module` must live in `ctx.arena`.
+fn codeTooLargeProblem(module: ?[]const u8) cli_problem.CliProblem {
+    return .{ .arm32_code_too_large = .{ .module = module, .limit = backend.dev.arm32_code_limit } };
+}
+
+/// Fail because the dev backend could not build a program's object or its
+/// root module's pieces: `step` failed, or the program is one arm32 refuses
 /// (design.md "arm32 Limits").
-fn logProgramObjectFailure(comptime step: []const u8, err: backend.dev.CompilationError) void {
+fn failProgramObject(ctx: *CliCtx, comptime step: []const u8, err: backend.dev.CompilationError) (CliError || error{NativeCompilationFailed}) {
     switch (err) {
-        error.CodeTooLarge => std.log.err(code_too_large_format, .{backend.dev.arm32_code_limit}),
-        else => std.log.err(step ++ " failed: {}", .{err}),
+        error.CodeTooLarge => return ctx.fail(codeTooLargeProblem(null)),
+        else => {
+            std.log.err(step ++ " failed: {}", .{err});
+            return error.NativeCompilationFailed;
+        },
+    }
+}
+
+/// The error a command fails with when checking failed with `err`, after its
+/// diagnostics are rendered. Compile-time evaluation on an arm32 host can
+/// return `CodeTooLarge`, which no diagnostic carries, so it is recorded here.
+fn failChecking(ctx: *CliCtx, err: compile.build.CompileDiscoveredError) (CliError || compile.build.CompileDiscoveredError) {
+    return switch (err) {
+        error.CodeTooLarge => ctx.fail(codeTooLargeProblem(null)),
+        else => err,
+    };
+}
+
+/// `failChecking` for `roc test`, whose errors leave the CLI without its
+/// recorded problems being rendered: it renders the problem at once.
+fn renderTestCheckingFailure(ctx: *CliCtx, err: compile.build.CompileDiscoveredError) Allocator.Error!void {
+    switch (err) {
+        error.CodeTooLarge => try renderProblem(ctx, codeTooLargeProblem(null)),
+        else => {},
     }
 }
 
@@ -18441,6 +18473,7 @@ fn runTestPipeline(ctx: *CliCtx, args: cli_args.TestArgs, diagram_pass: ?*const 
         if (args.watch_inputs_file) |file_path| {
             try writeWatchInputsFile(ctx, file_path, &build_env, extra_paths);
         }
+        try renderTestCheckingFailure(ctx, err);
         return err;
     };
 
@@ -18570,6 +18603,7 @@ fn runTestPipeline(ctx: *CliCtx, args: cli_args.TestArgs, diagram_pass: ?*const 
     finishCheckedProgramPhase(ctx.arena, ctx.reportConfig(.stderr), &build_env, &reporter) catch |err| {
         if (diagram_pass) |pass| return pass.checkingFailed(ctx, err);
         _ = try build_env.renderDiagnostics(stderr, ctx.reportConfig(.stderr));
+        try renderTestCheckingFailure(ctx, err);
         return err;
     };
     const command_diagnostics = try build_env.drainReports();
@@ -24862,6 +24896,29 @@ test "the REPL reports CodeTooLarge with the arm32 code limit" {
 
     try std.testing.expect(!try reportReplStepError(&output.writer, error.Crash));
     try std.testing.expectEqualStrings(expected, output.written());
+}
+
+test "a build over the arm32 code limit records one problem, and any other failure keeps its error" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    var io_state = Io.create(testing.io);
+    var ctx = CliCtx.init(testing.allocator, arena.allocator(), &io_state, .build);
+    ctx.initIo();
+    defer ctx.deinit();
+
+    try testing.expectEqual(error.FileNotFound, failChecking(&ctx, error.FileNotFound));
+    try testing.expect(!ctx.hasProblems());
+
+    try testing.expectEqual(error.CliError, failProgramObject(&ctx, "Native compilation", error.CodeTooLarge));
+    try testing.expectEqual(@as(usize, 1), ctx.problems.items.len);
+    try testing.expectEqual(error.CliError, failChecking(&ctx, error.CodeTooLarge));
+    try testing.expectEqual(@as(usize, 2), ctx.problems.items.len);
+    for (ctx.problems.items) |problem| {
+        try testing.expectEqual(@as(?[]const u8, null), problem.arm32_code_too_large.module);
+        try testing.expectEqual(@as(u64, backend.dev.arm32_code_limit), problem.arm32_code_too_large.limit);
+    }
 }
 
 test "a dev run reports CodeTooLarge with the arm32 code limit" {
