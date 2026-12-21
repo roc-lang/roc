@@ -26,6 +26,7 @@ pub fn writeZeroFuel(
     sym_gen: *SymbolGen,
     typ: TypeId,
     ctx: ExprContext,
+    caller_module: ?u8,
 ) std.mem.Allocator.Error!void {
     if (types.containsTypeVar(typ)) {
         if (ctx.firstOfType(typ)) |sym| {
@@ -55,17 +56,17 @@ pub fn writeZeroFuel(
         .set => try output.appendSlice(allocator, "Set.empty()"),
         .box_type => |elem| {
             try output.appendSlice(allocator, "Box.box(");
-            try writeZeroFuel(types, output, allocator, sym_gen, elem, ctx);
+            try writeZeroFuel(types, output, allocator, sym_gen, elem, ctx, caller_module);
             try output.appendSlice(allocator, ")");
         },
         .try_type => |tr| {
             if (types.isInhabited(tr.ok, ctx)) {
                 try output.appendSlice(allocator, "Ok(");
-                try writeZeroFuel(types, output, allocator, sym_gen, tr.ok, ctx);
+                try writeZeroFuel(types, output, allocator, sym_gen, tr.ok, ctx, caller_module);
                 try output.appendSlice(allocator, ")");
             } else {
                 try output.appendSlice(allocator, "Err(");
-                try writeZeroFuel(types, output, allocator, sym_gen, tr.err, ctx);
+                try writeZeroFuel(types, output, allocator, sym_gen, tr.err, ctx, caller_module);
                 try output.appendSlice(allocator, ")");
             }
         },
@@ -74,7 +75,7 @@ pub fn writeZeroFuel(
             for (0..range.len) |i| {
                 if (i > 0) try output.appendSlice(allocator, ", ");
                 const elem = types.types.items[range.start + i];
-                try writeZeroFuel(types, output, allocator, sym_gen, elem, ctx);
+                try writeZeroFuel(types, output, allocator, sym_gen, elem, ctx, caller_module);
             }
             try output.appendSlice(allocator, ")");
         },
@@ -89,7 +90,7 @@ pub fn writeZeroFuel(
                 if (field.optional) {
                     try output.appendSlice(allocator, "_");
                 } else {
-                    try writeZeroFuel(types, output, allocator, sym_gen, field.typ, ctx);
+                    try writeZeroFuel(types, output, allocator, sym_gen, field.typ, ctx, caller_module);
                 }
             }
             try output.appendSlice(allocator, " }");
@@ -120,13 +121,26 @@ pub fn writeZeroFuel(
                 for (0..tag.payloads.len) |pi| {
                     if (pi > 0) try output.appendSlice(allocator, ", ");
                     const ptyp = types.types.items[tag.payloads.start + pi];
-                    try writeZeroFuel(types, output, allocator, sym_gen, ptyp, ctx);
+                    try writeZeroFuel(types, output, allocator, sym_gen, ptyp, ctx, caller_module);
                 }
                 try output.appendSlice(allocator, ")");
             }
         },
         .nominal => |n| {
             const def = types.nominalDef(n.def);
+            if (!types.canLiftNominal(n.def, caller_module)) {
+                const ctor = def.ctor_method.?;
+                try Symbols.writeSymbolTo(output, allocator, def.owner_root);
+                try output.appendSlice(allocator, ".");
+                try Symbols.writeSymbolTo(output, allocator, ctor);
+                try output.appendSlice(allocator, "(");
+                for (types.typesOf(n.type_args), 0..) |arg, i| {
+                    if (i > 0) try output.appendSlice(allocator, ", ");
+                    try writeZeroFuel(types, output, allocator, sym_gen, arg, ctx, caller_module);
+                }
+                try output.appendSlice(allocator, ")");
+                return;
+            }
             const subst = Substitution.fromArgs(types.typesOf(n.type_args));
             switch (def.kind) {
                 .record => |fr| {
@@ -140,7 +154,7 @@ pub fn writeZeroFuel(
                         try Symbols.writeSymbolTo(output, allocator, field.name);
                         try output.appendSlice(allocator, ": ");
                         const ftyp = try types.substitute(field.typ, subst);
-                        try writeZeroFuel(types, output, allocator, sym_gen, ftyp, ctx);
+                        try writeZeroFuel(types, output, allocator, sym_gen, ftyp, ctx, caller_module);
                         wrote += 1;
                     }
                     try output.appendSlice(allocator, " }");
@@ -177,7 +191,7 @@ pub fn writeZeroFuel(
                             if (pi > 0) try output.appendSlice(allocator, ", ");
                             const raw_ptyp = types.types.items[tag.payloads.start + pi];
                             const ptyp = try types.substitute(raw_ptyp, subst);
-                            try writeZeroFuel(types, output, allocator, sym_gen, ptyp, ctx);
+                            try writeZeroFuel(types, output, allocator, sym_gen, ptyp, ctx, caller_module);
                         }
                         try output.appendSlice(allocator, ")");
                     }
@@ -195,7 +209,7 @@ pub fn writeZeroFuel(
                 body_ctx = body_ctx.extend(sym, ptyp);
             }
             try output.appendSlice(allocator, "| ");
-            try writeZeroFuel(types, output, allocator, sym_gen, f.result, body_ctx);
+            try writeZeroFuel(types, output, allocator, sym_gen, f.result, body_ctx, caller_module);
         },
         .type_var => {
             const sym = ctx.firstOfType(typ) orelse unreachable;

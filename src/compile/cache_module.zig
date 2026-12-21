@@ -4,6 +4,7 @@
 //! allowing fast serialization and deserialization of ModuleEnv and CIR data.
 
 const std = @import("std");
+const base = @import("base");
 const can = @import("can");
 const collections = @import("collections");
 const ctx_mod = @import("ctx");
@@ -160,7 +161,7 @@ pub const CacheModule = struct {
     /// `module_basename` is the source-visible final path segment, not the
     /// logical import path. Both it and `source` must remain valid for the
     /// lifetime of the restored ModuleEnv.
-    pub fn restore(self: *const CacheModule, allocator: Allocator, module_basename: []const u8, source: []const u8) (Allocator.Error || error{ BufferTooSmall, CorruptSerializedModuleEnv })!*ModuleEnv {
+    pub fn restore(self: *const CacheModule, allocator: Allocator, module_basename: []const u8, source: []const u8) (Allocator.Error || error{BufferTooSmall})!*ModuleEnv {
         // The entire data section contains the serialized ModuleEnv
         const serialized_data = self.data;
 
@@ -172,7 +173,9 @@ pub const CacheModule = struct {
 
         // Get pointer to the serialized ModuleEnv
         const deserialized_ptr = @as(*ModuleEnv.Serialized, @ptrCast(@alignCast(@constCast(serialized_data.ptr))));
-        deserialized_ptr.validate(serialized_data.len) catch return error.CorruptSerializedModuleEnv;
+        // Only Debug builds check what the entry holds, and a failed check is
+        // a compiler invariant (design.md "Cache storage").
+        if (base.checks_cache_contents) deserialized_ptr.validate(serialized_data.len) catch base.invariant("a cached module environment fails validation", .{});
 
         // The env is relocated in place, so its lists borrow this module's data.
         const module_env_ptr = try allocator.create(ModuleEnv);

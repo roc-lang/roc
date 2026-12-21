@@ -436,7 +436,8 @@ fn pathInvalidReason(path: []const u8) ?PathValidationReason {
     return null;
 }
 
-fn linkTargetUnbundleErr(target: []const u8) ?PathValidationReason {
+/// Validates a symlink target path, returning the reason it is rejected if unsafe to unbundle.
+pub fn linkTargetUnbundleErr(target: []const u8) ?PathValidationReason {
     if (target.len > 0 and (target[0] == '/' or (builtin.os.tag == .windows and target[0] == '\\'))) {
         return .absolute_path;
     }

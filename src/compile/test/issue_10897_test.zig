@@ -9,7 +9,7 @@
 //! plus `Name Not In Scope` at the call site.
 
 const std = @import("std");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const collections = @import("collections");
 const eval = @import("eval");
 const roc_target = @import("roc_target");
@@ -49,7 +49,7 @@ fn compileWithCache(
         1,
         roc_target.RocTarget.detectNative(),
         &builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         &cache_manager,
         roc_ctx,
         .lss,
