@@ -1322,6 +1322,7 @@ generate_tag_union_type_decl = |type_table, duplicate_records, duplicate_tags, p
 			\\${static_asserts(struct_name, abi_layout.size64, abi_layout.alignment64)}
 		"${decl}\n"
 	} else {
+		union_fits64 = abi_layout.payload_union_fits(Pointer64)
 		var $payload_structs = ""
 		var $union_fields = ""
 		var $constructors = ""
@@ -1349,26 +1350,26 @@ generate_tag_union_type_decl = |type_table, duplicate_records, duplicate_tags, p
 					tuple_name
 				}
 				$union_fields = Str.concat($union_fields, "    ${payload_type} ${field_name};\n")
+				copy_in = "    roc_abi_copy_bytes(out.payload, &payload, sizeof(payload));"
+				copy_out = "    ${payload_type} payload;\n    roc_abi_copy_bytes(&payload, value->payload, sizeof(payload));\n    return payload;"
+				(store_payload, load_payload) = if union_fits64 {
+					(
+						"#if UINTPTR_MAX == UINT64_MAX\n    out.payload.${field_name} = payload;\n#else\n${copy_in}\n#endif",
+						"#if UINTPTR_MAX == UINT64_MAX\n    return value->payload.${field_name};\n#else\n${copy_out}\n#endif",
+					)
+				} else {
+					(copy_in, copy_out)
+				}
 				constructor =
 					\\static inline ${struct_name} ${struct_name}_make_${field_name}(${payload_type} payload) {
 					\\    ${struct_name} out = {0};
 					\\    out.tag = ${struct_name}Tag_${constant_name};
-					\\#if UINTPTR_MAX == UINT64_MAX
-					\\    out.payload.${field_name} = payload;
-					\\#else
-					\\    roc_abi_copy_bytes(out.payload, &payload, sizeof(payload));
-					\\#endif
+					\\${store_payload}
 					\\    return out;
 					\\}
 				accessor =
 					\\static inline ${payload_type} ${struct_name}_payload_${field_name}(const ${struct_name}* value) {
-					\\#if UINTPTR_MAX == UINT64_MAX
-					\\    return value->payload.${field_name};
-					\\#else
-					\\    ${payload_type} payload;
-					\\    roc_abi_copy_bytes(&payload, value->payload, sizeof(payload));
-					\\    return payload;
-					\\#endif
+					\\${load_payload}
 					\\}
 				$constructors = Str.concat($constructors, "${constructor}\n\n")
 				$accessors = Str.concat($accessors, "${accessor}\n\n")
@@ -1379,6 +1380,12 @@ generate_tag_union_type_decl = |type_table, duplicate_records, duplicate_tags, p
 		assertions64 = c_tag_union_layout_assertions(struct_name, abi_layout, Pointer64)
 		assertions32 = c_tag_union_layout_assertions(struct_name, abi_layout, Pointer32)
 		payload_union_name = "${struct_name}TagPayloadStorage"
+		bytes_payload_member = |width| "    ROC_ALIGNAS(${U64.to_str(abi_layout.alignment(width))}) uint8_t payload[${U64.to_str(abi_layout.discriminant_offset(width))}];"
+		payload_member64 = if union_fits64 {
+			"    ${payload_union_name} payload;"
+		} else {
+			bytes_payload_member(Pointer64)
+		}
 		decl =
 			\\${$payload_structs}typedef ${disc_type} ${struct_name}Tag;
 			\\enum {${$tag_constants}};
@@ -1386,12 +1393,12 @@ generate_tag_union_type_decl = |type_table, duplicate_records, duplicate_tags, p
 			\\${$union_fields}} ${payload_union_name};
 			\\#if UINTPTR_MAX == UINT64_MAX
 			\\struct ${struct_name} {
-			\\    ${payload_union_name} payload;
+			\\${payload_member64}
 			\\    ${struct_name}Tag tag;
 			\\};
 			\\${assertions64}#else
 			\\struct ${struct_name} {
-			\\    ROC_ALIGNAS(${U64.to_str(abi_layout.alignment32)}) uint8_t payload[${U64.to_str(abi_layout.discriminant_offset(Pointer32))}];
+			\\${bytes_payload_member(Pointer32)}
 			\\    ${struct_name}Tag tag;
 			\\};
 			\\${assertions32}#endif
