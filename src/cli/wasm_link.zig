@@ -989,15 +989,15 @@ fn baseGlobal(plan: *Layout, global: *collections.OptionalU32, value: u32) Alloc
 }
 
 /// A synthetic data symbol's address as the program's 32-bit pointers hold
-/// it. `planMemory` keeps every address below 4 GiB except `__heap_end` of
-/// a full 4 GiB memory, which wraps to 0 as LLD writes it.
+/// it. `planMemory` keeps every address, the end of memory included, within
+/// `memory_limit`.
 fn syntheticAddress(plan: *const Layout, synthetic: Synthetic) u32 {
     const memory = plan.memory;
     return switch (synthetic) {
         .stack_low => @intCast(memory.stack_low),
         .stack_high => @intCast(memory.stack_high),
         .heap_base => @intCast(memory.heap_base),
-        .heap_end => @truncate(memory.initial_pages * page_size),
+        .heap_end => @intCast(memory.initial_pages * page_size),
         .data_end => @intCast(memory.data_end),
         .global_base, .dso_handle => @intCast(memory.data_start),
         .stack_pointer, .memory_base, .table_base, .indirect_function_table, .call_ctors => unreachable, // only data symbols have addresses
@@ -1208,16 +1208,6 @@ fn definedValue(plan: *const Layout, found: SymbolRef) collections.OptionalU32 {
     return .some(placement.globals[found.symbol - function_exports - data_exports]);
 }
 
-/// The highest `__heap_base`: the heap starts below 4 GiB, so it and every
-/// address under it is one a 32-bit pointer holds.
-const heap_base_limit = memory_limit - stack_alignment;
-
-/// The memory a layout whose static data and stack end at `end` needs: room
-/// for the heap to start below the limit.
-fn memoryNeeded(end: u64) u64 {
-    return std.mem.alignForward(u64, end, stack_alignment) + stack_alignment;
-}
-
 /// Lay out memory as `linker.wasmStackLayout` does: the stack first and
 /// static data above it, or static data from the global base and the stack
 /// above it. Initialized segments come first, in placement order, then the
@@ -1250,8 +1240,8 @@ fn planMemory(plan: *Layout, config: ModuleConfig, outcome: *Outcome) LinkError!
                 if ((segment.flags & WasmUnitImage.segment_zero_fill != 0) != zero_fill_pass) continue;
                 at = std.mem.alignForward(u64, at, @as(u64, 1) << @intCast(segment.alignment_log2));
                 if (!zero_fill_pass and first_initialized == null) first_initialized = at;
-                if (at + segment.size > heap_base_limit) {
-                    outcome.memory = .{ .what = .memory_too_large, .needed = memoryNeeded(at + segment.size), .configured = memory_limit };
+                if (at + segment.size > memory_limit) {
+                    outcome.memory = .{ .what = .memory_too_large, .needed = std.mem.alignForward(u64, at + segment.size, page_size), .configured = memory_limit };
                     return error.MemoryLayout;
                 }
                 slot.* = .some(@intCast(at));
@@ -1270,10 +1260,6 @@ fn planMemory(plan: *Layout, config: ModuleConfig, outcome: *Outcome) LinkError!
         },
     }
     memory.heap_base = std.mem.alignForward(u64, at, stack_alignment);
-    if (memory.heap_base > heap_base_limit) {
-        outcome.memory = .{ .what = .memory_too_large, .needed = memoryNeeded(memory.heap_base), .configured = memory_limit };
-        return error.MemoryLayout;
-    }
     var initial = std.mem.alignForward(u64, memory.heap_base, page_size);
     if (config.initial_memory) |configured| {
         std.debug.assert(configured % page_size == 0);
@@ -1295,6 +1281,12 @@ fn planMemory(plan: *Layout, config: ModuleConfig, outcome: *Outcome) LinkError!
             return error.MemoryLayout;
         }
         memory.maximum_pages = bytes / page_size;
+    }
+    // Every configured size is within the limit, so only a memory sized to
+    // fit the program can pass it.
+    if (initial > memory_limit) {
+        outcome.memory = .{ .what = .memory_too_large, .needed = initial, .configured = memory_limit };
+        return error.MemoryLayout;
     }
     if (first_initialized) |start| {
         memory.emit_start = start;
@@ -3215,16 +3207,16 @@ test "the first engine limit a module exceeds is reported" {
     try std.testing.expectEqual(@as(u64, max_body_size + 1), limit.count);
 }
 
-test "an imported __heap_end of a 4 GiB memory wraps to 0, as LLD writes it" {
+test "the end of the largest memory is an address a pointer holds" {
     if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // `roc_main` takes the address of `__heap_end`, the end of a 4 GiB
-    // memory, which `--wasm-memory=4294967296` configures; a data-first
-    // layout declares no maximum that would reject it.
+    // `roc_main` takes the address of `__heap_end`, the end of the largest
+    // memory a platform or `--wasm-memory` configures; a data-first layout
+    // declares no maximum that would reject it.
     const main_body = try testBody(arena, &.{ &.{0x41}, &test_zero_leb, &.{ 0x1a, 0x0b } });
     const root = try WasmUnitImage.encode(allocator, .{
         .stack_checks = false,
@@ -3251,8 +3243,7 @@ test "an imported __heap_end of a 4 GiB memory wraps to 0, as LLD writes it" {
     var timing: Timing = .{};
     var outcome: Outcome = .{};
     const units = [_]View{try View.init(root)};
-    const memory_limit_bytes: u64 = roc_target.wasm_memory.limit;
-    try std.testing.expect(roc_target.wasm_memory.memory_size.accepts(memory_limit_bytes));
+    try std.testing.expect(roc_target.wasm_memory.memory_size.accepts(memory_limit));
     try composeModule(allocator, arena, std.testing.io, .{
         .host = try View.init(host),
         .support = try View.init(support),
@@ -3266,7 +3257,7 @@ test "an imported __heap_end of a 4 GiB memory wraps to 0, as LLD writes it" {
         .stack_exports = &.{},
         .stack_size = 64 * 1024,
         .global_base = 1024,
-        .initial_memory = memory_limit_bytes,
+        .initial_memory = memory_limit,
         .maximum_memory = null,
         .import_memory = false,
         .zero_filled_memory = true,
@@ -3279,18 +3270,18 @@ test "an imported __heap_end of a 4 GiB memory wraps to 0, as LLD writes it" {
     try std.testing.expectEqual(@as(usize, 0), module.imports.items.len);
     const body = try testFunctionBody(&module, 0);
     var cursor: usize = 2;
-    try std.testing.expectEqual(@as(i32, 0), try WasmModule.readI32(body, &cursor));
+    try std.testing.expectEqual(@as(i32, @bitCast(@as(u32, memory_limit))), try WasmModule.readI32(body, &cursor));
 }
 
-test "a heap that would start at 4 GiB is reported, not wrapped to address 0" {
+test "a program that needs a 4 GiB memory is reported" {
     if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // From the global base, zero-filled data and then the stack end exactly
-    // at 4 GiB, where `__heap_base` would be; `roc_main` takes its address.
+    // From the global base, zero-filled data and then the stack end just
+    // past the largest memory, so a memory of whole pages would be 4 GiB.
     const global_base = 1024;
     const stack_size = 64 * 1024;
     const main_body = try testBody(arena, &.{ &.{0x41}, &test_zero_leb, &.{0x1a}, &.{0x41}, &test_zero_leb, &.{ 0x1a, 0x0b } });
@@ -3301,7 +3292,7 @@ test "a heap that would start at 4 GiB is reported, not wrapped to address 0" {
             .{ .offset = 2, .kind = .memory_addr_sleb, .target_kind = .import, .target = 0, .addend = 0 },
             .{ .offset = 9, .kind = .memory_addr_sleb, .target_kind = .data, .target = 0, .addend = 0 },
         } }},
-        .segments = &.{.{ .bytes = null, .size = memory_limit - global_base - stack_size, .alignment_log2 = 4, .sites = &.{} }},
+        .segments = &.{.{ .bytes = null, .size = memory_limit - global_base - stack_size + stack_alignment, .alignment_log2 = 4, .sites = &.{} }},
         .data_exports = &.{},
         .table_requests = &.{},
         .imports = &.{.{ .module = "env", .name = "__heap_base", .kind = .data }},
@@ -3341,6 +3332,6 @@ test "a heap that would start at 4 GiB is reported, not wrapped to address 0" {
     }, &output, null, &timing, &outcome));
     const problem = outcome.memory.?;
     try std.testing.expectEqual(.memory_too_large, problem.what);
-    try std.testing.expectEqual(memory_limit + stack_alignment, problem.needed);
+    try std.testing.expectEqual(roc_target.wasm_memory.address_space, problem.needed);
     try std.testing.expectEqual(memory_limit, problem.configured);
 }

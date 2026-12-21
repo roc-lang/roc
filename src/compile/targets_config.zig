@@ -378,7 +378,7 @@ pub const InvalidTargetEntryDiagnostic = struct {
                 "Every address below `global_base` belongs to the host. A platform whose host reserves no low memory leaves `global_base` out.",
             ),
             .invalid_memory_size => try report.document.addReflowingTextWithBackticks(
-                "WebAssembly memory is sized in 65536-byte pages, up to 4 GiB. Leaving `minimum_memory` out sizes memory to fit the program, and leaving `maximum_memory` out sets no limit of its own.",
+                "WebAssembly memory is sized in 65536-byte pages, and has to be smaller than 4 GiB so that the address of its end fits in a 32-bit pointer. Leaving `minimum_memory` out sizes memory to fit the program, and leaving `maximum_memory` out sets no limit of its own.",
             ),
             .invalid_stack_size => try report.document.addReflowingTextWithBackticks(
                 "The stack pointer stays 16-byte aligned, and the stack has to fit in WebAssembly's 4 GiB of memory. Leaving `initial_stack_size` out gives the default stack.",
@@ -1902,9 +1902,11 @@ test "issue 13368: fromAST rejects memory sizes no link can lay out" {
         .{ .field = "minimum_memory", .value = "0", .problem = .invalid_memory_size },
         .{ .field = "minimum_memory", .value = "1", .problem = .invalid_memory_size },
         .{ .field = "minimum_memory", .value = "65537", .problem = .invalid_memory_size },
+        .{ .field = "minimum_memory", .value = "4294967296", .problem = .invalid_memory_size },
         .{ .field = "minimum_memory", .value = "4295032832", .problem = .invalid_memory_size },
         .{ .field = "maximum_memory", .value = "0", .problem = .invalid_memory_size },
         .{ .field = "maximum_memory", .value = "100000", .problem = .invalid_memory_size },
+        .{ .field = "maximum_memory", .value = "4294967296", .problem = .invalid_memory_size },
         .{ .field = "maximum_memory", .value = "4295032832", .problem = .invalid_memory_size },
         .{ .field = "initial_stack_size", .value = "0", .problem = .invalid_stack_size },
         .{ .field = "initial_stack_size", .value = "24", .problem = .invalid_stack_size },
@@ -1924,7 +1926,7 @@ test "issue 13368: fromAST accepts the smallest and largest memory sizes" {
     const allocator = testing.allocator;
     const cases = [_]struct { minimum: u64, maximum: u64, stack: u64, source: []const u8 }{
         .{ .minimum = 65536, .maximum = 65536, .stack = 16, .source = "minimum_memory: 65536, maximum_memory: 65536, initial_stack_size: 16" },
-        .{ .minimum = 4294967296, .maximum = 4294967296, .stack = 4294967280, .source = "minimum_memory: 4294967296, maximum_memory: 4294967296, initial_stack_size: 4294967280" },
+        .{ .minimum = 4294901760, .maximum = 4294901760, .stack = 4294967280, .source = "minimum_memory: 4294901760, maximum_memory: 4294901760, initial_stack_size: 4294967280" },
     };
     inline for (cases) |case| {
         const source_copy = try allocator.dupe(u8, platformSourceWithTargets("        wasm32: { inputs: [\"host.wasm\", app], exports: [], " ++ case.source ++ " },\n"));

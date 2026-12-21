@@ -115,7 +115,7 @@ pub const WasmOptimizeMode = enum {
 /// Default WASM stack size: 8MB
 pub const DEFAULT_WASM_STACK_SIZE: u64 = 8 * 1024 * 1024;
 
-const wasm_memory_limit = roc_target.wasm_memory.limit;
+const wasm_address_space = roc_target.wasm_memory.address_space;
 const wasm_page_size = roc_target.wasm_memory.page_size;
 
 /// Where a linked wasm module's stack sits relative to its static data.
@@ -141,7 +141,7 @@ pub fn wasmStackLayout(global_base: ?u32) WasmStackLayout {
 /// pointer that wraps below 0 lands at most `stack_size` bytes below 4 GiB, so
 /// memory must never reach those addresses for the first write to trap.
 pub fn stackFirstMaximumMemory(stack_size: u64) u64 {
-    const usable = wasm_memory_limit - @min(stack_size, wasm_memory_limit);
+    const usable = wasm_address_space - @min(stack_size, wasm_address_space);
     return usable - usable % wasm_page_size;
 }
 
