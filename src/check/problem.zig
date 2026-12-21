@@ -100,6 +100,7 @@ pub const HostedUnboxedFunction = types.HostedUnboxedFunction;
 pub const PolymorphicRecursion = types.PolymorphicRecursion;
 pub const HostedFunctionNotEffectful = types.HostedFunctionNotEffectful;
 pub const HostedTypeVariableNotBoxed = types.HostedTypeVariableNotBoxed;
+pub const HostedTypeVariableWithoutSource = types.HostedTypeVariableWithoutSource;
 pub const HostBoundaryOpenRow = types.HostBoundaryOpenRow;
 pub const HostBoundaryOptionalField = types.HostBoundaryOptionalField;
 pub const PolymorphicProvidedFunction = types.PolymorphicProvidedFunction;

@@ -791,8 +791,17 @@ pub const GeneratedCodecCall = extern struct {
     /// The value shape this call handles (`Var`), absent when the method has
     /// no shape-specific call contract.
     subject_var: collections.OptionalU32,
+    /// Explicit dict key route (`DictKeyRoute`) for dict-subject calls, `.none` otherwise.
+    dict_key_route: u32 = 0,
 
     pub const SafeList = collections.SafeList(@This());
+
+    pub const DictKeyRoute = enum(u32) {
+        none = 0,
+        scalar_key = 1,
+        unit_tag_key = 2,
+        codec_with_key_start = 3,
+    };
 };
 
 /// A type a generated codec derivation's snapshot copied because it contains a
@@ -4009,6 +4018,22 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             try report.headline.addReflowingText(" or ");
             try report.headline.addAnnotated("for", .inline_code);
             try report.headline.addReflowingText(" to exit the loop early.");
+
+            try self.addSourceRegionTo(&report.document, region_info, .error_highlight, filename);
+
+            break :blk report;
+        },
+        .effectful_expect_not_top_level => |data| blk: {
+            const region_info = self.calcRegionInfo(data.region);
+
+            var report = try Report.init(allocator, "Effectful Expect Not At Top Level", "", .runtime_error, .source);
+            try report.headline.addReflowingText("An ");
+            try report.headline.addAnnotated("expect!", .inline_code);
+            try report.headline.addReflowingText(" can only be written at the top level of a module. Only ");
+            try report.headline.addAnnotated("roc test", .inline_code);
+            try report.headline.addReflowingText(" runs it, so it cannot be part of a function body. Use a plain ");
+            try report.headline.addAnnotated("expect", .inline_code);
+            try report.headline.addReflowingText(" here instead.");
 
             try self.addSourceRegionTo(&report.document, region_info, .error_highlight, filename);
 
