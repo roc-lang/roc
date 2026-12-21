@@ -1362,8 +1362,10 @@ unconditional coverage. A record rest binds the remainder rather than testing
 a field.
 Optional fields require no witness. Functions, recovery types, and
 field-presence terms are inhabited leaves. A nominal type has no leaf rule of
-its own: every nominal, builtin or not, is answered by its declared backing
-under its arguments, and an alias is always followed to its backing. No
+its own except a non-exhaustive one (Non-Exhaustive Nominal Tag Unions), which
+is an inhabited leaf: every other nominal, builtin or not, is answered by its
+declared backing under its arguments, and an alias is always followed to its
+backing. No
 inhabitedness query identifies a builtin type by name, origin, or declaring
 statement, so a user type or alias named `U8` is an ordinary type. The types
 the compiler implements therefore declare a backing that states whether they
@@ -5536,6 +5538,85 @@ nominal relation. Unknown tags, wrong arity, opacity violations, payload
 mismatches, and inverse rewrapping retain the constructor's ordinary diagnostics.
 Every consumer of a sparse child type must preserve this representation authority.
 
+## Non-Exhaustive Nominal Tag Unions
+
+A nominal declaration whose backing is a tag union may end its tag list with
+`..` (`Origin := [ListMap, IterMap, ..]`). That declares the type
+_non-exhaustive_: its author may add tags in a later version, and adding one
+breaks no code that matches on it. The `..` is a flag on the declaration and
+nothing else. Canonicalization records it as `s_nominal_decl.is_non_exhaustive`
+and canonicalizes the backing as the closed union of the listed tags; the
+checker copies it into `NominalDecl.Flags.non_exhaustive` when it registers
+the declaration, and the flag travels with the declaration everywhere a
+declaration goes (import copying, the checked-module cache, builtins). Types,
+unification, construction, layouts, derived behavior, and every post-check
+stage are exactly those of the same declaration without the `..`: the type has
+no row variable and is not open in the row sense. Only exhaustiveness analysis,
+the reports it produces, docs, and `roc bump` read the flag.
+
+The rules:
+
+- The flag applies to the `..` that ends the declaration's own top-level
+  backing union, through parentheses (`Foo := ([A, ..])`), for transparent
+  (`:=`) and opaque (`::`) declarations, at module top level, in associated
+  blocks, and in blocks alike. A `..` anywhere else in a type declaration—in an
+  alias (`Foo : [A, ..]`), or in a union nested in a payload or record
+  field—is still rejected with `open_ext_not_allowed_in_type_decl`. Structural
+  `..` in annotations means what it always has. Opaque declarations get the
+  flag because their own module matches on their tags; outside it, nothing can
+  match on them at all.
+- Exhaustiveness analysis gives a non-exhaustive nominal's constructor family
+  the listed tags plus one open alternative standing for every unlisted tag
+  (`exhaustive.nonExhaustiveBackingUnion`), with no inference tail behind it,
+  so nothing ever closes it. Every match therefore needs a branch that covers
+  that alternative—a catch-all at that position—everywhere, the defining
+  module included, and that branch is never redundant. A scrutinee that is a
+  tag construction never excuses it: the constructed-tags rule omits only an
+  inference tail's open alternative, never this one.
+- A destructure, lambda parameter, or `for` pattern on the type is refutable
+  even when it names every listed tag, and is otherwise treated as every
+  refutable destructure is, including empirical validation of a top-level
+  destructure by compile-time evaluation.
+- A match that misses the unlisted tags is reported even when a compile-time
+  root evaluated it without reaching a missing case, or a failed root never
+  reached it, or no evaluation runs at all
+  (`PendingStaticExhaustiveness.missesUnlistedTags`, read by
+  `finishPendingExhaustiveness`, `discardPendingStaticExhaustiveness`, and
+  `flushPendingStaticExhaustiveness`): those tags are missing because the type
+  may gain them, which no value decides. A miss that evaluation does reach is
+  reported once, empirically, as for any other match. Whether a match misses
+  them does not depend on how many missing patterns the report lists: past
+  `max_listed_missing`, the walk keeps going until it finds such a row or
+  checks every matrix, when a value of the scrutinee can hold a
+  non-exhaustive type (`CheckResult.unlisted_tags_type`).
+- For exhaustiveness and redundancy the type is always potentially inhabited,
+  whatever its listed tags' payloads are, since a later version may add a tag
+  with a value. So `Never := [..]` makes `Try(Str, Never)` need an `Err`
+  branch and that branch is never unmatchable. Monotype's own uninhabitedness
+  proof is unchanged and still reads the declared tags.
+- The non-exhaustive report names the type and explains the `..`
+  (`unlisted_tags_type` on the match and destructure problems, carried through
+  the deferred evaluation diagnostics).
+
+`roc bump` records the flag of a transparent declaration in the package API,
+so adding or removing its `..` is a major change; an opaque declaration's flag
+is invisible to consumers and not recorded. Adding a tag to a non-exhaustive
+declaration is major, as for any nominal type: unification is unchanged, so a
+consumer function whose match infers exactly the declared tags as a closed
+structural row (with no default branch) accepts values of the type until it
+gains a tag. Docs render the backing with its `..`.
+The rejected and accepted sides are pinned in
+`src/check/test/exhaustiveness_test.zig` (local, imported, opaque, block-local,
+nested, destructures, parameters, `for`, constructed scrutinees, and the
+unaffected exhaustive and structural cases),
+`src/canonicalize/test/type_decl_stmt_test.zig` (which forms keep the
+diagnostic), `src/bump/test/diff_test.zig`, the snapshots
+`test/snapshots/nominal_non_exhaustive.md`,
+`test/snapshots/reporting/reporting_match_non_exhaustive_nominal.md`, and
+`test/snapshots/docs_non_exhaustive_nominal.md`, and the CLI specs on
+`test/cli/NonExhaustiveNominalCompileTime.roc`,
+`test/cli/NonExhaustiveNominalRuntime.roc`, and `test/bump/*exhaustive*`.
+
 ## Module Completion Boundary
 
 Deferred tuple accesses retain their exact owning expression identity alongside
@@ -7142,10 +7223,8 @@ use cannot change what a function it does not own built, and keeping that
 true keeps the rule identical within a module and across modules.
 
 The rule keeps a function from needing an annotation merely because its
-record is later used as a same-fields named type: deleting a type annotation
-does not change whether or how a program compiles, except where deleting it
-creates a static dispatch ambiguity. A record checked directly against a
-known type in the same function is not a use's copy: a literal annotated as
+record is later used as a same-fields named type. A record checked directly
+against a known type in the same function is not a use's copy: a literal annotated as
 a nominal (`row : Row = { columns: 3, values: 4 }`), or passed straight to a
 function annotated to take one, is built at that type, padded or not, with
 its optional and defaulted fields filled. `Row.{ ... }` construction is the
@@ -8818,8 +8897,14 @@ whose checked modules have stored values, and pure checked callables whose
 captures are themselves compile-time-known. Rejected dependencies include
 function arguments, runtime pattern binders, mutable locals, runtime control
 decisions, effectful calls, host calls, platform requirements whose values are
-not available during checking finalization, and any static dispatch whose
-checked plan does not identify a pure compile-time-evaluable operation.
+not available during checking finalization, any static dispatch whose
+checked plan does not identify a pure compile-time-evaluable operation, and
+any lookup or dispatch whose requirement is published on the enclosing
+binding's scheme. Such a requirement's evidence is a parameter of the
+binding's scheme that each use of the binding supplies, so a caller-less root
+has none to read: `check = |{}| Q.ready(view)` keeps `Q.ready(view)` in its
+body when the generated parser for `view`'s record type is a requirement of
+`check`'s scheme (a use of `check` can still lift that record into a nominal).
 Low-level operations may participate only through explicit checked purity and
 totality metadata; they must never be allowed by whitelist, name, or backend
 knowledge.
@@ -35285,7 +35370,7 @@ Checking remains responsible for validating implementations and entrypoint types
 A top-level `expect!` is a test whose body may perform effects. It is the only
 construct that runs effects outside an application's entrypoints. `roc test`
 runs it with the machinery in this section, and `roc repl` runs an effectful
-input by writing it as one ("Effectful `roc repl` Inputs").
+input by writing it as one ("`roc repl` Sessions").
 
 ### The `expect!` Root
 
@@ -35471,52 +35556,134 @@ process's termination, with no inference from output text:
 | `assigned` | any | failed: the host never called `roc_isolated_run` |
 | `runner_failed` | any | failed: the shim could not load the program |
 
+An `expect!` root is lowered as a test root, so every `expect` statement its
+image can run is an expect site with a dense id, exactly as for a pure test,
+and the generated code reports each execution through `roc_expect_observed`.
+In an isolated-effects process the shim resolves that symbol to a counter of
+its slot: the control block records the image's expect site count, and each
+slot holds one pair of pass and fail counts per site after its event bytes.
+The compiler command reads the counts when the process has exited and reports
+them through the same inline-expect results an in-process test produces, owned
+by the root whose process ran them.
+
 `dbg` and inline `expect` events are replayed in order from the slot. What the
 process wrote to stdout and stderr is part of a failing root's report and is
 printed immediately before it; a passing root's output is discarded. Results
 are reported per module in plan order after the pure results, independent of
 the order processes finished in.
 
-### Effectful `roc repl` Inputs
+### `roc repl` Sessions
 
-`roc repl` evaluates each input as a compile-time root of a program made of
-the session's definitions. The command-line REPL gives its session an
-`EffectRunner`, and a session with one differs in two ways.
+`roc repl [ROC_FILE]` loads a root module: the named file, or `main.roc` when
+the working directory has one, or none. The command-line REPL gives its
+session a `ProgramRunner`, which runs a whole program through the package
+pipeline; a session with no runner (the playground) evaluates pure inputs
+only, and an effectful input stays a checking error there.
 
-Its program always has a `main!`: the user's, or `main! = |_args| Ok({})`
-appended to the definitions. A headerless program with a `main!` is a default
-app, so `echo!` is in scope in every input and the compiler's default platform
-is the program's host.
+#### The Root Module
 
-When checking the input's program reports errors, the session classifies them
-from the problems checking recorded
-(`eval.Inspected.classifyParsedResourcesErrors`). If every error is the
-checker's `effectful_comptime_expression` problem, which checking reports for
-exactly the REPL expression root performing effects, the input is sound
-everywhere but in where it runs, and the session hands the runner a second
-program: the same definitions followed by one `expect!` whose body prints
-`Str.inspect` of the input's value with `echo!` (or, for a statement input,
-is just the statement) and ends in `Bool.True`. An input with any other
-error is rendered without the effect problem, since the other errors are
-what keep it from running. In a session with no runner (the playground) an
-effectful input stays the checking error.
+`repl_root.load` reads the root's header and decides how the session takes
+it.
 
-The runner writes that program to a file in a scratch directory and runs the
-`roc test` pipeline on it in the REPL's own process with `--pure=excluded`,
-resolving sibling imports from the REPL's directory. The `expect!` therefore
-runs exactly as in "The Test Process", in one isolated-effects process on the
-default host, with two presentation differences selected by
-`TestArgs.repl_effect_source_dir`: the process inherits the REPL's stdin,
-stdout and stderr (`Stdio.inherited`), so effects and the printed value appear
-as they happen, and instead of progress and a test summary the command prints
-the root's `dbg` values and, when it did not run to its end, why. A failure
-to run the input at all is reported and the session continues. Each run uses
-its own arena for the command's allocations, released with the input.
+- A file with no header is entered as inputs: each of its statements is given
+  to the session as if typed, without being answered.
+- A type module, or a `module` or `hosted` file, is one input, `import` of the
+  module by its file name.
+- An app, a package or a platform makes a *root program*, an app whose text
+  begins every program the session runs.
+  - An app's root program is the file itself. Its definitions, its imports and
+    its packages are in scope, and its platform is the session's.
+  - A package's root program is `app [main!]` with the package's own
+    `packages` record and `main! = |_args| Ok({})`. It names no platform, so
+    it is a default app, and its sibling modules resolve from the package's
+    directory. A package that names a platform instead gets an app on that
+    platform, written as for a platform root from the requirements in the
+    platform's header, which `repl_root.load` reads; the platform must
+    therefore be a file on this machine.
+  - A platform's root program is an app that names the platform `pf`, keeps
+    the platform's own packages, and defines each function the platform
+    requires as one that crashes if called. A platform that requires
+    something other than a function, or that requires types of its app, has
+    no such app and is rejected.
+- A file whose header cannot be read is rejected with its syntax problem.
+
+A root program's `packages` record is the root's own text, so its relative
+package and platform paths must resolve from the root's directory although
+the program is written to a scratch file. `BuildEnv.root_dependency_dir_override`
+anchors the root header's relative paths, as `root_source_dir_override`
+anchors its sibling imports.
+
+`echo!` is the default platform's, so it is in scope exactly when the
+session's program names no platform: with no root, or a headerless, type
+module, package or platformless app root.
+
+#### Running An Input
+
+A session's program is its root program, if any, followed by the session's
+definitions. With no root program the definitions get `main! = |_args|
+Ok({})` unless the user defined a `main!`, so that the program is a default
+app.
+
+An expression input runs as the last statement of that program, a top-level
+expect that holds it:
+
+    expect {
+    dbg (
+    <input>
+    )
+    Bool.True
+    }
+
+A statement input is the body without the `dbg`. The expect's final `dbg` is
+how the value leaves the program: a `dbg` event carries the `Str.inspect`
+text of its operand and reaches the runner from an in-process run and from an
+isolated-effects process alike. The runner prints earlier `dbg` events to
+stderr and the final one of an expression input to stdout, except that the
+unit value of an input that performed effects is not printed.
+
+Whether an input performs effects is decided by checking, never by looking at
+the input's text. The input is first held in a plain `expect`. Checking
+reports an effect inside a plain `expect` with a report marked
+`Report.expect_performs_effects`; when every error of the program carries
+that mark, the input is sound everywhere but in where it runs, nothing is
+reported, and the same program runs again with the input held in an
+`expect!`. Any other error is reported and the input does not run.
+
+The runner writes the program to a scratch file and runs the `roc test`
+pipeline on it in the REPL's own process (`TestArgs.repl`):
+
+- A new definition is checked with `--pure=only` and runs nothing.
+- A pure input's `expect` runs as `roc test` runs any pure expect, with the
+  session's `--opt`.
+- An effectful input's `expect!` runs as in "The Test Process", in one
+  isolated-effects process on the host "Which Host Runs An `expect!`" selects
+  for the program: the default host when it names no platform, otherwise the
+  platform's isolated link. The process inherits the REPL's stdin, stdout and
+  stderr (`Stdio.inherited`), so effects appear as they happen. A platform
+  with no isolated link is reported as unable to run effects in the REPL
+  (`Report.lacks_isolated_effects_host` marks the report the REPL rewords).
+
+Only the input's expect runs: test roots are filtered to the program's own
+module from the input's offset on, so the expects of the root module and of
+its packages are not run. Problems in the session's own text are reported
+under the name `repl` with lines counted from where that text begins
+(`BuildEnv.setRootReportSourceMapping`); the root module's problems are
+reported once, when the session starts, under the root's path, and a root
+with errors does not start a session. A failure to run an input is reported
+and the session continues. Each run uses its own arena, released with the
+input.
+
+A session with no root program keeps evaluating pure inputs as compile-time
+roots in the session itself, which is what gives it `:type` and completion
+types, and gives the runner only the inputs its own checking finds effectful
+(`eval.Inspected.classifyParsedResourcesErrors`). A session with a root
+program checks everything in the package pipeline, which hands it no types to
+print, so `:type` says so.
 
 Each effectful input is one fresh process, and definitions stay pure: a
 top-level definition that performs an effect is the same checking error in
 the REPL as in a module, so no effect's result is stored in the session and
-re-evaluating the definitions for a later input never repeats an effect.
+re-running the definitions for a later input never repeats an effect.
 
 ### Invariants
 
@@ -36291,6 +36458,64 @@ is fixed for all uses exactly as above. Checking enforces that premise: a type
 variable of a hosted declaration may appear only inside a `Box`, either directly
 or as the argument of a nominal whose backing uses it only inside a `Box`, and
 any other occurrence is reported at the declaration.
+
+Each caller chooses the instantiation, and the host never learns which type it
+chose, so every value the host gives Roc must be one it can build from the
+values Roc gave it. Without that, `take! : Str => Box(a)` lets one caller read
+the same pointer as `Box(Str)` and another as `Box(U64)`. Checking therefore
+gives every position of the signature a direction: a value there flows either
+from Roc to the host or from the host to Roc. The declaration's arguments flow
+to the host and its result flows to Roc, and every function type reverses the
+direction of its own arguments. A function flowing to the host is a callback
+Roc made; a function flowing to Roc is one the host made, either one it returns
+or one it passes to a callback.
+
+A declaration variable at a position flowing to the host is available wherever
+the host holds that position: an argument of the declaration everywhere, a
+parameter of a host-made function only while building that function's result,
+and a callback's result wherever the host can call the callback, which it can
+where every variable in the callback's arguments is available (for a host-made
+function among those arguments, where its result can be built). Every variable
+in the declaration's result, including the result of every host-made function
+inside it, must be available at its position; otherwise the declaration is a
+checking error (`hosted_type_variable_without_source`) reported at its
+annotation, which is marked erroneous so uses follow annotation-error recovery.
+So `Box(({} -> Box(a))) => Box(a)` is accepted, `Box((Box(a) -> Box(a))) =>
+Box(a)` is rejected (the host would need an `a` to get one), `{} => Box((Box(a)
+-> Box(a)))` is accepted (the returned function hands back its argument), and
+`{} => (Box((Box(a) -> {})), Box(a))` is rejected (the returned function's
+argument exists only once Roc calls it). A variable that appears only in a
+callback's arguments is no obligation: the host never has to call that
+callback, so it never has to supply that value. Record fields, tuple items,
+and every alternative of a tag union keep their container's direction (a row
+tail is no position: the open-row rule above rejects any open row at the
+boundary, and a declaration with a variable outside every `Box` gets only that
+error); an alternative of the result is part of what the host may give, so
+`Str => Try(Box(a), [Missing])` is rejected even though the host could always
+answer `Missing`.
+
+A nominal type's arguments are placed by its backing, opened under them
+through a scoped type view (`src/check/type_view.zig`), so `Sink(a) := { put :
+Box((Box(a) -> {})) }` received from Roc gives the host no `a`, while
+`Holder(a) := { value : Box(a) }` does. A formal that its declaration's backing
+never mentions (through any structure, or as an argument of another nominal
+whose own backing mentions that argument, so an alias's arguments and a
+recursive use of the declaration itself do not count) has no value behind it.
+It names the type that the nominal's value stands for, as a typed handle like
+`Capability(a) := [Capability(U64)]` does, so it takes the nominal's own
+direction: `get! : HostValue, Capability(a) => Box(a)` is accepted, because the
+handle Roc passes fixes `a`, and `new! : Str => Capability(a)` is rejected,
+because the host would be claiming a type the caller chose. That a handle's
+type matches the value the host holds for it is the platform's own invariant,
+kept by the code that builds its handles, which an opaque declaration can
+restrict to the platform. `Box` and `List` hold their arguments' values
+directly. The rule reads only the declared signature, through one walk on an
+explicit stack that records each variable occurrence with its scope (the
+host-made functions whose parameters the host holds there), the callbacks whose
+results it is part of, and the callback whose arguments it is part of; which
+variables are available in which scope, and which callbacks can be called
+there, is then computed by repeating until neither grows
+(`src/check/hosted_sources.zig`).
 
 The host never looks inside a variable slot, so a slot crosses the boundary
 exactly as the calling Roc code represents it. In `.boxy` a hosted worker is

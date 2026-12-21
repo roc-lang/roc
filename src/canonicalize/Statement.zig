@@ -193,6 +193,11 @@ pub const Statement = union(enum) {
         anno: CIR.TypeAnno.Idx,
         /// True if declared with :: (opaque), false if declared with := (nominal)
         is_opaque: bool,
+        /// True if the backing is a tag union whose tag list ends with `..`
+        /// (e.g. `Foo := [A, B, ..]`). The backing annotation itself is the
+        /// closed union of the listed tags; this flag alone records that the
+        /// declaration may add tags later.
+        is_non_exhaustive: bool,
     },
     /// A where alias declaration, naming a reusable set of method constraints.
     ///
@@ -419,6 +424,7 @@ pub const Statement = union(enum) {
             },
             .s_nominal_decl => |s| {
                 const begin = try env.beginSExprNodeAt(tree, "s-nominal-decl", stmt_idx);
+                if (s.is_non_exhaustive) try tree.pushBoolPair("non-exhaustive", true);
                 const attrs = tree.beginNode();
 
                 try env.store.getTypeHeader(s.header).pushToSExprTree(env, tree, s.header);

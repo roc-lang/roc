@@ -205,6 +205,7 @@ test "NodeStore round trip - Statements" {
             .header = rand_idx(CIR.TypeHeader.Idx),
             .anno = rand_idx(CIR.TypeAnno.Idx),
             .is_opaque = false,
+            .is_non_exhaustive = true,
         },
     });
 

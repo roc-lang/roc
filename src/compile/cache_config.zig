@@ -457,7 +457,8 @@ pub const Constants = struct {
     /// 217: generated codec calls record their explicit dict key route.
     /// 218: each expect statement records whether it is an `expect` or an
     /// `expect!`.
-    pub const CACHE_VERSION = 218;
+    /// 219: nominal declarations record whether their tag list ends with `..`.
+    pub const CACHE_VERSION = 219;
 };
 
 /// Configuration for the Roc cache system.
