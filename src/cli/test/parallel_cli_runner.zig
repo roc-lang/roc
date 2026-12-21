@@ -1183,6 +1183,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .glue_symbols_zig,
         .glue_symbols_c,
         .glue_single_tag_multi_payload,
+        .glue_tag_discriminant_padding,
         .glue_zero_sized_values,
         .glue_opaque_ownership,
         .glue_application_only_requires,
