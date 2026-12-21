@@ -35102,8 +35102,8 @@ out, but qemu's Cortex-A9 has it.
   `run.sh`, which runs them on arm32 hardware. A few cases crash, and link a
   C++ host whose `roc_crashed` throws an exception. Its `main` must catch it
   with its own registers unchanged, which tests the unwind tables.
-- `zig build run-test-arm32-unit` runs the sljmp, base, relocatable loader
-  and machine-code shim unit tests, built for `arm32musl`, under qemu.
+- `zig build run-test-arm32-unit` runs the sljmp, base, fast_mem,
+  relocatable loader and machine-code shim unit tests, built for `arm32musl`, under qemu.
 - The eval test runner, built for `arm32musl` and run under qemu, runs the
   eval corpus on a 4-byte-word host, where compile-time evaluation runs native
   arm32 code.

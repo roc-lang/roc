@@ -31,6 +31,21 @@ test "memset fills exactly the requested bytes at every length and alignment" {
     }
 }
 
+test "memset uses only the low byte of a C caller's fill value" {
+    // The signature C callers use, called through a pointer so that the
+    // compiler can't see the callee.
+    const CMemset = *const fn (?[*]u8, c_int, usize) callconv(.c) ?[*]u8;
+    var c_memset: CMemset = @ptrCast(&memset);
+    _ = &c_memset;
+    for (0..64) |len| {
+        var buffer: [64]u8 = @splat(0);
+        _ = c_memset(&buffer, -1, len);
+        for (buffer, 0..) |byte, index| {
+            try std.testing.expectEqual(@as(u8, if (index < len) 0xFF else 0), byte);
+        }
+    }
+}
+
 test "memset of zero bytes accepts a null destination" {
     try std.testing.expectEqual(@as(?[*]u8, null), memset(null, 0, 0));
 }

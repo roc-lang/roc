@@ -2528,7 +2528,7 @@ pub fn build(b: *std.Build) void {
     const run_check_arm32_linked_step = b.step("run-check-arm32-linked", "Run small Roc programs the arm32 dev backend compiles, under qemu-arm-static");
     const run_check_arm32_linked_kept_step = b.step("run-check-arm32-linked-kept", "Run the executables build-arm32-linked keeps, with their run.sh, under qemu-arm-static on the CPU floor");
     const build_arm32_linked_step = b.step("build-arm32-linked", "Build the arm32 linked tests' executables, their expected output and a script that runs them, into zig-out/arm32-linked, without running them");
-    const run_test_arm32_unit_step = b.step("run-test-arm32-unit", "Run the sljmp, base, relocatable loader and machine-code shim unit tests for arm32musl, under qemu-arm-static");
+    const run_test_arm32_unit_step = b.step("run-test-arm32-unit", "Run the sljmp, base, fast_mem, relocatable loader and machine-code shim unit tests for arm32musl, under qemu-arm-static");
     const run_check_str_eq_same_allocation_step = b.step("run-check-str-eq-same-allocation", "Check that comparing a string against itself does not read its bytes");
     const run_check_record_consumer_copies_step = b.step("run-check-record-consumer-copies", "Check that a record costs the same copies whether its consumer is applied to it or passed down to it");
     const build_snapshot_tool_step = b.step("build-snapshot-tool", "Build the snapshot tool");
@@ -5265,8 +5265,8 @@ pub fn build(b: *std.Build) void {
     });
 
     // The host runtime's arm32 paths (sljmp's setjmp and longjmp, base's
-    // evaluation stack and signal handler), the relocatable loader's arm32
-    // relocations and the machine-code shim's arm32 symbol binding and jump
+    // evaluation stack and signal handler), the C memory routines `roc`
+    // exports, the relocatable loader's arm32 relocations and the machine-code shim's arm32 symbol binding and jump
     // stubs, as unit tests built for arm32musl and run under
     // qemu-arm-static on the arm32 CPU floor. `QEMU_CPU` puts the child
     // processes that base's stack overflow and death tests start on that
@@ -5296,6 +5296,9 @@ pub fn build(b: *std.Build) void {
         const arm32_tests = [_]*Step.Compile{
             roc_modules.createModuleTest(b, .sljmp, arm32_target, optimize, null, &.{}),
             arm32_base_test,
+            // Optimized, because only optimized code relies on the upper bits
+            // of a C argument narrower than a register.
+            roc_modules.createModuleTest(b, .fast_mem, arm32_target, .ReleaseFast, null, &.{}),
             addRelocatableLoaderTest(b, arm32_target, optimize, &.{}),
             arm32_machine_code_shim_test,
         };
