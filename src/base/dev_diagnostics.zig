@@ -68,6 +68,9 @@ pub const Var = enum {
     /// family of functions of at most this many bytes of code each, so every
     /// program exercises wasm function splitting.
     wasm_split_bytes,
+    /// The reach in bytes the arm32 dev backend assumes for a call, at most
+    /// its real one, so every program exercises branch islands and veneers.
+    arm32_branch_reach_bytes,
     /// Write every wasm unit image a wasm build restores or builds into the
     /// named directory, one file per unit named by its unit key.
     dump_wasm_unit_images,
@@ -130,6 +133,7 @@ pub const Var = enum {
             .profile_allocations => "ROC_PROFILE_ALLOCATIONS",
             .dump_run_image => "ROC_DUMP_RUN_IMAGE",
             .wasm_split_bytes => "ROC_WASM_SPLIT_BYTES",
+            .arm32_branch_reach_bytes => "ROC_ARM32_BRANCH_REACH_BYTES",
             .dump_wasm_unit_images => "ROC_DUMP_WASM_UNIT_IMAGES",
             .storage_work => "ROC_STORAGE_WORK",
             .perf_map => "ROC_PERF_MAP",

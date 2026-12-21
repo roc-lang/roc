@@ -7046,8 +7046,6 @@ const DevProgram = struct {
         var executable = splice.link(&codegen) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.MappingFailed => return error.MmapFailed,
-            // Only arm32 reports it (design.md "arm32 Limits").
-            error.CodeTooLarge => return error.CodeTooLarge,
             error.UnresolvedSymbol => spliceInvariant(&splice, "compile-time code names a symbol the compile-time evaluator cannot bind"),
             error.InvalidRelocation => spliceInvariant(&splice, "compile-time code carries a relocation the compile-time evaluator cannot patch"),
         };

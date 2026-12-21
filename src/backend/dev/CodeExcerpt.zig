@@ -31,6 +31,7 @@ const layout = @import("layout");
 const RelocationMod = @import("Relocation.zig");
 const LirCodeGenMod = @import("LirCodeGen.zig");
 const abiOf = @import("isa.zig").abiOf;
+const RocTarget = @import("roc_target").RocTarget;
 const SymbolTable = @import("SymbolTable.zig");
 const eh_frame = @import("object/eh_frame.zig");
 
@@ -2809,7 +2810,7 @@ pub fn splice(
 
 test "independent message pools preserve their targets across repeated excerpt assembly" {
     const allocator = std.testing.allocator;
-    inline for (.{ @import("roc_target").RocTarget.x64linux, @import("roc_target").RocTarget.arm64linux }) |target| {
+    inline for (.{ RocTarget.x64linux, RocTarget.arm64linux }) |target| {
         const CG = LirCodeGenMod.LirCodeGen(abiOf(target));
         var store = lir.LirStore.init(allocator);
         defer store.deinit();
@@ -2852,44 +2853,47 @@ test "independent message pools preserve their targets across repeated excerpt a
 
 test "excerpt local calls reserve veneers before later regions exceed reach" {
     const allocator = std.testing.allocator;
-    const CG = LirCodeGenMod.LirCodeGen(abiOf(.arm64linux));
-    var store = lir.LirStore.init(allocator);
-    defer store.deinit();
-    var layouts = try layout.Store.init(allocator, .u64);
-    defer layouts.deinit();
-    var image = try CG.init(allocator, &store, &layouts, .{}, .default);
-    defer image.deinit();
-    image.codegen.branches.reach_limit = 4096;
-    const gap = @as([8192]u8, @splat(0));
-    var set = Set{
-        .arena = collections.SingleThreadArena.init(allocator),
-        .excerpts = &.{
-            .{
-                .kind = .{ .entrypoint = "" },
-                .code = "\x00\x00\x00\x94",
-                .entry = 0,
-                .frame = null,
-                .refs = &.{.{ .site = 0, .form = .call, .target = 2, .delta = 0 }},
-                .relocations = &.{},
-                .data = &.{},
+    inline for (.{ RocTarget.arm64linux, RocTarget.arm32musl }) |target| {
+        const CG = LirCodeGenMod.LirCodeGen(abiOf(target));
+        const is_arm32 = target == .arm32musl;
+        var store = lir.LirStore.init(allocator);
+        defer store.deinit();
+        var layouts = try layout.Store.init(allocator, .u64);
+        defer layouts.deinit();
+        var image = try CG.init(allocator, &store, &layouts, .{}, .default);
+        defer image.deinit();
+        image.codegen.branches.reach_limit = 4096;
+        const gap = @as([8192]u8, @splat(0));
+        var set = Set{
+            .arena = collections.SingleThreadArena.init(allocator),
+            .excerpts = &.{
+                .{
+                    .kind = .{ .entrypoint = "" },
+                    .code = if (is_arm32) "\xfe\xff\xff\xeb" else "\x00\x00\x00\x94",
+                    .entry = 0,
+                    .frame = null,
+                    .refs = &.{.{ .site = 0, .form = .call, .target = 2, .delta = 0 }},
+                    .relocations = &.{},
+                    .data = &.{},
+                },
+                .{ .kind = .{ .entrypoint = "" }, .code = &gap, .entry = 0, .frame = null, .refs = &.{}, .relocations = &.{}, .data = &.{} },
+                .{ .kind = .{ .entrypoint = "" }, .code = if (is_arm32) "\x1e\xff\x2f\xe1" else "\xc0\x03\x5f\xd6", .entry = 0, .frame = null, .refs = &.{}, .relocations = &.{}, .data = &.{} },
             },
-            .{ .kind = .{ .entrypoint = "" }, .code = &gap, .entry = 0, .frame = null, .refs = &.{}, .relocations = &.{}, .data = &.{} },
-            .{ .kind = .{ .entrypoint = "" }, .code = "\xc0\x03\x5f\xd6", .entry = 0, .frame = null, .refs = &.{}, .relocations = &.{}, .data = &.{} },
-        },
-    };
-    defer set.deinit();
-    var helpers = HelperKeys.init(allocator);
-    defer helpers.deinit();
-    try assemble(CG, allocator, &image, &set, &.{}, &helpers);
-    try image.finishImage();
-    const veneer = image.codeRefVeneer(0) orelse return error.TestUnexpectedResult;
-    try std.testing.expect(veneer < image.codegen.branches.reach_limit);
-    const bytes = image.getGeneratedCode();
-    const branch = std.mem.readInt(u32, bytes[0..4], .little);
-    try std.testing.expectEqual(@as(u32, 0x94000000) | @as(u32, @intCast(veneer / 4)), branch);
-    try std.testing.expectEqual(@as(?usize, bytes.len - 4), image.codegen.branches.sites.items[0].target);
-    // The target is beyond the direct-call reach, not merely a nearby veneer.
-    try std.testing.expect(bytes.len > gap.len);
+        };
+        defer set.deinit();
+        var helpers = HelperKeys.init(allocator);
+        defer helpers.deinit();
+        try assemble(CG, allocator, &image, &set, &.{}, &helpers);
+        try image.finishImage();
+        const veneer = image.codeRefVeneer(0) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(veneer < image.codegen.branches.reach_limit);
+        const bytes = image.getGeneratedCode();
+        const branch = std.mem.readInt(u32, bytes[0..4], .little);
+        try std.testing.expectEqual(if (is_arm32) 0xEB000000 | @as(u32, @intCast(veneer / 4 - 2)) else 0x94000000 | @as(u32, @intCast(veneer / 4)), branch);
+        try std.testing.expectEqual(@as(?usize, bytes.len - 4), image.codegen.branches.sites.items[0].target);
+        // The target is beyond the direct-call reach, not merely a nearby veneer.
+        try std.testing.expect(bytes.len > gap.len);
+    }
 }
 
 test "excerpt combination owns all fields and rebases only local references" {

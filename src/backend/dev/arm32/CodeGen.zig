@@ -18,16 +18,19 @@
 
 const std = @import("std");
 const invariant = @import("base").invariant;
+const dev_diagnostics = @import("base").dev_diagnostics;
 const Allocator = std.mem.Allocator;
 const Abi = @import("../isa.zig").Abi;
 
 const EmitMod = @import("Emit.zig");
 const Registers = @import("Registers.zig");
 const Call = @import("Call.zig");
-const Relocation = @import("../Relocation.zig").IndexedRelocation;
+const relocation_mod = @import("../Relocation.zig");
+const Relocation = relocation_mod.IndexedRelocation;
 const SymbolTable = @import("../SymbolTable.zig");
 const FrameBuilderMod = @import("../FrameBuilder.zig");
 const RegisterPool = @import("../RegisterPool.zig");
+const BranchIslands = @import("../BranchIslands.zig");
 
 const GeneralReg = Registers.GeneralReg;
 const FloatReg = Registers.FloatReg;
@@ -95,6 +98,9 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         /// Remaining callee-saved registers available (used after caller-saved exhausted)
         callee_saved_available: u32,
 
+        /// Every call emitted so far, and its veneer (see "Control flow").
+        branches: BranchIslands.State(Condition),
+
         pub fn init(allocator: Allocator) Self {
             return .{
                 .emit = Emit.init(allocator),
@@ -105,6 +111,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
                 .free_float = INITIAL_FREE_FLOAT,
                 .callee_saved_used = 0,
                 .callee_saved_available = CALLEE_SAVED_GENERAL_MASK,
+                .branches = .init(branchReachLimit()),
             };
         }
 
@@ -112,6 +119,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             self.emit.deinit();
             self.relocations.deinit(self.allocator);
             self.symbols.deinit(self.allocator);
+            self.branches.deinit(self.allocator);
         }
 
         pub fn reset(self: *Self) void {
@@ -123,6 +131,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             self.free_float = INITIAL_FREE_FLOAT;
             self.callee_saved_used = 0;
             self.callee_saved_available = CALLEE_SAVED_GENERAL_MASK;
+            self.branches.reset();
         }
 
         // Register allocation. The shared pool hands out general registers;
@@ -403,12 +412,73 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             try self.emit.vabsF32(dst.sLow(), src.sLow());
         }
 
-        // Control flow. A32 branches and calls reach ±32 MiB from PC+8.
-        // A jump inside a procedure that does not reach its target makes
-        // `patchJump` return `error.CodeTooLarge`. `LirCodeGen` returns it
-        // before it encodes or patches a call that does not reach; behind
-        // those checks, `branchOffset` treats an out-of-reach distance as a
-        // compiler bug.
+        // Control flow
+        //
+        // B and BL carry a signed 24-bit word displacement from PC+8, so both
+        // reach 32 MiB. A call whose target is farther goes to a veneer
+        // instead, which holds the target's distance in a MOVW/MOVT pair and
+        // reaches the whole image. `BranchIslands` keeps the calls and places
+        // the veneers.
+        //
+        // A veneer overwrites r12. No value is ever live in r12 at a BL: the
+        // register allocator never hands it out, arguments go to r0-r3 and
+        // the stack, and the AAPCS lets a linker's own veneers overwrite it.
+        //
+        // Calls to linked symbols are resolved by the linker or the image
+        // loader, whose thunks and stubs sit after this code blob. Such a call
+        // is registered too; once it ages, or once the finished image is at
+        // least as long as the direct reach, it branches to a stub that adds
+        // the symbol's relocated distance to PC.
+        //
+        // Jumps inside a procedure are not registered. One that does not
+        // reach its target makes `patchJump` return `error.CodeTooLarge`.
+
+        /// The farthest a B or BL reaches both forward and backward from its
+        /// own address, plus one word. `branches.reach_limit` holds the value
+        /// the island decisions use; tests lower it so small buffers exercise
+        /// veneers, and the margins scale with it.
+        pub const direct_branch_reach_bytes: usize = (32 << 20) - 4;
+        /// MOVW, MOVT, ADD.
+        pub const pcrel_veneer_bytes: usize = 3 * 4;
+        /// MOVW, MOVT, ADD.
+        pub const extern_stub_bytes: usize = 3 * 4;
+        /// Bytes set aside after the code for each open call: its veneer, or
+        /// the larger jump stub `HostSplice` or the run shim adds for a call
+        /// that is still direct when the image is finished.
+        pub const open_site_bytes: usize = 5 * 4;
+        /// The relocation of a BL to a linked symbol.
+        pub const extern_call_relocation: relocation_mod.FunctionRelocationKind = .arm32_call;
+
+        const veneer_scratch = Call.SCRATCH_REG;
+        comptime {
+            // Every register that can hold a value or an argument at a call.
+            const allocatable = INITIAL_FREE_GENERAL | CALLEE_SAVED_GENERAL_MASK;
+            std.debug.assert(allocatable & (1 << veneer_scratch.enc()) == 0);
+        }
+
+        /// The reach new code generators use. `ROC_ARM32_BRANCH_REACH_BYTES`
+        /// lowers it, so ordinary programs exercise veneers.
+        fn branchReachLimit() usize {
+            const text = dev_diagnostics.get(.arm32_branch_reach_bytes) orelse return direct_branch_reach_bytes;
+            const bytes = std.fmt.parseInt(usize, text, 10) catch
+                std.debug.panic("ROC_ARM32_BRANCH_REACH_BYTES must be an unsigned integer, not {s}", .{text});
+            return @min(bytes, direct_branch_reach_bytes);
+        }
+
+        const BranchSite = BranchIslands.Site(Condition);
+        const Islands = BranchIslands.Methods(Self, Condition);
+        pub const registerAssembledCallSite = Islands.registerAssembledCallSite;
+        pub const registerAssembledCallVeneer = Islands.registerAssembledCallVeneer;
+        pub const registerAssembledExternCall = Islands.registerAssembledExternCall;
+        pub const callVeneer = Islands.callVeneer;
+        pub const prepareForAppend = Islands.prepareForAppend;
+        pub const emitCallPlaceholder = Islands.emitCallPlaceholder;
+        pub const emitExternCall = Islands.emitExternCall;
+        pub const patchCall = Islands.patchCall;
+        pub const maybeEmitBranchIsland = Islands.maybeEmitBranchIsland;
+        pub const finishImage = Islands.finishImage;
+        pub const shiftBranchSites = Islands.shiftBranchSites;
+        pub const compactBranchSites = Islands.compactBranchSites;
 
         /// The byte offset from the branch at `loc` to `target_loc`.
         fn branchOffset(loc: usize, target_loc: usize) i32 {
@@ -419,7 +489,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         }
 
         /// Whether a B or BL at `loc` reaches `target_loc`.
-        pub fn branchReaches(loc: usize, target_loc: usize) bool {
+        fn branchReaches(loc: usize, target_loc: usize) bool {
             return Emit.branchReaches(@as(i64, @intCast(target_loc)) - @as(i64, @intCast(loc)));
         }
 
@@ -463,35 +533,29 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
 
         // Calls
 
-        /// How `emitDirectCall` reached its target, with the same members as
-        /// aarch64's; arm32 always emits a direct BL.
-        pub const CallKind = enum { call, inline_call };
-
-        /// Emit a call placeholder to a procedure not placed yet; returns its
-        /// location for `patchCall`.
-        pub fn emitCallPlaceholder(self: *Self) Allocator.Error!usize {
+        /// Call a procedure whose code offset is already known: a direct BL
+        /// when it is in reach, otherwise the PC-relative address sequence
+        /// followed by BLX. `patchDirectCall` re-encodes either form.
+        pub fn emitDirectCall(self: *Self, target_loc: usize) Allocator.Error!enum { call, inline_call } {
             const loc = self.currentOffset();
-            try self.emit.bl(0);
-            return loc;
-        }
-
-        /// Patch a call emitted by `emitCallPlaceholder`.
-        pub fn patchCall(self: *Self, patch_loc: usize, target_loc: usize) Allocator.Error!void {
-            self.patchBl(patch_loc, target_loc);
-        }
-
-        /// Call a procedure whose code offset is already known: always a
-        /// direct BL, since arm32 code is kept within A32's branch reach.
-        pub fn emitDirectCall(self: *Self, target_loc: usize) Allocator.Error!CallKind {
-            const loc = self.currentOffset();
-            try self.emit.bl(branchOffset(loc, target_loc));
-            return .call;
+            if (Islands.directBranchFits(self, loc, target_loc)) {
+                try self.emit.bl(branchOffset(loc, target_loc));
+                return .call;
+            }
+            _ = try self.emit.pcRelAddress(veneer_scratch);
+            patchPcRelAddress(self.emit.buf.items, loc, target_loc);
+            try self.emit.blxReg(veneer_scratch);
+            return .inline_call;
         }
 
         /// Re-encode a call emitted by `emitDirectCall` after its site or its
         /// target moved because a prologue was prepended in front of a body.
         pub fn patchDirectCall(self: *Self, loc: usize, target_loc: usize) void {
-            self.patchBl(loc, target_loc);
+            if (self.isBlAt(loc)) {
+                self.patchBl(loc, target_loc);
+            } else {
+                patchPcRelAddress(self.emit.buf.items, loc, target_loc);
+            }
         }
 
         /// Point the BL at `loc` to `target_loc`.
@@ -508,30 +572,80 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             std.mem.writeInt(u32, field, Emit.encodeBranch(.al, true, 0), .little);
         }
 
+        /// The BL of `site`, which must reach its target or its veneer.
+        pub fn siteBranchLoc(site: BranchSite) usize {
+            assertCallSite(site);
+            return site.loc;
+        }
+
+        /// Whether a BL at `from_loc` can encode `target_loc`.
+        pub fn branchEncodes(from_loc: usize, target_loc: usize) bool {
+            return branchReaches(from_loc, target_loc);
+        }
+
+        /// Point the BL of `site` at `target_loc`.
+        pub fn writeSiteBranch(self: *Self, site: BranchSite, target_loc: usize) void {
+            assertCallSite(site);
+            self.patchBl(site.loc, target_loc);
+        }
+
+        fn assertCallSite(site: BranchSite) void {
+            std.debug.assert(site.kind == .call or site.kind == .extern_call); // jumps are not registered
+        }
+
+        /// Emit MOVW/MOVT/ADD that adds a distance to PC, which jumps. The
+        /// immediates are the REL addends of the pair's relocations.
+        pub fn emitVeneerPlaceholder(self: *Self) Allocator.Error!void {
+            // As `Emit.pcRelAddress`, but the ADD writes PC.
+            try self.emit.movw(veneer_scratch, 0xFFF0);
+            try self.emit.movt(veneer_scratch, 0xFFF4);
+            try self.emit.addRegRegReg(.r15, .r15, veneer_scratch);
+        }
+
+        /// Point the veneer at `veneer` to `target_loc`.
+        pub fn writeVeneer(self: *Self, veneer: usize, target_loc: usize) void {
+            patchVeneer(self.emit.buf.items, veneer, target_loc);
+        }
+
+        /// Point the veneer at `loc` in `bytes` to `target_loc`, an offset in
+        /// the same code.
+        pub fn patchVeneer(bytes: []u8, loc: usize, target_loc: usize) void {
+            std.debug.assert(std.mem.readInt(u32, bytes[loc + 8 ..][0..4], .little) == 0xE08FF000 | @as(u32, veneer_scratch.enc())); // ADD pc, pc, ip
+            patchPcRelMove(bytes, loc, target_loc, veneer_scratch);
+        }
+
+        /// Emit a stub that jumps to a linked symbol: a veneer whose MOVW and
+        /// MOVT are relocated against the symbol. A write to PC switches to
+        /// Thumb for an odd address, so the symbol may be Thumb code.
+        pub fn emitExternStubCode(self: *Self, symbol: SymbolTable.Id) Allocator.Error!void {
+            const stub = self.currentOffset();
+            try self.emitVeneerPlaceholder();
+            try self.appendPcRelRelocations(stub, symbol);
+        }
+
         /// Point the `Emit.pcRelAddress` sequence at `loc` in `bytes` to
         /// `target_loc`, an offset in the same code, keeping its register.
         pub fn patchPcRelAddress(bytes: []u8, loc: usize, target_loc: usize) void {
-            const movw = bytes[loc..][0..4];
-            const movt = bytes[loc + 4 ..][0..4];
             const add = std.mem.readInt(u32, bytes[loc + 8 ..][0..4], .little);
             const dst: GeneralReg = @fromBackingInt(@as(u4, @truncate(add >> 12)));
             const rd: u32 = dst.enc();
+            std.debug.assert(add == 0xE08F0000 | (rd << 12) | rd); // ADD rd, pc, rd
+            patchPcRelMove(bytes, loc, target_loc, dst);
+        }
+
+        /// Make the MOVW and MOVT at `loc` load the distance from the PC that
+        /// the ADD after them reads to `target_loc`.
+        fn patchPcRelMove(bytes: []u8, loc: usize, target_loc: usize, dst: GeneralReg) void {
+            const movw = bytes[loc..][0..4];
+            const movt = bytes[loc + 4 ..][0..4];
+            const rd: u32 = dst.enc();
             std.debug.assert(std.mem.readInt(u32, movw, .little) & 0xFFF0F000 == 0xE3000000 | (rd << 12));
             std.debug.assert(std.mem.readInt(u32, movt, .little) & 0xFFF0F000 == 0xE3400000 | (rd << 12));
-            std.debug.assert(add == 0xE08F0000 | (rd << 12) | rd); // ADD rd, pc, rd
             // PC reads as the ADD's address + 8.
             const delta: i32 = @intCast(@as(i64, @intCast(target_loc)) - @as(i64, @intCast(loc + 16)));
             const value: u32 = @bitCast(delta);
             std.mem.writeInt(u32, movw, Emit.encodeMovwMovt(false, dst, @truncate(value)), .little);
             std.mem.writeInt(u32, movt, Emit.encodeMovwMovt(true, dst, @truncate(value >> 16)), .little);
-        }
-
-        /// Emit a BL to a linked symbol, recorded as an `arm32_call`
-        /// relocation. The instruction holds the relocation's addend.
-        pub fn emitExternCall(self: *Self, symbol: SymbolTable.Id) Allocator.Error!void {
-            const loc = self.currentOffset();
-            try self.emit.bl(0);
-            try self.relocations.append(self.allocator, .{ .linked_function = .{ .offset = @intCast(loc), .symbol = symbol, .kind = .arm32_call } });
         }
 
         /// Emit a call to a linked symbol.
@@ -543,6 +657,11 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         /// sequence whose two halves are relocated.
         pub fn emitLoadDataAddress(self: *Self, dst: GeneralReg, symbol: SymbolTable.Id) Allocator.Error!void {
             const at = try self.emit.pcRelAddress(dst);
+            try self.appendPcRelRelocations(at, symbol);
+        }
+
+        /// Relocate the MOVW and MOVT at `at` against `symbol`.
+        fn appendPcRelRelocations(self: *Self, at: u64, symbol: SymbolTable.Id) Allocator.Error!void {
             try self.relocations.append(self.allocator, .{ .linked_data = .{ .offset = at, .symbol = symbol, .kind = .arm32_movw_prel } });
             try self.relocations.append(self.allocator, .{ .linked_data = .{ .offset = at + 4, .symbol = symbol, .kind = .arm32_movt_prel } });
         }
@@ -1194,7 +1313,7 @@ test "calls to placed and unplaced procedures are BLs that patch in place" {
     defer cg.deinit();
     try cg.emitAdd(.w32, .r0, .r0, .r1); // a callee placed before, at 0
     const pending = try cg.emitCallPlaceholder();
-    try std.testing.expectEqual(TestCodeGen.CallKind.call, try cg.emitDirectCall(0));
+    try std.testing.expectEqual(.call, try cg.emitDirectCall(0));
     const later = cg.currentOffset();
     try cg.emitSub(.w32, .r0, .r0, .r1); // a callee placed after, at 12
     try cg.patchCall(pending, later);
@@ -1286,4 +1405,256 @@ test "a branch reaches exactly as far as A32 encodes, measured from PC+8" {
     try cg.patchJump(forward_loc, forward_loc + 8 + ((1 << 25) - 4));
     try std.testing.expectEqual(TestEmit.encodeBranch(.al, false, -((1 << 25) - 8)), std.mem.readInt(u32, cg.emit.buf.items[back_loc..][0..4], .little));
     try std.testing.expectEqual(TestEmit.encodeBranch(.al, false, (1 << 25) + 4), std.mem.readInt(u32, cg.emit.buf.items[forward_loc..][0..4], .little));
+}
+
+/// Where the call at `loc` in `code` ends up, for tests: through the veneer
+/// its BL branches to, or by its own MOVW/MOVT/ADD/BLX sequence.
+pub fn callTarget(code: []const u8, loc: usize) usize {
+    const word = struct {
+        fn at(bytes: []const u8, offset: usize) u32 {
+            return std.mem.readInt(u32, bytes[offset..][0..4], .little);
+        }
+    }.at;
+    const branch = word(code, loc);
+    const at = if (branch >> 24 == 0xEB) blk: {
+        const words: i24 = @bitCast(@as(u24, @truncate(branch)));
+        const target: usize = @intCast(@as(i64, @intCast(loc)) + 8 + @as(i64, words) * 4);
+        const veneer = target + 12 <= code.len and word(code, target + 8) == 0xE08FF00C; // ADD pc, pc, ip
+        if (!veneer) return target;
+        break :blk target;
+    } else loc;
+    const movw = word(code, at);
+    const movt = word(code, at + 4);
+    const low = ((movw >> 4) & 0xF000) | (movw & 0xFFF);
+    const high = ((movt >> 4) & 0xF000) | (movt & 0xFFF);
+    const distance: i32 = @bitCast((high << 16) | low);
+    return @intCast(@as(i64, @intCast(at)) + 16 + distance);
+}
+
+fn testPad(cg: *TestCodeGen, bytes: usize) Allocator.Error!void {
+    try cg.emit.buf.appendNTimes(cg.allocator, 0, bytes);
+}
+
+/// The veneer at `veneer`, jumping to `target`.
+fn expectVeneer(cg: *TestCodeGen, veneer: usize, target: usize) (Allocator.Error || error{TestExpectedEqual})!void {
+    const distance: u32 = @bitCast(@as(i32, @intCast(@as(i64, @intCast(target)) - @as(i64, @intCast(veneer + 16)))));
+    var want = TestEmit.init(std.testing.allocator);
+    defer want.deinit();
+    try want.movw(.ip, @truncate(distance));
+    try want.movt(.ip, @truncate(distance >> 16));
+    try want.addRegRegReg(.r15, .r15, .ip);
+    try std.testing.expectEqualSlices(u8, want.buf.items, cg.getCode()[veneer..][0..TestCodeGen.pcrel_veneer_bytes]);
+}
+
+fn expectInst(cg: *TestCodeGen, loc: usize, inst: u32) error{TestExpectedEqual}!void {
+    try std.testing.expectEqual(inst, std.mem.readInt(u32, cg.getCode()[loc..][0..4], .little));
+}
+
+fn testBl(from: usize, to: usize) u32 {
+    return TestEmit.encodeBranch(.al, true, @intCast(@as(i64, @intCast(to)) - @as(i64, @intCast(from))));
+}
+
+test "a call to a far procedure placed later goes through a veneer, forward and backward" {
+    for ([_]usize{ 4096, 0 }) |target| {
+        var cg = TestCodeGen.init(std.testing.allocator);
+        defer cg.deinit();
+        cg.branches.reach_limit = 1024;
+        try testPad(&cg, 2048);
+        const call = try cg.emitCallPlaceholder();
+        try testPad(&cg, 4096);
+        const island = cg.currentOffset();
+        try cg.patchCall(call, target);
+
+        const veneer = island + 4;
+        try expectInst(&cg, island, TestEmit.encodeBranch(.al, false, 4 + TestCodeGen.pcrel_veneer_bytes));
+        try expectInst(&cg, call, testBl(call, veneer));
+        try expectVeneer(&cg, veneer, target);
+        try std.testing.expectEqual(target, callTarget(cg.getCode(), call));
+    }
+}
+
+test "a call to a far placed procedure is an address sequence and BLX, patched in place" {
+    var cg = TestCodeGen.init(std.testing.allocator);
+    defer cg.deinit();
+    cg.branches.reach_limit = 1024;
+    try testPad(&cg, 16);
+    const near = cg.currentOffset();
+    try std.testing.expectEqual(.call, try cg.emitDirectCall(0));
+    try expectInst(&cg, near, testBl(near, 0));
+    try testPad(&cg, 4096);
+    const far = cg.currentOffset();
+    try std.testing.expectEqual(.inline_call, try cg.emitDirectCall(0));
+    try std.testing.expectEqual(far + 16, cg.currentOffset());
+    try expectInst(&cg, far + 8, 0xE08FC00C); // ADD ip, pc, ip
+    try expectInst(&cg, far + 12, 0xE12FFF3C); // BLX ip
+    try std.testing.expectEqual(0, callTarget(cg.getCode(), far));
+
+    cg.patchDirectCall(near, 8);
+    cg.patchDirectCall(far, 8);
+    try std.testing.expectEqual(8, callTarget(cg.getCode(), near));
+    try std.testing.expectEqual(8, callTarget(cg.getCode(), far));
+}
+
+test "at full reach a call is direct up to the farthest BL that reaches both ways" {
+    var cg = TestCodeGen.init(std.testing.allocator);
+    defer cg.deinit();
+    const farthest = (32 << 20) - 8;
+    const first = try cg.emitCallPlaceholder();
+    const second = try cg.emitCallPlaceholder();
+    try testPad(&cg, farthest - 8);
+    const last = try cg.emitCallPlaceholder();
+    const end = cg.currentOffset();
+    try cg.patchCall(first, farthest);
+    try cg.patchCall(last, 0);
+    try std.testing.expectEqual(end, cg.currentOffset());
+    try expectInst(&cg, first, testBl(first, farthest));
+    try expectInst(&cg, last, testBl(last, 0));
+    // One word more takes a veneer, which still reaches.
+    try cg.patchCall(second, second + farthest + 4);
+    try std.testing.expectEqual(end + 4 + TestCodeGen.pcrel_veneer_bytes, cg.currentOffset());
+    try std.testing.expectEqual(second + farthest + 4, callTarget(cg.getCode(), second));
+}
+
+test "an aging open call gets a veneer in an island and keeps a near target direct" {
+    var cg = TestCodeGen.init(std.testing.allocator);
+    defer cg.deinit();
+    cg.branches.reach_limit = 8192;
+    const call = try cg.emitCallPlaceholder();
+    try testPad(&cg, 4096);
+    try cg.maybeEmitBranchIsland();
+    try std.testing.expectEqual(4100, cg.currentOffset());
+    try testPad(&cg, 3500);
+    const island = cg.currentOffset();
+    try cg.maybeEmitBranchIsland();
+    try expectInst(&cg, island, TestEmit.encodeBranch(.al, false, 4 + TestCodeGen.pcrel_veneer_bytes));
+    try std.testing.expectEqual(island + 4, cg.callVeneer(call).?);
+
+    try cg.patchCall(call, island);
+    try expectInst(&cg, call, testBl(call, island));
+    // Out of reach of the call itself, the target is reached by the veneer
+    // already placed.
+    try testPad(&cg, 8192);
+    const end = cg.currentOffset();
+    try cg.patchCall(call, end);
+    try std.testing.expectEqual(end, cg.currentOffset());
+    try expectInst(&cg, call, testBl(call, island + 4));
+    try expectVeneer(&cg, island + 4, end);
+}
+
+test "a prologue moves a veneer and its target but not the call before the body" {
+    var cg = TestCodeGen.init(std.testing.allocator);
+    defer cg.deinit();
+    cg.branches.reach_limit = 1024;
+    const call = try cg.emitCallPlaceholder();
+    try testPad(&cg, 2044);
+    const body_start = cg.currentOffset();
+    try testPad(&cg, 64);
+    const target = cg.currentOffset();
+    try cg.patchCall(call, target);
+    const body_end = cg.currentOffset();
+    try cg.emit.buf.insertSlice(std.testing.allocator, body_start, &@as([16]u8, @splat(0)));
+    try cg.shiftBranchSites(body_start, body_end, 16);
+    try expectInst(&cg, call, testBl(call, target + 4 + 16));
+    try expectVeneer(&cg, target + 4 + 16, target + 16);
+}
+
+/// `call` branches to a stub at `stub` that forms the symbol's address from
+/// its relocations, and has no relocation of its own.
+fn expectExternStub(cg: *TestCodeGen, call: usize, stub: usize, symbol: SymbolTable.Id) (Allocator.Error || error{TestExpectedEqual})!void {
+    try expectInst(cg, call, testBl(call, stub));
+    // The immediates are the relocations' addends, -16 and -12.
+    try expectInst(cg, stub, TestEmit.encodeMovwMovt(false, .ip, 0xFFF0));
+    try expectInst(cg, stub + 4, TestEmit.encodeMovwMovt(true, .ip, 0xFFF4));
+    try expectInst(cg, stub + 8, 0xE08FF00C); // ADD pc, pc, ip
+    try std.testing.expectEqualDeep(&[_]Relocation{
+        .retired,
+        .{ .linked_data = .{ .offset = stub, .symbol = symbol, .kind = .arm32_movw_prel } },
+        .{ .linked_data = .{ .offset = stub + 4, .symbol = symbol, .kind = .arm32_movt_prel } },
+    }, cg.relocations.items);
+}
+
+test "calls to linked symbols get stubs once they age or the image outgrows the reach" {
+    for ([_]bool{ false, true }) |aged| {
+        var cg = TestCodeGen.init(std.testing.allocator);
+        defer cg.deinit();
+        cg.branches.reach_limit = 8192;
+        const symbol = try cg.symbols.intern(std.testing.allocator, "roc_far_target", .shared);
+        try cg.emitExternCall(symbol);
+        try testPad(&cg, if (aged) 7500 else 8192);
+        const island = cg.currentOffset();
+        if (aged) try cg.maybeEmitBranchIsland() else try cg.finishImage();
+        try expectInst(&cg, island, TestEmit.encodeBranch(.al, false, 4 + TestCodeGen.extern_stub_bytes));
+        try expectExternStub(&cg, 0, island + 4, symbol);
+
+        // Bound far beyond a BL's reach, and to a Thumb function, whose
+        // address keeps bit 0 for the ADD to switch on.
+        const target = (100 << 20) + 1;
+        const end = cg.currentOffset();
+        for ([_]relocation_mod.DataRelocationKind{ .arm32_movw_prel, .arm32_movt_prel }, 0..) |kind, half| {
+            const reloc = [_]relocation_mod.Relocation{.{ .linked_data = .{ .offset = island + 4 + half * 4, .name = "roc_far_target", .kind = kind } }};
+            try relocation_mod.applyWithTarget(cg.emit.buf.items[0..end], 0, &reloc, target);
+        }
+        try std.testing.expectEqual(target, callTarget(cg.getCode(), 0));
+    }
+}
+
+test "a call to a linked symbol stays direct in an image within reach" {
+    var cg = TestCodeGen.init(std.testing.allocator);
+    defer cg.deinit();
+    cg.branches.reach_limit = 1024;
+    try cg.emitExternCall(try cg.symbols.intern(std.testing.allocator, "roc_near_target", .shared));
+    try testPad(&cg, 256);
+    const end = cg.currentOffset();
+    try cg.finishImage();
+    try std.testing.expectEqual(end, cg.currentOffset());
+    try std.testing.expectEqual(1, cg.relocations.items.len);
+    try expectInst(&cg, 0, testBl(0, 0));
+}
+
+test "a call still direct in a finished image reaches the jump stubs placed after it" {
+    // The longest image whose first call is still direct: checked at every
+    // 4 KiB, with as much code after the last check as may follow one.
+    var cg = TestCodeGen.init(std.testing.allocator);
+    defer cg.deinit();
+    try cg.emitExternCall(try cg.symbols.intern(std.testing.allocator, "roc_host", .shared));
+    const step = 4096;
+    while (cg.branches.open_unveneered == 1) {
+        try testPad(&cg, step);
+        try cg.maybeEmitBranchIsland();
+    }
+    const last_check = cg.currentOffset() - 4 - TestCodeGen.extern_stub_bytes - step;
+    const longest = last_check + TestCodeGen.direct_branch_reach_bytes / 8;
+    try std.testing.expect(longest < TestCodeGen.direct_branch_reach_bytes);
+
+    // Far more functions than the compiler has, at 16 bytes a stub.
+    const farthest_stub = longest + 16 * 10_000;
+    var call: [4]u8 = undefined;
+    std.mem.writeInt(u32, &call, testBl(0, 0), .little);
+    const reloc = [_]relocation_mod.Relocation{.{ .linked_function = .{ .offset = 0, .name = "roc_host", .kind = .arm32_call } }};
+    try relocation_mod.applyWithTarget(&call, 0, &reloc, std.mem.alignForward(usize, farthest_stub, 16));
+}
+
+test "an excerpt's call and veneer reservation import as they were produced" {
+    var cg = TestCodeGen.init(std.testing.allocator);
+    defer cg.deinit();
+    cg.branches.reach_limit = 8192;
+    const call = try cg.emitCallPlaceholder();
+    try cg.prepareForAppend(64);
+    try std.testing.expectEqual(null, cg.callVeneer(call));
+    try cg.prepareForAppend(16384);
+    const veneer = cg.callVeneer(call).?;
+    try testPad(&cg, 16384);
+    const target = cg.currentOffset();
+    try cg.patchCall(call, target);
+    try std.testing.expectEqual(target, callTarget(cg.getCode(), call));
+
+    var imported = TestCodeGen.init(std.testing.allocator);
+    defer imported.deinit();
+    imported.branches.reach_limit = 8192;
+    try imported.emit.buf.appendSlice(std.testing.allocator, cg.getCode());
+    try imported.registerAssembledCallVeneer(call, veneer);
+    TestCodeGen.resetCall(imported.emit.buf.items, call);
+    TestCodeGen.patchVeneer(imported.emit.buf.items, veneer, veneer);
+    try imported.patchCall(call, target);
+    try std.testing.expectEqualSlices(u8, cg.getCode(), imported.getCode());
 }

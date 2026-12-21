@@ -2628,8 +2628,6 @@ pub fn devEvalSharedBoolRootModulesWithOptions(allocator: Allocator, modules: []
         var executable = if (artifacts != null) splice.link(&codegen) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.MappingFailed => return error.MmapFailed,
-            // Only arm32 reports it (design.md "arm32 Limits").
-            error.CodeTooLarge => return error.CodeTooLarge,
             error.UnresolvedSymbol => zeroArgRootInvariant("admitted native test code names an unavailable symbol"),
             error.InvalidRelocation => zeroArgRootInvariant("admitted native test code has an invalid relocation"),
         } else try ExecutableMemory.initWithEntryOffsetAndUnwindInfo(

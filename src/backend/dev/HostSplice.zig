@@ -21,8 +21,6 @@ const StaticDataExport = @import("StaticDataExport.zig").StaticDataExport;
 const StaticDataImage = @import("StaticDataImage.zig").StaticDataImage;
 const relocation_mod = @import("Relocation.zig");
 const ExecutableMemory = @import("ExecutableMemory.zig").ExecutableMemory;
-const arm32 = @import("arm32/mod.zig");
-const Isa = @import("isa.zig").Isa;
 const host_isa = @import("isa.zig").host;
 
 const Allocator = std.mem.Allocator;
@@ -37,9 +35,6 @@ pub const LinkError = Allocator.Error || error{
     InvalidRelocation,
     /// The executable mapping could not be made.
     MappingFailed,
-    /// The code is larger than its calls to the stubs after it reach. Only
-    /// an arm32 host returns it (design.md "arm32 Limits").
-    CodeTooLarge,
 };
 
 const stub_size = 16;
@@ -291,7 +286,10 @@ pub const HostSplice = struct {
             }
         };
 
-        const stubs_start = try placeStubs(host_isa, code.len, stub_targets.count());
+        // A call still direct in finished code reaches past the code's end by
+        // more than a stub for each function of the compiler takes: the
+        // branch-site bookkeeping leaves that room (`BranchIslands`).
+        const stubs_start = std.mem.alignForward(usize, code.len, stub_size);
         const data_start = std.mem.alignForward(usize, stubs_start + stub_targets.count() * stub_size, 16);
         var total = data_start;
         for (self.data.items) |item| {
@@ -353,22 +351,6 @@ pub const HostSplice = struct {
         return executable;
     }
 };
-
-/// The offset of the first of `stub_count` stubs placed after `code_len`
-/// bytes of code. An arm32 call reaches a stub only by `bl`, -32 MiB to
-/// +32 MiB - 4 from its own address + 8, and no linker adds a range thunk
-/// between them. Any code word may call any stub, so the farthest stub
-/// must be in reach of a `bl` at the first code byte; otherwise the code is
-/// too large, which is refused before any call is patched.
-fn placeStubs(comptime isa: ?Isa, code_len: usize, stub_count: usize) error{CodeTooLarge}!usize {
-    const stubs_start = std.mem.alignForward(usize, code_len, stub_size);
-    if (stub_count == 0) return stubs_start;
-    if (isa) |known| switch (known) {
-        .arm32 => if (!arm32.LinuxCodeGen.branchReaches(0, stubs_start + (stub_count - 1) * stub_size)) return error.CodeTooLarge,
-        .x86_64, .aarch64 => {},
-    };
-    return stubs_start;
-}
 
 fn containsName(names: []const []const u8, name: []const u8) bool {
     for (names) |candidate| if (std.mem.eql(u8, candidate, name)) return true;
@@ -544,33 +526,6 @@ test "a stub jumps to its target" {
     try executable.finishWrite();
     const stub: *const fn () callconv(.c) u64 = @ptrCast(@alignCast(executable.codePtr()));
     try std.testing.expectEqual(@as(u64, 42), stub());
-}
-
-test "arm32 stubs out of reach of a bl at the first code byte are CodeTooLarge" {
-    // A `bl` at the first code byte, as the encoder writes it before a
-    // relocation points it at a stub.
-    var emit = arm32.LinuxEmit.init(std.testing.allocator);
-    defer emit.deinit();
-    try emit.bl(0);
-    const call = [_]relocation_mod.Relocation{.{ .linked_function = .{ .offset = 0, .name = "stub", .kind = .arm32_call } }};
-    var code: [4]u8 = undefined;
-
-    // Code at the limit with one stub: the stub, at 32 MiB, is in reach.
-    const first = try placeStubs(.arm32, arm32.code_limit, 1);
-    @memcpy(&code, emit.buf.items);
-    try relocation_mod.applyWithTarget(&code, 0, &call, first);
-
-    // A second stub, 16 bytes further, is not.
-    try std.testing.expectError(error.CodeTooLarge, placeStubs(.arm32, arm32.code_limit, 2));
-    const second = first + stub_size;
-    @memcpy(&code, emit.buf.items);
-    try std.testing.expectError(error.BranchOutOfRange, relocation_mod.applyWithTarget(&code, 0, &call, second));
-
-    // Other hosts' calls reach that far.
-    try std.testing.expectEqual(first, try placeStubs(.x86_64, arm32.code_limit, 2));
-
-    // Code that calls no compiler function has no stub to reach.
-    try std.testing.expectEqual(std.mem.alignForward(usize, arm32.code_limit + 64, stub_size), try placeStubs(.arm32, arm32.code_limit + 64, 0));
 }
 
 test "compiler symbols keep precedence over image definitions" {

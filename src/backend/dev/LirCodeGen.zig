@@ -2012,9 +2012,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             self.shiftPendingMessageAddrs(body_start, body_end, prologue_size);
             self.shiftPendingRcRefs(body_start, body_end, prologue_size);
             switch (isa) {
-                .aarch64 => try self.codegen.shiftBranchSites(body_start, body_end, prologue_size),
-                // No branch sites are recorded: B and BL need no islands.
-                .arm32, .x86_64 => {},
+                .arm32, .aarch64 => try self.codegen.shiftBranchSites(body_start, body_end, prologue_size),
+                .x86_64 => {},
             }
             try self.repatchInternalCalls(body_start, body_end, prologue_size, body_start);
             self.repatchInternalAddrPatches(body_start, body_end, prologue_size, body_start);
@@ -14947,9 +14946,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// Emit a call instruction to a specific code offset.
         /// Records the call position so it can be re-patched if the surrounding
         /// code is shifted by deferred-prologue proc compilation.
-        fn emitCallToOffset(self: *Self, ref_target: CodeRefTarget, target_offset: usize) GenerateError!void {
+        fn emitCallToOffset(self: *Self, ref_target: CodeRefTarget, target_offset: usize) Allocator.Error!void {
             const current = self.codegen.currentOffset();
-            try checkCallReaches(current, target_offset);
 
             // Record this call so we can re-patch it after body shifts
             try self.internal_call_patches.append(self.allocator, .{
@@ -14957,11 +14955,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .target_offset = target_offset,
             });
             const form: CodeRefForm = switch (isa) {
-                .arm32 => switch (try self.codegen.emitDirectCall(target_offset)) {
-                    .call => .call,
-                    .inline_call => unreachable, // arm32 direct calls are always a BL
-                },
-                .aarch64 => switch (try self.codegen.emitDirectCall(target_offset)) {
+                .arm32, .aarch64 => switch (try self.codegen.emitDirectCall(target_offset)) {
                     .call => .call,
                     .inline_call => .inline_call,
                 },
@@ -14991,7 +14985,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             body_end: usize,
             prologue_size: usize,
             current_entry_start: usize,
-        ) GenerateError!void {
+        ) Allocator.Error!void {
             const buf = self.codegen.emit.buf.items;
             // Logged references move with the body they were emitted in.
             for (self.code_refs.items[firstEntryAtOrAfter(@TypeOf(self.code_refs.items[0]), self.code_refs.items, "site", body_start)..]) |*ref| {
@@ -15020,7 +15014,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
                     // For targets outside the shifted body, or the current body's entry point,
                     // re-patch because only the call site moved.
-                    try checkCallReaches(patch.call_offset, patch.target_offset);
                     switch (isa) {
                         .arm32, .aarch64 => {
                             self.codegen.patchDirectCall(patch.call_offset, patch.target_offset);
@@ -15323,17 +15316,14 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
             while (self.rc_helper_worklist.pop()) |helper| {
                 switch (isa) {
-                    .aarch64 => try self.emitBranchIslandIfNeeded(),
-                    // arm32's B and BL reach 32 MiB either way, so it needs
-                    // no branch islands.
-                    .arm32, .x86_64 => {},
+                    .arm32, .aarch64 => try self.emitBranchIslandIfNeeded(),
+                    .x86_64 => {},
                 }
                 _ = try self.compileSingleRcHelper(helper);
             }
 
             for (self.pending_rc_calls.items) |ref| {
                 const offset = self.compiled_rc_helpers.get(ref.target_key) orelse base.invariant("LIR/codegen invariant violated: pending RC call targets uncompiled helper {d}", .{ref.target_key});
-                try checkCallReaches(ref.instr_offset, offset);
                 try self.patchCallTarget(ref.instr_offset, offset);
                 try self.internal_call_patches.append(self.allocator, .{ .call_offset = ref.instr_offset, .target_offset = offset });
                 try self.code_refs.append(self.allocator, .{ .site = ref.instr_offset, .form = .call, .target = .{ .rc_helper = ref.target_key } });
@@ -16171,9 +16161,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.shiftNestedCompiledRcHelperOffsets(body_start, body_end, prologue_size, cache_key);
             self.shiftPendingRcRefs(body_start, body_end, prologue_size);
             switch (isa) {
-                .aarch64 => try self.codegen.shiftBranchSites(body_start, body_end, prologue_size),
-                // No branch sites are recorded: B and BL need no islands.
-                .arm32, .x86_64 => {},
+                .arm32, .aarch64 => try self.codegen.shiftBranchSites(body_start, body_end, prologue_size),
+                .x86_64 => {},
             }
             try self.repatchInternalCalls(body_start, body_end, prologue_size, body_start);
             self.repatchInternalAddrPatches(body_start, body_end, prologue_size, body_start);
@@ -16616,6 +16605,13 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
 
             for (0..elems.len) |i| {
+                switch (isa) {
+                    // A list literal is one statement, however long, and its
+                    // code can be larger than the room arm32 leaves between
+                    // island checks.
+                    .arm32 => try self.emitBranchIslandIfNeeded(),
+                    .aarch64, .x86_64 => {},
+                }
                 const elem_id = GuardedList.at(elems, i);
                 const elem_loc = self.requireExactValueLocationToLayout(
                     try self.emitValueLocal(elem_id),
@@ -17331,8 +17327,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             // arguments, and LR is the address scratch of an access
             // whose offset does not fit. The block move below borrows r0,
             // so it saves r0 first.
-            try self.tail_exit_patches.append(self.allocator, self.codegen.currentOffset());
-            try self.codegen.emit.bl(0);
+            try self.tail_exit_patches.append(self.allocator, try self.codegen.emitCallPlaceholder());
             if (own_pop == 0 and callee_pop == 0) {
                 var builder = CodeGen.DeferredFrameBuilder.init();
                 builder.setMarks(&self.frame_marks, self.allocator);
@@ -22898,11 +22893,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             return value_loc;
         }
 
-        pub fn patchPendingCalls(self: *Self) GenerateError!void {
+        pub fn patchPendingCalls(self: *Self) Allocator.Error!void {
             for (self.pending_calls.items) |pending| {
                 const proc = self.proc_registry.get(@backingInt(pending.target_proc)) orelse base.invariant("LIR/codegen invariant violated: pending call targets uncompiled proc {d}", .{@backingInt(pending.target_proc)});
                 const code_start = proc.code_start.get() orelse base.invariant("LIR/codegen invariant violated: pending call target proc {d} was never emitted", .{@backingInt(pending.target_proc)});
-                try checkCallReaches(pending.call_site, code_start);
                 try self.patchCallTarget(pending.call_site, code_start);
                 try self.code_refs.append(self.allocator, .{ .site = pending.call_site, .form = .call, .target = .{ .proc = pending.target_proc } });
             }
@@ -22922,14 +22916,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// the shared tail exit: a jump on aarch64, and on x86_64 and arm32 a
         /// call to the shared callee-saved restore, which returns to the call
         /// site.
-        fn patchTailExits(self: *Self, first_patch: usize, prologue_size: usize, tail_exit: usize) GenerateError!void {
+        fn patchTailExits(self: *Self, first_patch: usize, prologue_size: usize, tail_exit: usize) Allocator.Error!void {
             for (self.tail_exit_patches.items[first_patch..]) |body_site| {
                 const site = body_site + prologue_size;
                 switch (isa) {
-                    .arm32 => {
-                        try checkCallReaches(site, tail_exit);
-                        try self.codegen.patchCall(site, tail_exit);
-                    },
+                    .arm32 => try self.codegen.patchCall(site, tail_exit),
                     .aarch64 => try self.codegen.patchJump(site, tail_exit),
                     .x86_64 => {
                         const rel: i32 = @intCast(@as(i64, @intCast(tail_exit)) - @as(i64, @intCast(site + 5)));
@@ -22940,22 +22931,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             self.tail_exit_patches.shrinkRetainingCapacity(first_patch);
         }
 
-        /// Return `error.CodeTooLarge` when a BL at `call_site` would not
-        /// reach `target_offset`. A program can be that large only on arm32:
-        /// aarch64 adds veneers, and x86_64's CALL reaches 2 GiB.
-        fn checkCallReaches(call_site: usize, target_offset: usize) GenerateError!void {
-            switch (isa) {
-                .arm32 => if (!CodeGen.branchReaches(call_site, target_offset)) return error.CodeTooLarge,
-                .aarch64, .x86_64 => {},
-            }
-        }
-
-        /// Point the call at `call_site` to `target_offset`. On arm32 the
-        /// caller has checked that it reaches.
+        /// Point the call at `call_site` to `target_offset`.
         fn patchCallTarget(self: *Self, call_site: usize, target_offset: usize) Allocator.Error!void {
             switch (isa) {
-                .arm32 => try self.codegen.patchCall(call_site, target_offset),
-                .aarch64 => {
+                .arm32, .aarch64 => {
                     // A far target gets a veneer appended at the emission point.
                     const island_start = self.codegen.currentOffset();
                     try self.codegen.patchCall(call_site, target_offset);
@@ -23124,12 +23103,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     base.invariant("Dev/codegen invariant violated: external proc {d} had no object-cache entry spliced before compilation", .{i});
                 }
                 switch (isa) {
-                    .aarch64 => {
+                    .arm32, .aarch64 => {
                         try self.emitBranchIslandIfNeeded();
                         try self.codegen.compactBranchSites();
                     },
-                    // B and BL need no islands.
-                    .arm32, .x86_64 => {},
+                    .x86_64 => {},
                 }
                 try self.compileProcSpec(@fromBackingInt(@intCast(i)), proc);
             }
@@ -23501,9 +23479,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 self.shiftPendingMessageAddrs(body_start, body_end, prologue_size);
                 self.shiftPendingRcRefs(body_start, body_end, prologue_size);
                 switch (isa) {
-                    .aarch64 => try self.codegen.shiftBranchSites(body_start, body_end, prologue_size),
-                    // No branch sites are recorded: B and BL need no islands.
-                    .arm32, .x86_64 => {},
+                    .arm32, .aarch64 => try self.codegen.shiftBranchSites(body_start, body_end, prologue_size),
+                    .x86_64 => {},
                 }
 
                 // Re-patch internal calls/addr whose targets are outside the shifted body
@@ -25304,9 +25281,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         histogram_offset = offset;
                     }
                     switch (isa) {
-                        .aarch64 => try self.emitBranchIslandIfNeeded(),
-                        // B and BL need no islands.
-                        .arm32, .x86_64 => {},
+                        .arm32, .aarch64 => try self.emitBranchIslandIfNeeded(),
+                        .x86_64 => {},
                     }
                     const stmt_key = @backingInt(stmt_id);
                     if (self.stmt_locations.get(stmt_key)) |stmt_location| {
@@ -26849,6 +26825,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn placeMessagePool(self: *Self) Allocator.Error!void {
             const pool_len: u32 = @intCast(self.message_pool.items.len);
             if (self.message_pool_placed_len < pool_len) {
+                switch (isa) {
+                    // A few MiB of messages would carry an open call out of
+                    // arm32's reach.
+                    .arm32 => try self.reserveBranchReach(pool_len - self.message_pool_placed_len),
+                    .aarch64, .x86_64 => {},
+                }
                 const code_start = self.codegen.currentOffset();
                 try self.message_pool_runs.append(self.allocator, .{ .pool_from = self.message_pool_placed_len, .code_start = code_start });
                 try self.codegen.emit.buf.appendSlice(self.allocator, self.message_pool.items[self.message_pool_placed_len..]);
@@ -26941,20 +26923,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         }
 
         /// What generating code can fail with. On arm32 also
-        /// `error.CodeTooLarge`: a jump inside a procedure
-        /// (`CodeGen.patchJump`) or a call (`checkCallReaches`) does not
-        /// reach its target, so the code is larger than arm32's branches
-        /// reach.
+        /// `error.CodeTooLarge`: a jump does not reach its target inside the
+        /// same procedure (`CodeGen.patchJump`).
         pub const GenerateError = switch (isa) {
-            .arm32 => Allocator.Error || error{CodeTooLarge},
-            .aarch64, .x86_64 => Allocator.Error,
-        };
-
-        /// What generating an entrypoint wrapper can fail with. A wrapper
-        /// calls a procedure already placed before it, and on arm32 that
-        /// call reaches only 32 MiB, so it returns `error.CodeTooLarge`
-        /// when the call would not reach.
-        pub const EntrypointError = switch (isa) {
             .arm32 => Allocator.Error || error{CodeTooLarge},
             .aarch64, .x86_64 => Allocator.Error,
         };
@@ -26974,7 +26945,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             entry_proc: lir.LIR.LirProcSpecId,
             arg_layouts: []const layout.Idx,
             ret_layout: layout.Idx,
-        ) EntrypointError!ExportedSymbol {
+        ) GenerateError!ExportedSymbol {
             // A wrapper is an independent function. Register reservations from
             // its enclosing emitter cannot cross this procedure boundary.
             const saved_free_general = self.codegen.free_general;
@@ -26990,6 +26961,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             self.codegen.callee_saved_available = CodeGen.CALLEE_SAVED_GENERAL_MASK;
 
             self.assertImageOpen();
+            switch (isa) {
+                // Every root of a test run gets a wrapper, and together they
+                // can fill the room arm32 leaves between island checks.
+                .arm32 => try self.emitBranchIslandIfNeeded(),
+                .aarch64, .x86_64 => {},
+            }
             const func_start = self.codegen.currentOffset();
             var prologue_size: u32 = 0;
             var stack_alloc: u32 = 0;
@@ -27073,6 +27050,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     self.shiftPendingPatches(body_start, body_end, placed_prologue_size);
                     self.shiftPendingMessageAddrs(body_start, body_end, placed_prologue_size);
                     self.shiftPendingRcRefs(body_start, body_end, placed_prologue_size);
+                    try self.codegen.shiftBranchSites(body_start, body_end, placed_prologue_size);
                     try self.repatchInternalCalls(body_start, body_end, placed_prologue_size, body_start);
                     self.repatchInternalAddrPatches(body_start, body_end, placed_prologue_size, body_start);
 
@@ -27380,7 +27358,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             compiled: CompiledProc,
             arg_infos: []const ArgInfo,
             ret_layout: layout.Idx,
-        ) EntrypointError!ValueLocation {
+        ) GenerateError!ValueLocation {
             const needs_ret_ptr = self.needsInternalReturnByPointer(ret_layout);
             const ret_buffer_offset = if (needs_ret_ptr) blk: {
                 const runtime_ret_layout = self.runtimeRepresentationLayoutIdx(ret_layout);
@@ -27449,7 +27427,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             ret_layout: layout.Idx,
             sret_reg: GeneralReg,
             incoming_stack_copies: *std.ArrayList(EntryStackCopy),
-        ) EntrypointError!void {
+        ) GenerateError!void {
             const compiled = try self.compiledProcForId(entry_proc);
             if (compiled.code_start == .none) {
                 base.invariant(
@@ -27879,7 +27857,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             ret_layout: layout.Idx,
             ret_ptr_reg: GeneralReg,
             args_ptr_reg: GeneralReg,
-        ) EntrypointError!void {
+        ) GenerateError!void {
             const compiled = try self.compiledProcForId(entry_proc);
             if (compiled.code_start == .none) {
                 base.invariant(
@@ -27991,6 +27969,14 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.logBranchIsland(island_start);
         }
 
+        /// Emit a branch island when appending `byte_count` bytes, which hold
+        /// no island checks, would carry an open branch site out of reach.
+        fn reserveBranchReach(self: *Self, byte_count: usize) Allocator.Error!void {
+            const island_start = self.codegen.currentOffset();
+            try self.codegen.prepareForAppend(byte_count);
+            try self.logBranchIsland(island_start);
+        }
+
         pub fn codeRegions(self: *const Self) []const CodeRegion {
             return self.code_regions.items;
         }
@@ -28040,12 +28026,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         ) Allocator.Error!usize {
             self.assertImageOpen();
             switch (isa) {
-                .aarch64 => {
-                    const island_start = self.codegen.currentOffset();
-                    try self.codegen.prepareForAppend(bytes.len);
-                    try self.logBranchIsland(island_start);
-                },
-                .arm32, .x86_64 => {},
+                .arm32, .aarch64 => try self.reserveBranchReach(bytes.len),
+                .x86_64 => {},
             }
             const start = self.codegen.currentOffset();
             try self.codegen.emit.buf.appendSlice(self.allocator, bytes);
@@ -28150,8 +28132,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 owned.target = .{ .rc_helper = self.symbolName(symbol) };
             }
             switch (isa) {
-                .arm32 => if (reference.veneer != null) base.invariant("LIR/codegen invariant violated: arm32 code has no veneers", .{}),
-                .aarch64 => {
+                .arm32, .aarch64 => {
                     if (reference.form == .call) {
                         try self.codegen.registerAssembledCallVeneer(reference.site, if (reference.veneer) |veneer| @as(usize, veneer) else null);
                     }
@@ -28190,16 +28171,15 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// Producer-authored placement metadata; never decode it from bytes.
         pub fn codeRefVeneer(self: *const Self, site: usize) ?usize {
             switch (isa) {
-                .aarch64 => return self.codegen.callVeneer(site),
-                .arm32, .x86_64 => {},
+                .arm32, .aarch64 => return self.codegen.callVeneer(site),
+                .x86_64 => {},
             }
             return null;
         }
 
         pub fn registerAssembledRefVeneer(self: *Self, site: usize, veneer: ?usize) Allocator.Error!void {
             switch (isa) {
-                .arm32 => if (veneer != null) base.invariant("LIR/codegen invariant violated: arm32 code has no veneers", .{}),
-                .aarch64 => {
+                .arm32, .aarch64 => {
                     try self.codegen.registerAssembledCallVeneer(site, veneer);
                 },
                 .x86_64 => {},
@@ -28284,8 +28264,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         pub fn patchAssembledRef(self: *Self, site: usize, form: CodeRefForm, ref_target: CodeRefTarget, target_offset: usize) Allocator.Error!void {
             switch (form) {
                 .call => switch (isa) {
-                    .arm32 => try self.patchCallTarget(site, target_offset),
-                    .aarch64 => {
+                    .arm32, .aarch64 => {
                         try self.codegen.registerAssembledCallSite(site);
                         try self.patchCallTarget(site, target_offset);
                     },
@@ -28294,29 +28273,29 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     },
                 },
                 .inline_call => switch (isa) {
-                    .aarch64 => self.codegen.patchDirectCall(site, target_offset),
-                    .arm32, .x86_64 => base.invariant("LIR/codegen invariant violated: inline-call references exist only in aarch64 code", .{}),
+                    .arm32, .aarch64 => self.codegen.patchDirectCall(site, target_offset),
+                    .x86_64 => base.invariant("LIR/codegen invariant violated: x86_64 code has no inline-call references", .{}),
                 },
                 .addr => self.patchInternalCodeAddress(site, target_offset),
             }
             try self.code_refs.append(self.allocator, .{ .site = site, .form = form, .target = ref_target });
         }
 
-        /// Record a relocation carried by an assembled region. On AArch64 a
-        /// linked-function relocation at a BL is also an extern call site,
-        /// so a far image can redirect it to a stub.
+        /// Record a relocation carried by an assembled region. On AArch64
+        /// and arm32 a linked-function relocation at a BL is also an extern
+        /// call site, so a far image can redirect it to a stub.
         pub fn appendAssembledRelocation(self: *Self, relocation: Relocation) Allocator.Error!void {
             const reloc_index: u32 = @intCast(self.codegen.relocations.items.len);
             try self.codegen.relocations.append(self.allocator, relocation);
             switch (isa) {
-                .aarch64 => {
+                .arm32, .aarch64 => {
                     if (relocation == .linked_function) {
                         const loc: usize = @intCast(relocation.linked_function.offset);
-                        std.debug.assert(relocation.linked_function.kind == .aarch64_call26);
+                        std.debug.assert(relocation.linked_function.kind == CodeGen.extern_call_relocation);
                         try self.codegen.registerAssembledExternCall(loc, reloc_index);
                     }
                 },
-                .arm32, .x86_64 => {},
+                .x86_64 => {},
             }
         }
 
@@ -28336,20 +28315,20 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         pub fn excerptRelocations(self: *Self, allocator: Allocator) Allocator.Error![]Relocation {
             const relocations = try allocator.dupe(Relocation, self.getRelocations());
             switch (isa) {
-                .aarch64 => {
+                .arm32, .aarch64 => {
                     for (self.codegen.branches.extern_stubs.items) |stub| {
                         const stub_start = relocations[stub.address_relocation].linked_data.offset;
                         if (self.excerptContainsExternStub(stub.call, stub_start)) continue;
                         relocations[stub.original_relocation] = .{ .linked_function = .{
                             .offset = @intCast(stub.call),
                             .symbol = stub.symbol,
-                            .kind = .aarch64_call26,
+                            .kind = CodeGen.extern_call_relocation,
                         } };
                         relocations[stub.address_relocation] = .retired;
                         relocations[stub.address_relocation + 1] = .retired;
                     }
                 },
-                .arm32, .x86_64 => {},
+                .x86_64 => {},
             }
             return relocations;
         }
@@ -28388,7 +28367,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .site = site + switch (form) {
                         .call => @as(usize, 1),
                         .addr => 3,
-                        .inline_call => unreachable, // only aarch64 direct calls record the inline-call form
+                        .inline_call => unreachable, // x86_64 direct calls never record the inline-call form
                     },
                     .target = target_offset,
                     .kind = .pc32,
@@ -28422,10 +28401,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .arm32 => {
                     switch (form) {
                         .call => CodeGen.resetCall(bytes, site),
-                        .addr => CodeGen.patchPcRelAddress(bytes, site, site),
-                        .inline_call => unreachable, // only aarch64 direct calls record the inline-call form
+                        .addr, .inline_call => CodeGen.patchPcRelAddress(bytes, site, site),
                     }
-                    if (veneer != null) base.invariant("LIR/codegen invariant violated: arm32 code has no veneers", .{});
+                    if (veneer) |offset| CodeGen.patchVeneer(bytes, offset, offset);
                 },
                 .aarch64 => {
                     const EmitT = aarch64.Emit(machine_abi);
@@ -28448,7 +28426,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     switch (form) {
                         .call => @memset(bytes[site + 1 ..][0..4], 0),
                         .addr => @memset(bytes[site + 3 ..][0..4], 0),
-                        .inline_call => unreachable, // only aarch64 direct calls record the inline-call form
+                        .inline_call => unreachable, // x86_64 direct calls never record the inline-call form
                     }
                 },
             }
@@ -28466,15 +28444,20 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         pub fn normalizeExcerptCode(self: *const Self, start: usize, bytes: []u8) void {
             switch (isa) {
-                .aarch64 => {
+                .arm32, .aarch64 => {
                     for (self.codegen.branches.extern_stubs.items) |stub| {
                         if (stub.call < start or stub.call >= start + bytes.len) continue;
                         const stub_start = self.codegen.relocations.items[stub.address_relocation].linked_data.offset;
                         if (stub_start >= start and stub_start + 12 <= start + bytes.len) continue;
-                        std.mem.writeInt(u32, bytes[stub.call - start ..][0..4], 0x94000000, .little);
+                        switch (isa) {
+                            // The BL holds its relocation's addend.
+                            .arm32 => CodeGen.resetCall(bytes, stub.call - start),
+                            .aarch64 => std.mem.writeInt(u32, bytes[stub.call - start ..][0..4], 0x94000000, .little),
+                            .x86_64 => comptime unreachable,
+                        }
                     }
                 },
-                .arm32, .x86_64 => {},
+                .x86_64 => {},
             }
         }
 
@@ -28485,12 +28468,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.resolveAssembledSymbolicRefs();
             try self.placeMessagePool();
             switch (isa) {
-                .aarch64 => {
+                .arm32, .aarch64 => {
                     const island_start = self.codegen.currentOffset();
                     try self.codegen.finishImage();
                     try self.logBranchIsland(island_start);
                 },
-                .arm32, .x86_64 => {},
+                .x86_64 => {},
             }
             self.image_finished = true;
         }
@@ -28783,12 +28766,11 @@ fn compileProcSpecsInOrder(cg: anytype, demand: []const lir.LIR.LirProcSpecId) @
         }
         std.debug.assert(!proc.external);
         switch (comptime @TypeOf(cg.*).code_abi.isa()) {
-            .aarch64 => {
+            .arm32, .aarch64 => {
                 try cg.emitBranchIslandIfNeeded();
                 try cg.codegen.compactBranchSites();
             },
-            // B and BL need no islands.
-            .arm32, .x86_64 => {},
+            .x86_64 => {},
         }
         try cg.compileProcSpec(proc_id, proc);
     }
@@ -29746,7 +29728,7 @@ test "the __aeabi functions arm32 code calls are the ones an arm32 host binds" {
 }
 
 const Arm32CodeGen = LirCodeGen(.arm32_aapcs_vfp);
-const Arm32TestError = Arm32CodeGen.EntrypointError || error{ TestExpectedEqual, TestUnexpectedResult };
+const Arm32TestError = Arm32CodeGen.GenerateError || error{ TestExpectedEqual, TestUnexpectedResult };
 
 /// Expect the code `run` emits through the arm32 driver to be exactly the
 /// instructions `build` emits.
@@ -35083,48 +35065,42 @@ fn arm32WrapperAfter(cg: *Arm32CodeGen, store: *LirStore, fill: usize) Allocator
     return proc;
 }
 
-test "an arm32 entrypoint wrapper whose call would not reach its procedure returns CodeTooLarge" {
+/// Check that each resolved call in `cg`'s finished code arrives at its
+/// target, and return how many do not branch there themselves.
+fn expectArm32CallsArrive(cg: *Arm32CodeGen) (Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!usize {
+    if (!cg.image_finished) try cg.finishImage();
+    const code = cg.getGeneratedCode();
+    var routed: usize = 0;
+    for (cg.codeRefs()) |ref| {
+        if (ref.form == .addr) continue;
+        const target = switch (ref.target) {
+            .proc => |id| cg.proc_registry.get(@backingInt(id)).?.code_start.get().?,
+            .rc_helper => |key| cg.compiledRcHelperOffset(key).?,
+            .offset => |offset| offset,
+            .message => unreachable, // no call targets a message
+        };
+        try std.testing.expectEqual(target, arm32.callTarget(code, ref.site));
+        const distance = if (target > ref.site) target - ref.site else ref.site - target;
+        if (distance >= cg.codegen.branches.reach_limit) routed += 1;
+    }
+    return routed;
+}
+
+test "an arm32 entrypoint wrapper calls its procedure at any distance" {
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
     defer store.deinit();
     var layout_store = try layout.Store.init(allocator, .u32);
     defer layout_store.deinit();
-
-    // Where the wrapper's BL sits in its body, before the prologue moves
-    // the body forward.
-    const bl_in_body = bl: {
+    // The second is where the call is direct before the prologue moves it
+    // and still reaches after.
+    for ([_]usize{ 64, 7900, 8192, 16384 }) |fill| {
         var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
         defer cg.deinit();
-        const proc = try arm32WrapperAfter(&cg, &store, 0);
-        const wrapper = try cg.generateEntrypointWrapper("near", proc, &.{}, .u32);
-        const code = cg.codegen.getCode()[wrapper.offset..][0..wrapper.size];
-        var at: usize = 0;
-        while (code[at + 3] != 0xEB) at += 4;
-        break :bl at - wrapper.prologue_size;
-    };
-    const farthest = (32 << 20) - 8; // the farthest BL that still reaches offset 0
-
-    // The call is encoded where it reaches, then the prologue moves it
-    // out of reach.
-    {
-        var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
-        defer cg.deinit();
-        const proc = try arm32WrapperAfter(&cg, &store, farthest - bl_in_body);
-        try std.testing.expectError(error.CodeTooLarge, cg.generateEntrypointWrapper("moved", proc, &.{}, .u32));
-    }
-    // The call would be out of reach where it is encoded.
-    {
-        var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
-        defer cg.deinit();
-        const proc = try arm32WrapperAfter(&cg, &store, farthest + 4);
-        try std.testing.expectError(error.CodeTooLarge, cg.generateEntrypointWrapper("far", proc, &.{}, .u32));
-    }
-    // Moved forward by the prologue, the call still reaches.
-    {
-        var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
-        defer cg.deinit();
-        const proc = try arm32WrapperAfter(&cg, &store, (32 << 20) - 1024);
-        _ = try cg.generateEntrypointWrapper("reaches", proc, &.{}, .u32);
+        cg.codegen.branches.reach_limit = 8192;
+        const proc = try arm32WrapperAfter(&cg, &store, fill);
+        _ = try cg.generateEntrypointWrapper("wrapper", proc, &.{}, .u32);
+        try std.testing.expectEqual(@as(usize, @intFromBool(fill >= 8192)), try expectArm32CallsArrive(&cg));
     }
 }
 
@@ -35140,7 +35116,7 @@ fn addArm32Caller(store: *LirStore, callee: lir.LIR.LirProcSpecId) Allocator.Err
     } }, .test_fixture), .u32);
 }
 
-test "an arm32 image whose call back to a procedure would not reach it returns CodeTooLarge" {
+test "an arm32 image past the real reach calls back to a procedure at its start" {
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
     defer store.deinit();
@@ -35150,10 +35126,11 @@ test "an arm32 image whose call back to a procedure would not reach it returns C
     defer cg.deinit();
     const callee = try arm32WrapperAfter(&cg, &store, 32 << 20);
     _ = try addArm32Caller(&store, callee);
-    try std.testing.expectError(error.CodeTooLarge, cg.compileAllProcSpecs(store.getProcSpecs()));
+    try cg.compileAllProcSpecs(store.getProcSpecs());
+    try std.testing.expectEqual(1, try expectArm32CallsArrive(&cg));
 }
 
-test "an arm32 image whose call is moved out of reach by its prologue returns CodeTooLarge" {
+test "an arm32 call out of reach only after its prologue moves it still arrives" {
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
     defer store.deinit();
@@ -35176,10 +35153,11 @@ test "an arm32 image whose call is moved out of reach by its prologue returns Co
     try cg.proc_registry.put(@backingInt(callee), near.proc_registry.get(@backingInt(callee)).?);
     // The farthest BL that still reaches offset 0 is at 32 MiB - 8.
     try cg.codegen.emit.buf.appendNTimes(allocator, 0, (32 << 20) - 8 - bl_in_body);
-    try std.testing.expectError(error.CodeTooLarge, cg.compileAllProcSpecs(store.getProcSpecs()));
+    try cg.compileAllProcSpecs(store.getProcSpecs());
+    try std.testing.expectEqual(1, try expectArm32CallsArrive(&cg));
 }
 
-test "an arm32 image whose call ahead to a procedure would not reach it returns CodeTooLarge" {
+test "an arm32 call ahead gets its veneer before 32 MiB of code follow it" {
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
     defer store.deinit();
@@ -35196,11 +35174,67 @@ test "an arm32 image whose call ahead to a procedure would not reach it returns 
     }
     // The caller is placed first, then 32 MiB of code, then the callee.
     try cg.compileProcSpec(caller, store.getProcSpec(caller));
+    try cg.reserveBranchReach(32 << 20);
     try cg.codegen.emit.buf.appendNTimes(allocator, 0, 32 << 20);
-    try std.testing.expectError(error.CodeTooLarge, cg.compileAllProcSpecs(store.getProcSpecs()));
+    try cg.compileAllProcSpecs(store.getProcSpecs());
+    try std.testing.expectEqual(1, try expectArm32CallsArrive(&cg));
 }
 
-test "an arm32 image whose reference-count helper call would not reach returns CodeTooLarge" {
+test "arm32 open calls get veneers at procedure and statement boundaries" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layout_store = try layout.Store.init(allocator, .u32);
+    defer layout_store.deinit();
+    // Each caller calls every procedure after it, so its calls stay open.
+    const callee = try addLiteralProc(&store, .{ .i64_literal = .{ .value = 7, .layout_idx = .u32 } }, .u32);
+    var callers: [24]lir.LIR.LirProcSpecId = undefined;
+    for (&callers, 0..) |*caller, index| {
+        const result = try addLocal(&store, .u32);
+        var next = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+        // The last caller alone is longer than the reach.
+        const calls: usize = if (index + 1 == callers.len) 400 else 8;
+        for (0..calls) |call| next = try store.addCFStmt(.{ .assign_call = .{
+            .target = result,
+            .proc = if (call % 2 == 0 or index == 0) callee else callers[index - 1],
+            .args = .empty(),
+            .next = next,
+        } }, .test_fixture);
+        caller.* = try addNoArgProc(&store, next, .u32);
+    }
+    var order: [callers.len + 1]lir.LIR.LirProcSpecId = undefined;
+    for (callers, 0..) |caller, index| order[callers.len - 1 - index] = caller;
+    order[callers.len] = callee;
+
+    var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+    defer cg.deinit();
+    cg.generation_mode = .object_file;
+    cg.codegen.branches.reach_limit = 1024;
+    try compileProcSpecsInOrder(&cg, &order);
+    try std.testing.expect(try expectArm32CallsArrive(&cg) > 100);
+
+    // The longest caller holds islands of its own; others sit between
+    // procedures.
+    const longest = cg.proc_registry.get(@backingInt(callers[callers.len - 1])).?;
+    var inside: usize = 0;
+    var between: usize = 0;
+    for (cg.codeRegions()) |region| {
+        if (region.kind != .branch_island) continue;
+        if (region.start >= longest.code_start.get().? and region.end <= longest.code_end) inside += 1 else between += 1;
+    }
+    try std.testing.expect(inside > 1);
+    try std.testing.expect(between > 1);
+
+    // The same procedures within reach have no islands and no veneers.
+    var near = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+    defer near.deinit();
+    near.generation_mode = .object_file;
+    try compileProcSpecsInOrder(&near, &order);
+    try std.testing.expectEqual(0, try expectArm32CallsArrive(&near));
+    for (near.codeRegions()) |region| try std.testing.expect(region.kind != .branch_island);
+}
+
+test "an arm32 reference-count helper call reaches a far helper" {
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
     defer store.deinit();
@@ -35211,12 +35245,14 @@ test "an arm32 image whose reference-count helper call would not reach returns C
     cg.generation_mode = .object_file;
     const helper = RcHelperVariant{ .key = .{ .op = .decref, .layout_idx = .str }, .atomicity = .atomic };
     try cg.compileStaticDataRcHelpers(&.{helper.key});
+    try cg.reserveBranchReach(32 << 20);
     try cg.codegen.emit.buf.appendNTimes(allocator, 0, 32 << 20);
     try cg.emitPendingRcCall(helper);
-    try std.testing.expectError(error.CodeTooLarge, cg.maybeDrainRcHelpers());
+    try cg.maybeDrainRcHelpers();
+    try std.testing.expectEqual(1, try expectArm32CallsArrive(&cg));
 }
 
-test "an arm32 frame-replacing call that would not reach the shared exit returns CodeTooLarge" {
+test "an arm32 frame-replacing call reaches a far shared exit" {
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
     defer store.deinit();
@@ -35224,11 +35260,16 @@ test "an arm32 frame-replacing call that would not reach the shared exit returns
     defer layout_store.deinit();
     var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
     defer cg.deinit();
-    const farthest = (32 << 20) + 4; // from the BL, counted from its own address
-    try cg.tail_exit_patches.append(allocator, try cg.codegen.emitCallPlaceholder());
+    const farthest = (32 << 20) - 8;
+    const near = try cg.codegen.emitCallPlaceholder();
+    const far = try cg.codegen.emitCallPlaceholder();
+    try cg.tail_exit_patches.append(allocator, near);
     try cg.patchTailExits(0, 0, farthest);
-    try cg.tail_exit_patches.append(allocator, try cg.codegen.emitCallPlaceholder());
-    try std.testing.expectError(error.CodeTooLarge, cg.patchTailExits(0, 0, 4 + farthest + 4));
+    try cg.tail_exit_patches.append(allocator, far);
+    try cg.patchTailExits(0, 0, far + farthest + 4);
+    const code = cg.codegen.getCode();
+    try std.testing.expectEqual(farthest, arm32.callTarget(code, near));
+    try std.testing.expectEqual(far + farthest + 4, arm32.callTarget(code, far));
 }
 
 test "an arm32 image compiles its procedures and static-data helpers through the image entry points" {
@@ -37381,7 +37422,7 @@ test "independent fragment defers shared RC helper demand" {
 
 test "independent fragment symbolic calls resolve after all procedures are placed" {
     const allocator = std.testing.allocator;
-    inline for (.{ RocTarget.x64linux, RocTarget.arm64linux }) |target| {
+    inline for (.{ RocTarget.x64linux, RocTarget.arm64linux, RocTarget.arm32musl }) |target| {
         const CG = LirCodeGen(abiOf(target));
         var store = LirStore.init(allocator);
         defer store.deinit();
@@ -37430,89 +37471,104 @@ test "independent fragment symbolic calls resolve after all procedures are place
     }
 }
 
-test "AArch64 finalized excerpts preserve external calls across changed placement" {
+/// The target of the forward BL `instruction` at `loc`.
+fn blTarget(is_arm32: bool, loc: usize, instruction: u32) usize {
+    if (is_arm32) {
+        std.debug.assert(instruction >> 24 == 0xEB);
+        return loc + 8 + (instruction & 0x00ffffff) * 4;
+    }
+    std.debug.assert(instruction & 0xfc000000 == 0x94000000);
+    return loc + (instruction & 0x03ffffff) * 4;
+}
+
+test "AArch64 and arm32 finalized excerpts preserve external calls across changed placement" {
     const Excerpt = @import("CodeExcerpt.zig");
     const allocator = std.testing.allocator;
-    const CG = LirCodeGen(abiOf(.arm64linux));
-    var store = LirStore.init(allocator);
-    defer store.deinit();
-    var layouts = try TestLayoutState.init(allocator);
-    defer layouts.deinit();
-    for ([_]bool{ false, true }) |embedded| {
-        var original = try CG.init(allocator, &store, &layouts.layout_store, .{}, .default);
-        defer original.deinit();
-        original.codegen.branches.reach_limit = 4096;
-        const symbol = try original.internSymbolName("excerpt_external_target", .shared);
-        while (original.codegen.currentOffset() < 4096) try original.codegen.emit.buf.appendSlice(allocator, &.{ 0x1f, 0x20, 0x03, 0xd5 });
-        const call_offset = original.codegen.currentOffset();
-        try original.codegen.emitExternCall(symbol);
-        while (original.codegen.currentOffset() < 7600) try original.codegen.emit.buf.appendSlice(allocator, &.{ 0x1f, 0x20, 0x03, 0xd5 });
-        if (embedded) {
-            const island_start = original.codegen.currentOffset();
-            try original.codegen.prepareForAppend(6400);
-            try original.logBranchIsland(island_start);
+    inline for (.{ RocTarget.arm64linux, RocTarget.arm32musl }) |target| {
+        const CG = LirCodeGen(abiOf(target));
+        const is_arm32 = target == .arm32musl;
+        const nop = std.mem.toBytes(std.mem.nativeToLittle(u32, if (is_arm32) 0xE320F000 else 0xD503201F));
+        // A BL to itself, as the excerpt holds it.
+        const reset_call: u32 = if (is_arm32) 0xEBFFFFFE else 0x94000000;
+        var store = LirStore.init(allocator);
+        defer store.deinit();
+        var layouts = try TestLayoutState.init(allocator);
+        defer layouts.deinit();
+        for ([_]bool{ false, true }) |embedded| {
+            var original = try CG.init(allocator, &store, &layouts.layout_store, .{}, .default);
+            defer original.deinit();
+            original.codegen.branches.reach_limit = 4096;
+            const symbol = try original.internSymbolName("excerpt_external_target", .shared);
+            while (original.codegen.currentOffset() < 4096) try original.codegen.emit.buf.appendSlice(allocator, &nop);
+            const call_offset = original.codegen.currentOffset();
+            try original.codegen.emitExternCall(symbol);
+            while (original.codegen.currentOffset() < 7600) try original.codegen.emit.buf.appendSlice(allocator, &nop);
+            if (embedded) {
+                const island_start = original.codegen.currentOffset();
+                try original.codegen.prepareForAppend(6400);
+                try original.logBranchIsland(island_start);
+                try std.testing.expectEqual(@as(usize, 1), original.codegen.branches.extern_stubs.items.len);
+                // A replacement stub at body end would be out of reach. Import
+                // must retain the producer's embedded reservation and page bindings.
+                while (original.codegen.currentOffset() < 14000) try original.codegen.emit.buf.appendSlice(allocator, &nop);
+            }
+            const body_end = original.codegen.currentOffset();
+            try original.code_regions.append(allocator, .{
+                .start = 0,
+                .end = body_end,
+                .entry = 0,
+                .kind = .{ .entrypoint = "" },
+            });
+            try original.finishImage();
             try std.testing.expectEqual(@as(usize, 1), original.codegen.branches.extern_stubs.items.len);
-            // A replacement stub at body end would be out of reach. Import
-            // must retain the producer's embedded reservation and page bindings.
-            while (original.codegen.currentOffset() < 14000) try original.codegen.emit.buf.appendSlice(allocator, &.{ 0x1f, 0x20, 0x03, 0xd5 });
-        }
-        const body_end = original.codegen.currentOffset();
-        try original.code_regions.append(allocator, .{
-            .start = 0,
-            .end = body_end,
-            .entry = 0,
-            .kind = .{ .entrypoint = "" },
-        });
-        try original.finishImage();
-        try std.testing.expectEqual(@as(usize, 1), original.codegen.branches.extern_stubs.items.len);
-        var set = try Excerpt.extract(CG, allocator, &original, &.{}, &layouts.layout_store, &.{}, &.{}, &.{});
-        defer set.deinit();
-        try std.testing.expectEqual(@as(usize, 1), set.excerpts.len);
-        const excerpt = set.excerpts[0];
-        try std.testing.expectEqual(@as(usize, if (embedded) 2 else 1), excerpt.relocations.len);
-        try std.testing.expectEqualStrings("excerpt_external_target", excerpt.relocations[0].name);
-        if (embedded) {
-            try std.testing.expectEqual(.page21, excerpt.relocations[0].kind.data);
-            try std.testing.expectEqual(.pageoff12, excerpt.relocations[1].kind.data);
-            try std.testing.expectEqualSlices(u8, original.getGeneratedCode()[call_offset..][0..4], excerpt.code[call_offset..][0..4]);
-        } else {
-            try std.testing.expect(excerpt.relocations[0].kind == .function);
-            try std.testing.expectEqual(@as(u32, @intCast(call_offset)), excerpt.relocations[0].offset);
-            try std.testing.expectEqual(@as(u32, 0x94000000), std.mem.readInt(u32, excerpt.code[call_offset..][0..4], .little));
-        }
+            var set = try Excerpt.extract(CG, allocator, &original, &.{}, &layouts.layout_store, &.{}, &.{}, &.{});
+            defer set.deinit();
+            try std.testing.expectEqual(@as(usize, 1), set.excerpts.len);
+            const excerpt = set.excerpts[0];
+            try std.testing.expectEqual(@as(usize, if (embedded) 2 else 1), excerpt.relocations.len);
+            try std.testing.expectEqualStrings("excerpt_external_target", excerpt.relocations[0].name);
+            if (embedded) {
+                try std.testing.expectEqual(if (is_arm32) .arm32_movw_prel else .page21, excerpt.relocations[0].kind.data);
+                try std.testing.expectEqual(if (is_arm32) .arm32_movt_prel else .pageoff12, excerpt.relocations[1].kind.data);
+                try std.testing.expectEqualSlices(u8, original.getGeneratedCode()[call_offset..][0..4], excerpt.code[call_offset..][0..4]);
+            } else {
+                try std.testing.expect(excerpt.relocations[0].kind == .function);
+                try std.testing.expectEqual(@as(u32, @intCast(call_offset)), excerpt.relocations[0].offset);
+                try std.testing.expectEqual(reset_call, std.mem.readInt(u32, excerpt.code[call_offset..][0..4], .little));
+            }
 
-        var placed = try CG.init(allocator, &store, &layouts.layout_store, .{}, .default);
-        defer placed.deinit();
-        placed.codegen.branches.reach_limit = 4096;
-        const prefix = @as([512]u8, @splat(0));
-        _ = try placed.appendAssembledRegion(&prefix, .{ .message_pool_run = 0 }, 0, null);
-        var helpers = Excerpt.HelperKeys.init(allocator);
-        defer helpers.deinit();
-        try Excerpt.assemble(CG, allocator, &placed, &set, &.{}, &helpers);
-        try placed.finishImage();
-        if (embedded) {
-            try std.testing.expectEqual(@as(usize, 0), placed.codegen.branches.extern_stubs.items.len);
-            const page = placed.getRelocations()[0].linked_data;
-            const pageoff = placed.getRelocations()[1].linked_data;
-            try std.testing.expectEqual(prefix.len + excerpt.relocations[0].offset, page.offset);
-            try std.testing.expectEqual(page.offset + 4, pageoff.offset);
+            var placed = try CG.init(allocator, &store, &layouts.layout_store, .{}, .default);
+            defer placed.deinit();
+            placed.codegen.branches.reach_limit = 4096;
+            const prefix = @as([512]u8, @splat(0));
+            _ = try placed.appendAssembledRegion(&prefix, .{ .message_pool_run = 0 }, 0, null);
+            var helpers = Excerpt.HelperKeys.init(allocator);
+            defer helpers.deinit();
+            try Excerpt.assemble(CG, allocator, &placed, &set, &.{}, &helpers);
+            try placed.finishImage();
+            if (embedded) {
+                try std.testing.expectEqual(@as(usize, 0), placed.codegen.branches.extern_stubs.items.len);
+                const page = placed.getRelocations()[0].linked_data;
+                const pageoff = placed.getRelocations()[1].linked_data;
+                try std.testing.expectEqual(prefix.len + excerpt.relocations[0].offset, page.offset);
+                try std.testing.expectEqual(page.offset + 4, pageoff.offset);
+                try std.testing.expectEqualStrings("excerpt_external_target", placed.symbolName(page.symbol));
+                const moved_call = prefix.len + call_offset;
+                const instruction = std.mem.readInt(u32, placed.getGeneratedCode()[moved_call..][0..4], .little);
+                try std.testing.expectEqual(page.offset, blTarget(is_arm32, moved_call, instruction));
+                continue;
+            }
+            try std.testing.expectEqual(@as(usize, 1), placed.codegen.branches.extern_stubs.items.len);
+            const stub = placed.codegen.branches.extern_stubs.items[0];
+            try std.testing.expectEqual(prefix.len + call_offset, stub.call);
+            const page = placed.getRelocations()[stub.address_relocation].linked_data;
+            const pageoff = placed.getRelocations()[stub.address_relocation + 1].linked_data;
             try std.testing.expectEqualStrings("excerpt_external_target", placed.symbolName(page.symbol));
-            const moved_call = prefix.len + call_offset;
-            const instruction = std.mem.readInt(u32, placed.getGeneratedCode()[moved_call..][0..4], .little);
-            try std.testing.expectEqual(page.offset, moved_call + (instruction & 0x03ffffff) * 4);
-            continue;
+            try std.testing.expectEqual(page.symbol, pageoff.symbol);
+            try std.testing.expectEqual(page.offset + 4, pageoff.offset);
+            const instruction = std.mem.readInt(u32, placed.getGeneratedCode()[stub.call..][0..4], .little);
+            try std.testing.expectEqual(page.offset, blTarget(is_arm32, stub.call, instruction));
         }
-        try std.testing.expectEqual(@as(usize, 1), placed.codegen.branches.extern_stubs.items.len);
-        const stub = placed.codegen.branches.extern_stubs.items[0];
-        try std.testing.expectEqual(prefix.len + call_offset, stub.call);
-        const page = placed.getRelocations()[stub.address_relocation].linked_data;
-        const pageoff = placed.getRelocations()[stub.address_relocation + 1].linked_data;
-        try std.testing.expectEqualStrings("excerpt_external_target", placed.symbolName(page.symbol));
-        try std.testing.expectEqual(page.symbol, pageoff.symbol);
-        try std.testing.expectEqual(page.offset + 4, pageoff.offset);
-        const instruction = std.mem.readInt(u32, placed.getGeneratedCode()[stub.call..][0..4], .little);
-        try std.testing.expectEqual(@as(u32, 0x94000000), instruction & 0xfc000000);
-        try std.testing.expectEqual(page.offset, stub.call + (instruction & 0x03ffffff) * 4);
     }
 }
 
