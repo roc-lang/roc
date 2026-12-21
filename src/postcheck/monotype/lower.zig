@@ -15809,14 +15809,14 @@ const Builder = struct {
                 .draft => |fn_id| fn_id,
                 .final => return false,
             },
-            .callable_binding => return false,
+            .callable_binding, .callable_entry => return false,
         };
         const right_fn = switch (right) {
             .local => |local| switch (local) {
                 .draft => |fn_id| fn_id,
                 .final => return false,
             },
-            .callable_binding => return false,
+            .callable_binding, .callable_entry => return false,
         };
         const left_index = body_draft.template_spec_by_fn.get(left_fn) orelse return false;
         const right_index = body_draft.template_spec_by_fn.get(right_fn) orelse return false;
@@ -17659,6 +17659,25 @@ const DraftFnSlot = union(enum(u8)) {
     /// materializes it (`draftProcCalleeForSlot`). The slot names the
     /// binding, not a value, so one slot serves every call site.
     callable_binding: DraftCallableBindingCallee,
+    /// A `callable_binding` a generated body calls after relation freeze,
+    /// where no value can be restored: the entry definition that calls the
+    /// value (`callableBindingEntry`).
+    callable_entry: DraftCallableBindingEntry,
+};
+
+/// A computed callable's entry definition: a procedure of type `fn_node`
+/// whose body calls the binding's function value with its own arguments.
+const DraftCallableBindingEntry = struct {
+    def: DraftDefId,
+    fn_node: NodeId,
+};
+
+/// One entry definition a draft holds, and the call it is the entry of.
+const DraftPreparedCallableEntry = struct {
+    module: names.CheckedModuleDigest,
+    template: checked.CallableEvalTemplateId,
+    owner: DraftOwner,
+    entry: DraftCallableBindingEntry,
 };
 
 /// A computed callable's callee: the binding whose value a call restores,
@@ -20627,6 +20646,7 @@ const BodyDraftStore = struct {
     /// generated representation then (design.md "Codec Representations").
     pending_codec_views: std.ArrayList(PendingCodecView),
     prepared_inspect_methods: std.ArrayList(DraftPreparedInspectMethod),
+    prepared_callable_entries: std.ArrayList(DraftPreparedCallableEntry),
     structural_eq_method_calls: std.ArrayList(DraftStructuralEqMethodCall),
     runtime_value_demands: std.ArrayList(DraftRuntimeValueDemand),
     runtime_demand_guard_frames: std.ArrayList(RuntimeDemandGuardFrame),
@@ -20825,6 +20845,7 @@ const BodyDraftStore = struct {
             .deferred_inspects = .empty,
             .pending_codec_views = .empty,
             .prepared_inspect_methods = .empty,
+            .prepared_callable_entries = .empty,
             .structural_eq_method_calls = .empty,
             .runtime_value_demands = .empty,
             .runtime_demand_guard_frames = .empty,
@@ -21056,6 +21077,7 @@ const BodyDraftStore = struct {
         self.nested_spec_reuses.deinit(self.allocator);
         self.structural_eq_method_calls.deinit(self.allocator);
         self.prepared_inspect_methods.deinit(self.allocator);
+        self.prepared_callable_entries.deinit(self.allocator);
         self.deferred_inspects.deinit(self.allocator);
         self.pending_codec_views.deinit(self.allocator);
         self.deferred_structural_serializations.deinit(self.allocator);
@@ -21930,6 +21952,7 @@ const BodyDraftStore = struct {
         self.prepared_codec_calls.clearRetainingCapacity();
         self.prepared_codec_transitions.clearRetainingCapacity();
         self.prepared_inspect_methods.clearRetainingCapacity();
+        self.prepared_callable_entries.clearRetainingCapacity();
         self.structural_eq_method_calls.clearRetainingCapacity();
 
         self.active_callable_eval_bindings.clearRetainingCapacity();
@@ -21981,6 +22004,7 @@ const BodyDraftStore = struct {
             self.prepared_codec_calls.items.len != 0 or
             self.prepared_codec_transitions.items.len != 0 or
             self.prepared_inspect_methods.items.len != 0 or
+            self.prepared_callable_entries.items.len != 0 or
             self.structural_eq_method_calls.items.len != 0 or
             self.runtime_value_demands.items.len != 0 or
             self.impossibility_proofs.items.len != 0 or
@@ -23687,7 +23711,7 @@ const FinalIdOffsets = struct {
                     .draft => |draft| self.fn_demand_shaped[@backingInt(draft)],
                     .final => false,
                 },
-                .callable_binding => false,
+                .callable_binding, .callable_entry => false,
             },
             .lifted, .declared_root, .value => false,
         };
@@ -23700,7 +23724,7 @@ const FinalIdOffsets = struct {
                     .draft => |draft| self.fnSlot(draft),
                     .final => |final| .{ .local = final },
                 },
-                .callable_binding => Common.invariant("a computed callable's slot reached procedure callee emission"),
+                .callable_binding, .callable_entry => Common.invariant("a computed callable's slot reached procedure callee emission"),
             } },
             .lifted => |lifted| .{ .lifted = lifted },
             .declared_root => Common.invariant("unresolved declared root reached Monotype emission"),
@@ -29016,7 +29040,7 @@ const BodyContext = struct {
         const callee = try self.methodTargetCalleeAtNode(lookup, request_node, null);
         try self.draft.prepared_inspect_methods.append(self.allocator, .{
             .value_node = node,
-            .callee = callee,
+            .callee = try self.preparedCallee(callee),
         });
         return true;
     }
@@ -51572,7 +51596,7 @@ const BodyContext = struct {
 
     fn requireLocalDraftSlot(self: *BodyContext, slot: DraftFnSlot) Allocator.Error!DraftFnTarget {
         return switch (slot) {
-            .callable_binding => Common.invariant("a computed callable's slot has no draft function"),
+            .callable_binding, .callable_entry => Common.invariant("a computed callable's slot has no draft function"),
             .local => |local| blk: {
                 switch (local) {
                     .draft => |draft_fn| {
@@ -51596,6 +51620,7 @@ const BodyContext = struct {
     ) Allocator.Error!NodeId {
         return switch (slot) {
             .callable_binding => |binding| binding.fn_node,
+            .callable_entry => |entry| entry.fn_node,
             .local => |local| switch (local) {
                 .draft => |draft_fn| try self.completedDraftCalleeWitness(
                     draft_fn,
@@ -60343,7 +60368,92 @@ const BodyContext = struct {
                 null,
                 binding.read,
             ) },
+            .callable_entry => |entry| .{ .value = try self.addExprWithTypeCell(
+                DraftTypeCell.fromGraphNode(entry.fn_node),
+                .{ .def_ref = .{ .draft = entry.def } },
+            ) },
         };
+    }
+
+    /// `slot` as a body generated after relation freeze calls it. Such a body
+    /// may call the slot any number of times and can restore no value, so a
+    /// computed callable's slot becomes its entry definition.
+    fn preparedCallee(self: *BodyContext, slot: DraftFnSlot) Allocator.Error!DraftFnSlot {
+        return switch (slot) {
+            .local, .callable_entry => slot,
+            .callable_binding => |binding| .{ .callable_entry = try self.callableBindingEntry(binding) },
+        };
+    }
+
+    /// The entry definition of the computed callable `binding` at its request
+    /// type. The definition is recorded before its body is lowered: the value
+    /// may build a generated body that calls the same binding.
+    fn callableBindingEntry(self: *BodyContext, binding: DraftCallableBindingCallee) Allocator.Error!DraftCallableBindingEntry {
+        for (self.draft.prepared_callable_entries.items) |prepared| {
+            if (prepared.template != binding.template) continue;
+            if (!moduleBytesEqual(prepared.module.bytes, binding.module.bytes)) continue;
+            if (!std.meta.eql(prepared.owner, self.draft.current_owner)) continue;
+            if (try self.sameEntryRequest(prepared.entry.fn_node, binding.fn_node)) return prepared.entry;
+        }
+        const entry: DraftCallableBindingEntry = .{
+            .def = try self.draft.reserveDef(self.draft.current_owner),
+            .fn_node = binding.fn_node,
+        };
+        try self.draft.prepared_callable_entries.append(self.allocator, .{
+            .module = binding.module,
+            .template = binding.template,
+            .owner = self.draft.current_owner,
+            .entry = entry,
+        });
+
+        // The definition is a procedure of its own, so a binding whose value
+        // is being computed around this one is not in its scope.
+        const enclosing = self.draft.active_callable_eval_bindings;
+        self.draft.active_callable_eval_bindings = .empty;
+        defer {
+            self.draft.active_callable_eval_bindings.deinit(self.allocator);
+            self.draft.active_callable_eval_bindings = enclosing;
+        }
+
+        const callee = switch (try self.draftProcCalleeForSlot(.{ .callable_binding = binding })) {
+            .value => |value| value,
+            .declared_root, .func, .lifted => Common.invariant("a computed callable's callee is not a function value"),
+        };
+        const function = try self.graph.functionNodes(binding.fn_node);
+        const params = try self.allocator.alloc(DraftTypedLocal, function.args.len);
+        defer self.allocator.free(params);
+        const args = try self.allocator.alloc(DraftExprId, function.args.len);
+        defer self.allocator.free(args);
+        for (function.args, params, args) |node, *param, *arg| {
+            const cell = DraftTypeCell.fromGraphNode(node);
+            param.* = .{ .local = try self.addLocalWithBinderCell(self.builder.symbols.fresh(), cell, null), .ty = cell };
+            arg.* = try self.addExprWithTypeCell(cell, .{ .local = param.local });
+        }
+        const ret_cell = DraftTypeCell.fromGraphNode(function.ret);
+        const body = try self.addExprWithTypeCell(ret_cell, .{ .call_value = .{
+            .callee = callee,
+            .args = try self.addExprSpan(args),
+        } });
+        self.draft.setDef(entry.def, .{
+            .symbol = self.builder.symbols.fresh(),
+            .fn_id = null,
+            .identity_seed = .{ .kind = "callable-binding-entry", .extra = callableBindingEntryIdentity(binding.module, binding.template) },
+            .decl_loc = self.exprLoc(body),
+            .args = try self.draft.addTypedLocalSpan(params),
+            .body = .{ .roc = body },
+            .ret = ret_cell,
+        });
+        return entry;
+    }
+
+    /// Whether two requests for one binding's entry are the same request: one
+    /// graph class, or two closed requests of one type.
+    fn sameEntryRequest(self: *BodyContext, left: NodeId, right: NodeId) Allocator.Error!bool {
+        if (self.graph.sameClass(left, right)) return true;
+        if (!try self.graph.typeIsResolved(left) or !try self.graph.typeIsResolved(right)) return false;
+        const left_ty = try self.graph.activeTypeViewForNode(left);
+        const right_ty = try self.graph.activeTypeViewForNode(right);
+        return left_ty == right_ty or try self.typeStore().typeEql(self.nameStore(), left_ty, right_ty);
     }
 
     fn localMethodOwnerTemplate(
@@ -65409,7 +65519,7 @@ const BodyContext = struct {
             .shape_node = shape_node,
             .lookup = lookup,
             .callable_node = target_node,
-            .callee = callee,
+            .callee = try self.preparedCallee(callee),
         });
         return true;
     }
@@ -65548,7 +65658,7 @@ const BodyContext = struct {
             .shape_node = shape_node,
             .lookup = lookup,
             .callable_node = target_node,
-            .callee = callee,
+            .callee = try self.preparedCallee(callee),
         });
         return true;
     }
@@ -65577,7 +65687,7 @@ const BodyContext = struct {
             .shape_node = shape_node,
             .lookup = exact.lookup,
             .callable_node = exact.callable_node,
-            .callee = callee,
+            .callee = try self.preparedCallee(callee),
         });
     }
 
@@ -65917,7 +66027,7 @@ const BodyContext = struct {
             .shape_node = shape_node,
             .lookup = lookup,
             .callable_node = request_node,
-            .callee = callee,
+            .callee = try self.preparedCallee(callee),
         });
         return true;
     }
@@ -66000,7 +66110,7 @@ const BodyContext = struct {
             .shape_node = shape_node,
             .lookup = lookup,
             .callable_node = request_node,
-            .callee = callee,
+            .callee = try self.preparedCallee(callee),
         });
         return true;
     }
@@ -67546,7 +67656,7 @@ const BodyContext = struct {
         try self.draft.structural_eq_method_calls.append(self.allocator, .{
             .boundary = @intCast(boundary_index),
             .node = node,
-            .callee = callee,
+            .callee = try self.preparedCallee(callee),
         });
         added_method_call.* = true;
     }
@@ -75971,6 +76081,16 @@ fn literalRootIdentity(module: checked.ModuleId, expr_id: ExprSite) [32]u8 {
     hasher.update("roc.monotype.literal-root.v1");
     hasher.update(&module.bytes);
     hashU32(&hasher, expr_id.rawNode() orelse Common.invariant("a literal root's literal had no CIR node"));
+    return hasher.finalResult();
+}
+
+/// The computed callable an entry definition calls; its argument and return
+/// types join the definition's identity when the definition seals.
+fn callableBindingEntryIdentity(module: names.CheckedModuleDigest, template: checked.CallableEvalTemplateId) [32]u8 {
+    var hasher = TypeDigestHasher.init();
+    hasher.update("roc.monotype.callable-binding-entry.v1");
+    hasher.update(&module.bytes);
+    hashU32(&hasher, @backingInt(template));
     return hasher.finalResult();
 }
 
