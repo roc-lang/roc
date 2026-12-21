@@ -966,10 +966,9 @@ const LenderBorrow = struct {
         /// A demanded result takes its input's unit: a slice whose owned
         /// variant consumes its input, or a single-unit aggregate.
         transfer,
-        /// A demanded result retains what it reads out of its input and
-        /// leaves the input's unit where it is: a low-level payload read
-        /// such as `list_get_unsafe`.
-        payload,
+        /// A demanded result retains the references of the item it reads out
+        /// of its input list and leaves the list's own unit where it is.
+        list_item,
     };
 };
 
@@ -1145,6 +1144,8 @@ const Solver = struct {
     param_proc: []OptionalU32,
     /// Join parameters discovered during collection.
     join_param: std.bit_set.DynamicBitSetUnmanaged,
+    /// Results of the `list_item` entries of `lender_borrows`.
+    list_item_read: std.bit_set.DynamicBitSetUnmanaged,
     maybe_uninitialized_join_param: std.bit_set.DynamicBitSetUnmanaged,
     /// Written for exactly the locals `maybe_uninitialized_join_param`
     /// marks and read only for them.
@@ -1159,9 +1160,10 @@ const Solver = struct {
     binding_facts: std.ArrayList(BindingFact),
     /// Every reachable operation whose result may borrow its one input or own
     /// it at no extra cost: an operation whose owned result consumes its
-    /// input (`list_sublist`), a single-unit aggregate, and a list element
-    /// read. Each carries the procedure it was lifted from, so the
-    /// dead-lender demand can ask what its lender does afterwards.
+    /// input (`list_sublist`) and a single-unit aggregate. Also every list
+    /// item read, whose owned result retains the item. Each carries the
+    /// procedure it was lifted from, so the dead-lender demand can ask what
+    /// its lender does afterwards.
     lender_borrows: std.ArrayList(LenderBorrow),
     visibility_facts: std.ArrayList(VisibilityFact),
     unique_facts: std.ArrayList(UniqueFact),
@@ -1259,6 +1261,7 @@ pub fn solveWithOptions(
         .param_position = .empty,
         .param_proc = &.{},
         .join_param = .{},
+        .list_item_read = .{},
         .maybe_uninitialized_join_param = .{},
         .maybe_uninitialized_condition = .empty,
         .maybe_uninitialized_condition_mask = .empty,
@@ -1291,6 +1294,7 @@ pub fn solveWithOptions(
         solver.param_position.deinit(allocator);
         allocator.free(solver.param_proc);
         solver.join_param.deinit(allocator);
+        solver.list_item_read.deinit(allocator);
         solver.maybe_uninitialized_join_param.deinit(allocator);
         solver.maybe_uninitialized_condition.deinit(allocator);
         solver.maybe_uninitialized_condition_mask.deinit(allocator);
@@ -1335,6 +1339,7 @@ pub fn solveWithOptions(
     solver.param_position = try .init(allocator, arc_local_count);
     solver.param_proc = try allocator.alloc(OptionalU32, arc_local_count);
     solver.join_param = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, arc_local_count);
+    solver.list_item_read = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, arc_local_count);
     solver.maybe_uninitialized_join_param = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, arc_local_count);
     solver.maybe_uninitialized_condition = try .init(allocator, arc_local_count);
     solver.maybe_uninitialized_condition_mask = try .init(allocator, arc_local_count);
@@ -4299,12 +4304,11 @@ fn withdrawUnlentReturns(solver: *Solver, binding: *const BindingResult) SolveEr
 /// borrow, one retain of it) moves into the operation, so a consuming slice
 /// releases an emptied list, shrinks a unique list in place and releases the
 /// items it drops at once, an aggregate owns its operand's unit, and the
-/// lender is released at its own last use. A list element read is demanded
-/// only when its lender is consumed before the element is read: it then
-/// retains the element instead of the lender, so the consumer gets the
-/// lender's only unit. A demand removes the borrow's
-/// readers from its lender's place, which can leave another borrow of that
-/// place outliving the rest of it in turn, so the demands are settled to a
+/// lender is released at its own last use. Items borrowed from a
+/// list are demanded when they are held across a statement that takes the
+/// list's unit (`demandItemsHeldAcrossMove`). A demand removes the borrow's readers from
+/// its lender's place, which can leave another borrow of that place
+/// outliving the rest of it in turn, so the demands are settled to a
 /// fixpoint.
 fn demandDeadLenderBorrows(solver: *Solver, updates: *BindingUpdates, binding: *BindingResult) SolveError!void {
     if (solver.lender_borrows.items.len == 0) return;
@@ -4318,6 +4322,8 @@ fn demandDeadLenderBorrows(solver: *Solver, updates: *BindingUpdates, binding: *
         defer if (order) |*active| active.deinit();
         var order_proc: u32 = 0;
         demanded.clearRetainingCapacity();
+        var item_lenders = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, binding.leader.len);
+        defer item_lenders.deinit(allocator);
         for (solver.lender_borrows.items) |slice| {
             const target = solver.domain.indexOf(slice.flow.target) orelse continue;
             if (solver.demand[target] or !binding.borrowed.isSet(target)) continue;
@@ -4325,30 +4331,23 @@ fn demandDeadLenderBorrows(solver: *Solver, updates: *BindingUpdates, binding: *
             if (binding.borrowed.isSet(lender)) continue;
             if (binding.extrasOf(target).len != 0) continue;
             if (!unitIsLenders(solver, slice.flow.source, lender)) continue;
-            // Every statement that consumes the lender demands it, so an
-            // element read of an undemanded lender keeps its borrow.
-            if (slice.kind == .payload and !solver.demand[lender]) continue;
+            if (slice.kind == .list_item) {
+                // Every statement that takes the list's unit demands the
+                // list. One pass settles all of a list's item reads.
+                if (!solver.demand[lender] or item_lenders.isSet(lender)) continue;
+                item_lenders.set(lender);
+            }
             if (order == null or order_proc != slice.proc) {
                 if (order) |*active| active.deinit();
                 order = null;
                 order = try UseOrder.initFromStore(allocator, solver.store, @as(LIR.LirProcSpecId, @fromBackingInt(slice.proc)));
                 order_proc = slice.proc;
             }
-            if (!try borrowOutlivesLender(solver, binding, places, &order.?, slice.stmt, lender, target)) continue;
-            switch (slice.kind) {
-                .transfer => {},
-                .payload => {
-                    // Owning the element costs one retain of it, which
-                    // replaces the retain the lender would need to stay live
-                    // past consuming its unit. When nothing consumes the
-                    // lender before the element is read, the borrow costs
-                    // nothing, so it stays.
-                    if (!try lenderConsumedBeforeBorrowRead(solver, binding, places, &order.?, lender, target)) continue;
-                    solver.demand[target] = true;
-                    try demanded.append(allocator, target);
-                    continue;
-                },
+            if (slice.kind == .list_item) {
+                try demandItemsHeldAcrossMove(solver, binding, places, &order.?, lender, &demanded);
+                continue;
             }
+            if (!try borrowOutlivesLender(solver, binding, places, &order.?, slice.stmt, lender, target)) continue;
             // The demand flows exactly as the ownership-flow edges carry it:
             // into the consumed input and along its pure aliases to the
             // lender, which is already owned, so no signature changes and a
@@ -4427,114 +4426,182 @@ fn borrowOutlivesLender(
     return false;
 }
 
-/// Whether a statement consumes the owned `lender`'s unit and the borrow
-/// `slice`, or a borrow anchored through it, is read after it. Keeping such a
-/// borrow costs a retain of the lender before the consuming statement, which
-/// then sees its input shared.
-fn lenderConsumedBeforeBorrowRead(
-    solver: *const Solver,
+/// Demands the items read out of the owned list `lender` that are read again
+/// at or after a statement that takes the list's unit. A borrowed item would
+/// make emission retain the list there, so the statement would see a shared
+/// list and an in-place operation would copy it. A demanded item holds its
+/// own references instead, and the statement gets the list's only unit.
+///
+/// Owning the items helps only where they are all that keeps the list live.
+/// A statement after which the list itself, or any borrow of it other than
+/// through such an item, is read has to retain the list regardless, so it
+/// demands nothing.
+fn demandItemsHeldAcrossMove(
+    solver: *Solver,
     binding: *const BindingResult,
     places: EdgeRows,
     order: *UseOrder,
     lender: u32,
-    slice: u32,
-) SolveError!bool {
+    demanded: *std.ArrayList(u32),
+) SolveError!void {
     const allocator = solver.allocator;
     const lender_local: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(lender)));
-    var consuming: std.ArrayList(u32) = .empty;
-    defer consuming.deinit(allocator);
+    var moves: std.ArrayList(u32) = .empty;
+    defer moves.deinit(allocator);
     for (order.topology.reads_of.row(lender_local)) |read| {
-        if (stmtConsumesLocal(solver, binding, @fromBackingInt(read), lender_local, lender)) try consuming.append(allocator, read);
+        if (stmtTakesUnit(solver, binding, @fromBackingInt(read), lender_local, lender)) try moves.append(allocator, read);
     }
-    if (consuming.items.len == 0) return false;
-    // Members outer, so `usesAfter` marks each member's reads once.
+    if (moves.items.len == 0) return;
+
+    const Member = struct { local: LIR.LocalId, item: u32 };
+    var item_members: std.ArrayList(Member) = .empty;
+    defer item_members.deinit(allocator);
+    var others: std.ArrayList(LIR.LocalId) = .empty;
+    defer others.deinit(allocator);
+    try others.append(allocator, lender_local);
     for (places.row(lender)) |member| {
-        if (member != slice and !borrowsThrough(solver, binding, member, slice)) continue;
+        if (member == lender) continue;
         const local: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(member)));
-        for (consuming.items) |read| {
-            if (try order.usesAfter(read, local)) return true;
+        if (itemReadThrough(solver, binding, member, lender)) |item| {
+            try item_members.append(allocator, .{ .local = local, .item = item });
+        } else {
+            try others.append(allocator, local);
         }
     }
-    return false;
+
+    const list_live = try allocator.alloc(bool, moves.items.len);
+    defer allocator.free(list_live);
+    try order.anyUsedAfterBatch(allocator, others.items, moves.items, list_live);
+
+    // An operand the same statement only borrows is read while the statement
+    // holds the list's unit, so it counts as read after the move.
+    const Operands = struct {
+        solver: *const Solver,
+        binding: *const BindingResult,
+        lender: u32,
+        lender_reads: u32 = 0,
+        other_read: bool = false,
+
+        fn note(self: *@This(), local: LIR.LocalId) void {
+            const index = self.solver.domain.indexOf(local) orelse return;
+            if (index == self.lender) {
+                self.lender_reads += 1;
+            } else if (self.binding.leader[index] == self.lender and
+                itemReadThrough(self.solver, self.binding, index, self.lender) == null)
+            {
+                self.other_read = true;
+            }
+        }
+    };
+    var kept: usize = 0;
+    for (moves.items, list_live) |move, live| {
+        if (live) continue;
+        var operands: Operands = .{ .solver = solver, .binding = binding, .lender = lender };
+        body_clone.forEachStmtRead(solver.store, solver.store.getCFStmtImmediate(@fromBackingInt(move)).*, &operands, Operands.note);
+        if (operands.other_read or operands.lender_reads > 1) continue;
+        moves.items[kept] = move;
+        kept += 1;
+    }
+    moves.shrinkRetainingCapacity(kept);
+
+    for (item_members.items) |member| {
+        if (solver.demand[member.item]) continue;
+        for (moves.items) |move| {
+            if (!order.reads(move, member.local) and !try order.usesAfter(move, member.local)) continue;
+            solver.demand[member.item] = true;
+            try demanded.append(allocator, member.item);
+            break;
+        }
+    }
 }
 
-/// Whether the borrowed `member` reaches `slice` along its lender links.
-fn borrowsThrough(solver: *const Solver, binding: *const BindingResult, member: u32, slice: u32) bool {
-    const lender = binding.leader[member];
+/// The item read directly out of the owned list `lender` that the borrowed
+/// `member` reads through, when owning that item would leave `member`
+/// reading nothing of the list.
+fn itemReadThrough(solver: *const Solver, binding: *const BindingResult, member: u32, lender: u32) ?u32 {
+    if (binding.extrasOf(member).len != 0) return null;
     var cursor = member;
     while (cursor != lender) {
-        if (cursor == slice) return true;
-        if (solver.join_param.isSet(cursor)) return false;
-        cursor = switch (solver.defs[cursor]) {
+        // A borrow that merges several lenders can read the list through
+        // more than one of them.
+        if (solver.join_param.isSet(cursor)) return null;
+        const source = switch (solver.defs[cursor]) {
             .borrow_capable => |source| source,
-            .borrow_many => return false,
+            .borrow_many => return null,
             .none, .multi, .fresh, .immortal => solveInvariant("ARC borrowed binding had no lender link"),
         };
+        if (solver.list_item_read.isSet(cursor) and
+            unitIsLenders(solver, @fromBackingInt(@intCast(solver.domain.localAt(source))), lender)) return cursor;
+        cursor = source;
     }
-    return false;
+    return null;
 }
 
-/// Whether `stmt` takes the unit of the owned `local` (domain index
-/// `index`): a demanded pure alias of it, a consumed low-level argument, an
-/// owned argument of a direct call, a list element, or an operand of an
-/// owned aggregate. Any other statement is treated as only reading it.
-fn stmtConsumesLocal(solver: *const Solver, binding: *const BindingResult, stmt: LIR.CFStmtId, local: LIR.LocalId, index: u32) bool {
+/// Whether `stmt` takes a unit of the owned list `local` (domain index
+/// `index`), as the demands `liftSharedStmtFacts` and `liftDynStmtFacts`
+/// record and the solved modes decide it. Nothing is read after a statement
+/// that ends the procedure, so those report false.
+fn stmtTakesUnit(solver: *const Solver, binding: *const BindingResult, stmt: LIR.CFStmtId, local: LIR.LocalId, index: u32) bool {
     const store = solver.store;
-    switch (store.getCFStmtImmediate(stmt).*) {
-        .assign_ref => |assign| {
-            const target = solver.domain.indexOf(assign.target) orelse return false;
-            return solver.demand[target] and solver.alias_source[target] == OptionalU32.some(index);
-        },
-        .assign_low_level => |assign| {
-            const args = store.getLocalSpan(assign.args);
-            const consumed = store.stmtRow(assign.rc_effect).consume_args;
-            for (0..@min(GuardedList.borrowLen(args), 64)) |position| {
-                if (GuardedList.at(args, position) != local) continue;
-                if ((consumed & (@as(u64, 1) << @as(u6, @intCast(position)))) == 0) continue;
-                // An operation with a borrowing variant consumes its input
-                // only when its result owns.
-                if (assign.op.arcBorrowedResultVariant() == null) return true;
-                const target = solver.domain.indexOf(assign.target) orelse continue;
-                if (solver.demand[target]) return true;
-            }
-            return false;
-        },
-        .assign_call => |assign| {
+    return switch (store.getCFStmtImmediate(stmt).*) {
+        .assign_ref => |assign| demandedAlias(solver, assign.target, index),
+        .assign_call => |assign| blk: {
             const callee_sig = solver.sigs[@backingInt(assign.proc)];
             const args = store.getLocalSpan(assign.args);
             for (0..GuardedList.borrowLen(args)) |position| {
-                if (GuardedList.at(args, position) == local and callee_sig.paramMode(position) == .owned) return true;
+                if (GuardedList.at(args, position) == local and callee_sig.paramMode(position) == .owned) break :blk true;
             }
-            return false;
+            break :blk false;
         },
-        .assign_list => |assign| {
-            const elems = store.getLocalSpan(assign.elems);
-            for (0..GuardedList.borrowLen(elems)) |position| {
-                if (GuardedList.at(elems, position) == local) return true;
+        .assign_call_erased => |assign| spanHasLocal(store, store.stmtRow(assign.data).args, local),
+        .assign_packed_erased_fn => |assign| store.stmtRow(assign.data).capture.get() == local,
+        .assign_low_level => |assign| blk: {
+            const args = store.getLocalSpan(assign.args);
+            const consumed = store.stmtRow(assign.rc_effect).consume_args;
+            // An operation with a borrowing variant consumes its input only
+            // when its result owns.
+            if (assign.op.arcBorrowedResultVariant() != null) {
+                const target = solver.domain.indexOf(assign.target) orelse break :blk false;
+                if (!solver.demand[target]) break :blk false;
             }
-            return false;
-        },
-        .assign_struct => |assign| {
-            const target = solver.domain.indexOf(assign.target) orelse return false;
-            if (binding.borrowed.isSet(target)) return false;
-            const fields = store.getLocalSpan(assign.fields);
-            for (0..GuardedList.borrowLen(fields)) |position| {
-                if (GuardedList.at(fields, position) == local) return true;
+            for (0..GuardedList.borrowLen(args)) |position| {
+                if (GuardedList.at(args, position) != local) continue;
+                if (position >= 64 or (consumed & (@as(u64, 1) << @as(u6, @intCast(position)))) != 0) break :blk true;
             }
-            return false;
+            break :blk false;
         },
-        .assign_tag => |assign| {
-            const target = solver.domain.indexOf(assign.target) orelse return false;
-            return !binding.borrowed.isSet(target) and assign.payload == local;
+        .assign_list => |assign| spanHasLocal(store, assign.elems, local),
+        .assign_struct => |assign| ownedBinding(solver, binding, assign.target) and spanHasLocal(store, assign.fields, local),
+        .assign_tag => |assign| ownedBinding(solver, binding, assign.target) and assign.payload == local,
+        .store_struct => |assign| spanHasLocal(store, assign.fields, local),
+        .store_tag => |assign| assign.payload == local,
+        .set_local => |assign| assign.value == local and assign.target != local and switch (assign.mode) {
+            .initialize_join_param => joinParamCarriesUnit(solver, assign.target) and ownedBinding(solver, binding, assign.target),
+            .replace_existing => true,
+        },
+        .dyn => |dyn_stmt| blk: {
+            const op = store.stmtRow(dyn_stmt.data);
+            switch (DynOps.ownership(op)) {
+                .none, .borrow_component, .borrow_operands => break :blk false,
+                .alias => break :blk demandedAlias(solver, dyn_stmt.target orelse break :blk false, index),
+                .call_erased => break :blk op.call_erased.args == local,
+                .construct => {
+                    const Find = struct {
+                        local: LIR.LocalId,
+                        found: bool = false,
+
+                        fn note(self: *@This(), operand: LIR.LocalId) error{}!void {
+                            if (operand == self.local) self.found = true;
+                        }
+                    };
+                    var find: Find = .{ .local = local };
+                    try DynOps.Operands.of(op).each(store, &find, Find.note);
+                    break :blk find.found;
+                },
+            }
         },
         .init_uninitialized,
         .assign_literal,
-        .assign_call_erased,
-        .assign_packed_erased_fn,
-        .dyn,
-        .store_struct,
-        .store_tag,
-        .set_local,
         .debug,
         .expect,
         .expect_err,
@@ -4552,8 +4619,26 @@ fn stmtConsumesLocal(solver: *const Solver, binding: *const BindingResult, stmt:
         .jump,
         .ret,
         .crash,
-        => return false,
+        => false,
+    };
+}
+
+fn demandedAlias(solver: *const Solver, target: LIR.LocalId, source: u32) bool {
+    const index = solver.domain.indexOf(target) orelse return false;
+    return solver.demand[index] and solver.alias_source[index] == OptionalU32.some(source);
+}
+
+fn ownedBinding(solver: *const Solver, binding: *const BindingResult, target: LIR.LocalId) bool {
+    const index = solver.domain.indexOf(target) orelse return false;
+    return !binding.borrowed.isSet(index);
+}
+
+fn spanHasLocal(store: *const LirStore, span: LIR.LocalSpan, local: LIR.LocalId) bool {
+    const items = store.getLocalSpan(span);
+    for (0..GuardedList.borrowLen(items)) |position| {
+        if (GuardedList.at(items, position) == local) return true;
     }
+    return false;
 }
 
 /// Whether a member of `lender_members` is read after the statement `from`,
@@ -4910,12 +4995,13 @@ fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) 
             if (rc_effect.retain_result and borrow_source != null) {
                 const source: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(borrow_source.?)));
                 try solver.binding_facts.append(allocator, .{ .borrow = .{ .target = assign.target, .source = source } });
-                // An element read out of a list holds units of its own,
+                // An item read out of a list holds references of its own,
                 // apart from the list's. A string cut's retained result is
                 // the string's own allocation, so owning it would leave the
                 // string just as shared.
                 if (assign.op == .list_get_unsafe) {
-                    try solver.lender_borrows.append(allocator, .{ .flow = .{ .target = assign.target, .source = source }, .stmt = current, .proc = proc_index, .kind = .payload });
+                    try solver.lender_borrows.append(allocator, .{ .flow = .{ .target = assign.target, .source = source }, .stmt = current, .proc = proc_index, .kind = .list_item });
+                    if (solver.domain.indexOf(assign.target)) |index| solver.list_item_read.set(index);
                 }
             } else {
                 try solver.binding_facts.append(allocator, .{ .fresh = assign.target });

@@ -29322,19 +29322,20 @@ generates constraints per statement:
   another slice of that place outliving the rest of it, so these demands
   settle to a fixpoint; they never reach a parameter signature, because the
   demand stops at a lender that is already owned.
-  A list item read (`list_get_unsafe`) is a payload read rather than a
-  slice: owning its result retains the item and leaves the list's unit
-  where it is. Such a read is demanded when its owned lender is consumed (a
-  demanded pure alias of it, a consumed low-level argument, an owned direct
-  call argument, a list item, or an operand of an owned aggregate) at a
-  statement after which the item, or a borrow anchored through it, is
-  still read, and the lender's place is not read after that item read.
-  Borrowing there would make emission retain the list before the consuming
-  statement, so an in-place operation such as `List.drop_last` would see a
-  shared list and copy it; owning the item costs the same one retain and
-  hands the consumer the list's only unit. A read whose lender is not
-  consumed before the item is read keeps its borrow, which costs nothing.
-  These demands settle in the same fixpoint as the slice demands.
+  A list item read (`list_get_unsafe`) also borrows its list, but owning its
+  result retains the item's own references and leaves the list's unit where
+  it is. Such an item is demanded when a statement takes the unit of its
+  owned list, and the item, or a borrow anchored through it, is read at or
+  after that statement. Borrowing there would make emission retain the list
+  before the statement, so an in-place operation such as `List.drop_last`
+  would see a shared list and copy it; owning the item hands the statement
+  the list's only unit. All of a list's items held across the statement are
+  demanded together. When the list itself, or any other borrow of it (a
+  slice, or a borrow merging several lenders), is also read at or after the
+  statement, the list has to be retained regardless, so no item is demanded.
+  An item whose list's unit is not taken before the item's last read keeps
+  its borrow, which costs nothing. These demands settle in the same fixpoint
+  as the slice demands.
   Every post-ARC statement therefore contains
   the exact concrete operation and effect the backend executes. The variant
   mapping is static low-level-op data, and only ARC may select from it.

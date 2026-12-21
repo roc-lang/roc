@@ -17412,79 +17412,191 @@ test "RC sublist read after its lender's last read consumes a retained lender" {
     try f.expectRc(list, 1, 1, 0);
 }
 
-test "RC element read before its list is consumed and read after owns the element" {
-    // Issue 13793: an element read out of a list, then read again after an
-    // operation consumes the list, would keep the list live across the
-    // operation, which would then see the list shared and copy it. The
-    // element takes a retained unit instead, and the list's own unit moves
-    // into the operation.
-    var f = try ArcTest.init(testing.allocator);
-    defer f.deinit();
-    const item = try f.local(.str);
-    const list = try f.local(f.list_str);
-    const index = try f.local(.i64);
-    const elem = try f.local(.str);
-    const range = try f.local(.i64);
-    const slice = try f.local(f.list_str);
-    const ret = try f.ret(slice);
-    const use_elem = try f.expectStmt(elem, ret);
-    const sublist = try f.store.addCFStmt(.{ .assign_low_level = .{
-        .target = slice,
-        .op = .list_sublist,
-        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_sublist.rcEffect()),
-        .args = try f.span(&.{ list, range }),
-        .next = use_elem,
-    } }, .test_fixture);
-    const range_assign = try f.assignI64(range, 0, sublist);
-    const get = try f.store.addCFStmt(.{ .assign_low_level = .{
-        .target = elem,
-        .op = .list_get_unsafe,
-        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_get_unsafe.rcEffect()),
-        .args = try f.span(&.{ list, index }),
-        .next = range_assign,
-    } }, .test_fixture);
-    const index_assign = try f.assignI64(index, 0, get);
-    const list_assign = try f.assignList(list, &.{item}, index_assign);
-    const body = try f.assignFreshStr(item, list_assign);
-    _ = try f.addProc(&.{}, body, f.list_str);
+/// A list of two strings with its first `item_count` items read out of it,
+/// for tests that hand the list's unit on while an item is still in use.
+const ListItemsFixture = struct {
+    f: ArcTest,
+    elem: LIR.LocalId,
+    list: LIR.LocalId,
+    index: LIR.LocalId,
+    items: [2]LIR.LocalId,
+    range: LIR.LocalId,
+    slice: LIR.LocalId,
 
-    try f.run();
+    fn init() Allocator.Error!ListItemsFixture {
+        var f = try ArcTest.init(testing.allocator);
+        errdefer f.deinit();
+        const elem = try f.local(.str);
+        const list = try f.local(f.list_str);
+        const index = try f.local(.i64);
+        const items = [2]LIR.LocalId{ try f.local(.str), try f.local(.str) };
+        const range = try f.local(.i64);
+        const slice = try f.local(f.list_str);
+        return .{ .f = f, .elem = elem, .list = list, .index = index, .items = items, .range = range, .slice = slice };
+    }
 
-    try testing.expectEqual(LIR.LowLevel.list_sublist, f.reachableLowLevelAssign(slice).op);
-    try f.expectRc(list, 0, 0, 0);
-    try f.expectRc(elem, 1, 1, 0);
+    /// `slice = list_sublist(source, range)`, which consumes `source`.
+    fn sublist(self: *ListItemsFixture, source: LIR.LocalId, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
+        return try self.f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = self.slice,
+            .op = .list_sublist,
+            .rc_effect = try self.f.store.addRcEffect(LIR.LowLevel.list_sublist.rcEffect()),
+            .args = try self.f.span(&.{ source, self.range }),
+            .next = next,
+        } }, .test_fixture);
+    }
+
+    /// Builds the list, reads `item_count` items out of it, then runs `next`.
+    fn build(self: *ListItemsFixture, item_count: usize, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
+        const f = &self.f;
+        var body = try f.assignI64(self.range, 0, next);
+        for (self.items[0..item_count]) |item| {
+            body = try f.store.addCFStmt(.{ .assign_low_level = .{
+                .target = item,
+                .op = .list_get_unsafe,
+                .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_get_unsafe.rcEffect()),
+                .args = try f.span(&.{ self.list, self.index }),
+                .next = body,
+            } }, .test_fixture);
+        }
+        body = try f.assignI64(self.index, 0, body);
+        body = try f.assignList(self.list, &.{self.elem}, body);
+        return try f.assignFreshStr(self.elem, body);
+    }
+};
+
+test "RC list items read after an operation consumes their list own their references" {
+    // Repro for https://github.com/roc-lang/roc/issues/13793. A borrowed item
+    // would keep the list live across `list_sublist`, which would then see
+    // the list shared and copy it.
+    for ([_]usize{ 1, 2 }) |item_count| {
+        var fixture = try ListItemsFixture.init();
+        const f = &fixture.f;
+        defer f.deinit();
+        var next = try f.ret(fixture.slice);
+        for (fixture.items[0..item_count]) |item| next = try f.expectStmt(item, next);
+        const body = try fixture.build(item_count, try fixture.sublist(fixture.list, next));
+        _ = try f.addProc(&.{}, body, f.list_str);
+
+        try f.run();
+
+        try testing.expectEqual(LIR.LowLevel.list_sublist, f.reachableLowLevelAssign(fixture.slice).op);
+        try f.expectRc(fixture.list, 0, 0, 0);
+        for (fixture.items[0..item_count]) |item| try f.expectRc(item, 1, 1, 0);
+    }
 }
 
-test "RC element read after its list's last read without a consumer keeps its borrow" {
-    // Nothing consumes the list before the element's read, so borrowing the
-    // element costs no retain at all, and the list is released after it.
-    var f = try ArcTest.init(testing.allocator);
+test "RC list item read after its list's last read without a consumer keeps its borrow" {
+    // Nothing takes the list's unit, so borrowing the item costs no retain.
+    var fixture = try ListItemsFixture.init();
+    const f = &fixture.f;
     defer f.deinit();
-    const item = try f.local(.str);
-    const list = try f.local(f.list_str);
-    const index = try f.local(.i64);
-    const elem = try f.local(.str);
     const result = try f.local(.i64);
-    const ret = try f.ret(result);
-    const result_assign = try f.assignI64(result, 1, ret);
-    const use_elem = try f.expectStmt(elem, result_assign);
-    const use_list = try f.expectStmt(list, use_elem);
-    const get = try f.store.addCFStmt(.{ .assign_low_level = .{
-        .target = elem,
-        .op = .list_get_unsafe,
-        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_get_unsafe.rcEffect()),
-        .args = try f.span(&.{ list, index }),
-        .next = use_list,
-    } }, .test_fixture);
-    const index_assign = try f.assignI64(index, 0, get);
-    const list_assign = try f.assignList(list, &.{item}, index_assign);
-    const body = try f.assignFreshStr(item, list_assign);
-    _ = try f.addProc(&.{}, body, .i64);
+    const result_assign = try f.assignI64(result, 1, try f.ret(result));
+    const use_list = try f.expectStmt(fixture.list, try f.expectStmt(fixture.items[0], result_assign));
+    _ = try f.addProc(&.{}, try fixture.build(1, use_list), .i64);
 
     try f.run();
 
-    try f.expectRc(elem, 0, 0, 0);
-    try f.expectRc(list, 0, 1, 0);
+    try f.expectRc(fixture.items[0], 0, 0, 0);
+    try f.expectRc(fixture.list, 0, 1, 0);
+}
+
+test "RC list item keeps its borrow when its list is read after the consumer too" {
+    // The list is retained for its own later read, so owning the item would
+    // add a retain and leave the list just as shared.
+    var fixture = try ListItemsFixture.init();
+    const f = &fixture.f;
+    defer f.deinit();
+    const use_item = try f.expectStmt(fixture.items[0], try f.ret(fixture.slice));
+    const use_list = try f.expectStmt(fixture.list, use_item);
+    _ = try f.addProc(&.{}, try fixture.build(1, try fixture.sublist(fixture.list, use_list)), f.list_str);
+
+    try f.run();
+
+    try f.expectRc(fixture.items[0], 0, 0, 0);
+    try f.expectRc(fixture.list, 1, 1, 0);
+}
+
+test "RC list item passed beside its consumed list owns its references" {
+    // The callee consumes the list while it still reads the item, so a
+    // borrowed item would make the caller retain the list for the call.
+    var fixture = try ListItemsFixture.init();
+    const f = &fixture.f;
+    defer f.deinit();
+    const list_param = try f.local(f.list_str);
+    const item_param = try f.local(.str);
+    const callee_range = try f.local(.i64);
+    const callee_slice = try f.local(f.list_str);
+    const use_param = try f.expectStmt(item_param, try f.ret(callee_slice));
+    const callee_sublist = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = callee_slice,
+        .op = .list_sublist,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_sublist.rcEffect()),
+        .args = try f.span(&.{ list_param, callee_range }),
+        .next = use_param,
+    } }, .test_fixture);
+    const callee = try f.addProc(&.{ list_param, item_param }, try f.assignI64(callee_range, 0, callee_sublist), f.list_str);
+
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = fixture.slice,
+        .proc = callee,
+        .args = try f.span(&.{ fixture.list, fixture.items[0] }),
+        .next = try f.ret(fixture.slice),
+    } }, .test_fixture);
+    const caller = try f.addProc(&.{}, try fixture.build(1, call), f.list_str);
+
+    _ = try insert(&f.store, &f.layouts, .{ .roots = &.{caller}, .specialize = false });
+
+    try f.expectRc(fixture.list, 0, 0, 0);
+    try f.expectRc(fixture.items[0], 1, 1, 0);
+}
+
+test "RC list item read after its list moves into an erased call owns its references" {
+    var fixture = try ListItemsFixture.init();
+    const f = &fixture.f;
+    defer f.deinit();
+    const closure = try f.local(try f.layouts.insertErasedCallable());
+    const use_item = try f.expectStmt(fixture.items[0], try f.ret(fixture.slice));
+    const call = try f.store.addCFStmt(.{ .assign_call_erased = .{
+        .target = fixture.slice,
+        .data = try f.store.addStmtRow(LIR.ErasedCallData, .{
+            .closure = closure,
+            .args = try f.span(&.{fixture.list}),
+            .arg_plan = try f.store.internErasedCallArgsPlan(&f.layouts, &.{f.list_str}),
+        }),
+        .next = use_item,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{closure}, try fixture.build(1, call), f.list_str);
+
+    try f.run();
+
+    try f.expectRc(fixture.list, 0, 0, 0);
+    try f.expectRc(fixture.items[0], 1, 1, 0);
+}
+
+test "RC list item read after its list moves into a loop variable owns its references" {
+    // The loop variable's consumer has to get the list's only unit.
+    var fixture = try ListItemsFixture.init();
+    const f = &fixture.f;
+    defer f.deinit();
+    const state = try f.local(f.list_str);
+    const join_id = f.freshJoinPointId();
+    const use_item = try f.expectStmt(fixture.items[0], try f.ret(fixture.slice));
+    const enter = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const join = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.span(&.{state}),
+        .body = try fixture.sublist(state, use_item),
+        .remainder = try f.setLocal(state, fixture.list, .initialize_join_param, enter),
+    } }, .test_fixture);
+    _ = try f.addProc(&.{}, try fixture.build(1, join), f.list_str);
+
+    try f.run();
+
+    try f.expectRc(fixture.list, 0, 0, 0);
+    try f.expectRc(state, 0, 0, 0);
+    try f.expectRc(fixture.items[0], 1, 1, 0);
 }
 
 test "RC sublist of a dying unique argument passed to a non-inlined callee consumes the lender" {
