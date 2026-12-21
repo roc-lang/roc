@@ -10,10 +10,10 @@ Seed := { state : U64 }.{
 	u8 = |{ state }| ((state % 256).to_u8_wrap(), { state: state + 1 })
 
 	checked_u8 : Seed -> Try((U8, Seed), [Exhausted])
-	checked_u8 = |seed| if seed.state > 100 Err(Exhausted) else Ok(seed.u8())
+	checked_u8 = |seed| if (seed.state > 100) Err(Exhausted) else Ok(seed.u8())
 
 	skip : Seed, U64 -> Try(Seed, [Exhausted])
-	skip = |{ state }, steps| if state > 100 Err(Exhausted) else Ok({ state: state + steps })
+	skip = |{ state }, steps| if (state > 100) Err(Exhausted) else Ok({ state: state + steps })
 }
 
 collect : List(U64) -> List(U64)
