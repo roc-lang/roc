@@ -9603,8 +9603,8 @@ fn linkWasmOutput(
     const global_base = if (link_inputs.wasm) |wasm| wasm.global_base else null;
     const maximum_memory = if (link_inputs.wasm) |wasm| wasm.maximum_memory else null;
     const initial_memory = configuredWasmMinimumMemory(args, link_inputs.wasm);
-    // The maximum the link declares, as `linker.link` passes it to wasm-ld.
     const stack_layout = linker.wasmStackLayout(global_base);
+    // The maximum the link declares, as `linker.link` passes it to wasm-ld.
     const declared_maximum = linker.declaredMaximumMemory(stack_layout, maximum_memory, stack_size);
     switch (stack_layout) {
         .stack_first => {
