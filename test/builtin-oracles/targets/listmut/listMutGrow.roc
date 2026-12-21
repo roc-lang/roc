@@ -180,14 +180,18 @@ step! = |{ shape, op }, values, carried, kind| {
 		}
 		Reserve(k) => {
 			extra = k.to_u64()
-			{ value, stats } = Star.measure!("reserve", || list.reserve(extra))
+			# A measurement closure can keep a second reference to
+			# the list, changing the capacity contract being tested.
+			window = Star.start_measure!("reserve")
+			value = list.reserve(extra)
+			stats = window.finish!()
 			# A unique list with the room does nothing; anything else grows to
 			# exactly the length plus the request. A list of zero-sized items
 			# holds no allocation, so an alias cannot share one, and its room
 			# is its own.
 			room = (info.storage != Aliased or info.unit) and info.spare >= extra
 			contract = { calls: if (room) 0 else 1, released: 0, discarded: 0, out_block: value.capacity() > 0, lingering: 0 }
-			ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "reserve", stats)
+			ListMut.require(ListMut.direct_footprint(info, contract, stats), "reserve", stats)
 			ListMut.check_content(value, values, kind, "reserve")
 			want = if (room) n + info.spare else n + extra
 			if value.capacity() != want {
@@ -201,7 +205,7 @@ step! = |{ shape, op }, values, carried, kind| {
 				}
 				Star.mark!("mutant:rounded reservation")
 			}
-			ListMut.footprint_mutants!(info, contract, stats)
+			ListMut.direct_mutants!(info, contract, stats)
 			{ values, list: value }
 		}
 		Release => {
@@ -225,10 +229,12 @@ step! = |{ shape, op }, values, carried, kind| {
 		}
 		WithCapacity(k) => {
 			want = k.to_u64()
-			{ value, stats } = Star.measure!("with_capacity", || List.with_capacity(want))
+			window = Star.start_measure!("with_capacity")
+			value = List.with_capacity(want)
+			stats = window.finish!()
 			fresh_info = { storage: Whole, spare: 0, had_block: False, unit: kind.unit }
 			contract = { calls: if (want > 0) 1 else 0, released: 0, discarded: 0, out_block: value.capacity() > 0, lingering: 0 }
-			ListMut.require(ListMut.footprint_for_policy(fresh_info, contract, stats), "with_capacity", stats)
+			ListMut.require(ListMut.direct_footprint(fresh_info, contract, stats), "with_capacity", stats)
 			ListMut.check_content(value, [], kind, "with_capacity")
 			if value.capacity() != want {
 				crash "with_capacity(${want.to_str()}) gave capacity ${value.capacity().to_str()}"

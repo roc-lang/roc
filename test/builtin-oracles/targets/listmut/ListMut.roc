@@ -487,10 +487,12 @@ ListMut :: {}.{
 	}
 
 	footprint_for_policy : Info, Contract, Star.Stats -> Fault
-	footprint_for_policy = |info, contract, raw_stats| {
-		stats = operation_stats(raw_stats)
+	footprint_for_policy = |info, contract, raw_stats| direct_footprint(info, contract, operation_stats(raw_stats))
+
+	## A direct measurement with no closure around the subject.
+	direct_footprint : Info, Contract, Star.Stats -> Fault
+	direct_footprint = |info, contract, stats|
 		OraclePolicy.when_lss(footprint(info, contract, stats), ownership(info, contract, stats))
-	}
 
 	## Compare a list with fresh elements made from model values.
 	Content : [Same, WrongLength, WrongItem]
@@ -561,8 +563,10 @@ ListMut :: {}.{
 
 	## Exercise the footprint mutants on one real, accepted measurement.
 	footprint_mutants! : Info, Contract, Star.Stats => {}
-	footprint_mutants! = |info, contract, raw_stats| {
-		stats = operation_stats(raw_stats)
+	footprint_mutants! = |info, contract, raw_stats| direct_mutants!(info, contract, operation_stats(raw_stats))
+
+	direct_mutants! : Info, Contract, Star.Stats => {}
+	direct_mutants! = |info, contract, stats| {
 		match info.storage {
 			Whole => {
 				if contract.calls == 0 or info.unit {
@@ -579,8 +583,8 @@ ListMut :: {}.{
 				}
 			}
 			Aliased if !info.unit and stats.exit_live_allocs > 0 => {
-				both = { ..raw_stats, reallocs: contract.calls + 1 }
-				if footprint_for_policy(info, contract, both) != OraclePolicy.when_lss(ExtraCalls, ReallocShared) {
+				both = { ..stats, reallocs: contract.calls + 1 }
+				if direct_footprint(info, contract, both) != OraclePolicy.when_lss(ExtraCalls, ReallocShared) {
 					crash "a shared reallocation over budget went undetected"
 				}
 				if ownership(info, contract, freed_early(stats)) != FreedRetained {
