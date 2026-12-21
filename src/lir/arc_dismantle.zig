@@ -186,6 +186,19 @@ fn structHasOneRcField(layouts: *const layout_mod.Store, struct_layout: layout_m
     return only_field != null and only_field.? == field_idx;
 }
 
+fn structHasMultipleRcFields(layouts: *const layout_mod.Store, struct_layout: layout_mod.Layout) bool {
+    const info = layouts.getStructInfo(struct_layout);
+    var rc_fields: u32 = 0;
+    for (0..info.fields.len) |index| {
+        const field = info.fields.get(@intCast(index));
+        if (field.is_padding) continue;
+        if (!layouts.layoutContainsRefcounted(layouts.getLayout(field.layout))) continue;
+        rc_fields += 1;
+        if (rc_fields >= 2) return true;
+    }
+    return false;
+}
+
 /// Whether this projection covers every refcounted byte owned by the source's
 /// active aggregate shape. Moving such a projection transfers the source's
 /// one ownership unit without a retain or a residual release. For a tag union,
@@ -601,6 +614,7 @@ const UnionRoot = struct {
     /// The latest definition, present once `def_count` is nonzero.
     def_stmt: collections.OptionalId(LIR.CFStmtId) = .none,
     def_count: u32 = 0,
+    join_starts: std.ArrayList(LIR.CFStmtId) = .empty,
     disqualified: bool = false,
     /// A second payload view or variant appeared, so the union has no single
     /// payload view.
@@ -771,6 +785,7 @@ const Analysis = struct {
         self.view_candidates.deinit(self.gpa);
         var union_roots = self.union_roots.valueIterator();
         while (union_roots.next()) |entry| {
+            entry.join_starts.deinit(self.gpa);
             entry.whole_uses.deinit(self.gpa);
             entry.lent_results.deinit(self.gpa);
         }
@@ -933,14 +948,16 @@ const Analysis = struct {
     }
 
     /// The tag-union root a local's ownership unit belongs to, when that root
-    /// could dismantle through a payload view: refcounted, owned outright, and
-    /// neither a join parameter nor conditionally initialized.
+    /// could dismantle through a payload view: refcounted, neither conditionally
+    /// initialized nor an un-parameterized borrowed local, and any join cell
+    /// must be explicitly initialized or an unwritten proc parameter.
     fn unionRootOf(self: *Analysis, local: LIR.LocalId) ?u32 {
         const unit = self.solution.unitLocalOf(local);
         const unit_index = @backingInt(unit);
         if (unit_index >= self.rc_local.len or !self.rc_local[unit_index]) return null;
         if (self.layouts.getLayout(self.store.getLocal(unit).layout_idx).tag != .tag_union) return null;
-        if (self.solution.isBorrowed(unit) or self.solution.isJoinParam(unit)) return null;
+        if (self.solution.isBorrowed(unit) and !self.is_param[unit_index]) return null;
+        if (self.solution.isJoinParam(unit) and !self.explicit_init_join[unit_index] and !self.is_param[unit_index]) return null;
         if (self.solution.maybeUninitializedCondition(unit) != null) return null;
         return unit_index;
     }
@@ -1065,8 +1082,22 @@ const Analysis = struct {
         if (self.unionRootOf(local)) |root_index| {
             if (root_index == index) {
                 const entry = try self.unionEntryOf(root_index);
-                entry.def_count += 1;
-                entry.def_stmt = .some(stmt);
+                if (self.solution.isJoinParam(local)) {
+                    const definition = self.store.getCFStmtImmediate(stmt);
+                    if (definition.* != .set_local or definition.set_local.mode != .initialize_join_param) {
+                        entry.disqualified = true;
+                    } else {
+                        try entry.join_starts.append(self.gpa, definition.set_local.next);
+                        entry.def_count += 1;
+                    }
+                } else {
+                    entry.def_count += 1;
+                    if (entry.def_count > 1) {
+                        entry.disqualified = true;
+                    } else {
+                        entry.def_stmt = .some(stmt);
+                    }
+                }
             }
         }
         const candidate = (try self.entryOf(local)) orelse return;
@@ -4506,13 +4537,30 @@ pub fn compute(
                         root_entry.def_count = 1;
                         root_entry.def_stmt = analysis.view_candidates.getPtr(view_root).?.def_stmt;
                     }
-                    const single_binding = if (analysis.is_param[view_root])
-                        root_entry.def_count == 0
-                    else
-                        root_entry.def_count == 1;
-                    if (root_entry.disqualified or !single_binding or root_entry.view != OptionalU32.some(@backingInt(local))) continue :candidates;
+                    if (root_entry.disqualified or root_entry.view != OptionalU32.some(@backingInt(local))) {
+                        // Multiple borrowed payload views of the same union (or a whole use
+                        // disqualifying the union-view shortcut) still leave an ownership-complete
+                        // projection eligible for the ordinary path-sensitive `complete_takes` plan.
+                        if (analysis.state[view_root] != .view and analysis.projected_root[@backingInt(local)] != .none) break :blk null;
+                        continue :candidates;
+                    }
+                    const root_local: LIR.LocalId = @fromBackingInt(view_root);
+                    if (analysis.state[view_root] != .view) {
+                        if (solution.isBorrowed(root_local) and solution.isJoinParam(root_local) and root_entry.def_count != 0) continue :candidates;
+                        if (root_entry.def_count == 0) {
+                            if (!analysis.is_param[view_root]) continue :candidates;
+                        } else if (root_entry.def_count > 1 and !solution.isJoinParam(root_local)) {
+                            continue :candidates;
+                        }
+                    } else if (root_entry.def_count != 1) {
+                        continue :candidates;
+                    }
                     break :blk root_entry;
                 } else null;
+                const union_root_local: ?LIR.LocalId = if (union_root != null)
+                    @fromBackingInt(analysis.view_root.items[@backingInt(local)].get().?)
+                else
+                    null;
 
                 // An ownership-complete projected struct can receive its root's exact
                 // unit in an owned emission, and an owned same-value binding holds the
@@ -4618,17 +4666,21 @@ pub fn compute(
                 view_demand.clearRetainingCapacity();
                 const container_owned_only = if (entry.view)
                     !result.take_bindings[candidate_index]
+                else if (union_root_local) |root_local|
+                    analysis.state[@backingInt(root_local)] != .view and solution.isBorrowed(root_local)
                 else
-                    union_root == null and solution.isBorrowed(if (analysis.projected_root[@backingInt(local)].get()) |root|
+                    solution.isBorrowed(if (analysis.projected_root[@backingInt(local)].get()) |root|
                         @as(LIR.LocalId, @fromBackingInt(root))
                     else
                         local);
                 for (candidate.reads.items) |read| {
                     var demanded = false;
-                    // An owned emission of a procedure whose parameter
-                    // lends its borrowed return owns that return, so a
-                    // field the return carries leaves the parameter there.
-                    if (container_owned_only and solution.isBorrowed(read.target) and solution.sigOf(@fromBackingInt(@intCast(owner))).ret_mode == .borrowed) {
+                    // An owned return consumes the returned value, so a borrowed
+                    // field binding that reaches `ret` pays a retain there unless
+                    // its read takes the field's unit directly: unconditionally
+                    // when the base return is owned, and in owned-parameter
+                    // emissions when a borrowed return becomes owned.
+                    if (solution.isBorrowed(read.target) and (container_owned_only or solution.sigOf(@fromBackingInt(@intCast(owner))).ret_mode == .owned)) {
                         try collectBorrowForest(gpa, store, &analysis, borrow_child_heads, borrow_child_edges.items, &borrow_stack, &forest, forest_mark, @backingInt(read.target));
                         demanded = forestReturns(store, &analysis, forest.items, forest_mark);
                         for (forest.items) |borrower| forest_mark[borrower] = false;
@@ -4882,12 +4934,12 @@ pub fn compute(
                         var poison: u64 = 0;
                         // A borrowed payload view supplies no unit of its own. Only producing
                         // its union root again restores fresh fields across a loop back edge;
-                        // recreating the view still observes the same stored units. An owned
-                        // parameter has no defining statement in the body, so no loop back
-                        // edge can restore its fields.
+                        // recreating the view still observes the same stored units.
                         const fresh_def = if (union_root) |root| root.def_stmt.get() else candidate.def_stmt.get();
-                        const redefinition: ?LIR.CFStmtId = if (candidate.join_starts.items.len == 0) fresh_def else null;
-                        try future_fields.compute(gpa, store, solution, local, proc_graphs[owner], &read_kinds, field_restitutions.items, redefinition);
+                        const has_join_starts = if (union_root) |root| root.join_starts.items.len != 0 else candidate.join_starts.items.len != 0;
+                        const rebind_local = union_root_local orelse local;
+                        const redefinition: ?LIR.CFStmtId = if (!has_join_starts) fresh_def else null;
+                        try future_fields.compute(gpa, store, solution, rebind_local, proc_graphs[owner], &read_kinds, field_restitutions.items, redefinition);
                         for (candidate.reads.items) |read| {
                             const kind = read_kinds.getPtr(read.stmt) orelse continue;
                             if (!kind.consuming) continue;
@@ -4970,7 +5022,7 @@ pub fn compute(
                                         // The value operand above still observes the old
                                         // definition. Only the explicit write starts a fresh
                                         // intact field domain for the next loop iteration.
-                                        if (stmt.target == local) state = .{ .may = 0, .must = 0 };
+                                        if (stmt.target == rebind_local) state = .{ .may = 0, .must = 0 };
                                         cursor = stmt.next;
                                     },
                                     .join => |stmt| {
@@ -5083,13 +5135,20 @@ pub fn compute(
                 // every emission of its proc.
                 const projection_root = analysis.projected_root[@backingInt(local)].get();
                 const projected = projection_root != null and union_root == null;
-                const activation_root: LIR.LocalId = if (projected) @fromBackingInt(projection_root.?) else local;
+                const activation_root: LIR.LocalId = if (union_root_local) |root_local|
+                    root_local
+                else if (projected)
+                    @fromBackingInt(projection_root.?)
+                else
+                    local;
                 // A view holds its slots exactly in the emissions its own take
                 // applies to.
                 const owned_only = if (entry.view)
                     !result.take_bindings[candidate_index]
+                else if (union_root_local) |root_local|
+                    analysis.state[@backingInt(root_local)] != .view and solution.isBorrowed(root_local)
                 else
-                    solution.isBorrowed(activation_root) and union_root == null;
+                    solution.isBorrowed(activation_root);
                 // A container nothing takes from dismantles for its whole
                 // moves alone only when it holds its unit in every emission:
                 // a borrowed parameter would otherwise gain an owned variant
@@ -5137,13 +5196,14 @@ pub fn compute(
                     }
                 }
                 const stored_pieces = try result.arena.allocator().dupe(SlotRange, pieces.items);
+                const take_root = union_root_local orelse local;
                 for (candidate.reads.items, read_masks.items) |read, bit| {
                     if (bit == 0 or (taken_mask & bit) != bit) continue;
                     // A read consumes at the read only when its target is solved
                     // owned or it defines a held view; its take spares the retain
                     // the target would pay.
                     if (!(read_kinds.get(read.stmt) orelse continue).consuming) continue;
-                    const take = Take{ .root = local, .field_mask = bit };
+                    const take = Take{ .root = take_root, .field_mask = bit };
                     if (owned_only) {
                         try result.owned_only_takes.put(read.stmt, take);
                         try undo.append(gpa, .{ .owned_only_take = read.stmt });
@@ -5171,7 +5231,7 @@ pub fn compute(
                     if ((taken_mask & site.bit) != site.bit) continue;
                     const kind = read_kinds.get(site.stmt) orelse continue;
                     if (!kind.consuming) continue;
-                    const take = Take{ .root = local, .field_mask = site.bit };
+                    const take = Take{ .root = take_root, .field_mask = site.bit };
                     const key = CallArg{ .stmt = site.stmt, .position = site.position };
                     if (owned_only) {
                         try result.owned_only_operand_takes.put(gpa, key, take);
@@ -5199,7 +5259,7 @@ pub fn compute(
                     if (!(read_kinds.get(receipt.projection) orelse continue).consuming) continue;
                     const slot = try result.field_restitution_args.getOrPut(gpa, receipt.call_arg);
                     if (slot.found_existing) {
-                        if (slot.value_ptr.place.root != local or
+                        if (slot.value_ptr.place.root != take_root or
                             slot.value_ptr.place.field_mask != receipt.field_mask or
                             slot.value_ptr.projection != receipt.projection or
                             slot.value_ptr.refinement != receipt.switch_stmt)
@@ -5208,7 +5268,7 @@ pub fn compute(
                         }
                     } else {
                         slot.value_ptr.* = .{
-                            .place = .{ .root = local, .field_mask = receipt.field_mask },
+                            .place = .{ .root = take_root, .field_mask = receipt.field_mask },
                             .projection = receipt.projection,
                             .refinement = receipt.switch_stmt,
                         };
@@ -5216,8 +5276,8 @@ pub fn compute(
                     }
                 }
                 if (union_root) |view_root_entry| {
-                    const root_local: LIR.LocalId = @fromBackingInt(analysis.view_root.items[@backingInt(local)].get().?);
-                    try result.containers.put(root_local, .{
+                    const root_local = union_root_local.?;
+                    const union_container: Container = .{
                         .layout_idx = local_layout_idx,
                         .pieces = stored_pieces,
                         .full_mask = rc_mask,
@@ -5225,8 +5285,14 @@ pub fn compute(
                             .view = local,
                             .tag_discriminant = view_root_entry.tag_discriminant,
                         },
-                    });
-                    try undo.append(gpa, .{ .container = root_local });
+                    };
+                    if (owned_only) {
+                        try result.owned_only_containers.put(root_local, union_container);
+                        try undo.append(gpa, .{ .owned_only_container = root_local });
+                    } else {
+                        try result.containers.put(root_local, union_container);
+                        try undo.append(gpa, .{ .container = root_local });
+                    }
                 } else if (owned_only) {
                     try result.owned_only_containers.put(local, .{ .layout_idx = local_layout_idx, .pieces = stored_pieces, .full_mask = rc_mask });
                     try undo.append(gpa, .{ .owned_only_container = local });
@@ -5592,4 +5658,758 @@ pub fn compute(
         });
     }
     return result;
+}
+
+const PayloadViewNorm = struct {
+    const Group = struct {
+        variant_index: layout_mod.VariantIndex,
+        tag_discriminant: layout_mod.VariantIndex,
+        payload_layout_idx: layout_mod.Idx,
+        ambiguous: bool = false,
+        has_rc_read: bool = false,
+        reads: std.ArrayList(LIR.CFStmtId) = .empty,
+    };
+
+    const DiscDef = struct {
+        source: LIR.LocalId,
+        stmt: LIR.CFStmtId,
+    };
+
+    const DiscSwitch = struct {
+        switch_stmt: LIR.CFStmtId,
+        disc_local: LIR.LocalId,
+        disc_stmt: LIR.CFStmtId,
+        source: LIR.LocalId,
+        /// `null` names the switch's `default_branch` (for a 2-variant union).
+        branch_idx: ?u32,
+        disc_value: u64,
+    };
+
+    const BlockedEdge = struct {
+        switch_stmt: LIR.CFStmtId,
+        branch_idx: ?u32,
+    };
+
+    const DirtyItem = struct {
+        stmt: LIR.CFStmtId,
+        dirty: bool,
+    };
+
+    fn stmtWritesLocal(store: *const LirStore, stmt_id: LIR.CFStmtId, target: LIR.LocalId) bool {
+        return switch (store.getCFStmtImmediate(stmt_id).*) {
+            inline .init_uninitialized,
+            .assign_ref,
+            .assign_literal,
+            .assign_call,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .assign_low_level,
+            .assign_list,
+            .assign_struct,
+            .assign_tag,
+            .set_local,
+            => |stmt| stmt.target == target,
+            .dyn => |stmt| stmt.target == target,
+            .str_match => |stmt| strMatchStepsWriteLocal(store, store.stmtRow(stmt.data).steps, target),
+            .str_match_set => |stmt| blk: {
+                const arms = store.getStrMatchArms(stmt.arms);
+                for (0..GuardedList.borrowLen(arms)) |i| {
+                    if (strMatchStepsWriteLocal(store, GuardedList.at(arms, i).steps, target)) break :blk true;
+                }
+                break :blk false;
+            },
+            .store_struct,
+            .store_tag,
+            .debug,
+            .expect,
+            .expect_err,
+            .runtime_error,
+            .comptime_exhaustiveness_failed,
+            .incref,
+            .decref,
+            .decref_if_initialized,
+            .free,
+            .switch_stmt,
+            .switch_initialized_payload,
+            .join,
+            .jump,
+            .ret,
+            .crash,
+            => false,
+        };
+    }
+
+    fn strMatchStepsWriteLocal(store: *const LirStore, steps: LIR.StrMatchStepSpan, target: LIR.LocalId) bool {
+        const borrowed = store.getStrMatchSteps(steps);
+        for (0..GuardedList.borrowLen(borrowed)) |i| {
+            switch (GuardedList.at(borrowed, i).capture) {
+                .discard => {},
+                .view => |local| if (local == target) return true,
+            }
+        }
+        return false;
+    }
+
+    fn noteStmtDefs(store: *const LirStore, stmt_id: LIR.CFStmtId, write_counts: *std.AutoHashMapUnmanaged(u32, u32), gpa: Allocator) Error!void {
+        switch (store.getCFStmtImmediate(stmt_id).*) {
+            inline .init_uninitialized,
+            .assign_ref,
+            .assign_literal,
+            .assign_call,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .assign_low_level,
+            .assign_list,
+            .assign_struct,
+            .assign_tag,
+            .set_local,
+            => |stmt| {
+                const slot = try write_counts.getOrPut(gpa, @backingInt(stmt.target));
+                if (slot.found_existing) slot.value_ptr.* += 1 else slot.value_ptr.* = 1;
+            },
+            .dyn => |stmt| if (stmt.target) |target| {
+                const slot = try write_counts.getOrPut(gpa, @backingInt(target));
+                if (slot.found_existing) slot.value_ptr.* += 1 else slot.value_ptr.* = 1;
+            },
+            .str_match => |stmt| try noteStrMatchDefs(store, store.stmtRow(stmt.data).steps, write_counts, gpa),
+            .str_match_set => |stmt| {
+                const arms = store.getStrMatchArms(stmt.arms);
+                for (0..GuardedList.borrowLen(arms)) |i| {
+                    try noteStrMatchDefs(store, GuardedList.at(arms, i).steps, write_counts, gpa);
+                }
+            },
+            .store_struct,
+            .store_tag,
+            .debug,
+            .expect,
+            .expect_err,
+            .runtime_error,
+            .comptime_exhaustiveness_failed,
+            .incref,
+            .decref,
+            .decref_if_initialized,
+            .free,
+            .switch_stmt,
+            .switch_initialized_payload,
+            .join,
+            .jump,
+            .ret,
+            .crash,
+            => {},
+        }
+    }
+
+    fn noteStrMatchDefs(store: *const LirStore, steps: LIR.StrMatchStepSpan, write_counts: *std.AutoHashMapUnmanaged(u32, u32), gpa: Allocator) Error!void {
+        const borrowed = store.getStrMatchSteps(steps);
+        for (0..GuardedList.borrowLen(borrowed)) |i| {
+            switch (GuardedList.at(borrowed, i).capture) {
+                .discard => {},
+                .view => |local| {
+                    const slot = try write_counts.getOrPut(gpa, @backingInt(local));
+                    if (slot.found_existing) slot.value_ptr.* += 1 else slot.value_ptr.* = 1;
+                },
+            }
+        }
+    }
+
+    fn appendCfgSuccessors(
+        gpa: Allocator,
+        store: *const LirStore,
+        join_bodies: *const collections.DenseMap(u32, LIR.CFStmtId),
+        stmt_id: LIR.CFStmtId,
+        blocked_edge: ?BlockedEdge,
+        out: *std.ArrayList(LIR.CFStmtId),
+    ) Error!void {
+        switch (store.getCFStmtImmediate(stmt_id).*) {
+            inline .init_uninitialized,
+            .assign_ref,
+            .assign_literal,
+            .assign_call,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .assign_low_level,
+            .assign_list,
+            .assign_struct,
+            .assign_tag,
+            .store_struct,
+            .store_tag,
+            .set_local,
+            .debug,
+            .expect,
+            .incref,
+            .decref,
+            .decref_if_initialized,
+            .free,
+            .dyn,
+            => |stmt| try out.append(gpa, stmt.next),
+            .join => |stmt| try out.append(gpa, stmt.remainder),
+            .jump => |stmt| {
+                if (join_bodies.get(@backingInt(stmt.target))) |body| try out.append(gpa, body);
+            },
+            .switch_stmt => |stmt| {
+                const blocked_default = if (blocked_edge) |edge| edge.switch_stmt == stmt_id and edge.branch_idx == null else false;
+                if (!blocked_default) try out.append(gpa, stmt.default_branch);
+                const branches = store.getCFSwitchBranches(stmt.branches);
+                var i = GuardedList.borrowLen(branches);
+                while (i > 0) {
+                    i -= 1;
+                    const blocked_arm = if (blocked_edge) |edge| edge.switch_stmt == stmt_id and edge.branch_idx == @as(u32, @intCast(i)) else false;
+                    if (!blocked_arm) try out.append(gpa, GuardedList.at(branches, i).body);
+                }
+            },
+            .switch_initialized_payload => |stmt| {
+                try out.append(gpa, stmt.uninitialized_branch);
+                try out.append(gpa, stmt.initialized_branch);
+            },
+            .str_match => |stmt| {
+                try out.append(gpa, stmt.on_miss);
+                try out.append(gpa, stmt.on_match);
+            },
+            .str_match_set => |stmt| {
+                try out.append(gpa, stmt.on_miss);
+                const arms = store.getStrMatchArms(stmt.arms);
+                var i = GuardedList.borrowLen(arms);
+                while (i > 0) {
+                    i -= 1;
+                    try out.append(gpa, GuardedList.at(arms, i).on_match);
+                }
+            },
+            .ret, .crash, .expect_err, .runtime_error, .comptime_exhaustiveness_failed => {},
+        }
+    }
+
+    fn reachesAnyTarget(
+        gpa: Allocator,
+        store: *const LirStore,
+        join_bodies: *const collections.DenseMap(u32, LIR.CFStmtId),
+        entry: LIR.CFStmtId,
+        blocked_stmt: ?LIR.CFStmtId,
+        blocked_edge: ?BlockedEdge,
+        targets: *const std.AutoHashMapUnmanaged(u32, void),
+        visited: *std.AutoHashMapUnmanaged(u32, void),
+        work: *std.ArrayList(LIR.CFStmtId),
+    ) Error!bool {
+        visited.clearRetainingCapacity();
+        work.clearRetainingCapacity();
+        try work.append(gpa, entry);
+        while (work.pop()) |cur| {
+            if (blocked_stmt) |b| if (cur == b) continue;
+            if ((try visited.getOrPut(gpa, @backingInt(cur))).found_existing) continue;
+            if (targets.contains(@backingInt(cur))) return true;
+            try appendCfgSuccessors(gpa, store, join_bodies, cur, blocked_edge, work);
+        }
+        return false;
+    }
+
+    fn pathHasWriteBeforeTarget(
+        gpa: Allocator,
+        store: *const LirStore,
+        join_bodies: *const collections.DenseMap(u32, LIR.CFStmtId),
+        start: LIR.CFStmtId,
+        source: LIR.LocalId,
+        blocked_stmt: ?LIR.CFStmtId,
+        blocked_edge: ?BlockedEdge,
+        targets: *const std.AutoHashMapUnmanaged(u32, void),
+        seen_state: *std.AutoHashMapUnmanaged(u32, u8),
+        work: *std.ArrayList(DirtyItem),
+        succs: *std.ArrayList(LIR.CFStmtId),
+    ) Error!bool {
+        seen_state.clearRetainingCapacity();
+        work.clearRetainingCapacity();
+        try work.append(gpa, .{ .stmt = start, .dirty = false });
+        while (work.pop()) |item| {
+            if (blocked_stmt) |b| if (item.stmt == b) continue;
+            const bit: u8 = if (item.dirty) 2 else 1;
+            const slot = try seen_state.getOrPut(gpa, @backingInt(item.stmt));
+            if (slot.found_existing) {
+                if ((slot.value_ptr.* & bit) != 0) continue;
+                slot.value_ptr.* |= bit;
+            } else {
+                slot.value_ptr.* = bit;
+            }
+            if (item.dirty and targets.contains(@backingInt(item.stmt))) return true;
+            const next_dirty = item.dirty or stmtWritesLocal(store, item.stmt, source);
+            succs.clearRetainingCapacity();
+            try appendCfgSuccessors(gpa, store, join_bodies, item.stmt, blocked_edge, succs);
+            for (succs.items) |succ| {
+                try work.append(gpa, .{ .stmt = succ, .dirty = next_dirty });
+            }
+        }
+        return false;
+    }
+};
+
+/// Normalizes direct `ref.tag_payload` reads of a concrete tag union's
+/// multi-refcounted-field `.struct_` variant into one borrowed
+/// `ref.tag_payload_struct` view plus `ref.field` reads whenever a single
+/// dominating insertion point guarantees the variant and no intervening write
+/// rebinds the union. This feeds multi-child algebraic data types into ARC's
+/// payload-view field-take and owned-parameter specialization machinery.
+pub fn normalizeTagPayloadViews(
+    gpa: Allocator,
+    store: *LirStore,
+    layouts: *const layout_mod.Store,
+) Error!void {
+    const proc_count = store.procSpecCount();
+    if (proc_count == 0) return;
+
+    // Identify statements shared across multiple procs so we never mutate one.
+    const stmt_count = store.cfStmtCount();
+    const stmt_owner = try gpa.alloc(u32, stmt_count);
+    defer gpa.free(stmt_owner);
+    const owner_none: u32 = std.math.maxInt(u32);
+    const owner_shared: u32 = std.math.maxInt(u32) - 1;
+    @memset(stmt_owner, owner_none);
+
+    var owner_work = std.ArrayList(LIR.CFStmtId).empty;
+    defer owner_work.deinit(gpa);
+    var proc_has_shared = try gpa.alloc(bool, proc_count);
+    defer gpa.free(proc_has_shared);
+    @memset(proc_has_shared, false);
+
+    for (0..proc_count) |proc_index| {
+        const body = store.getProcSpecImmediate(@fromBackingInt(@intCast(proc_index))).body.get() orelse continue;
+        owner_work.clearRetainingCapacity();
+        try owner_work.append(gpa, body);
+        while (owner_work.pop()) |cur| {
+            const idx = @backingInt(cur);
+            if (idx >= stmt_owner.len) continue;
+            if (stmt_owner[idx] == proc_index) continue;
+            if (stmt_owner[idx] == owner_none) {
+                stmt_owner[idx] = @intCast(proc_index);
+            } else {
+                if (stmt_owner[idx] != owner_shared) proc_has_shared[stmt_owner[idx]] = true;
+                stmt_owner[idx] = owner_shared;
+                proc_has_shared[proc_index] = true;
+                continue;
+            }
+            switch (store.getCFStmtImmediate(cur).*) {
+                inline .init_uninitialized,
+                .assign_ref,
+                .assign_literal,
+                .assign_call,
+                .assign_call_erased,
+                .assign_packed_erased_fn,
+                .assign_low_level,
+                .assign_list,
+                .assign_struct,
+                .assign_tag,
+                .store_struct,
+                .store_tag,
+                .set_local,
+                .debug,
+                .expect,
+                .incref,
+                .decref,
+                .decref_if_initialized,
+                .free,
+                .dyn,
+                => |stmt| try owner_work.append(gpa, stmt.next),
+                .join => |stmt| {
+                    try owner_work.append(gpa, stmt.body);
+                    try owner_work.append(gpa, stmt.remainder);
+                },
+                .switch_stmt => |stmt| {
+                    try owner_work.append(gpa, stmt.default_branch);
+                    const branches = store.getCFSwitchBranches(stmt.branches);
+                    for (0..GuardedList.borrowLen(branches)) |i| try owner_work.append(gpa, GuardedList.at(branches, i).body);
+                },
+                .switch_initialized_payload => |stmt| {
+                    try owner_work.append(gpa, stmt.initialized_branch);
+                    try owner_work.append(gpa, stmt.uninitialized_branch);
+                },
+                .str_match => |stmt| {
+                    try owner_work.append(gpa, stmt.on_match);
+                    try owner_work.append(gpa, stmt.on_miss);
+                },
+                .str_match_set => |stmt| {
+                    try owner_work.append(gpa, stmt.on_miss);
+                    const arms = store.getStrMatchArms(stmt.arms);
+                    for (0..GuardedList.borrowLen(arms)) |i| try owner_work.append(gpa, GuardedList.at(arms, i).on_match);
+                },
+                .jump, .ret, .crash, .expect_err, .runtime_error, .comptime_exhaustiveness_failed => {},
+            }
+        }
+    }
+
+    var join_bodies = collections.DenseMap(u32, LIR.CFStmtId).init(gpa);
+    defer join_bodies.deinit();
+    var visited = std.AutoHashMapUnmanaged(u32, void).empty;
+    defer visited.deinit(gpa);
+    var work = std.ArrayList(LIR.CFStmtId).empty;
+    defer work.deinit(gpa);
+    var existing_payload_struct = std.AutoHashMapUnmanaged(u32, void).empty;
+    defer existing_payload_struct.deinit(gpa);
+    var write_counts = std.AutoHashMapUnmanaged(u32, u32).empty;
+    defer write_counts.deinit(gpa);
+    var disc_defs = std.AutoHashMapUnmanaged(u32, PayloadViewNorm.DiscDef).empty;
+    defer disc_defs.deinit(gpa);
+    var disc_switches = std.ArrayList(PayloadViewNorm.DiscSwitch).empty;
+    defer disc_switches.deinit(gpa);
+    var groups = std.AutoHashMapUnmanaged(u32, PayloadViewNorm.Group).empty;
+    defer {
+        var it = groups.valueIterator();
+        while (it.next()) |g| g.reads.deinit(gpa);
+        groups.deinit(gpa);
+    }
+    var group_order = std.ArrayList(u32).empty;
+    defer group_order.deinit(gpa);
+    var targets = std.AutoHashMapUnmanaged(u32, void).empty;
+    defer targets.deinit(gpa);
+    var seen_state = std.AutoHashMapUnmanaged(u32, u8).empty;
+    defer seen_state.deinit(gpa);
+    var dirty_work = std.ArrayList(PayloadViewNorm.DirtyItem).empty;
+    defer dirty_work.deinit(gpa);
+    var succs = std.ArrayList(LIR.CFStmtId).empty;
+    defer succs.deinit(gpa);
+    var new_frame_locals = std.ArrayList(LIR.LocalId).empty;
+    defer new_frame_locals.deinit(gpa);
+
+    for (0..proc_count) |proc_index| {
+        if (proc_has_shared[proc_index]) continue;
+        const proc_id: LIR.LirProcSpecId = @fromBackingInt(@intCast(proc_index));
+        const body = store.getProcSpecImmediate(proc_id).body.get() orelse continue;
+
+        join_bodies.clearRetainingCapacity();
+        visited.clearRetainingCapacity();
+        work.clearRetainingCapacity();
+        existing_payload_struct.clearRetainingCapacity();
+        write_counts.clearRetainingCapacity();
+        disc_defs.clearRetainingCapacity();
+        disc_switches.clearRetainingCapacity();
+        {
+            var it = groups.valueIterator();
+            while (it.next()) |g| g.reads.deinit(gpa);
+            groups.clearRetainingCapacity();
+        }
+        group_order.clearRetainingCapacity();
+        new_frame_locals.clearRetainingCapacity();
+
+        // Pass 1: collect all join bodies declared in this proc.
+        try work.append(gpa, body);
+        while (work.pop()) |cur| {
+            if ((try visited.getOrPut(gpa, @backingInt(cur))).found_existing) continue;
+            switch (store.getCFStmtImmediate(cur).*) {
+                inline .init_uninitialized,
+                .assign_ref,
+                .assign_literal,
+                .assign_call,
+                .assign_call_erased,
+                .assign_packed_erased_fn,
+                .assign_low_level,
+                .assign_list,
+                .assign_struct,
+                .assign_tag,
+                .store_struct,
+                .store_tag,
+                .set_local,
+                .debug,
+                .expect,
+                .incref,
+                .decref,
+                .decref_if_initialized,
+                .free,
+                .dyn,
+                => |stmt| try work.append(gpa, stmt.next),
+                .join => |stmt| {
+                    try join_bodies.put(@backingInt(stmt.id), stmt.body);
+                    try work.append(gpa, stmt.body);
+                    try work.append(gpa, stmt.remainder);
+                },
+                .switch_stmt => |stmt| {
+                    try work.append(gpa, stmt.default_branch);
+                    const branches = store.getCFSwitchBranches(stmt.branches);
+                    for (0..GuardedList.borrowLen(branches)) |i| try work.append(gpa, GuardedList.at(branches, i).body);
+                },
+                .switch_initialized_payload => |stmt| {
+                    try work.append(gpa, stmt.initialized_branch);
+                    try work.append(gpa, stmt.uninitialized_branch);
+                },
+                .str_match => |stmt| {
+                    try work.append(gpa, stmt.on_match);
+                    try work.append(gpa, stmt.on_miss);
+                },
+                .str_match_set => |stmt| {
+                    try work.append(gpa, stmt.on_miss);
+                    const arms = store.getStrMatchArms(stmt.arms);
+                    for (0..GuardedList.borrowLen(arms)) |i| try work.append(gpa, GuardedList.at(arms, i).on_match);
+                },
+                .jump, .ret, .crash, .expect_err, .runtime_error, .comptime_exhaustiveness_failed => {},
+            }
+        }
+
+        // Pass 2: CFG DFS from entry to collect qualifying tag_payload reads
+        // in DFS discovery order, existing tag_payload_struct views, and
+        // discriminant switches.
+        visited.clearRetainingCapacity();
+        work.clearRetainingCapacity();
+        try work.append(gpa, body);
+        while (work.pop()) |cur| {
+            if ((try visited.getOrPut(gpa, @backingInt(cur))).found_existing) continue;
+            try PayloadViewNorm.noteStmtDefs(store, cur, &write_counts, gpa);
+            switch (store.getCFStmtImmediate(cur).*) {
+                .assign_ref => |assign| switch (assign.op.kind) {
+                    .tag_payload_struct => {
+                        try existing_payload_struct.put(gpa, @backingInt(assign.op.source), {});
+                    },
+                    .discriminant => {
+                        try disc_defs.put(gpa, @backingInt(assign.target), .{
+                            .source = assign.op.source,
+                            .stmt = cur,
+                        });
+                    },
+                    .tag_payload => {
+                        const source = assign.op.source;
+                        const source_local = store.getLocal(source);
+                        if (source_local.dyn == null) {
+                            const source_layout = layouts.getLayout(source_local.layout_idx);
+                            if (source_layout.tag == .tag_union) {
+                                const info = layouts.getTagUnionInfo(source_layout);
+                                if (assign.op.variant_index < info.variants.len) {
+                                    const payload_layout_idx = info.variants.get(assign.op.variant_index).payload_layout;
+                                    const payload_layout = layouts.getLayout(payload_layout_idx);
+                                    if (payload_layout.tag == .struct_ and
+                                        structHasMultipleRcFields(layouts, payload_layout) and
+                                        structFieldBySemanticIndex(layouts, payload_layout, assign.op.index) != null)
+                                    {
+                                        const source_idx = @backingInt(source);
+                                        const slot = try groups.getOrPut(gpa, source_idx);
+                                        if (!slot.found_existing) {
+                                            slot.value_ptr.* = .{
+                                                .variant_index = assign.op.variant_index,
+                                                .tag_discriminant = assign.op.tag_discriminant,
+                                                .payload_layout_idx = payload_layout_idx,
+                                            };
+                                            try group_order.append(gpa, source_idx);
+                                        } else if (slot.value_ptr.variant_index != assign.op.variant_index or
+                                            slot.value_ptr.tag_discriminant != assign.op.tag_discriminant)
+                                        {
+                                            slot.value_ptr.ambiguous = true;
+                                        }
+                                        if (layouts.layoutContainsRefcounted(layouts.getLayout(store.getLocal(assign.target).layout_idx))) {
+                                            slot.value_ptr.has_rc_read = true;
+                                        }
+                                        try slot.value_ptr.reads.append(gpa, cur);
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .local, .field, .list_reinterpret, .nominal => {},
+                },
+                .switch_stmt => |sw| {
+                    if (disc_defs.get(@backingInt(sw.cond))) |disc| {
+                        const source_local = store.getLocal(disc.source);
+                        if (source_local.dyn == null) {
+                            const source_layout = layouts.getLayout(source_local.layout_idx);
+                            if (source_layout.tag == .tag_union) {
+                                const info = layouts.getTagUnionInfo(source_layout);
+                                const branches = store.getCFSwitchBranches(sw.branches);
+                                const branch_len = GuardedList.borrowLen(branches);
+                                for (0..branch_len) |i| {
+                                    const br = GuardedList.at(branches, i);
+                                    try disc_switches.append(gpa, .{
+                                        .switch_stmt = cur,
+                                        .disc_local = sw.cond,
+                                        .disc_stmt = disc.stmt,
+                                        .source = disc.source,
+                                        .branch_idx = @intCast(i),
+                                        .disc_value = br.value,
+                                    });
+                                }
+                                if (info.variants.len == 2 and branch_len == 1) {
+                                    const only_val = GuardedList.at(branches, 0).value;
+                                    if (only_val == 0 or only_val == 1) {
+                                        try disc_switches.append(gpa, .{
+                                            .switch_stmt = cur,
+                                            .disc_local = sw.cond,
+                                            .disc_stmt = disc.stmt,
+                                            .source = disc.source,
+                                            .branch_idx = null,
+                                            .disc_value = 1 - only_val,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                .init_uninitialized,
+                .assign_literal,
+                .assign_call,
+                .assign_call_erased,
+                .assign_packed_erased_fn,
+                .assign_low_level,
+                .assign_list,
+                .assign_struct,
+                .assign_tag,
+                .store_struct,
+                .store_tag,
+                .set_local,
+                .debug,
+                .expect,
+                .expect_err,
+                .runtime_error,
+                .comptime_exhaustiveness_failed,
+                .incref,
+                .decref,
+                .decref_if_initialized,
+                .free,
+                .switch_initialized_payload,
+                .str_match,
+                .str_match_set,
+                .join,
+                .jump,
+                .ret,
+                .crash,
+                .dyn,
+                => {},
+            }
+            try PayloadViewNorm.appendCfgSuccessors(gpa, store, &join_bodies, cur, null, &work);
+        }
+
+        if (group_order.items.len == 0) continue;
+
+        for (group_order.items) |source_idx| {
+            const group = groups.getPtr(source_idx).?;
+            if (group.ambiguous or !group.has_rc_read or group.reads.items.len == 0) continue;
+            if (existing_payload_struct.contains(source_idx)) continue;
+            const source: LIR.LocalId = @fromBackingInt(source_idx);
+
+            // Option A: insert the payload view at the first discovered read
+            // when it dominates all reads of this group with no intervening write.
+            const first_read = group.reads.items[0];
+            targets.clearRetainingCapacity();
+            for (group.reads.items[1..]) |r| try targets.put(gpa, @backingInt(r), {});
+            const first_dominates = group.reads.items.len == 1 or
+                !try PayloadViewNorm.reachesAnyTarget(gpa, store, &join_bodies, body, first_read, null, &targets, &visited, &work);
+            if (first_dominates) {
+                try targets.put(gpa, @backingInt(first_read), {});
+                const first_next = store.getCFStmtImmediate(first_read).assign_ref.next;
+                const write_between = try PayloadViewNorm.pathHasWriteBeforeTarget(
+                    gpa,
+                    store,
+                    &join_bodies,
+                    first_next,
+                    source,
+                    first_read,
+                    null,
+                    &targets,
+                    &seen_state,
+                    &dirty_work,
+                    &succs,
+                );
+                if (!write_between) {
+                    const view_local = try store.addLocal(.{ .layout_idx = group.payload_layout_idx });
+                    try new_frame_locals.append(gpa, view_local);
+                    const first_stmt = store.getCFStmtImmediate(first_read).assign_ref;
+                    const first_origin = store.stmtOrigin(first_read);
+                    const cloned_first = try store.addCFStmt(.{ .assign_ref = .{
+                        .target = first_stmt.target,
+                        .op = .field(view_local, first_stmt.op.index),
+                        .extra = first_stmt.extra,
+                        .next = first_stmt.next,
+                    } }, first_origin);
+                    try store.replaceCFStmt(first_read, .{ .assign_ref = .{
+                        .target = view_local,
+                        .op = .tagPayloadStruct(source, group.variant_index, group.tag_discriminant),
+                        .next = cloned_first,
+                    } }, first_origin);
+                    for (group.reads.items[1..]) |r| {
+                        const ptr = store.getCFStmtPtr(r);
+                        ptr.assign_ref.op = .field(view_local, ptr.assign_ref.op.index);
+                    }
+                    continue;
+                }
+            }
+
+            // Option B: when pure reads were sunk into sibling branches inside
+            // the variant's match arm, insert the payload view on the single
+            // dominating discriminant-switch branch edge.
+            targets.clearRetainingCapacity();
+            for (group.reads.items) |r| try targets.put(gpa, @backingInt(r), {});
+            for (disc_switches.items) |sw| {
+                if (sw.source != source or sw.disc_value != group.tag_discriminant) continue;
+                if ((write_counts.get(@backingInt(sw.disc_local)) orelse 0) != 1) continue;
+                var sw_target = std.AutoHashMapUnmanaged(u32, void).empty;
+                defer sw_target.deinit(gpa);
+                try sw_target.put(gpa, @backingInt(sw.switch_stmt), {});
+                const disc_next = store.getCFStmtImmediate(sw.disc_stmt).assign_ref.next;
+                const mutated_before_switch = try PayloadViewNorm.pathHasWriteBeforeTarget(
+                    gpa,
+                    store,
+                    &join_bodies,
+                    disc_next,
+                    source,
+                    sw.disc_stmt,
+                    null,
+                    &sw_target,
+                    &seen_state,
+                    &dirty_work,
+                    &succs,
+                );
+                if (mutated_before_switch) continue;
+
+                const blocked = PayloadViewNorm.BlockedEdge{ .switch_stmt = sw.switch_stmt, .branch_idx = sw.branch_idx };
+                if (try PayloadViewNorm.reachesAnyTarget(gpa, store, &join_bodies, body, null, blocked, &targets, &visited, &work)) continue;
+
+                const switch_data = store.getCFStmtImmediate(sw.switch_stmt).switch_stmt;
+                const branch_body = if (sw.branch_idx) |b_idx|
+                    GuardedList.at(store.getCFSwitchBranches(switch_data.branches), b_idx).body
+                else
+                    switch_data.default_branch;
+
+                const write_between = try PayloadViewNorm.pathHasWriteBeforeTarget(
+                    gpa,
+                    store,
+                    &join_bodies,
+                    branch_body,
+                    source,
+                    null,
+                    blocked,
+                    &targets,
+                    &seen_state,
+                    &dirty_work,
+                    &succs,
+                );
+                if (write_between) continue;
+
+                const view_local = try store.addLocal(.{ .layout_idx = group.payload_layout_idx });
+                try new_frame_locals.append(gpa, view_local);
+                const view_stmt = try store.addCFStmt(.{ .assign_ref = .{
+                    .target = view_local,
+                    .op = .tagPayloadStruct(source, group.variant_index, group.tag_discriminant),
+                    .next = branch_body,
+                } }, store.stmtOrigin(sw.switch_stmt));
+                if (sw.branch_idx) |b_idx| {
+                    const old_branches = store.getCFSwitchBranches(switch_data.branches);
+                    const branch_len = GuardedList.borrowLen(old_branches);
+                    var updated_branches = try gpa.alloc(LIR.CFSwitchBranch, branch_len);
+                    defer gpa.free(updated_branches);
+                    for (0..branch_len) |i| updated_branches[i] = GuardedList.at(old_branches, i);
+                    updated_branches[b_idx].body = view_stmt;
+                    const new_span = try store.addCFSwitchBranches(updated_branches);
+                    store.getCFStmtPtr(sw.switch_stmt).switch_stmt.branches = new_span;
+                } else {
+                    store.getCFStmtPtr(sw.switch_stmt).switch_stmt.default_branch = view_stmt;
+                }
+                for (group.reads.items) |r| {
+                    const ptr = store.getCFStmtPtr(r);
+                    ptr.assign_ref.op = .field(view_local, ptr.assign_ref.op.index);
+                }
+                break;
+            }
+        }
+
+        if (new_frame_locals.items.len != 0) {
+            const old_locals = store.getLocalSpan(store.getProcSpecImmediate(proc_id).frame_locals);
+            const old_len = GuardedList.borrowLen(old_locals);
+            var merged = try gpa.alloc(LIR.LocalId, old_len + new_frame_locals.items.len);
+            defer gpa.free(merged);
+            for (0..old_len) |i| merged[i] = GuardedList.at(old_locals, i);
+            @memcpy(merged[old_len..], new_frame_locals.items);
+            const new_span = try store.addLocalSpan(merged);
+            store.getProcSpecPtr(proc_id).frame_locals = new_span;
+        }
+    }
 }

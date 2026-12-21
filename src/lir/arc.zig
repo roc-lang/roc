@@ -612,6 +612,7 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
     };
     const timing = options.timing;
     var step_started = timingNow(timing);
+    try arc_dismantle.normalizeTagPayloadViews(store.allocator, store, layouts);
     const local_contains_refcounted = try arc_solve.computeLocalContainsRefcounted(store.allocator, store, layouts);
     step_started = timingLap(timing, step_started, .refcounted_locals);
     defer store.allocator.free(local_contains_refcounted);
@@ -8596,6 +8597,10 @@ const Inserter = struct {
         if (extent == .container and residual_mask == container.full_mask) return other_variant;
 
         const arm = try self.releaseResidualFields(local, view.view, container, residual_mask, cause, next);
+        const local_layout = self.layouts.getLayout(self.store.getLocal(local).layout_idx);
+        if (local_layout.tag == .tag_union and self.layouts.getTagUnionInfo(local_layout).variants.len == 1) {
+            return arm;
+        }
         const discriminant = try self.store.addLocal(.{ .layout_idx = .u32 });
         try self.dismantle_temps.append(self.lane_allocator, discriminant);
         const branches = try self.store.addCFSwitchBranches(&[_]LIR.CFSwitchBranch{
@@ -20728,6 +20733,95 @@ test "RC repeated union projections keep their field across a result join" {
     _ = try insert(&f.store, &f.layouts, .{ .specialize = true });
 }
 
+test "RC multiple borrowed tag_payload_struct views dismantle via complete_takes without extra increfs" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    // A single-variant tag union wrapping a 2-list struct has two mutually
+    // exclusive borrowed `tag_payload_struct` views: one branch takes both
+    // lists to rebuild the struct, and the other only reads a list length.
+    // Even though `notePayloadView` marks the union's single-view shortcut
+    // ambiguous, the taking view is an ownership-complete projection and must
+    // still dismantle via `complete_takes` with zero increfs on its fields.
+    const data_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = f.list_i64 },
+    });
+    const union_layout = try f.layouts.putTagUnion(&.{data_layout});
+
+    const flag = try f.local(.u8);
+    const l0 = try f.local(f.list_i64);
+    const l1 = try f.local(f.list_i64);
+    const init_data = try f.local(data_layout);
+    const u = try f.local(union_layout);
+    const take_view = try f.local(data_layout);
+    const read_view = try f.local(data_layout);
+    const f0 = try f.local(f.list_i64);
+    const f1 = try f.local(f.list_i64);
+    const f1_updated = try f.local(f.list_i64);
+    const rebuilt = try f.local(data_layout);
+    const out_u = try f.local(union_layout);
+    const read_f0 = try f.local(f.list_i64);
+    const len_val = try f.local(.i64);
+    const fresh_a = try f.local(f.list_i64);
+    const fresh_b = try f.local(f.list_i64);
+    const fresh_data = try f.local(data_layout);
+    const fresh_u = try f.local(union_layout);
+
+    // Branch 0 (taking view): `take_view = tag_payload_struct u v0`; take f0 and f1, update f1, rebuild.
+    const br0 = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = take_view,
+        .op = .tagPayloadStruct(u, 0, 0),
+        .next = try f.assignRefField(f0, take_view, 0, try f.assignRefField(f1, take_view, 1, try f.assignLowLevel(
+            f1_updated,
+            &.{f1},
+            LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+            try f.assignStruct(rebuilt, &.{ f0, f1_updated }, try f.store.addCFStmt(.{ .assign_tag = .{
+                .target = out_u,
+                .variant_index = 0,
+                .discriminant = 0,
+                .payload = rebuilt,
+                .next = try f.ret(out_u),
+            } }, .test_fixture)),
+        ))),
+    } }, .test_fixture);
+
+    // Branch 1 (read-only view): `read_view = tag_payload_struct u v0`; inspect length and return fresh union.
+    const br1 = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = read_view,
+        .op = .tagPayloadStruct(u, 0, 0),
+        .next = try f.assignRefField(read_f0, read_view, 0, try f.assignLowLevel(
+            len_val,
+            &.{read_f0},
+            LIR.LowLevel.list_len.rcEffect(),
+            try f.assignList(fresh_a, &.{}, try f.assignList(fresh_b, &.{}, try f.assignStruct(fresh_data, &.{ fresh_a, fresh_b }, try f.store.addCFStmt(.{ .assign_tag = .{
+                .target = fresh_u,
+                .variant_index = 0,
+                .discriminant = 0,
+                .payload = fresh_data,
+                .next = try f.ret(fresh_u),
+            } }, .test_fixture)))),
+        )),
+    } }, .test_fixture);
+
+    const sw = try f.switchStmt(flag, br0, br1, null);
+    const make_u = try f.store.addCFStmt(.{ .assign_tag = .{
+        .target = u,
+        .variant_index = 0,
+        .discriminant = 0,
+        .payload = init_data,
+        .next = sw,
+    } }, .test_fixture);
+    const body = try f.assignList(l0, &.{}, try f.assignList(l1, &.{}, try f.assignStruct(init_data, &.{ l0, l1 }, make_u)));
+    const proc = try f.addProc(&.{flag}, body, union_layout);
+    f.store.getProcSpecPtr(proc).exported = true;
+
+    _ = try insert(&f.store, &f.layouts, .{ .specialize = true });
+    try testing.expectEqual(@as(usize, 0), f.countRc(f0, .incref));
+    try testing.expectEqual(@as(usize, 0), f.countRc(f1, .incref));
+    try testing.expectEqual(@as(usize, 0), f.countRc(take_view, .incref));
+}
+
 test "RC complete projection after a rebind of its root keeps its own read" {
     try checkProjectionAfterRebind(false);
     try checkProjectionAfterRebind(true);
@@ -23463,5 +23557,246 @@ test "RC field death: a loop exiting through a join, reading the list only on it
     const tag_assign = try f.assignI64(tag, 7, build);
     const start = try f.assignList(list, &.{}, tag_assign);
     _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+}
+
+test "ARC multi-field tag_payload normalizes to payload view and specializes borrowed union param" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    // Multi-RC-field tag union: Empty | Node(I64, Str, Str)
+    const node_layout = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = .i64 },
+        .{ .index = 1, .layout = .str },
+        .{ .index = 2, .layout = .str },
+    });
+    const tree_layout = try f.layouts.putTagUnion(&.{ .zst, node_layout });
+
+    // Worker: match tree { Node(_, l, r) => if pick == 0 { l } else { r }, Empty => fresh_str }
+    // Reads both RC fields through direct `ref.tag_payload`; only one is returned per branch.
+    // Base signature borrows `tree`, while a caller passing a dying `tree` should select an
+    // owned variant that takes the returned field with zero incref and releases only the sibling.
+    const tree_param = try f.local(tree_layout);
+    const pick_param = try f.local(.i64);
+    const disc = try f.local(.u32);
+    const left = try f.local(.str);
+    const right = try f.local(.str);
+    const empty_str = try f.local(.str);
+
+    const ret_left = try f.ret(left);
+    const read_left = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = left,
+        .op = .tagPayload(tree_param, 1, 1, 1),
+        .next = ret_left,
+    } }, .test_fixture);
+    const ret_right = try f.ret(right);
+    const read_right = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = right,
+        .op = .tagPayload(tree_param, 2, 1, 1),
+        .next = ret_right,
+    } }, .test_fixture);
+    const pick_switch = try f.switchStmt(pick_param, read_left, read_right, null);
+    const ret_empty = try f.ret(empty_str);
+    const make_empty = try f.assignFreshStr(empty_str, ret_empty);
+    const branches = try f.store.addCFSwitchBranches(&.{
+        .{ .value = 1, .body = pick_switch },
+    });
+    const disc_switch = try f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = disc,
+        .branches = branches,
+        .default_branch = make_empty,
+    } }, .test_fixture);
+    const read_disc = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = disc,
+        .op = .discriminant(tree_param),
+        .next = disc_switch,
+    } }, .test_fixture);
+    const worker = try f.addProc(&.{ tree_param, pick_param }, read_disc, .str);
+
+    // Caller builds a fresh Node from two heap strings and passes it dying to `worker`.
+    const k = try f.local(.i64);
+    const a = try f.local(.str);
+    const b = try f.local(.str);
+    const payload = try f.local(node_layout);
+    const node = try f.local(tree_layout);
+    const pick = try f.local(.i64);
+    const res = try f.local(.str);
+    const caller_ret = try f.ret(res);
+    const caller_call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = res,
+        .proc = worker,
+        .args = try f.span(&.{ node, pick }),
+        .next = caller_ret,
+    } }, .test_fixture);
+    const set_pick = try f.assignI64(pick, 0, caller_call);
+    const make_node = try f.assignTag(node, 1, payload, set_pick);
+    const make_payload = try f.assignStruct(payload, &.{ k, a, b }, make_node);
+    const make_b = try f.assignFreshStr(b, make_payload);
+    const make_a = try f.assignFreshStr(a, make_b);
+    const caller_body = try f.assignI64(k, 42, make_a);
+    const caller = try f.addProc(&.{}, caller_body, .str);
+    f.store.getProcSpecPtr(caller).frame_locals = try f.span(&.{ k, a, b, payload, node, pick, res });
+
+    const base_proc_count = f.store.procSpecCount();
+    try f.run();
+
+    // Caller selects an owned-parameter variant of `worker` and moves `node` without retaining it.
+    const call = try f.directCallTo(caller, res);
+    try testing.expect(@backingInt(call.proc) >= base_proc_count);
+    try testing.expectEqual(@as(usize, 0), f.countRc(node, .incref));
+    try testing.expectEqual(@as(usize, 0), f.countRc(node, .decref));
+    const variant_sig = arc_sig.RcSig{ .borrowed_params = @intCast(f.store.getProcSpecImmediate(call.proc).rc_borrowed_params) };
+    try testing.expectEqual(arc_sig.Mode.owned, variant_sig.paramMode(0));
+
+    // Inside the specialized variant, neither taken field is retained.
+    var variant_increfs: usize = 0;
+    const variant_body = f.store.getProcSpecImmediate(call.proc).body.get().?;
+    var visited = std.AutoHashMapUnmanaged(u32, void).empty;
+    defer visited.deinit(testing.allocator);
+    var stack = std.ArrayList(LIR.CFStmtId).empty;
+    defer stack.deinit(testing.allocator);
+    try stack.append(testing.allocator, variant_body);
+    while (stack.pop()) |cur| {
+        if ((try visited.getOrPut(testing.allocator, @backingInt(cur))).found_existing) continue;
+        switch (f.store.getCFStmt(cur)) {
+            .incref => |inc| {
+                variant_increfs += 1;
+                try stack.append(testing.allocator, inc.next);
+            },
+            inline .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .decref, .decref_if_initialized, .free, .dyn => |s| try stack.append(testing.allocator, s.next),
+            .switch_stmt => |sw| {
+                try stack.append(testing.allocator, sw.default_branch);
+                const brs = f.store.getCFSwitchBranches(sw.branches);
+                for (0..GuardedList.borrowLen(brs)) |i| try stack.append(testing.allocator, GuardedList.at(brs, i).body);
+            },
+            .join => |j| {
+                try stack.append(testing.allocator, j.body);
+                try stack.append(testing.allocator, j.remainder);
+            },
+            .jump, .ret, .crash, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .switch_initialized_payload, .str_match, .str_match_set => {},
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), variant_increfs);
+}
+
+test "ARC owned join-param multi-field tag union dismantles per iteration" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    const node_layout = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = .i64 },
+        .{ .index = 1, .layout = f.list_i64 },
+        .{ .index = 2, .layout = f.list_i64 },
+    });
+    const tree_layout = try f.layouts.putTagUnion(&.{ .zst, node_layout });
+
+    const param = try f.local(tree_layout);
+    const cond = try f.local(.i64);
+    const state = try f.local(tree_layout);
+    const disc = try f.local(.u32);
+    const k = try f.local(.i64);
+    const l = try f.local(f.list_i64);
+    const r = try f.local(f.list_i64);
+    const rebuilt_payload = try f.local(node_layout);
+    const rebuilt = try f.local(tree_layout);
+    const empty_out = try f.local(f.list_i64);
+    const join_id = f.freshJoinPointId();
+
+    // Loop that dismantles `state` (a multi-field tag union join param), swaps its
+    // two list fields into a fresh Node, and reinitializes `state` on the backedge.
+    const ret_empty = try f.ret(empty_out);
+    const make_empty = try f.assignList(empty_out, &.{}, ret_empty);
+    const ret_l = try f.ret(l);
+
+    const back_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const rebind = try f.setLocal(state, rebuilt, .initialize_join_param, back_jump);
+    const make_rebuilt = try f.assignTag(rebuilt, 1, rebuilt_payload, rebind);
+    const make_payload = try f.assignStruct(rebuilt_payload, &.{ k, r, l }, make_rebuilt);
+    const cond_switch = try f.switchStmt(cond, ret_l, make_payload, null);
+    const read_r = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = r,
+        .op = .tagPayload(state, 2, 1, 1),
+        .next = cond_switch,
+    } }, .test_fixture);
+    const read_l = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = l,
+        .op = .tagPayload(state, 1, 1, 1),
+        .next = read_r,
+    } }, .test_fixture);
+    const read_k = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = k,
+        .op = .tagPayload(state, 0, 1, 1),
+        .next = read_l,
+    } }, .test_fixture);
+    const branches = try f.store.addCFSwitchBranches(&.{
+        .{ .value = 1, .body = read_k },
+    });
+    const disc_switch = try f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = disc,
+        .branches = branches,
+        .default_branch = make_empty,
+    } }, .test_fixture);
+    const read_disc = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = disc,
+        .op = .discriminant(state),
+        .next = disc_switch,
+    } }, .test_fixture);
+    const entry_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_state = try f.setLocal(state, param, .initialize_join_param, entry_jump);
+    const join_stmt = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.span(&.{state}),
+        .body = read_disc,
+        .remainder = init_state,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{ param, cond }, join_stmt, f.list_i64);
+    try f.run();
+
+    // Taking `l` and `r` out of the owned join cell `state` requires zero retains on them.
+    try testing.expectEqual(@as(usize, 0), f.countRc(l, .incref));
+    try testing.expectEqual(@as(usize, 0), f.countRc(r, .incref));
+}
+
+test "ARC multi-field tag union with two multi-RC variants declines payload-view normalization cleanly" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    const pair_layout = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = f.list_i64 },
+    });
+    const two_variant_layout = try f.layouts.putTagUnion(&.{ pair_layout, pair_layout });
+
+    const param = try f.local(two_variant_layout);
+    const disc = try f.local(.u32);
+    const a0 = try f.local(f.list_i64);
+    const b1 = try f.local(f.list_i64);
+
+    const ret_a0 = try f.ret(a0);
+    const read_a0 = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = a0,
+        .op = .tagPayload(param, 0, 0, 0),
+        .next = ret_a0,
+    } }, .test_fixture);
+    const ret_b1 = try f.ret(b1);
+    const read_b1 = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = b1,
+        .op = .tagPayload(param, 1, 1, 1),
+        .next = ret_b1,
+    } }, .test_fixture);
+    const branches = try f.store.addCFSwitchBranches(&.{
+        .{ .value = 0, .body = read_a0 },
+    });
+    const disc_switch = try f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = disc,
+        .branches = branches,
+        .default_branch = read_b1,
+    } }, .test_fixture);
+    const read_disc = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = disc,
+        .op = .discriminant(param),
+        .next = disc_switch,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{param}, read_disc, f.list_i64);
     try f.run();
 }

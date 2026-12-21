@@ -30527,23 +30527,32 @@ bindings take this form: the payload of `match dict { HashMap(data) => ... }`
 is owned when some branch moves `data` whole, and the branch that reads its
 fields still updates them in place.
 
-A tag union qualifies through a payload view. The union must be owned, bound
-once (an owned parameter never reassigned in the body, or a local bound once by
-a value-producing statement), and not a join parameter, and
-every occurrence of it must be a discriminant read, a borrowed pure alias, an
+A tag union qualifies through a payload view. The union may be an owned local
+bound once by a value-producing statement, a procedure parameter (including one
+solved borrowed, which dismantles in emissions that override it to owned and
+publishes parameter benefits exactly like a struct parameter), or an explicitly
+initialized owned join parameter (every write an `initialize_join_param`
+statement, which starts a fresh intact field domain per iteration). Every other
+occurrence of the union must be a discriminant read, a borrowed pure alias, an
 operand-position whole use, or exactly one borrowed `tag_payload_struct` view
-that owns every refcounted byte of the union (the union's other variants carry
-none). That view is the struct candidate, judged by the struct rules above;
-its takes spend the union's unit, and the union is the container ARC releases
-residually. No discriminant read of the union needs to exist: the residual
-dispatch reads the discriminant into its own `u32` scratch local, the width of
-every LIR tag id, so a payload view with no guarding switch, because tag
-reachability removed it or because the union has a single tag, qualifies
-exactly like a guarded one. A second view, a second variant, or any other
-occurrence of the union keeps its whole release. The shape this serves is a
-call returning `Try` of a record whose fields are moved out under `Ok`:
-without it every such field pays a retain and the whole result a release, on
-every call.
+that owns every refcounted byte of the active variant. Before ARC solving,
+direct `ref.tag_payload` reads of a concrete tag union's multi-refcounted-field
+struct variant that share a single dominating insertion point (either their
+dominating first read or a dominating discriminant-switch branch edge, with no
+intervening write to the union) are normalized into one `tag_payload_struct`
+view plus `ref.field` reads so multi-child recursive data structures feed the
+same payload-view machinery. That view is the struct candidate, judged by the
+struct rules above; its takes spend the union's unit, and the union is the
+container ARC releases residually. No discriminant read of the union needs to
+exist: the residual dispatch reads the discriminant into its own `u32` scratch
+local, the width of every LIR tag id, so a payload view with no guarding switch,
+because tag reachability removed it or because the union has a single tag,
+qualifies exactly like a guarded one. A second view, a second variant, or any
+other occurrence of the union keeps its whole release. The shape this serves is
+both a call returning `Try` of a record whose fields are moved out under `Ok`
+and multi-child algebraic data types whose recursive fields are taken out of a
+dying node: without it every such field pays a retain and the whole value a
+release, on every call.
 
 A whole use of the union, and each mention of a result a call or low-level
 operation lends from it, observes every slot of the view, so no take may run
