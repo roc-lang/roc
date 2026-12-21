@@ -125,7 +125,9 @@ pub const OptLevel = @import("lowering_policy.zig").OptLevel;
 pub const default_dev_opt: OptLevel = .dev;
 
 /// Default optimization level for `roc build`, which favors execution speed of
-/// the produced binary. Intentionally differs from `default_dev_opt`.
+/// the produced binary. Intentionally differs from `default_dev_opt`. A target
+/// the LLVM backend compiles no procedures for (arm32) builds with `.dev`
+/// instead; `roc build` settles that once the target is selected.
 pub const default_build_opt: OptLevel = .speed;
 
 /// Package download size limits for commands that resolve dependencies.
@@ -218,7 +220,8 @@ pub const RunOutput = struct {
 /// Arguments for `roc build`
 pub const BuildArgs = struct {
     path: []const u8 = default_roc_file, // the path to the roc file to be built
-    opt: OptLevel = default_build_opt, // the optimization level (dev, interpreter, size, speed)
+    opt: OptLevel = default_build_opt, // the optimization level (dev, interpreter, size, speed); unless explicit_opt, `roc build` replaces it with the selected target's default
+    explicit_opt: bool = false, // --opt was passed; otherwise the selected target's default level is used
     specialization_strategy: ?SpecializationStrategy = null, // explicit --specialize override, if provided
     target: ?[]const u8 = null, // the target to compile for (e.g., x64musl, x64glibc)
     output: ?[]const u8 = null, // the path where the output binary should be created
@@ -464,6 +467,9 @@ const Flag = struct {
     int: ?IntRule = null,
     /// The optimization levels an `OptLevel` field accepts.
     levels: []const OptLevel = std.enums.values(OptLevel),
+    /// The default as help states it, for a flag whose default depends on
+    /// what the command learns after parsing. Null states the field's default.
+    default_help: ?[]const u8 = null,
 
     /// The flag as the left column of its help line.
     fn spelling(comptime flag: Flag) []const u8 {
@@ -482,6 +488,7 @@ const Flag = struct {
         const field = fieldInfoAt(Parsed, path);
         if (field.type == OptLevel) text = text ++ " " ++ optLevelHelp(flag.levels);
         if (flag.int) |rule| text = text ++ rule.helpNote();
+        if (flag.default_help) |default| return text ++ " [default: " ++ default ++ "]";
         const default = field.defaultValue() orelse return text;
         if (field.type == OptLevel) return text ++ " [default: " ++ @tagName(default) ++ "]";
         if (field.type == []const u8) return text ++ " [default: " ++ default ++ "]";
@@ -927,8 +934,8 @@ const commands = [_]Command{
         \\  a bundle URL            roc run https://example.com/tool/1.2.3/<hash>.tar.zst
         \\  an installed shorthand  roc run tokei      (see `roc install`)
         \\
-        \\Running an installed shorthand executes the optimized binary that was
-        \\built at install time; no compilation or network access is needed.
+        \\Running an installed shorthand executes the binary that was built at
+        \\install time; no compilation or network access is needed.
         \\File and URL sources accept the same options as the default `roc` command.
         \\Every argument after SOURCE is passed to the app exactly as written.
         ,
@@ -946,10 +953,11 @@ const commands = [_]Command{
         .summary = "Install a Roc app or glue spec from a bundle URL under a shorthand name",
         .usage = " [OPTIONS] <SHORTHAND> <URL>",
         .details =
-        \\Downloads the bundle, verifies its content hash, and builds it with
-        \\--opt=speed. An app becomes an optimized binary that `roc run
-        \\<SHORTHAND>` executes with no compile step; a glue spec becomes an
-        \\optimized plugin dylib that `roc glue <SHORTHAND> ...` loads directly.
+        \\Downloads the bundle, verifies its content hash, and builds it as
+        \\`roc build` does with no --opt: --opt=speed, or --opt=dev on arm32. An
+        \\app becomes a binary that `roc run <SHORTHAND>` executes with no
+        \\compile step; a glue spec becomes a plugin that
+        \\`roc glue <SHORTHAND> ...` loads directly.
         \\Installations persist outside the cache and are scoped to the compiler
         \\version that installed them.
         ,
@@ -971,7 +979,7 @@ const commands = [_]Command{
         .arguments = "  [ROC_FILE] The .roc file to build [default: " ++ default_roc_file ++ "]",
         .flags = &(watch_child_flags ++ [_]Flag{
             .{ .name = "--output", .form = .attached, .field = "output", .value_name = "<output>", .help = "The full path to the output binary, including filename. To specify directory only, specify a path that ends in a directory separator (e.g. a slash)" },
-            .{ .name = "--opt", .form = .attached, .field = "opt", .value_name = "<opt>", .help = "Build mode:" },
+            .{ .name = "--opt", .form = .attached, .field = "opt", .marks = "explicit_opt", .value_name = "<opt>", .help = "Build mode:", .default_help = "speed, or dev for arm32 targets" },
             specialize_flag,
             target_flag,
             .{ .name = "--debug", .field = "debug", .help = "Include debug information in the output binary" },
@@ -1809,7 +1817,7 @@ test "roc build" {
         const result = try parse(gpa, testing.io, &[_][]const u8{"build"});
         defer result.deinit(gpa);
         try testing.expectEqualStrings("main.roc", result.build.path);
-        try testing.expectEqual(.speed, result.build.opt);
+        try testing.expectEqual(false, result.build.explicit_opt);
     }
     {
         const result = try parse(gpa, testing.io, &[_][]const u8{ "build", "foo.roc" });
@@ -1849,6 +1857,7 @@ test "roc build" {
     {
         const result = try parse(gpa, testing.io, &[_][]const u8{ "build", "--opt=dev" });
         defer result.deinit(gpa);
+        try testing.expect(result.build.explicit_opt);
         try testing.expectEqualStrings("main.roc", result.build.path);
         try testing.expectEqual(OptLevel.dev, result.build.opt);
     }
@@ -3327,8 +3336,8 @@ test "golden help: roc run --help" {
         \\  a bundle URL            roc run https://example.com/tool/1.2.3/<hash>.tar.zst
         \\  an installed shorthand  roc run tokei      (see `roc install`)
         \\
-        \\Running an installed shorthand executes the optimized binary that was
-        \\built at install time; no compilation or network access is needed.
+        \\Running an installed shorthand executes the binary that was built at
+        \\install time; no compilation or network access is needed.
         \\File and URL sources accept the same options as the default `roc` command.
         \\Every argument after SOURCE is passed to the app exactly as written.
         \\
@@ -3365,10 +3374,11 @@ test "golden help: roc install --help" {
         \\
         \\Usage: roc install [OPTIONS] <SHORTHAND> <URL>
         \\
-        \\Downloads the bundle, verifies its content hash, and builds it with
-        \\--opt=speed. An app becomes an optimized binary that `roc run
-        \\<SHORTHAND>` executes with no compile step; a glue spec becomes an
-        \\optimized plugin dylib that `roc glue <SHORTHAND> ...` loads directly.
+        \\Downloads the bundle, verifies its content hash, and builds it as
+        \\`roc build` does with no --opt: --opt=speed, or --opt=dev on arm32. An
+        \\app becomes a binary that `roc run <SHORTHAND>` executes with no
+        \\compile step; a glue spec becomes a plugin that
+        \\`roc glue <SHORTHAND> ...` loads directly.
         \\Installations persist outside the cache and are scoped to the compiler
         \\version that installed them.
         \\
@@ -3399,7 +3409,7 @@ test "golden help: roc build --help" {
         \\
         \\Options:
         \\      --output=<output>              The full path to the output binary, including filename. To specify directory only, specify a path that ends in a directory separator (e.g. a slash)
-        \\      --opt=<opt>                    Build mode: dev (native dev backend, fast compilation), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: speed]
+        \\      --opt=<opt>                    Build mode: dev (native dev backend, fast compilation), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: speed, or dev for arm32 targets]
         \\      --specialize=<yes|no>          Select compile-time and runtime lowering: lambda-set specialization (yes, the --opt=speed default) or boxy (no); check defaults to no
         \\      --target=<target>              Target to compile for. A v1 in the name (x64v1musl) targets the oldest CPUs of that architecture. Defaults to native target with musl for static linking. One of:
         \\                                       x64musl, arm64musl, arm32musl                           - Linux (static, portable)

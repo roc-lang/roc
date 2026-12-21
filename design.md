@@ -35051,6 +35051,28 @@ relocatable expect site's literal in code, a four-byte DWARF field), and the
 tables use `R_ARM_PREL31` for an address and `R_ARM_NONE` to name their
 personality routine (see "Unwind Tables").
 
+### arm32 Default Backend
+
+The LLVM backend compiles no Roc procedures for arm32
+(`MonoLlvmCodeGen.compilesProceduresFor`), because
+`layout.abi.markRegisterOverflow` has no arm32 register budget. The dev
+backend is therefore arm32's default.
+
+`roc build` with no `--opt` settles its level once the platform's target is
+selected (`defaultBuildOpt` in `src/cli/main.zig`): `speed` for a target LLVM
+compiles procedures for, and `dev` for one it compiles none for. The level
+follows the selected target, not the machine, so an arm32 machine building
+for wasm32 still uses `speed`. The build then sets the specialization
+strategy that level implies (`BuildEnv.setSpecializationStrategy`), before
+any module is compiled. `roc install` builds an app the same way, and builds
+a glue spec's plugin object with the backend of the machine's default level
+(`buildGluePlugin`).
+
+`roc run`, `roc test`, `roc repl` and `roc glue` default to `dev` on every
+machine. An explicit `--opt=size` or `--opt=speed` for arm32 is refused, and
+the message says the dev backend is the default; it is never turned into
+`dev`.
+
 ### arm32 Testing
 
 No arm32 test needs arm32 hardware: the programs run on a Linux host under
@@ -36277,9 +36299,10 @@ with the dev backend into the compiler's own executable memory, beside its
 frozen data (`DevGlueCode`); `--opt=dev` never reaches LLVM. `--opt=size` and
 `--opt=speed` compile it through LLVM into a plugin object and load that
 object. An installed shorthand names a spec that is already compiled: its
-plugin object, built specialized with `--opt=speed` at install time, is
-loaded whatever `--opt` says, and only an explicit `--specialize=no` compiles
-the installed source instead, as any other spec. Loading it lowers nothing:
+plugin object, built specialized at install time with LLVM at `speed`, or with
+the dev backend on arm32 (see "arm32 Default Backend"), is loaded whatever
+`--opt` says, and only an explicit `--specialize=no` compiles the installed
+source instead, as any other spec. Loading it lowers nothing:
 the spec is checked, the plugin's stamp is verified against the checked
 root's identity, and the marshaller reads the entrypoint's host boundary
 (below), which is the host ABI the plugin's wrapper was compiled against

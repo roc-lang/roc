@@ -153,8 +153,8 @@ pub fn rocGlue(gpa: Allocator, stderr: *std.Io.Writer, stdout: *std.Io.Writer, a
             error.CodeTooLarge => stderr.print("Error: The glue program has more code than arm32's branches reach: at most {d} bytes, or less when the compiler runs the code itself.\n", .{backend.dev.arm32_code_limit}),
             error.DevBackendUnavailable => stderr.print("Error: The dev backend is not available for this host.\n", .{}),
             error.LlvmBackendUnavailable => stderr.print(
-                "Error: roc glue --opt={s} requires a 64-bit host, but this {s} host has {d}-bit pointers.\n",
-                .{ @tagName(args.opt), @tagName(args.host_arch), args.host_ptr_bit_width },
+                "Error: roc glue --opt={s} needs the LLVM backend, which does not support this {d}-bit {s} host. Leave out --opt to use the dev backend.\n",
+                .{ @tagName(args.opt), args.host_ptr_bit_width, @tagName(args.host_arch) },
             ),
             error.GluePluginUnavailable => stderr.print("Error: Could not load the compiled glue plugin.\n", .{}),
             error.GluePluginStampMismatch => stderr.print("Error: The compiled glue plugin did not match this compiler.\n", .{}),
@@ -628,8 +628,9 @@ fn printPath(
 }
 
 /// Compile a glue spec and write its stamped plugin object to `output_path`.
-/// `roc install` uses this so installed glue specs ship a prebuilt optimized
-/// plugin that `roc glue <shorthand>` loads without compiling on the fly.
+/// `roc install` uses this so installed glue specs ship a prebuilt plugin
+/// that `roc glue <shorthand>` loads without compiling on the fly. `.dev`
+/// compiles it with the dev backend, and the optimized levels with LLVM.
 /// Prints its own diagnostics like `rocGlue` does.
 pub fn buildGlueSpecPluginFile(
     gpa: Allocator,
@@ -649,8 +650,8 @@ pub fn buildGlueSpecPluginFile(
             error.CompilationFailed => stderr.print("Error: Compilation failed\n", .{}),
             error.CodeTooLarge => stderr.print("Error: The glue program has more code than arm32's branches reach: at most {d} bytes, or less when the compiler runs the code itself.\n", .{backend.dev.arm32_code_limit}),
             error.LlvmBackendUnavailable => stderr.print(
-                "Error: Building a glue plugin with --opt={s} requires a 64-bit host, but this {s} host has {d}-bit pointers.\n",
-                .{ @tagName(opt), @tagName(host_arch), host_ptr_bit_width },
+                "Error: Building a glue plugin with --opt={s} needs the LLVM backend, which does not support this {d}-bit {s} host.\n",
+                .{ @tagName(opt), host_ptr_bit_width, @tagName(host_arch) },
             ),
             error.OutOfMemory => stderr.print("Error: Out of memory\n", .{}),
             error.WriteFailed => stderr.print("Error: Write failed\n", .{}),
@@ -681,7 +682,7 @@ fn buildGlueSpecPluginFileInner(
     std_io: std.Io,
 ) GlueError!void {
     if (builtin.target.os.tag == .freestanding) return error.GluePluginUnavailable;
-    try requireLlvmPluginHost(host_arch, host_ptr_bit_width);
+    if (opt != .dev) try requireLlvmPluginHost(host_arch, host_ptr_bit_width);
 
     var spec = try compileGlueSpec(gpa, stderr, glue_spec, false, report_config, InstalledGlueSpec.strategy, std_io);
     defer spec.deinit(gpa);
@@ -697,6 +698,8 @@ fn buildGlueSpecPluginFileInner(
 
 const glue_plugin_stamp_magic = [8]u8{ 'R', 'O', 'C', 'P', 'L', 'G', '1', 0 };
 const glue_plugin_abi_version: u32 = 2;
+/// The symbol both backends export a plugin's stamp by.
+const glue_plugin_stamp_symbol = "roc_plugin_stamp_v1";
 
 const GluePluginKind = enum(u32) {
     glue = 1,
@@ -973,6 +976,8 @@ fn readPluginFile(gpa: Allocator, path: []const u8, std_io: std.Io) ?[]u8 {
     return std.Io.Dir.cwd().readFileAlloc(std_io, path, gpa, .limited(256 * 1024 * 1024)) catch null;
 }
 
+/// Compile a lowered glue spec to a plugin object: with the dev backend at
+/// `.dev`, and with LLVM at the optimized levels.
 fn buildGluePlugin(
     gpa: Allocator,
     lowered: *lir.CheckedPipeline.LoweredProgram,
@@ -983,6 +988,8 @@ fn buildGluePlugin(
     opt: GlueOpt,
     std_io: std.Io,
 ) GlueError![]u8 {
+    if (opt == .dev) return buildDevGluePlugin(gpa, lowered, modules, glue_proc, arg_layouts, stamp);
+
     // The plugin is compiled with LLVM for this host to load, and both
     // callers refuse a host LLVM compiles no procedures for.
     std.debug.assert(llvm_compile.MonoLlvmCodeGen.compilesProceduresFor(builtin.target.cpu.arch, builtin.target.ptrBitWidth()));
@@ -1013,13 +1020,9 @@ fn buildGluePlugin(
         codegen.layout_store = &lowered.lir_result.layouts;
         codegen.plugin_stamp_bytes = std.mem.asBytes(&stamp);
         codegen.plugin_stamp_alignment = @alignOf(GluePluginStampV1);
-        codegen.emit_debug_info = opt == .dev;
-        codegen.optimization = switch (opt) {
-            .dev => .none,
-            // Only a linked object's build marks its functions `minsize`,
-            // which the size selection relies on.
-            .size, .speed => .speed,
-        };
+        // Only a linked object's build marks its functions `minsize`,
+        // which the size selection relies on.
+        codegen.optimization = .speed;
         defer codegen.deinit();
 
         codegen.embed_static_data = true;
@@ -1051,6 +1054,74 @@ fn buildGluePlugin(
     };
 }
 
+/// The dev backend's plugin object: the spec's whole program, its frozen data
+/// and the stamp, with `roc_make_glue` exported in the `(ret_ptr, args_ptr)`
+/// convention of `GlueEntryFn`.
+fn buildDevGluePlugin(
+    gpa: Allocator,
+    lowered: *lir.CheckedPipeline.LoweredProgram,
+    modules: compile.static_data_exports.ModuleViews,
+    glue_proc: lir.LirProcSpecId,
+    arg_layouts: []const layout.Idx,
+    stamp: GluePluginStampV1,
+) GlueError![]u8 {
+    if (comptime !backend.host_lir_codegen_available) return error.DevBackendUnavailable;
+    const target = roc_target.host_cpu.nativeTarget();
+    const store = &lowered.lir_result.store;
+
+    const static_data = try devPluginStaticData(gpa, lowered, modules, &stamp);
+    var compiler = backend.ObjectFileCompiler.init(gpa);
+    compiler.erased_capture_prefix = lowered.lir_result.erased_capture_prefix;
+    compiler.internal_entrypoints = true;
+    // The pieces take the static data, even on failure.
+    var pieces = compiler.compileToPieces(store, &lowered.lir_result.layouts, &.{.{
+        .symbol_name = builtins.shim_symbols.roc_make_glue,
+        .proc = glue_proc,
+        .arg_layouts = arg_layouts,
+        .ret_layout = store.getProcSpec(glue_proc).ret_layout,
+    }}, static_data, store.getProcSpecs(), target) catch |err| return devPluginError(err);
+    defer pieces.deinit();
+    var composed = compiler.composeObject(&.{&pieces}, target, .{ .roots = &.{} }) catch |err| return devPluginError(err);
+    defer composed.deinit();
+    return gpa.dupe(u8, composed.object_bytes);
+}
+
+/// The program's frozen data followed by the plugin's stamp, all owned by `gpa`.
+fn devPluginStaticData(
+    gpa: Allocator,
+    lowered: *lir.CheckedPipeline.LoweredProgram,
+    modules: compile.static_data_exports.ModuleViews,
+    stamp: *const GluePluginStampV1,
+) Allocator.Error![]compile.static_data_exports.StaticDataExport {
+    const program_data = compile.static_data_exports.buildStaticDataForWidth(gpa, modules, lowered, base.target.TargetUsize.native, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnsupportedTarget => unreachable, // Glue executes at the supported native pointer width.
+    };
+    errdefer compile.static_data_exports.deinitStaticData(gpa, program_data);
+    const symbol_name = try gpa.dupe(u8, glue_plugin_stamp_symbol);
+    errdefer gpa.free(symbol_name);
+    const bytes = try gpa.dupe(u8, std.mem.asBytes(stamp));
+    errdefer gpa.free(bytes);
+    const all = try gpa.realloc(program_data, program_data.len + 1);
+    all[all.len - 1] = .{
+        .symbol_name = symbol_name,
+        .bytes = bytes,
+        .alignment = @alignOf(GluePluginStampV1),
+        .relocations = &.{},
+        .is_global = true,
+        .is_exported = true,
+    };
+    return all;
+}
+
+fn devPluginError(err: backend.dev.CompilationError) GlueError {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.CodeTooLarge => error.CodeTooLarge,
+        error.CodeGenerationFailed, error.NoEntrypoints, error.ObjectGenerationFailed, error.UnsupportedTarget => error.CompilationFailed,
+    };
+}
+
 fn loadVerifiedGluePlugin(
     gpa: Allocator,
     stderr: *std.Io.Writer,
@@ -1065,7 +1136,7 @@ fn loadVerifiedGluePlugin(
 
     // The stamp is plain data, so it is compared before any of the plugin's
     // code is mapped, let alone run.
-    const actual = parsed.globalBytes("roc_plugin_stamp_v1", @sizeOf(GluePluginStampV1));
+    const actual = parsed.globalBytes(glue_plugin_stamp_symbol, @sizeOf(GluePluginStampV1));
     if (actual == null or !std.mem.eql(u8, actual.?, std.mem.asBytes(expected))) {
         if (report_errors) {
             stderr.print("Error verifying the compiled glue plugin stamp: GluePluginStampMismatch\n", .{}) catch {};
@@ -1100,11 +1171,11 @@ fn glueLlvmCompileOptions(opt: GlueOpt) llvm_compile.CompileOptions {
         .function_sections = false,
         .use_module_target_triple = true,
         .optimization = switch (opt) {
-            .dev => .O0,
+            .dev => unreachable, // buildGluePlugin compiles `.dev` with the dev backend
             .size => .Oz,
             .speed => .O3,
         },
-        .debug = opt == .dev,
+        .debug = false,
         .target_ptr_width_bits = targetPtrWidthBits(base.target.TargetUsize.native),
         // The target machine names no CPU features, so LLVM assumes only its
         // default CPU for the triple, which has no SHA-256 instructions. The
@@ -1164,11 +1235,20 @@ test "glue plugin stamp is read-only data checked before loading" {
         return err;
     };
     defer spec.deinit(gpa);
+    for ([_]GlueOpt{ .dev, .size }) |opt| {
+        if (opt != .dev and !llvm_compile.MonoLlvmCodeGen.compilesProceduresFor(builtin.target.cpu.arch, builtin.target.ptrBitWidth())) continue;
+        try expectStampCheckedBeforeLoading(gpa, &spec, opt);
+    }
+}
+
+fn expectStampCheckedBeforeLoading(gpa: Allocator, spec: *CompiledGlueSpec, opt: GlueOpt) !void {
+    var diagnostics = std.Io.Writer.Allocating.init(gpa);
+    defer diagnostics.deinit();
     const stamp = gluePluginStamp(spec.root_artifact.executableIdentity(), .lss);
     const plugin = BuiltGluePlugin{ .bytes = try buildGluePlugin(gpa, &spec.lowered, .{
         .root = CheckedArtifact.loweringViewWithRelations(spec.root_artifact, spec.relation_artifacts),
         .imports = spec.imported_artifacts,
-    }, spec.glue_proc, spec.arg_layouts, stamp, .size, std.testing.io) };
+    }, spec.glue_proc, spec.arg_layouts, stamp, opt, std.testing.io) };
     defer plugin.deinit(gpa);
 
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -1176,17 +1256,18 @@ test "glue plugin stamp is read-only data checked before loading" {
     const parsed = try eval_mod.object_image.parse(arena.allocator(), plugin.bytes);
     var stamp_symbols: usize = 0;
     for (parsed.symbols) |symbol| {
-        if (!std.mem.eql(u8, symbol.name, "roc_plugin_stamp_v1")) continue;
+        if (!std.mem.eql(u8, symbol.name, glue_plugin_stamp_symbol)) continue;
         stamp_symbols += 1;
         try std.testing.expect(symbol.kind == .defined and symbol.global);
         try std.testing.expect(parsed.sections[symbol.section].kind == .readonly);
     }
     try std.testing.expectEqual(@as(usize, 1), stamp_symbols);
-    const stamp_bytes = parsed.globalBytes("roc_plugin_stamp_v1", @sizeOf(GluePluginStampV1)) orelse return error.TestUnexpectedResult;
+    const stamp_bytes = parsed.globalBytes(glue_plugin_stamp_symbol, @sizeOf(GluePluginStampV1)) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualSlices(u8, std.mem.asBytes(&stamp), stamp_bytes);
 
     var image = try loadVerifiedGluePlugin(gpa, &diagnostics.writer, plugin, &stamp, false);
-    image.deinit();
+    defer image.deinit();
+    try std.testing.expect(image.lookup(GlueEntryFn, builtins.shim_symbols.roc_make_glue) != null);
     const other_stamp = gluePluginStamp(spec.root_artifact.executableIdentity(), .boxy);
     try std.testing.expectError(error.GluePluginStampMismatch, loadVerifiedGluePlugin(gpa, &diagnostics.writer, plugin, &other_stamp, false));
 }
@@ -5592,11 +5673,11 @@ test "glue refuses an LLVM plugin for an arm32 host before any work, and not for
         .host_ptr_bit_width = 32,
     };
     try std.testing.expectError(error.LlvmBackendUnavailable, rocGlue(gpa, &stderr.writer, &stdout.writer, refused, std.testing.io));
-    try std.testing.expectEqualStrings("Error: roc glue --opt=speed requires a 64-bit host, but this arm host has 32-bit pointers.\n", stderr.written());
+    try std.testing.expectEqualStrings("Error: roc glue --opt=speed needs the LLVM backend, which does not support this 32-bit arm host. Leave out --opt to use the dev backend.\n", stderr.written());
 
     stderr.clearRetainingCapacity();
     try std.testing.expectError(error.LlvmBackendUnavailable, buildGlueSpecPluginFile(gpa, &stderr.writer, "no-such-spec.roc", "plugin.o", .size, .arm, 32, reporting.ReportingConfig.initMarkdown(), std.testing.io));
-    try std.testing.expectEqualStrings("Error: Building a glue plugin with --opt=size requires a 64-bit host, but this arm host has 32-bit pointers.\n", stderr.written());
+    try std.testing.expectEqualStrings("Error: Building a glue plugin with --opt=size needs the LLVM backend, which does not support this 32-bit arm host.\n", stderr.written());
 
     // Past the host check, the missing spec is what fails.
     var on_64_bit_host = refused;

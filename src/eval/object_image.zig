@@ -9,6 +9,7 @@
 const std = @import("std");
 const builtins = @import("builtins");
 const boxy_runtime = @import("boxy_runtime");
+const backend = @import("backend");
 const relocatable_loader = @import("vendor_relocatable_loader");
 
 const Allocator = std.mem.Allocator;
@@ -44,9 +45,16 @@ fn boxyRuntimeSymbol(name: []const u8) ?usize {
 pub const Parsed = relocatable_loader.Parsed;
 pub const parse = relocatable_loader.parse;
 
-/// Load an object `parse` already read against this compiler's host.
+/// Load an object `parse` already read, which either backend compiled,
+/// against this compiler's host.
 pub fn loadParsed(gpa: Allocator, parsed: Parsed) LoadError!Image {
-    return Image.loadParsed(gpa, parsed, .{ .resolve = resolveHostSymbol });
+    return Image.loadParsed(gpa, parsed, .{ .resolve = resolveCompilerFunction });
+}
+
+/// Every symbol `resolveHostSymbol` covers, and the builtins, which a dev
+/// object calls by name where an LLVM object has them linked in.
+fn resolveCompilerFunction(_: ?*anyopaque, name: []const u8) ?usize {
+    return backend.dev.HostSplice.hostFunction(name);
 }
 
 test "the host resolver covers the runtime and libcall symbols" {

@@ -15,7 +15,7 @@
 //!   --llvm-only          Run only the size and speed LLVM backend jobs
 //!   --specialize=<yes|no> Override the runtime lowering strategy for platform jobs
 //!   --cross-target <name> Build platform cases for this target without running them
-//!   --cross-opt <opt>    Build the cross target's cases at dev, size or speed (default: speed)
+//!   --cross-opt <opt>    Build the cross target's cases at dev, size or speed (default: the target's default)
 //!   --glue-roc <path>    Roc binary to use for glue generation (default: <roc_binary>)
 //!   --glue-opt <opt>     Glue execution mode: default, dev, size, or speed
 //!   --glue-target <name> Glue runtime cases: native (native and wasm32, default) or arm32 (Linux, needs qemu-arm-static)
@@ -171,14 +171,22 @@ const OptMode = enum(u8) {
 /// names for it.
 const CrossBuild = struct {
     target: []const u8,
-    /// The level `--cross-opt` names, shown in the case name. Null builds at
-    /// speed and leaves the level out of the case name.
+    /// The level `--cross-opt` names, shown in the case name and passed to
+    /// `roc build`. Null passes no `--opt`, so the build uses the target's
+    /// default level, and leaves the level out of the case name.
     opt: ?OptMode = null,
 
-    /// The level the case builds at. `roc build` is always passed it, so the
-    /// build and the case's expectations agree on the level.
+    /// The targets `roc build` builds with the dev backend when no `--opt`
+    /// is given, because LLVM compiles nothing for them.
+    const dev_default_targets = [_][]const u8{ "arm32musl", "arm32linux" };
+
+    /// The level the case builds at, which its expectations follow.
     fn level(self: CrossBuild) OptMode {
-        return self.opt orelse .speed;
+        if (self.opt) |opt| return opt;
+        for (dev_default_targets) |target| {
+            if (std.mem.eql(u8, self.target, target)) return .dev;
+        }
+        return .speed;
     }
 };
 
@@ -7952,13 +7960,18 @@ fn runCrossCompileTest(
     const target_arg = std.fmt.allocPrint(allocator, "--target={s}", .{cross.target}) catch
         return .{ .status = .infra_error, .phase = .setup, .duration_ns = timer.read(), .message = "failed to allocate target arg" };
     defer allocator.free(target_arg);
-    const opt_arg = backendOptArg(allocator, cross.level()) catch
-        return .{ .status = .infra_error, .phase = .setup, .duration_ns = timer.read(), .message = "failed to allocate opt arg" };
-    defer allocator.free(opt_arg);
+    const opt_arg: ?[]const u8 = if (cross.opt) |opt| backendOptArg(allocator, opt) catch
+        return .{ .status = .infra_error, .phase = .setup, .duration_ns = timer.read(), .message = "failed to allocate opt arg" } else null;
+    defer if (opt_arg) |arg| allocator.free(arg);
     const output_arg = std.fmt.allocPrint(allocator, "--output={s}", .{output_name}) catch
         return .{ .status = .infra_error, .phase = .setup, .duration_ns = timer.read(), .message = "failed to allocate output arg" };
     defer allocator.free(output_arg);
-    const build_argv = &[_][]const u8{ roc_binary_path, "build", target_arg, opt_arg, output_arg, roc_file };
+    var argv_buffer: [6][]const u8 = undefined;
+    var argv = std.ArrayList([]const u8).initBuffer(&argv_buffer);
+    argv.appendSliceAssumeCapacity(&.{ roc_binary_path, "build", target_arg });
+    if (opt_arg) |arg| argv.appendAssumeCapacity(arg);
+    argv.appendSliceAssumeCapacity(&.{ output_arg, roc_file });
+    const build_argv = argv.items;
 
     var build_timer = harness.Timer.start() catch
         return .{ .status = .infra_error, .phase = .build, .duration_ns = timer.read(), .message = "no clock" };
@@ -21892,7 +21905,7 @@ fn customInstallRunRoundtrip(io: std.Io, allocator: Allocator, env: *const CaseE
         return customInfraFailure(allocator, timer, "failed to allocate url: {}", .{err});
 
     // 1. Install: downloads (the only network access in this test), builds
-    //    with --opt=speed, and publishes the entry.
+    //    with this machine's default --opt, and publishes the entry.
     if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
         .args = &.{ "install", "hello_tool", url },
         .contains = &.{.{ .stream = .stdout, .text = "Installed hello_tool" }},
@@ -22012,8 +22025,8 @@ fn customInstallGlueRoundtrip(io: std.Io, allocator: Allocator, env: *const Case
     const url = std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/{s}", .{ port, bundle_filename }) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate url: {}", .{err});
 
-    // 1. Install: detects the glue spec and builds the self-contained object with
-    //    --opt=speed (the only download in this test).
+    // 1. Install: detects the glue spec and builds the plugin object at this
+    //    machine's default level (the only download in this test).
     if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
         .args = &.{ "install", "glue_tool", url },
         .contains = &.{ .{ .stream = .stdout, .text = "glue plugin" }, .{ .stream = .stdout, .text = "Installed glue_tool" }, .{ .stream = .stdout, .text = "roc glue glue_tool" } },
@@ -26439,7 +26452,7 @@ fn printUsage() void {
         \\  --llvm-only          Run only the size and speed LLVM backend jobs
         \\  --specialize=<yes|no> Override the runtime lowering strategy for platform jobs
         \\  --cross-target <name> Build platform cases for this target without running them
-        \\  --cross-opt <opt>    Build the cross target's cases at dev, size or speed (default: speed)
+        \\  --cross-opt <opt>    Build the cross target's cases at dev, size or speed (default: the target's default)
         \\  --glue-roc <path>    Roc binary to use for glue generation (default: <roc_binary>)
         \\  --glue-opt <opt>     Glue execution mode: default, dev, size, or speed
         \\  --glue-target <name> Glue runtime cases: native (native and wasm32, default) or arm32 (Linux, needs qemu-arm-static)
@@ -26823,6 +26836,14 @@ test "a cross target's cases build at the optimization level --cross-opt names" 
     try std.testing.expectEqual(OptMode.dev, cases[0].body.platform.test_kind.cross_compile.level());
 }
 
+test "a cross target's cases with no --cross-opt build at the target's default level" {
+    try std.testing.expectEqual(OptMode.dev, (CrossBuild{ .target = "arm32musl" }).level());
+    try std.testing.expectEqual(OptMode.dev, (CrossBuild{ .target = "arm32linux" }).level());
+    try std.testing.expectEqual(OptMode.speed, (CrossBuild{ .target = "x64musl" }).level());
+    try std.testing.expectEqual(OptMode.speed, (CrossBuild{ .target = "arm64linux" }).level());
+    try std.testing.expectEqual(OptMode.size, (CrossBuild{ .target = "arm32musl", .opt = .size }).level());
+}
+
 test "--cross-opt accepts dev, size and speed only" {
     try std.testing.expectEqual(OptMode.dev, parseCrossOpt("dev").?);
     try std.testing.expectEqual(OptMode.size, parseCrossOpt("size").?);
@@ -26838,15 +26859,22 @@ test "a cross case expects the optimized-build dbg warning only at size and spee
     var suites = SuiteSelection{};
     suites.add(.platforms);
     const filters = &.{"test/fx/dbg_corrupts_recursive_tag_union.roc"};
-    for ([_]?OptMode{ .dev, .size, .speed, null }) |opt| {
-        const cases = try buildCases(std.testing.io, arena.allocator(), filters, .base, suites, .{}, .{ .target = "arm32musl", .opt = opt });
+    // With no `--cross-opt`, the target's default level decides.
+    for ([_]struct { cross: CrossBuild, warns: bool }{
+        .{ .cross = .{ .target = "arm32musl", .opt = .dev }, .warns = false },
+        .{ .cross = .{ .target = "arm32musl", .opt = .size }, .warns = true },
+        .{ .cross = .{ .target = "arm32musl", .opt = .speed }, .warns = true },
+        .{ .cross = .{ .target = "arm32musl" }, .warns = false },
+        .{ .cross = .{ .target = "x64musl" }, .warns = true },
+    }) |row| {
+        const cases = try buildCases(std.testing.io, arena.allocator(), filters, .base, suites, .{}, row.cross);
         try std.testing.expectEqual(@as(usize, 1), cases.len);
         const expected = cases[0].body.platform.expected_build_stderr_contains;
-        if (opt == .dev) {
-            try std.testing.expectEqual(@as(usize, 0), expected.len);
-        } else {
+        if (row.warns) {
             try std.testing.expectEqual(@as(usize, 1), expected.len);
             try std.testing.expectEqualStrings("`dbg` in optimized build", expected[0]);
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), expected.len);
         }
     }
 }
