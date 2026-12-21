@@ -227,23 +227,22 @@ fn peekIsPostfixSuffix(self: *Parser) bool {
     const tok_int = @backingInt(tok);
     if (tok_int >= @backingInt(Token.Tag.DotInt) and
         tok_int <= @backingInt(Token.Tag.MalformedNoSpaceDotQuestionUnicodeIdent)) return true;
-    return switch (tok) {
-        .NoSpaceOpenRound, .NoSpaceOpQuestion, .Dot, .DotStar, .OpArrow => true,
-        else => false,
-    };
+    return tok == .NoSpaceOpenRound or tok == .NoSpaceOpQuestion or tok == .Dot or
+        tok == .DotStar or tok == .OpArrow;
 }
 
 /// Steps past a chain of postfix syntax (`.name`, `.0`, argument lists,
 /// `?`, `-> name`), stopping at the first token that cannot continue it.
 fn skipPostfixChain(self: *Parser) void {
     while (self.peekIsPostfixSuffix()) {
-        switch (self.peek()) {
-            .NoSpaceOpenRound => self.skipBalancedRound(),
-            .OpArrow => {
-                self.advance();
-                if (self.peek() == .LowerIdent) self.advance();
-            },
-            else => self.advance(),
+        const tok = self.peek();
+        if (tok == .NoSpaceOpenRound) {
+            self.skipBalancedRound();
+        } else if (tok == .OpArrow) {
+            self.advance();
+            if (self.peek() == .LowerIdent) self.advance();
+        } else {
+            self.advance();
         }
     }
 }
@@ -253,17 +252,16 @@ fn skipPostfixChain(self: *Parser) void {
 fn skipBalancedRound(self: *Parser) void {
     var depth: usize = 0;
     while (true) {
-        switch (self.peek()) {
-            .EndOfFile => return,
-            .OpenRound, .NoSpaceOpenRound => depth += 1,
-            .CloseRound => depth -= 1,
-            else => {},
-        }
+        const tok = self.peek();
+        if (tok == .EndOfFile) return;
+        if (tok == .OpenRound or tok == .NoSpaceOpenRound) depth += 1;
+        if (tok == .CloseRound) depth -= 1;
         self.advance();
         if (depth == 0) return;
     }
 }
 
+/// The tag of the token after the current one, or `EndOfFile` past the end.
 pub fn peekNext(self: *Parser) Token.Tag {
     const next = self.pos + 1;
     if (next >= self.tok_buf.tokens.len) {
@@ -4514,10 +4512,11 @@ fn runExprStatementKernel(
                 // Step past the whole right side, so one diagnostic covers
                 // it rather than each of its pieces.
                 const error_pos = self.pos;
-                switch (self.peek()) {
-                    .EndOfFile => {},
-                    .OpenRound, .NoSpaceOpenRound => self.skipBalancedRound(),
-                    else => self.advance(),
+                const right_tok = self.peek();
+                if (right_tok == .OpenRound or right_tok == .NoSpaceOpenRound) {
+                    self.skipBalancedRound();
+                } else if (right_tok != .EndOfFile) {
+                    self.advance();
                 }
                 self.skipPostfixChain();
                 const expr = try self.addMalformedNode(

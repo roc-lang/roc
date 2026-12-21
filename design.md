@@ -4857,14 +4857,14 @@ syntax exists.
 
 - Written as a statement, it means `$x = $x.f(args)`.
 - Used as a value, it means `{ (returned, $x) = $x.f(args); returned }`. The
-  method returns a pair, and the updated value is always its second element.
+  method returns a pair, and the updated value is always its second item.
 
 "Written as a statement" means the call, with an optional `?` or `? handler`
 after it, is an entire statement of a block or loop body. That includes a
 block's last line: a block that ends in a var update call has the value `{}`,
 just like a block that ends in a reassignment. A loop body written as a single
 var update call, without braces, is also a statement. Everywhere else, such as
-the right side of `=`, a function argument, a list element, or inside
+the right side of `=`, a function argument, a list item, or inside
 parentheses, the call is a value.
 
 A `?` written directly after the call belongs inside the desugaring: it
@@ -4919,7 +4919,7 @@ reporting reads it: when the method's result does not fit, the checker reports
 a Type Mismatch in a `var_update_call` context. The statement form says the
 method's result does not have the var's type, and when the result is a pair,
 suggests using the call as a value. The value form says the method must return
-a pair whose second element has the var's type, and suggests the statement
+a pair whose second item has the var's type, and suggests the statement
 form when the method returns the updated value alone. A statement whose method
 returns a pair is therefore an ordinary type error, not a warning.
 

@@ -1782,6 +1782,7 @@ pub const VarUpdateCall = struct {
     }
 };
 
+/// A pipe, `left |> right`.
 pub const ArrowCall = struct {
     left: Expr.Idx,
     right: Expr.Idx,
