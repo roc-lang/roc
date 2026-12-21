@@ -2173,17 +2173,20 @@ const Formatter = struct {
 
     /// The kept grouping of a pipe target, when `operand` is the grouped
     /// expression.
-    fn keptPipeTargetGroupFrame(fmt: *Formatter, context: ExprFormatContext, operand: AST.Expr.Idx) Allocator.Error!?Frame {
+    fn keptPipeTargetGroupFrame(context: ExprFormatContext, operand: AST.Expr.Idx) ?Frame {
         if (context.kept_pipe_target_group != operand) return null;
-        const operand_expr = fmt.ast.store.getExpr(operand);
-        const expand = operand_expr == .arrow_call and try fmt.nodeWillBeMultiline(AST.Expr.Idx, operand);
-        return .{ .pipe_target_parens = .{ .expr = operand, .expand = expand, .kept_group = operand } };
+        return .{ .pipe_target_parens = .{ .expr = operand, .expand = false, .kept_group = operand } };
     }
 
     fn stepPipeTargetParens(fmt: *Formatter, f: *PipeTargetParensFrame, result: FormattedExpr) FormatAstError!Step {
         if (f.phase == 0) {
             f.phase = 1;
             f.indent = fmt.curr_indent;
+            // A grouped pipe is laid out the same way as a receiver,
+            // whether the group is the entire target or just its callee.
+            if (fmt.ast.store.getExpr(f.expr) == .arrow_call) {
+                f.expand = try fmt.nodeWillBeMultiline(AST.Expr.Idx, f.expr);
+            }
             // Multiline strings consume their whole physical line. Expand direct
             // targets up front; the output state below catches nested terminal
             // strings without a recursive layout prepass.
@@ -2422,7 +2425,7 @@ const Formatter = struct {
                     // A field followed directly by arguments parses as a method
                     // call. Group the callee to preserve application of its value,
                     // including applications nested inside a pipe target.
-                    if (try fmt.keptPipeTargetGroupFrame(format_context, a.@"fn")) |group| return call(group);
+                    if (keptPipeTargetGroupFrame(format_context, a.@"fn")) |group| return call(group);
                     if (fmt.ast.store.getExpr(a.@"fn") == .field_access or
                         (format_context.starts_pipe_target and fmt.startsPipeTargetReceiverNeedsParens(a.@"fn")))
                     {
@@ -2524,7 +2527,7 @@ const Formatter = struct {
                         fmt.pipeTargetReceiverNeedsParens(fa.receiver, format_context.starts_pipe_target);
                     f.locals = .{ .postfix = .{ .parenthesize_receiver = parenthesize_receiver, .flatten_pipe_receiver = flatten_pipe_receiver } };
                     f.phase = 1;
-                    if (try fmt.keptPipeTargetGroupFrame(format_context, fa.receiver)) |group| return call(group);
+                    if (keptPipeTargetGroupFrame(format_context, fa.receiver)) |group| return call(group);
                     if (parenthesize_receiver) {
                         const expand_parenthesized_receiver = receiver_expr == .arrow_call and
                             try fmt.nodeWillBeMultiline(AST.Expr.Idx, fa.receiver);
@@ -2580,7 +2583,7 @@ const Formatter = struct {
                         fmt.pipeTargetReceiverNeedsParens(mc.receiver, format_context.starts_pipe_target);
                     f.locals = .{ .postfix = .{ .parenthesize_receiver = parenthesize_receiver, .flatten_pipe_receiver = flatten_pipe_receiver } };
                     f.phase = 1;
-                    if (try fmt.keptPipeTargetGroupFrame(format_context, mc.receiver)) |group| return call(group);
+                    if (keptPipeTargetGroupFrame(format_context, mc.receiver)) |group| return call(group);
                     if (parenthesize_receiver) {
                         const expand_parenthesized_receiver = left_expr == .arrow_call and
                             try fmt.nodeWillBeMultiline(AST.Expr.Idx, mc.receiver);
@@ -2808,7 +2811,7 @@ const Formatter = struct {
                         fmt.pipeTargetReceiverNeedsParens(ta.expr, format_context.starts_pipe_target);
                     f.locals = .{ .postfix = .{ .parenthesize_receiver = parenthesize_receiver, .flatten_pipe_receiver = flatten_pipe_receiver } };
                     f.phase = 1;
-                    if (try fmt.keptPipeTargetGroupFrame(format_context, ta.expr)) |group| return call(group);
+                    if (keptPipeTargetGroupFrame(format_context, ta.expr)) |group| return call(group);
                     if (parenthesize_receiver) {
                         const expand_parenthesized_receiver = receiver_expr == .arrow_call and
                             try fmt.nodeWillBeMultiline(AST.Expr.Idx, ta.expr);
@@ -3069,7 +3072,7 @@ const Formatter = struct {
                     const parenthesize_child = pipe_needs_parens or
                         (format_context.starts_pipe_target and fmt.startsPipeTargetReceiverNeedsParens(s.expr));
                     f.phase = 1;
-                    if (try fmt.keptPipeTargetGroupFrame(format_context, s.expr)) |group| return call(group);
+                    if (keptPipeTargetGroupFrame(format_context, s.expr)) |group| return call(group);
                     if (parenthesize_child) {
                         const expand_child = pipe_needs_parens and try fmt.nodeWillBeMultiline(AST.Expr.Idx, s.expr);
                         return call(parenthesizedFrame(null, s.expr, expand_child));
@@ -3492,7 +3495,7 @@ const Formatter = struct {
                 0 => {
                     // Format nominal value/tuple construction: Type.(arg1, arg2, ...)
                     f.phase = 1;
-                    if (try fmt.keptPipeTargetGroupFrame(format_context, na.mapper)) |group| return call(group);
+                    if (keptPipeTargetGroupFrame(format_context, na.mapper)) |group| return call(group);
                     return call(exprFrame(na.mapper, .{ .kept_pipe_target_group = format_context.kept_pipe_target_group }));
                 },
                 1 => {
@@ -3513,7 +3516,7 @@ const Formatter = struct {
                     0 => {
                         // Unlike field access, `.{}` stays in a pipe's target even
                         // after a newline. Always group a pipe used as the mapper.
-                        const kept_group = try fmt.keptPipeTargetGroupFrame(format_context, nr.mapper);
+                        const kept_group = keptPipeTargetGroupFrame(format_context, nr.mapper);
                         const parenthesize_mapper = kept_group != null or fmt.ast.store.getExpr(nr.mapper) == .arrow_call or
                             fmt.postfixReceiverNeedsParens(nr.mapper);
                         f.locals = .{ .nominal_record = .{ .parenthesize_mapper = parenthesize_mapper } };
@@ -5382,17 +5385,28 @@ const Formatter = struct {
     // heads are grouped during emission, leaving their postfix chain outside.
     fn pipeTargetNeedsParens(fmt: *Formatter, expr_idx: AST.Expr.Idx, kept_group: ?AST.Expr.Idx) bool {
         var current = expr_idx;
+        // At the head of a target an access groups its own pipe receiver.
+        // Wrapping the whole chain would move a trailing `?` inside.
+        var starts_target = true;
         while (true) {
             // A kept grouping is written in its source parentheses, which
             // group everything inside them.
             if (kept_group == current) return false;
             current = switch (fmt.ast.store.getExpr(current)) {
                 .ident, .tag => return false,
-                .apply => |apply| apply.@"fn",
-                .field_access => |access| access.receiver,
-                .method_call => |method| method.receiver,
-                .tuple_access => |access| access.expr,
-                .nominal_apply => |apply| apply.mapper,
+                .apply => |apply| blk: {
+                    starts_target = false;
+                    break :blk apply.@"fn";
+                },
+                .field_access, .method_call, .tuple_access => blk: {
+                    const receiver = fmt.postfixOperand(current).?;
+                    if (starts_target and fmt.ast.store.getExpr(receiver) == .arrow_call) return false;
+                    break :blk receiver;
+                },
+                .nominal_apply => |apply| blk: {
+                    starts_target = false;
+                    break :blk apply.mapper;
+                },
                 .suffix_single_question => |suffix| suffix.expr,
                 // A kept grouping lies on the target's postfix chain, below a
                 // nominal record that is part of it. Grouping the whole target
@@ -11225,6 +11239,13 @@ test "issue 13773: keyword and ellipsis receivers in pipe targets keep parens" {
 }
 
 test "issue 13772: multiline pipe receiver inside postfixed pipe target formats idempotently" {
+    const grouped = "t = 0\n\t|> (\n\t\t0\n\t\t\t|> a\n\t)";
+    try expectFormatsPreservingAst("t = 0 |> (0\n|> a)\n", grouped ++ "\n", .{});
+    try expectFormatsPreservingAst("t = 0 |> (0\n|> a)(1)\n", grouped ++ "(1)\n", .{});
+    try expectFormatsPreservingAst("t = 0 |> (0\n|> a\n.p)?\n", grouped ++ ".p?\n", .{});
+    try expectFormatsPreservingAst("t = 0 |> (0\n|> a\n.0)?\n", grouped ++ ".0?\n", .{});
+    try expectFormatsPreservingAst("t = 0 |> (0\n|> a\n.p)?.q\n", grouped ++ ".p?.q\n", .{});
+    try expectFormatsPreservingAst("t = 0 |> (0 |> a).p.y()\n", "t = 0 |> (0 |> a).p.y()\n", .{});
     try expectFormatsPreservingAst(
         "a = x |> (a\n|> b\n.c).d()\n",
         "a = x\n\t|> (\n\t\ta\n\t\t\t|> b\n\t).c.d()\n",
@@ -11247,7 +11268,7 @@ test "issue 13772: multiline pipe receiver inside postfixed pipe target formats 
     );
     try expectFormatsPreservingAst(
         "a = x |> (a\n|> b\n.0).1()\n",
-        "a = x\n\t|> (a\n\t\t|> b\n\t\t.0.1)\n",
+        "a = x\n\t|> (\n\t\ta\n\t\t\t|> b\n\t).0.1\n",
         .{},
     );
     const commented = try moduleFmtsStablePreservingAst(
