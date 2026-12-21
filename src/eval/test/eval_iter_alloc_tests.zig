@@ -135,6 +135,21 @@ pub const tests = [_]TestCase{
         .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 0 } },
     },
     .{
+        .name = "iter alloc: range flat_map range fold is zero-alloc",
+        .source = "if Iter.fold(Iter.flat_map((1.U64..<4).iter(), |n| (0.U64..<n).iter()), 0.U64, |a, b| a * 10 + b) == 1012 { \"ok\" } else { \"bad\" }",
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 0 } },
+    },
+    .{
+        .name = "iter alloc: range flat_map single fold is zero-alloc",
+        .source = "if Iter.fold(Iter.flat_map((1.U64..<4).iter(), |n| Iter.single(n)), 0.U64, |a, b| a * 10 + b) == 123 { \"ok\" } else { \"bad\" }",
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 0 } },
+    },
+    .{
+        .name = "iter alloc: flat_map over concat fold is zero-alloc",
+        .source = "if Iter.fold(Iter.flat_map((1.U64..<3).iter(), |n| Iter.concat((0.U64..<n).iter(), (5.U64..<6).iter())), 0.U64, |a, b| a * 10 + b) == 5015 { \"ok\" } else { \"bad\" }",
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 0 } },
+    },
+    .{
         .name = "iter alloc: empty list cycle fold is zero-alloc",
         .source = "if Iter.fold([].cycle(), 0.U64, |a, b| a + b) == 0 { \"ok\" } else { \"bad\" }",
         .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 0 } },

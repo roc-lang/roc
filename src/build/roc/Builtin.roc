@@ -3426,38 +3426,42 @@ Builtin :: [].{
 		## ```
 		concat : Iter(item), Iter(item) -> Iter(item)
 		concat = |first_iterator, second_iterator| {
-			make = |remaining_first, remaining_second|
+			# A finished first iterator is kept rather than dropped, so `make`'s
+			# arguments keep one type for the whole chain and a chain of known
+			# shape stays unboxed. `first_done` records that it is finished, so a
+			# step never polls it again: in a chain of concats that would re-walk
+			# every finished level on every item.
+			make = |remaining_first, first_done, remaining_second|
 				iter_from_step(
-					match remaining_first.len_if_known {
-						Ok(first_len) => match remaining_second.len_if_known {
-							Ok(second_len) => if second_len > 18446744073709551615 - first_len {
-								Err(Unknown)
-							} else {
-								Ok(first_len + second_len)
+					if first_done {
+						remaining_second.len_if_known
+					} else {
+						match remaining_first.len_if_known {
+							Ok(first_len) => match remaining_second.len_if_known {
+								Ok(second_len) => if second_len > 18446744073709551615 - first_len {
+									Err(Unknown)
+								} else {
+									Ok(first_len + second_len)
+								}
+								Err(Unknown) => Err(Unknown)
 							}
 							Err(Unknown) => Err(Unknown)
 						}
-						Err(Unknown) => Err(Unknown)
 					},
 					||
-						# Once `remaining_first` is exhausted it is kept (not swapped
-						# for `Iter.empty()`) so `make`'s inner-iterator argument keeps
-						# a single monomorphic type for the whole chain. An exhausted
-						# iterator reports length 0 and its `next` stays `Done`, so this
-						# is length- and result-equivalent.
-						match Iter.next(remaining_first) {
+						match if first_done { Done } else { Iter.next(remaining_first) } {
 							Done =>
 								match Iter.next(remaining_second) {
 									Done => Done
-									Skip({ rest }) => Skip({ rest: make(remaining_first, rest) })
-									One({ item, rest }) => One({ item, rest: make(remaining_first, rest) })
+									Skip({ rest }) => Skip({ rest: make(remaining_first, Bool.True, rest) })
+									One({ item, rest }) => One({ item, rest: make(remaining_first, Bool.True, rest) })
 								}
-							Skip({ rest }) => Skip({ rest: make(rest, remaining_second) })
-							One({ item, rest }) => One({ item, rest: make(rest, remaining_second) })
+							Skip({ rest }) => Skip({ rest: make(rest, Bool.False, remaining_second) })
+							One({ item, rest }) => One({ item, rest: make(rest, Bool.False, remaining_second) })
 						},
 				)
 
-			make(first_iterator, second_iterator)
+			make(first_iterator, Bool.False, second_iterator)
 		}
 
 		## Returns an iterator that yields everything from the given iterator,
@@ -3534,6 +3538,58 @@ Builtin :: [].{
 							},
 					)
 			}
+
+		## Run the given function on each item of an iterator, and return an
+		## iterator that yields every item of each iterator it returns, in order.
+		##
+		## Only the outer iterator and one inner iterator are held at a time, so
+		## the cost of an item does not grow with the number of inner iterators.
+		## In a chain of [Iter.concat], each item goes through many of the
+		## chain's `concat`s instead.
+		## ```roc
+		## expect [1.U64, 2, 3].iter().flat_map(|n| (0..<n).iter()).collect() == [0, 0, 1, 0, 1, 2]
+		##
+		## expect ["ab", "", "c"].iter().flat_map(|s| s.to_utf8().iter()).collect() == [97, 98, 99]
+		## ```
+		flat_map : Iter(a), (a -> Iter(b)) -> Iter(b)
+		flat_map = |iterator, transform| {
+			# `current` is the inner iterator being drained, or `NoInner` before
+			# the first item and after an inner iterator finishes. Advancing to
+			# the next inner iterator yields `Skip`, so every step does constant
+			# work even when many inner iterators in a row are empty.
+			make = |outer, current|
+				iter_from_step(
+					match outer.len_if_known {
+						Ok(outer_len) =>
+							if outer_len == 0 {
+								match current {
+									Ok(inner) => inner.len_if_known
+									Err(NoInner) => Ok(0)
+								}
+							} else {
+								Err(Unknown)
+							}
+						Err(Unknown) => Err(Unknown)
+					},
+					||
+						match current {
+							Ok(inner) =>
+								match Iter.next(inner) {
+									One({ item, rest }) => One({ item, rest: make(outer, Ok(rest)) })
+									Skip({ rest }) => Skip({ rest: make(outer, Ok(rest)) })
+									Done => Skip({ rest: make(outer, Err(NoInner)) })
+								}
+							Err(NoInner) =>
+								match Iter.next(outer) {
+									Done => Done
+									Skip({ rest }) => Skip({ rest: make(rest, Err(NoInner)) })
+									One({ item, rest }) => Skip({ rest: make(rest, Ok(transform(item))) })
+								}
+						},
+				)
+
+			make(iterator, Err(NoInner))
+		}
 
 		## Returns an iterator that pairs each item with its position among the
 		## items this iterator yields. The first yielded item gets index `0`, and
