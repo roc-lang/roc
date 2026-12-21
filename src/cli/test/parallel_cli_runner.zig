@@ -1831,14 +1831,18 @@ const reserve_of_shared_empty_stdout =
     "numbers [] 0 [] 3 [7]\n" ++
     "strs [] 0 [] 3 [\"a heap string that outlives the reserves\"]\n";
 
-/// Slices read after their list's last use, each still showing the items it
+/// Slices read after their list's last use, strings decoded from a list's
+/// bytes and a list with one item dropped, each still showing the items it
 /// was cut from after the list is set, swapped, reserved and sliced again.
 const arc_owned_slice_of_live_list_stdout =
     "set Ok(24) [100, 101, 102, 103]\n" ++
     "swap Ok(24) [100, 101, 102, 103]\n" ++
     "reserve 24 [100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123]\n" ++
     "head [\"heap string number 0 padded out long\", \"heap string number 1 padded out long\"]\n" ++
-    "tail [\"heap string number 22 padded out long\", \"heap string number 23 padded out long\"]\n";
+    "tail [\"heap string number 22 padded out long\", \"heap string number 23 padded out long\"]\n" ++
+    "from_utf8 Ok([65, 98, 99, 100]) Ok(\"abcdefghijklmnopqrstuvwx\")\n" ++
+    "from_utf8_lossy Ok([65, 98, 99, 100]) \"abcdefghijklmnopqrstuvwx\"\n" ++
+    "drop_at Ok(24) [100, 101, 102, 103]\n";
 
 /// A copy of a record's field, the bytes of one and a copy of the whole
 /// record, made in the caller or in a function the record was passed to,
@@ -1886,9 +1890,10 @@ const arc_copies_of_live_record_fields_stdout =
     "54 word0 lower case, word1 lower case, word2 lower case, \n";
 
 /// Parts split from strings, the bytes of one, the rest of one after its
-/// prefix and a pattern's capture, from a string and from a record's field,
-/// each still showing the text it was cut from after the string is
-/// uppercased or grown.
+/// prefix, suffix, leading number or surrounding spaces and a pattern's
+/// capture, from a string and from a record's field, held by a loop's
+/// variable or taken on one of two paths, each still showing the text it was
+/// cut from after the string is uppercased or grown.
 const arc_parts_of_live_str_stdout =
     "split_first WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
     "Ok({ after: \" word1 lower case, word2 lower case, \", before: \"word0 lower case\" })\n" ++
@@ -1911,7 +1916,23 @@ const arc_parts_of_live_str_stdout =
     "callee to_utf8 WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
     "[119, 111, 114, 100, 48]\n" ++
     "callee split_first WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
-    "Ok({ after: \" word1 lower case, word2 lower case, \", before: \"word0 lower case\" })\n";
+    "Ok({ after: \" word1 lower case, word2 lower case, \", before: \"word0 lower case\" })\n" ++
+    "split_last WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "Ok({ after: \" \", before: \"word0 lower case, word1 lower case, word2 lower case\" })\n" ++
+    "drop_suffix WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "[\"word0 lower case, word1 lower case, word2 lower \"]\n" ++
+    "from_str_prefix 123WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "Ok({ rest: \"word0 lower case, word1 lower case, word2 lower case, \", value: 123 })\n" ++
+    "trim   WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE,  \n" ++
+    "\"word0 lower case, word1 lower case, word2 lower case,\"\n" ++
+    "trim_start   WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE,  \n" ++
+    "\"word0 lower case, word1 lower case, word2 lower case,  \"\n" ++
+    "trim_end   WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE,  \n" ++
+    "\"  word0 lower case, word1 lower case, word2 lower case,\"\n" ++
+    "loop WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, WORD3 LOWER CASE, \n" ++
+    "[Ok({ after: \" word1 lower case, word2 lower case, \", before: \"word0 lower case\" }), Ok({ after: \" word1 lower case, word2 lower case, word3 lower case, \", before: \"word0 lower case\" })]\n" ++
+    "join WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "[\"word0 lower case\", \" word1 lower case\", \" word2 lower case\", \" \"]\n";
 
 /// Each append copies the requested range of a view of the destination's own
 /// allocation, and leaves every source list as it was.
@@ -5711,6 +5732,10 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 11822: records from if/match values keep list fields unique (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/alloc-count/app_try_unique_payload.roc", .contains = &.{.{ .stream = .stderr, .text = "lengths: 2048 2048 2048, allocations: 11 11 11" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11822: records from if/match values keep list fields unique (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_try_unique_payload.roc", .contains = &.{.{ .stream = .stderr, .text = "lengths: 2048 2048 2048, allocations: 11 11 11" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11822: records from if/match values keep list fields unique (interpreter)", .backend = .interpreter, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/alloc-count/app_try_unique_payload.roc", .contains = &.{.{ .stream = .stderr, .text = "lengths: 2048 2048 2048, allocations: 11 11 11" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "a string appended to in a loop and split afterwards is appended in place (interpreter)", .backend = .interpreter, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/alloc-count/app_str_append_then_split.roc", .contains = &.{.{ .stream = .stderr, .text = "bytes: 1152, before: string from host, allocations: 1 0 1" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "a string appended to in a loop and split afterwards is appended in place (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/alloc-count/app_str_append_then_split.roc", .contains = &.{.{ .stream = .stderr, .text = "bytes: 1152, before: string from host, allocations: 1 0 1" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "a string appended to in a loop and split afterwards is appended in place (size)", .backend = .size, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=size", "--no-cache" }, .roc_file = "test/alloc-count/app_str_append_then_split.roc", .contains = &.{.{ .stream = .stderr, .text = "bytes: 1152, before: string from host, allocations: 1 0 1" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "a string appended to in a loop and split afterwards is appended in place (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_str_append_then_split.roc", .contains = &.{.{ .stream = .stderr, .text = "bytes: 1152, before: string from host, allocations: 1 0 1" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11933: a var appended after an if whose branch ends in a nested if stays unique (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/alloc-count/app_if_branch_nested_if_state.roc", .contains = &.{.{ .stream = .stderr, .text = "lengths: 500 500, loop allocations: 0" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11933: a var appended after an if whose branch ends in a nested if stays unique (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_if_branch_nested_if_state.roc", .contains = &.{.{ .stream = .stderr, .text = "lengths: 500 500, loop allocations: 0" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11933: a var appended after an if whose branch ends in a nested if stays unique (interpreter)", .backend = .interpreter, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/alloc-count/app_if_branch_nested_if_state.roc", .contains = &.{.{ .stream = .stderr, .text = "lengths: 500 500, loop allocations: 0" }} } } },

@@ -2,7 +2,8 @@
 # list's allocation. Each case below takes such a slice and then uses the
 # list once more, with an operation that changes a list in place when it
 # holds the only reference. The slice must keep showing the items it was cut
-# from.
+# from. So must a string decoded from a list's bytes, which holds the list's
+# allocation in the same way.
 
 numbers : U64 -> List(U64)
 numbers = |n| {
@@ -18,6 +19,15 @@ strs = |n| {
 	var $out = List.with_capacity(n)
 	for i in (0.U64).until(n) {
 		$out = $out.append("heap string number ${i.to_str()} padded out long")
+	}
+	$out
+}
+
+letters : U64 -> List(U8)
+letters = |n| {
+	var $out = List.with_capacity(n)
+	for i in (0.U64).until(n) {
+		$out = $out.append(97 + i.to_u8_wrap())
 	}
 	$out
 }
@@ -45,5 +55,21 @@ main! = |args| {
 	head = d.take_first(2)
 	echo!("head ${Str.inspect(head)}\n")
 	echo!("tail ${Str.inspect(tail)}\n")
+
+	# A string decoded from a list's bytes holds the list's allocation.
+	e = letters(n)
+	decoded = Str.from_utf8(e)
+	decoded_set = e.set(0, 65).map_ok(|list| list.take_first(4))
+	echo!("from_utf8 ${Str.inspect(decoded_set)} ${Str.inspect(decoded)}\n")
+
+	f = letters(n)
+	lossy = Str.from_utf8_lossy(f)
+	lossy_set = f.set(0, 65).map_ok(|list| list.take_first(4))
+	echo!("from_utf8_lossy ${Str.inspect(lossy_set)} ${Str.inspect(lossy)}\n")
+
+	g = numbers(n)
+	shortened = g.drop_at(n - 1)
+	shortened_set = g.set(0, 999).map_ok(|list| list.len())
+	echo!("drop_at ${Str.inspect(shortened_set)} ${Str.inspect(shortened.take_first(4))}\n")
 	Ok({})
 }

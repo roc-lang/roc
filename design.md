@@ -1559,6 +1559,12 @@ instantiation, and imported-type copying preserve this formula, so a generic
 method helper can have independent pure and effectful uses. A pure annotation
 requires each dependency to be pure through ordinary unification; a dispatch
 that later selects an effectful implementation rejects that requirement.
+Only a function whose effect is unbound carries dependencies. A pure or
+effectful function's effect is decided, so unification and boundary effect
+finalization drop the formula when they settle a function's kind. A settled
+type that kept it would make its dependencies reachable from wherever the
+type is shared, such as a monomorphic callee's parameter, holding the
+enclosing function's variables back from generalizing.
 Effect dependencies do not broaden signature reachability for literal defaulting:
 they encode invoked effects, not additional parameters of the enclosing function.
 Existing instantiation substitutions take precedence over ordinary rank-based
@@ -6639,6 +6645,15 @@ function's directed effect dependencies observes that enclosing rank, not the
 node's original inner-scope rank. The child-rank reduction cannot move a captured
 type back into an inner scope. Independent inner-scope variables remain eligible
 for generalization; captured variables wait for their owning boundary.
+
+Unification lowers the rank of the class it merges, not of that class's
+children, so until rank adjustment runs a variable can sit at a boundary's
+rank while an enclosing scope's type reaches it: in `|f| { k = || f(1) ... }`
+the literal's type is the parameter of the captured `f`, yet it was created
+in `k`'s scope. Every decision a boundary makes about the variables it owns
+therefore propagates the enclosing scopes' ranks first
+(`Generalizer.adjustEscapes`): literal defaulting defaults only literals the
+boundary will quantify, and open-row decisions decide only rows it owns.
 
 A rank is 14 bits, so `Rank.deepest` is 16,383 and source can nest at most
 16,382 generalization scopes below the outermost rank. A scope the checker
@@ -32249,7 +32264,12 @@ is so marked receives. That mark
 leaves the local's own origin and its other fields alone; it is what keeps a
 borrowed parameter out of `read_only_params`, so a callee that splits a
 field of its parameter, or keeps or returns a copy of one, on any of its
-paths, adds a holder to the caller's record.
+paths, adds a holder to the caller's record. Signatures are solved from no
+claims upward, so a procedure that passes a borrowed parameter to itself,
+whole or as a slice or view of it, calls a procedure that does not yet claim
+to only read, and the parameter stays out of `read_only_params`. A caller of
+such a procedure keeps the runtime checks on its argument after the call; it
+copies nothing a check would not have copied.
 
 The order is
 answered over the procedure's predecessor edges, following jumps through the

@@ -25993,7 +25993,9 @@ fn finalizeFunctionEffectsAtBoundary(self: *Self, roots: []const BoundaryRoot) A
         const func = content.structure.fn_unbound;
         if (func.effect_deps.len() == 0) continue;
         if (self.function_effect_resolution.solvedState(resolved.var_) == .effectful) {
-            try self.types.setVarContent(resolved.var_, .{ .structure = .{ .fn_effectful = func } });
+            // An effectful function's effect is decided, so it keeps no
+            // dependency formula.
+            try self.types.setVarContent(resolved.var_, .{ .structure = .{ .fn_effectful = .{ .args = func.args, .ret = func.ret } } });
         }
     }
     self.function_effect_resolution.reset();
@@ -51736,6 +51738,13 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
         try self.quiesceSchemeRequirementsAtBoundary(roots, env, &boundary_codecs);
         return;
     }
+
+    // A literal this boundary's pool holds at its own rank may still belong
+    // to an enclosing scope: unification lowers only the rank of the class
+    // it merges, so a literal passed to a captured function keeps this rank
+    // until the enclosing structure's rank reaches it. Propagate those ranks
+    // first, so only literals the boundary will quantify are defaulted here.
+    if (env.var_pool.generalizesInnermostScope()) try self.generalizer.adjustEscapes(&env.var_pool);
 
     // Capture can add scheme requirement relations, so the protection set is
     // collected again for defaulting.
