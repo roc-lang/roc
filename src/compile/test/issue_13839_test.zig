@@ -1,18 +1,17 @@
 //! Regression test for https://github.com/roc-lang/roc/issues/13839.
 //!
-//! Iterating a right-nested chain of `k` concatenated iterators must cost
-//! amortized constant work per item, as a chain that drops each finished
-//! side does, so summing `k` eight-item pieces is linear in `k`. The test
-//! runs the program under specialized lowering (the `--opt=speed` default)
-//! in the LIR interpreter, with and without inlining, and compares the
-//! allocation counts at two sizes: four times the pieces may allocate at
-//! most about four times as often.
+//! `Iter.flat_map` joins a number of iterators only known at runtime while
+//! holding one inner iterator at a time, so summing `k` eight-item pieces must
+//! not allocate per item or per piece. The test runs the program under
+//! specialized lowering (the `--opt=speed` default) in the LIR interpreter,
+//! with and without inlining, and requires the same allocation count at two
+//! sizes.
 const std = @import("std");
 const eval = @import("eval");
 const lir = @import("lir");
 const harness = @import("lower_to_lir_harness.zig");
 
-const fixture = "test/postcheck/issue_13839_right_nested_concat_chain/app.roc";
+const fixture = "test/postcheck/issue_13839_flat_map_pieces/app.roc";
 
 const small_k: u64 = 16;
 const large_k: u64 = 64;
@@ -38,10 +37,7 @@ fn probe(lowered: *const lir.CheckedPipeline.LoweredProgram) harness.LowerToLirH
     };
     std.testing.expectEqual(expectedSum(small_k), small.sum) catch return error.TestUnexpectedResult;
     std.testing.expectEqual(expectedSum(large_k), large.sum) catch return error.TestUnexpectedResult;
-    // Linear work makes four times the pieces allocate about four times as
-    // often; this allows twice that. Work proportional to the chain depth per
-    // item makes the count grow with the square of `k`, sixteen times.
-    if (large.allocations > 8 * small.allocations) {
+    if (large.allocations != small.allocations) {
         std.log.err(
             "issue 13839: {d} pieces allocated {d} times, {d} pieces allocated {d} times",
             .{ small_k, small.allocations, large_k, large.allocations },
@@ -88,7 +84,7 @@ fn runProbe(lowered: *const lir.CheckedPipeline.LoweredProgram, k: u64) (eval.Li
     return .{ .sum = sum, .allocations = allocations };
 }
 
-test "issue 13839: specialized lowering under the optimized inlining policy iterates a right-nested concat chain in linear work" {
+test "issue 13839: specialized lowering under the optimized inlining policy joins runtime-many pieces with a fixed number of allocations" {
     try harness.runAppPathLoweredInspection(fixture, .{
         .specialization_strategy = .lss,
         .inline_mode = .wrappers,
@@ -96,7 +92,7 @@ test "issue 13839: specialized lowering under the optimized inlining policy iter
     }, probe);
 }
 
-test "issue 13839: specialized lowering without inlining iterates a right-nested concat chain in linear work" {
+test "issue 13839: specialized lowering without inlining joins runtime-many pieces with a fixed number of allocations" {
     try harness.runAppPathLoweredInspection(fixture, .{
         .specialization_strategy = .lss,
         .inline_mode = .none,
