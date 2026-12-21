@@ -495,6 +495,9 @@ const CommandCase = struct {
     roc_file: ?[]const u8 = null,
     app_args: []const []const u8 = &.{},
     file_path_mode: FilePathMode = .absolute,
+    /// The directory the command runs in, relative to the project root, for
+    /// a command whose behavior depends on what its working directory holds.
+    cwd: ?[]const u8 = null,
     stdin: ?[]const u8 = null,
     env: []const EnvVar = &.{},
     exit: ExitExpectation = .success,
@@ -2085,6 +2088,8 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc test reports failing expect! with what its process did (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--specialize=no" }, .roc_file = "test/fx-open/effectful_expects_failing.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "6.0" }, .{ .stream = .stderr, .text = "[dbg] 5.0" }, .{ .stream = .stderr, .text = "boom" }, .{ .stream = .stderr, .text = "about to crash" }, .{ .stream = .stderr, .text = "Err(ListWasEmpty)" }, .{ .stream = .stderr, .text = "looking for the first" }, .{ .stream = .stderr, .text = "1 passed" }, .{ .stream = .stderr, .text = "3 failed" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test runs expect! in isolated-effects processes (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--specialize=yes" }, .roc_file = "test/fx-open/effectful_expects.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (3) tests passed" }}, .not_contains = &.{ .{ .stream = .stdout, .text = "printed by a passing expect" }, .{ .stream = .stderr, .text = "printed by a passing expect" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test reports failing expect! with what its process did (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--specialize=yes" }, .roc_file = "test/fx-open/effectful_expects_failing.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "6.0" }, .{ .stream = .stderr, .text = "[dbg] 5.0" }, .{ .stream = .stderr, .text = "boom" }, .{ .stream = .stderr, .text = "about to crash" }, .{ .stream = .stderr, .text = "Err(ListWasEmpty)" }, .{ .stream = .stderr, .text = "looking for the first" }, .{ .stream = .stderr, .text = "1 passed" }, .{ .stream = .stderr, .text = "3 failed" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test reports expect statements an expect! ran (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--specialize=no" }, .roc_file = "test/fx-open/effectful_expects_inline.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "expect n > 0" }, .{ .stream = .stderr, .text = "This test ran 2 times: 1 passed, 1 failed" }, .{ .stream = .stderr, .text = "2 passed" }, .{ .stream = .stderr, .text = "1 failed" } }, .not_contains = &.{.{ .stream = .stderr, .text = "roc_expect_observed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test reports expect statements an expect! ran (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--specialize=yes" }, .roc_file = "test/fx-open/effectful_expects_inline.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "expect n > 0" }, .{ .stream = .stderr, .text = "This test ran 2 times: 1 passed, 1 failed" }, .{ .stream = .stderr, .text = "2 passed" }, .{ .stream = .stderr, .text = "1 failed" } }, .not_contains = &.{.{ .stream = .stderr, .text = "roc_expect_observed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test runs expect! under --opt=interpreter (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/fx-open/effectful_expects.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (3) tests passed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test reports failing expect! under --opt=interpreter (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/fx-open/effectful_expects_failing.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "boom" }, .{ .stream = .stderr, .text = "Err(ListWasEmpty)" }, .{ .stream = .stderr, .text = "1 passed" }, .{ .stream = .stderr, .text = "3 failed" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test runs expect! under --opt=interpreter (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--opt=interpreter", "--specialize=yes" }, .roc_file = "test/fx-open/effectful_expects.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (3) tests passed" }} } } },
@@ -5025,14 +5030,28 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc check defaults ordinary CTFE to Boxy even with opt=speed", .body = .{ .command = .{ .args = &.{ "check", "--no-cache", "--opt=speed" }, .roc_file = "test/cli/CtfeSpecialization.roc", .env = &.{.{ .name = "ROC_TRACE_BOXY_WORK", .value = "1" }}, .exit = .success, .contains = if (build_options.dev_diagnostics) &.{.{ .stream = .stderr, .text = "boxy-work: compile-time program of CtfeSpecialization" }} else &.{} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc check evaluates constants holding functions with the Boxy evaluator (specialize=no)", .body = .{ .command = .{ .args = &.{ "check", "--no-cache", "--specialize=no" }, .roc_file = "test/cli/BoxyStoredValues.roc", .env = &.{ .{ .name = "ROC_TRACE_BOXY_WORK", .value = "1" }, .{ .name = "ROC_CTFE_DEMAND_TRACE", .value = "1" } }, .exit = .success, .contains = if (build_options.dev_diagnostics) &.{.{ .stream = .stderr, .text = "boxy-work: function roots" }} else &.{}, .not_contains = &.{.{ .stream = .stderr, .text = "ctfe-demand" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc repl evaluates final stdin line without trailing newline", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "1 + 1", .contains = &.{.{ .stream = .stdout, .text = "2" }}, .stderr_exact = "" } } },
-    .{ .id = 0, .suite = .subcommands, .name = "roc repl runs an effectful expression and shows its value", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "echo!(\"hi\\n\")\n1 + 1\n", .exit = .success, .stdout_exact = "hi\n{}\n2.0\n", .stderr_exact = "" } } },
-    .{ .id = 0, .suite = .subcommands, .name = "roc repl runs an effectful expression (specialize=yes)", .body = .{ .command = .{ .args = &.{ "repl", "--specialize=yes" }, .stdin = "echo!(\"hi\\n\")\n1 + 1\n", .exit = .success, .stdout_exact = "hi\n{}\n2.0\n", .stderr_exact = "" } } },
-    .{ .id = 0, .suite = .subcommands, .name = "roc repl calls a defined effectful function", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "greet! = |name| echo!(\"hello ${name}\\n\")\ngreet!(\"x\")\nn = 5\n{\n    echo!(\"n is ${n.to_str()}\\n\")\n    n + 1\n}\n", .exit = .success, .stdout_exact = "assigned `greet!`\nhello x\n{}\nassigned `n`\nn is 5.0\n6.0\n", .stderr_exact = "" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl runs an effectful expression and shows its value", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "echo!(\"hi\\n\")\n1 + 1\n", .exit = .success, .stdout_exact = "hi\n2.0\n", .stderr_exact = "" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl runs an effectful expression (specialize=yes)", .body = .{ .command = .{ .args = &.{ "repl", "--specialize=yes" }, .stdin = "echo!(\"hi\\n\")\n1 + 1\n", .exit = .success, .stdout_exact = "hi\n2.0\n", .stderr_exact = "" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl calls a defined effectful function", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "greet! = |name| echo!(\"hello ${name}\\n\")\ngreet!(\"x\")\nn = 5\n{\n    echo!(\"n is ${n.to_str()}\\n\")\n    n + 1\n}\n", .exit = .success, .stdout_exact = "assigned `greet!`\nhello x\nassigned `n`\nn is 5.0\n6.0\n", .stderr_exact = "" } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc repl reports a crash in an effectful expression and keeps going", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "{\n    echo!(\"before\\n\")\n    crash \"stop here\"\n}\n1 + 1\n", .exit = .{ .code = 1 }, .stdout_exact = "before\n2.0\n", .contains = &.{.{ .stream = .stderr, .text = "stop here" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
-    .{ .id = 0, .suite = .subcommands, .name = "roc repl shows dbg values from an effectful expression", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "{\n    dbg 7\n    echo!(\"z\\n\")\n}\n", .exit = .success, .stdout_exact = "z\n{}\n", .contains = &.{.{ .stream = .stderr, .text = "[dbg] 7.0" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl shows dbg values from an effectful expression", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "{\n    dbg 7\n    echo!(\"z\\n\")\n}\n", .exit = .success, .stdout_exact = "z\n", .contains = &.{.{ .stream = .stderr, .text = "[dbg] 7.0" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc repl runs an effectful statement and shows no value", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "for x in [1, 2] { echo!(\"a\\n\") }\n", .exit = .success, .stdout_exact = "a\na\n", .stderr_exact = "" } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc repl reports only the other errors of an effectful expression", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "echo!(undefined_name)\n", .exit = .{ .code = 1 }, .stdout_exact = "", .contains = &.{.{ .stream = .stderr, .text = "undefined_name" }}, .not_contains = &.{.{ .stream = .stderr, .text = "effect" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc repl rejects a definition that performs an effect", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "x = echo!(\"hi\\n\")\n", .exit = .{ .code = 1 }, .stdout_exact = "", .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl shows the unit value of a pure expression", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "{}\n", .exit = .success, .stdout_exact = "{}\n", .stderr_exact = "" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl with an app root runs its platform's effects", .body = .{ .command = .{ .args = &.{"repl"}, .roc_file = "test/cli/repl_root/app_with_dep.roc", .stdin = "helper(\"repl\")\nStdout.line!(helper(\"fx\"))\nimport pf.Stderr\nStderr.line!(\"to stderr\")\nimport dep.Greet as G\nG.hello(\"z\")\nn = 4\nn + 1\n", .exit = .success, .stdout_exact = "\"hello repl\"\nhello fx\nimported `Stderr`\nimported `G`\n\"hello z\"\nassigned `n`\n5.0\n", .stderr_exact = "to stderr\n" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl with an app root runs its platform's effects (interpreter)", .body = .{ .command = .{ .args = &.{ "repl", "--opt=interpreter" }, .roc_file = "test/cli/repl_root/app_with_dep.roc", .stdin = "helper(\"repl\")\nStdout.line!(helper(\"fx\"))\n", .exit = .success, .stdout_exact = "\"hello repl\"\nhello fx\n", .stderr_exact = "" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl with a platform has no echo!", .body = .{ .command = .{ .args = &.{"repl"}, .roc_file = "test/cli/repl_root/app_with_dep.roc", .stdin = "echo!(\"hi\")\n1 + 1\n", .exit = .{ .code = 1 }, .stdout_exact = "2.0\n", .contains = &.{ .{ .stream = .stderr, .text = "Nothing is named echo! in this scope." }, .{ .stream = .stderr, .text = " repl:" } }, .not_contains = &.{.{ .stream = .stderr, .text = "repl.roc" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl with an app root reports a crash and keeps going", .body = .{ .command = .{ .args = &.{"repl"}, .roc_file = "test/cli/repl_root/app_with_dep.roc", .stdin = "{\n    Stdout.line!(\"before\")\n    crash \"stop here\"\n}\n\"after\"\n", .exit = .{ .code = 1 }, .stdout_exact = "before\n\"after\"\n", .contains = &.{.{ .stream = .stderr, .text = "stop here" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl with an app root reports failed expects of pure and effectful inputs", .body = .{ .command = .{ .args = &.{"repl"}, .roc_file = "test/cli/repl_root/app_with_dep.roc", .stdin = "expect 1 == 2\nexpect 1 == 1\n{\n    expect 2 == 3\n    Stdout.line!(\"fx\")\n}\n\"end\"\n", .exit = .{ .code = 1 }, .stdout_exact = "fx\n\"end\"\n", .stderr_exact = "This expect failed:\n\nexpect 1 == 2\nThis expect failed:\n\nexpect 2 == 3\n" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl with a platform root runs the platform's effects", .body = .{ .command = .{ .args = &.{"repl"}, .roc_file = "test/fx-open/platform/main.roc", .stdin = "import pf.Stdout\nStdout.line!(\"from the platform\")\n2 * 3\n", .exit = .success, .stdout_exact = "imported `Stdout`\nfrom the platform\n6.0\n", .stderr_exact = "" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl with a package root imports its modules and dependencies", .body = .{ .command = .{ .args = &.{"repl"}, .roc_file = "test/cli/repl_root/pkg/main.roc", .stdin = "import dep.Greet\nGreet.hello(\"pkg\")\nimport Thing\nThing.two\necho!(Greet.hello(\"fx\"))\n", .exit = .success, .stdout_exact = "imported `Greet`\n\"hello pkg\"\nimported `Thing`\n2\nhello fx", .stderr_exact = "" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl with a type module root has the type in scope", .body = .{ .command = .{ .args = &.{"repl"}, .roc_file = "test/cli/repl_root/Color.roc", .stdin = "Color.name(Color.Red)\n", .exit = .success, .stdout_exact = "\"red\"\n", .stderr_exact = "" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl with a headerless root has its definitions in scope", .body = .{ .command = .{ .args = &.{"repl"}, .roc_file = "test/cli/repl_root/headerless.roc", .stdin = "double(21)\necho!(\"e\\n\")\n", .exit = .success, .stdout_exact = "42.0\ne\n", .stderr_exact = "" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl loads main.roc from the working directory", .body = .{ .command = .{ .args = &.{"repl"}, .cwd = "test/cli/repl_root/default_main", .stdin = "triple(2)\n", .exit = .success, .stdout_exact = "6.0\n", .stderr_exact = "" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl says when its platform cannot run effects", .body = .{ .command = .{ .args = &.{"repl"}, .roc_file = "test/fx/hello_world.roc", .stdin = "1 + 2\nStdout.line!(\"x\")\n\"still here\"\n", .exit = .{ .code = 1 }, .stdout_exact = "3.0\n\"still here\"\n", .contains = &.{ .{ .stream = .stderr, .text = "support running in `roc repl`" }, .{ .stream = .stderr, .text = "isolated_inputs" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "expect!" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl reports its root module's errors and does not start", .body = .{ .command = .{ .args = &.{"repl"}, .roc_file = "test/cli/repl_root/broken.roc", .stdin = "1 + 1\n", .exit = .{ .code = 1 }, .stdout_exact = "", .contains = &.{ .{ .stream = .stderr, .text = "missing_name" }, .{ .stream = .stderr, .text = "broken.roc:4" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl reports a root module that does not exist", .body = .{ .command = .{ .args = &.{ "repl", "test/cli/repl_root/no_such_file.roc" }, .stdin = "1 + 1\n", .exit = .{ .code = 1 }, .stdout_exact = "", .contains = &.{.{ .stream = .stderr, .text = "no_such_file.roc" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc repl accepts unused loop over unconstrained empty list", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "unused = { for _ in [] {} }\n", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "assigned `unused`" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "postcheck invariant" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc repl materializes list iterator pattern from element provenance", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "unused = { for [x] in [] {} }\n", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "assigned `unused`" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "postcheck invariant" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc repl materializes nested record-rest iterator pattern", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "unused = { for [{ a, ..rest }] in [] {} }\n", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "assigned `unused`" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "record rest pattern must be lowered" }, .{ .stream = .stderr, .text = "postcheck invariant" }, .{ .stream = .stderr, .text = "panic" } } } } },
@@ -7330,7 +7349,7 @@ fn runSnapshotProgramCase(
     var run_timer = harness.Timer.start() catch return .{ .status = .infra_error, .phase = .run, .duration_ns = timer.read(), .message = "no clock" };
     const child_timeout_ms = childCommandTimeoutMs(&timer, timeout_ms) orelse
         return addPreservedWorkDirMessage(allocator, timeoutFailure(allocator, &timer, .run, "case timeout exhausted before command started"), env.dirs.work_dir);
-    const result = runRocInEnv(io, allocator, &env, command.args, command.roc_file, command.file_path_mode, command.app_args, command.stdin, child_timeout_ms) catch |err| {
+    const result = runCommandInEnv(io, allocator, &env, command, child_timeout_ms) catch |err| {
         const msg = std.fmt.allocPrint(allocator, "run spawn error: {}", .{err}) catch "run spawn error";
         return addPreservedWorkDirMessage(allocator, .{
             .status = .infra_error,
@@ -7834,7 +7853,7 @@ fn runCommandCase(
     var run_timer = harness.Timer.start() catch return .{ .status = .infra_error, .phase = .run, .duration_ns = timer.read(), .message = "no clock" };
     const child_timeout_ms = childCommandTimeoutMs(&timer, timeout_ms) orelse
         return addPreservedWorkDirMessage(allocator, timeoutFailure(allocator, &timer, .run, "case timeout exhausted before command started"), env.dirs.work_dir);
-    const result = runRocInEnv(io, allocator, &env, command.args, command.roc_file, command.file_path_mode, command.app_args, command.stdin, child_timeout_ms) catch |err| {
+    const result = runCommandInEnv(io, allocator, &env, command, child_timeout_ms) catch |err| {
         const msg = std.fmt.allocPrint(allocator, "run spawn error: {}", .{err}) catch "run spawn error";
         return addPreservedWorkDirMessage(allocator, .{
             .status = .infra_error,
@@ -7882,6 +7901,21 @@ fn runRocInEnv(
         .stdin = stdin,
         .timeout_ms = timeout_ms,
     });
+}
+
+/// Run a command case's `roc` invocation, in the directory it names if it
+/// names one.
+fn runCommandInEnv(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    command: CommandCase,
+    timeout_ms: u64,
+) CliRunnerError!std.process.RunResult {
+    const cwd = command.cwd orelse
+        return runRocInEnv(io, allocator, env, command.args, command.roc_file, command.file_path_mode, command.app_args, command.stdin, timeout_ms);
+    const argv = try buildRocArgv(allocator, command.args, command.roc_file, command.file_path_mode, command.app_args);
+    return runRawInEnv(io, allocator, env, argv, try absoluteFromProjectRoot(allocator, cwd), command.stdin, timeout_ms);
 }
 
 /// The fixture tree is read-only, and `roc build` and `roc docs` write their
@@ -8469,7 +8503,7 @@ fn runRocAndCheck(
 ) ?TestResult {
     const child_timeout_ms = childCommandTimeoutMs(timer, timeout_ms) orelse
         return timeoutFailure(allocator, timer, .run, "case timeout exhausted before command started");
-    const result = runRocInEnv(io, allocator, env, command.args, command.roc_file, command.file_path_mode, command.app_args, command.stdin, child_timeout_ms) catch |err|
+    const result = runCommandInEnv(io, allocator, env, command, child_timeout_ms) catch |err|
         return customInfraFailure(allocator, timer, "run spawn error: {}", .{err});
 
     if (checkCommandExpectation(allocator, result, command)) |message| {
@@ -19479,7 +19513,7 @@ fn captureRocRun(
 ) CapturedRocRun {
     const child_timeout_ms = childCommandTimeoutMs(timer, timeout_ms) orelse
         return .{ .failure = timeoutFailure(allocator, timer, .run, "case timeout exhausted before command started") };
-    const result = runRocInEnv(io, allocator, env, command.args, command.roc_file, command.file_path_mode, command.app_args, command.stdin, child_timeout_ms) catch |err|
+    const result = runCommandInEnv(io, allocator, env, command, child_timeout_ms) catch |err|
         return .{ .failure = customInfraFailure(allocator, timer, "run spawn error: {}", .{err}) };
 
     if (checkCommandExpectation(allocator, result, command)) |message| {
