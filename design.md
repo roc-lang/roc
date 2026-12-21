@@ -16217,8 +16217,7 @@ cycle's variables becomes `.err` after every report has its snapshot. That
 `.err` is the report's recovery only, which is incomplete wherever lowering
 instantiates a type reaching it (Every Rejection Is Explicit Recovery), so
 the code holding the cycle is retired as well
-(`retireCodeReachingRejectedCycles`). No binding's type reaches the cycle,
-so that code is one region of a single expression: every expression whose
+(`retireCodeReachingRejectedCycles`): every expression whose
 own type, or whose call or dispatch type, reaches the rejected variable is
 an erroneous value; an expression whose types do not but that reads a
 child whose own type does (a `match` its scrutinee and branch patterns, a
@@ -16249,6 +16248,16 @@ then; it is rejected now at the expression that owns it, with no report of
 its own (`Check.retireDispatchesOfRejectedDefs`), exactly as a dispatch to an
 imported definition whose type is an error is rejected at selection. A use by
 name is retired by the erroneous-use sweep the same way.
+
+A variable a binding root's rejection makes `.err` belongs to a class other
+code shares. In `d = Dict.empty().update(1.I64, |value| { before =
+value.ok_or(0) before + 1 })` the cycle is reported at `before`, yet the
+lambda's parameter, the call, `d`, and every value later derived from `d` hold
+the same class. The code reaching it is therefore retired by the same
+`retireCodeReachingRejectedCycles` pass. Pinned by
+`test/snapshots/infinite_type_use_of_rejected_constant.md`,
+`test/snapshots/infinite_type_local_binding_in_constant.md`, and
+`src/compile/test/issue_13640_test.zig`.
 
 Normalization needs no metadata on type variables and adds no work where no
 label repeats: detection rides on the unifier's gather, the key writer's row
@@ -19138,6 +19147,10 @@ Other solved-graph mutations:
   for immediate rejection while the expression frame owns the result;
   deferred rejection follows the expression replacement described under Module
   Completion Boundary and never poisons either shared solved class.
+- `rejectSettledInfiniteTypes` (its own and `checkForInfiniteType`'s
+  `setVarContent(.err)`)—mechanism: diagnostic recovery after an infinite or
+  anonymously recursive type is reported. It breaks each cycle the settled walk
+  found. An error-free program has no cycle, so nothing runs.
 - `retireCallLikeExprWithErroneousOperands` / statement-owned iterator plan
   recovery (`markErroneous`, `markStaticDispatchFnRejected`, and the explicit
   `call_operand_type_error_exprs` table)—mechanism: Erroneous Call Operand Retirement
