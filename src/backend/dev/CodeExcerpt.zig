@@ -2859,7 +2859,7 @@ test "excerpt local calls reserve veneers before later regions exceed reach" {
     defer layouts.deinit();
     var image = try CG.init(allocator, &store, &layouts, .{}, .default);
     defer image.deinit();
-    image.codegen.branch_reach_limit = 4096;
+    image.codegen.branches.reach_limit = 4096;
     const gap = @as([8192]u8, @splat(0));
     var set = Set{
         .arena = collections.SingleThreadArena.init(allocator),
@@ -2883,11 +2883,11 @@ test "excerpt local calls reserve veneers before later regions exceed reach" {
     try assemble(CG, allocator, &image, &set, &.{}, &helpers);
     try image.finishImage();
     const veneer = image.codeRefVeneer(0) orelse return error.TestUnexpectedResult;
-    try std.testing.expect(veneer < image.codegen.branch_reach_limit);
+    try std.testing.expect(veneer < image.codegen.branches.reach_limit);
     const bytes = image.getGeneratedCode();
     const branch = std.mem.readInt(u32, bytes[0..4], .little);
     try std.testing.expectEqual(@as(u32, 0x94000000) | @as(u32, @intCast(veneer / 4)), branch);
-    try std.testing.expectEqual(@as(?usize, bytes.len - 4), image.codegen.branch_sites.items[0].target);
+    try std.testing.expectEqual(@as(?usize, bytes.len - 4), image.codegen.branches.sites.items[0].target);
     // The target is beyond the direct-call reach, not merely a nearby veneer.
     try std.testing.expect(bytes.len > gap.len);
 }

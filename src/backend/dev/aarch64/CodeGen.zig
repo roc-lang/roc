@@ -4,19 +4,19 @@
 //! function prologues/epilogues and instruction selection.
 
 const std = @import("std");
-const collections = @import("collections");
 const invariant = @import("base").invariant;
-const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Abi = @import("../isa.zig").Abi;
 
 const EmitMod = @import("Emit.zig");
 const Registers = @import("Registers.zig");
 const Call = @import("Call.zig");
-const Relocation = @import("../Relocation.zig").IndexedRelocation;
+const relocation_mod = @import("../Relocation.zig");
+const Relocation = relocation_mod.IndexedRelocation;
 const SymbolTable = @import("../SymbolTable.zig");
 const FrameBuilderMod = @import("../FrameBuilder.zig");
 const RegisterPool = @import("../RegisterPool.zig");
+const BranchIslands = @import("../BranchIslands.zig");
 
 const GeneralReg = Registers.GeneralReg;
 const FloatReg = Registers.FloatReg;
@@ -71,8 +71,6 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         stack_offset: i32,
         relocations: std.ArrayList(Relocation),
         symbols: SymbolTable.Table = .{},
-        /// Logical calls survive retiring the placement-specific BL relocation.
-        extern_stubs: std.ArrayList(ExternStub) = .empty,
         free_general: u32,
         free_float: u32,
         callee_saved_used: u32, // Bitmask of callee-saved regs we used
@@ -80,40 +78,8 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         /// Remaining callee-saved registers available (used after caller-saved exhausted)
         callee_saved_available: u32,
 
-        /// Every branch site emitted so far, in emission order (see "Control flow").
-        branch_sites: std.ArrayList(BranchSite),
-        /// Index into `branch_sites` by the patch location's instruction
-        /// word (see `instructionWord`).
-        branch_site_index: collections.DenseMapUnmanaged(u32, u32),
-        /// Finished bodies may discard branch worklists, but artifact capture
-        /// still needs their exact in-body call reservations, by the call's
-        /// instruction word.
-        retired_call_veneers: collections.DenseMapUnmanaged(u32, usize) = .empty,
-        /// Every site whose location, veneer, or target was set, each with
-        /// the buffer length at that moment, in the order they were set. A
-        /// field is only ever set to an offset already emitted, so every site
-        /// with a field inside a body appears at or after the first entry
-        /// recorded once the buffer reached the body's start.
-        branch_site_log: std.ArrayList(BranchSiteLogEntry) = .empty,
-        /// The distinct sites a shift visits.
-        branch_shift_sites: std.ArrayList(u32) = .empty,
-        /// Every site before this index is resolved or has a veneer.
-        branch_open_scan: u32,
-        /// Open sites without a veneer.
-        branch_open_unveneered: usize,
-        /// Resolved sites kept since the last compaction.
-        branch_resolved: usize,
-        /// Direct reach assumed for island decisions; tests lower it.
-        branch_reach_limit: usize,
-
-        pub const BranchSiteLogEntry = struct { emitted: usize, index: u32 };
-
-        pub const ExternStub = struct {
-            call: usize,
-            symbol: SymbolTable.Id,
-            original_relocation: u32,
-            page_relocation: usize,
-        };
+        /// Every branch site emitted so far, and its veneer (see "Control flow").
+        branches: BranchIslands.State(Emit.Condition),
 
         pub fn init(allocator: Allocator) Self {
             return Self{
@@ -125,44 +91,27 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
                 .free_float = CC.CALLER_SAVED_FLOAT_MASK,
                 .callee_saved_used = 0,
                 .callee_saved_available = CALLEE_SAVED_GENERAL_MASK,
-                .branch_sites = .empty,
-                .branch_site_index = .empty,
-                .branch_open_scan = 0,
-                .branch_open_unveneered = 0,
-                .branch_resolved = 0,
-                .branch_reach_limit = direct_branch_reach_bytes,
+                .branches = .init(direct_branch_reach_bytes),
             };
         }
 
         pub fn deinit(self: *Self) void {
             self.emit.deinit();
             self.relocations.deinit(self.allocator);
-            self.extern_stubs.deinit(self.allocator);
             self.symbols.deinit(self.allocator);
-            self.branch_sites.deinit(self.allocator);
-            self.branch_site_index.deinit(self.allocator);
-            self.retired_call_veneers.deinit(self.allocator);
-            self.branch_site_log.deinit(self.allocator);
-            self.branch_shift_sites.deinit(self.allocator);
+            self.branches.deinit(self.allocator);
         }
 
         pub fn reset(self: *Self) void {
             self.emit.buf.clearRetainingCapacity();
             self.relocations.clearRetainingCapacity();
-            self.extern_stubs.clearRetainingCapacity();
             self.symbols.clearRetainingCapacity();
             self.stack_offset = 0;
             self.free_general = CC.CALLER_SAVED_GENERAL_MASK;
             self.free_float = CC.CALLER_SAVED_FLOAT_MASK;
             self.callee_saved_used = 0;
             self.callee_saved_available = CALLEE_SAVED_GENERAL_MASK;
-            self.branch_sites.clearRetainingCapacity();
-            self.branch_site_index.clearRetainingCapacity();
-            self.retired_call_veneers.clearRetainingCapacity();
-            self.branch_site_log.clearRetainingCapacity();
-            self.branch_open_scan = 0;
-            self.branch_open_unveneered = 0;
-            self.branch_resolved = 0;
+            self.branches.reset();
         }
 
         const Pool = RegisterPool.Methods(Self, GeneralReg, FloatReg, CALLEE_SAVED_GENERAL_MASK);
@@ -484,12 +433,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         // reaches +/-128 MiB; B.cond carries 19 bits and reaches +/-1 MiB. A
         // site whose target lies beyond that reach branches to a veneer: the
         // PC-relative address sequence followed by BR, which reaches the whole
-        // image. Veneers are grouped in islands behind a B over them, so an
-        // island can sit at any instruction boundary. Every branch site is
-        // registered when it is emitted: `maybeEmitBranchIsland` gives open
-        // sites veneers before they age out of direct reach of the emission
-        // point, and `patchJump`/`patchCall` place a veneer on demand when a
-        // target that is already known turns out to be far away.
+        // image. `BranchIslands` keeps the sites and places the veneers.
         //
         // Calls to linked symbols are resolved by the linker or the image
         // loader, which can only reach +/-128 MiB from the BL as well and
@@ -500,39 +444,10 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         // Images shorter than the reach keep their direct BLs: a linker can
         // thunk those at the blob's end, which every site reaches.
 
-        pub const BranchSiteKind = enum(u8) { jump, cond_jump, call, extern_call };
+        const BranchSite = BranchIslands.Site(Emit.Condition);
 
-        pub const BranchSite = struct {
-            loc: usize,
-            kind: BranchSiteKind,
-            cond: Emit.Condition = .eq,
-            /// Index of the site's `linked_function` relocation (`extern_call`).
-            reloc_index: u32 = 0,
-            veneer: ?usize = null,
-            target: ?usize = null,
-
-            fn needsVeneer(self: BranchSite) bool {
-                return self.target == null and self.veneer == null;
-            }
-
-            /// The word that must reach the target (or the veneer) directly.
-            fn directWordLoc(self: BranchSite) usize {
-                return switch (self.kind) {
-                    .cond_jump => self.loc + 4,
-                    .jump, .call, .extern_call => self.loc,
-                };
-            }
-
-            fn veneerBytes(self: BranchSite) usize {
-                return switch (self.kind) {
-                    .extern_call => extern_stub_bytes,
-                    .jump, .cond_jump, .call => pcrel_veneer_bytes,
-                };
-            }
-        };
-
-        /// Reach of a B/BL word immediate, in bytes. `branch_reach_limit`
-        /// holds the value the decisions below use; tests lower it so small
+        /// Reach of a B/BL word immediate, in bytes. `branches.reach_limit`
+        /// holds the value the island decisions use; tests lower it so small
         /// buffers exercise veneers, and the margins scale with it.
         pub const direct_branch_reach_bytes: usize = 1 << 27;
         /// ADR, MOVZ, MOVK, ADD/SUB, BR.
@@ -540,25 +455,25 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         /// ADRP, ADD, BR.
         pub const extern_stub_bytes: usize = 3 * 4;
 
-        /// Room kept when deciding that a direct encoding fits, so a prologue
-        /// prepended in front of a body afterwards (a few hundred bytes) can
-        /// move the site without pushing the encoding out of reach: 1 MiB at
-        /// full reach.
-        fn branchShiftMargin(self: *const Self) usize {
-            return self.branch_reach_limit / 128;
-        }
+        /// Bytes set aside after the code for each open site.
+        pub const open_site_bytes: usize = pcrel_veneer_bytes;
+        /// The relocation of a BL to a linked symbol.
+        pub const extern_call_relocation: relocation_mod.FunctionRelocationKind = .aarch64_call26;
 
-        /// Upper bound on the code emitted between two island checks: 16 MiB
-        /// at full reach.
-        fn islandGapMargin(self: *const Self) usize {
-            return self.branch_reach_limit / 8;
-        }
-
-        /// Whether a branch word at `from_loc` may be encoded directly.
-        fn directReachable(self: *const Self, from_loc: usize, target_loc: usize) bool {
-            const distance = if (target_loc >= from_loc) target_loc - from_loc else from_loc - target_loc;
-            return distance < self.branch_reach_limit;
-        }
+        const Islands = BranchIslands.Methods(Self, Emit.Condition);
+        pub const registerAssembledCallSite = Islands.registerAssembledCallSite;
+        pub const registerAssembledCallVeneer = Islands.registerAssembledCallVeneer;
+        pub const registerAssembledExternCall = Islands.registerAssembledExternCall;
+        pub const callVeneer = Islands.callVeneer;
+        pub const callVeneerTaken = Islands.callVeneerTaken;
+        pub const prepareForAppend = Islands.prepareForAppend;
+        pub const emitCallPlaceholder = Islands.emitCallPlaceholder;
+        pub const emitExternCall = Islands.emitExternCall;
+        pub const patchCall = Islands.patchCall;
+        pub const maybeEmitBranchIsland = Islands.maybeEmitBranchIsland;
+        pub const finishImage = Islands.finishImage;
+        pub const shiftBranchSites = Islands.shiftBranchSites;
+        pub const compactBranchSites = Islands.compactBranchSites;
 
         pub const PcRelParts = struct { lo16: u16, hi16: u16, subtract: bool };
 
@@ -606,54 +521,11 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             return (inst & 0x9F000000) == 0x10000000;
         }
 
-        /// `directReachable` with room for the site to move later.
-        fn directBranchFits(self: *const Self, from_loc: usize, target_loc: usize) bool {
-            const distance = if (target_loc >= from_loc) target_loc - from_loc else from_loc - target_loc;
-            return distance + self.branchShiftMargin() < self.branch_reach_limit;
-        }
-
-        /// The index of the instruction word at code offset `loc`, which keys
-        /// the branch-site tables. Instructions are word aligned.
-        fn instructionWord(loc: usize) ?u32 {
-            std.debug.assert(loc % 4 == 0);
-            return std.math.cast(u32, loc / 4);
-        }
-
-        /// `instructionWord` for a location being recorded.
-        fn recordedInstructionWord(loc: usize) Allocator.Error!u32 {
-            return instructionWord(loc) orelse error.OutOfMemory;
-        }
-
-        fn registerBranchSite(self: *Self, site: BranchSite) Allocator.Error!void {
-            const index: u32 = @intCast(self.branch_sites.items.len);
-            const word = try recordedInstructionWord(site.loc);
-            try self.branch_sites.append(self.allocator, site);
-            try self.branch_site_index.put(self.allocator, word, index);
-            self.branch_open_unveneered += 1;
-            try self.logBranchSite(index);
-        }
-
-        fn logBranchSite(self: *Self, index: u32) Allocator.Error!void {
-            const emitted = self.emit.buf.items.len;
-            const log = self.branch_site_log.items;
-            std.debug.assert(log.len == 0 or log[log.len - 1].emitted <= emitted);
-            try self.branch_site_log.append(self.allocator, .{ .emitted = emitted, .index = index });
-        }
-
-        fn branchSiteAt(self: *const Self, loc: usize) ?u32 {
-            return self.branch_site_index.get(instructionWord(loc) orelse return null);
-        }
-
-        fn branchSiteIndex(self: *Self, loc: usize) u32 {
-            return self.branchSiteAt(loc) orelse
-                invariant("AArch64 branch patch at 0x{x} names no registered branch site", .{loc});
-        }
-
         /// Emit unconditional jump (returns patch location for fixup)
         pub fn emitJump(self: *Self) Allocator.Error!usize {
             const patch_loc = self.currentOffset();
             try self.emit.b(0); // Placeholder offset
-            try self.registerBranchSite(.{ .loc = patch_loc, .kind = .jump });
+            try Islands.registerBranchSite(self, .{ .loc = patch_loc, .kind = .jump });
             return patch_loc;
         }
 
@@ -669,40 +541,8 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             // offsets stable when a conditional target turns out to be far away.
             try self.emit.bcond(cond, 8);
             try self.emit.b(4);
-            try self.registerBranchSite(.{ .loc = patch_loc, .kind = .cond_jump, .cond = cond });
+            try Islands.registerBranchSite(self, .{ .loc = patch_loc, .kind = .cond_jump, .cond = cond });
             return patch_loc;
-        }
-
-        /// Register a BL inside assembled artifact bytes as an open call site,
-        /// so re-resolving it can route through a veneer exactly as a call
-        /// emitted here would.
-        pub fn registerAssembledCallSite(self: *Self, loc: usize) Allocator.Error!void {
-            if (self.branchSiteAt(loc) != null) return;
-            try self.registerBranchSite(.{ .loc = loc, .kind = .call });
-        }
-
-        /// Import the producer's exact reachable veneer reservation. A large
-        /// body may put it far from its end, so it cannot be reconstructed at
-        /// the consumer's current emission point.
-        pub fn registerAssembledCallVeneer(self: *Self, loc: usize, veneer: ?usize) Allocator.Error!void {
-            try self.registerAssembledCallSite(loc);
-            if (veneer) |reserved| {
-                const index = self.branchSiteIndex(loc);
-                if (self.branch_sites.items[index].veneer == null) try self.attachVeneer(index, reserved);
-            }
-        }
-
-        pub fn callVeneer(self: *const Self, loc: usize) ?usize {
-            const index = self.branchSiteAt(loc) orelse return self.retired_call_veneers.get(instructionWord(loc) orelse return null);
-            return self.branch_sites.items[index].veneer;
-        }
-
-        /// The veneer the call at `loc`, patched to `target_loc`, branches
-        /// through, or null when it branches straight to its target: the
-        /// choice `patchBranchSite` made.
-        pub fn callVeneerTaken(self: *const Self, loc: usize, target_loc: usize) ?usize {
-            if (self.directReachable(loc, target_loc)) return null;
-            return self.callVeneer(loc).?;
         }
 
         /// Whether the direct call at `loc` is a `BL`, rather than the
@@ -711,57 +551,12 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             return isBlInst(std.mem.readInt(u32, self.emit.buf.items[loc..][0..4], .little));
         }
 
-        /// Appended regions have no instruction-boundary callbacks. Reserve
-        /// reachable islands before crossing that gap, using the real append
-        /// length and the existing branch reach contract.
-        pub fn prepareForAppend(self: *Self, byte_count: usize) Allocator.Error!void {
-            const oldest = self.oldestOpenUnveneeredSite() orelse return;
-            const age = self.currentOffset() - oldest.loc;
-            if (age + byte_count + self.branch_open_unveneered * pcrel_veneer_bytes + self.islandGapMargin() + self.branchShiftMargin() < self.branch_reach_limit) return;
-            var bytes: usize = 0;
-            for (self.branch_sites.items) |site| {
-                if (site.needsVeneer()) bytes += site.veneerBytes();
-            }
-            if (bytes == 0) return;
-            try self.emit.b(@intCast(4 + bytes));
-            var index: u32 = 0;
-            while (index < self.branch_sites.items.len) : (index += 1) {
-                if (self.branch_sites.items[index].needsVeneer()) try self.placeVeneer(index);
-            }
-        }
-
-        /// Register a BL to a linked symbol inside assembled artifact bytes,
-        /// so a far image redirects it to a stub exactly as `emitExternCall`
-        /// sites are.
-        pub fn registerAssembledExternCall(self: *Self, loc: usize, reloc_index: u32) Allocator.Error!void {
-            try self.registerBranchSite(.{ .loc = loc, .kind = .extern_call, .reloc_index = reloc_index });
-        }
-
-        /// Emit a BL whose target is not known yet (returns the patch location
-        /// for `patchCall`).
-        pub fn emitCallPlaceholder(self: *Self) Allocator.Error!usize {
-            const patch_loc = self.currentOffset();
-            try self.emit.bl(0);
-            try self.registerBranchSite(.{ .loc = patch_loc, .kind = .call });
-            return patch_loc;
-        }
-
-        /// Emit a BL to a linked symbol, recorded as a `linked_function`
-        /// relocation and registered so a far image can redirect it to a stub.
-        pub fn emitExternCall(self: *Self, symbol: SymbolTable.Id) Allocator.Error!void {
-            const loc = self.currentOffset();
-            try self.emit.bl(0);
-            const reloc_index: u32 = @intCast(self.relocations.items.len);
-            try self.relocations.append(self.allocator, .{ .linked_function = .{ .offset = @intCast(loc), .symbol = symbol, .kind = .aarch64_call26 } });
-            try self.registerBranchSite(.{ .loc = loc, .kind = .extern_call, .reloc_index = reloc_index });
-        }
-
         /// Call a target whose code offset is already known: a direct BL when
         /// it is in reach, otherwise the inline PC-relative address sequence
         /// followed by BLR. `patchDirectCall` re-encodes either form.
         pub fn emitDirectCall(self: *Self, target_loc: usize) Allocator.Error!enum { call, inline_call } {
             const loc = self.currentOffset();
-            if (self.directBranchFits(loc, target_loc)) {
+            if (Islands.directBranchFits(self, loc, target_loc)) {
                 try self.emit.bl(@intCast(branchByteOffset(loc, target_loc)));
                 return .call;
             }
@@ -787,321 +582,69 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
 
         /// Patch a jump target
         pub fn patchJump(self: *Self, patch_loc: usize, target_loc: usize) Allocator.Error!void {
-            const index = self.branchSiteIndex(patch_loc);
-            if (builtin.mode == .debug and self.branch_sites.items[index].kind != .jump and self.branch_sites.items[index].kind != .cond_jump) {
-                invariant("AArch64 patchJump called for the call site at 0x{x}", .{patch_loc});
-            }
-            try self.patchBranchSite(index, target_loc);
-        }
-
-        /// Patch a call emitted by `emitCallPlaceholder`.
-        pub fn patchCall(self: *Self, patch_loc: usize, target_loc: usize) Allocator.Error!void {
-            const index = self.branchSiteIndex(patch_loc);
-            if (builtin.mode == .debug and self.branch_sites.items[index].kind != .call) {
-                invariant("AArch64 patchCall called for a site at 0x{x} that is not a pending call", .{patch_loc});
-            }
-            try self.patchBranchSite(index, target_loc);
-        }
-
-        fn patchBranchSite(self: *Self, index: u32, target_loc: usize) Allocator.Error!void {
-            const site = self.branch_sites.items[index];
+            const index = Islands.branchSiteIndex(self, patch_loc);
+            const site = self.branches.sites.items[index];
             switch (site.kind) {
-                .jump, .call => {
-                    if (self.directReachable(site.loc, target_loc)) {
-                        self.writeInst(site.loc, encodeDirectBranch(site.kind, @divExact(branchByteOffset(site.loc, target_loc), 4)));
-                    } else {
-                        const veneer = try self.veneerForSite(index);
-                        self.writeInst(site.loc, encodeDirectBranch(site.kind, @divExact(branchByteOffset(site.loc, veneer), 4)));
-                        self.writePcRelSequence(veneer, target_loc, .IP0, .IP1);
-                    }
-                },
+                .jump => try Islands.routeBranch(self, index, target_loc),
                 .cond_jump => {
                     const offset_words = @divExact(branchByteOffset(site.loc, target_loc), 4);
-                    if (fitsSignedBits(offset_words, 19) and self.directReachable(site.loc, target_loc)) {
-                        self.writeInst(site.loc, encodeBCond(site.cond, offset_words));
+                    if (fitsSignedBits(offset_words, 19) and Islands.directReachable(self, site.loc, target_loc)) {
+                        self.writeInst(site.loc, encodeBCond(site.cond.?, offset_words));
                         self.writeInst(site.loc + 4, nop_inst);
                     } else {
                         // The inverted condition skips the long branch in the reserved slot.
-                        self.writeInst(site.loc, encodeBCond(site.cond.invert(), 2));
-                        const long_loc = site.loc + 4;
-                        if (self.directReachable(long_loc, target_loc)) {
-                            self.writeInst(long_loc, encodeB(@divExact(branchByteOffset(long_loc, target_loc), 4)));
-                        } else {
-                            const veneer = try self.veneerForSite(index);
-                            self.writeInst(long_loc, encodeB(@divExact(branchByteOffset(long_loc, veneer), 4)));
-                            self.writePcRelSequence(veneer, target_loc, .IP0, .IP1);
-                        }
+                        self.writeInst(site.loc, encodeBCond(site.cond.?.invert(), 2));
+                        try Islands.routeBranch(self, index, target_loc);
                     }
                 },
-                .extern_call => unreachable, // only patchJump and patchCall reach here, and they require jump or call sites; extern calls resolve through emitExternStub
+                .call, .extern_call => invariant("AArch64 patchJump called for the call site at 0x{x}", .{patch_loc}),
             }
-            try self.markBranchSiteResolved(index, target_loc);
+            try Islands.markBranchSiteResolved(self, index, target_loc);
         }
 
-        fn markBranchSiteResolved(self: *Self, index: u32, target_loc: usize) Allocator.Error!void {
-            const site = &self.branch_sites.items[index];
-            if (site.target == null) {
-                if (site.veneer == null) self.branch_open_unveneered -= 1;
-                self.branch_resolved += 1;
-            }
-            site.target = target_loc;
-            try self.logBranchSite(index);
+        /// The B or BL of `site` that must reach its target or its veneer.
+        /// A conditional jump's is the long branch in its reserved slot.
+        pub fn siteBranchLoc(site: BranchSite) usize {
+            return switch (site.kind) {
+                .cond_jump => site.loc + 4,
+                .jump, .call, .extern_call => site.loc,
+            };
         }
 
-        fn veneerForSite(self: *Self, index: u32) Allocator.Error!usize {
-            if (self.branch_sites.items[index].veneer) |veneer| return veneer;
-            // An island of one, reachable because `maybeEmitBranchIsland`
-            // keeps every open site within direct reach of the emission point.
-            try self.emit.b(@intCast(4 + pcrel_veneer_bytes));
-            const veneer = self.currentOffset();
-            try self.emitVeneerPlaceholder();
-            try self.attachVeneer(index, veneer);
-            return veneer;
+        /// Whether a B or BL at `from_loc` can encode `target_loc`.
+        pub fn branchEncodes(from_loc: usize, target_loc: usize) bool {
+            return fitsSignedBits(@divExact(branchByteOffset(from_loc, target_loc), 4), 26);
         }
 
-        fn emitVeneerPlaceholder(self: *Self) Allocator.Error!void {
+        /// Point the B or BL of `site` at `target_loc`.
+        pub fn writeSiteBranch(self: *Self, site: BranchSite, target_loc: usize) void {
+            const loc = siteBranchLoc(site);
+            const offset_words = @divExact(branchByteOffset(loc, target_loc), 4);
+            self.writeInst(loc, switch (site.kind) {
+                .jump, .cond_jump => encodeB(offset_words),
+                .call, .extern_call => encodeBl(offset_words),
+            });
+        }
+
+        pub fn emitVeneerPlaceholder(self: *Self) Allocator.Error!void {
             try self.emit.pcRelAddrSequence(.IP0, .IP1, 0, 0, false);
             try self.emit.brReg(.IP0);
         }
 
-        /// Give an `extern_call` site a stub: ADRP/ADD carrying page
-        /// relocations against the symbol, then BR. The site's own branch
-        /// relocation retires and its BL branches to the stub instead.
-        fn emitExternStub(self: *Self, index: u32) Allocator.Error!void {
-            const site = self.branch_sites.items[index];
-            std.debug.assert(site.kind == .extern_call and site.veneer == null);
-            const symbol = self.relocations.items[site.reloc_index].linked_function.symbol;
+        /// Point the veneer at `veneer` to `target_loc`.
+        pub fn writeVeneer(self: *Self, veneer: usize, target_loc: usize) void {
+            self.writePcRelSequence(veneer, target_loc, .IP0, .IP1);
+        }
+
+        /// Emit a stub that jumps to a linked symbol: ADRP/ADD carrying page
+        /// relocations against the symbol, then BR.
+        pub fn emitExternStubCode(self: *Self, symbol: SymbolTable.Id) Allocator.Error!void {
             const stub = self.currentOffset();
             try self.emit.adrp(.IP0);
             try self.emit.addRegRegImm12(.w64, .IP0, .IP0, 0);
             try self.emit.brReg(.IP0);
-            try self.extern_stubs.append(self.allocator, .{
-                .call = site.loc,
-                .symbol = symbol,
-                .original_relocation = site.reloc_index,
-                .page_relocation = self.relocations.items.len,
-            });
-            self.relocations.items[site.reloc_index] = .retired;
             try self.relocations.append(self.allocator, .{ .linked_data = .{ .offset = @intCast(stub), .symbol = symbol, .kind = .page21 } });
             try self.relocations.append(self.allocator, .{ .linked_data = .{ .offset = @intCast(stub + 4), .symbol = symbol, .kind = .pageoff12 } });
-            try self.attachVeneer(index, stub);
-            self.writeInst(site.loc, encodeBl(@divExact(branchByteOffset(site.loc, stub), 4)));
-            try self.markBranchSiteResolved(index, stub);
-        }
-
-        fn placeVeneer(self: *Self, index: u32) Allocator.Error!void {
-            if (self.branch_sites.items[index].kind == .extern_call) return self.emitExternStub(index);
-            const veneer = self.currentOffset();
-            try self.emitVeneerPlaceholder();
-            try self.attachVeneer(index, veneer);
-        }
-
-        fn attachVeneer(self: *Self, index: u32, veneer: usize) Allocator.Error!void {
-            const site = &self.branch_sites.items[index];
-            std.debug.assert(site.veneer == null);
-            if (builtin.mode == .debug) {
-                if (!fitsSignedBits(@divExact(branchByteOffset(site.directWordLoc(), veneer), 4), 26)) {
-                    invariant("AArch64 branch site at 0x{x} cannot reach its veneer at 0x{x}", .{ site.loc, veneer });
-                }
-            }
-            if (site.target == null) self.branch_open_unveneered -= 1;
-            site.veneer = veneer;
-            try self.logBranchSite(index);
-        }
-
-        fn islandNeeded(self: *const Self, oldest_loc: usize, open_count: usize, limit: usize) bool {
-            const age = self.emit.buf.items.len - oldest_loc;
-            return age + open_count * pcrel_veneer_bytes + self.islandGapMargin() + self.branchShiftMargin() >= limit;
-        }
-
-        fn oldestOpenUnveneeredSite(self: *Self) ?BranchSite {
-            const items = self.branch_sites.items;
-            while (self.branch_open_scan < items.len and !items[self.branch_open_scan].needsVeneer()) {
-                self.branch_open_scan += 1;
-            }
-            if (self.branch_open_scan >= items.len) return null;
-            return items[self.branch_open_scan];
-        }
-
-        /// Call at an instruction boundary, where a jump over an island keeps
-        /// control flow intact. Emits an island once the oldest open site,
-        /// plus a veneer for every open site and the code that may follow
-        /// before the next check, would no longer be within direct reach.
-        pub fn maybeEmitBranchIsland(self: *Self) Allocator.Error!void {
-            if (self.branch_open_unveneered == 0) return;
-            const oldest = self.oldestOpenUnveneeredSite() orelse return;
-            if (!self.islandNeeded(oldest.loc, self.branch_open_unveneered, self.branch_reach_limit)) return;
-            try self.emitBranchIsland();
-        }
-
-        fn emitBranchIsland(self: *Self) Allocator.Error!void {
-            // Sites are veneered oldest first until the rest sit within half
-            // the reach, so consecutive islands do not chase each other
-            // statement by statement.
-            var count: usize = 0;
-            var island_bytes: usize = 0;
-            var remaining = self.branch_open_unveneered;
-            var i = self.branch_open_scan;
-            while (i < self.branch_sites.items.len) : (i += 1) {
-                const site = self.branch_sites.items[i];
-                if (!site.needsVeneer()) continue;
-                if (!self.islandNeeded(site.loc, remaining, self.branch_reach_limit / 2)) break;
-                count += 1;
-                island_bytes += site.veneerBytes();
-                remaining -= 1;
-            }
-            std.debug.assert(count > 0);
-
-            try self.emit.b(@intCast(4 + island_bytes));
-            i = self.branch_open_scan;
-            var placed: usize = 0;
-            while (placed < count) : (i += 1) {
-                if (!self.branch_sites.items[i].needsVeneer()) continue;
-                try self.placeVeneer(@intCast(i));
-                placed += 1;
-            }
-        }
-
-        /// Call once every instruction of the image is emitted. An image at
-        /// least as long as the direct reach cannot rely on the linker or
-        /// loader to reach linked symbols from every site, so every remaining
-        /// direct BL to a linked symbol gets a stub here; every such site is
-        /// still within reach of this point.
-        pub fn finishImage(self: *Self) Allocator.Error!void {
-            if (builtin.mode == .debug) {
-                for (self.branch_sites.items) |site| {
-                    if (site.kind != .extern_call and site.target == null) {
-                        invariant("AArch64 branch site at 0x{x} was never patched", .{site.loc});
-                    }
-                }
-            }
-            if (self.currentOffset() < self.branch_reach_limit) return;
-            var island_bytes: usize = 0;
-            for (self.branch_sites.items) |site| {
-                if (site.kind == .extern_call and site.needsVeneer()) island_bytes += extern_stub_bytes;
-            }
-            if (island_bytes == 0) return;
-            try self.emit.b(@intCast(4 + island_bytes));
-            var index: u32 = 0;
-            while (index < self.branch_sites.items.len) : (index += 1) {
-                const site = self.branch_sites.items[index];
-                if (site.kind == .extern_call and site.needsVeneer()) try self.emitExternStub(index);
-            }
-        }
-
-        /// The body [body_start, body_end) at the end of the buffer moved
-        /// forward by `delta` because a prologue was prepended in front of it.
-        /// Moves the records of every site, veneer and resolved target inside
-        /// it, and re-encodes a resolved veneered site whose parts ended up on
-        /// different sides of the boundary. A target equal to `body_start`
-        /// moves only for a site inside the body: from outside, that offset
-        /// names the entry, which the prepended prologue now occupies.
-        fn firstExternStubAtOrAfter(self: *const Self, offset: usize) usize {
-            const stubs = self.extern_stubs.items;
-            var low: usize = 0;
-            var high: usize = stubs.len;
-            while (low < high) {
-                const mid = low + (high - low) / 2;
-                if (self.relocations.items[stubs[mid].page_relocation].linked_data.offset < offset) low = mid + 1 else high = mid;
-            }
-            return low;
-        }
-
-        /// Only sites logged once the buffer reached `body_start`, and stubs
-        /// placed at or after it, can have anything inside the body.
-        pub fn shiftBranchSites(self: *Self, body_start: usize, body_end: usize, delta: usize) Allocator.Error!void {
-            for (self.extern_stubs.items[self.firstExternStubAtOrAfter(body_start)..]) |*stub| {
-                if (stub.call >= body_start and stub.call < body_end) stub.call += delta;
-            }
-            const log = self.branch_site_log.items;
-            var low: usize = 0;
-            var high: usize = log.len;
-            while (low < high) {
-                const mid = low + (high - low) / 2;
-                if (log[mid].emitted < body_start) low = mid + 1 else high = mid;
-            }
-            const visited = &self.branch_shift_sites;
-            visited.clearRetainingCapacity();
-            for (log[low..]) |entry| try visited.append(self.allocator, entry.index);
-            std.mem.sort(u32, visited.items, {}, std.sort.asc(u32));
-            var distinct: usize = 0;
-            for (visited.items) |index| {
-                if (distinct > 0 and visited.items[distinct - 1] == index) continue;
-                visited.items[distinct] = index;
-                distinct += 1;
-            }
-            visited.shrinkRetainingCapacity(distinct);
-
-            const items = self.branch_sites.items;
-            for (visited.items) |index| {
-                const site = items[index];
-                if (site.loc >= body_start and site.loc < body_end) _ = self.branch_site_index.remove(instructionWord(site.loc).?);
-            }
-            for (visited.items) |index| {
-                const site = &items[index];
-                const loc_moved = site.loc >= body_start and site.loc < body_end;
-                if (loc_moved) {
-                    site.loc += delta;
-                    try self.branch_site_index.put(self.allocator, try recordedInstructionWord(site.loc), index);
-                }
-                var veneer_moved = false;
-                if (site.veneer) |veneer| {
-                    if (veneer >= body_start and veneer < body_end) {
-                        site.veneer = veneer + delta;
-                        veneer_moved = true;
-                    }
-                }
-                var target_moved = false;
-                if (site.target) |target_loc| {
-                    const past_entry = target_loc > body_start or (target_loc == body_start and loc_moved);
-                    if (past_entry and target_loc < body_end) {
-                        site.target = target_loc + delta;
-                        target_moved = true;
-                    }
-                }
-                const target_loc = site.target orelse continue;
-                if (site.veneer) |veneer| {
-                    if (loc_moved != veneer_moved) {
-                        const word_loc = site.directWordLoc();
-                        const words = @divExact(branchByteOffset(word_loc, veneer), 4);
-                        const kind: BranchSiteKind = switch (site.kind) {
-                            .cond_jump => .jump,
-                            .extern_call => .call,
-                            .jump, .call => site.kind,
-                        };
-                        self.writeInst(word_loc, encodeDirectBranch(kind, words));
-                    }
-                    if (veneer_moved != target_moved) self.writePcRelSequence(veneer, target_loc, .IP0, .IP1);
-                } else if (loc_moved != target_moved) {
-                    invariant("AArch64 resolved branch at 0x{x} straddles the shifted body [0x{x}, 0x{x})", .{ site.loc, body_start, body_end });
-                }
-            }
-        }
-
-        /// Drop resolved sites. Only valid where nothing can patch them again,
-        /// which is between top-level procedures.
-        pub fn compactBranchSites(self: *Self) Allocator.Error!void {
-            // No body is open here, so no shift needs an earlier entry, and
-            // the sites the log names are renumbered below.
-            self.branch_site_log.clearRetainingCapacity();
-            const items = self.branch_sites.items;
-            if (self.branch_resolved < 4096 or self.branch_resolved * 2 < items.len) return;
-            for (items) |site| {
-                if (site.target != null and site.kind == .call) {
-                    if (site.veneer) |veneer| try self.retired_call_veneers.put(self.allocator, instructionWord(site.loc).?, veneer);
-                }
-            }
-            self.branch_site_index.clearRetainingCapacity();
-            var kept: usize = 0;
-            for (items) |site| {
-                if (site.target != null) continue;
-                items[kept] = site;
-                try self.branch_site_index.put(self.allocator, instructionWord(site.loc).?, @intCast(kept));
-                kept += 1;
-            }
-            self.branch_sites.shrinkRetainingCapacity(kept);
-            self.branch_open_scan = 0;
-            self.branch_resolved = 0;
         }
 
         fn branchByteOffset(from_loc: usize, target_loc: usize) i64 {
@@ -1125,14 +668,6 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             );
         }
 
-        fn encodeDirectBranch(kind: BranchSiteKind, offset_words: i64) u32 {
-            return switch (kind) {
-                .jump => encodeB(offset_words),
-                .call => encodeBl(offset_words),
-                .cond_jump, .extern_call => unreachable, // callers pass only jump or call kinds, mapping cond_jump and extern_call to those first
-            };
-        }
-
         fn encodeB(offset_words: i64) u32 {
             assertBranchFits(offset_words, 26, "B");
             const imm26: u26 = @bitCast(@as(i26, @intCast(offset_words)));
@@ -1152,6 +687,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
                 (@as(u32, imm19) << 5) |
                 @backingInt(cond);
         }
+
         /// Emit function call with relocation
         pub fn emitCall(self: *Self, symbol: SymbolTable.Id) Allocator.Error!void {
             try self.emitExternCall(symbol);
@@ -1354,7 +890,7 @@ fn testPrependPrologue(cg: *LinuxCodeGen, body_start: usize, prologue_bytes: usi
 test "far jump is routed through an on-demand veneer" {
     var cg = LinuxCodeGen.init(std.testing.allocator);
     defer cg.deinit();
-    cg.branch_reach_limit = 4096;
+    cg.branches.reach_limit = 4096;
 
     const patch = try cg.emitJump();
     try testPad(&cg, 8192);
@@ -1366,14 +902,14 @@ test "far jump is routed through an on-demand veneer" {
     try expectDirectBranch(0b000101, testInst(&cg, target), target, veneer + test_veneer_bytes);
     try expectDirectBranch(0b000101, testInst(&cg, patch), patch, veneer);
     try expectVeneer(&cg, veneer, target);
-    try std.testing.expectEqual(@as(?usize, veneer), cg.branch_sites.items[0].veneer);
-    try std.testing.expectEqual(@as(?usize, target), cg.branch_sites.items[0].target);
+    try std.testing.expectEqual(@as(?usize, veneer), cg.branches.sites.items[0].veneer);
+    try std.testing.expectEqual(@as(?usize, target), cg.branches.sites.items[0].target);
 }
 
 test "far conditional jump reaches its target through a veneer" {
     var cg = LinuxCodeGen.init(std.testing.allocator);
     defer cg.deinit();
-    cg.branch_reach_limit = 4096;
+    cg.branches.reach_limit = 4096;
 
     const patch = try cg.emitCondJump(.ne);
     try testPad(&cg, 8192);
@@ -1391,7 +927,7 @@ test "far conditional jump reaches its target through a veneer" {
 test "far call placeholder is patched through a veneer" {
     var cg = LinuxCodeGen.init(std.testing.allocator);
     defer cg.deinit();
-    cg.branch_reach_limit = 4096;
+    cg.branches.reach_limit = 4096;
 
     const call = try cg.emitCallPlaceholder();
     try testPad(&cg, 8192);
@@ -1406,7 +942,7 @@ test "far call placeholder is patched through a veneer" {
 test "direct call uses BL within reach and an address sequence beyond it" {
     var cg = LinuxCodeGen.init(std.testing.allocator);
     defer cg.deinit();
-    cg.branch_reach_limit = 4096;
+    cg.branches.reach_limit = 4096;
 
     try testPad(&cg, 16);
     const near = cg.currentOffset();
@@ -1435,7 +971,7 @@ test "direct call uses BL within reach and an address sequence beyond it" {
 test "island gives an aging open site a veneer and leaves direct encodings alone" {
     var cg = LinuxCodeGen.init(std.testing.allocator);
     defer cg.deinit();
-    cg.branch_reach_limit = 65536;
+    cg.branches.reach_limit = 65536;
 
     const patch = try cg.emitJump();
     try testPad(&cg, 40000);
@@ -1447,8 +983,8 @@ test "island gives an aging open site a veneer and leaves direct encodings alone
     try cg.maybeEmitBranchIsland();
     try std.testing.expectEqual(island + 4 + test_veneer_bytes, cg.currentOffset());
     try expectDirectBranch(0b000101, testInst(&cg, island), island, island + 4 + test_veneer_bytes);
-    try std.testing.expectEqual(@as(?usize, island + 4), cg.branch_sites.items[0].veneer);
-    try std.testing.expectEqual(@as(usize, 0), cg.branch_open_unveneered);
+    try std.testing.expectEqual(@as(?usize, island + 4), cg.branches.sites.items[0].veneer);
+    try std.testing.expectEqual(@as(usize, 0), cg.branches.open_unveneered);
 
     const target = cg.currentOffset();
     try cg.patchJump(patch, target);
@@ -1459,7 +995,7 @@ test "island gives an aging open site a veneer and leaves direct encodings alone
 test "island veneers only the sites that would otherwise leave reach" {
     var cg = LinuxCodeGen.init(std.testing.allocator);
     defer cg.deinit();
-    cg.branch_reach_limit = 65536;
+    cg.branches.reach_limit = 65536;
 
     _ = try cg.emitJump();
     try testPad(&cg, 50000);
@@ -1469,15 +1005,15 @@ test "island veneers only the sites that would otherwise leave reach" {
     try cg.maybeEmitBranchIsland();
 
     try std.testing.expectEqual(island + 4 + test_veneer_bytes, cg.currentOffset());
-    try std.testing.expectEqual(@as(?usize, island + 4), cg.branch_sites.items[0].veneer);
-    try std.testing.expectEqual(@as(?usize, null), cg.branch_sites.items[1].veneer);
-    try std.testing.expectEqual(@as(usize, 1), cg.branch_open_unveneered);
+    try std.testing.expectEqual(@as(?usize, island + 4), cg.branches.sites.items[0].veneer);
+    try std.testing.expectEqual(@as(?usize, null), cg.branches.sites.items[1].veneer);
+    try std.testing.expectEqual(@as(usize, 1), cg.branches.open_unveneered);
 }
 
 test "shift re-encodes a veneered site whose veneer moved with the body" {
     var cg = LinuxCodeGen.init(std.testing.allocator);
     defer cg.deinit();
-    cg.branch_reach_limit = 4096;
+    cg.branches.reach_limit = 4096;
 
     const patch = try cg.emitJump();
     try testPad(&cg, 4092);
@@ -1490,7 +1026,7 @@ test "shift re-encodes a veneered site whose veneer moved with the body" {
 
     try testPrependPrologue(&cg, body_start, 16);
 
-    const site = cg.branch_sites.items[0];
+    const site = cg.branches.sites.items[0];
     try std.testing.expectEqual(patch, site.loc);
     try std.testing.expectEqual(@as(?usize, veneer + 16), site.veneer);
     try std.testing.expectEqual(@as(?usize, target + 16), site.target);
@@ -1514,7 +1050,7 @@ test "shift rekeys the sites inside the moved body" {
 test "independent fragment append reserves far calls but keeps near calls direct" {
     var cg = LinuxCodeGen.init(std.testing.allocator);
     defer cg.deinit();
-    cg.branch_reach_limit = 65536;
+    cg.branches.reach_limit = 65536;
     const call = try cg.emitCallPlaceholder();
     try cg.prepareForAppend(64);
     try std.testing.expectEqual(@as(usize, 4), cg.currentOffset());
@@ -1528,7 +1064,7 @@ test "independent fragment append reserves far calls but keeps near calls direct
 
     var imported = LinuxCodeGen.init(std.testing.allocator);
     defer imported.deinit();
-    imported.branch_reach_limit = cg.branch_reach_limit;
+    imported.branches.reach_limit = cg.branches.reach_limit;
     try imported.emit.buf.appendSlice(std.testing.allocator, cg.emit.buf.items);
     try imported.registerAssembledCallVeneer(call, veneer);
     try imported.patchCall(call, target);
@@ -1549,7 +1085,7 @@ test "compaction drops resolved sites and keeps open ones findable" {
     }
     const call = try cg.emitCallPlaceholder();
     try cg.compactBranchSites();
-    try std.testing.expectEqual(@as(usize, 1), cg.branch_sites.items.len);
+    try std.testing.expectEqual(@as(usize, 1), cg.branches.sites.items.len);
 
     const target = cg.currentOffset();
     try cg.patchCall(call, target);
@@ -1559,7 +1095,7 @@ test "compaction drops resolved sites and keeps open ones findable" {
 test "compaction preserves artifact call reservations in finished bodies" {
     var cg = LinuxCodeGen.init(std.testing.allocator);
     defer cg.deinit();
-    cg.branch_reach_limit = 4096;
+    cg.branches.reach_limit = 4096;
     const call = try cg.emitCallPlaceholder();
     try cg.prepareForAppend(8192);
     const veneer = cg.callVeneer(call).?;
@@ -1570,7 +1106,7 @@ test "compaction preserves artifact call reservations in finished bodies" {
         try cg.patchJump(patch, patch + 4);
     }
     try cg.compactBranchSites();
-    try std.testing.expectEqual(@as(usize, 0), cg.branch_sites.items.len);
+    try std.testing.expectEqual(@as(usize, 0), cg.branches.sites.items.len);
     try std.testing.expectEqual(@as(?usize, veneer), cg.callVeneer(call));
     cg.reset();
     try std.testing.expectEqual(@as(?usize, null), cg.callVeneer(call));
@@ -1598,7 +1134,7 @@ fn expectExternStub(cg: *LinuxCodeGen, call: usize, stub: usize, reloc_index: us
 test "extern call sites get stubs once the image reaches the direct reach" {
     var cg = LinuxCodeGen.init(std.testing.allocator);
     defer cg.deinit();
-    cg.branch_reach_limit = 4096;
+    cg.branches.reach_limit = 4096;
 
     const symbol = try cg.symbols.intern(std.testing.allocator, "roc_far_target", .shared);
     const call = cg.currentOffset();
@@ -1618,7 +1154,7 @@ test "extern call sites get stubs once the image reaches the direct reach" {
 test "extern call sites stay direct in an image within reach" {
     var cg = LinuxCodeGen.init(std.testing.allocator);
     defer cg.deinit();
-    cg.branch_reach_limit = 4096;
+    cg.branches.reach_limit = 4096;
 
     const symbol = try cg.symbols.intern(std.testing.allocator, "roc_near_target", .shared);
     try testPad(&cg, 64);
@@ -1637,7 +1173,7 @@ test "extern call sites stay direct in an image within reach" {
 test "island gives an aging extern call site a stub" {
     var cg = LinuxCodeGen.init(std.testing.allocator);
     defer cg.deinit();
-    cg.branch_reach_limit = 65536;
+    cg.branches.reach_limit = 65536;
 
     const symbol = try cg.symbols.intern(std.testing.allocator, "roc_aging_target", .shared);
     const call = cg.currentOffset();
@@ -1650,5 +1186,5 @@ test "island gives an aging extern call site a stub" {
     try std.testing.expectEqual(stub + LinuxCodeGen.extern_stub_bytes, cg.currentOffset());
     try expectDirectBranch(0b000101, testInst(&cg, island), island, stub + LinuxCodeGen.extern_stub_bytes);
     try expectExternStub(&cg, call, stub, 0);
-    try std.testing.expectEqual(@as(usize, 0), cg.branch_open_unveneered);
+    try std.testing.expectEqual(@as(usize, 0), cg.branches.open_unveneered);
 }
