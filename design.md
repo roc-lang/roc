@@ -1559,6 +1559,12 @@ instantiation, and imported-type copying preserve this formula, so a generic
 method helper can have independent pure and effectful uses. A pure annotation
 requires each dependency to be pure through ordinary unification; a dispatch
 that later selects an effectful implementation rejects that requirement.
+Only a function whose effect is unbound carries dependencies. A pure or
+effectful function's effect is decided, so unification and boundary effect
+finalization drop the formula when they settle a function's kind. A settled
+type that kept it would make its dependencies reachable from wherever the
+type is shared, such as a monomorphic callee's parameter, holding the
+enclosing function's variables back from generalizing.
 Effect dependencies do not broaden signature reachability for literal defaulting:
 they encode invoked effects, not additional parameters of the enclosing function.
 Existing instantiation substitutions take precedence over ordinary rank-based
@@ -6640,6 +6646,15 @@ node's original inner-scope rank. The child-rank reduction cannot move a capture
 type back into an inner scope. Independent inner-scope variables remain eligible
 for generalization; captured variables wait for their owning boundary.
 
+Unification lowers the rank of the class it merges, not of that class's
+children, so until rank adjustment runs a variable can sit at a boundary's
+rank while an enclosing scope's type reaches it: in `|f| { k = || f(1) ... }`
+the literal's type is the parameter of the captured `f`, yet it was created
+in `k`'s scope. Every decision a boundary makes about the variables it owns
+therefore propagates the enclosing scopes' ranks first
+(`Generalizer.adjustEscapes`): literal defaulting defaults only literals the
+boundary will quantify, and open-row decisions decide only rows it owns.
+
 A rank is 14 bits, so `Rank.deepest` is 16,383 and source can nest at most
 16,382 generalization scopes below the outermost rank. A scope the checker
 would enter inside one at `Rank.deepest` gets no rank of its own
@@ -8897,8 +8912,14 @@ whose checked modules have stored values, and pure checked callables whose
 captures are themselves compile-time-known. Rejected dependencies include
 function arguments, runtime pattern binders, mutable locals, runtime control
 decisions, effectful calls, host calls, platform requirements whose values are
-not available during checking finalization, and any static dispatch whose
-checked plan does not identify a pure compile-time-evaluable operation.
+not available during checking finalization, any static dispatch whose
+checked plan does not identify a pure compile-time-evaluable operation, and
+any lookup or dispatch whose requirement is published on the enclosing
+binding's scheme. Such a requirement's evidence is a parameter of the
+binding's scheme that each use of the binding supplies, so a caller-less root
+has none to read: `check = |{}| Q.ready(view)` keeps `Q.ready(view)` in its
+body when the generated parser for `view`'s record type is a requirement of
+`check`'s scheme (a use of `check` can still lift that record into a nominal).
 Low-level operations may participate only through explicit checked purity and
 totality metadata; they must never be allowed by whitelist, name, or backend
 knowledge.
@@ -17623,6 +17644,17 @@ The kind rules:
   side (a weak value's name used at two types, for a tuple pattern, a
   record pattern and an optional field, and a misuse reported at the use
   alone).
+  In particular a shared, undetermined field kind is not a shared
+  payload type. A destructuring alias of a scheme must instantiate its
+  generalized payload independently at each use, including when another
+  consumer of the record settles the kind later. The declaration and its
+  uses agree on whether to wrap the payload in `Try`. They share only
+  those variables the source scheme left weak. A bare alias of a pending
+  field preserves that relationship as well. Moving an independent
+  annotated consumer across the destructure must not change this.
+  A nested record, tuple or list pattern cannot match an optional field's
+  `Try`. In a scheme alias that pattern therefore demands a plain field,
+  exposing the inner scheme before any of its names are used.
   Binding a destructure can also ground a deferred static-dispatch receiver
   without adding an ordinary equality constraint. Every literal-defaulting
   boundary therefore begins with a ROUND-ZERO constraint quiescence: ordinary
@@ -18839,14 +18871,18 @@ Other solved-graph mutations:
   succeeded and was discarded, to read the conflict's description or the
   method type's finiteness from the types as they were, is related again
   directly, where it succeeds as it did in the probe.
-- `bindSchemeAliasDestructs` / `optionalDestructBinderType`—policy: Field
+- `bindSchemeAliasDestructs` / `optionalDestructBinderType` /
+  `instantiatePendingDestruct`—policy: Field
   Kinds, scheme alias destructure binding (above). A probe of whether a
   declaration's value is a binding scheme, and of whether each field kind of
   its pattern is decided, gates the ordinary binder unification
   `judgeRecordDestructBinds` runs at its commitment points, run at the
   declaration instead. Over a generalized field value an optional kind's
   `Try(payload, [MissingField])` is created generalized
-  (`Store.freshFromContentWithRank`) before that unification. It writes
+  (`Store.freshFromContentWithRank`) before that unification. While the
+  kind is pending, a use instantiates the generalized payload and awaits
+  the same kind judgment as its declaration. A nested structural pattern
+  that excludes `Try` demands `required` by ordinary unification. It writes
   nothing else outside unification and introduces no redirect rule.
 - `groundUnquantifiedLiteralParameters`—policy: Unquantified Literal Type
   Parameters Default To `[]` (above). An ordinary `unify` of each
@@ -20767,7 +20803,10 @@ its literal arguments only across the call that converts it, and the
 ownership facts of a body with many literals do not carry every one of them
 across every join. For a polymorphic constant's stored instance the
 callable is the reading program's own restore thunk (`WorkerKey.root_restore`,
-Polymorphic Constants). For any other root it is the root's entry wrapper
+Polymorphic Constants). Within a module unit, roots storing the same value
+at the same type share a restore thunk: that value and type name one
+procedure in the link, even if distinct patterns demanded it.
+For any other root it is the root's entry wrapper
 composed as a dictionary entry (`Body.rootThunk`): its body restores the stored value
 (`CompileTimeRootPayload.const_node`), or, where none is stored (the root is
 being evaluated, or holds a function), converts the literal in the frames of
@@ -24742,8 +24781,8 @@ mention seals as a variable no use relates, the lookup resolves its
 requirements from those types (`from_callable`), and the declaration itself
 computes nothing. A closure that reads such a name lowers the declaration in
 its own body and does not capture the name. The `.lss` strategy follows the
-same rule: Monotype lowers a use of one of those names as a block whose one
-statement is the declaration and whose value is the name's
+same rule: Monotype reads the name inside the successful match of the
+declaration, so even a nested list's item is in scope
 (`BodyContext.stepDestructuredAlias`), in a fresh instantiation context that
 relates the name's type to the use's type. A variable the name's type does
 not mention stays a variable of that context, the lookup resolves its
@@ -24770,6 +24809,12 @@ its evidence under both strategies. Every name the destructuring binds has
 such a root, and each root's body matches the same base expression, so that
 body's evidence is resolved against no one name's parameters: the lookup's
 requirements resolve from the root's instantiation (`from_callable`).
+The bare lookup that a pattern root matches is an instantiation edge of
+that root (`LiteralEdge.pattern_base`), not an edge shared with sibling
+roots. Each name can forward only its own scheme's variables. A validation
+root has no such variables and still needs the lookup even when a local
+scheme alias computes nothing at its declaration. A weak binding never
+acquires polymorphism from being hoisted.
 `test/cli/ImportedGenericTopLevelAlias.roc` runs both forms.
 
 A call through a forwarding alias is a direct call. Monotype enters the
