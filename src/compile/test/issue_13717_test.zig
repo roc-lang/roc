@@ -51,7 +51,7 @@ const speed_options: harness.LirLoweringOptions = .{
     .consume_dead_boxes = true,
     .list_in_place_map = true,
     .prove_ranges = true,
-    .optimized_lir_passes = true,
+    .optimized_lir = true,
     .specialization_strategy = .boxy,
 };
 
