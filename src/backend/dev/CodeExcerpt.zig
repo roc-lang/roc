@@ -2203,14 +2203,6 @@ pub fn assembleArranged(
         };
         start.* = try codegen.appendAssembledRegion(excerpt.code, kind, excerpt.entry, excerpt.frame);
         try appendMetadata(CG, codegen, excerpt, start.*, .same_domain);
-        for (excerpt.relocations) |relocation| {
-            const symbol = try codegen.internSymbolName(relocation.name, relocation.scope);
-            const offset: u64 = start.* + relocation.offset;
-            try codegen.appendAssembledRelocation(switch (relocation.kind) {
-                .function => |function_kind| .{ .linked_function = .{ .offset = offset, .symbol = symbol, .kind = function_kind } },
-                .data => |data_kind| .{ .linked_data = .{ .offset = offset, .symbol = symbol, .kind = data_kind } },
-            });
-        }
     }
     for (set.excerpts, starts) |excerpt, start| {
         for (excerpt.refs) |ref| {
@@ -2306,14 +2298,6 @@ pub fn appendPrepared(
         };
         starts[index] = try codegen.appendAssembledRegion(excerpt.code, kind, excerpt.entry, excerpt.frame);
         try appendMetadata(CG, codegen, excerpt, starts[index], .same_domain);
-        for (excerpt.relocations) |relocation| {
-            const symbol = try codegen.internSymbolName(relocation.name, relocation.scope);
-            const offset: u64 = starts[index] + relocation.offset;
-            try codegen.appendAssembledRelocation(switch (relocation.kind) {
-                .function => |function_kind| .{ .linked_function = .{ .offset = offset, .symbol = symbol, .kind = function_kind } },
-                .data => |data_kind| .{ .linked_data = .{ .offset = offset, .symbol = symbol, .kind = data_kind } },
-            });
-        }
     }
 
     for (set.excerpts, 0..) |excerpt, index| {
@@ -2348,7 +2332,9 @@ const LineBinding = union(enum) {
     file_map: []const ?u32,
 };
 
+/// Register everything an excerpt placed at `start` carries besides its code.
 fn appendMetadata(comptime CG: type, codegen: *CG, excerpt: Excerpt, start: usize, lines: LineBinding) Allocator.Error!void {
+    const first_site = codegen.branchSiteCount();
     switch (excerpt.kind) {
         .proc => |identity| {
             try codegen.registerAssembledProc(identity, start + excerpt.entry);
@@ -2396,6 +2382,15 @@ fn appendMetadata(comptime CG: type, codegen: *CG, excerpt: Excerpt, start: usiz
     for (excerpt.failure_sites) |site| {
         try codegen.appendAssembledFailureSite(.{ .offset = @intCast(start + site.offset), .meaning = site.meaning });
     }
+    for (excerpt.relocations) |relocation| {
+        const symbol = try codegen.internSymbolName(relocation.name, relocation.scope);
+        const offset: u64 = start + relocation.offset;
+        try codegen.appendAssembledRelocation(switch (relocation.kind) {
+            .function => |function_kind| .{ .linked_function = .{ .offset = offset, .symbol = symbol, .kind = function_kind } },
+            .data => |data_kind| .{ .linked_data = .{ .offset = offset, .symbol = symbol, .kind = data_kind } },
+        });
+    }
+    codegen.orderBranchSitesFrom(first_site);
 }
 
 /// Why a program and its reassembled excerpts disagree.
@@ -2774,14 +2769,6 @@ pub fn splice(
         const before = carried.items.items.len;
         try carried.add(excerpt);
         try data_out.appendSlice(allocator, carried.items.items[before..]);
-        for (excerpt.relocations) |relocation| {
-            const symbol = try codegen.internSymbolName(relocation.name, relocation.scope);
-            const offset: u64 = start + relocation.offset;
-            try codegen.appendAssembledRelocation(switch (relocation.kind) {
-                .function => |function_kind| .{ .linked_function = .{ .offset = offset, .symbol = symbol, .kind = function_kind } },
-                .data => |data_kind| .{ .linked_data = .{ .offset = offset, .symbol = symbol, .kind = data_kind } },
-            });
-        }
     }
 
     for (order.items) |index| {
@@ -2894,6 +2881,51 @@ test "excerpt local calls reserve veneers before later regions exceed reach" {
         // The target is beyond the direct-call reach, not merely a nearby veneer.
         try std.testing.expect(bytes.len > gap.len);
     }
+}
+
+test "an excerpt's early call to a linked symbol gets a stub within reach when a later local call is open" {
+    const allocator = std.testing.allocator;
+    var out_of_reach: usize = 0;
+    inline for (.{ RocTarget.arm32musl, RocTarget.arm64linux }) |target| {
+        const CG = LirCodeGenMod.LirCodeGen(abiOf(target));
+        const is_arm32 = target == .arm32musl;
+        const reset_call = if (is_arm32) "\xfe\xff\xff\xeb" else "\x00\x00\x00\x94";
+        const ret = if (is_arm32) "\x1e\xff\x2f\xe1" else "\xc0\x03\x5f\xd6";
+        var store = lir.LirStore.init(allocator);
+        defer store.deinit();
+        var layouts = try layout.Store.init(allocator, if (is_arm32) .u32 else .u64);
+        defer layouts.deinit();
+        var image = try CG.init(allocator, &store, &layouts, .{}, .default);
+        defer image.deinit();
+        const reach = 4096;
+        image.codegen.branches.reach_limit = reach;
+        // The first excerpt calls a linked symbol from its first word and the
+        // third excerpt from its last. The second fits before the island the
+        // later call needs, but carries the earlier one out of reach.
+        const caller = reset_call ++ @as([2040]u8, @splat(0)) ++ reset_call;
+        const gap = @as([3504]u8, @splat(0));
+        const empty: Excerpt = .{ .kind = .{ .entrypoint = "" }, .code = ret, .entry = 0, .frame = null, .refs = &.{}, .relocations = &.{}, .data = &.{} };
+        var first = empty;
+        first.code = caller;
+        first.refs = &.{.{ .site = 2044, .form = .call, .target = 2, .delta = 0 }};
+        first.relocations = &.{.{ .offset = 0, .name = "linked", .scope = .shared, .kind = .{ .function = if (is_arm32) .arm32_call else .aarch64_call26 } }};
+        var second = empty;
+        second.code = &gap;
+        var set = Set{ .arena = collections.SingleThreadArena.init(allocator), .excerpts = &.{ first, second, empty } };
+        defer set.deinit();
+        var helpers = HelperKeys.init(allocator);
+        defer helpers.deinit();
+        try assemble(CG, allocator, &image, &set, &.{}, &helpers);
+        try image.finishImage();
+        const stub = image.codegen.branches.extern_stubs.items[0];
+        try std.testing.expectEqual(0, stub.call);
+        const stub_start = image.getRelocations()[stub.address_relocation].linked_data.offset;
+        if (stub_start >= reach) {
+            std.debug.print("{s}: the call at 0 has its stub at {d}, reach {d}\n", .{ @tagName(target), stub_start, reach });
+            out_of_reach += 1;
+        }
+    }
+    try std.testing.expectEqual(0, out_of_reach);
 }
 
 test "excerpt combination owns all fields and rebases only local references" {
@@ -3009,6 +3041,14 @@ test "excerpt metadata queues unresolved targets, preserves same-offset line ord
             self.lines_len += 1;
         }
         pub fn appendAssembledFailureSite(_: *Self, _: FailureSite) Allocator.Error!void {}
+        pub fn internSymbolName(_: *Self, _: []const u8, _: SymbolTable.Scope) Allocator.Error!SymbolTable.Id {
+            unreachable; // the excerpt has no relocations
+        }
+        pub fn appendAssembledRelocation(_: *Self, _: IndexedRelocation) Allocator.Error!void {}
+        pub fn branchSiteCount(_: *const Self) usize {
+            return 0;
+        }
+        pub fn orderBranchSitesFrom(_: *Self, _: usize) void {}
     };
     var recorder = Recorder{};
     const excerpt = Excerpt{

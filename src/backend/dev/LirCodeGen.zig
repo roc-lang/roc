@@ -28299,6 +28299,23 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
         }
 
+        /// How many branch sites are registered; x86_64 has none.
+        pub fn branchSiteCount(self: *const Self) usize {
+            return switch (isa) {
+                .arm32, .aarch64 => self.codegen.branches.sites.items.len,
+                .x86_64 => 0,
+            };
+        }
+
+        /// Put the sites registered since `branchSiteCount` returned `first`
+        /// in code order (see `BranchIslands.Methods.orderSitesFrom`).
+        pub fn orderBranchSitesFrom(self: *Self, first: usize) void {
+            switch (isa) {
+                .arm32, .aarch64 => self.codegen.orderSitesFrom(first),
+                .x86_64 => {},
+            }
+        }
+
         /// Borrow the name column owning the generated relocation IDs.
         pub fn getSymbolNames(self: *const Self) []const []const u8 {
             return self.codegen.symbols.names.items;

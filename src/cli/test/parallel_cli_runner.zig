@@ -712,6 +712,7 @@ const CustomCase = enum {
     default_platform_build_x64netbsd,
     default_platform_build_arm32musl,
     arm32_code_past_call_reach,
+    arm32_code_past_lowered_reach,
     default_platform_build_arm32linux,
     default_platform_float_libcalls_x64musl,
     default_platform_float_libcalls_arm64musl,
@@ -1004,6 +1005,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         => .{ .target = .x64netbsd },
         .default_platform_build_arm32musl,
         .arm32_code_past_call_reach,
+        .arm32_code_past_lowered_reach,
         .default_platform_float_libcalls_arm32musl,
         => .{ .target = .arm32musl },
         .default_platform_build_arm32linux,
@@ -5181,6 +5183,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64freebsd links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_x64freebsd } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64netbsd links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_x64netbsd } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build for arm32 builds a program with more code than a call reaches", .timeout_ms = 600_000, .backend = .dev, .body = .{ .custom = .arm32_code_past_call_reach } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc build for arm32 places an island in time for a call at the start of a large function", .skip = if (build_options.dev_diagnostics) .never else .{ .always = "ROC_ARM32_BRANCH_REACH_BYTES requires developer diagnostics" }, .backend = .dev, .body = .{ .custom = .arm32_code_past_lowered_reach } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform arm32musl links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_arm32musl } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform arm32linux links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_arm32linux } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64openbsd succeeds", .body = .{ .custom = .default_platform_build_x64openbsd } },
@@ -8572,6 +8575,7 @@ fn runCustomCase(
         .default_platform_build_x64freebsd => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .x64freebsd),
         .default_platform_build_x64netbsd => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .x64netbsd),
         .arm32_code_past_call_reach => customArm32CodePastCallReach(io, allocator, &env, &timer, timeout_ms),
+        .arm32_code_past_lowered_reach => customArm32CodePastLoweredReach(io, allocator, &env, &timer, timeout_ms),
         .default_platform_build_arm32musl => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .arm32musl),
         .default_platform_build_arm32linux => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .arm32linux),
         .default_platform_float_libcalls_x64musl => customDefaultPlatformFloatLibcallsBuild(io, allocator, &env, &timer, timeout_ms, .x64musl),
@@ -12838,18 +12842,71 @@ fn customArm32CodePastCallReach(
     source.print(allocator, "\nf{d} : U64 -> U64\nf{d} = |x| x\n", .{ function_count, function_count }) catch |err|
         return customInfraFailure(allocator, timer, "failed to write the large module: {}", .{err});
 
+    return buildAndRunLargeArm32Module(io, allocator, env, timer, timeout_ms, source.items, &.{}, std.fmt.comptimePrint("{d}", .{function_count}));
+}
+
+/// Each function starts with a call to a linked symbol, the overflow crash of
+/// its multiplication, and ends with a call to the next one, with about 70 KB
+/// of float code that calls nothing in between. The island for the first call
+/// must not wait for the last one, which is far younger. A lowered reach makes
+/// a small program need islands.
+fn customArm32CodePastLoweredReach(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    const function_count = 6;
+    const line_count = 75;
+    const source = lowered: {
+        var text: std.ArrayList(u8) = .empty;
+        writeFloatFunctions(allocator, &text, function_count, line_count) catch |err|
+            return customInfraFailure(allocator, timer, "failed to write the large module: {}", .{err});
+        break :lowered text.items;
+    };
+    return buildAndRunLargeArm32Module(io, allocator, env, timer, timeout_ms, source, &.{.{ .name = "ROC_ARM32_BRANCH_REACH_BYTES", .value = "262144" }}, std.fmt.comptimePrint("{d}", .{function_count}));
+}
+
+fn writeFloatFunctions(allocator: Allocator, text: *std.ArrayList(u8), function_count: usize, line_count: usize) Allocator.Error!void {
+    try text.appendSlice(allocator, "main! = |args| {\n    n = args.len() * 0\n    echo!(f0(n, n.to_f64()).to_str())\n    Ok({})\n}\n");
+    for (0..function_count) |index| {
+        try text.print(allocator, "\nf{d} : U64, F64 -> U64\nf{d} = |n, x| {{\n    m = n * n\n    y0 = x\n", .{ index, index });
+        for (0..line_count) |line| {
+            try text.print(allocator, "    y{d} = y{d}", .{ line + 1, line });
+            for (0..20) |_| try text.appendSlice(allocator, " + x * x - x");
+            try text.append(allocator, '\n');
+        }
+        try text.print(allocator, "    f{d}(m, y{d}) + 1\n}}\n", .{ index + 1, line_count });
+    }
+    try text.print(allocator, "\nf{d} : U64, F64 -> U64\nf{d} = |n, x| if x > 1.0 n + 1 else n\n", .{ function_count, function_count });
+}
+
+/// Builds `source` for arm32 with the dev backend, and runs it where the host
+/// can.
+fn buildAndRunLargeArm32Module(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+    source: []const u8,
+    build_env: []const EnvVar,
+    stdout: []const u8,
+) ?TestResult {
     const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "large.roc" }) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate the large module's path: {}", .{err});
     const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "large" }) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate the output path: {}", .{err});
     const out_arg = outputArg(allocator, output_path) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate the output argument: {}", .{err});
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = source.items }) catch |err|
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = source }) catch |err|
         return customInfraFailure(allocator, timer, "failed to write the large module: {}", .{err});
 
     if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
         .args = &.{ "build", "--opt=dev", "--target=arm32musl", out_arg },
         .roc_file = app_path,
+        .env = build_env,
         .contains = &.{.{ .stream = .stdout, .text = "successfully building" }},
     })) |failure| return failure;
 
@@ -12861,7 +12918,7 @@ fn customArm32CodePastCallReach(
         return null;
     return runRawAndCheck(io, allocator, env, timer, timeout_ms, run_argv, env.dirs.work_dir, .{
         .args = &.{},
-        .stdout_exact = std.fmt.comptimePrint("{d}", .{function_count}),
+        .stdout_exact = stdout,
         .stderr_exact = "",
     });
 }

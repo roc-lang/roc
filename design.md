@@ -35211,7 +35211,10 @@ never treats it as an invariant.
 The developer-diagnostic variable `ROC_ARM32_BRANCH_REACH_BYTES` lowers the
 reach these decisions assume, so ordinary programs exercise islands, veneers
 and stubs. The code stays correct at any value, since the encodings reach at
-least as far as the decisions assume.
+least as far as the decisions assume. A Debug compiler also stops when an
+island comes too late for the lowered reach. That needs an eighth of the reach
+to exceed the code of any one statement; 256 KiB is enough for ordinary
+programs.
 
 ## Dev Backend Register Lifetimes
 

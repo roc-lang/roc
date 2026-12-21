@@ -61,7 +61,7 @@ pub fn State(comptime Condition: type) type {
     return struct {
         const Self = @This();
 
-        /// Every branch site emitted so far, in emission order.
+        /// Every branch site emitted so far, in code order.
         sites: std.ArrayList(Site(Condition)) = .empty,
         /// Index into `sites` by the patch location's instruction word (see
         /// `instructionWord`).
@@ -260,6 +260,26 @@ pub fn Methods(comptime Self: type, comptime Condition: type) type {
             try registerBranchSite(self, .{ .loc = loc, .kind = .extern_call, .reloc_index = reloc_index });
         }
 
+        /// Put the sites from index `first` on in code order: an assembled
+        /// region registers its calls grouped by kind, and an island is placed
+        /// in time only if the oldest open site comes first. These sites must
+        /// all have been registered at one buffer length, with no island
+        /// placed since, so the log still lists the same set at that length.
+        pub fn orderSitesFrom(self: *Self, first: usize) void {
+            const branches = &self.branches;
+            std.debug.assert(branches.open_scan <= first);
+            const sites = branches.sites.items;
+            std.mem.sort(BranchSite, sites[first..], {}, struct {
+                fn lessThan(_: void, a: BranchSite, b: BranchSite) bool {
+                    return a.loc < b.loc;
+                }
+            }.lessThan);
+            for (sites[first..], first..) |site, index| {
+                branches.site_index.getPtr(instructionWord(site.loc).?).?.* = @intCast(index);
+            }
+            if (first > 0 and first < sites.len) std.debug.assert(sites[first - 1].loc < sites[first].loc);
+        }
+
         /// Emit a BL whose target is not known yet (returns the patch location
         /// for `patchCall`).
         pub fn emitCallPlaceholder(self: *Self) Allocator.Error!usize {
@@ -344,7 +364,16 @@ pub fn Methods(comptime Self: type, comptime Condition: type) type {
             try markBranchSiteResolved(self, index, stub);
         }
 
+        /// Place the site's veneer in an island, which must come before the
+        /// site is out of the assumed reach, not only of the real one, so that
+        /// a lowered reach shows a late island.
         fn placeVeneer(self: *Self, index: u32) Allocator.Error!void {
+            if (builtin.mode == .debug) {
+                const branch = Self.siteBranchLoc(self.branches.sites.items[index]);
+                if (!directReachable(self, branch, self.currentOffset())) {
+                    invariant("the island at 0x{x} comes too late for the branch at 0x{x}", .{ self.currentOffset(), branch });
+                }
+            }
             if (self.branches.sites.items[index].kind == .extern_call) return emitExternStub(self, index);
             const veneer = self.currentOffset();
             try self.emitVeneerPlaceholder();
