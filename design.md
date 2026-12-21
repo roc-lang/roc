@@ -12417,7 +12417,10 @@ operation, a constant, or a single guard whose arms are each of those or a
 literal crash, reading nothing but its arguments. A direct call and a
 low-level operation are one operation each, and so is one indirect call of a
 callable read from an argument or from a field or tuple item of one, such as
-`Iter.next`'s `(iterator.step)()`. A callable computed by another call, or a
+`Iter.next`'s `(iterator.step)()`, and so is a tag, record or tuple built
+from operands, such as the record an iterator constructor wraps its length
+and step function in: left behind a call, that record is opaque to the loop
+that carries the iterator. A callable computed by another call, or a
 call after a statement, is not one operation. Anywhere in the body, guard and
 operands included, a wrapper calls at most one procedure whose body the
 compiler does not provide (`FnTemplate.provided_low_level`). Substituting a
@@ -13449,6 +13452,20 @@ captures included, as the join's parameters, and loop scalarization splits
 them like any other known initial state. Continuation code is still stored
 once: it moves into the one body the join already had.
 
+Two more consumers own a continuation when the value they take is a join the
+clone emitted with its leaves recorded, read through the blocks that end in
+it. Such a join is a finished rewrite, so its walk cannot decline for an
+opaque leaf and no body is cloned only to be discarded. A loop whose initial
+value is such a join reads as `let q = v in loop(.., q, ..)`: the initial
+values before it are evaluated first, in order, and the loop moves into the
+join's body. An inlined call whose argument is such a join binds that
+parameter as a `let` over the callee's body, so the body is cloned inside the
+join; this is how the join survives an identity call such as `Iter.iter` on
+its way to the loop. The argument takes the body only when no later argument
+has work to run, because that work would otherwise run before the join
+instead of after it. Any other loop initial value or argument is bound
+as before.
+
 An inlined callee's early `return` is a jump to the continuation of its call.
 The lifted IR has no other continuation target to give it: a `return` names
 only its function's result type, which is why a `return` left in a copied body
@@ -13487,6 +13504,15 @@ always a bare jump:
 - If a consumer's rewrite declines after all, the result is closed the same
   way and bound as an ordinary value. No site is patched before the walk has
   succeeded, so a declined rewrite leaves nothing to undo.
+
+Selecting a `match` branch against a known value treats a tag pattern as
+matching every value of its type, opaque ones included, when the type has no
+other tag and the pattern reads no payload. A `?` re-wraps its error as
+`Err(e)` with `e` opaque; when the error type is one tag, such as `[NoMore]`,
+the consumer's `Err(NoMore)` branch is selected at the return site and the
+site jumps straight to that branch's join. Left undecided, the site would
+reach the dispatch join, whose `Ok` branch would then jump to the `Ok` join
+with a whole opaque value and keep that join's parameters from decomposing.
 
 Whether an inline returns its result open is decided by the frame that asked
 for the value, never discovered afterwards: a `let` cloning its bound value
