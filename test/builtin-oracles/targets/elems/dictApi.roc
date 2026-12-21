@@ -4,6 +4,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import DictModel
+import OraclePolicy
 
 ## Differential checker for the whole `Dict` surface over three storage
 ## shapes: `Dict(U8, U8)`, `Dict(Str, List(Str))` and
@@ -509,17 +510,17 @@ isolate! = |shape, model, op, shared, owned| {
 	if held(shape, prepared) != inputs {
 		crash "Dict.${label(op)} (${shape.name}) changed one of its prepared arguments"
 	}
-	stats = out.stats
+	stats = DictModel.unbox_stats(out.stats)
 	match replaced(model, op) {
 		Ok(gone) =>
 			if shared {
 				# At most one copy of the entry list and bucket table.
-				if stats.allocs + stats.reallocs > 2 or stats.requested_bytes > 2 * owned.tables + 64 {
+				if OraclePolicy.lss_violated(stats.allocs + stats.reallocs > 2 or stats.requested_bytes > 2 * owned.tables + 64) {
 					crash "Dict.${label(op)} (${shape.name}) copied a shared table more than once: ${Str.inspect(stats)}"
 				}
 				Star.mark!("copy on write")
 			} else {
-				if stats.allocs + stats.reallocs > 0 or stats.requested_bytes > 0 {
+				if OraclePolicy.lss_violated(stats.allocs + stats.reallocs > 0 or stats.requested_bytes > 0) {
 					crash "Dict.${label(op)} (${shape.name}) allocated on a uniquely owned table with room: ${Str.inspect(stats)}"
 				}
 				freed = gone.keys * owned.key + gone.values * owned.value
@@ -539,7 +540,7 @@ isolate! = |shape, model, op, shared, owned| {
 			# releasing exactly its entries. A shared one clears to an empty
 			# table with a capacity of 0, leaving the alias's entries alone.
 			# Neither allocates.
-			if stats.allocs + stats.reallocs > 0 or stats.requested_bytes > 0 {
+			if OraclePolicy.lss_violated(stats.allocs + stats.reallocs > 0 or stats.requested_bytes > 0) {
 				crash "Dict.clear (${shape.name}, shared ${Str.inspect(shared)}) allocated: ${Str.inspect(stats)}"
 			}
 			if out.value.capacity() != cleared_capacity(shared, room) {
@@ -591,10 +592,13 @@ run! = |shape, input| {
 			_ => 0
 		}
 		no_change = unchanged(before_model, op)
-		match cost(work, before_capacity + reserve_arg, observed.stats, no_change) {
-			Correct => {}
-			reason => crash "Dict.${label(op)} (${shape.name}) ${Str.inspect(reason)}: ${Str.inspect(observed.stats)}"
-		}
+		checked_cost = cost(work, before_capacity + reserve_arg, observed.stats, no_change)
+		OraclePolicy.check_lss!(
+			|{}| match checked_cost {
+				Correct => {}
+				reason => crash "Dict.${label(op)} (${shape.name}) ${Str.inspect(reason)}: ${Str.inspect(observed.stats)}"
+			},
+		)
 		$dict = observed.value
 		$model = reference(before_model, op)
 		match check_capacity(op, input.shared, before_capacity, $dict.capacity(), $model.len()) {

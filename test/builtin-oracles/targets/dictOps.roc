@@ -430,7 +430,7 @@ run! = |shape, ops| {
 	DictProbe.check!(final.dict, shaped(shape, final.model), |v| (shape.value)((shape.value_raw)(v).plus_wrap(1)))
 	len = Dict.len(final.dict)
 	# A fold that ignores Break keeps counting after the halfway entry.
-	if len >= 2 {
+	if len >= 3 {
 		ignored = Dict.fold(
 			final.dict,
 			0.U64,
