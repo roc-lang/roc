@@ -2,10 +2,12 @@
 //! sees (design.md "Per-Module Output", `Coordinator.unitDependencyKeys`),
 //! which can lie outside its import closure: an app's entrypoint takes its
 //! platform's requirement types, so the app's lowering names workers of the
-//! modules declaring them without importing those modules.
+//! modules declaring them without importing those modules. A unit's records
+//! also locate the templates its workers' link encodings name that it does
+//! not emit (`LirProgram.BoxyScopeTemplate`).
 const std = @import("std");
 const base = @import("base");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const check = @import("check");
 const eval = @import("eval");
 const lir = @import("lir");
@@ -110,7 +112,7 @@ test "an app's unit depends on the unit of a platform requirement type's module 
         1,
         roc_target.RocTarget.detectNative(),
         &builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         CoreCtx.os(allocator, allocator, io),
         .boxy,
@@ -184,9 +186,124 @@ test "an app's unit depends on the unit of a platform requirement type's module 
         defer unit.runtime_schemas.deinit();
         defer static_data_exports.deinitStaticData(allocator, unit.static_data);
         defer if (unit.retained) |retained| retained.deinit();
-        for (unit.lir_result.exported_procs.items) |proc| {
-            const identity = unit.lir_result.store.getProcSpec(proc).identity;
-            _ = try interfaces.putProc(&unit.lir_result.store, proc, unit.lir_result.boxy_table_needs.get(identity) orelse &.{}, unit.lir_result.boxy_exports.get(identity).?);
+        try interfaces.putUnit(&unit.lir_result);
+    }
+}
+
+test "a unit's object records the entry wrapper owning a lambda written in a stored constant's body" {
+    if (is_freestanding) return error.SkipZigTest;
+    const boxy = @import("postcheck").Boxy;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    for (arg_platform) |file| {
+        if (std.fs.path.dirname(file.path)) |dir| try tmp_dir.dir.createDirPath(io, dir);
+        try tmp_dir.dir.writeFile(io, .{ .sub_path = file.path, .data = file.source });
+    }
+    // `scaled`'s stored value is a lambda written in its own body, whose
+    // owner and outermost scope is the constant's entry wrapper, which the
+    // unit does not emit (design.md "Stored Function Values").
+    try tmp_dir.dir.writeFile(io, .{ .sub_path = "Inner.roc", .data =
+        \\Inner :: {}.{
+        \\    base : U64
+        \\    base = 7
+        \\    scaled : U64 -> U64
+        \\    scaled = {
+        \\        factor = base + 1
+        \\        |x| x * factor
+        \\    }
+        \\}
+    });
+    try tmp_dir.dir.writeFile(io, .{ .sub_path = "main.roc", .data =
+        \\app [main!] { pf: platform "./.roc_arg_platform/main.roc" }
+        \\import pf.Echo
+        \\import Inner
+        \\main! = |_args| {
+        \\    Echo.line!(Inner.scaled(3).to_str())
+        \\    Ok({})
+        \\}
+    });
+    const app_path = try tmp_dir.dir.realPathFileAlloc(io, "main.roc", allocator);
+    defer allocator.free(app_path);
+    var builtin_modules = try eval.BuiltinModules.init(allocator, io);
+    defer builtin_modules.deinit();
+    var coord = try Coordinator.init(
+        allocator,
+        .single_threaded,
+        1,
+        roc_target.RocTarget.detectNative(),
+        &builtin_modules,
+        compiler_identity.compatibilityId(),
+        null,
+        CoreCtx.os(allocator, allocator, io),
+        .boxy,
+    );
+    defer coord.deinit();
+    coord.enable_hosted_transform = true;
+    var arena = base.SingleThreadArena.init(allocator);
+    defer arena.deinit();
+    try coord.start();
+    try coord.discoverAppFromPath(arena.allocator(), .{ .entry_path = app_path });
+    try coord.coordinatorLoop();
+    try std.testing.expect(!coord.hasUserErrors());
+    try coord.finishCheckedProgram(.executable_artifacts);
+    try std.testing.expect(!coord.hasUserErrors());
+
+    const app = coord.appRootCheckedArtifact();
+    const app_views = try coord.collectImportedArtifactViews(arena.allocator(), app);
+    const inner = for (app_views) |view| {
+        if (std.mem.eql(u8, view.module_env.module_name, "Inner")) break coord.checkedArtifactByKey(view.key.digest()) orelse return error.TestUnexpectedResult;
+    } else return error.TestUnexpectedResult;
+
+    var placed: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
+    defer placed.deinit(allocator);
+    var order: std.ArrayList(*const Artifact) = .empty;
+    defer order.deinit(allocator);
+    try appendAfterDependencies(allocator, &coord, inner, &placed, &order);
+    const views = try allocator.alloc(check.CheckedArtifact.ImportedModuleView, order.items.len);
+    defer allocator.free(views);
+    for (order.items, views) |artifact, *view| view.* = check.CheckedArtifact.importedView(artifact);
+    var names = try lir.CheckedPipeline.BoxyModuleNames.fromViews(allocator, views);
+    defer names.deinit(allocator);
+    var interfaces = lir.CheckedPipeline.BoxyExportInterfaces.init(allocator, io);
+    defer interfaces.deinit();
+    for (order.items) |artifact| {
+        var unit = try boxy.run(allocator, .{
+            .modules = .{ .root = check.CheckedArtifact.loweringView(artifact), .imports = try coord.collectImportedArtifactViews(arena.allocator(), artifact) },
+            .roots = .{ .requests = &.{} },
+            .target_usize = base.target.TargetUsize.native,
+            .unit = .{ .module = .{
+                .imports = &interfaces,
+                .root = false,
+                .names = &names,
+                .hosted_bindings = try coord.libraryHostedBindings(artifact, arena.allocator()),
+            } },
+        });
+        defer unit.lir_result.deinit();
+        defer unit.runtime_schemas.deinit();
+        defer static_data_exports.deinitStaticData(allocator, unit.static_data);
+        defer if (unit.retained) |retained| retained.deinit();
+        try interfaces.putUnit(&unit.lir_result);
+        if (artifact != inner) continue;
+
+        // The wrapper has a record that only locates it: no procedure, not
+        // visible, at its template's position under its worker's identity.
+        const inner_view = check.CheckedArtifact.importedView(inner);
+        const scopes = unit.lir_result.boxy_scope_templates.items;
+        try std.testing.expect(scopes.len != 0);
+        for (scopes) |scope| {
+            const is_wrapper = for (inner.entry_wrappers.wrappers.items()) |wrapper| {
+                if (@backingInt(wrapper.template.template) == scope.template) break true;
+            } else false;
+            try std.testing.expect(is_wrapper);
+            try std.testing.expect(!unit.lir_result.boxy_exports.contains(scope.identity));
+            const identity = lir.CheckedPipeline.boxyTemplateWorkerIdentity(names.of(&inner_view), inner_view.templateName(@fromBackingInt(scope.template)));
+            try std.testing.expectEqualSlices(u8, &identity.bytes, &scope.identity.bytes);
+            const interface = interfaces.get(scope.identity) orelse return error.TestUnexpectedResult;
+            try std.testing.expect(!interface.procedure);
+            try std.testing.expect(!interface.visible);
+            try std.testing.expectEqual(@as(?u32, scope.template), interface.template.get());
         }
     }
 }

@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const base = @import("base");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const collections = @import("collections");
 const eval = @import("eval");
 const roc_target = @import("roc_target");
@@ -39,7 +39,7 @@ test "issue 11199: a call site supplying the field types of a generic record che
         1,
         roc_target.RocTarget.detectNative(),
         &builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
         .lss,
@@ -211,7 +211,7 @@ test "issue 11199: a concrete unsupported field is rejected during checking" {
         1,
         roc_target.RocTarget.detectNative(),
         &builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
         .lss,
