@@ -1003,7 +1003,9 @@ fn expectViewRendersPublishedTypesAfterErrors(source: []const u8, expected_type_
     defer module_index.deinit(allocator);
     const publication_keys = try checked_artifact.SealedTypeKeys.create(allocator, std.testing.io, module.moduleEnvConst());
     defer publication_keys.destroy();
-    var publication = try CheckedTypeStore.fromModule(allocator, module, &names, ModuleId{}, &imports, &.{}, &module_index, &.{}, &.{}, publication_keys);
+    var views = try checked_artifact.DependencyViewIndex.init(allocator, &imports, &.{}, &.{});
+    defer views.deinit(allocator);
+    var publication = try CheckedTypeStore.fromModule(allocator, module, &names, ModuleId{}, &imports, &.{}, &views, &module_index, &.{}, &.{}, publication_keys);
     defer publication.deinit(allocator);
 
     const view = publication.store.sealedView(module.moduleEnvConst());
