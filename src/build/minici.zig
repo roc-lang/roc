@@ -341,6 +341,12 @@ const jobs = [_]Job{
         .fast_skip_reason = "skipped by --minici-fast (Valgrind codegen check)\n",
     },
     .{
+        .name = "run-check-dev-range-loop-cost",
+        .placement = .primary_host,
+        .skip_reason = if (builtin.os.tag == .linux) null else "needs Valgrind on a Linux host (see ci/check_dev_range_loop_cost.sh)\n",
+        .fast_skip_reason = "skipped by --minici-fast (Valgrind codegen check)\n",
+    },
+    .{
         .name = "run-check-record-consumer-copies",
         .placement = .primary_host,
         .skip_reason = if (builtin.os.tag == .linux) null else "needs gdb on a Linux host (see ci/check_record_consumer_copies.sh)\n",

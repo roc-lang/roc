@@ -19966,8 +19966,11 @@ body: a store per local would be a stack access in the entry block, which
 LLVM's WebAssembly register stackifier handles quadratically in that block's
 uses of the frame register, and an address held from the prologue to a distant
 use is what LLVM's register allocator handles quadratically in a large body.
-The dev backend adjusts the stack pointer after its fixed frame and keeps the
-region base in a frame slot; the wasm backend bumps the shadow stack; the
+The dev backend lowers the stack pointer after its fixed frame and places the
+locals downward from it, also one run per descriptor: a descriptor's size is a
+multiple of its alignment, so it aligns a run's first address once and reaches
+each further local by subtracting the size, storing every address in its
+local's frame slot. The wasm backend bumps the shadow stack; the
 interpreter allocates a buffer per activation.
 
 Boxy lowering gives a call fresh result storage, separate from its arguments
@@ -19996,6 +19999,23 @@ padding. Record updates already visit fields in memory order and clear gaps
 during that traversal. Neither operation clears bytes it then fills from a
 field value, and both preserve initialized padding without additional layout
 metadata.
+
+The Boxy runtime builds the common shapes without a call. A descriptor without
+`flags.recursive` has no recursion box among its components, so every operand
+is moved by a byte copy. When each of those is 0, 1, 2, 4, 8, 16, or 24 bytes
+and a tag has at most one payload, construction is loads and stores in the
+entry point itself, which then saves no registers. A record in structural
+order that is given all its fields has unwritten bytes only after its last
+one, since its fields are sorted by descending alignment. Every other record
+and tag takes the general path, and both paths write the same bytes. Releasing
+the box a moved component leaves behind returns at once for a descriptor
+without `flags.recursive`.
+
+The native dev backend assembles a struct, a tag union, or a call result
+returned by pointer in the target local's own frame slot. The stack plan can
+give the target the slot of an operand whose last use is that statement, so
+the backend compares the byte ranges of the slots and assembles in a fresh
+slot when any operand occupies part of the target's.
 
 The LIR statements a generic body uses on dynamic values all name the
 descriptor explicitly as an operand:
