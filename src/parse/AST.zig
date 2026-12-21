@@ -59,12 +59,9 @@ pub fn regionIsMultiline(self: *AST, region: TokenizedRegion) bool {
     const source_start = start_region.start.offset;
     const source_end = end_region.end.offset;
 
-    // Look for '\n' across the region (covering line breaks and multiline strings).
-    if (source_start < source_end and
-        std.mem.findScalar(u8, self.env.source[source_start..source_end], '\n') != null)
-    {
-        return true;
-    }
+    const source = self.env.source[source_start..source_end];
+    if (std.mem.findScalar(u8, source, '\n') != null) return true;
+    if (std.mem.findScalar(u8, source, '\r') == null) return false;
 
     // A carriage return outside comments is discarded as whitespace by the
     // formatter, whereas a '#' comment terminated by '\r' emits a newline.
@@ -73,7 +70,7 @@ pub fn regionIsMultiline(self: *AST, region: TokenizedRegion) bool {
     while (tok < region.end - 1) : (tok += 1) {
         const gap_start = self.tokens.resolve(tok).end.offset;
         const gap_end = self.tokens.resolve(tok + 1).start.offset;
-        if (gap_start >= gap_end) continue;
+        if (gap_start > gap_end) base.invariant("tokens in a trivia gap are out of order", .{});
 
         const gap = self.env.source[gap_start..gap_end];
         for (gap, 0..) |c, i| {

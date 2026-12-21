@@ -24,7 +24,10 @@ const StatementScope = @import("open_rows.zig").StatementScope;
 /// Errors that can occur while formatting an already-parsed AST.
 pub const FormatAstError = Allocator.Error || std.Io.Writer.Error || error{ParsingFailed};
 /// Errors that can occur while formatting a Roc source file.
-pub const FormatFileError = Allocator.Error || std.Io.File.OpenError || std.Io.File.ReadPositionalError || std.Io.Dir.RenameError || FormatAstError || error{ NotRocFile, FileSizeChangedDuringRead, ReadFailed, ParsingFailed };
+pub const FormatFileError = Allocator.Error || std.Io.File.OpenError || std.Io.File.ReadPositionalError ||
+    std.Io.Dir.StatFileError || std.Io.Dir.RealPathFileAllocError || std.Io.Dir.CreateFileAtomicError ||
+    std.Io.File.SetPermissionsError || std.Io.Dir.RenameError || FormatAstError ||
+    error{ NotRocFile, FileSizeChangedDuringRead, ReadFailed, ParsingFailed };
 /// Errors that can occur while walking and formatting a path.
 pub const FormatPathError = FormatFileError || std.Io.Dir.SelectiveWalker.Error;
 /// Errors that can occur while formatting source read from stdin.
@@ -210,8 +213,17 @@ pub fn formatFilePath(gpa: std.mem.Allocator, base_dir: std.Io.Dir, path: []cons
     const format_file_frame = tracy.namedFrame("format_file");
     defer format_file_frame.end();
 
-    const contents = blk: {
-        const input_file = try base_dir.openFile(io, path, .{ .mode = .read_only });
+    // Rename replaces a symlink, whereas opening it reads its target. Use
+    // the same destination for both operations, keeping the user's path
+    // for diagnostics and --check.
+    const resolved = if (unformatted_files == null and (try base_dir.statFile(io, path, .{ .follow_symlinks = false })).kind == .sym_link)
+        try base_dir.realPathFileAlloc(io, path, gpa)
+    else
+        null;
+    defer if (resolved) |target| gpa.free(target);
+    const destination = resolved orelse path;
+    const contents: []u8, const permissions: ?std.Io.File.Permissions = blk: {
+        const input_file = try base_dir.openFile(io, destination, .{ .mode = .read_only });
         defer input_file.close(io);
 
         const blk_trace = tracy.traceNamed(@src(), "readAllAlloc");
@@ -219,7 +231,6 @@ pub fn formatFilePath(gpa: std.mem.Allocator, base_dir: std.Io.Dir, path: []cons
 
         if (input_file.stat(io)) |stat| {
             // Attempt to allocate exactly the right size first.
-            // The avoids needless reallocs and saves some perf.
             const size = stat.size;
             const buf = try gpa.alloc(u8, @intCast(size));
             errdefer gpa.free(buf);
@@ -229,10 +240,11 @@ pub fn formatFilePath(gpa: std.mem.Allocator, base_dir: std.Io.Dir, path: []cons
                 // TODO: handle this more gracefully.
                 return error.FileSizeChangedDuringRead;
             }
-            break :blk buf;
-        } else |_| {
-            // Fallback: read using a streaming reader.
-            break :blk try readAllStreaming(gpa, io, input_file);
+            break :blk .{ buf, stat.permissions };
+        } else |err| {
+            // A stream can be checked but cannot be atomically replaced.
+            if (unformatted_files == null or err != error.Streaming) return err;
+            break :blk .{ try readAllStreaming(gpa, io, input_file), null };
         }
     };
     defer gpa.free(contents);
@@ -266,7 +278,7 @@ pub fn formatFilePath(gpa: std.mem.Allocator, base_dir: std.Io.Dir, path: []cons
     }
 
     if (changed) {
-        try writeFileAtomically(gpa, base_dir, path, formatted.written(), io);
+        try writeFileAtomically(base_dir, destination, permissions.?, formatted.written(), io);
     }
 
     if (migrates_record_assignments) {
@@ -280,39 +292,18 @@ pub fn formatFilePath(gpa: std.mem.Allocator, base_dir: std.Io.Dir, path: []cons
 /// Writes `bytes` to a short unique sibling temporary file in the same
 /// directory as `path`, flushes and closes it, and atomically renames it over
 /// `path`. Leaves `path` untouched if any step fails.
-fn writeFileAtomically(gpa: std.mem.Allocator, base_dir: std.Io.Dir, path: []const u8, bytes: []const u8, io: std.Io) FormatFileError!void {
-    const dir_path = std.fs.path.dirname(path) orelse ".";
-    const tmp_path = blk: {
-        while (true) {
-            var nonce: [8]u8 = undefined;
-            io.random(&nonce);
-            var tmp_name: [9 + 16 + 4]u8 = undefined;
-            @memcpy(tmp_name[0..9], ".roc-fmt-");
-            @memcpy(tmp_name[9..25], &std.fmt.bytesToHex(nonce, .lower));
-            @memcpy(tmp_name[25..29], ".tmp");
-            const candidate = try std.fs.path.join(gpa, &.{ dir_path, &tmp_name });
-            errdefer gpa.free(candidate);
-            const temp_file = base_dir.createFile(io, candidate, .{ .exclusive = true }) catch |err| switch (err) {
-                error.PathAlreadyExists => {
-                    gpa.free(candidate);
-                    continue;
-                },
-                else => return err,
-            };
-            errdefer base_dir.deleteFile(io, candidate) catch {};
-            {
-                defer temp_file.close(io);
-                var output_buffer: [4096]u8 = undefined;
-                var temp_writer = temp_file.writer(io, &output_buffer);
-                try temp_writer.interface.writeAll(bytes);
-                try temp_writer.interface.flush();
-            }
-            break :blk candidate;
-        }
-    };
-    defer gpa.free(tmp_path);
-    errdefer base_dir.deleteFile(io, tmp_path) catch {};
-    try base_dir.rename(tmp_path, base_dir, path, io);
+fn writeFileAtomically(base_dir: std.Io.Dir, path: []const u8, permissions: std.Io.File.Permissions, bytes: []const u8, io: std.Io) FormatFileError!void {
+    // Copy access bits, not file type or set-id bits, to the new inode.
+    const mode: std.Io.File.Permissions = if (std.Io.File.Permissions.has_executable_bit)
+        .fromMode(permissions.toMode() & 0o777)
+    else
+        permissions;
+    var tmp = try base_dir.createFileAtomic(io, path, .{ .replace = true, .permissions = mode });
+    defer tmp.deinit(io);
+    tmp.file.writeStreamingAll(io, bytes) catch return error.WriteFailed;
+    // Creation honors the umask, which may be stricter than the source mode.
+    if (std.Io.File.Permissions.has_executable_bit) try tmp.file.setPermissions(io, mode);
+    try tmp.replace(io);
 }
 
 /// Reads all of `file` through a streaming reader.
@@ -11272,6 +11263,35 @@ test "issue 13771: bare carriage return before method call formats stably" {
     try expectFormatsPreservingAst("v = (x\r.y())\n", "v = (x.y())\n", .{});
     try expectFormatsPreservingAst("v = (a\r.b())\n", "v = (a.b())\n", .{});
     try expectFormatsPreservingAst("v = (\"#\"\r.len())\n", "v = (\"#\".len())\n", .{});
+    try expectFormatsPreservingAst("t = (\"#\"\r.p(J)).y\n", "t = (\"#\".p(J)).y\n", .{});
+}
+
+test "issue 13541: atomic formatting preserves symlinks and file permissions" {
+    if (!std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var stderr = std.Io.Writer.Allocating.init(gpa);
+    defer stderr.deinit();
+    try tmp.dir.createDirPath(io, "nested");
+    try tmp.dir.symLink(io, "nested/target.roc", "link.roc", .{});
+    for ([_]std.posix.mode_t{ 0o600, 0o755, 0o660 }) |mode| {
+        {
+            const file = try tmp.dir.createFile(io, "nested/target.roc", .{});
+            defer file.close(io);
+            try file.writeStreamingAll(io, "x=1");
+            try file.setPermissions(io, .fromMode(mode));
+        }
+        try formatFilePath(gpa, tmp.dir, "link.roc", null, .{}, io, &stderr.writer);
+        const link = try tmp.dir.statFile(io, "link.roc", .{ .follow_symlinks = false });
+        try std.testing.expectEqual(.sym_link, link.kind);
+        const target = try tmp.dir.statFile(io, "nested/target.roc", .{});
+        try std.testing.expectEqual(mode, target.permissions.toMode() & 0o777);
+        const source = try tmp.dir.readFileAlloc(io, "nested/target.roc", gpa, .limited(1024));
+        defer gpa.free(source);
+        try std.testing.expectEqualStrings("x = 1\n", source);
+    }
 }
 
 test "issue 13541: formatFilePath skips unchanged files and writes changed files atomically" {
@@ -11330,12 +11350,14 @@ test "issue 13541: formatFilePath skips unchanged files and writes changed files
     // No temporary files may remain in the root or nested directory.
     var root_it = tmp.dir.iterate();
     while (try root_it.next(io)) |entry| {
-        try std.testing.expect(!std.mem.startsWith(u8, entry.name, ".roc-fmt-"));
+        try std.testing.expect(std.mem.eql(u8, entry.name, "unchanged.roc") or
+            std.mem.eql(u8, entry.name, "nested") or std.mem.eql(u8, entry.name, &long_name_buf) or
+            std.mem.eql(u8, entry.name, "broken.roc"));
     }
     var nested_dir = try tmp.dir.openDir(io, "nested", .{ .iterate = true });
     defer nested_dir.close(io);
     var nested_it = nested_dir.iterate();
     while (try nested_it.next(io)) |entry| {
-        try std.testing.expect(!std.mem.startsWith(u8, entry.name, ".roc-fmt-"));
+        try std.testing.expectEqualStrings("needs_fmt.roc", entry.name);
     }
 }
