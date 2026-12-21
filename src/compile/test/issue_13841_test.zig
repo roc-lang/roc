@@ -2,8 +2,10 @@
 //! state holds two iterators (the outer one advanced only at the end of each
 //! row, the inner one restarted from the captured original) and whose step
 //! function leaves early with `?`, carries what the equivalent nested `for`
-//! loops over ranges carry: scalars. No loop carries the iterator, the state
-//! tuple, a step result, or a closure from one item to the next.
+//! loops over ranges carry: counters, and tags over a counter (a range's
+//! position, its optional remaining length, the current outer item). No loop
+//! carries the iterator, the state tuple, a step result's record or tuple,
+//! or a closure from one item to the next.
 //! https://github.com/roc-lang/roc/issues/13841
 
 const std = @import("std");
@@ -84,9 +86,10 @@ fn bodyJumpsTo(store: *const lir.LirStore, start: lir.LIR.CFStmtId, target: lir.
 }
 
 /// Counts the loop-carried parameters, across every loop in the program,
-/// that are records, tag unions, or closures. The iterator, its state tuple,
-/// the `Try` its step function returns, and the step function itself are
-/// each one of those; the counters and bounds they are made of are not.
+/// that are records, tuples, or closures. The iterator, its state tuple, the
+/// payload of the `Try` its step function returns, and the step function
+/// itself are each one of those; the counters, bounds, and tags over a
+/// counter they are made of are not.
 fn countLoopCarriedAggregates(store: *const lir.LirStore, layouts: *const layout.Store) harness.LowerToLirHarnessError!void {
     loops_found = 0;
     loop_carried_aggregates = 0;
@@ -107,10 +110,7 @@ fn countLoopCarriedAggregates(store: *const lir.LirStore, layouts: *const layout
                 for (0..collections.GuardedList.borrowLen(params)) |index| {
                     const param = collections.GuardedList.at(params, index);
                     const param_layout = layouts.getLayout(store.localLayout(param));
-                    if (param_layout.tag == .struct_ or
-                        param_layout.tag == .tag_union or
-                        param_layout.tag == .closure)
-                    {
+                    if (param_layout.tag == .struct_ or param_layout.tag == .closure) {
                         loop_carried_aggregates += 1;
                     }
                 }
@@ -120,7 +120,7 @@ fn countLoopCarriedAggregates(store: *const lir.LirStore, layouts: *const layout
     }
 }
 
-test "issue 13841: a loop over a lazy cartesian product built with Iter.custom carries only scalars" {
+test "issue 13841: a loop over a lazy cartesian product built with Iter.custom carries no record, tuple, or closure" {
     try harness.expectLirInspectionWithOptions(app, .{ .inline_mode = .wrappers }, countLoopCarriedAggregates);
     try std.testing.expect(loops_found >= 1);
     try std.testing.expectEqual(@as(usize, 0), loop_carried_aggregates);

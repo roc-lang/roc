@@ -1,9 +1,9 @@
 //! Wrapper bodies: a function whose body does less work than a call to it
 //! costs. Such a body is one operation, a constant, or a single guard whose
 //! arms are each of those or a literal crash, and it reads nothing but its
-//! arguments. A direct call, a low-level operation and one indirect call of
-//! a callable read from an argument (or from a field or tuple item of one)
-//! are each one operation. Anywhere in it, including its guard and its
+//! arguments. A direct call, a low-level operation, one indirect call of
+//! a callable read from an argument (or from a field or tuple item of one),
+//! and a tag, record or tuple built from operands are each one operation. Anywhere in it, including its guard and its
 //! operands, it makes at most one call to a procedure whose body the
 //! compiler does not provide (`FnTemplate.provided_low_level`): substituting
 //! a provided body adds one low-level operation, while a second call to an
@@ -168,6 +168,8 @@ pub fn isInlineableWrapperBody(allocator: Allocator, program: *const Ast.Program
                 .low_level,
                 .tag,
                 .nominal,
+                .record,
+                .tuple,
                 .if_,
                 .block,
                 => .body,
@@ -177,8 +179,6 @@ pub fn isInlineableWrapperBody(allocator: Allocator, program: *const Ast.Program
                 .def_ref,
                 .fn_ref,
                 .list,
-                .tuple,
-                .record,
                 .record_update,
                 .static_data_candidate,
                 .comptime_value,
@@ -227,6 +227,14 @@ pub fn isInlineableWrapperBody(allocator: Allocator, program: *const Ast.Program
                 for (0..payloads.len) |index| try stack.append(allocator, .{ .role = .operand, .expr = GuardedList.at(payloads, index) });
             },
             .nominal => |backing| try stack.append(allocator, .{ .role = .body, .expr = backing }),
+            .record => |fields| {
+                const span = lifted.fieldExprSpan(fields);
+                for (0..span.len) |index| try stack.append(allocator, .{ .role = .operand, .expr = GuardedList.at(span, index).value });
+            },
+            .tuple => |items| {
+                const span = lifted.exprSpan(items);
+                for (0..span.len) |index| try stack.append(allocator, .{ .role = .operand, .expr = GuardedList.at(span, index) });
+            },
             .if_ => |if_| {
                 const branches = lifted.ifBranchSpan(if_.branches);
                 if (branches.len != 1) return false;
@@ -237,7 +245,7 @@ pub fn isInlineableWrapperBody(allocator: Allocator, program: *const Ast.Program
                 if (lifted.stmtSpan(block.statements).len != 0) return false;
                 try stack.append(allocator, .{ .role = .body, .expr = block.final_expr });
             },
-            .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .field_access, .tuple_access, .structural_eq, .structural_hash, .match_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => return false,
+            .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .record_update, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .field_access, .tuple_access, .structural_eq, .structural_hash, .match_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => return false,
         }
     }
     // Only a body whose shape qualifies has its calls counted, so the full
