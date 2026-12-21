@@ -3054,7 +3054,7 @@ test "independent message pools preserve their targets across repeated excerpt a
             // same excerpts though not the same islands.
             var far = try CG.init(allocator, &store, &layouts, .{}, .default);
             defer far.deinit();
-            far.codegen.branch_reach_limit = 64;
+            far.codegen.branches.reach_limit = 64;
             for (procs) |proc| {
                 var producer = try CG.init(allocator, &store, &layouts, .{}, .default);
                 defer producer.deinit();
@@ -3081,7 +3081,7 @@ test "excerpt local calls reserve veneers before later regions exceed reach" {
     defer layouts.deinit();
     var image = try CG.init(allocator, &store, &layouts, .{}, .default);
     defer image.deinit();
-    image.codegen.branch_reach_limit = 4096;
+    image.codegen.branches.reach_limit = 4096;
     const gap = @as([8192]u8, @splat(0));
     var set = Set{
         .arena = collections.SingleThreadArena.init(allocator),
@@ -3105,11 +3105,11 @@ test "excerpt local calls reserve veneers before later regions exceed reach" {
     try assemble(CG, allocator, &image, &set, &.{}, &helpers);
     try image.finishImage();
     const veneer = image.codeRefVeneer(0) orelse return error.TestUnexpectedResult;
-    try std.testing.expect(veneer < image.codegen.branch_reach_limit);
+    try std.testing.expect(veneer < image.codegen.branches.reach_limit);
     const bytes = image.getGeneratedCode();
     const branch = std.mem.readInt(u32, bytes[0..4], .little);
     try std.testing.expectEqual(@as(u32, 0x94000000) | @as(u32, @intCast(veneer / 4)), branch);
-    try std.testing.expectEqual(@as(?usize, bytes.len - 4), image.codegen.branch_sites.items[0].target);
+    try std.testing.expectEqual(@as(?usize, bytes.len - 4), image.codegen.branches.sites.items[0].target);
     // The target is beyond the direct-call reach, not merely a nearby veneer.
     try std.testing.expect(bytes.len > gap.len);
 }
@@ -3141,6 +3141,54 @@ fn testBranchDestination(bytes: []const u8, site: usize) error{ TestUnexpectedRe
         },
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "a unit image records the branch from a call of a linked symbol to its stub" {
+    const allocator = std.testing.allocator;
+    const CG = LirCodeGenMod.LirCodeGen(abiOf(.arm64linux));
+    var store = lir.LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout.Store.init(allocator, .u64);
+    defer layouts.deinit();
+    const filler = @as([8192]u8, @splat(0));
+    var set = Set{
+        .arena = collections.SingleThreadArena.init(allocator),
+        .excerpts = &.{
+            .{
+                .kind = .{ .entrypoint = "caller" },
+                .code = "\x00\x00\x00\x94\xc0\x03\x5f\xd6",
+                .entry = 0,
+                .frame = null,
+                .refs = &.{},
+                .relocations = &.{.{ .offset = 0, .name = "linked", .scope = .shared, .kind = .{ .function = .aarch64_call26 } }},
+                .data = &.{},
+            },
+            .{ .kind = .{ .entrypoint = "filler" }, .code = &filler, .entry = 0, .frame = null, .refs = &.{}, .relocations = &.{}, .data = &.{} },
+        },
+    };
+    defer set.deinit();
+    var helpers = HelperKeys.init(allocator);
+    defer helpers.deinit();
+    var procs = std.AutoHashMap(lir.ProcIdentity, lir.LIR.LirProcSpecId).init(allocator);
+    defer procs.deinit();
+
+    var image = try CG.init(allocator, &store, &layouts, .{}, .default);
+    defer image.deinit();
+    image.codegen.branches.reach_limit = 4096;
+    var placed = try assembleArranged(CG, allocator, &image, &set, &procs, &helpers);
+    defer placed.deinit(allocator);
+    try image.finishImage();
+
+    var edges: std.ArrayList(@import("UnitImage.zig").CodeEdge) = .empty;
+    defer edges.deinit(allocator);
+    var stub_starts: std.ArrayList(u64) = .empty;
+    defer stub_starts.deinit(allocator);
+    try image.appendPlacedStubs(allocator, &edges, &stub_starts);
+    try std.testing.expectEqual(@as(usize, 1), stub_starts.items.len);
+    try std.testing.expectEqual(@as(usize, 1), edges.items.len);
+    try std.testing.expectEqual(placed.starts[0], edges.items[0].site);
+    try std.testing.expectEqual(stub_starts.items[0], edges.items[0].target);
+    try std.testing.expectEqual(stub_starts.items[0], try testBranchDestination(image.getGeneratedCode(), placed.starts[0]));
 }
 
 test "an arranged image past the branch reach lands its far branches on stubs, and one within it has none" {
@@ -3190,25 +3238,25 @@ test "an arranged image past the branch reach lands its far branches on stubs, a
 
     var near = try CG.init(allocator, &store, &layouts, .{}, .default);
     defer near.deinit();
-    near.codegen.branch_reach_limit = 1 << 27;
+    near.codegen.branches.reach_limit = 1 << 27;
     var near_placed = try assembleArranged(CG, allocator, &near, &set, &procs, &helpers);
     defer near_placed.deinit(allocator);
     try near.finishImage();
     // No byte is added, and the call by symbol stays the linker's.
     try std.testing.expectEqual(filler.len + 24, near.getGeneratedCode().len);
-    try std.testing.expectEqual(@as(usize, 0), near.codegen.landing_stubs.items.len);
+    try std.testing.expectEqual(@as(usize, 0), near.codegen.branches.landing_stubs.items.len);
     try std.testing.expectEqual(@as(usize, 0), near_placed.bound_calls.len);
     try std.testing.expectEqual(@as(usize, 1), near.getRelocations().len);
 
     var far = try CG.init(allocator, &store, &layouts, .{}, .default);
     defer far.deinit();
-    far.codegen.branch_reach_limit = 4096;
+    far.codegen.branches.reach_limit = 4096;
     var far_placed = try assembleArranged(CG, allocator, &far, &set, &procs, &helpers);
     defer far_placed.deinit(allocator);
     try far.finishImage();
     const bytes = far.getGeneratedCode();
     const starts = far_placed.starts;
-    try std.testing.expectEqual(@as(usize, 2), far.codegen.landing_stubs.items.len);
+    try std.testing.expectEqual(@as(usize, 2), far.codegen.branches.landing_stubs.items.len);
     try std.testing.expectEqual(@as(usize, 1), far_placed.bound_calls.len);
     try std.testing.expectEqual(@as(usize, 0), far.getRelocations().len);
     try std.testing.expectEqual(starts[2], try testBranchDestination(bytes, starts[0]));

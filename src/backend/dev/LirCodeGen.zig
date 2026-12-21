@@ -29125,7 +29125,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         pub fn needsLandingStubs(self: *const Self, byte_bound: usize) bool {
             return switch (isa) {
                 .aarch64 => @TypeOf(self.codegen).uses_landing_pads and
-                    self.codegen.currentOffset() + byte_bound >= self.codegen.branch_reach_limit,
+                    self.codegen.currentOffset() + byte_bound >= self.codegen.branches.reach_limit,
                 .arm32, .x86_64 => false,
             };
         }
@@ -29135,7 +29135,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// yes for.
         pub fn mayNeedVeneer(self: *const Self, distance: usize) bool {
             return switch (isa) {
-                .aarch64 => distance >= self.codegen.branch_reach_limit,
+                .aarch64 => distance >= self.codegen.branches.reach_limit,
                 .arm32, .x86_64 => unreachable, // only an image `needsLandingStubs` answers yes for asks
             };
         }
@@ -29183,12 +29183,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             self.assertImageFinished();
             switch (isa) {
                 .aarch64 => {
-                    for (self.codegen.landing_stubs.items) |stub| {
+                    for (self.codegen.branches.landing_stubs.items) |stub| {
                         try starts.append(allocator, stub.stub);
                         try edges.append(allocator, .{ .site = stub.stub + 4, .target = stub.target, .kind = .branch26, .addend = 0 });
                     }
-                    for (self.codegen.extern_stubs.items) |stub| {
-                        const start = self.codegen.relocations.items[stub.page_relocation].linked_data.offset;
+                    for (self.codegen.branches.extern_stubs.items) |stub| {
+                        const start = self.codegen.relocations.items[stub.address_relocation].linked_data.offset;
                         try starts.append(allocator, start);
                         try edges.append(allocator, .{ .site = stub.call, .target = start, .kind = .branch26, .addend = 0 });
                     }
@@ -29344,16 +29344,16 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const relocations = try allocator.dupe(Relocation, self.getRelocations());
             switch (isa) {
                 .aarch64 => {
-                    for (self.codegen.extern_stubs.items) |stub| {
-                        const stub_start = relocations[stub.page_relocation].linked_data.offset;
+                    for (self.codegen.branches.extern_stubs.items) |stub| {
+                        const stub_start = relocations[stub.address_relocation].linked_data.offset;
                         if (self.excerptContainsExternStub(stub.call, stub_start)) continue;
                         relocations[stub.original_relocation] = .{ .linked_function = .{
                             .offset = @intCast(stub.call),
                             .symbol = stub.symbol,
                             .kind = .aarch64_call26,
                         } };
-                        relocations[stub.page_relocation] = .retired;
-                        relocations[stub.page_relocation + 1] = .retired;
+                        relocations[stub.address_relocation] = .retired;
+                        relocations[stub.address_relocation + 1] = .retired;
                     }
                 },
                 .arm32, .x86_64 => {},
@@ -29478,9 +29478,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         pub fn normalizeExcerptCode(self: *const Self, start: usize, bytes: []u8) void {
             switch (isa) {
                 .aarch64 => {
-                    for (self.codegen.extern_stubs.items) |stub| {
+                    for (self.codegen.branches.extern_stubs.items) |stub| {
                         if (stub.call < start or stub.call >= start + bytes.len) continue;
-                        const stub_start = self.codegen.relocations.items[stub.page_relocation].linked_data.offset;
+                        const stub_start = self.codegen.relocations.items[stub.address_relocation].linked_data.offset;
                         if (stub_start >= start and stub_start + 12 <= start + bytes.len) continue;
                         std.mem.writeInt(u32, bytes[stub.call - start ..][0..4], 0x94000000, .little);
                     }
@@ -38403,7 +38403,7 @@ test "AArch64 finalized excerpts preserve external calls across changed placemen
     for ([_]bool{ false, true }) |embedded| {
         var original = try CG.init(allocator, &store, &layouts.layout_store, .{}, .default);
         defer original.deinit();
-        original.codegen.branch_reach_limit = 4096;
+        original.codegen.branches.reach_limit = 4096;
         const symbol = try original.internSymbolName("excerpt_external_target", .shared);
         while (original.codegen.currentOffset() < 4096) try original.codegen.emit.buf.appendSlice(allocator, &.{ 0x1f, 0x20, 0x03, 0xd5 });
         const call_offset = original.codegen.currentOffset();
@@ -38413,7 +38413,7 @@ test "AArch64 finalized excerpts preserve external calls across changed placemen
             const island_start = original.codegen.currentOffset();
             try original.codegen.prepareForAppend(6400);
             try original.logBranchIsland(island_start);
-            try std.testing.expectEqual(@as(usize, 1), original.codegen.extern_stubs.items.len);
+            try std.testing.expectEqual(@as(usize, 1), original.codegen.branches.extern_stubs.items.len);
             // A replacement stub at body end would be out of reach. Import
             // must retain the producer's embedded reservation and page bindings.
             while (original.codegen.currentOffset() < 14000) try original.codegen.emit.buf.appendSlice(allocator, &.{ 0x1f, 0x20, 0x03, 0xd5 });
@@ -38426,7 +38426,7 @@ test "AArch64 finalized excerpts preserve external calls across changed placemen
             .kind = .{ .entrypoint = "" },
         });
         try original.finishImage();
-        try std.testing.expectEqual(@as(usize, 1), original.codegen.extern_stubs.items.len);
+        try std.testing.expectEqual(@as(usize, 1), original.codegen.branches.extern_stubs.items.len);
         var set = try Excerpt.extract(CG, allocator, &original, &.{}, &layouts.layout_store, &.{}, &.{}, &.{});
         defer set.deinit();
         try std.testing.expectEqual(@as(usize, 1), set.excerpts.len);
@@ -38445,7 +38445,7 @@ test "AArch64 finalized excerpts preserve external calls across changed placemen
 
         var placed = try CG.init(allocator, &store, &layouts.layout_store, .{}, .default);
         defer placed.deinit();
-        placed.codegen.branch_reach_limit = 4096;
+        placed.codegen.branches.reach_limit = 4096;
         const prefix = @as([512]u8, @splat(0));
         _ = try placed.appendAssembledRegion(&prefix, .{ .message_pool_run = 0 }, 0, null);
         var helpers = Excerpt.HelperKeys.init(allocator);
@@ -38453,7 +38453,7 @@ test "AArch64 finalized excerpts preserve external calls across changed placemen
         try Excerpt.assemble(CG, allocator, &placed, &set, &.{}, &helpers);
         try placed.finishImage();
         if (embedded) {
-            try std.testing.expectEqual(@as(usize, 0), placed.codegen.extern_stubs.items.len);
+            try std.testing.expectEqual(@as(usize, 0), placed.codegen.branches.extern_stubs.items.len);
             const page = placed.getRelocations()[0].linked_data;
             const pageoff = placed.getRelocations()[1].linked_data;
             try std.testing.expectEqual(prefix.len + excerpt.relocations[0].offset, page.offset);
@@ -38464,11 +38464,11 @@ test "AArch64 finalized excerpts preserve external calls across changed placemen
             try std.testing.expectEqual(page.offset, moved_call + (instruction & 0x03ffffff) * 4);
             continue;
         }
-        try std.testing.expectEqual(@as(usize, 1), placed.codegen.extern_stubs.items.len);
-        const stub = placed.codegen.extern_stubs.items[0];
+        try std.testing.expectEqual(@as(usize, 1), placed.codegen.branches.extern_stubs.items.len);
+        const stub = placed.codegen.branches.extern_stubs.items[0];
         try std.testing.expectEqual(prefix.len + call_offset, stub.call);
-        const page = placed.getRelocations()[stub.page_relocation].linked_data;
-        const pageoff = placed.getRelocations()[stub.page_relocation + 1].linked_data;
+        const page = placed.getRelocations()[stub.address_relocation].linked_data;
+        const pageoff = placed.getRelocations()[stub.address_relocation + 1].linked_data;
         try std.testing.expectEqualStrings("excerpt_external_target", placed.symbolName(page.symbol));
         try std.testing.expectEqual(page.symbol, pageoff.symbol);
         try std.testing.expectEqual(page.offset + 4, pageoff.offset);
