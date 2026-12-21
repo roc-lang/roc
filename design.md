@@ -39635,7 +39635,8 @@ guard whose `leave` asserts LIFO balance:
 - each backend's per-procedure code generation (backend and procedure id);
 - each interpreter `eval` in the compiler's in-process host (root procedure
   id). Platform builds of the interpreter touch no thread-local storage, so
-  they push nothing.
+  they push nothing. On Linux the build checks the shim for it, because a
+  platform that links no libc never sets it up.
 
 Frames borrow their strings and resolve procedure names through the LIR store
 only while a report is printed, so a push is a small struct copy with no

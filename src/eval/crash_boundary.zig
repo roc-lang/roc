@@ -44,7 +44,9 @@ pub fn CrashBoundary(comptime Env: type, comptime catches_stack_overflow: bool) 
         }
 
         pub fn deinit(self: *Self) void {
-            if (self.recovery_registered) {
+            // Compile time: a boundary that catches no overflow must not use the
+            // thread-local, which a platform without libc never sets up.
+            if (catches_stack_overflow and self.recovery_registered) {
                 _ = signal_handler.setStackOverflowRecovery(self.prev_recovery);
                 self.recovery_registered = false;
             }
