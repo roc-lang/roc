@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const downstream_package = @import("src/build/downstream_package.zig");
 const modules = @import("src/build/modules.zig");
 const zig_test_suites = @import("src/build/zig_test_suites.zig");
+const arm32_eval = @import("src/build/arm32_eval.zig");
 const glibc_stub_build = @import("src/build/glibc_stub.zig");
 const ci_steps = @import("src/build/ci_steps.zig");
 const cache_roots = @import("src/build/cache_roots.zig");
@@ -2529,6 +2530,7 @@ pub fn build(b: *std.Build) void {
     const run_check_arm32_linked_kept_step = b.step("run-check-arm32-linked-kept", "Run the executables build-arm32-linked keeps, with their run.sh, under qemu-arm-static on the CPU floor");
     const build_arm32_linked_step = b.step("build-arm32-linked", "Build the arm32 linked tests' executables, their expected output and a script that runs them, into zig-out/arm32-linked, without running them");
     const run_test_arm32_unit_step = b.step("run-test-arm32-unit", "Run the sljmp, base, fast_mem, relocatable loader and machine-code shim unit tests for arm32musl, under qemu-arm-static");
+    const run_check_arm32_programs_step = b.step("run-check-arm32-programs", "Build Roc programs for arm32musl with the dev backend and check what they print under qemu-arm-static");
     const run_check_str_eq_same_allocation_step = b.step("run-check-str-eq-same-allocation", "Check that comparing a string against itself does not read its bytes");
     const run_check_record_consumer_copies_step = b.step("run-check-record-consumer-copies", "Check that a record costs the same copies whether its consumer is applied to it or passed down to it");
     const build_snapshot_tool_step = b.step("build-snapshot-tool", "Build the snapshot tool");
@@ -2539,6 +2541,7 @@ pub fn build(b: *std.Build) void {
     const build_test_lsp_integration_runner_step = b.step("build-test-lsp-integration-runner", "Build LSP integration test harness");
     const build_test_eval_runner_step = b.step("build-test-eval-runner", "Build eval test runner");
     const run_test_eval_step = b.step("run-test-eval", "Run eval tests in parallel across enabled backends");
+    const run_test_eval_arm32_step = b.step("run-test-eval-arm32", "Run the eval corpus with the runner built for arm32 Linux, under qemu-arm-static on the arm32 CPU floor");
     const run_test_eval_llvm_float_bits_step = b.step("run-test-eval-llvm-float-bits", "Check that float results agree bit for bit across backends, LLVM included");
     const run_test_simd_differential_step = b.step("run-test-simd-differential", "Run the exhaustive integer-SIMD oracle corpus through every compiler consumer");
     const build_test_eval_host_effects_runner_step = b.step("build-test-eval-host-effects-runner", "Build runtime host-effects eval test runner");
@@ -2557,6 +2560,9 @@ pub fn build(b: *std.Build) void {
     const build_test_cli_runners_step = b.step("build-test-cli-runners", "Build CLI integration test runners");
     const run_test_cli_step = b.step("run-test-cli", "Run all CLI integration tests (platforms + subcommands + echo + glue)");
     const run_test_cli_platforms_boxy_step = b.step("run-test-cli-platforms-boxy", "Run the CLI platform tests with --specialize=no");
+    const run_test_cli_platforms_arm32musl_step = b.step("run-test-cli-platforms-arm32musl", "Build the int, fx and fx-open platform tests for arm32musl with the dev backend");
+    const run_test_cli_platforms_arm32linux_step = b.step("run-test-cli-platforms-arm32linux", "Build the int, fx and fx-open platform tests for arm32linux with the dev backend");
+    const run_test_cli_glue_arm32_step = b.step("run-test-cli-glue-arm32", "Run the glue runtime tests with hosts built for arm32musl, under qemu-arm-static");
     const build_test_serialization_sizes_step = b.step("build-test-serialization-sizes", "Build serialization size checks");
     const run_test_serialization_sizes_step = b.step("run-test-serialization-sizes", "Verify Serialized types have platform-independent sizes");
     const build_test_builtin_bake_reproducible_step = b.step("build-test-builtin-bake-reproducible", "Build the builtin compiler the bake reproducibility check runs");
@@ -3302,6 +3308,7 @@ pub fn build(b: *std.Build) void {
     const install_arm32_linked = b.addInstallArtifact(arm32_linked_exe, .{});
     build_check_tools_step.dependOn(&install_arm32_linked.step);
     const arm32_builtins_obj = addBuiltinsObject(b, roc_modules, "roc_builtins_extern_arm32musl", "src/builtins/extern_static_lib.zig", b.resolveTargetQuery(roc_target.RocTarget.arm32musl.llvmTargetQuery()), optimize, true, false);
+    build_check_tools_step.dependOn(&arm32_builtins_obj.step);
     const run_arm32_linked = b.addRunArtifact(arm32_linked_exe);
     run_arm32_linked.addArg(b.graph.zig_exe);
     run_arm32_linked.addFileArg(arm32_builtins_obj.getEmittedBin());
@@ -3503,6 +3510,12 @@ pub fn build(b: *std.Build) void {
     run_record_consumer_copies_check.addFileArg(fixture_roc);
     run_record_consumer_copies_check.setCwd(test_fixtures.cachedRoot(&.{}));
     run_check_record_consumer_copies_step.dependOn(&run_record_consumer_copies_check.step);
+
+    const run_arm32_programs_check = b.addSystemCommand(&.{ "bash", "ci/check_arm32_programs.sh" });
+    run_arm32_programs_check.addFileArg(fixture_roc);
+    run_arm32_programs_check.setCwd(test_fixtures.cachedRoot(&.{build_test_hosts_step}));
+    run_arm32_programs_check.step.dependOn(build_test_hosts_step);
+    run_check_arm32_programs_step.dependOn(&run_arm32_programs_check.step);
 
     // Glue ABI locks compile the generated bindings themselves. Zig is checked
     // for every native architecture/OS plus wasm, C is checked against the
@@ -3890,6 +3903,38 @@ pub fn build(b: *std.Build) void {
         run_cli_platforms_boxy.addPassthruArgs();
         run_cli_platforms_boxy.step.dependOn(build_test_hosts_step);
         run_test_cli_platforms_boxy_step.dependOn(&run_cli_platforms_boxy.step);
+
+        // The int, fx and fx-open platform tests cross-built for each arm32
+        // target, and not run. `run-check-arm32-programs` runs arm32musl
+        // programs under qemu; arm32linux ones need the target's dynamic
+        // loader.
+        for (
+            [_][]const u8{ "arm32musl", "arm32linux" },
+            [_]*Step{ run_test_cli_platforms_arm32musl_step, run_test_cli_platforms_arm32linux_step },
+        ) |arm32_target, step| {
+            const run_cli_platforms_arm32 = b.addRunArtifact(parallel_cli_runner_exe);
+            run_cli_platforms_arm32.addFileArg(fixture_roc);
+            run_cli_platforms_arm32.setCwd(test_fixtures.cachedRoot(&.{build_test_hosts_step}));
+            run_cli_platforms_arm32.addDirectoryArg2(test_fixtures.scratchDirectory(), .{ .prefix = "--scratch-root=", .make_absolute = true });
+            run_cli_platforms_arm32.addArgs(&.{ "--suite", "platforms", "--filter", "test/int/", "--filter", "test/fx/", "--filter", "test/fx-open/" });
+            run_cli_platforms_arm32.addArgs(&.{ b.fmt("--cross-target={s}", .{arm32_target}), "--cross-opt=dev" });
+            if (run_args.len != 0) run_cli_platforms_arm32.addArgs(run_args);
+            run_cli_platforms_arm32.addPassthruArgs();
+            run_cli_platforms_arm32.step.dependOn(build_test_hosts_step);
+            step.dependOn(&run_cli_platforms_arm32.step);
+        }
+
+        // The glue runtime cases with Zig, Rust and C hosts built for
+        // arm32musl and apps built with the dev backend, under qemu.
+        const run_cli_glue_arm32 = b.addRunArtifact(parallel_cli_runner_exe);
+        run_cli_glue_arm32.addFileArg(fixture_roc);
+        run_cli_glue_arm32.setCwd(test_fixtures.cachedRoot(&.{build_test_hosts_step}));
+        run_cli_glue_arm32.addDirectoryArg2(test_fixtures.scratchDirectory(), .{ .prefix = "--scratch-root=", .make_absolute = true });
+        run_cli_glue_arm32.addArgs(&.{ "--suite", "glue", "--glue-target", "arm32", "--filter", "glue runtime" });
+        if (run_args.len != 0) run_cli_glue_arm32.addArgs(run_args);
+        run_cli_glue_arm32.addPassthruArgs();
+        run_cli_glue_arm32.step.dependOn(build_test_hosts_step);
+        run_test_cli_glue_arm32_step.dependOn(&run_cli_glue_arm32.step);
     }
 
     // Add the compiled builtins module to roc exe and make it depend on the builtins being ready
@@ -4066,6 +4111,31 @@ pub fn build(b: *std.Build) void {
         run_test_eval_step,
         eval_run_args,
     );
+
+    // The eval corpus on a 32-bit host, where compile-time evaluation runs
+    // native arm32 code. Only a runner built for arm32 Linux runs under qemu,
+    // so these steps need a configuration that builds one (see
+    // `arm32_eval_jobs` in src/build/minici.zig). `run-test-eval-arm32-<k>`
+    // runs part k of the corpus (see src/build/arm32_eval.zig).
+    const runs_arm32_eval = target.result.cpu.arch == .arm and target.result.os.tag == .linux;
+    inline for (0..arm32_eval.parts + 1) |part| {
+        const step = if (part == 0)
+            run_test_eval_arm32_step
+        else
+            b.step(arm32_eval.part_steps[part - 1], std.fmt.comptimePrint("Run part {d} of {d} of the eval corpus under qemu-arm-static (see run-test-eval-arm32)", .{ part, arm32_eval.parts }));
+        if (!runs_arm32_eval) {
+            step.dependOn(&b.addFail("the arm32 eval steps run the eval runner built for arm32 Linux: configure the build with -Dtarget=arm-linux-musleabihf -Dcpu=generic+v7a+vfp3+neon").step);
+        } else if (!no_bin) {
+            const run_eval_arm32 = b.addSystemCommand(&.{ "qemu-arm-static", "-cpu", "cortex-a9" });
+            run_eval_arm32.setName("run eval-test-runner under qemu-arm-static");
+            run_eval_arm32.addArtifactArg(eval_test_exe);
+            if (part != 0) run_eval_arm32.addArgs(&.{ "--partition", std.fmt.comptimePrint("{d}/{d}", .{ part, arm32_eval.parts }) });
+            if (eval_run_args.len != 0) run_eval_arm32.addArgs(eval_run_args);
+            run_eval_arm32.addPassthruArgs();
+            run_eval_arm32.has_side_effects = true;
+            step.dependOn(&run_eval_arm32.step);
+        }
+    }
 
     // `run-test-eval` leaves LLVM evaluation out for speed. This focused run
     // keeps the exact-bit float contract gated on every pull request, so
@@ -5270,8 +5340,7 @@ pub fn build(b: *std.Build) void {
     // stubs, as unit tests built for arm32musl and run under
     // qemu-arm-static on the arm32 CPU floor. `QEMU_CPU` puts the child
     // processes that base's stack overflow and death tests start on that
-    // floor too. The step needs qemu, so it stays out of the check list; CI
-    // runs it in the arm32 lane.
+    // floor too. MiniCI runs the step in its `linux-arm32` shard.
     {
         const arm32_target = b.resolveTargetQuery(roc_target.RocTarget.arm32musl.llvmTargetQuery());
         const arm32_stack_overflow_test_helper = addStackOverflowTestHelper(b, roc_modules, arm32_target, optimize);
@@ -5304,6 +5373,7 @@ pub fn build(b: *std.Build) void {
         };
         for (arm32_tests) |arm32_test| {
             unit_test_runner.configure(arm32_test);
+            build_test_zig_step.dependOn(&arm32_test.step);
             const run = b.addSystemCommand(&.{ "qemu-arm-static", "-cpu", "cortex-a9" });
             run.setName(b.fmt("run test {s} under qemu-arm-static", .{arm32_test.name}));
             run.addArtifactArg(arm32_test);

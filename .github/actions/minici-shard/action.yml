@@ -12,6 +12,10 @@ inputs:
     description: 'Whether to install Valgrind and gdb (for run-check-str-eq-same-allocation and run-check-record-consumer-copies)'
     required: false
     default: 'false'
+  qemu:
+    description: 'Whether to install qemu-arm-static (for the arm32 jobs, which run arm32 executables under it)'
+    required: false
+    default: 'false'
 runs:
   using: 'composite'
   steps:
@@ -70,6 +74,18 @@ runs:
         sudo apt-get update && sudo apt-get install -y libc6-dbg valgrind gdb
         valgrind --version
         gdb --version
+
+    # Cortex-A9 is the arm32 CPU floor the arm32 jobs run on, so the step
+    # fails here if this qemu cannot emulate it.
+    - name: Install qemu (arm32)
+      if: inputs.qemu == 'true'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y qemu-user-static
+        # `-cpu help` exits with status 1 after it lists the CPUs.
+        cpus="$(qemu-arm-static -cpu help)" || test $? -eq 1
+        grep -E '^ *cortex-a9$' <<<"$cpus"
 
     # The embedded lld-link resolves /defaultlib via the LIB env and roc's
     # linker locates the Windows SDK/MSVC libpaths at runtime (needed by

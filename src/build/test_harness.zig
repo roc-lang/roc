@@ -461,6 +461,35 @@ pub const StandardArgs = struct {
     positional: []const []const u8 = &.{},
     /// Forked-child debugging aids; see `ChildDebugOptions`.
     child_debug: ChildDebugOptions = .{},
+    /// `--partition K/N`: run only the K-th of N interleaved parts of the
+    /// selected tests, so CI can split one corpus across machines.
+    partition: ?Partition = null,
+};
+
+/// One of `count` parts of a test list: the tests at positions `index`,
+/// `index + count`, `index + 2 * count`, ... Interleaving keeps the parts
+/// alike in size and cost when neighbouring tests are alike.
+pub const Partition = struct {
+    /// From 0.
+    index: usize,
+    count: usize,
+
+    /// Parses `K/N`, with K counted from 1 as the option spells it. Fails
+    /// with `std.fmt.parseInt`'s errors, which every runner already reports
+    /// as a bad option value: `Overflow` when K is past N.
+    pub fn parse(text: []const u8) std.fmt.ParseIntError!Partition {
+        const slash = std.mem.findScalar(u8, text, '/') orelse return error.InvalidCharacter;
+        const k = try std.fmt.parseInt(usize, text[0..slash], 10);
+        const n = try std.fmt.parseInt(usize, text[slash + 1 ..], 10);
+        if (k == 0) return error.InvalidCharacter;
+        if (k > n) return error.Overflow;
+        return .{ .index = k - 1, .count = n };
+    }
+
+    /// Whether the test at `position` of the selected list is in this part.
+    pub fn includes(self: Partition, position: usize) bool {
+        return position % self.count == self.index;
+    }
 };
 
 /// Opt-in aids for hunting bugs inside the forked test children. All of them
@@ -796,6 +825,10 @@ pub fn parseStandardArgsFromSlice(raw_args: []const []const u8, allocator: Alloc
             if (i < raw_args.len) args.child_debug.child_log_dir = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--freeze-on-crash")) {
             args.child_debug.freeze_on_crash = true;
+        } else if (std.mem.eql(u8, arg, "--partition")) {
+            i += 1;
+            if (i >= raw_args.len) return error.InvalidCharacter;
+            args.partition = try Partition.parse(raw_args[i]);
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             args.help_requested = true;
         } else if (!std.mem.startsWith(u8, arg, "--")) {
@@ -915,6 +948,34 @@ test "parseStandardArgsFromSlice parses the child debugging aids" {
 
     const none = try parseStandardArgsFromSlice(&.{"runner"}, arena.allocator());
     try std.testing.expectEqual(ChildDebugOptions{}, none.child_debug);
+}
+
+test "parseStandardArgsFromSlice parses --partition and rejects a malformed one" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const args = try parseStandardArgsFromSlice(&.{ "runner", "--partition", "2/3" }, arena.allocator());
+    try std.testing.expectEqual(Partition{ .index = 1, .count = 3 }, args.partition.?);
+    try std.testing.expect(!args.partition.?.includes(0));
+    try std.testing.expect(args.partition.?.includes(1));
+    try std.testing.expect(args.partition.?.includes(4));
+
+    for ([_][]const u8{ "0/3", "1", "a/3", "1/x" }) |bad| {
+        try std.testing.expectError(error.InvalidCharacter, parseStandardArgsFromSlice(&.{ "runner", "--partition", bad }, arena.allocator()));
+    }
+    try std.testing.expectError(error.Overflow, parseStandardArgsFromSlice(&.{ "runner", "--partition", "4/3" }, arena.allocator()));
+    try std.testing.expectError(error.InvalidCharacter, parseStandardArgsFromSlice(&.{ "runner", "--partition" }, arena.allocator()));
+}
+
+test "partitions split a list into disjoint parts that cover it" {
+    const count = 3;
+    for (0..10) |position| {
+        var owners: usize = 0;
+        for (0..count) |index| {
+            if ((Partition{ .index = index, .count = count }).includes(position)) owners += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), owners);
+    }
 }
 
 test "parseStandardArgsFromSlice parses --worker and --worker-backend without polluting positional" {

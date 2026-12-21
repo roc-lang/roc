@@ -30,7 +30,7 @@ name: CI Manager
 #   static-checks ────────────────────────────┐ (gates macOS + Windows)
 #   check-changes ─┬─> linux-extra-checks     │
 #                  ├─> fuzz-link-check        │
-#                  ├─> minici-build-linux ───>│ minici-linux   (5 shards)
+#                  ├─> minici-build-linux ───>│ minici-linux   (9 shards)
 #                  ├─> minici-build-macos <───┤ minici-macos   (4 shards)
 #                  └─> minici-build-windows <─┘ minici-windows (6 shards)
 #   everything above ─> finish (the only required check)
@@ -482,10 +482,12 @@ jobs:
   # `minici_shard`. The three OS shard jobs share one step list
   # (`&minici_shard_steps`), whose work is the `minici-shard` action that
   # ci_zig.yml's nightly hosts run too. Every check and test a shard runs is a MiniCI job,
-  # so MiniCI measures what each one compiled; the one per-shard extra is a
-  # matrix flag:
+  # so MiniCI measures what each one compiled; the per-shard extras are matrix
+  # flags:
   #   valgrind         - install Valgrind and gdb (for run-check-str-eq-same-allocation
   #                      and run-check-record-consumer-copies)
+  #   qemu             - install qemu-arm-static (for the arm32 jobs, which run
+  #                      arm32 executables under it on the arm32 CPU floor)
   minici-linux:
     needs: [check-changes, minici-build-linux]
     if: needs.check-changes.outputs.heavy == 'true'
@@ -498,14 +500,31 @@ jobs:
         include:
           - minici_shard: linux-core
             valgrind: true
+            qemu: false
           - minici_shard: linux-eval
             valgrind: false
+            qemu: false
           - minici_shard: linux-simd
             valgrind: false
+            qemu: false
           - minici_shard: linux-harness
             valgrind: false
+            qemu: false
+          - minici_shard: linux-arm32
+            valgrind: false
+            qemu: true
+          - minici_shard: linux-arm32-eval-1
+            valgrind: false
+            qemu: true
+          - minici_shard: linux-arm32-eval-2
+            valgrind: false
+            qemu: true
+          - minici_shard: linux-arm32-eval-3
+            valgrind: false
+            qemu: true
           - minici_shard: linux-strategy
             valgrind: false
+            qemu: false
     steps: &minici_shard_steps
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # ratchet:actions/checkout@v6.0.2
@@ -514,6 +533,7 @@ jobs:
         with:
           shard: ${{ matrix.minici_shard }}
           valgrind: ${{ matrix.valgrind }}
+          qemu: ${{ matrix.qemu }}
 
   minici-macos:
     needs: [check-changes, minici-build-macos]
@@ -527,12 +547,16 @@ jobs:
         include:
           - minici_shard: macos-core
             valgrind: false
+            qemu: false
           - minici_shard: macos-eval
             valgrind: false
+            qemu: false
           - minici_shard: macos-harness
             valgrind: false
+            qemu: false
           - minici_shard: macos-strategy
             valgrind: false
+            qemu: false
     steps: *minici_shard_steps
 
   # Unlike macOS, Windows runs every MiniCI job, the source and primary-host
@@ -549,16 +573,22 @@ jobs:
         include:
           - minici_shard: windows-core
             valgrind: false
+            qemu: false
           - minici_shard: windows-zig
             valgrind: false
+            qemu: false
           - minici_shard: windows-eval
             valgrind: false
+            qemu: false
           - minici_shard: windows-simd
             valgrind: false
+            qemu: false
           - minici_shard: windows-harness
             valgrind: false
+            qemu: false
           - minici_shard: windows-strategy
             valgrind: false
+            qemu: false
     steps: *minici_shard_steps
 
   # aarch64 Linux smoke test of the shipped binary shape. Deliberately a single

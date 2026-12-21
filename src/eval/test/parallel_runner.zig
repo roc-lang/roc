@@ -2175,6 +2175,7 @@ fn printHelp() void {
         \\  --filter <PATTERN>    Run only tests whose name or source contains PATTERN.
         \\  --test-filter        Alias for --filter; accepts a value or =value.
         \\  --threads <N>         Max concurrent child processes (default: number of CPU cores).
+        \\  --partition <K>/<N>   Run only the K-th of N interleaved parts of the selected tests.
         \\  --verbose             Print PASS and SKIP results (default: only FAIL/CRASH).
         \\  --timeout <MS>        Hang timeout in ms for parse/interp/dev/wasm.
         \\                        Default: 240000.
@@ -2671,6 +2672,15 @@ pub fn main(init: std.process.Init) RunnerError!void {
             if (tc.opt_in or tc.isIgnored()) continue;
             try filtered_buf.append(gpa, tc);
         }
+    }
+    if (cli.partition) |partition| {
+        var kept: usize = 0;
+        for (filtered_buf.items, 0..) |tc, position| {
+            if (!partition.includes(position)) continue;
+            filtered_buf.items[kept] = tc;
+            kept += 1;
+        }
+        filtered_buf.shrinkRetainingCapacity(kept);
     }
     trace_worker.stamp("filter pass");
 

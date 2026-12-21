@@ -6,6 +6,7 @@ const build_options = @import("build_options");
 const target = @import("roc_target");
 const modules = @import("modules.zig");
 const zig_test_suites = @import("zig_test_suites.zig");
+const arm32_eval = @import("arm32_eval.zig");
 
 const out_dir = "zig-out/minici";
 const raw_dir = out_dir ++ "/raw";
@@ -80,6 +81,10 @@ pub const Job = struct {
     /// compiles its own outputs: the canary measures it without restricting
     /// it (see `CommandResult.own_configuration`).
     build_args: []const []const u8 = &.{},
+    /// A `-jN` cap for a job whose own compile (see `build_args`) needs most
+    /// of a CI runner's memory. Null runs the job at the run phases' usual
+    /// width (see `runPhaseJobs`).
+    build_jobs: ?usize = null,
 };
 
 /// A group of CI jobs that together run each MiniCI job exactly once per host
@@ -161,7 +166,9 @@ pub const Shard = struct {
 /// strategy differential runs every eval program under two lowering strategies
 /// and two backends, which alone takes most of a 120-minute job on the slowest
 /// host, so it is the last job in `jobs` and each host runs it as a shard of
-/// its own. The
+/// its own. The arm32 jobs run on Linux x86_64 only (see `arm32_jobs`): one
+/// shard for those that build arm32 code and run it under qemu, and one for
+/// each part of the eval corpus run there. The
 /// "MiniCI shards cover" test proves that, for each host, the shards run every
 /// job of the host's `coverage` lane exactly once. The nightly hosts split the
 /// secondary lane like macOS, and each of their shards takes at most about
@@ -171,7 +178,11 @@ pub const shards = [_]Shard{
     .{ .name = "linux-core", .host = .linux, .lane = .primary, .selection = .{ .before = "run-test-eval" } },
     .{ .name = "linux-eval", .host = .linux, .lane = .primary, .selection = .{ .from = "run-test-eval", .to = "run-test-eval" } },
     .{ .name = "linux-simd", .host = .linux, .lane = .primary, .selection = .{ .from = "run-test-simd-differential", .to = "run-test-eval-host-effects" } },
-    .{ .name = "linux-harness", .host = .linux, .lane = .primary, .selection = .{ .after = "run-test-eval-host-effects", .before = strategy_differential_job } },
+    .{ .name = "linux-harness", .host = .linux, .lane = .primary, .selection = .{ .after = "run-test-eval-host-effects", .before = first_arm32_job } },
+    .{ .name = "linux-arm32", .host = .linux, .lane = .primary, .selection = .{ .from = first_arm32_job, .before = arm32_eval.part_steps[0] } },
+    .{ .name = "linux-arm32-eval-1", .host = .linux, .lane = .primary, .selection = .{ .from = arm32_eval.part_steps[0], .to = arm32_eval.part_steps[0] } },
+    .{ .name = "linux-arm32-eval-2", .host = .linux, .lane = .primary, .selection = .{ .from = arm32_eval.part_steps[1], .to = arm32_eval.part_steps[1] } },
+    .{ .name = "linux-arm32-eval-3", .host = .linux, .lane = .primary, .selection = .{ .from = arm32_eval.part_steps[2], .to = last_arm32_job } },
     .{ .name = "linux-strategy", .host = .linux, .lane = .primary, .selection = .{ .from = strategy_differential_job } },
     .{ .name = "macos-core", .host = .macos, .lane = .secondary, .selection = .{ .before = "run-test-eval" } },
     .{ .name = "macos-eval", .host = .macos, .lane = .secondary, .selection = .{ .from = "run-test-eval", .to = "run-test-eval" } },
@@ -287,6 +298,58 @@ const strategy_differential_job = "run-test-strategy-differential";
 
 /// The only host the Linux x86-64 codegen checks run on.
 const host_is_linux_x86_64 = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
+
+/// Why this host skips the arm32 jobs. Most run arm32 executables under
+/// qemu-arm-static, which emulates Linux only on a Linux host. The nightly
+/// cross-compilation workflow builds arm32 programs on the other hosts.
+const arm32_skip_reason: ?[]const u8 = if (builtin.os.tag == .linux) null else "the arm32 jobs need a Linux host (they run arm32 executables under qemu-arm-static)\n";
+const arm32_fast_skip_reason = "skipped by --minici-fast (arm32 cross-target jobs)\n";
+
+/// The first and last arm32 jobs, which the `linux-arm32-*` shards split
+/// between them (see `shards`).
+const first_arm32_job = "run-check-arm32-linked";
+const last_arm32_job = arm32_eval.part_steps[arm32_eval.parts - 1];
+
+/// The jobs that build arm32 executables and run them under qemu-arm-static
+/// on the arm32 CPU floor (Cortex-A9: ARMv7-A with VFPv3-D32 and NEON and no
+/// integer divide, so an instruction above the floor raises SIGILL). Their
+/// result does not depend on the host that built them, so they run on Linux
+/// x86_64 only, in shards of their own.
+const arm32_jobs = [_]Job{
+    .{ .name = first_arm32_job, .placement = .primary_host, .skip_reason = arm32_skip_reason, .fast_skip_reason = arm32_fast_skip_reason },
+    .{ .name = "run-check-arm32-linked-kept", .placement = .primary_host, .skip_reason = arm32_skip_reason, .fast_skip_reason = arm32_fast_skip_reason },
+    .{ .name = "run-test-arm32-unit", .placement = .primary_host, .skip_reason = arm32_skip_reason, .fast_skip_reason = arm32_fast_skip_reason },
+    // These two build without running (see build.zig).
+    .{ .name = "run-test-cli-platforms-arm32musl", .kind = .harness, .placement = .primary_host, .skip_reason = arm32_skip_reason, .fast_skip_reason = arm32_fast_skip_reason },
+    .{ .name = "run-test-cli-platforms-arm32linux", .kind = .harness, .placement = .primary_host, .skip_reason = arm32_skip_reason, .fast_skip_reason = arm32_fast_skip_reason },
+    .{ .name = "run-test-cli-glue-arm32", .kind = .harness, .placement = .primary_host, .skip_reason = arm32_skip_reason, .fast_skip_reason = arm32_fast_skip_reason },
+    // Its int app's reference output comes from the x64musl build run natively.
+    .{
+        .name = "run-check-arm32-programs",
+        .placement = .primary_host,
+        .skip_reason = if (host_is_linux_x86_64) null else "needs a Linux x86-64 host (see ci/check_arm32_programs.sh)\n",
+        .fast_skip_reason = arm32_fast_skip_reason,
+    },
+} ++ arm32_eval_jobs;
+
+/// One job per part of the eval corpus run under qemu (see
+/// src/build/arm32_eval.zig). Each builds its own runner for arm32 Linux,
+/// optimized so the corpus finishes in time under emulation. Compiling it
+/// peaks at about 21 GB, which a 16 GB CI runner finishes only with the swap
+/// file the shard action adds, so little else may compile beside it.
+const arm32_eval_jobs = arm32_eval_jobs: {
+    var list: [arm32_eval.parts]Job = undefined;
+    for (&list, arm32_eval.part_steps) |*job, step| job.* = .{
+        .name = step,
+        .kind = .harness,
+        .placement = .primary_host,
+        .build_args = &.{ "-Dtarget=arm-linux-musleabihf", "-Dcpu=generic+v7a+vfp3+neon", "-Doptimize=ReleaseSafe" },
+        .build_jobs = 2,
+        .skip_reason = arm32_skip_reason,
+        .fast_skip_reason = arm32_fast_skip_reason,
+    };
+    break :arm32_eval_jobs list;
+};
 
 const jobs = [_]Job{
     // `build.zig` keeps build work behind `build-ci`, and MiniCI checks it: a
@@ -413,6 +476,7 @@ const jobs = [_]Job{
     .{ .name = "run-test-dylib" },
     .{ .name = "run-test-archive", .fast_skip_reason = "skipped by --minici-fast (builds wasm32 archives)\n" },
     .{ .name = "run-coverage-parser", .fast_skip_reason = "skipped by --minici-fast (kcov coverage check)\n" },
+} ++ arm32_jobs ++ [_]Job{
     // Last, so that the `*-strategy` shards select it alone (see `shards`).
     .{ .name = strategy_differential_job, .kind = .harness, .fast_skip_reason = "skipped by --minici-fast (full cross-strategy differential)\n" },
 };
@@ -2851,7 +2915,7 @@ pub fn main(init: std.process.Init) !void {
         else
             null;
         const job_build_args = try std.mem.concat(allocator, []const u8, &.{ build_args, job.build_args });
-        const argv = try buildCommand(allocator, zig_exe, job_build_args, parsed_args.fast, job.name, runPhaseJobs(init.environ_map), stats_path, job.args);
+        const argv = try buildCommand(allocator, zig_exe, job_build_args, parsed_args.fast, job.name, job.build_jobs orelse runPhaseJobs(init.environ_map), stats_path, job.args);
         const progress = Progress{ .current = job_index + 2, .total = total_phases };
         printRunStart(progress, job.name);
         const skip_reason = try jobSkipReason(allocator, job_index, selected_jobs, lane, parsed_args.fast);
@@ -4217,7 +4281,8 @@ test "appendCacheReuseSummary keeps a job's own configuration out of the reuse t
 test "only a job with build options of its own is exempt from the cache-reuse canary" {
     // Every job listed here compiles a configuration `build-ci` does not build.
     // Adding one is a decision to compile in a shard, so it is made here.
-    const exempt = [_][]const u8{ "run-check-machine-code-shim-archive", "run-test-builtin-unit" };
+    // The arm32 eval parts need a runner for another target.
+    const exempt = [_][]const u8{ "run-check-machine-code-shim-archive", "run-test-builtin-unit" } ++ arm32_eval.part_steps;
     var with_build_args: usize = 0;
     for (jobs) |job| {
         if (job.build_args.len == 0) continue;

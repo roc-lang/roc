@@ -24,6 +24,12 @@ jobs:
             arm64musl, # Linux ARM64 musl (static linking)
             arm32musl, # Linux ARM32 musl (static linking), dev backend only
           ]
+        # Pull-request CI builds and runs arm32 code from a Linux x86_64 host
+        # (the arm32 shards in src/build/minici.zig), so this lane covers the
+        # other hosts.
+        exclude:
+          - host: ubuntu-24.04
+            target: arm32musl
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -93,8 +99,6 @@ jobs:
           echo "Cross-compiling int platform from ${{ matrix.host }} to ${{ matrix.target }}"
           zig-out\bin\roc.exe build --target=${{ matrix.target }} ${{ matrix.target == 'arm32musl' && '--opt=dev' || '' }} --output=int_app_${{ matrix.target }}_${{ matrix.host }} test/int/app.roc
 
-      # Uploaded before the arm32-only checks below, so a failing check
-      # cannot keep this host's int app from the on-target test.
       - name: Upload cross-compiled int app executables
         uses: actions/upload-artifact@v7.0.1 # ratchet:actions/upload-artifact@v7.0.1
         with:
@@ -102,142 +106,6 @@ jobs:
           path: |
             int_app_${{ matrix.target }}_*
           retention-days: 1
-
-      # arm32linux executables need the target's dynamic loader
-      # (/lib/ld-linux-armhf.so.3) to run, so this lane only builds them.
-      - name: Cross-compile int, fx and fx-open platform test apps for arm32linux (glibc)
-        if: matrix.target == 'arm32musl' && runner.os == 'Linux'
-        run: zig build run-test-cli -- --suite platforms --filter test/int/ --filter test/fx/ --filter test/fx-open/ --cross-target=arm32linux --cross-opt=dev
-
-      - name: Install qemu (arm32)
-        if: matrix.target == 'arm32musl' && runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-user-static
-          qemu-arm-static -cpu help | grep -E '^ *cortex-a9$'
-
-      # Small Roc programs compiled for arm32musl, linked with a C host and
-      # run under qemu on the CPU floor (ci/arm32_linked_tests.zig).
-      - name: Run the arm32 linked tests
-        if: matrix.target == 'arm32musl' && runner.os == 'Linux'
-        run: zig build run-check-arm32-linked
-
-      # The same executables kept for arm32 hardware, run by their run.sh
-      # under qemu, so the script and its manifest are checked too.
-      - name: Run the kept arm32 linked tests
-        if: matrix.target == 'arm32musl' && runner.os == 'Linux'
-        run: zig build run-check-arm32-linked-kept
-
-      # The sljmp, base, fast_mem, relocatable loader and machine-code shim
-      # unit tests, built for arm32musl and run under qemu on the CPU floor.
-      - name: Run the arm32 unit tests
-        if: matrix.target == 'arm32musl' && runner.os == 'Linux'
-        run: zig build run-test-arm32-unit
-
-      # `roc build` below reads the fx platform's hosts from the checkout.
-      - name: Publish fx platform hosts into the checkout (arm32)
-        if: matrix.target == 'arm32musl' && runner.os == 'Linux'
-        uses: ./.github/actions/flaky-retry
-        with:
-          command: zig build update-test-fixtures -Dplatform=fx
-          retry_count: 3
-
-      # Generated Zig, Rust and C glue, each with a host built for arm32musl
-      # and an app built with the dev backend, run under qemu on the CPU
-      # floor. The Rust hosts need the 32-bit Arm target (setup-rust).
-      - name: Set up Rust (arm32)
-        if: matrix.target == 'arm32musl' && runner.os == 'Linux'
-        uses: ./.github/actions/setup-rust
-
-      - name: Run the glue runtime tests on arm32
-        if: matrix.target == 'arm32musl' && runner.os == 'Linux'
-        run: zig build run-test-cli -- --suite glue --glue-target arm32 --filter "glue runtime"
-
-      # The self-checking SIMD corpus, built with the dev backend and run
-      # under qemu on the CPU floor. It prints its PASS line only when every
-      # SIMD operation matches its scalar reference.
-      - name: Run the SIMD corpus on arm32
-        if: matrix.target == 'arm32musl' && runner.os == 'Linux'
-        shell: bash
-        run: |
-          ./zig-out/bin/roc build --opt=dev --target=arm32musl --output=simd-differential-arm32 test/simd/differential.roc
-          echo | qemu-arm-static -cpu cortex-a9 ./simd-differential-arm32 | grep -Fx "PASS simd differential"
-
-      # Every arm32 frame is 16-aligned: the host reports whether the result
-      # slot of a 16-aligned record is, at several call depths.
-      - name: Run the stack alignment test on arm32
-        if: matrix.target == 'arm32musl' && runner.os == 'Linux'
-        run: |
-          ./zig-out/bin/roc build --opt=dev --target=arm32musl --output=stack-alignment-arm32 test/fx/stack_alignment.roc
-          qemu-arm-static -cpu cortex-a9 ./stack-alignment-arm32 > stack-alignment.txt
-          printf '%s\n' "1.0 True" "2.0 True." "3.0 True.." "4.0 True..." "5.0 True 1!" "6.0 True 2!!" > stack-alignment-expected.txt
-          diff stack-alignment-expected.txt stack-alignment.txt
-
-      # Host.get_greeting!'s argument is a struct holding a struct, which
-      # the fx host receives through C on arm32.
-      - name: Run the hosted greeting on arm32
-        if: matrix.target == 'arm32musl' && runner.os == 'Linux'
-        shell: bash
-        run: |
-          ./zig-out/bin/roc build --opt=dev --target=arm32musl --output=greeting-arm32 test/fx/hosted_effect_opaque_with_data.roc
-          qemu-arm-static -cpu cortex-a9 ./greeting-arm32 | grep -Fx "Hello, World!"
-
-      # Files without a platform header, built against the default platform
-      # and run under qemu on the CPU floor: its startup code passes the
-      # arguments, and its compiler-rt carrier links the float routines.
-      - name: Run default platform apps on arm32
-        if: matrix.target == 'arm32musl' && runner.os == 'Linux'
-        shell: bash
-        run: |
-          ./zig-out/bin/roc build --opt=dev --target=arm32musl --output=default-args-arm32 test/echo/issue_10492_build_args.roc
-          qemu-arm-static -cpu cortex-a9 ./default-args-arm32 aaa bbb ccc | grep -Fx "[aaa][bbb][ccc]"
-          ./zig-out/bin/roc build --opt=dev --target=arm32musl --output=default-float-arm32 test/echo/runtime_float_libcalls.roc
-          qemu-arm-static -cpu cortex-a9 ./default-float-arm32 | grep -Fx "rem: 1.5 1.5 -1.5, div_trunc: 3 3, floor: Ok(7) Ok(7), ceiling: Ok(8) Ok(8)"
-
-  # The eval corpus on a 32-bit host: the eval test runner built for
-  # arm32musl and run under qemu on the arm32 CPU floor. A compiler on a
-  # 32-bit host runs its compile-time code at its own pointer width, which no
-  # 64-bit host does: the dev backend's native arm32 code, linked
-  # in-process, and the interpreter.
-  arm32-eval-corpus:
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
-
-      # The optimized runner's compile peaks near the runner's RAM; the swap
-      # file and two build jobs keep the compile from exhausting the RAM.
-      - name: Enlarge swap
-        uses: ./.github/actions/enlarge-linux-swap
-
-      - uses: xyzzylabs/setup-zig@09d85d9dbb73308882e7a26e61a8f706eed40df1 # ratchet:xyzzylabs/setup-zig@v1.0.2
-        with:
-          version: 0.17.1
-          use-cache: false
-
-      - name: Cache Zig dependency packages
-        uses: actions/cache@v6.1.0 # ratchet:actions/cache@v6.1.0
-        with:
-          # See ci_zig.yml.
-          path: ${{ env.ZIG_GLOBAL_CACHE_DIR }}/p
-          key: zig-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}
-          restore-keys: |
-            zig-deps-${{ runner.os }}-${{ runner.arch }}-
-
-      - name: Install qemu (arm32)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-user-static
-          qemu-arm-static -cpu help | grep -E '^ *cortex-a9$'
-
-      - name: Build the eval test runner for arm32musl
-        uses: ./.github/actions/flaky-retry
-        with:
-          command: zig build build-test-eval-runner -j2 -Dtarget=arm-linux-musleabihf -Dcpu=generic+v7a+vfp3+neon -Doptimize=ReleaseSafe --prefix eval-runner-arm32
-          retry_count: 3
-
-      - name: Run the eval corpus under qemu
-        run: qemu-arm-static -cpu cortex-a9 eval-runner-arm32/bin/eval-test-runner
 
   # Test cross-compiled int platform executables on actual target platforms
   test-int-on-target:
@@ -275,7 +143,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-user-static
-          qemu-arm-static -cpu help | grep -E '^ *cortex-a9$'
+          # `-cpu help` exits with status 1 after it lists the CPUs.
+          cpus="$(qemu-arm-static -cpu help)" || test $? -eq 1
+          grep -E '^ *cortex-a9$' <<<"$cpus"
 
       - name: Download all cross-compiled artifacts
         uses: actions/download-artifact@v8.0.1

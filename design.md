@@ -35103,14 +35103,19 @@ out, but qemu's Cortex-A9 has it.
   C++ host whose `roc_crashed` throws an exception. Its `main` must catch it
   with its own registers unchanged, which tests the unwind tables.
 - `zig build run-test-arm32-unit` runs the sljmp, base, fast_mem,
-  relocatable loader and machine-code shim unit tests, built for `arm32musl`, under qemu.
+  relocatable loader and machine-code shim unit tests, built for `arm32musl`,
+  under qemu.
 - The eval test runner, built for `arm32musl` and run under qemu, runs the
   eval corpus on a 4-byte-word host, where compile-time evaluation runs native
-  arm32 code.
+  arm32 code. `zig build run-test-eval-arm32 -Doptimize=ReleaseSafe
+  -Dtarget=arm-linux-musleabihf -Dcpu=generic+v7a+vfp3+neon` runs it. CI
+  splits it: `run-test-eval-arm32-<k>` runs part k of the `parts` that
+  `src/build/arm32_eval.zig` declares, through the runner's `--partition k/n`.
 - The int platform's test app, built with `roc build --target=arm32musl
   --opt=dev` on each host, runs under qemu and must print what the x64musl app
   prints. Its `arm32linux` build, like those of the fx and fx-open apps, is
-  built only, since running it needs the target's dynamic loader.
+  built only, since running it needs the target's dynamic loader (`zig build
+  run-test-cli-platforms-arm32linux`).
 - The SIMD corpus (`test/simd/differential.roc`), built for `arm32musl` with
   the dev backend, runs under qemu and checks every SIMD operation against its
   scalar reference.
@@ -35126,14 +35131,21 @@ out, but qemu's Cortex-A9 has it.
 - The CLI tests build a program with about 37 MB of code for `arm32musl`, more
   than a call reaches, and run it on an arm32 host or, where it is installed,
   under `qemu-arm-static`.
-- `zig build run-test-cli -- --suite glue --glue-target arm32` runs the five
-  glue platforms' Zig, Rust and C hosts, built for `arm32musl`, under qemu.
+- `zig build run-check-arm32-programs` (`ci/check_arm32_programs.sh`) builds
+  the int app, the SIMD corpus, the stack alignment test, the C ABI call-shape
+  test (`test/fx/abi_call_shapes.roc`), the fx greeting and the two headerless
+  files for `arm32musl`, and runs them under qemu.
+- `zig build run-test-cli-glue-arm32` runs the five glue platforms' Zig, Rust
+  and C hosts, built for `arm32musl`, under qemu.
 - `zig build run-test-cli -- --cross-target=arm32musl --cross-opt=dev` builds
   the CLI platform tests for arm32 locally.
 
-MiniCI runs the encoding-oracle check and link smoke on every pull request.
-`ci_cross_compile.yml` runs the rest in its `arm32musl` lanes, nightly through
-`nightly_gate.yml`.
+MiniCI runs every check above on every pull request. The encoding-oracle check
+and link smoke are source checks. The rest need qemu-arm-static, so they run
+on Linux x86_64 only, in the `linux-arm32` shard and one `linux-arm32-eval-<k>`
+shard per eval part. Other hosts skip them. `ci_cross_compile.yml` builds the
+int and fx apps for `arm32musl` from the macOS and Windows hosts each night
+through `nightly_gate.yml`, and runs those int apps under qemu.
 
 ### arm32 Limits
 
