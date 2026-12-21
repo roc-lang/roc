@@ -4304,9 +4304,9 @@ fn withdrawUnlentReturns(solver: *Solver, binding: *const BindingResult) SolveEr
 /// borrow, one retain of it) moves into the operation, so a consuming slice
 /// releases an emptied list, shrinks a unique list in place and releases the
 /// items it drops at once, an aggregate owns its operand's unit, and the
-/// lender is released at its own last use. Items borrowed from a
-/// list are demanded when they are held across a statement that takes the
-/// list's unit (`demandItemsHeldAcrossMove`). A demand removes the borrow's readers from
+/// lender is released at its own last use. Items borrowed from a list are
+/// demanded when they are held across a statement that takes the list's unit
+/// (`demandItemsHeldAcrossMove`). A demand removes the borrow's readers from
 /// its lender's place, which can leave another borrow of that place
 /// outliving the rest of it in turn, so the demands are settled to a
 /// fixpoint.
@@ -4315,6 +4315,9 @@ fn demandDeadLenderBorrows(solver: *Solver, updates: *BindingUpdates, binding: *
     const allocator = solver.allocator;
     var demanded = std.ArrayList(u32).empty;
     defer demanded.deinit(allocator);
+    // The lists whose item reads this round has settled.
+    var item_lenders = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, binding.leader.len);
+    defer item_lenders.deinit(allocator);
     while (true) {
         var places = try EdgeRows.build(allocator, binding.leader.len, binding.leader);
         defer places.deinit(allocator);
@@ -4322,8 +4325,7 @@ fn demandDeadLenderBorrows(solver: *Solver, updates: *BindingUpdates, binding: *
         defer if (order) |*active| active.deinit();
         var order_proc: u32 = 0;
         demanded.clearRetainingCapacity();
-        var item_lenders = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, binding.leader.len);
-        defer item_lenders.deinit(allocator);
+        item_lenders.unsetAll();
         for (solver.lender_borrows.items) |slice| {
             const target = solver.domain.indexOf(slice.flow.target) orelse continue;
             if (solver.demand[target] or !binding.borrowed.isSet(target)) continue;
