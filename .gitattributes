@@ -4,3 +4,6 @@
 
 # Mark snapshot files as generated to collapse them by default in GitHub
 src/snapshots/* linguist-generated=true
+
+# Preserve the published platform and package archives byte for byte.
+/test/builtin-oracles/vendor/*.tar.zst binary
