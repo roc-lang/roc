@@ -2647,7 +2647,11 @@ pub fn collectRedundantReturns(store: *const NodeStore, tokens: *const Tokenized
                 }
                 switch (store.getStatement(last)) {
                     .expr => |expr| try pending.append(store.gpa, .{ .expr = expr.expr }),
-                    .@"return" => |ret| try pending.append(
+                    // Without its `return`, a var update call written as a
+                    // block's last statement is a statement, which stores the
+                    // method's whole result in the var instead of returning
+                    // part of it, so that `return` is not redundant.
+                    .@"return" => |ret| if (!store.isVarUpdateCallWithTry(tokens, ret.expr)) try pending.append(
                         store.gpa,
                         tailReturn(&returns, tokens, @backingInt(last), ret.region.start, null, ret.expr),
                     ),
@@ -2739,6 +2743,23 @@ const TailPosition = struct {
 /// Records the return `node` in a tail position as redundant unless deleting
 /// its `keyword` would join its operand to a multiline string, and returns
 /// the operand's tail position.
+/// Whether `expr` is a var update call, optionally followed by `?` or
+/// `? handler`: the syntax that is a var update statement when it is a whole
+/// statement (design.md "Var Update Calls").
+pub fn isVarUpdateCallWithTry(store: *const NodeStore, tokens: *const TokenizedBuffer, expr: AST.Expr.Idx) bool {
+    const tags = store.nodes.field(.tag);
+    const tag = tags[@backingInt(expr)];
+    if (tag == .var_update_call) return true;
+    if (tag == .suffix_single_question) {
+        return tags[@backingInt(store.getExpr(expr).suffix_single_question.expr)] == .var_update_call;
+    }
+    if (tag == .bin_op) {
+        const bin_op = store.getExpr(expr).bin_op;
+        return tokens.tokenTag(bin_op.operator) == .OpQuestion and tags[@backingInt(bin_op.left)] == .var_update_call;
+    }
+    return false;
+}
+
 fn tailReturn(
     returns: *std.DynamicBitSetUnmanaged,
     tokens: *const TokenizedBuffer,

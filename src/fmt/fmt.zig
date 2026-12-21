@@ -2606,6 +2606,9 @@ const Formatter = struct {
                         .compact;
                     if (multiline) try fmt.formatPostfixBoundary(vu.operator(), layout, if (target.ends_with_multiline_string_line) .normal else format_behavior);
                     try fmt.pushAll("->");
+                    if (multiline and try fmt.flushCommentsAfter(vu.operator())) {
+                        try fmt.pushIndent();
+                    }
                     try fmt.pushTokenText(vu.method_token);
                     // Only the argument list decides whether the call's
                     // arguments are written on separate lines.
@@ -10970,4 +10973,47 @@ test "a declaration whose `=` starts the next line keeps the space after `=`" {
         "f = || {\n\ta # c1\n\t\t= # c2\n\t\t\t1\n\ta\n}\n",
         .{},
     );
+}
+
+test "var update calls format as written" {
+    try expectFormatsPreservingAst(
+        "f = |c| {\n\tvar $c = c\n\t$c->bump(1)\n\tn = $c->next()?\n\t$c->check() ? |_| Bad\n\tn\n}\n",
+        "f = |c| {\n\tvar $c = c\n\t$c->bump(1)\n\tn = $c->next()?\n\t$c->check() ? |_| Bad\n\tn\n}\n",
+        .{},
+    );
+}
+
+test "a comment between a var update call's arrow and its method is kept" {
+    const result = try moduleFmtsStable(std.testing.allocator,
+        \\f = |c| {
+        \\    var $c = c
+        \\    $c->
+        \\        # keep me
+        \\        bump(1)
+        \\    $c
+        \\}
+    , false);
+    defer std.testing.allocator.free(result);
+    try std.testing.expect(std.mem.indexOf(u8, result, "# keep me") != null);
+}
+
+test "a var update call's value keeps the parentheses and return that make it a value" {
+    // Without its parentheses or `return`, a block's last line written as a
+    // var update call is a statement instead of a value.
+    try expectFormatsPreservingAst(
+        "f = |c| {\n\tvar $c = c\n\t($c->next())\n}\n",
+        "f = |c| {\n\tvar $c = c\n\t($c->next())\n}\n",
+        .{},
+    );
+    try expectFormatsPreservingAst(
+        "f = |c| {\n\tvar $c = c\n\treturn $c->next()\n}\n",
+        "f = |c| {\n\tvar $c = c\n\treturn $c->next()\n}\n",
+        .{},
+    );
+    try expectFormatsPreservingAst(
+        "f = |c| {\n\tvar $c = c\n\treturn $c->next()?\n}\n",
+        "f = |c| {\n\tvar $c = c\n\treturn $c->next()?\n}\n",
+        .{},
+    );
+    try expectFormatsPreservingAst("x = ($c->next())?\n", "x = ($c->next())?\n", .{});
 }

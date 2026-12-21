@@ -248,14 +248,23 @@ fn skipPostfixChain(self: *Parser) void {
 }
 
 /// Steps past a parenthesized group, starting at its `(`, through its
-/// matching `)` or to the end of the file.
+/// matching `)`. An unclosed group ends before the first closing bracket that
+/// closes something opened before the group, or at the end of the file, so
+/// recovery never reaches past the construct that encloses the group.
 fn skipBalancedRound(self: *Parser) void {
     var depth: usize = 0;
     while (true) {
         const tok = self.peek();
         if (tok == .EndOfFile) return;
-        if (tok == .OpenRound or tok == .NoSpaceOpenRound) depth += 1;
-        if (tok == .CloseRound) depth -= 1;
+        const opens = tok == .OpenRound or tok == .NoSpaceOpenRound or tok == .OpenSquare or
+            tok == .OpenCurly or tok == .OpenStringInterpolation;
+        const closes = tok == .CloseRound or tok == .CloseSquare or tok == .CloseCurly or
+            tok == .CloseStringInterpolation;
+        if (opens) depth += 1;
+        if (closes) {
+            if (depth == 1 and tok != .CloseRound) return;
+            depth -= 1;
+        }
         self.advance();
         if (depth == 0) return;
     }

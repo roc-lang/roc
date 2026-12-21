@@ -11778,6 +11778,80 @@ const VarUpdateStatementSink = union(enum) {
     loop_body: usize,
 };
 
+/// How a rejected var update call is left in CIR.
+const VarUpdateRejection = union(enum) {
+    /// The call becomes this malformed node.
+    malformed: Diagnostic,
+    /// A write the var rules reject, written as a statement: it leaves the
+    /// statement a rejected `$x = ...` leaves.
+    write_statement: struct {
+        pattern_idx: Pattern.Idx,
+        rejection: VarWriteRejection,
+    },
+};
+
+/// The children a rejected var update call canonicalizes only for their
+/// lookups and diagnostics: its arguments, its `?` handler, and, unless it is
+/// canonicalized on its own, its target. Their results and free variables are
+/// dropped.
+const VarUpdateDiscardedChildren = struct {
+    count: u32,
+    free_vars_start: u32,
+};
+
+/// Schedules the children of a var update call whose call is rejected, so
+/// their names count as used and their own errors are reported. Pushed after
+/// the work that discards them.
+fn scheduleVarUpdateDiscardedChildren(
+    self: *Self,
+    stacks: *ExprKernelWork,
+    frame_allocator: std.mem.Allocator,
+    syntax: VarUpdateCallSyntax,
+    with_target: bool,
+) std.mem.Allocator.Error!void {
+    if (with_target) try stacks.push(.parse, frame_allocator, .{ .idx = syntax.call.target, .target = .scratch });
+    switch (syntax.try_) {
+        .none, .suffix => {},
+        .handler => |bin_op| try stacks.push(.parse, frame_allocator, .{ .idx = bin_op.right, .target = .scratch }),
+    }
+    const args = self.parse_ir.store.exprSlice(syntax.call.args);
+    var i = args.len;
+    while (i > 0) {
+        i -= 1;
+        try stacks.push(.parse, frame_allocator, .{ .idx = args[i], .target = .scratch });
+    }
+}
+
+fn varUpdateDiscardedChildren(self: *const Self, syntax: VarUpdateCallSyntax, with_target: bool) VarUpdateDiscardedChildren {
+    const handler_count: u32 = switch (syntax.try_) {
+        .none, .suffix => 0,
+        .handler => 1,
+    };
+    return .{
+        .count = @as(u32, @intCast(syntax.call.args.span.len)) + handler_count + @intFromBool(with_target),
+        .free_vars_start = self.scratch_free_vars.top(),
+    };
+}
+
+/// Schedules a rejected var update call: its discarded children, then the
+/// rejection left in its place.
+fn scheduleVarUpdateRejected(
+    self: *Self,
+    stacks: *ExprKernelWork,
+    frame_allocator: std.mem.Allocator,
+    syntax: VarUpdateCallSyntax,
+    rejection: VarUpdateRejection,
+    sink: ?VarUpdateStatementSink,
+) std.mem.Allocator.Error!void {
+    try stacks.push(.finish_var_update_rejected, frame_allocator, .{
+        .rejection = rejection,
+        .sink = sink,
+        .region = syntax.region,
+        .discarded = self.varUpdateDiscardedChildren(syntax, true),
+    });
+    try self.scheduleVarUpdateDiscardedChildren(stacks, frame_allocator, syntax, true);
+}
+
 /// Schedules a var update call used as an expression:
 /// `{ (#var_update_N, $x) = $x.f(args); #var_update_N }`. Its result is one
 /// child expression.
@@ -11786,7 +11860,7 @@ fn scheduleVarUpdateCallExpr(
     stacks: *ExprKernelWork,
     frame_allocator: std.mem.Allocator,
     syntax: VarUpdateCallSyntax,
-) std.mem.Allocator.Error!?CanonicalizedExpr {
+) std.mem.Allocator.Error!void {
     switch (try self.resolveVarUpdateTarget(syntax.call.target)) {
         .write => |pattern_idx| {
             try stacks.push(.finish_var_update_call_expr, frame_allocator, .{
@@ -11794,16 +11868,12 @@ fn scheduleVarUpdateCallExpr(
                 .region = syntax.region,
             });
             try self.scheduleVarUpdateMethodCall(stacks, frame_allocator, syntax);
-            return null;
         },
-        .rejected_write => |rejected| return try self.canonicalizedMalformedExpr(switch (rejected.rejection) {
+        .rejected_write => |rejected| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .malformed = switch (rejected.rejection) {
             .across_function_boundary, .in_expect => |diagnostic| diagnostic,
-        }),
-        .not_var => |diagnostic| return try self.canonicalizedMalformedExpr(diagnostic),
-        .unbound => |ident| {
-            try self.scheduleVarUpdateUnboundTarget(stacks, frame_allocator, syntax.call.target, ident, false);
-            return null;
-        },
+        } }, null),
+        .not_var => |diagnostic| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .malformed = diagnostic }, null),
+        .unbound => |ident| try self.scheduleVarUpdateUnboundTarget(stacks, frame_allocator, syntax, ident, false),
     }
 }
 
@@ -11814,31 +11884,34 @@ fn scheduleVarUpdateUnboundTarget(
     self: *Self,
     stacks: *ExprKernelWork,
     frame_allocator: std.mem.Allocator,
-    target: AST.Expr.Idx,
+    syntax: VarUpdateCallSyntax,
     ident: Ident.Idx,
     as_child: bool,
 ) std.mem.Allocator.Error!void {
+    const target = syntax.call.target;
     const finish: ExprFinishVarUpdateUnboundTargetWork = .{
         .ident = ident,
         .region = self.parse_ir.tokenizedRegionToRegion(self.parse_ir.store.getExpr(target).to_tokenized_region()),
+        .discarded = self.varUpdateDiscardedChildren(syntax, false),
     };
     if (as_child) {
         try stacks.pushChild(.finish_var_update_unbound_target, frame_allocator, finish);
     } else {
         try stacks.push(.finish_var_update_unbound_target, frame_allocator, finish);
     }
+    // The target finishes last, so its result is the last child.
     try stacks.push(.parse, frame_allocator, .{ .idx = target, .target = .scratch });
+    try self.scheduleVarUpdateDiscardedChildren(stacks, frame_allocator, syntax, false);
 }
 
 /// Schedules a var update call written as a statement: `$x = $x.f(args)`.
-/// Returns the statement when it is complete without further work.
 fn scheduleVarUpdateStatement(
     self: *Self,
     stacks: *ExprKernelWork,
     frame_allocator: std.mem.Allocator,
     syntax: VarUpdateCallSyntax,
     sink: VarUpdateStatementSink,
-) std.mem.Allocator.Error!?CanonicalizedStatement {
+) std.mem.Allocator.Error!void {
     switch (try self.resolveVarUpdateTarget(syntax.call.target)) {
         .write => |pattern_idx| {
             try stacks.push(.finish_var_update_stmt, frame_allocator, .{
@@ -11847,20 +11920,12 @@ fn scheduleVarUpdateStatement(
                 .region = syntax.region,
             });
             try self.scheduleVarUpdateMethodCall(stacks, frame_allocator, syntax);
-            return null;
         },
-        .rejected_write => |rejected| return CanonicalizedStatement{
-            .idx = try self.rejectedVarWriteStatement(rejected.pattern_idx, rejected.rejection, syntax.region, .var_update_statement),
-            .free_vars = DataSpan.empty(),
-            .diverges = false,
-        },
-        .not_var => |diagnostic| return CanonicalizedStatement{
-            .idx = try self.env.addStatement(Statement{ .s_expr = .{
-                .expr = try self.env.pushMalformed(Expr.Idx, diagnostic),
-            } }, syntax.region),
-            .free_vars = DataSpan.empty(),
-            .diverges = false,
-        },
+        .rejected_write => |rejected| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .write_statement = .{
+            .pattern_idx = rejected.pattern_idx,
+            .rejection = rejected.rejection,
+        } }, sink),
+        .not_var => |diagnostic| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .malformed = diagnostic }, sink),
         .unbound => |ident| {
             switch (sink) {
                 .block => |b| try stacks.push(.finish_block_expr_stmt, frame_allocator, .{
@@ -11873,8 +11938,7 @@ fn scheduleVarUpdateStatement(
                     .result_start = result_start,
                 }),
             }
-            try self.scheduleVarUpdateUnboundTarget(stacks, frame_allocator, syntax.call.target, ident, true);
-            return null;
+            try self.scheduleVarUpdateUnboundTarget(stacks, frame_allocator, syntax, ident, true);
         },
     }
 }
@@ -12738,9 +12802,7 @@ fn runExprKernel(
                 if (self.varUpdateCallSyntax(idx)) |syntax| {
                     // A loop body is statements, so a var update call
                     // written as the whole body is one written as a statement.
-                    if (try self.scheduleVarUpdateStatement(&stacks, frame_allocator, syntax, .{ .loop_body = child_slots.items.len })) |stmt| {
-                        try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, try self.singleStatementLoopBody(stmt, syntax.region));
-                    }
+                    try self.scheduleVarUpdateStatement(&stacks, frame_allocator, syntax, .{ .loop_body = child_slots.items.len });
                     continue :expr_kernel_loop .dispatch;
                 }
             }
@@ -13500,9 +13562,7 @@ fn runExprKernel(
                 },
                 .suffix_single_question => |e| {
                     if (self.varUpdateCallSyntax(idx)) |syntax| {
-                        if (try self.scheduleVarUpdateCallExpr(&stacks, frame_allocator, syntax)) |rejected| {
-                            try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, rejected);
-                        }
+                        try self.scheduleVarUpdateCallExpr(&stacks, frame_allocator, syntax);
                         continue :expr_kernel_loop .dispatch;
                     }
                     try stacks.push(.finish_suffix_single_question, frame_allocator, .{
@@ -13534,9 +13594,7 @@ fn runExprKernel(
                     const op_token = self.parse_ir.tokens.tokens.get(e.operator);
                     if (op_token.tag == .OpQuestion) {
                         if (self.varUpdateCallSyntax(idx)) |syntax| {
-                            if (try self.scheduleVarUpdateCallExpr(&stacks, frame_allocator, syntax)) |rejected| {
-                                try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, rejected);
-                            }
+                            try self.scheduleVarUpdateCallExpr(&stacks, frame_allocator, syntax);
                             continue :expr_kernel_loop .dispatch;
                         }
                         // `lhs ? handler`: on Err, map the err payload through the
@@ -13570,9 +13628,7 @@ fn runExprKernel(
                         .try_ = .none,
                         .region = self.parse_ir.tokenizedRegionToRegion(e.region),
                     };
-                    if (try self.scheduleVarUpdateCallExpr(&stacks, frame_allocator, syntax)) |rejected| {
-                        try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, rejected);
-                    }
+                    try self.scheduleVarUpdateCallExpr(&stacks, frame_allocator, syntax);
                 },
                 .method_call => |e| {
                     const region = self.parse_ir.tokenizedRegionToRegion(e.region);
@@ -14028,10 +14084,7 @@ fn runExprKernel(
                 },
                 .expr => |expr_stmt| {
                     if (self.varUpdateCallSyntax(expr_stmt.expr)) |syntax| {
-                        if (try self.scheduleVarUpdateStatement(&stacks, frame_allocator, syntax, .{ .block = .{ .block = work, .next = next } })) |stmt| {
-                            try self.addOwnBlockStatement(work, stmt);
-                            try stacks.push(.block_next, frame_allocator, .{ .block = work, .next = next });
-                        }
+                        try self.scheduleVarUpdateStatement(&stacks, frame_allocator, syntax, .{ .block = .{ .block = work, .next = next } });
                     } else {
                         try stacks.push(.finish_block_expr_stmt, frame_allocator, .{
                             .block = work,
@@ -14555,11 +14608,48 @@ fn runExprKernel(
 
             continue :expr_kernel_loop .dispatch;
         },
+        .finish_var_update_rejected => {
+            const state = stacks.take(.finish_var_update_rejected);
+            child_slots.shrinkRetainingCapacity(child_slots.items.len - state.discarded.count);
+            self.scratch_free_vars.clearFrom(state.discarded.free_vars_start);
+            const sink = state.sink orelse {
+                const diagnostic = switch (state.rejection) {
+                    .malformed => |diagnostic| diagnostic,
+                    .write_statement => unreachable, // a rejected write used as a value becomes a malformed node
+                };
+                try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, try self.canonicalizedMalformedExpr(diagnostic));
+                continue :expr_kernel_loop .dispatch;
+            };
+            const stmt = CanonicalizedStatement{
+                .idx = switch (state.rejection) {
+                    .malformed => |diagnostic| try self.env.addStatement(Statement{ .s_expr = .{
+                        .expr = try self.env.pushMalformed(Expr.Idx, diagnostic),
+                    } }, state.region),
+                    .write_statement => |write| try self.rejectedVarWriteStatement(write.pattern_idx, write.rejection, state.region, .var_update_statement),
+                },
+                .free_vars = DataSpan.empty(),
+                .diverges = false,
+            };
+            switch (sink) {
+                .block => |b| {
+                    try self.addOwnBlockStatement(b.block, stmt);
+                    child_slots.shrinkRetainingCapacity(b.block.result_start);
+                    try stacks.push(.block_next, frame_allocator, .{ .block = b.block, .next = b.next });
+                },
+                .loop_body => |loop_result_start| {
+                    child_slots.shrinkRetainingCapacity(loop_result_start);
+                    try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, try self.singleStatementLoopBody(stmt, state.region));
+                },
+            }
+
+            continue :expr_kernel_loop .dispatch;
+        },
         .finish_var_update_unbound_target => {
             const state = stacks.take(.finish_var_update_unbound_target);
             const result_start = child_slots.items.len - 1;
             const target = child_slots.items[result_start].expr;
-            child_slots.shrinkRetainingCapacity(result_start);
+            child_slots.shrinkRetainingCapacity(result_start - state.discarded.count);
+            self.scratch_free_vars.clearFrom(state.discarded.free_vars_start);
             // A name that reports its own error keeps that error alone.
             const result = if (self.env.store.exprKind(target.idx) == .e_runtime_error)
                 target
@@ -18249,6 +18339,7 @@ const ExprKernelLabel = enum {
     finish_var_update_stmt,
     finish_var_update_call_expr,
     finish_var_update_unbound_target,
+    finish_var_update_rejected,
     finish_block_decl_stmt,
     block_while_after_cond,
     finish_block_while_stmt,
@@ -18439,6 +18530,16 @@ const ExprFinishVarUpdateCallExprWork = struct {
 const ExprFinishVarUpdateUnboundTargetWork = struct {
     ident: Ident.Idx,
     region: Region,
+    /// The call's canonicalized arguments, discarded under the target.
+    discarded: VarUpdateDiscardedChildren,
+};
+
+const ExprFinishVarUpdateRejectedWork = struct {
+    rejection: VarUpdateRejection,
+    /// Where the statement goes; null for a call used as a value.
+    sink: ?VarUpdateStatementSink,
+    region: Region,
+    discarded: VarUpdateDiscardedChildren,
 };
 
 const ExprFinishBlockDeclStmtWork = struct {
@@ -18799,6 +18900,7 @@ fn exprKernelPayload(comptime label: ExprKernelLabel) type {
         .finish_var_update_stmt => ExprFinishVarUpdateStmtWork,
         .finish_var_update_call_expr => ExprFinishVarUpdateCallExprWork,
         .finish_var_update_unbound_target => ExprFinishVarUpdateUnboundTargetWork,
+        .finish_var_update_rejected => ExprFinishVarUpdateRejectedWork,
         .finish_block_decl_stmt => ExprFinishBlockDeclStmtWork,
         .block_while_after_cond => ExprBlockWhileAfterCondWork,
         .finish_block_while_stmt => ExprFinishBlockWhileStmtWork,
@@ -18895,6 +18997,7 @@ const ExprKernelWork = struct {
                 .finish_var_update_stmt,
                 .finish_var_update_call_expr,
                 .finish_var_update_unbound_target,
+                .finish_var_update_rejected,
                 .finish_block_decl_stmt,
                 .block_while_after_cond,
                 .finish_block_while_stmt,

@@ -4899,8 +4899,9 @@ The left side must name a `var` binding:
   whatever that lookup reports; if the lookup succeeds without a local binding
   (a top-level value), the call reports `var_update_call_target_immutable`.
 
-The rejected call becomes a malformed node. Its method call is not
-canonicalized, so it adds no lookups.
+The rejected call becomes a malformed node. Its target, arguments, and `?`
+handler are still canonicalized and then dropped, so the names they use count
+as used and their own errors are reported.
 
 The desugared reassignment follows every rule for writing a `var`, through the
 same `checkVarWrite` that `$x = ...` uses: a write from inside a lambda to a
