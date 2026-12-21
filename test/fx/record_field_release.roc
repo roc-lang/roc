@@ -31,6 +31,11 @@ Tagged : { items : List(Box(I64 -> I64)), tag : I64 }
 tagged! : I64 => Tagged
 tagged! = |n| if n > 1000 tagged!(n - 1000) else { items: boxes!(n), tag: n }
 
+Triple : { hidden : List(I64), first : List(Box(I64 -> I64)), second : List(Box(I64 -> I64)) }
+
+triple! : I64 => Triple
+triple! = |n| if n > 1000 triple!(n - 1000) else { hidden: [1, 2], first: boxes!(n), second: boxes!(n + 1) }
+
 run! : (() => I64) => I64
 run! = |thunk| thunk()
 
@@ -53,8 +58,23 @@ captured! = |n| {
 	Stdout.line!("tag ${tag.to_str()}")
 }
 
+# `hidden` feeds a `for` loop (a borrowed join parameter), then `first` dies before `second` is read.
+for_loop_sibling! : I64 => {}
+for_loop_sibling! = |n| {
+	{ hidden, first, second } = triple!(n)
+	var $sum = 0
+	for k in hidden {
+		$sum = $sum + k
+	}
+	a = total(first)
+	Stdout.line!("for_loop first ${(a + $sum).to_str()}: ${dropped!("4")}")
+	b = total(second)
+	Stdout.line!("for_loop second ${b.to_str()}: ${dropped!("5")}")
+}
+
 main! = || {
 	Host.reset_boxed_drop_report!()
 	siblings!(40)
 	captured!(50)
+	for_loop_sibling!(60)
 }
