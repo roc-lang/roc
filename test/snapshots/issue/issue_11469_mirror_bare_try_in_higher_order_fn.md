@@ -276,21 +276,13 @@ NO CHANGE
 																(args
 																	(e-tag (name "InsertFailed")
 																		(args
-																			(e-lookup-local
-																				(p-assign (ident "#err")))))))))))))))
+																			(e-runtime-error (tag "erroneous_value_use"))))))))))))))
 							(e-tag (name "Ok")
 								(args
 									(e-empty_record)))))))))
 	(d-let
 		(p-assign (ident "mirror_main"))
-		(e-call (constraint-fn-var 364)
-			(e-runtime-error (tag "erroneous_value_use"))
-			(e-lambda
-				(args
-					(p-assign (ident "_sql")))
-				(e-tag (name "Ok")
-					(args
-						(e-empty_record)))))))
+		(e-runtime-error (tag "erroneous_value_expr"))))
 ~~~
 # TYPES
 ~~~clojure

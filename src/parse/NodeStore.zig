@@ -755,7 +755,7 @@ const statement_shapes = .{
     .expr = .{ .expr, .{ .expr = .lhs } },
     .crash = .{ .crash, .{ .expr = .lhs } },
     .dbg = .{ .dbg, .{ .expr = .lhs } },
-    .expect = .{ .expect, .{ .body = .lhs } },
+    .expect = .{ .expect, .{ .body = .lhs, .kind = .rhs } },
     .@"return" = .{ .@"return", .{ .expr = .lhs } },
     .@"break" = .{ .@"break", .{} },
     .malformed = .{ .malformed, .{ .reason = .lhs } },

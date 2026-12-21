@@ -31,6 +31,7 @@ const hoist_roots = @import("can").HoistRoots;
 const output_type_roots = @import("output_type_roots.zig");
 const dispatch_evidence = @import("dispatch_evidence.zig");
 const static_dispatch = @import("static_dispatch_registry.zig");
+const body_analyses = @import("body_analyses.zig");
 
 const CIR = can.CIR;
 const ModuleEnv = can.ModuleEnv;
@@ -363,6 +364,9 @@ pending_record_updates: std.ArrayList(PendingRecordUpdate) = .empty,
 /// whose kind is still flex at a boundary that does not own its rank is
 /// retained for the scope that does (see `judgeRecordDestructBinds`).
 pending_record_destructs: std.ArrayList(PendingRecordDestruct) = .empty,
+/// The pending fields whose payload can be instantiated before the
+/// kind is known, indexed by the source binder, not its solved class.
+pending_destruct_schemes: collections.DenseMapUnmanaged(Var, PendingDestructScheme) = .empty,
 pending_default_seen: collections.DenseMapUnmanaged(CIR.Expr.Idx, void) = .{},
 /// True while `predeclareAnnotationScheme` materializes an annotation ahead
 /// of all body checking: a defaulted field's kind (identity) is minted as
@@ -877,6 +881,13 @@ erroneous_statements: collections.DenseMapUnmanaged(CIR.Statement.Idx, collectio
 /// up front would: the loop binds nothing and never iterates, so it evaluates
 /// its iterable and crashes.
 late_rejectable_for_loops: std.ArrayListUnmanaged(LateRejectableForLoop) = .empty,
+/// `dbg` expressions, `dbg` statements, and expression statements whose
+/// operand was no erroneous value when they were checked. Each consumes its
+/// operand's value, as the expressions `relation_operands` records as
+/// evaluating their operands do, and the erroneous-value sweep retires each
+/// one whose operand has come to be an erroneous value since
+/// (`retireConsumersOfLateErroneousOperands`).
+late_rejectable_operand_consumers: std.ArrayListUnmanaged(LateRejectableOperandConsumer) = .empty,
 /// Top-level destructuring definitions whose pattern was rejected, and
 /// whether each is already retired. A judgment made after the pattern was
 /// checked (see `rejectPatternFailureOwner`) records a `pending` one, which
@@ -898,6 +909,12 @@ retired_operand_pool: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty,
 /// `replaceExprWithRuntimeErrorAfterOperands`, kept with their capacity like
 /// `row_union_scratch`.
 kept_operands_scratch: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty,
+/// Every expression `replaceExprWithRuntimeErrorAfterOperands` replaced with
+/// a runtime error that evaluates operands. An evaluated operand's type can
+/// come to reach an error after the replacement, and the erroneous-value
+/// sweep then ends the evaluated operands before it
+/// (`endEvaluatedOperandsAtLateErroneousOperands`).
+runtime_errors_after_operands: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty,
 /// Annotations that describe host-boundary values (hosted lambdas and
 /// `provides` defs). Their rows are generated as written—implicit polarity
 /// opening does not apply across the host boundary. Populated once per check
@@ -932,12 +949,22 @@ speculation_counts: SpeculationCounts = @splat(@splat(0)),
 literal_rule_counts: [2]u32 = @splat(0),
 /// Scratch for `literalTypingRuleCovers`: the literal parts still to match.
 literal_rule_pairs: std.ArrayListUnmanaged(LiteralRulePair) = .empty,
+/// Scratch for an `.opened` expected-shape copy (`ClosedRowCopy`): the
+/// closed tag rows' extensions the copy opened, which its projection reads
+/// once the copy has related.
+expected_shape_opened_exts: std.ArrayListUnmanaged(Instantiator.OpenedClosedExt) = .empty,
 /// Scratch for `widenedReachCopy`: one row's tags, gathered along its
 /// extension chain.
 widened_use_tags: std.ArrayListUnmanaged(types_mod.Tag) = .empty,
-/// Scratch for `widenedReachCopy`: each copy of an open row that kept the
-/// row's own tail, paired with that row (`liftKeptTailSources`).
+/// Each copy of a liftable tag row (with a kept tail or an uncommitted/re-opened
+/// closed row) whose source may still need to lift into the nominal the copy
+/// lifted into (`liftKeptTailSources`, `liftPendingWidenedSources`). Owned under
+/// the `.boundary` discipline: entries whose source belongs to an enclosing rank
+/// stay pending until that rank's boundary or module finalization.
 widened_kept_tail_rows: std.ArrayListUnmanaged(KeptTailRow) = .empty,
+/// Cursor of the earliest entry in `widened_kept_tail_rows` not yet settled
+/// (`liftPendingWidenedSources`).
+first_pending_widened_lift: usize = 0,
 /// Every row a use's widening copy re-opened, paired with the value's row it
 /// copies (`WidenedUseRow`), which `settleUnwidenedResults` compares.
 widened_use_rows: std.ArrayListUnmanaged(WidenedUseRow) = .empty,
@@ -1185,14 +1212,16 @@ local_procedure_outer_refs: std.ArrayListUnmanaged(LocalProcedureOuterRef) = .em
 promoted_local_procedures: std.ArrayListUnmanaged(hoist_roots.PromotedLocalProcedure) = .empty,
 /// Binding patterns of `promoted_local_procedures`.
 promoted_local_procedure_patterns: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty,
-/// Constraint callables of dispatch edges whose selected target, or the
-/// target of a dispatch derived from them, is a local procedure that was not
-/// promoted. Settled with `promoted_local_procedure_patterns`.
-contextual_local_dispatch_fn_vars: collections.DenseMapUnmanaged(Var, void) = .empty,
+/// Constraint callables of dispatch edges that need the context of the
+/// definition they appear in (`finalizeContextualDispatches`): edges whose
+/// selected target, or the target of a dispatch derived from them, is a local
+/// procedure that was not promoted, and requirements published on a binding's
+/// scheme. Settled with `promoted_local_procedure_patterns`.
+contextual_dispatch_fn_vars: collections.DenseMapUnmanaged(Var, void) = .empty,
 /// Expressions whose evaluation dispatches an edge in
-/// `contextual_local_dispatch_fn_vars`: each edge's introducing expression,
+/// `contextual_dispatch_fn_vars`: each edge's introducing expression,
 /// and each lookup that instantiated a scheme requirement it resolves.
-contextual_local_dispatch_exprs: collections.DenseMapUnmanaged(CIR.Expr.Idx, void) = .empty,
+contextual_dispatch_exprs: collections.DenseMapUnmanaged(CIR.Expr.Idx, void) = .empty,
 /// Top-level defs whose zero-arg function result will be observed as an
 /// executable/eval root. Ordinary thunks may stay polymorphic; these roots may
 /// not leave static-dispatch obligations in their immediate result.
@@ -1746,6 +1775,11 @@ rejected_tuple_accesses: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty,
 /// some caller can still pin) of one judgment event. Init-allocated; cleared
 /// and rebuilt per event.
 pinnable_vars: collections.EpochBitSet(Var, .unlisted),
+/// Scratch for the ambiguity judgment: vars reachable from the parameters of
+/// the lambdas the judged definition checked (rebuilt per judgment event).
+/// They pin only a dispatch on a value of the receiver's type, never an
+/// instantiated `where` contract (`judgeAmbiguityCandidate`).
+lambda_param_pinnable: collections.EpochBitSet(Var, .unlisted),
 /// Scratch for the ambiguity verdict apply: dispatcher vars already reported,
 /// shared by the instantiation and creation applies to avoid double-reporting.
 reported_dispatch_vars: collections.DenseMap(Var, void),
@@ -1909,8 +1943,10 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .speculation_counts = .scratch,
     .literal_rule_counts = .scratch,
     .literal_rule_pairs = .scratch,
+    .expected_shape_opened_exts = .scratch,
     .widened_use_tags = .scratch,
-    .widened_kept_tail_rows = .scratch,
+    .widened_kept_tail_rows = .boundary,
+    .first_pending_widened_lift = .boundary,
     .occurs_scratch = .scratch,
     .seen_annos = .scratch,
     .env_pool = .input,
@@ -1968,6 +2004,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .literal_field_kind_watermark = .keyed,
     .pending_record_updates = .boundary,
     .pending_record_destructs = .boundary,
+    .pending_destruct_schemes = .keyed,
     .pending_default_seen = .keyed,
     .predeclaring_annotation = .lexical,
     .type_decl_generation_states = .keyed,
@@ -2101,11 +2138,13 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .erroneous_value_exprs = .settled,
     .erroneous_statements = .settled,
     .late_rejectable_for_loops = .settled,
+    .late_rejectable_operand_consumers = .settled,
     .rejected_destructure_defs = .settled,
     .call_operand_type_error_exprs = .keyed,
     .retired_operand_sequences = .keyed,
     .retired_operand_pool = .keyed,
     .kept_operands_scratch = .scratch,
+    .runtime_errors_after_operands = .settled,
     .host_boundary_annotations = .input,
     .implicit_open_exts = .keyed,
     .bounding_annotation = .lexical,
@@ -2165,8 +2204,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .local_procedure_outer_refs = .settled,
     .promoted_local_procedures = .keyed,
     .promoted_local_procedure_patterns = .keyed,
-    .contextual_local_dispatch_fn_vars = .keyed,
-    .contextual_local_dispatch_exprs = .keyed,
+    .contextual_dispatch_fn_vars = .keyed,
+    .contextual_dispatch_exprs = .keyed,
     .executable_root_defs = .input,
     .compile_time_executable_roots = .input,
     .executable_root_def_set = .input,
@@ -2345,6 +2384,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .pending_tuple_accesses = .boundary,
     .rejected_tuple_accesses = .settled,
     .pinnable_vars = .scratch,
+    .lambda_param_pinnable = .scratch,
     .reported_dispatch_vars = .keyed,
     .ambiguity_verdict_vars = .scratch,
     .external_pinnable = .scratch,
@@ -5169,6 +5209,7 @@ fn initAssumePrepared(
         .binder_source_exprs = collections.DenseMap(CIR.Pattern.Idx, CIR.Expr.Idx).init(gpa),
         .has_can_diagnostics = if (cir.store.scratch) |scratch| scratch.diagnostics.top() > 0 else false,
         .pinnable_vars = collections.EpochBitSet(Var, .unlisted).init(gpa),
+        .lambda_param_pinnable = collections.EpochBitSet(Var, .unlisted).init(gpa),
         .use_instance_by_fn_var = collections.DenseMap(Var, u32).init(gpa),
         .own_dispatch_exprs = collections.DenseMap(Var, CIR.Expr.Idx).init(gpa),
         .callee_use_calls = collections.DenseMap(CIR.Expr.Idx, CIR.Expr.Idx).init(gpa),
@@ -5490,7 +5531,7 @@ fn finalizePromotedLocalProcedures(self: *Self) Allocator.Error!void {
         try self.promoted_local_procedures.append(self.gpa, .{ .pattern = entry.key_ptr.*, .expr = entry.value_ptr.expr });
     }
 
-    try self.finalizeContextualLocalDispatches();
+    try self.finalizeContextualDispatches();
 }
 
 /// A dispatch is a reference to the local procedure it selects. Its
@@ -6402,6 +6443,7 @@ fn generalizeRank(self: *Self, env: *Env, roots: []const Var) Allocator.Error!vo
     // generalizes nothing: its variables share the enclosing scope's rank and
     // are generalized when that scope is.
     if (!env.var_pool.generalizesInnermostScope()) return;
+    try self.liftPendingWidenedSources(env, self.first_pending_widened_lift, .boundary);
     try self.generalizer.adjust(self.gpa, &env.var_pool, env.rank());
     // A closed parameter row ends in a fresh uncommitted tag tail at this
     // rank, which the boundary quantifies like every other class it owns
@@ -6591,42 +6633,54 @@ fn reportGeneralizationNestingLimit(self: *Self, region: Region) Allocator.Error
     _ = try self.problems.appendProblem(.{ .generalization_nesting_too_deep = .{ .region = region } });
 }
 
-/// Mark every dispatch edge that selected an unpromoted local procedure,
-/// together with each edge it was derived from: evaluating the ancestor
-/// evaluates the derived dispatch, which needs that procedure's declaration
-/// context.
-fn finalizeContextualLocalDispatches(self: *Self) Allocator.Error!void {
-    self.contextual_local_dispatch_fn_vars.clearRetainingCapacity();
-    self.contextual_local_dispatch_exprs.clearRetainingCapacity();
+/// Mark every dispatch edge that needs the context of the definition it
+/// appears in, together with each edge it was derived from: evaluating the
+/// ancestor evaluates the derived dispatch. An edge needs its definition's
+/// context when it selected an unpromoted local procedure, which only that
+/// procedure's declaration context can call, or when its relation is a
+/// requirement published on a binding's scheme, whose evidence is a parameter
+/// that each use of the binding supplies.
+fn finalizeContextualDispatches(self: *Self) Allocator.Error!void {
+    self.contextual_dispatch_fn_vars.clearRetainingCapacity();
+    self.contextual_dispatch_exprs.clearRetainingCapacity();
     for (self.dispatch_target_instantiations.items) |instantiation| {
         const pattern = (try self.localProcedureTargetPattern(instantiation.target_env, instantiation.target_binding)) orelse continue;
         if (self.promoted_local_procedure_patterns.contains(pattern)) continue;
-        var current: ?Var = instantiation.constraint_fn_var;
-        while (current) |fn_var| {
-            const entry = try self.contextual_local_dispatch_fn_vars.getOrPut(self.gpa, fn_var);
-            if (entry.found_existing) break;
-            if (self.dispatch_target_instantiation_by_fn_var.get(fn_var)) |raw_index| {
-                if (self.dispatch_target_instantiations.items[raw_index].intro_expr.get()) |expr| {
-                    try self.contextual_local_dispatch_exprs.put(self.gpa, expr, {});
-                }
-            }
-            current = self.dispatchDerivationParent(fn_var);
-        }
+        try self.markContextualDispatch(instantiation.constraint_fn_var);
+    }
+    for (self.cir.binding_scheme_codec_requirements.items()) |requirement| {
+        try self.markContextualDispatch(self.types.getStaticDispatchConstraintAt(requirement.constraint_index).fn_var);
     }
     // A lookup that instantiated a scheme requirement supplies its evidence,
     // so evaluating the lookup evaluates the dispatch.
     for (self.instantiation_dispatchers.items) |dispatcher| {
         const expr = dispatcher.instantiation_expr.get() orelse continue;
         for (self.types.sliceStaticDispatchConstraints(dispatcher.constraints)) |constraint| {
-            if (!self.contextual_local_dispatch_fn_vars.contains(constraint.fn_var)) continue;
-            try self.contextual_local_dispatch_exprs.put(self.gpa, expr, {});
+            if (!self.contextual_dispatch_fn_vars.contains(constraint.fn_var)) continue;
+            try self.contextual_dispatch_exprs.put(self.gpa, expr, {});
             break;
         }
     }
     // Likewise for a literal conversion the lookup copied out of a scheme.
     for (self.instantiated_literal_conversion_uses.items) |copied| {
-        if (!self.contextual_local_dispatch_fn_vars.contains(copied.fn_var)) continue;
-        try self.contextual_local_dispatch_exprs.put(self.gpa, copied.use_expr, {});
+        if (!self.contextual_dispatch_fn_vars.contains(copied.fn_var)) continue;
+        try self.contextual_dispatch_exprs.put(self.gpa, copied.use_expr, {});
+    }
+}
+
+/// Mark the dispatch edge of `constraint_fn_var` and each edge it was derived
+/// from as needing their definition's context (`finalizeContextualDispatches`).
+fn markContextualDispatch(self: *Self, constraint_fn_var: Var) Allocator.Error!void {
+    var current: ?Var = constraint_fn_var;
+    while (current) |fn_var| {
+        const entry = try self.contextual_dispatch_fn_vars.getOrPut(self.gpa, fn_var);
+        if (entry.found_existing) break;
+        if (self.dispatch_target_instantiation_by_fn_var.get(fn_var)) |raw_index| {
+            if (self.dispatch_target_instantiations.items[raw_index].intro_expr.get()) |expr| {
+                try self.contextual_dispatch_exprs.put(self.gpa, expr, {});
+            }
+        }
+        current = self.dispatchDerivationParent(fn_var);
     }
 }
 
@@ -7540,7 +7594,7 @@ fn finalizeComptimeConditions(self: *Self) Allocator.Error!void {
     for (self.hoist_promotion_dependencies.items, 0..) |*dependency, index| {
         dependency.available = switch (dependency.proof) {
             .procedure => |pattern| self.promoted_local_procedure_patterns.contains(pattern),
-            .dispatch => |fn_var| !self.contextual_local_dispatch_fn_vars.contains(fn_var),
+            .dispatch => |fn_var| !self.contextual_dispatch_fn_vars.contains(fn_var),
             .both => |both| blk: {
                 std.debug.assert(@backingInt(both.left) < index and @backingInt(both.right) < index);
                 break :blk self.hoist_promotion_dependencies.items[@backingInt(both.left)].available and
@@ -9967,6 +10021,10 @@ fn checkForInfiniteType(
         .infinite => .{ .infinite_recursion = data },
     });
     try occurs.collectReachable(self.types, &self.occurs_scratch, var_, reported);
+    // The cycle itself becomes `.err` too, as in `rejectSettledInfiniteTypes`,
+    // so no checked type holds it: a use's instantiated copy of the rejected
+    // type and every other type that reaches the cycle reaches the error.
+    try self.types.setVarContent(err_var, .err);
     try self.types.setVarContent(var_, .err);
     return true;
 }
@@ -11030,7 +11088,8 @@ fn nextTagRowPart(self: *Self, cursor: *Var) ?types_mod.Tag.SafeMultiList.Range 
 /// root, named by its binding. Any other cycle is in a type no binding's type
 /// reaches (a lambda passed to a call, say), and is reported at the published
 /// root whose walk found it; one of its types becomes `.err`, after every
-/// report has its snapshot, so no checked type holds the cycle.
+/// report has its snapshot, so no checked type holds the cycle, and the code
+/// whose types reach it is retired (`retireCodeReachingRejectedCycles`).
 fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_root: ?CIR.Expr.Idx, env: *Env) std.mem.Allocator.Error!void {
     if (cycles.len == 0) return;
     const trace = tracy.trace(@src());
@@ -11070,7 +11129,437 @@ fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_ro
     for (rejected.items) |var_| {
         try self.types.setVarContent(var_, .err);
     }
+    if (rejected.items.len != 0) try self.retireCodeReachingRejectedCycles(rejected.items);
 }
+
+/// Retire the code whose types reach a cycle `rejectSettledInfiniteTypes`
+/// rejected outside every binding root, once each such cycle's rejected
+/// variable is `.err` (`rejected`). The `.err` is the cycle's diagnostic
+/// recovery only: post-check lowering instantiates the type of every
+/// expression and pattern it lowers, so each one whose type reaches a rejected
+/// variable must be explicit recovery data (design.md "Every Rejection Is
+/// Explicit Recovery"). No binding's type reaches such a cycle, so the code
+/// holding it is a region of one expression, which this retires:
+///
+/// - Every expression whose own type, or whose call or dispatch type, reaches
+///   a rejected variable is an erroneous value.
+/// - Every expression whose types reach none but that reads a child whose own
+///   type does (a `match` reads its scrutinee's and branch patterns' types)
+///   is retired. A child whose only reaching type is its call or dispatch
+///   type is an erroneous value whose own type is sound, and it crashes only
+///   where it runs, so the code around it (an `if` branch never taken, a
+///   lambda never called) is not retired.
+/// - Either kind evaluates its operands before the first erroneous one, then
+///   crashes (Erroneous Call Operand Retirement).
+/// - Every statement over a child whose own type reaches one (an expression
+///   statement, a `dbg`, a loop whose pattern binds such a type) is rejected,
+///   and its binders are erroneous.
+fn retireCodeReachingRejectedCycles(self: *Self, rejected: []const Var) Allocator.Error!void {
+    const node_count: usize = @intCast(self.cir.store.nodes.len());
+    const tags = self.cir.store.nodes.field(.tag);
+    var reach = RejectedCycleReach.init(self);
+    defer reach.deinit();
+    {
+        self.closed_walk_seen.beginTraversal();
+        defer self.closed_walk_seen.endTraversal();
+        for (tags[CIR.Node.first_idx..], CIR.Node.first_idx..) |tag, node_slot| {
+            _ = try self.visitRejectedCycleNodeRoots(tag, node_slot, &reach);
+        }
+    }
+    try reach.markReaching(rejected);
+    reach.mode = .query;
+
+    // `reaching`: a node whose own type or call or dispatch type reaches a
+    // rejected variable. `own_reaching`: one whose own type does.
+    var reaching = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, node_count);
+    defer reaching.deinit(self.gpa);
+    var own_reaching = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, node_count);
+    defer own_reaching.deinit(self.gpa);
+    for (tags[CIR.Node.first_idx..], CIR.Node.first_idx..) |tag, node_slot| {
+        reach.reached = false;
+        if (try self.visitRejectedCycleNodeRoots(tag, node_slot, &reach)) own_reaching.set(node_slot);
+        if (reach.reached) reaching.set(node_slot);
+    }
+
+    var consumers: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
+    defer consumers.deinit(self.gpa);
+    var statements: std.ArrayListUnmanaged(CIR.Statement.Idx) = .empty;
+    defer statements.deinit(self.gpa);
+    var children: RejectedCycleChildReach = .{ .reaching = &own_reaching };
+    for (tags[CIR.Node.first_idx..], CIR.Node.first_idx..) |tag, node_slot| {
+        if (!isExprNodeTag(tag) or reaching.isSet(node_slot)) continue;
+        const expr_idx: CIR.Expr.Idx = @fromBackingInt(@as(u32, @intCast(node_slot)));
+        if (self.cir.store.exprAs(expr_idx, .e_block)) |block| {
+            for (self.cir.store.sliceStatements(block.stmts)) |statement| {
+                // Diagrammed `expect` capture slots are retired as `{}` by
+                // `retireErroneousExpectCaptures` once their solved types reach
+                // `.err`, so earlier operands in the `expect` still evaluate.
+                if (self.cir.expectSlotDeclUnit(statement) != null) continue;
+                children.found = false;
+                try self.visitStatementChildren(statement, &children);
+                if (children.found) try statements.append(self.gpa, statement);
+            }
+            // The block's value is its final expression's, so that one
+            // reaches no rejected variable either.
+            continue;
+        }
+        children.found = false;
+        try self.visitExprChildren(expr_idx, &children);
+        if (children.found) try consumers.append(self.gpa, expr_idx);
+    }
+
+    var retired: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
+    defer retired.deinit(self.gpa);
+    for (tags[CIR.Node.first_idx..], CIR.Node.first_idx..) |tag, node_slot| {
+        if (!isExprNodeTag(tag) or !reaching.isSet(node_slot)) continue;
+        const expr_idx: CIR.Expr.Idx = @fromBackingInt(@as(u32, @intCast(node_slot)));
+        self.call_operand_type_error_exprs.items[nodeSlot(expr_idx)] = true;
+        // Diagrammed `expect` value-capture blocks stand for their captured
+        // expression and are retired by `retireErroneousExpectCaptures` with
+        // that expression as their evaluated operand.
+        if (self.cir.blockIsExpectValueCapture(expr_idx)) continue;
+        if (self.cir.store.exprKind(expr_idx) == .e_runtime_error or self.erroneous_value_exprs.contains(expr_idx)) continue;
+        try self.markErroneousValueExpr(expr_idx);
+        try retired.append(self.gpa, expr_idx);
+    }
+    for (consumers.items) |expr_idx| {
+        if (self.cir.store.exprKind(expr_idx) == .e_runtime_error or self.erroneous_value_exprs.contains(expr_idx)) continue;
+        try self.markErroneousValueExpr(expr_idx);
+        try retired.append(self.gpa, expr_idx);
+    }
+    // Every reaching operand is marked above.
+    for (retired.items) |expr_idx| try self.recordRejectedCycleOperandSequence(expr_idx, &reaching);
+    for (statements.items) |statement| {
+        const value: collections.OptionalId(CIR.Expr.Idx) = if (self.statementValueExpr(statement)) |expr_idx|
+            (if (reaching.isSet(nodeSlot(expr_idx))) .some(expr_idx) else .none)
+        else
+            .none;
+        const recorded = try self.erroneous_statements.getOrPut(self.gpa, statement);
+        if (!recorded.found_existing) recorded.value_ptr.* = value;
+        // A rejected statement binds nothing, so the erroneous-use sweep
+        // retires every use of its binders.
+        const view = self.cir.store.statementView(statement);
+        switch (self.cir.store.statementKind(statement)) {
+            .s_decl => try self.poisonPatternBindings(view.s_decl.get(.pattern)),
+            .s_var => try self.poisonPatternBindings(view.s_var.get(.pattern_idx)),
+            .s_for => try self.poisonPatternBindings(view.s_for.get(.patt)),
+            .s_var_uninitialized,
+            .s_reassign,
+            .s_dbg,
+            .s_expr,
+            .s_expect,
+            .s_while,
+            .s_infinite_loop,
+            .s_breakable_loop,
+            .s_return,
+            .s_crash,
+            .s_break,
+            .s_import,
+            .s_alias_decl,
+            .s_nominal_decl,
+            .s_where_alias_decl,
+            .s_type_anno,
+            .s_type_var_alias,
+            .s_runtime_error,
+            => {},
+        }
+    }
+}
+
+/// `recordRetiredOperandSequence` for an expression
+/// `retireCodeReachingRejectedCycles` retires. A name whose type reaches a
+/// rejected cycle is an erroneous value only because its use was instantiated
+/// at that type (`pick` in `pick(dbg 41, f(0, Z))`, which `f(0, Z)` relates
+/// to the cycle): reading a name runs nothing, so it is no operand the
+/// expression evaluates. The expression evaluates its other operands up to
+/// and including the first erroneous one, or all of them when none is, then
+/// crashes.
+fn recordRejectedCycleOperandSequence(self: *Self, expr_idx: CIR.Expr.Idx, reaching: *const std.DynamicBitSetUnmanaged) Allocator.Error!void {
+    const start = self.retired_operand_pool.items.len;
+    try self.appendEvaluationOperands(expr_idx, &self.retired_operand_pool);
+    var len: usize = 0;
+    var erroneous_len: ?usize = null;
+    for (start..self.retired_operand_pool.items.len) |index| {
+        const operand = self.retired_operand_pool.items[index];
+        if (reaching.isSet(nodeSlot(operand)) and exprIsNameUse(self.cir.store.exprKind(operand))) continue;
+        self.retired_operand_pool.items[start + len] = operand;
+        len += 1;
+        if (try self.operandIsErroneousValue(operand)) {
+            erroneous_len = len;
+            break;
+        }
+    }
+    const kept = erroneous_len orelse len;
+    self.retired_operand_pool.shrinkRetainingCapacity(start + kept);
+    if (kept == 0) {
+        _ = self.retired_operand_sequences.remove(expr_idx);
+        return;
+    }
+    try self.retired_operand_sequences.put(expr_idx, .{ .start = @intCast(start), .len = @intCast(kept) });
+}
+
+/// Whether an expression kind reads a name and computes nothing else.
+fn exprIsNameUse(kind: CIR.Expr.Kind) bool {
+    return switch (kind) {
+        .e_lookup_local,
+        .e_lookup_external,
+        .e_lookup_associated_local,
+        .e_lookup_associated,
+        .e_lookup_associated_resolved,
+        .e_lookup_required,
+        => true,
+        .e_num,
+        .e_frac_f32,
+        .e_frac_f64,
+        .e_dec,
+        .e_dec_small,
+        .e_num_from_numeral,
+        .e_typed_int,
+        .e_typed_frac,
+        .e_typed_num_from_numeral,
+        .e_str_segment,
+        .e_str,
+        .e_bytes_literal,
+        .e_list,
+        .e_empty_list,
+        .e_tuple,
+        .e_match,
+        .e_if,
+        .e_call,
+        .e_record,
+        .e_empty_record,
+        .e_block,
+        .e_tag,
+        .e_nominal,
+        .e_nominal_external,
+        .e_deferred_import_ref,
+        .e_zero_argument_tag,
+        .e_closure,
+        .e_lambda,
+        .e_binop,
+        .e_unary_minus,
+        .e_field_access,
+        .e_method_call,
+        .e_dispatch_call,
+        .e_interpolation,
+        .e_structural_eq,
+        .e_structural_hash,
+        .e_method_eq,
+        .e_type_method_call,
+        .e_type_dispatch_call,
+        .e_tuple_access,
+        .e_runtime_error,
+        .e_crash,
+        .e_dbg,
+        .e_expect_err,
+        .e_expect,
+        .e_ellipsis,
+        .e_anno_only,
+        .e_derived_method,
+        .e_return,
+        .e_break,
+        .e_for,
+        .e_hosted_lambda,
+        .e_run_low_level,
+        => false,
+    };
+}
+
+/// The value expression a statement evaluates and consumes, if it has one.
+fn statementValueExpr(self: *const Self, statement: CIR.Statement.Idx) ?CIR.Expr.Idx {
+    const view = self.cir.store.statementView(statement);
+    return switch (self.cir.store.statementKind(statement)) {
+        .s_decl => view.s_decl.decode().expr,
+        .s_var => view.s_var.decode().expr,
+        .s_reassign => view.s_reassign.decode().expr,
+        .s_dbg => view.s_dbg.get(.expr),
+        .s_expr => view.s_expr.get(.expr),
+        .s_expect => view.s_expect.get(.body),
+        .s_for => view.s_for.decode().expr,
+        .s_return => view.s_return.get(.expr),
+        .s_var_uninitialized,
+        .s_while,
+        .s_infinite_loop,
+        .s_breakable_loop,
+        .s_crash,
+        .s_break,
+        .s_import,
+        .s_alias_decl,
+        .s_nominal_decl,
+        .s_where_alias_decl,
+        .s_type_anno,
+        .s_type_var_alias,
+        .s_runtime_error,
+        => null,
+    };
+}
+
+/// Visit every type root a node publishes, for
+/// `retireCodeReachingRejectedCycles`: an expression's or pattern's own type,
+/// then a call's or static dispatch's type roots. Returns whether `reach` had
+/// reached a rejected variable once the node's own type was visited.
+fn visitRejectedCycleNodeRoots(self: *Self, tag: CIR.Node.Tag, node_slot: usize, reach: *RejectedCycleReach) Allocator.Error!bool {
+    const raw_node_idx: u32 = @intCast(node_slot);
+    if (isExprNodeTag(tag)) {
+        const expr_idx: CIR.Expr.Idx = @fromBackingInt(raw_node_idx);
+        try reach.visit(ModuleEnv.varFrom(expr_idx));
+        const own = reach.reached;
+        if (tag == .expr_call or tag == .expr_field_access) {
+            try output_type_roots.forEachCallTypeRoot(self.cir, expr_idx, reach);
+        } else if (isStaticDispatchExprTag(tag)) {
+            try output_type_roots.forEachStaticDispatchTypeRoot(self.cir, expr_idx, reach);
+        }
+        return own;
+    }
+    if (isPatternNodeTag(tag)) {
+        try reach.visit(@fromBackingInt(raw_node_idx));
+        return reach.reached;
+    }
+    return false;
+}
+
+/// Which type variables reach a rejected cycle's variable
+/// (`retireCodeReachingRejectedCycles`), decided for every node's type roots
+/// in time linear in the type graph they reach. In `.collect` mode each
+/// visited root's graph is walked once, inside one traversal of
+/// `closed_walk_seen`, over the edges `varContainsError` follows, recording
+/// each edge reversed. `markReaching` then walks back from the rejected
+/// variables over the reversed edges, so every variable and edge is visited
+/// once whatever cycles the graph still holds. In `.query` mode a visited
+/// root sets `reached` when it reaches a rejected variable.
+const RejectedCycleReach = struct {
+    checker: *Self,
+    mode: enum { collect, query } = .collect,
+    reached: bool = false,
+    /// Each variable's latest reversed edge, an index into `edges`.
+    last_edge: collections.DenseMap(Var, u32),
+    /// The reversed edges: a variable's next edge is `next`, until `no_edge`.
+    edges: std.ArrayListUnmanaged(struct { parent: Var, next: u32 }) = .empty,
+    /// The resolved variables that reach a rejected variable.
+    reaches: collections.DenseMap(Var, void),
+
+    const no_edge = std.math.maxInt(u32);
+
+    fn init(checker: *Self) RejectedCycleReach {
+        return .{
+            .checker = checker,
+            .last_edge = collections.DenseMap(Var, u32).init(checker.gpa),
+            .reaches = collections.DenseMap(Var, void).init(checker.gpa),
+        };
+    }
+
+    fn deinit(self: *RejectedCycleReach) void {
+        self.last_edge.deinit();
+        self.edges.deinit(self.checker.gpa);
+        self.reaches.deinit();
+    }
+
+    pub fn visit(self: *RejectedCycleReach, var_: Var) Allocator.Error!void {
+        switch (self.mode) {
+            .collect => try self.collect(var_),
+            .query => if (!self.reached) {
+                self.reached = self.reaches.contains(self.checker.types.resolveVar(var_).var_);
+            },
+        }
+    }
+
+    pub fn visitRequired(self: *RejectedCycleReach, maybe_var: ?Var, comptime _: []const u8) Allocator.Error!void {
+        if (maybe_var) |var_| try self.visit(var_);
+    }
+
+    fn collect(self: *RejectedCycleReach, root_var: Var) Allocator.Error!void {
+        const checker = self.checker;
+        const types = checker.types;
+        const stack = &checker.type_visit_stack;
+        const stack_base = stack.items.len;
+        defer stack.items.len = stack_base;
+        try stack.append(checker.gpa, types.resolveVar(root_var).var_);
+
+        while (stack.items.len > stack_base) {
+            const parent = stack.pop().?;
+            if (try visitOnce(&checker.closed_walk_seen, parent)) continue;
+            switch (types.resolveVar(parent).desc.content) {
+                .err, .flex, .rigid, .field_presence => {},
+                .alias => |alias| {
+                    try self.child(parent, types.getAliasBackingVar(alias));
+                    for (types.sliceAliasArgs(alias)) |arg| try self.child(parent, arg);
+                },
+                .structure => |flat_type| switch (flat_type) {
+                    .tuple => |tuple| for (types.sliceVars(tuple.elems)) |elem| try self.child(parent, elem),
+                    .nominal_type => |nominal| for (types.sliceNominalArgs(nominal)) |arg| try self.child(parent, arg),
+                    .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                        for (types.sliceVars(func.args)) |arg| try self.child(parent, arg);
+                        try self.child(parent, func.ret);
+                    },
+                    .record => |record| {
+                        const fields = types.getRecordFieldsSlice(record.fields);
+                        for (fields.items(.presence)) |presence| {
+                            try self.child(parent, presence.typeVar());
+                            if (presence.presenceVar()) |presence_var| try self.child(parent, presence_var);
+                        }
+                        try self.child(parent, record.ext);
+                    },
+                    .tag_union => |tag_union| {
+                        const tags = types.getTagsSlice(tag_union.tags);
+                        for (tags.items(.args)) |tag_args| {
+                            for (types.sliceVars(tag_args)) |arg| try self.child(parent, arg);
+                        }
+                        try self.child(parent, tag_union.ext);
+                    },
+                    .empty_record, .empty_tag_union => {},
+                },
+            }
+        }
+    }
+
+    /// Record the edge from `parent` to `child_var`, reversed, and walk it.
+    fn child(self: *RejectedCycleReach, parent: Var, child_var: Var) Allocator.Error!void {
+        const resolved = self.checker.types.resolveVar(child_var).var_;
+        const index: u32 = @intCast(self.edges.items.len);
+        try self.edges.ensureUnusedCapacity(self.checker.gpa, 1);
+        const last = try self.last_edge.getOrPut(resolved);
+        self.edges.appendAssumeCapacity(.{ .parent = parent, .next = if (last.found_existing) last.value_ptr.* else no_edge });
+        last.value_ptr.* = index;
+        try self.checker.type_visit_stack.append(self.checker.gpa, resolved);
+    }
+
+    /// Mark every collected variable that reaches one of `rejected`.
+    fn markReaching(self: *RejectedCycleReach, rejected: []const Var) Allocator.Error!void {
+        const checker = self.checker;
+        const stack = &checker.type_visit_stack;
+        const stack_base = stack.items.len;
+        defer stack.items.len = stack_base;
+        for (rejected) |var_| try stack.append(checker.gpa, checker.types.resolveVar(var_).var_);
+        while (stack.items.len > stack_base) {
+            const var_ = stack.pop().?;
+            if ((try self.reaches.getOrPut(var_)).found_existing) continue;
+            var edge = self.last_edge.get(var_) orelse continue;
+            while (edge != no_edge) : (edge = self.edges.items[edge].next) {
+                try stack.append(checker.gpa, self.edges.items[edge].parent);
+            }
+        }
+    }
+};
+
+/// Whether any direct child of a node (`visitExprChildren`,
+/// `visitStatementChildren`) reaches a rejected cycle's variable
+/// (`retireCodeReachingRejectedCycles`).
+const RejectedCycleChildReach = struct {
+    reaching: *const std.DynamicBitSetUnmanaged,
+    found: bool = false,
+
+    fn expr(self: *RejectedCycleChildReach, child: CIR.Expr.Idx) Allocator.Error!void {
+        if (self.reaching.isSet(nodeSlot(child))) self.found = true;
+    }
+
+    fn boundPattern(self: *RejectedCycleChildReach, pattern: CIR.Pattern.Idx) Allocator.Error!void {
+        if (self.reaching.isSet(nodeSlot(pattern))) self.found = true;
+    }
+
+    fn reassignTarget(self: *RejectedCycleChildReach, pattern: CIR.Pattern.Idx) Allocator.Error!void {
+        if (self.reaching.isSet(nodeSlot(pattern))) self.found = true;
+    }
+};
 
 /// One type variable flowing into another through a recorded scheme use
 /// (`rejectPolymorphicRecursion`): the use gave the scheme variable `to` a
@@ -15906,11 +16395,15 @@ const FreshRank = enum { current, target };
 /// Unify `target_var` against freshly-built `content`. When `target_var` is a
 /// root flex placeholder we mutate its descriptor in place (the common case),
 /// saving a typeslot and a full unification run.
-fn isUnconstrainedFlex(content: types_mod.Content) bool {
-    return switch (content) {
+fn isUnconstrainedFlex(desc: types_mod.Descriptor) bool {
+    return switch (desc.content) {
         // A deferred literal's marker stands for its conversion (design.md
-        // "Deferred Literal Conversion"), which unification checks.
-        .flex => |flex| flex.constraints.isEmpty() and flex.literal == .none,
+        // "Deferred Literal Conversion"), and a row's kind requirement or an
+        // uncommitted record tail stands for what the row may become; the
+        // unifier checks both.
+        .flex => |flex| flex.constraints.isEmpty() and flex.literal == .none and
+            !desc.flags.requires_tag_row and !desc.flags.requires_record_row and
+            !desc.flags.uncommitted_record_tail,
         .rigid, .alias, .structure, .field_presence, .err => false,
     };
 }
@@ -15928,7 +16421,7 @@ fn unifyWithFresh(
     const resolved_target = self.types.resolveVar(target_var);
     switch (rank_policy) {
         .current => {
-            if (resolved_target.is_root and resolved_target.desc.rank == env.rank() and isUnconstrainedFlex(resolved_target.desc.content)) {
+            if (resolved_target.is_root and resolved_target.desc.rank == env.rank() and isUnconstrainedFlex(resolved_target.desc)) {
                 // The vast majority of the time, we call unify with on a placeholder
                 // CIR var. In this case, we can safely replace the type descriptor
                 // directly, saving a typeslot and unifcation run. A flex that
@@ -15951,7 +16444,7 @@ fn unifyWithFresh(
             _ = try self.unify(target_var, fresh_var, env);
         },
         .target => {
-            if (resolved_target.is_root and isUnconstrainedFlex(resolved_target.desc.content)) {
+            if (resolved_target.is_root and isUnconstrainedFlex(resolved_target.desc)) {
                 var desc = resolved_target.desc;
                 desc.content = content;
                 desc.flags = desc.flags.forKind(types_mod.types.ContentKind.of(content));
@@ -16162,6 +16655,10 @@ const PendingDefaultCheck = struct {
     field_name: Ident.Idx,
 };
 
+/// A pending field's instantiation interface. Its kind is shared, but
+/// each lookup gets a fresh instantiation of the payload.
+const PendingDestructScheme = struct { presence_var: Var, payload_var: Var };
+
 /// One record-destructure field awaiting the kind-directed binder judgment
 /// (see `pending_record_destructs` and `judgeRecordDestructBinds`).
 const PendingRecordDestruct = struct {
@@ -16172,7 +16669,9 @@ const PendingRecordDestruct = struct {
     payload_var: Var,
     /// The destructure binder (the sub-pattern's var).
     binder_var: Var,
-    field_name: Ident.Idx,
+    /// A bare, unannotated alias of a pending field carries the same
+    /// projection until the field kind is settled.
+    forwarded_to: ?CIR.Pattern.Idx = null,
     region: Region,
     /// The construct that owns the destructure pattern. A rejected binder
     /// relation retires it exactly like any other rejected pattern.
@@ -16551,8 +17050,12 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
 
         switch (stmt) {
             .s_expect => |expr_stmt| {
-                // Check the body expression
-                _ = try self.checkExpectBody(expr_stmt.body, &env, &Expected.none(), stmt_region);
+                // Check the body expression. An `expect!` body may run
+                // effects, so it has no effect slot to report them through.
+                switch (expr_stmt.kind) {
+                    .pure => _ = try self.checkExpectBody(expr_stmt.body, &env, &Expected.none(), stmt_region),
+                    .effectful => _ = try self.checkExpr(expr_stmt.body, &env, &expectBodyExpected(&Expected.none())),
+                }
                 const body_var: Var = ModuleEnv.varFrom(expr_stmt.body);
 
                 // Expects must be bool expressions
@@ -18280,8 +18783,9 @@ fn hoistedRootExprStep(
     if (self.exprHasDedicatedLiteralConversionRoot(expr)) return false;
     // A structural comparison or hash dispatches each component that declares
     // its own method, and a lookup supplies the evidence of the scheme it
-    // instantiates; either may need an unpromoted local procedure's context.
-    if (self.contextual_local_dispatch_exprs.contains(expr)) return false;
+    // instantiates; either may need its definition's context: an unpromoted
+    // local procedure's, or evidence the definition's scheme receives.
+    if (self.contextual_dispatch_exprs.contains(expr)) return false;
 
     const gpa = self.gpa;
     return switch (self.cir.store.exprKind(expr)) {
@@ -19277,10 +19781,13 @@ fn markRetiredPatternBindersErroneous(self: *Self, pattern_idx: CIR.Pattern.Idx)
 ///   reported as undetermined. Generalized entries are deliberately NOT skipped: a
 ///   generalized literal stays open and resolves per instantiation, which is
 ///   exactly why its chain is pinnable.
-/// - Everything reachable from the given lambda parameter spans (recorded as
-///   each lambda was checked—explicit upstream data): a direct dispatch
-///   hidden inside an uncalled function value can still be pinned when that
-///   function is called.
+///
+/// Everything reachable from the given lambda parameter spans (recorded as
+/// each lambda was checked—explicit upstream data) goes to the separate
+/// `lambda_param_pinnable`. A dispatch on a value of the receiver's type
+/// hidden inside a function value runs only once a call supplies that value,
+/// so those parameters can still pin it; an instantiated `where` contract can
+/// run on the type alone, so they never pin it (`judgeAmbiguityCandidate`).
 ///
 /// At a generalization event the inputs are the generalizing definition's own
 /// scheme root, open literals, and lambdas (`*_def_start` cursors); at the
@@ -19342,9 +19849,10 @@ fn finishAmbiguityPinnableSets(
         try self.collectReachableVars(resolved.var_, &self.pinnable_vars);
     }
 
+    self.lambda_param_pinnable.clearRetainingCapacity();
     for (lambda_param_spans) |arg_span| {
         for (self.cir.store.slicePatterns(arg_span)) |pattern_idx| {
-            try self.collectReachableVars(ModuleEnv.varFrom(pattern_idx), &self.pinnable_vars);
+            try self.collectReachableVars(ModuleEnv.varFrom(pattern_idx), &self.lambda_param_pinnable);
         }
     }
 
@@ -19797,9 +20305,10 @@ fn rejectTopLevelDestructure(self: *Self, def: CIR.Def, diagnostic: CIR.Diagnost
     }
 }
 
-/// Record an unannotated top-level value that always crashes. Its name binds
-/// nothing, and a selected root of its own evaluates its right-hand side for
-/// its effects, up to where it crashes, and archives nothing.
+/// Record a top-level value that always crashes and is unannotated, or
+/// annotated only erroneously. Its name binds nothing, and a selected root of
+/// its own evaluates its right-hand side for its effects, up to where it
+/// crashes, and archives nothing.
 fn recordValuelessTopLevelValue(self: *Self, def: CIR.Def) Allocator.Error!void {
     try self.markErroneousValuePattern(def.pattern);
     try self.selected_hoisted_roots.append(self.gpa, .{
@@ -19908,6 +20417,40 @@ fn replaceExprWithRuntimeErrorAfterOperands(
     self.retireInvalidatedRecordDefaults(expr_idx);
     const evaluated = try self.cir.store.appendExprSpan(kept);
     try self.cir.store.replaceExprWithRuntimeErrorAfter(expr_idx, diagnostic_idx, evaluated);
+    try self.runtime_errors_after_operands.append(self.gpa, expr_idx);
+}
+
+/// End the evaluated operands of each runtime error that evaluates operands
+/// before the first one whose type has come to reach an error since the
+/// runtime error replaced its expression, exactly as
+/// `replaceExprWithRuntimeErrorAfterOperands` ends them when the operand's
+/// type reaches an error at the replacement: such an operand is itself
+/// erroneous, so the crash happens where it would be evaluated. A lambda the
+/// runtime error evaluates can come to have an erroneous type this way when
+/// its body reads the value the runtime error replaced (`g = [1].map(|_n| g,
+/// h)` relates `g` to the rejected call's type, which becomes `.err` when
+/// the call is retired).
+fn endEvaluatedOperandsAtLateErroneousOperands(self: *Self) Allocator.Error!void {
+    // A store that has never held error content has no type to reach one.
+    if (!self.types.mayContainErrorState()) return;
+    const count = self.runtime_errors_after_operands.items.len;
+    var index: usize = 0;
+    while (index < count) : (index += 1) {
+        const expr_idx = self.runtime_errors_after_operands.items[index];
+        const runtime_error = self.cir.store.exprAs(expr_idx, .e_runtime_error) orelse continue;
+        const evaluated = self.cir.store.sliceExpr(runtime_error.evaluated);
+        const erroneous_index = for (evaluated, 0..) |operand, operand_index| {
+            if (self.cir.store.exprKind(operand) == .e_runtime_error or self.erroneous_value_exprs.contains(operand)) continue;
+            if (try self.varReachesError(ModuleEnv.varFrom(operand))) break operand_index;
+        } else continue;
+        const start: u32 = @intCast(self.retired_operand_pool.items.len);
+        defer self.retired_operand_pool.shrinkRetainingCapacity(start);
+        try self.retired_operand_pool.appendSlice(self.gpa, evaluated[0 .. erroneous_index + 1]);
+        try self.replaceExprWithRuntimeErrorAfterOperands(expr_idx, runtime_error.diagnostic, .{ .start = start, .len = @intCast(erroneous_index + 1) });
+    }
+    // Each runtime error ended above was appended again, and is already
+    // listed.
+    self.runtime_errors_after_operands.shrinkRetainingCapacity(count);
 }
 
 fn literalDispatchPlanMatchesConstraint(
@@ -20592,9 +21135,9 @@ const AmbiguitySelection = struct {
 ///   constraint's body actually requires the method or an in-module dispatch
 ///   uses it. The caller-pinnability test in `judgeAmbiguityCandidate` then
 ///   distinguishes a valid polymorphic obligation (the receiver reaches the
-///   exported scheme interface or a generalized instantiated function's
-///   arguments) from a body-local dead end. This applies equally to direct
-///   discards and values discarded through local aliases.
+///   exported scheme interface, or is an argument type of a generalized
+///   instantiated function) from a body-local dead end. This applies equally
+///   to direct discards and values discarded through local aliases.
 /// - A receiver carrying a literal-conversion constraint is never reported as
 ///   ambiguous: defaulting owns it. The selection still identifies a
 ///   body-required non-literal contract, when present, because the shared
@@ -20714,10 +21257,18 @@ fn selectAmbiguityConstraint(
 /// Variables exported through the enclosing scheme's arguments or result still
 /// count, but lambda parameters local to the already-instantiated call do not
 /// (issue 9657: a receiver pinned to a type that lacks the method). Everything
-/// else uses the broader set: its dispatch lives in another body (the
-/// body-forced hole, issue 9644) or is a direct dispatch on a value a future
-/// call can still pin, so an (even nested) lambda parameter an enclosing caller
-/// can pin is not a dead end.
+/// else uses the broader set: the scheme interface, open literals and the
+/// requirement relations.
+///
+/// Lambda parameters (`lambda_param_pinnable`) pin only a dispatch on a value
+/// of the receiver's type: that value exists only once a caller supplies one.
+/// They never pin an instantiated `where` contract the scheme's body requires
+/// (the body-forced hole, issue 9644). That body can dispatch on the type
+/// alone (`Json.parse` calls `Shape.parser_for`, `Iter.sum` calls
+/// `item.default`), and a lambda's caller can supply a value of the
+/// parameter's type that leaves the receiver open (`run = |f| f([])` calling
+/// `|l| Json.to_str(l)`), so the contract would run with no owner. Generalized
+/// rank pins nothing either.
 fn judgeAmbiguityCandidate(
     self: *Self,
     candidate: AmbiguityCandidate,
@@ -20753,27 +21304,45 @@ fn judgeAmbiguityCandidate(
     }
 
     // A generalized constrained function value can outlive this judgment even
-    // when a temporary scheme copy is absent from the current outer root. Its
-    // future caller can pin receivers that occur in the function's arguments.
-    // Result-only receivers do not qualify here: they must escape through the
-    // enclosing scheme interface (covered by the sets below), which distinguishes
-    // a generic wrapper from a discarded Json.parse result.
+    // when a temporary scheme copy is absent from the current outer root. A
+    // future call of it can pin a receiver that is one of the function's
+    // argument types: the call supplies a value of exactly that type, and a
+    // value of a type nothing determines exists only where a dispatch that is
+    // judged on its own produced it. A use that is a call's callee (direct or
+    // forwarded through a block, conditional, or match) has no future call: its
+    // arguments are the ones this call supplies, so it is judged by the sets
+    // below. A receiver reachable from a lambda parameter never qualifies
+    // either: higher-order calls like `(|f| f(v))(Json.to_str)` or
+    // `List.map(xs, Json.to_str)` inside an enclosing function still leave the
+    // contract unpinned when the lambda parameter is unpinned. A receiver that
+    // is only a component of an argument's type does not qualify either: the
+    // argument can leave it open (an empty list, an `Err`, a function), as
+    // `Iter.sum(List.iter(xs))` does when `xs` is empty. Result-only receivers
+    // must escape through the enclosing scheme interface (covered by the sets
+    // below), which distinguishes a generic wrapper from a discarded
+    // Json.parse result.
+    const use_is_called = selection != null and self.calleeUseConsumer(selection.?.constraint.fn_var) != null;
     if (!candidate.requires_current_resolution and
         only_where_clause_contracts and
+        !use_is_called and
+        !self.lambda_param_pinnable.contains(resolved_var) and
         resolved_rank == .generalized and
         candidate.source == .instantiation and
-        try self.instantiationArgumentsCanPin(candidate.instantiation_expr.get(), resolved_var))
+        try self.receiverIsInstantiatedArgument(candidate.instantiation_expr.get(), resolved_var))
     {
         return;
     }
 
+    const contract = selection != null and selection.?.is_instantiated_where_clause;
     const pinnable = if (candidate.requires_current_resolution or
-        (selection != null and
-            selection.?.is_instantiated_where_clause and
-            selection.?.where_dispatch_use != null))
+        (contract and selection.?.where_dispatch_use != null))
         self.external_pinnable.contains(resolved_var)
+    else if (self.pinnable_vars.contains(resolved_var))
+        true
+    else if (contract)
+        false
     else
-        self.pinnable_vars.contains(resolved_var);
+        self.lambda_param_pinnable.contains(resolved_var);
     if (pinnable) return;
 
     // An unpinned scheme instantiation with a default is not ambiguous. Its
@@ -20815,20 +21384,106 @@ fn isFinalCodecInstanceCopy(self: *Self, resolved_var: Var) bool {
     return false;
 }
 
-fn instantiationArgumentsCanPin(
+fn unwrapAliasResolvedVar(self: *Self, var_: Var) @TypeOf(self.types.resolveVar(var_)) {
+    var guard = types_mod.debug.IterationGuard.init("unwrapAliasResolvedVar");
+    var resolved = self.types.resolveVar(var_);
+    while (resolved.desc.content == .alias) {
+        guard.tick();
+        resolved = self.types.resolveVar(self.types.getAliasBackingVar(resolved.desc.content.alias));
+    }
+    return resolved;
+}
+
+/// Collect variables structurally reachable inside `root` (descending through
+/// `.alias` layers and compound `.structure` shapes, without expanding
+/// constraints attached to intermediate `.flex`/`.rigid` variables).
+fn collectTypeStructureVars(self: *Self, root: Var, out: anytype) std.mem.Allocator.Error!void {
+    const pending = &self.reachable_pending;
+    pending.clearRetainingCapacity();
+    try pending.append(self.gpa, root);
+    while (pending.pop()) |var_| {
+        const resolved = self.types.resolveVar(var_);
+        if (out.contains(resolved.var_)) continue;
+        try out.insert(resolved.var_);
+
+        switch (resolved.desc.content) {
+            .err, .field_presence, .flex, .rigid => {},
+            .alias => |alias| try pending.append(self.gpa, self.types.getAliasBackingVar(alias)),
+            .structure => |flat| switch (flat) {
+                .tuple => |tuple| try pending.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
+                .nominal_type => |nominal| try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal)),
+                .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                    try pending.appendSlice(self.gpa, self.types.sliceVars(func.args));
+                    try pending.append(self.gpa, func.ret);
+                },
+                .record => |record| {
+                    const fields = self.types.getRecordFieldsSlice(record.fields);
+                    for (fields.items(.presence)) |presence| {
+                        try pending.append(self.gpa, presence.typeVar());
+                        if (presence.presenceVar()) |presence_var| try pending.append(self.gpa, presence_var);
+                    }
+                    try pending.append(self.gpa, record.ext);
+                },
+                .tag_union => |tag_union| {
+                    const tags = self.types.getTagsSlice(tag_union.tags);
+                    for (tags.items(.args)) |tag_args| try pending.appendSlice(self.gpa, self.types.sliceVars(tag_args));
+                    try pending.append(self.gpa, tag_union.ext);
+                },
+                .empty_record, .empty_tag_union => {},
+            },
+        }
+    }
+}
+
+/// Whether `resolved_var` is one of the argument types of the function the
+/// instantiation at `instantiation_expr` produced, or is reached from a bare
+/// constrained variable argument (peeling transparent aliases) solely through
+/// `where`-clause contract signatures (`b -> Iter(item)` -> `item.iter`).
+/// Components inside structured arguments (`List(elem)`) and non-`where`
+/// constraints are never entered.
+fn receiverIsInstantiatedArgument(
     self: *Self,
     instantiation_expr: ?CIR.Expr.Idx,
     resolved_var: Var,
-) Allocator.Error!bool {
+) std.mem.Allocator.Error!bool {
     const expr_idx = instantiation_expr orelse return false;
     const func = self.functionTypeFromVar(ModuleEnv.varFrom(expr_idx)) orelse return false;
 
-    var reached = self.reach_marks.acquire();
-    defer self.reach_marks.release(&reached);
+    var visited = self.reach_marks.acquire();
+    defer self.reach_marks.release(&visited);
+    var reached = self.reach_sets.acquire();
+    defer self.reach_sets.release(&reached);
+    var queue = std.ArrayListUnmanaged(Var).empty;
+    defer queue.deinit(self.gpa);
+
     for (self.types.sliceVars(func.args)) |arg| {
-        try self.collectReachableVars(arg, &reached);
+        const arg_resolved = self.unwrapAliasResolvedVar(arg);
+        if (arg_resolved.var_ == resolved_var) return true;
+        if (contentConstraintRange(arg_resolved.desc.content) == null) continue;
+        if (!try visited.testAndInsert(arg_resolved.var_)) {
+            try queue.append(self.gpa, arg_resolved.var_);
+        }
     }
-    return reached.contains(resolved_var);
+
+    while (queue.pop()) |current| {
+        const current_resolved = self.types.resolveVar(current);
+        const constraint_range = contentConstraintRange(current_resolved.desc.content) orelse continue;
+        for (self.types.sliceStaticDispatchConstraints(constraint_range)) |constraint| {
+            if (constraint.origin != .where_clause) continue;
+            reached.clearRetainingCapacity();
+            try self.collectTypeStructureVars(constraint.fn_var, &reached);
+            var iter = reached.constKeyIterator();
+            while (iter.next()) |reached_var| {
+                const candidate = self.unwrapAliasResolvedVar(reached_var);
+                if (candidate.var_ == resolved_var) return true;
+                if (contentConstraintRange(candidate.desc.content) == null) continue;
+                if (!try visited.testAndInsert(candidate.var_)) {
+                    try queue.append(self.gpa, candidate.var_);
+                }
+            }
+        }
+    }
+    return false;
 }
 
 /// The generalization-time ambiguity rule. Runs immediately after a
@@ -21905,6 +22560,9 @@ fn recordCurrentFunctionEffectDependency(self: *Self, function_var: Var, call_re
 /// A dispatch whose selected target is a method declared inside a function
 /// body calls a local procedure of that body; unless checking promoted that
 /// procedure, a caller-less root has no declaration context in which to call it.
+/// A dispatch whose relation is a requirement published on the enclosing
+/// binding's scheme reads its evidence from that binding's caller, which a
+/// caller-less root does not have.
 fn staticDispatchAllowsHoistedRoot(
     self: *Self,
     concreteness: *HoistedTypeConcreteness,
@@ -21912,7 +22570,7 @@ fn staticDispatchAllowsHoistedRoot(
     callable_var: Var,
 ) Allocator.Error!bool {
     if (!self.varIsFunctionType(callable_var) or try self.varIsEffectfulFunction(callable_var)) return false;
-    if (self.contextual_local_dispatch_fn_vars.contains(callable_var)) return false;
+    if (self.contextual_dispatch_fn_vars.contains(callable_var)) return false;
     return try self.hoistedRootTypeIsConcrete(concreteness, .data_constant, dispatcher_var);
 }
 
@@ -23014,7 +23672,9 @@ fn generateForClauseAliasApplication(
     self: *Self,
     anno_var: Var,
     decl_var: Var,
+    anno_name: Ident.Idx,
     anno_arg_vars: []const Var,
+    anno_region: Region,
     env: *Env,
 ) std.mem.Allocator.Error!void {
     const decl_resolved = self.types.resolveVar(decl_var).desc.content;
@@ -23024,12 +23684,20 @@ fn generateForClauseAliasApplication(
             try self.markErroneous(anno_var);
             return;
         },
-        .flex, .rigid, .field_presence, .structure => {
-            std.debug.assert(false);
-            try self.markErroneous(anno_var);
-            return;
-        },
+        .flex, .rigid, .field_presence, .structure => base.invariant("check invariant violated: a for-clause alias declaration resolves to an alias or an error", .{}),
     };
+
+    const num_expected_args = self.types.sliceAliasArgs(decl_alias).len;
+    if (anno_arg_vars.len != num_expected_args) {
+        _ = try self.problems.appendProblem(.{ .type_apply_mismatch_arities = .{
+            .type_name = anno_name,
+            .region = anno_region,
+            .num_expected_args = @intCast(num_expected_args),
+            .num_actual_args = @intCast(anno_arg_vars.len),
+        } });
+        try self.markErroneous(anno_var);
+        return;
+    }
 
     try self.unifyWith(
         anno_var,
@@ -23436,10 +24104,17 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: Fx, env: *Env) std.m
     // erroneous at the use. The value is still evaluated once, for its
     // effects, by a root of its own (`recordValuelessTopLevelValue`). An
     // effectful value is rejected instead, and never evaluated at compile time.
-    const value_always_crashes = applied_annotation == null and platform_required == null and !def_does_fx.isEffectful() and
+    // An erroneous annotation declares no type, so a value annotated with one
+    // is unannotated here: its right-hand side is already the runtime error,
+    // and every use of it is erroneous at the use. An annotation-only or
+    // hosted declaration has no right-hand side to evaluate.
+    const annotation_erroneous = if (applied_annotation) |annotation_idx| self.cir.store.getAnnotation(annotation_idx).erroneous else false;
+    const def_expr_kind = self.cir.store.exprKind(def.expr);
+    const has_body = def_expr_kind != .e_anno_only and def_expr_kind != .e_hosted_lambda;
+    const value_always_crashes = (applied_annotation == null or (annotation_erroneous and has_body)) and platform_required == null and !def_does_fx.isEffectful() and
         self.patternNodeTag(def.pattern) == .pattern_identifier and
         !def_is_function and
-        try self.exprAlwaysCrashes(def.expr, .erroneous_values_crash);
+        ((annotation_erroneous and has_body) or try self.exprAlwaysCrashes(def.expr, .erroneous_values_crash));
     if (value_always_crashes) {
         try self.recordValuelessTopLevelValue(def);
     } else if (applied_annotation == null and platform_required == null and try self.exprAlwaysCrashes(def.expr, .only_explicit_crashes)) {
@@ -25405,7 +26080,9 @@ fn finalizeFunctionEffectsAtBoundary(self: *Self, roots: []const BoundaryRoot) A
         const func = content.structure.fn_unbound;
         if (func.effect_deps.len() == 0) continue;
         if (self.function_effect_resolution.solvedState(resolved.var_) == .effectful) {
-            try self.types.setVarContent(resolved.var_, .{ .structure = .{ .fn_effectful = func } });
+            // An effectful function's effect is decided, so it keeps no
+            // dependency formula.
+            try self.types.setVarContent(resolved.var_, .{ .structure = .{ .fn_effectful = .{ .args = func.args, .ret = func.ret } } });
         }
     }
     self.function_effect_resolution.reset();
@@ -26290,6 +26967,7 @@ fn registerLocalNominalDecl(
             .valid = true,
             .context_len = std.math.cast(u16, context.len) orelse return error.OutOfMemory,
             .padded = self.nominalDeclHasUnnamedFields(@fromBackingInt(decl_statement)),
+            .non_exhaustive = self.cir.store.statementView(@fromBackingInt(decl_statement)).s_nominal_decl.decode().is_non_exhaustive,
         },
     });
 }
@@ -27419,7 +28097,11 @@ fn widenedRowCopy(self: *Self, row: Var, env: *Env, region: Region) std.mem.Allo
     if (kept_tail) |tail| {
         if (!payload_widened) return self.types.resolveVar(row).var_;
         const copy = try self.freshFromContent(try self.types.mkTagUnion(tags, tail), env, region);
-        try self.widened_kept_tail_rows.append(self.gpa, .{ .source = self.types.resolveVar(row).var_, .copy = copy });
+        if (!self.tagRowCanLift(row)) {
+            try self.types.markAnnotationTagUnion(copy);
+        } else {
+            try self.widened_kept_tail_rows.append(self.gpa, .{ .source = self.types.resolveVar(row).var_, .copy = copy });
+        }
         return copy;
     }
     const ext = try self.freshFromContent(.{ .flex = Flex.init() }, env, region);
@@ -27436,6 +28118,13 @@ fn widenedRowCopy(self: *Self, row: Var, env: *Env, region: Region) std.mem.Allo
             .alias, .rigid, .field_presence, .err => false,
         });
     }
+    // Preserve unliftability across re-opening (`annotation_tag_union`), and
+    // record liftable rows so lifting the copy lifts the source row too.
+    if (!self.tagRowCanLift(row)) {
+        try self.types.markAnnotationTagUnion(copy);
+    } else {
+        try self.widened_kept_tail_rows.append(self.gpa, .{ .source = self.types.resolveVar(row).var_, .copy = copy });
+    }
     try self.widened_use_rows.append(self.gpa, .{ .value_row = self.types.resolveVar(row).var_, .use_row = copy });
     return copy;
 }
@@ -27447,7 +28136,6 @@ fn widenedRowCopy(self: *Self, row: Var, env: *Env, region: Region) std.mem.Allo
 fn widenedClosedRowsCopy(self: *Self, value_var: Var, use_expr: CIR.Expr.Idx, env: *Env, region: Region, scope: ?*ResultScope) std.mem.Allocator.Error!?Var {
     try self.computeCoercionReach(value_var, env, scope);
     self.widened_use_copies.clearRetainingCapacity();
-    self.widened_kept_tail_rows.clearRetainingCapacity();
     self.widen_closed_rows_only = true;
     defer self.widen_closed_rows_only = false;
     const copy = try self.widenedReachCopy(value_var, use_expr, env, region);
@@ -27464,6 +28152,8 @@ const ResultWidening = struct {
     wide_var: Var,
     rows_start: u32,
     rows_end: u32,
+    lifts_start: u32,
+    lifts_end: u32,
     /// The copy's placeholders in `deferred_result_relations`.
     deferred_start: u32,
     deferred_end: u32,
@@ -27482,6 +28172,7 @@ const ResultWidening = struct {
 fn widenResultValue(self: *Self, expr_idx: CIR.Expr.Idx, env: *Env, scope: *ResultScope) std.mem.Allocator.Error!?ResultWidening {
     try self.judgeRecordDestructBinds(env);
     const rows_start: u32 = @intCast(self.widened_use_rows.items.len);
+    const lifts_start: u32 = @intCast(self.widened_kept_tail_rows.items.len);
     const deferred_start: u32 = @intCast(self.deferred_result_relations.items.len);
     const wide_var = try self.widenedClosedRowsCopy(
         ModuleEnv.varFrom(expr_idx),
@@ -27489,49 +28180,203 @@ fn widenResultValue(self: *Self, expr_idx: CIR.Expr.Idx, env: *Env, scope: *Resu
         env,
         self.cir.store.getExprRegion(expr_idx),
         if (self.result_relation_defers) scope else null,
-    ) orelse return null;
+    ) orelse {
+        std.debug.assert(self.widened_use_rows.items.len == rows_start);
+        std.debug.assert(self.widened_kept_tail_rows.items.len == lifts_start);
+        std.debug.assert(self.deferred_result_relations.items.len == deferred_start);
+        return null;
+    };
     return .{
         .expr_idx = expr_idx,
         .wide_var = wide_var,
         .rows_start = rows_start,
         .rows_end = @intCast(self.widened_use_rows.items.len),
+        .lifts_start = lifts_start,
+        .lifts_end = @intCast(self.widened_kept_tail_rows.items.len),
         .deferred_start = deferred_start,
         .deferred_end = @intCast(self.deferred_result_relations.items.len),
     };
 }
 
-/// An open row the widening copy kept the tail of, and that copy.
+/// A liftable row copied by widening (`source`), paired with that `copy`.
 const KeptTailRow = struct {
     source: Var,
     copy: Var,
+    done: bool = false,
 };
 
 /// A row coercion never changes a value's nominal identity (design.md "Row
-/// Subsumption"): a kept-tail copy the relation lifted into a nominal has a
+/// Subsumption"): a liftable copy the relation lifted into a nominal has a
 /// source that is the same construction, so the source lifts into that
 /// nominal at its own arguments. The coercion then relates the nominal at
 /// the value's arguments to the nominal at the result's. Returns whether
 /// every source lifted.
-/// Inside a probe (`probe`), each lift is a relation the probe keeps.
-fn liftKeptTailSources(self: *Self, env: *Env, ctx: problem.Context, probe: ?*Probe) std.mem.Allocator.Error!bool {
-    for (self.widened_kept_tail_rows.items) |kept| {
-        const nominal = self.resolvedNominalOrNull(kept.copy) orelse continue;
-        if (self.resolvedNominalOrNull(kept.source) != null) continue;
-        const arg_count = self.types.sliceNominalArgs(nominal).len;
-        const region = self.getRegionAt(kept.source);
-        const args = try self.gpa.alloc(Var, arg_count);
-        defer self.gpa.free(args);
-        for (args) |*arg| arg.* = try self.fresh(env, region);
-        var lifted = nominal;
-        lifted.args = try self.types.appendVars(args);
-        const target = try self.freshFromContent(.{ .structure = .{ .nominal_type = lifted } }, env, region);
-        const opts = unifyOptionsForContext(ctx, .write_no_report);
-        if (probe) |open| {
-            if (!(try self.probeRelate(open, kept.source, target, opts)).isAccepted()) return false;
-            try self.probeKeep(open, target);
-        } else if (!(try self.runUnify(kept.source, target, env, &opts)).isAccepted()) return false;
+/// Inside a probe (`probe`), each lift is a relation the probe keeps (when
+/// `probe.env != null`).
+fn liftKeptTailSources(self: *Self, env: ?*Env, ctx: problem.Context, probe: ?*Probe, start: usize) std.mem.Allocator.Error!bool {
+    while (true) {
+        var progressed = false;
+        for (self.widened_kept_tail_rows.items[start..]) |kept| {
+            if (kept.done) continue;
+            const nominal = self.resolvedNominalOrNull(kept.copy) orelse continue;
+            const resolved_source = self.types.resolveVar(kept.source);
+            if (resolved_source.desc.content == .err) continue;
+            if (self.resolvedNominalOrNull(kept.source) != null) continue;
+            const source_rank = resolved_source.desc.rank;
+            const arg_count = self.types.sliceNominalArgs(nominal).len;
+            const region = self.getRegionAt(kept.source);
+            const args = try self.gpa.alloc(Var, arg_count);
+            defer self.gpa.free(args);
+            const target = target: {
+                if (probe) |open| {
+                    if (open.env == null) {
+                        for (args) |*arg| {
+                            arg.* = try self.types.fresh();
+                            try self.setVarRegion(arg.*, region);
+                        }
+                        var lifted = nominal;
+                        lifted.args = try self.types.appendVars(args);
+                        const v = try self.types.freshFromContent(.{ .structure = .{ .nominal_type = lifted } });
+                        try self.setVarRegion(v, region);
+                        break :target v;
+                    }
+                }
+                if (source_rank == .generalized) return false;
+                const active_env = if (probe) |open| open.env.? else env.?;
+                const target_rank = if (@backingInt(source_rank) < @backingInt(active_env.rank())) source_rank else active_env.rank();
+                for (args) |*arg| arg.* = try self.freshFromContentAtRank(.{ .flex = Flex.init() }, active_env, region, target_rank);
+                var lifted = nominal;
+                lifted.args = try self.types.appendVars(args);
+                break :target try self.freshFromContentAtRank(.{ .structure = .{ .nominal_type = lifted } }, active_env, region, target_rank);
+            };
+            const opts = unifyOptionsForContext(ctx, .write_no_report);
+            if (probe) |open| {
+                if (!(try self.probeRelate(open, kept.source, target, opts)).isAccepted()) return false;
+                if (open.env != null) try self.probeKeep(open, target);
+            } else if (!(try self.runUnify(kept.source, target, env.?, &opts)).isAccepted()) return false;
+            if (self.resolvedNominalOrNull(kept.source) != null) progressed = true;
+        }
+        if (!progressed) return true;
     }
-    return true;
+}
+
+const WidenedLiftScope = enum {
+    /// Check inside an `if`/`match` result accumulator after branches unify; do not retire entries yet.
+    branch_settle,
+    /// Lift entries owned by `env.rank()` (or enclosing? No, skip `source_rank < env.rank()`) before defaulting/dispatch, keeping unlifted copies open.
+    boundary_open,
+    /// Judge and retire entries owned by `env.rank()` at its generalization boundary; leave `source_rank < env.rank()` pending.
+    boundary,
+    /// Settle all remaining entries at module finalization.
+    finalize,
+};
+
+/// Settle any recorded widened source whose copy later lifted into a nominal
+/// (for instance when a branch accumulator unified with an expected result or
+/// enclosing binding).
+fn liftPendingWidenedSources(self: *Self, env: *Env, start: usize, scope: WidenedLiftScope) std.mem.Allocator.Error!void {
+    const defer_enclosing = scope == .boundary_open or scope == .boundary;
+    const mark_lifted = scope != .branch_settle;
+    while (true) {
+        var progressed = false;
+        for (self.widened_kept_tail_rows.items[start..]) |*kept| {
+            if (kept.done) continue;
+            const resolved_source = self.types.resolveVar(kept.source);
+            if (resolved_source.desc.content == .err) {
+                if (mark_lifted) kept.done = true;
+                continue;
+            }
+            const source_rank = resolved_source.desc.rank;
+            if (source_rank == .generalized) {
+                if (mark_lifted) kept.done = true;
+                continue;
+            }
+            if (defer_enclosing and @backingInt(source_rank) < @backingInt(env.rank())) continue;
+            if (self.resolvedNominalOrNull(kept.source) != null) {
+                if (mark_lifted) kept.done = true;
+                continue;
+            }
+            const nominal = self.resolvedNominalOrNull(kept.copy) orelse continue;
+            const target_rank = if (@backingInt(source_rank) < @backingInt(env.rank())) source_rank else env.rank();
+            const arg_count = self.types.sliceNominalArgs(nominal).len;
+            const region = self.getRegionAt(kept.source);
+            const args = try self.gpa.alloc(Var, arg_count);
+            defer self.gpa.free(args);
+            for (args) |*arg| arg.* = try self.freshFromContentAtRank(.{ .flex = Flex.init() }, env, region, target_rank);
+            var lifted = nominal;
+            lifted.args = try self.types.appendVars(args);
+            const target = try self.freshFromContentAtRank(.{ .structure = .{ .nominal_type = lifted } }, env, region, target_rank);
+            var probe = self.beginProbe(.widened_result, env);
+            const result = try self.probeRelate(&probe, target, kept.source, unifyOptionsForContext(.none, .write_no_report));
+            if (result.isAccepted()) {
+                try self.probeKeep(&probe, kept.source);
+                try self.probeYes(&probe);
+                if (self.resolvedNominalOrNull(kept.source) != null) progressed = true;
+                if (mark_lifted) kept.done = true;
+                continue;
+            }
+            try self.probeNo(&probe);
+            const mismatch_ctx = self.mismatchContext(.none, kept.source);
+            _ = try self.appendTypeMismatch(target, kept.source, mismatch_ctx);
+            try self.types.poisonOnMismatch(target, kept.source);
+            if (mark_lifted) kept.done = true;
+        }
+        if (!progressed) break;
+    }
+    switch (scope) {
+        .branch_settle, .boundary_open => {},
+        .boundary => {
+            for (self.widened_kept_tail_rows.items[start..]) |*kept| {
+                if (kept.done) continue;
+                const resolved_source = self.types.resolveVar(kept.source);
+                if (resolved_source.desc.content == .err or
+                    resolved_source.desc.rank == .generalized or
+                    @backingInt(resolved_source.desc.rank) >= @backingInt(env.rank()))
+                {
+                    kept.done = true;
+                }
+            }
+        },
+        .finalize => {
+            for (self.widened_kept_tail_rows.items[start..]) |*kept| kept.done = true;
+        },
+    }
+    if (mark_lifted) {
+        while (self.first_pending_widened_lift < self.widened_kept_tail_rows.items.len and
+            self.widened_kept_tail_rows.items[self.first_pending_widened_lift].done)
+        {
+            self.first_pending_widened_lift += 1;
+        }
+    }
+}
+
+/// Whether `row` is a tag union whose own shape allows lifting into a nominal
+/// type (mirrors `unify.unifyTagUnionWithNominal` and `unify.tagRowLiftable`).
+fn tagRowCanLift(self: *const Self, row: Var) bool {
+    var current = row;
+    var at_tag_head = true;
+    var remaining = self.types.len();
+    while (remaining > 0) : (remaining -= 1) {
+        const resolved = self.types.resolveVar(current);
+        switch (resolved.desc.content) {
+            .alias => |alias| current = self.types.getAliasBackingVar(alias),
+            .structure => |flat| switch (flat) {
+                .tag_union => |tag_union| {
+                    if (at_tag_head) {
+                        at_tag_head = false;
+                        if (resolved.desc.flags.nominal_backing_structure) return false;
+                    }
+                    if (resolved.desc.flags.annotation_tag_union) return false;
+                    current = tag_union.ext;
+                },
+                .empty_tag_union => return resolved.desc.flags.uncommitted_tag_tail or resolved.desc.flags.nominal_backing_structure,
+                .record, .empty_record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => return false,
+            },
+            .flex => return !resolved.desc.flags.bounded_row_ext,
+            .rigid, .field_presence, .err => return false,
+        }
+    }
+    base.invariant("checker invariant violated: a tag row's extension chain is cyclic", .{});
 }
 
 /// The nominal type `var_` resolves to through aliases, or null.
@@ -27571,6 +28416,9 @@ fn recordResultWidening(self: *Self, widening: ResultWidening, expected: Var, ct
 fn discardResultWidening(self: *Self, widening: ResultWidening) void {
     std.debug.assert(self.widened_use_rows.items.len == widening.rows_end);
     self.widened_use_rows.shrinkRetainingCapacity(widening.rows_start);
+    std.debug.assert(self.widened_kept_tail_rows.items.len == widening.lifts_end);
+    self.widened_kept_tail_rows.shrinkRetainingCapacity(widening.lifts_start);
+    self.first_pending_widened_lift = @min(self.first_pending_widened_lift, widening.lifts_start);
     std.debug.assert(self.deferred_result_relations.items.len == widening.deferred_end);
     self.deferred_result_relations.shrinkRetainingCapacity(widening.deferred_start);
 }
@@ -30460,6 +31308,11 @@ fn stepApplyAnnoGen(self: *Self, frame: *AnnoGenFrame, a: CIR.TypeAnno.Apply, in
             return annoGenChild(anno_args[arg_index], arg_ctx, arg_polarity);
         }
 
+        if (!try self.requireRecordRowArguments(state.positions, anno_arg_vars, env, anno_region)) {
+            try self.markErroneous(anno_var);
+            return anno_gen_done;
+        }
+
         // Both external forms need the same resolved reference; only how
         // the owning module is named differs, so resolve it once.
         const external_resolution: ?ExternalType = switch (a.base) {
@@ -30477,7 +31330,7 @@ fn stepApplyAnnoGen(self: *Self, frame: *AnnoGenFrame, a: CIR.TypeAnno.Apply, in
                 if (self.isForClauseAliasStatement(local.decl_idx)) {
                     // The annotation joins a variable every reference shares.
                     self.annotation_generation_is_retainable = false;
-                    try self.generateForClauseAliasApplication(anno_var, decl_var, anno_arg_vars, env);
+                    try self.generateForClauseAliasApplication(anno_var, decl_var, a.name, anno_arg_vars, anno_region, env);
                     return anno_gen_done;
                 }
 
@@ -30991,6 +31844,7 @@ fn stepRecordAnnoGen(self: *Self, frame: *AnnoGenFrame, rec: std.meta.fieldInfo(
         ModuleEnv.varFrom(ext_anno_idx)
     else
         try self.freshFromContent(.{ .structure = .empty_record }, env, anno_region);
+    try self.types.requireRecordRow(ext_var);
 
     // Create the type for the anno in the store
     try self.unifyWith(
@@ -31050,6 +31904,55 @@ fn whereAliasLocalDecl(self: *Self, alias_anno_idx: CIR.TypeAnno.Idx) ?CIR.State
         .s_runtime_error,
         => null,
     };
+}
+
+/// Require every argument an application passes for a formal its declaration
+/// writes after a record's `..` to be a record row (design.md "Record Row
+/// Variables"), returning whether they all are. The formal's positions answer
+/// for the whole declaration however its generation is ordered, so a recursive
+/// reference and an alias naming a nominal type not yet generated are held to
+/// the same rule.
+fn requireRecordRowArguments(
+    self: *Self,
+    positions: ApplicationPositions,
+    anno_arg_vars: []const Var,
+    env: *Env,
+    region: Region,
+) Allocator.Error!bool {
+    var all_rows = true;
+    for (anno_arg_vars, 0..) |arg_var, index| {
+        const formal = positions.at(index) orelse continue;
+        if (!formal.record_row) continue;
+        var current = arg_var;
+        var guard = types_mod.debug.IterationGuard.init("requireRecordRowArguments");
+        while (true) {
+            guard.tick();
+            switch (self.types.resolveVar(current).desc.content) {
+                .alias => |alias| {
+                    current = self.types.getAliasBackingVar(alias);
+                    continue;
+                },
+                .flex, .rigid => try self.types.requireRecordRow(current),
+                .structure => |flat_type| switch (flat_type) {
+                    .record, .empty_record => {},
+                    .tuple,
+                    .nominal_type,
+                    .fn_pure,
+                    .fn_effectful,
+                    .fn_unbound,
+                    .tag_union,
+                    .empty_tag_union,
+                    => {
+                        try self.reportInvalidAliasRow(.record, arg_var, env, region);
+                        all_rows = false;
+                    },
+                },
+                .field_presence, .err => {},
+            }
+            break;
+        }
+    }
+    return all_rows;
 }
 
 fn validateAliasRows(self: *Self, var_: Var, env: *Env, region: Region) Allocator.Error!bool {
@@ -31387,6 +32290,7 @@ fn stepRecordRow(self: *Self, frame: *RecordRowFrame, env: *Env, region: Region)
                             },
                         },
                         .flex, .rigid => {
+                            try self.types.requireRecordRow(current);
                             frame.open_tail = resolved.var_;
                             return .finished;
                         },
@@ -31559,20 +32463,21 @@ fn setBuiltinTypeContent(
     defer trace.end();
 
     switch (anno_builtin_type) {
-        // Phase 5: Use nominal types from Builtin instead of special .num content
-        .u8 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.u8), env),
-        .u16 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.u16), env),
-        .u32 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.u32), env),
-        .u64 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.u64), env),
-        .u128 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.u128), env),
-        .i8 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.i8), env),
-        .i16 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.i16), env),
-        .i32 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.i32), env),
-        .i64 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.i64), env),
-        .i128 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.i128), env),
-        .f32 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.f32), env),
-        .f64 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.f64), env),
-        .dec => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.dec), env),
+        inline .u8, .u16, .u32, .u64, .u128, .i8, .i16, .i32, .i64, .i128, .f32, .f64, .dec => |number| {
+            // Number types take no type arguments.
+            if (anno_args.len != 0) {
+                _ = try self.problems.appendProblem(.{ .type_apply_mismatch_arities = .{
+                    .type_name = anno_builtin_name,
+                    .region = anno_region,
+                    .num_expected_args = 0,
+                    .num_actual_args = @intCast(anno_args.len),
+                } });
+                try self.markErroneous(anno_var);
+                return;
+            }
+
+            try self.unifyWith(anno_var, try self.mkNumberTypeContent(@field(CIR.NumKind, @tagName(number))), env);
+        },
         .list => {
             // Then check arity
             if (anno_args.len != 1) {
@@ -32210,8 +33115,7 @@ fn stepPatternCheck(
                         try self.pending_record_destructs.append(self.gpa, .{
                             .presence_var = presence_var,
                             .payload_var = payload_var,
-                            .binder_var = destruct_var,
-                            .field_name = destruct.label,
+                            .binder_var = field_pattern_var,
                             .region = destruct_region,
                             .failure_owner = ctx.failure_owner,
                         });
@@ -32224,11 +33128,15 @@ fn stepPatternCheck(
                     },
                     .Rest => {
                         // If this pattern is rest pattern:
-                        // eg { name, ...rest }
+                        // eg { name, ..rest }
                         //               ^^^^
                         //
-                        // Then capture this as the ext var
+                        // Then capture this as the ext var. The binder's
+                        // type is the record's extension, so it must stay a
+                        // record row whatever its uses relate it to
+                        // (design.md "Record Row Variables").
                         _ = try self.unify(destruct_var, field_pattern_var, env);
+                        try self.types.requireRecordRow(field_pattern_var);
                         state.mb_ext_var = field_pattern_var;
                     },
                 }
@@ -32739,11 +33647,27 @@ fn expectedShapeCopier(self: *Self, env: *Env) Instantiator {
     };
 }
 
+/// How an expected-shape copy treats a closed tag row of the expected type.
+const ClosedRowCopy = enum {
+    /// The copy is closed too.
+    closed,
+    /// The copy has a fresh extension, recorded in
+    /// `expected_shape_opened_exts`, that a relation may bind to a row
+    /// variable of the actual type but that must take no tag (design.md
+    /// "Expected Shape Context").
+    opened,
+};
+
 /// Copy structural checking context without creating another scheme use.
 /// The source remains the authority on dispatch obligations. In particular,
 /// neither attached constraints nor off-root scheme requirements are copied.
-fn copyExpectedShape(self: *Self, source: Var, env: *Env) Allocator.Error!Var {
+fn copyExpectedShape(self: *Self, source: Var, env: *Env, closed_rows: ClosedRowCopy) Allocator.Error!Var {
     var instantiator = self.expectedShapeCopier(env);
+    self.expected_shape_opened_exts.clearRetainingCapacity();
+    switch (closed_rows) {
+        .closed => {},
+        .opened => instantiator.opened_closed_exts = &self.expected_shape_opened_exts,
+    }
     self.var_map.clearRetainingCapacity();
     const fresh_start = self.types.len();
     const copied = try instantiator.instantiateVar(source);
@@ -32765,6 +33689,31 @@ fn registerExpectedShapeVars(self: *Self, fresh_start: u64, env: *Env) Allocator
         const rank = self.types.resolveVar(fresh_var).desc.rank;
         try env.var_pool.addVarToRank(fresh_var, rank);
         self.var_regions.setOrigin(copies, fresh_var, entry.key_ptr.*);
+    }
+    for (self.expected_shape_opened_exts.items) |opened| {
+        try env.var_pool.addVarToRank(opened.fresh, self.types.resolveVar(opened.fresh).desc.rank);
+        self.var_regions.setOrigin(copies, opened.fresh, opened.closed);
+    }
+}
+
+/// Whether an extension an `.opened` expected-shape copy gave a closed row
+/// took a tag of the actual row, which the closed row does not list.
+fn openedShapeExtTookTag(self: *Self, ext: Var) bool {
+    var current = ext;
+    while (true) {
+        const resolved = self.types.resolveVar(current);
+        switch (resolved.desc.content) {
+            .structure => |flat| switch (flat) {
+                .tag_union => |tag_union| {
+                    if (tag_union.tags.len() != 0) return true;
+                    current = tag_union.ext;
+                },
+                .empty_tag_union => return false,
+                .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record => base.invariant("type checker invariant violated: an expected tag row's extension is not a tag row", .{}),
+            },
+            .flex, .rigid, .err => return false,
+            .alias, .field_presence => base.invariant("type checker invariant violated: an expected tag row's extension is not a tag row", .{}),
+        }
     }
 }
 
@@ -33081,7 +34030,9 @@ fn projectExpectedAggregateShape(
     expected: *const Expected,
     shape_var: Var,
     env: *Env,
+    closed_rows: ClosedRowCopy,
 ) std.mem.Allocator.Error!bool {
+    defer self.expected_shape_opened_exts.clearRetainingCapacity();
     const aggregate_type = expected.aggregateType() orelse return false;
     if (aggregate_type.projected_cell and aggregate_type.record_field == null) {
         // Copying an already-copied shape would give an isomorphic fresh copy
@@ -33108,9 +34059,12 @@ fn projectExpectedAggregateShape(
                 if (expected_contains_error) break :kept false;
             }
 
-            const expected_copy = try self.copyExpectedShape(source, env);
+            const expected_copy = try self.copyExpectedShape(source, env, closed_rows);
             const result = try self.probeRelate(&probe, expected_copy, shape_var, unifyOptionsForContext(aggregate_type.context, .write_no_report));
             if (!result.isEstablished()) break :kept false;
+            for (self.expected_shape_opened_exts.items) |opened| {
+                if (self.openedShapeExtTookTag(opened.fresh)) break :kept false;
+            }
             try self.probeKeep(&probe, shape_var);
             break :kept true;
         };
@@ -33134,7 +34088,7 @@ fn seedCallResultFromContext(self: *Self, expected: *const Expected, result_var:
     // with their enclosing construction and must retain the relation.
     if (context.record_field == null and !context.projected_cell and
         !self.varResolvesToKnownType(context.var_)) return;
-    _ = try self.projectExpectedAggregateShape(expected, result_var, env);
+    _ = try self.projectExpectedAggregateShape(expected, result_var, env, .opened);
 }
 
 /// Commit a stored value's relation to a successfully projected aggregate
@@ -33642,7 +34596,22 @@ const ExprCheckFrame = struct {
                 .annotation = self.annotation,
                 .binding_pattern = self.binding_pattern,
             });
-            if (!annotation_result.isEstablished()) {
+            // An erroneous annotation declares no type, so the definition's
+            // right-hand side becomes the runtime error even when the
+            // relation never met the annotation's error (design.md "Every
+            // Rejection Is Explicit Recovery").
+            const annotation_erroneous = if (self.annotation) |annotation_idx|
+                checker.cir.store.getAnnotation(annotation_idx).erroneous
+            else
+                false;
+            // An annotation-only or hosted declaration has no body, whatever
+            // its annotation says, so it has no executable value to retire:
+            // every reference to one with an erroneous annotation is already
+            // erroneous at the reference, and a hosted declaration stays the
+            // declaration the platform's hosted section maps.
+            const expr_kind = checker.cir.store.exprKind(self.expr_idx);
+            const names_value = expr_kind != .e_anno_only and expr_kind != .e_hosted_lambda;
+            if (names_value and (!annotation_result.isEstablished() or annotation_erroneous)) {
                 // Suppression by an erroneous annotation does not establish
                 // the relation either; its executable value must be retired.
                 // The diagnostic belongs to checking, but later stages need an
@@ -33667,15 +34636,11 @@ const ExprCheckFrame = struct {
                 // does an annotation that is itself erroneous (for example, one
                 // naming an undeclared type). Other annotated values are the
                 // executable boundary and must themselves become the runtime error.
-                const annotation_erroneous = if (self.annotation) |annotation_idx|
-                    checker.cir.store.getAnnotation(annotation_idx).erroneous
-                else
-                    false;
                 const is_method_callable = !annotation_erroneous and
                     isFunctionDef(&checker.cir.store, self.expr_idx) and
                     checker.varIsFunctionType(anno_vars.anno_var_backup) and
                     checker.exprDefinesMethod(self.expr_idx);
-                if (!is_method_callable) {
+                if (names_value and !is_method_callable) {
                     try checker.markErroneousValueExpr(self.expr_idx);
                 }
                 // If there was an annotation AND the expr contains errors, then unify the
@@ -33691,7 +34656,7 @@ const ExprCheckFrame = struct {
                 // recursive alias or an undeclared type). The annotation gives
                 // the expression no instantiable type, so the expression must
                 // itself become the runtime error.
-                if (annotation_result == .suppressed_by_error) {
+                if (names_value and annotation_result == .suppressed_by_error) {
                     try checker.markErroneousValueExpr(self.expr_idx);
                 }
                 // Make the explicit annotation the checked root for
@@ -34556,7 +35521,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                 .fields = try self.types.appendRecordFields(&.{}),
                 .ext = try self.freshUncommittedTail(env, expr_region),
             } } }, env);
-            _ = try self.projectExpectedAggregateShape(&frame.nested_expected, expr_var, env);
+            _ = try self.projectExpectedAggregateShape(&frame.nested_expected, expr_var, env, .closed);
         },
         // tags //
         .e_zero_argument_tag => |e| {
@@ -34888,6 +35853,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                 try self.recordSharedSchemeUse(@backingInt(expr_idx), .recursive_value_reference, 0, pat_var);
             }
 
+            if (try self.instantiatePendingDestruct(pat_var, frame, env)) break :blk;
             const resolved_pat = self.types.resolveVar(pat_var);
             if (resolved_pat.desc.rank == Rank.generalized or self.isBindingSchemeVar(pat_var)) {
                 const instantiated = try self.instantiateBindingVar(pat_var, env, .use_last_var, .{ .value_use = expr_idx });
@@ -35061,6 +36027,17 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                     } });
                     // No extern has this ABI. Uses must follow annotation-error
                     // recovery rather than reaching host layout construction.
+                    self.cir.store.markAnnotationErroneous(annotation_idx);
+                } else if (try self.hostedTypeVariableWithoutSource(annotation_var)) |variable| {
+                    // A variable outside every `Box` is reported above; the
+                    // source rule is about declarations that rule accepts.
+                    const variable_content = self.types.resolveVar(variable).desc.content;
+                    _ = try self.problems.appendProblem(.{ .hosted_type_variable_without_source = .{
+                        .region = self.cir.store.getAnnotationRegion(annotation_idx),
+                        .variable = if (variable_content == .rigid) variable_content.rigid.name else null,
+                    } });
+                    // The host has no value to return at the caller's chosen
+                    // type, so uses follow annotation-error recovery.
                     self.cir.store.markAnnotationErroneous(annotation_idx);
                 }
                 try self.checkHostBoundaryType(annotation_var, self.cir.store.getAnnotationRegion(annotation_idx));
@@ -35338,7 +36315,7 @@ fn resumeListCheck(self: *Self, task: *ExprTask, state: *ListCheck, env: *Env, c
                 _ = nested_expected.aggregateType() orelse break :seed null;
                 const seed_elem_var = try self.fresh(env, expr_region);
                 const seed_list_var = try self.freshFromContent(try self.mkListContent(seed_elem_var), env, expr_region);
-                if (!try self.projectExpectedAggregateShape(nested_expected, seed_list_var, env)) break :seed null;
+                if (!try self.projectExpectedAggregateShape(nested_expected, seed_list_var, env, .closed)) break :seed null;
                 break :seed seed_elem_var;
             };
 
@@ -35470,7 +36447,7 @@ fn resumeTupleCheck(self: *Self, task: *ExprTask, state: *AggregateCheck, env: *
             const projected_tuple = try self.freshFromContent(.{ .structure = .{
                 .tuple = .{ .elems = projected_elems },
             } }, env, expr_region);
-            if (!try self.projectExpectedAggregateShape(nested_expected, projected_tuple, env)) {
+            if (!try self.projectExpectedAggregateShape(nested_expected, projected_tuple, env, .closed)) {
                 break :projected null;
             }
             break :projected projected_elems;
@@ -35774,7 +36751,7 @@ fn resumeRecordCheck(self: *Self, task: *ExprTask, state: *AggregateCheck, env: 
                 .fields = projected_fields,
                 .ext = projected_ext,
             } } }, env, expr_region);
-            if (!try self.projectExpectedAggregateShape(nested_expected, projected_record, env)) {
+            if (!try self.projectExpectedAggregateShape(nested_expected, projected_record, env, .closed)) {
                 break :projected null;
             }
             state.projected_record = projected_record;
@@ -36677,7 +37654,12 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             if (self.rejected_value_annotations.contains(decl_stmt.pattern)) {
                 try self.markErroneousValueExpr(decl_stmt.expr);
             }
-            try self.recordHoistBindingCandidate(decl_stmt.pattern, decl_stmt.expr, decl.expectation.hoist_position);
+            // A scheme alias computes the extraction at each use, not at
+            // its declaration. Validation is independently required even
+            // when the declaration introduces no live names.
+            const destructured_alias = self.isBindingSchemeVar(decl_expr_var) and
+                body_analyses.destructuresLookup(self.cir, decl_stmt.pattern, decl_stmt.expr);
+            if (!destructured_alias) try self.recordHoistBindingCandidate(decl_stmt.pattern, decl_stmt.expr, decl.expectation.hoist_position);
             if (self.erroneous_value_exprs.contains(decl_stmt.expr)) {
                 if (applied_annotation == null) try self.markErroneousValuePattern(decl_stmt.pattern);
                 // Destructuring an erroneous value binds nothing, so every
@@ -36713,7 +37695,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
                 if (needs_comptime_validation) {
                     try self.recordHoistPatternValidationCandidate(decl_stmt.pattern, decl_stmt.expr, decl.expectation.hoist_position);
                 }
-                try self.recordHoistPatternProvenance(decl_stmt.pattern, decl_stmt.expr, decl.expectation.hoist_position);
+                if (!destructured_alias) try self.recordHoistPatternProvenance(decl_stmt.pattern, decl_stmt.expr, decl.expectation.hoist_position);
             }
             try self.bindTypeSchemeVar(decl_expr_var, decl_pattern_var);
             if (self.predeclared_local_annotations.get(decl_stmt.pattern)) |predeclared_annotation| {
@@ -36904,6 +37886,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
                 return .done;
             }
 
+            try self.late_rejectable_operand_consumers.append(self.gpa, .{ .statement = .{ .statement = stmt_idx, .operand = expr.expr } });
             // Statements must evaluate to {}. The statement only consults its
             // expression's value, whose solved class is shared with the
             // producer (a call's result is its callee's return slot), so a
@@ -36943,6 +37926,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
                 try self.markErroneous(stmt_var);
                 return .done;
             }
+            try self.late_rejectable_operand_consumers.append(self.gpa, .{ .statement = .{ .statement = stmt_idx, .operand = expr.expr } });
             _ = try self.unify(stmt_var, expr_var, env);
             return .done;
         },
@@ -36995,6 +37979,15 @@ const IteratorLoopExpr = struct {
 /// Whether a rejected top-level destructure (`rejected_destructure_defs`)
 /// still awaits `rejectTopLevelDestructure`.
 const DestructureRetirement = enum { pending, retired };
+
+/// A consumer of one operand's value that `late_rejectable_operand_consumers`
+/// records.
+const LateRejectableOperandConsumer = union(enum) {
+    /// A `dbg` expression.
+    expr: CIR.Expr.Idx,
+    /// A `dbg` statement or an expression statement, and its operand.
+    statement: struct { statement: CIR.Statement.Idx, operand: CIR.Expr.Idx },
+};
 
 /// A `for` loop whose iterable a later judgment may still reject (see
 /// `late_rejectable_for_loops`).
@@ -37702,6 +38695,10 @@ const CallCheck = struct {
     shape_result: unifier.Result = undefined,
     arg_index: u32 = 0,
     arg_relation_failed: bool = false,
+    /// The length of the deferred dispatch queue when the call's check
+    /// began. Relating an argument to an instantiated callee's parameter
+    /// queues each dispatch requirement whose receiver it determines.
+    deferred_at_start: u64 = 0,
 };
 
 /// The diagnostic context of the relation between a call's argument and its
@@ -37754,6 +38751,7 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
             self.direct_callee_expr = call.func;
             self.direct_callee_scheme = null;
             state.uses_start = @intCast(self.use_instances.items.len);
+            state.deferred_at_start = env.deferred_static_dispatch_constraints.len();
             state.phase = .func;
             child_request.* = .{ .expr = call.func, .expected = child_expected };
             return .child;
@@ -37953,6 +38951,15 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
     }
 
     _ = try self.unify(expr_var, state.shape_func.ret, env);
+
+    // The callee's instantiated dispatch requirements settle once the
+    // arguments that determine their receivers are related, and before the
+    // call's result relates to anything around it, as a method call's own
+    // dispatch does. A requirement's result row can be the residual tail of
+    // the callee's composed `?` row, which may repeat tags its heads list
+    // (design.md "Try Return-Row Composition"); relating the result first
+    // would split those tags as if the tail could not hold them.
+    if (env.deferred_static_dispatch_constraints.len() > state.deferred_at_start) try self.checkStaticDispatchConstraints(env, false);
 
     // A callee the call shape rejected for being no function (such as a
     // rigid variable, which the rejected owned relation leaves as it was)
@@ -38738,6 +39745,7 @@ fn resumeDbgCheck(self: *Self, task: *ExprTask, state: *SingleChildCheck, env: *
     // Operand Retirement): the runtime error evaluates the operand, which
     // crashes before anything is inspected.
     if (try self.retireCallLikeExprWithErroneousOperands(frame.expr_idx, frame.expr_var, &.{frame.expr.e_dbg.expr})) return .done;
+    try self.late_rejectable_operand_consumers.append(self.gpa, .{ .expr = frame.expr_idx });
     try self.unifyWith(frame.expr_var, .{ .structure = .empty_record }, env);
     return .done;
 }
@@ -38868,6 +39876,7 @@ const IfCheck = struct {
     remaining_index: usize = 0,
     phase: IfCheckPhase = .schedule_first_cond,
     started: bool = false,
+    branch_lifts_start: u32 = 0,
     saved_call_position: ?CallPositionFlags = null,
 };
 
@@ -38896,6 +39905,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
     if (!state.started) {
         state.started = true;
         std.debug.assert(branches.len > 0);
+        state.branch_lifts_start = @intCast(self.widened_kept_tail_rows.items.len);
         state.branch_acc = if (expected.branch_result) |expected_ret|
             try self.instantiateVarOrphanFlexed(expected_ret, env, .use_last_var)
         else
@@ -38967,7 +39977,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                         .parent_if_expr = if_expr_idx,
                         .last_if_branch = first_branch_idx,
                     } };
-                    _ = try self.checkBranchBodyAgainstExpected(first_branch.body, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target);
+                    _ = try self.checkBranchBodyAgainstExpected(first_branch.body, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start);
                 }
                 state.branch_var = if (try self.operandIsErroneousValue(first_branch.body))
                     try self.fresh(env, frame.expr_region)
@@ -39006,7 +40016,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                         .parent_if_expr = if_expr_idx,
                         .last_if_branch = state.last_if_branch,
                     } };
-                    _ = try self.checkBranchBodyAgainstExpected(branch.body, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target);
+                    _ = try self.checkBranchBodyAgainstExpected(branch.body, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start);
                 } else if (!try self.operandIsErroneousValue(branch.body)) {
                     const body_var: Var = ModuleEnv.varFrom(branch.body);
                     const previous_relation = try self.enterRelation(.of(.branch, if_expr_idx, @intCast(state.branch_index)));
@@ -39102,10 +40112,12 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                         branch_ctx,
                         env,
                         expected.branch_target,
+                        state.branch_lifts_start,
                     );
                     const if_expr_var: Var = ModuleEnv.varFrom(if_expr_idx);
                     _ = try self.unify(if_expr_var, state.branch_acc.?, env);
                     _ = try self.unify(if_expr_var, expected_ret, env);
+                    try self.liftPendingWidenedSources(env, state.branch_lifts_start, .branch_settle);
                 } else {
                     if (!try self.operandIsErroneousValue(if_.final_else)) {
                         const final_else_var: Var = ModuleEnv.varFrom(if_.final_else);
@@ -39160,6 +40172,7 @@ const MatchCheck = struct {
     branch_value_rejected: bool = false,
     /// `match_tag_patterns`' length when the match began.
     match_tag_patterns_start: usize = 0,
+    branch_lifts_start: u32 = 0,
 };
 
 fn abortMatchCheck(self: *Self, state: *MatchCheck) void {
@@ -39195,6 +40208,7 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
             // probes and error reports compare against (design.md "Field
             // Kinds (All-Dynamic Optional Fields)").
             state.match_tag_patterns_start = self.match_tag_patterns.items.len;
+            state.branch_lifts_start = @intCast(self.widened_kept_tail_rows.items.len);
             state.branch_acc = if (expected_branch_ret) |expected_ret|
                 try self.instantiateVarOrphanFlexed(expected_ret, env, .use_last_var)
             else
@@ -39321,7 +40335,7 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
                             .num_branches = @intCast(match.branches.span.len),
                             .match_expr = expr_idx,
                         } };
-                    if (try self.checkBranchBodyAgainstExpected(branch.value, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target) == .rejected) state.branch_value_rejected = true;
+                    if (try self.checkBranchBodyAgainstExpected(branch.value, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start) == .rejected) state.branch_value_rejected = true;
                 }
             } else {
                 // Check branch body against expected return type BEFORE
@@ -39335,7 +40349,7 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
                         .num_branches = @intCast(match.branches.span.len),
                         .match_expr = expr_idx,
                     } };
-                    if (try self.checkBranchBodyAgainstExpected(branch.value, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target) == .rejected) state.branch_value_rejected = true;
+                    if (try self.checkBranchBodyAgainstExpected(branch.value, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start) == .rejected) state.branch_value_rejected = true;
                 } else if (!try self.operandIsErroneousValue(branch.value)) {
                     const previous_relation = try self.enterRelation(.of(.branch, expr_idx, @intCast(branch_cur_index)));
                     const branch_result = try self.unifyInContext(state.val_var, ModuleEnv.varFrom(branch.value), env, .{ .match_branch = .{
@@ -39393,6 +40407,7 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
         // name, which then fail to unify.
         _ = try self.unify(ModuleEnv.varFrom(expr_idx), state.branch_acc.?, env);
         _ = try self.unify(ModuleEnv.varFrom(expr_idx), expected_ret, env);
+        try self.liftPendingWidenedSources(env, state.branch_lifts_start, .branch_settle);
     } else {
         _ = try self.unify(ModuleEnv.varFrom(expr_idx), state.val_var, env);
         if (frame.annotation == null) {
@@ -39505,6 +40520,7 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
                     .condition_type = try self.problems.putExtraString(try self.snapshots.formatType(condition_snapshot)),
                     .missing_patterns = missing_patterns_range,
                     .unlisted_missing = result.unlisted_missing,
+                    .unlisted_tags_type = try self.unlistedTagsTypeDisplay(result.unlisted_tags_type),
                 },
             });
         }
@@ -39939,7 +40955,7 @@ fn noteUnusableJoin(self: *Self, expr: CIR.Expr.Idx) Allocator.Error!void {
 
 /// Append an expression's operands to `pool` in the order evaluation runs
 /// them. Only expressions that evaluate all of their operands before using
-/// any of them have operands here.
+/// any of them have operands here; a `match`'s one operand is its scrutinee.
 fn appendEvaluationOperands(self: *Self, expr_idx: CIR.Expr.Idx, pool: *std.ArrayListUnmanaged(CIR.Expr.Idx)) Allocator.Error!void {
     const store = &self.cir.store;
     switch (store.exprKind(expr_idx)) {
@@ -40001,6 +41017,8 @@ fn appendEvaluationOperands(self: *Self, expr_idx: CIR.Expr.Idx, pool: *std.Arra
         .e_tuple_access => try pool.append(self.gpa, store.exprView(expr_idx).e_tuple_access.get(.tuple)),
         .e_for => try pool.append(self.gpa, store.exprView(expr_idx).e_for.get(.expr)),
         .e_dbg => try pool.append(self.gpa, store.exprView(expr_idx).e_dbg.get(.expr)),
+        // A match evaluates its scrutinee before it selects a branch.
+        .e_match => try pool.append(self.gpa, store.exprView(expr_idx).e_match.decode().cond),
         .e_num,
         .e_frac_f32,
         .e_frac_f64,
@@ -40020,7 +41038,6 @@ fn appendEvaluationOperands(self: *Self, expr_idx: CIR.Expr.Idx, pool: *std.Arra
         .e_lookup_associated_resolved,
         .e_lookup_required,
         .e_empty_list,
-        .e_match,
         .e_if,
         .e_empty_record,
         .e_block,
@@ -41385,11 +42402,20 @@ fn checkPatternExhaustiveness(
                 .value_type = try self.problems.putExtraString(try self.snapshots.formatType(value_snapshot)),
                 .missing_patterns = missing_patterns_range,
                 .unlisted_missing = result.unlisted_missing,
+                .unlisted_tags_type = try self.unlistedTagsTypeDisplay(result.unlisted_tags_type),
             },
         });
         return true;
     }
     return false;
+}
+
+/// The display name of the non-exhaustive nominal type whose unlisted tags
+/// a missing pattern needs, for the report to explain; empty when none does.
+fn unlistedTagsTypeDisplay(self: *Self, unlisted_tags_type: ?Ident.Idx) Allocator.Error!problem.ExtraStringIdx {
+    const name = unlisted_tags_type orelse
+        return .{ .start = self.problems.extra_strings_backing.items.len, .count = 0 };
+    return try self.problems.putExtraString(self.cir.common.idents.getText(name));
 }
 
 /// Run exhaustiveness analysis on every recorded lambda/function parameter
@@ -42648,7 +43674,7 @@ fn seedLambdaParamsFromContext(
                 const source_contains_error = try self.varReachesError(source);
                 if (source_contains_error) break :seed null;
             }
-            const expected_fn = if (contextual.record_field != null) try self.copyExpectedShape(source, env) else source;
+            const expected_fn = if (contextual.record_field != null) try self.copyExpectedShape(source, env, .closed) else source;
 
             const seed_fn_var, const seed_ret = try self.lambdaSeedSkeleton(args, env, region);
             const result = try self.probeRelate(&probe, expected_fn, seed_fn_var, unifyOptionsForContext(contextual.context, .write_no_report));
@@ -45301,6 +46327,9 @@ fn poisonErroneousValueUses(self: *Self) Allocator.Error!void {
             .region = self.cir.store.getExprRegion(entry.expr_idx),
         } });
         try self.replaceExprWithRuntimeError(entry.expr_idx, diagnostic_idx);
+        // The use reads no value, so a consumer that reads it is retired
+        // (`retireConsumersOfLateErroneousOperands`).
+        self.call_operand_type_error_exprs.items[nodeSlot(entry.expr_idx)] = true;
     }
     if (!occurrences_may_be_poisoned) return;
     for (self.nonlocal_value_lookups.items) |expr_idx| {
@@ -45342,6 +46371,65 @@ fn retireForLoopsOverLateRejectedIterables(self: *Self) Allocator.Error!void {
     }
 }
 
+/// Retire each consumer of an operand's value whose operand has come to be an
+/// erroneous value since the consumer was checked, by the rule Erroneous Call
+/// Operand Retirement applies when the consumer is checked
+/// (`operandIsErroneousValue`). A definition can be rejected after a use of
+/// it was checked (a later member of its recursive group relates it to a
+/// mismatched type, or the settled walk finds its type infinite), so the use
+/// is retired only now, and a consumer that reads the use's value would
+/// otherwise reach post-check lowering holding the use's erroneous type. The
+/// consumer evaluates its operands up to that one and crashes there. Its own
+/// type is left as checking solved it, so a consumer of the consumer reads
+/// that type and evaluates the consumer, which crashes.
+fn retireConsumersOfLateErroneousOperands(self: *Self) Allocator.Error!void {
+    // A store that has never held error content has no erroneous value.
+    if (!self.types.mayContainErrorState()) return;
+    var operands: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
+    defer operands.deinit(self.gpa);
+    var consumers = self.relation_operands.iterator();
+    while (consumers.next()) |entry| {
+        if (!entry.value_ptr.evaluates_operands) continue;
+        _ = try self.retireConsumerOfLateErroneousOperand(entry.key_ptr.*, &operands);
+    }
+    var index: usize = 0;
+    while (index < self.late_rejectable_operand_consumers.items.len) {
+        switch (self.late_rejectable_operand_consumers.items[index]) {
+            .expr => |expr_idx| if (!try self.retireConsumerOfLateErroneousOperand(expr_idx, &operands)) {
+                index += 1;
+                continue;
+            },
+            .statement => |statement| {
+                if (!try self.operandIsErroneousValue(statement.operand)) {
+                    index += 1;
+                    continue;
+                }
+                try self.markErroneousValueExpr(statement.operand);
+                const recorded = try self.erroneous_statements.getOrPut(self.gpa, statement.statement);
+                if (!recorded.found_existing) recorded.value_ptr.* = .some(statement.operand);
+            },
+        }
+        _ = self.late_rejectable_operand_consumers.swapRemove(index);
+    }
+}
+
+/// Retire `expr_idx` when an operand it evaluates is an erroneous value
+/// (`retireConsumersOfLateErroneousOperands`), returning whether it did.
+fn retireConsumerOfLateErroneousOperand(
+    self: *Self,
+    expr_idx: CIR.Expr.Idx,
+    operands: *std.ArrayListUnmanaged(CIR.Expr.Idx),
+) Allocator.Error!bool {
+    if (self.erroneous_value_exprs.contains(expr_idx)) return false;
+    if (self.cir.store.exprKind(expr_idx) == .e_runtime_error) return false;
+    operands.clearRetainingCapacity();
+    try self.appendEvaluationOperands(expr_idx, operands);
+    if (!try self.callLikeOperandsContainErroneousValue(operands.items)) return false;
+    try self.markErroneousValueExpr(expr_idx);
+    try self.recordRetiredOperandSequence(expr_idx);
+    return true;
+}
+
 /// A consumer that rejected a lookup poisoned only that use's own occurrence
 /// (`Store.poisonOnMismatch`), so the referenced binding keeps its type and the
 /// use alone becomes the runtime error.
@@ -45352,6 +46440,9 @@ fn retireErroneousLookupOccurrence(self: *Self, expr_idx: CIR.Expr.Idx) Allocato
         .region = self.cir.store.getExprRegion(expr_idx),
     } });
     try self.replaceExprWithRuntimeError(expr_idx, diagnostic_idx);
+    // The use's value type is the error, so a consumer that reads it is
+    // retired (`retireConsumersOfLateErroneousOperands`).
+    self.call_operand_type_error_exprs.items[nodeSlot(expr_idx)] = true;
 }
 
 /// Retire every capture of a diagrammed `expect` whose solved type is
@@ -45395,6 +46486,8 @@ fn retireErroneousExpectCaptures(self: *Self) Allocator.Error!void {
 fn poisonErroneousValueExprs(self: *Self) Allocator.Error!void {
     try self.retireErroneousExpectCaptures();
     try self.retireForLoopsOverLateRejectedIterables();
+    try self.retireConsumersOfLateErroneousOperands();
+    try self.endEvaluatedOperandsAtLateErroneousOperands();
 
     var rejected_defs = self.rejected_destructure_defs.iterator();
     while (rejected_defs.next()) |entry| {
@@ -46234,6 +47327,9 @@ fn judgeRecordDestructBinds(self: *Self, env: *Env) std.mem.Allocator.Error!void
     // at that rank and no boundary nested inside the owner quantifies it
     // first.
     for (self.pending_record_destructs.items) |pending| {
+        // An alias forwards the projection rather than consuming it at
+        // one type. Its own boundary generalizes the copied payload.
+        if (pending.forwarded_to != null) continue;
         try self.pinReachableVarsAtRank(pending.binder_var, self.types.resolveVar(pending.presence_var).desc.rank, env);
     }
 }
@@ -46250,6 +47346,31 @@ fn judgeRecordDestructBinds(self: *Self, env: *Env) std.mem.Allocator.Error!void
 fn bindSchemeAliasDestructs(self: *Self, value_var: Var, owner: CIR.Node.Idx, env: *Env) std.mem.Allocator.Error!void {
     if (!self.isBindingSchemeVar(value_var)) return;
     try self.bindDecidedRecordDestructs(.{ .owned_by = owner }, env);
+}
+
+/// A record literal's kind can belong to an outer scope even though
+/// its payload has already generalized. Instantiate that payload at the
+/// use, before the use can constrain the declaration's scheme. The same
+/// kind judgment then relates each occurrence to its own payload or Try.
+fn instantiatePendingDestruct(self: *Self, binder: Var, frame: *const ExprCheckFrame, env: *Env) Allocator.Error!bool {
+    const pending = self.pending_destruct_schemes.get(binder) orelse return false;
+    const payload = try self.instantiateBindingVar(pending.payload_var, env, .{ .explicit = frame.expr_region }, .{ .value_use = frame.expr_idx });
+    const alias = if (frame.binding_pattern) |pattern|
+        (if (frame.should_generalize and frame.annotation == null and self.cir.store.patternKind(pattern) == .assign) pattern else null)
+    else
+        null;
+    if (alias) |pattern| {
+        try self.pending_destruct_schemes.put(self.gpa, ModuleEnv.varFrom(pattern), .{ .presence_var = pending.presence_var, .payload_var = payload });
+    }
+    try self.pending_record_destructs.append(self.gpa, .{
+        .presence_var = pending.presence_var,
+        .payload_var = payload,
+        .binder_var = frame.expr_var,
+        .forwarded_to = alias,
+        .region = frame.expr_region,
+        .failure_owner = ModuleEnv.nodeIdxFrom(frame.expr_idx),
+    });
+    return true;
 }
 
 /// Which pending record destructures a binding pass covers.
@@ -46278,11 +47399,28 @@ fn bindDecidedRecordDestructs(self: *Self, scope: RecordDestructScope, env: *Env
                 .all => true,
                 .owned_by => |owner| pending.failure_owner == owner,
             };
+            if (in_scope and scope == .owned_by and self.types.resolveVar(pending.presence_var).desc.content == .flex) {
+                const pattern: CIR.Pattern.Idx = @fromBackingInt(@backingInt(pending.binder_var));
+                const kind = self.cir.store.patternKind(pattern);
+                if (kind == .record_destructure or kind == .tuple or kind == .list) {
+                    // These subpatterns cannot match Try. Relate them now
+                    // so their children see the generalized field types.
+                    const required = try self.freshFromContent(.{ .field_presence = .required }, env, pending.region);
+                    _ = try self.unify(pending.presence_var, required, env);
+                } else if ((kind == .assign or kind == .as) and self.types.resolveVar(pending.payload_var).desc.rank == .generalized) {
+                    try self.pending_destruct_schemes.put(self.gpa, pending.binder_var, .{
+                        .presence_var = pending.presence_var,
+                        .payload_var = pending.payload_var,
+                    });
+                }
+            }
             if (!in_scope or self.types.resolveVar(pending.presence_var).desc.content == .flex) {
                 self.pending_record_destructs.items[retained] = pending;
                 retained += 1;
                 continue;
             }
+            const binder = if (pending.forwarded_to) |pattern| ModuleEnv.varFrom(pattern) else pending.binder_var;
+            _ = self.pending_destruct_schemes.remove(binder);
             try self.bindRecordDestruct(pending, env);
             bound_any = true;
         }
@@ -46302,11 +47440,9 @@ fn bindRecordDestruct(self: *Self, pending: PendingRecordDestruct, env: *Env) st
         // already reported; the binder still describes the payload.
         .rigid, .alias, .structure, .err => pending.payload_var,
     };
-    // The binder relation belongs to the destructure pattern. The payload
-    // is the destructured record's own field type, and the binder's class
-    // is shared with every use of the name, so a rejection reports here,
-    // poisons neither operand, and rejects the construct that owns the
-    // pattern.
+    // A weak binder's relation belongs to the whole pattern. A scheme's
+    // deferred use has its own instance and owns its own failure instead.
+    // Neither rejection poisons the field in the source record.
     const result = try self.runUnify(pending.binder_var, bound_var, env, &.{
         .context = .record_destructure,
         .on_mismatch = .write_no_report,
@@ -47669,7 +48805,9 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
 
     // Every definition has reached its boundary, so the methods called on the
     // plain records and tag unions still waiting are decided now, against
-    // their defaulted types.
+    // their defaulted types. Lift any widened source whose copy lifted during
+    // defaulting/tuple access before plain-row dispatch decisions run.
+    try self.liftPendingWidenedSources(env, self.first_pending_widened_lift, .boundary_open);
     self.deciding_plain_rank = .outermost;
     if (self.plain_decisions_waiting) {
         self.plain_decisions_waiting = false;
@@ -47700,6 +48838,7 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
     }
     try self.validateResolvedOpenNumeralLiterals(env);
     try self.finalizeGeneratedCodecConstraintsToQuiescence(env, if (scope == .module) .all else .none);
+    try self.liftPendingWidenedSources(env, self.first_pending_widened_lift, .finalize);
     try self.settleUnwidenedResults();
     try self.resolvePendingTupleAccesses(env, true);
     try self.checkAllConstraints(env);
@@ -50885,6 +52024,13 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
         return;
     }
 
+    // A literal this boundary's pool holds at its own rank may still belong
+    // to an enclosing scope: unification lowers only the rank of the class
+    // it merges, so a literal passed to a captured function keeps this rank
+    // until the enclosing structure's rank reaches it. Propagate those ranks
+    // first, so only literals the boundary will quantify are defaulted here.
+    if (env.var_pool.generalizesInnermostScope()) try self.generalizer.adjustEscapes(&env.var_pool);
+
     // Capture can add scheme requirement relations, so the protection set is
     // collected again for defaulting.
     try self.collectBoundaryReachableVars(roots);
@@ -52119,7 +53265,7 @@ fn relateWidenedResultValue(
         const result = try self.probeRelate(&probe, expected, related, unifyOptionsForContext(ctx, .write_no_report));
         const accepted = result.isAccepted() and accepted: {
             try self.probeKeep(&probe, related);
-            break :accepted (widening == null or try self.liftKeptTailSources(env, ctx, &probe)) and !try scope.escapes(self);
+            break :accepted (widening == null or try self.liftKeptTailSources(env, ctx, &probe, widening.?.lifts_start)) and !try scope.escapes(self);
         };
         if (accepted) {
             try self.probeYes(&probe);
@@ -52141,7 +53287,7 @@ fn relateWidenedResultValue(
         self.discardResultWidening(widening.?);
         return null;
     }
-    if (try self.liftKeptTailSources(env, ctx, null)) {
+    if (try self.liftKeptTailSources(env, ctx, null, widening.?.lifts_start)) {
         try self.recordResultWidening(widening.?, expected, ctx);
         return result;
     }
@@ -52268,6 +53414,7 @@ fn dischargeDeferredResultRelations(self: *Self, env: *Env) std.mem.Allocator.Er
         try self.dischargeDeferredResultRelation(pending, env);
     }
     self.deferred_result_relations.shrinkRetainingCapacity(retained);
+    try self.liftPendingWidenedSources(env, self.first_pending_widened_lift, .boundary_open);
 }
 
 /// Relate one deferred relation's variable to the result position it must
@@ -52302,6 +53449,7 @@ fn dischargeDeferredResultRelation(self: *Self, pending: DeferredResultRelation,
     // The relation runs in a probe so that a rejection reports the
     // variable's type as the enclosing scope determined it.
     const rows_start = self.widened_use_rows.items.len;
+    const lifts_start = self.widened_kept_tail_rows.items.len;
     const deferred_len = self.deferred_result_relations.items.len;
     var probe = self.beginProbe(.deferred_result, env);
     std.debug.assert(!self.result_relation_defers);
@@ -52311,7 +53459,7 @@ fn dischargeDeferredResultRelation(self: *Self, pending: DeferredResultRelation,
     const related = copy orelse pending.escaped;
     var accepted = (try self.probeRelate(&probe, target, related, unifyOptionsForContext(pending.ctx, .write_no_report))).isAccepted();
     if (accepted) try self.probeKeep(&probe, related);
-    if (accepted and copy != null) accepted = try self.liftKeptTailSources(env, pending.ctx, &probe);
+    if (accepted and copy != null) accepted = try self.liftKeptTailSources(env, pending.ctx, &probe, lifts_start);
     if (accepted) accepted = !(try self.varReachesAny(pending.escaped, self.scratch_vars.sliceFromStart(rigids_start)));
     if (accepted) {
         try self.probeYes(&probe);
@@ -52319,6 +53467,8 @@ fn dischargeDeferredResultRelation(self: *Self, pending: DeferredResultRelation,
     }
     try self.probeNo(&probe);
     self.widened_use_rows.shrinkRetainingCapacity(rows_start);
+    self.widened_kept_tail_rows.shrinkRetainingCapacity(lifts_start);
+    self.first_pending_widened_lift = @min(self.first_pending_widened_lift, lifts_start);
     self.deferred_result_relations.shrinkRetainingCapacity(deferred_len);
 
     // The report shows the whole result the value flowed into, with the
@@ -56332,16 +57482,108 @@ fn registerUseInstance(self: *Self, scheme_root: Var, instance_root: Var, record
     });
 }
 
-/// Record `call` as the consumer of the use its callee `callee` registered,
-/// if the callee's check (which began with `uses_start` uses registered)
-/// registered one: the call relates that use's instance to its arguments and
+/// Record `call` as the consumer of every use in `uses_start..` that
+/// resides in a value-producing result position of `callee` (`e_block.final_expr`,
+/// `e_if` branch bodies and `final_else`, `e_match` branch values, or `callee`
+/// itself): the call relates each such use's instance to its arguments and
 /// result, so it owns the use's copied requirements (`calleeUseConsumer`).
 fn recordCalleeUseConsumer(self: *Self, uses_start: u32, callee: CIR.Expr.Idx, call: CIR.Expr.Idx) Allocator.Error!void {
+    const uses = self.use_instances.items[uses_start..];
+    if (uses.len == 0) return;
+
     const scheme_uses = self.cir.scheme_uses.items();
-    for (self.use_instances.items[uses_start..]) |use| {
-        if (scheme_uses[use.record].node_idx != @backingInt(callee)) continue;
-        try self.callee_use_calls.put(callee, call);
-        return;
+    var work: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
+    defer work.deinit(self.gpa);
+    try work.append(self.gpa, callee);
+
+    while (work.pop()) |expr_idx| {
+        switch (self.cir.store.exprKind(expr_idx)) {
+            .e_block => {
+                const block = self.cir.store.exprView(expr_idx).e_block.decode();
+                if (self.cir.blockIsExpectValueCapture(expr_idx)) {
+                    const decl = self.cir.store.getStatement(self.cir.store.statementAt(block.stmts, 0)).s_decl;
+                    try work.append(self.gpa, decl.expr);
+                } else {
+                    try work.append(self.gpa, block.final_expr);
+                }
+            },
+            .e_if => {
+                const if_expr = self.cir.store.exprView(expr_idx).e_if.decode();
+                for (self.cir.store.sliceIfBranches(if_expr.branches)) |branch_idx| {
+                    try work.append(self.gpa, self.cir.store.getIfBranch(branch_idx).body);
+                }
+                try work.append(self.gpa, if_expr.final_else);
+            },
+            .e_match => {
+                const match_expr = self.cir.store.exprView(expr_idx).e_match.decode();
+                for (self.cir.store.sliceMatchBranches(match_expr.branches)) |branch_idx| {
+                    try work.append(self.gpa, self.cir.store.getMatchBranch(branch_idx).value);
+                }
+            },
+            .e_num,
+            .e_frac_f32,
+            .e_frac_f64,
+            .e_dec,
+            .e_dec_small,
+            .e_num_from_numeral,
+            .e_typed_int,
+            .e_typed_frac,
+            .e_typed_num_from_numeral,
+            .e_str_segment,
+            .e_str,
+            .e_bytes_literal,
+            .e_lookup_local,
+            .e_lookup_external,
+            .e_lookup_associated_local,
+            .e_lookup_associated,
+            .e_lookup_associated_resolved,
+            .e_lookup_required,
+            .e_list,
+            .e_empty_list,
+            .e_tuple,
+            .e_call,
+            .e_record,
+            .e_empty_record,
+            .e_tag,
+            .e_nominal,
+            .e_nominal_external,
+            .e_zero_argument_tag,
+            .e_binop,
+            .e_unary_minus,
+            .e_field_access,
+            .e_method_call,
+            .e_dispatch_call,
+            .e_interpolation,
+            .e_structural_eq,
+            .e_structural_hash,
+            .e_method_eq,
+            .e_type_method_call,
+            .e_type_dispatch_call,
+            .e_tuple_access,
+            .e_runtime_error,
+            .e_crash,
+            .e_dbg,
+            .e_expect_err,
+            .e_expect,
+            .e_ellipsis,
+            .e_anno_only,
+            .e_derived_method,
+            .e_return,
+            .e_break,
+            .e_for,
+            .e_lambda,
+            .e_closure,
+            .e_hosted_lambda,
+            .e_run_low_level,
+            .e_deferred_import_ref,
+            => {
+                const raw = @backingInt(expr_idx);
+                for (uses) |use| {
+                    if (scheme_uses[use.record].node_idx != raw) continue;
+                    try self.callee_use_calls.put(expr_idx, call);
+                }
+            },
+        }
     }
 }
 
@@ -58075,6 +59317,10 @@ fn deferredRelationsAlreadySettled(self: *Self, deferred: DeferredConstraintChec
     if (constraints.len == 0) return false;
     const concrete_receiver = self.types.resolveVar(deferred.var_).desc.content == .structure;
     for (constraints) |constraint| {
+        // A requirement a row holds was settled only by being held there; a
+        // queued one is the row asking for it to be decided (design.md
+        // "Methods On Open Rows").
+        if (constraint.receiver == .open_row_value) return false;
         const failure_expr = self.settled_static_dispatch_failure_exprs.get(constraint.fn_var) orelse return false;
         if (failure_expr != self.settledRelationFailureExpr(deferred, constraint)) return false;
         const generated_codec = constraint.fn_name.eql(self.cir.idents.parser_for) or
@@ -59909,6 +61155,24 @@ fn hostedWalkVisit(
         },
     }
     return false;
+}
+
+/// A type variable in a hosted signature's result that the host cannot obtain
+/// a value of from what Roc gives it (see `hosted_sources.zig`).
+fn hostedTypeVariableWithoutSource(self: *Self, var_: Var) std.mem.Allocator.Error!?Var {
+    const Context = struct {
+        check: *Self,
+
+        pub fn holdsArguments(ctx: @This(), nominal: types_mod.NominalType) bool {
+            return ctx.check.nominalIsBuiltinDecl(nominal, .box) or ctx.check.nominalIsBuiltinDecl(nominal, .list);
+        }
+
+        pub fn declOf(ctx: @This(), nominal: types_mod.NominalType) ?types_mod.NominalDecl.Idx {
+            if (ctx.check.nominalDeclBackingTemplate(nominal) == null) return null;
+            return ctx.check.types.lookupNominalDecl(nominal).?;
+        }
+    };
+    return try @import("hosted_sources.zig").findUnsourcedVariable(self.gpa, self.types, var_, Context{ .check = self });
 }
 
 const HostBoundaryRule = enum {
@@ -62486,10 +63750,12 @@ fn finalizeLiteralDispatchResolutions(self: *Self) Allocator.Error!void {
     const plans = self.cir.store.literalDispatchPlans();
     if (plans.len == 0) return;
 
-    // Allocate only for rejected patterns. Finish sealing before retiring any
+    // Allocate only for rejected literals. Finish sealing before retiring any
     // subtree: retirement swap-removes records from the dense plan array.
     var failed_pattern_owners: std.ArrayListUnmanaged(CIR.Node.Idx) = .empty;
     defer failed_pattern_owners.deinit(self.gpa);
+    var failed_exprs: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
+    defer failed_exprs.deinit(self.gpa);
 
     var visited = collections.DenseMap(Var, void).init(self.gpa);
     defer visited.deinit();
@@ -62611,8 +63877,16 @@ fn finalizeLiteralDispatchResolutions(self: *Self) Allocator.Error!void {
         if (resolution == .checked_error) {
             if (plan.patternFailureOwner(&self.cir.store)) |owner| {
                 try failed_pattern_owners.append(self.gpa, @fromBackingInt(@intCast(owner)));
+            } else if (isExprNodeTag(self.cir.store.nodes.get(@fromBackingInt(@intCast(plan.node_idx))).tag)) {
+                try failed_exprs.append(self.gpa, @fromBackingInt(@intCast(plan.node_idx)));
             }
         }
+    }
+    // A rejected literal expression is erroneous like the source of any
+    // other rejected dispatch: it becomes a runtime error, so no checked body
+    // holds a literal whose value its type cannot have.
+    for (failed_exprs.items) |expr_idx| {
+        if (!self.erroneous_value_exprs.contains(expr_idx)) try self.markErroneousValueExpr(expr_idx);
     }
     // Equivalent literals may have one owner. Sort only the failure worklist
     // so a large rejected destructure is not invalidated once per literal.
@@ -62627,7 +63901,7 @@ fn finalizeLiteralDispatchResolutions(self: *Self) Allocator.Error!void {
         previous_owner = owner;
         try self.rejectPatternFailureOwner(owner);
     }
-    if (failed_pattern_owners.items.len != 0) {
+    if (failed_pattern_owners.items.len != 0 or failed_exprs.items.len != 0) {
         try self.poisonErroneousValueExprs();
         try self.pruneSelectedHoistedRootsAfterSolving();
         try self.poisonErroneousValueUses();
@@ -65158,6 +66432,7 @@ fn recordGeneratedCodecDerivationSnapshot(
             .callable_var = @backingInt(copied_callable),
             .evidence_var = call.evidence_var,
             .subject_var = copied_subject,
+            .dict_key_route = call.dict_key_route,
         });
     }
     if (cursor != copied_vars.len) unreachable; // the loop consumes exactly the vars appended to roots for each call
@@ -65645,6 +66920,24 @@ fn hasReusableGeneratedCodecCall(
             (@as(Ident.Idx, @bitCast(call.method_ident))).eql(method_name))
         {
             return true;
+        }
+    }
+    return false;
+}
+
+fn hasSubjectGeneratedCodecCall(
+    self: *const Self,
+    subject_var: Var,
+    method_name: Ident.Idx,
+    walk: *const DerivedCodecWalk,
+) bool {
+    const resolved_subject = self.types.resolveVar(subject_var).var_;
+    for (self.scratch_generated_codec_calls.items[walk.generated_calls_start..]) |call| {
+        if ((@as(Ident.Idx, @bitCast(call.method_ident))).eql(method_name)) {
+            if (call.subject_var.get()) |raw| {
+                const call_subject: Var = @fromBackingInt(raw);
+                if (self.types.resolveVar(call_subject).var_ == resolved_subject) return true;
+            }
         }
     }
     return false;
@@ -67202,6 +68495,9 @@ const NominalCodecFrame = struct {
         parent_generated_calls_start: usize,
         parent_encode_key_start_call: ?usize,
     } = null,
+    /// Dict calls range & explicit key route for this nominal frame.
+    dict_calls_start: usize = 0,
+    dict_key_route: ModuleEnv.GeneratedCodecCall.DictKeyRoute = .none,
     /// The dictionary value to validate once the key is validated.
     dict_value: Var = undefined,
 };
@@ -67428,17 +68724,22 @@ fn stepDerivedParse(
                 // Anywhere else the shape gate has already decided such a
                 // variable, so reaching one here is unsupported.
                 .flex => .{ .done = if (walk.nominal_backing_depth > 0) self.derivedParseBackingVariable(resolved.var_) else .unsupported },
-                // Outside a backing, a type variable the enclosing definition
-                // constrains is read through its declared `parser_for`.
-                .rigid => .{
-                    .done = if (walk.nominal_backing_depth > 0) .ok else blk: {
-                        // Every occurrence of the variable is read by the one
-                        // validated call on it.
-                        if ((try walk.visited.getOrPut(resolved.var_)).found_existing) break :blk .ok;
-                        const expected_ret = try self.freshParseResultTryVar(task.var_, inputs.state_var, inputs.err_var, inputs.env, inputs.region);
-                        const expected_runtime_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{inputs.state_var}, expected_ret), inputs.env, inputs.region);
-                        const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{inputs.encoding_var}, expected_runtime_fn), inputs.env, inputs.region);
-                        break :blk try self.validateDerivedCodecVariable(task.var_, self.cir.idents.parser_for, expected_fn, inputs.constraint, inputs.env, inputs.failure_expr);
+                // A type variable the enclosing definition constrains is read
+                // through its declared `parser_for`, even inside a nominal's
+                // backing. Inside a backing, an unconstrained parameter stands
+                // for an application's argument.
+                .rigid => |rigid| .{
+                    .done = blk: {
+                        if (self.rigidCodecRequirement(rigid, self.cir.idents.parser_for) != null) {
+                            // Every occurrence of the variable within one derivation is
+                            // read by one validated call on it.
+                            if (self.hasSubjectGeneratedCodecCall(resolved.var_, self.cir.idents.parser_for, walk)) break :blk .ok;
+                            const expected_ret = try self.freshParseResultTryVar(task.var_, inputs.state_var, inputs.err_var, inputs.env, inputs.region);
+                            const expected_runtime_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{inputs.state_var}, expected_ret), inputs.env, inputs.region);
+                            const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{inputs.encoding_var}, expected_runtime_fn), inputs.env, inputs.region);
+                            break :blk try self.validateDerivedCodecVariable(task.var_, self.cir.idents.parser_for, expected_fn, inputs.constraint, inputs.env, inputs.failure_expr);
+                        }
+                        break :blk if (walk.nominal_backing_depth > 0) .ok else .unsupported;
                     },
                 },
                 .field_presence => .{ .done = .unsupported },
@@ -67672,12 +68973,15 @@ fn stepDerivedParseNominal(
         .start => {},
         .checked_payload => return shape(frame.then_var),
         .set_from_list => {
-            if (derivedCodecFailed(try self.validateGeneratedNominalMethodCall(nominal_var, nominal, "from_list", &.{frame.vars.items[0]}, nominal_var, constraint, env, region))) |result| return .{ .done = result };
+            if (derivedCodecFailed(try self.validateGeneratedNominalMethodCall(nominal_var, nominal, "from_list", &.{frame.vars.items[0]}, nominal_var, .none, constraint, env, region))) |result| return .{ .done = result };
             return shape(frame.then_var);
         },
         .dict_keys => {
             const args = self.nominalDictKeyValueVars(nominal).?;
             const closed_unit_tag_key = try self.closeDerivedCodecUnitTagDictKeyRow(args.key, env, region);
+            const route = try self.dictKeyRouteForDictKeyVar(args.key, closed_unit_tag_key);
+            frame.nominal.dict_key_route = route;
+            self.setDictKeyRouteForSubject(frame.nominal.dict_calls_start, nominal_var, route);
             if (closed_unit_tag_key or try self.varSupportsStringRenderedDictKey(args.key)) {
                 frame.stage = .dict_unit_keys;
                 return try self.startParseMethodChecks(frame, &.{.{ .key = args.key }});
@@ -67701,7 +69005,7 @@ fn stepDerivedParseNominal(
         },
         .dict_construction => {
             const args = self.nominalDictKeyValueVars(nominal).?;
-            if (derivedCodecFailed(try self.validateDictConstructionMethods(nominal_var, nominal, args.key, args.value, constraint, env, region))) |result| return .{ .done = result };
+            if (derivedCodecFailed(try self.validateDictConstructionMethods(nominal_var, nominal, args.key, args.value, frame.nominal.dict_key_route, constraint, env, region))) |result| return .{ .done = result };
             return shape(args.value);
         },
         .dict_key_start => {
@@ -67713,7 +69017,7 @@ fn stepDerivedParseNominal(
         },
         .dict_key => {
             if (derivedCodecFailed(input)) |failed| return .{ .done = failed };
-            if (derivedCodecFailed(try self.validateDictConstructionMethods(nominal_var, nominal, frame.vars.items[0], frame.nominal.dict_value, constraint, env, region))) |result| return .{ .done = result };
+            if (derivedCodecFailed(try self.validateDictConstructionMethods(nominal_var, nominal, frame.vars.items[0], frame.nominal.dict_value, frame.nominal.dict_key_route, constraint, env, region))) |result| return .{ .done = result };
             return shape(frame.nominal.dict_value);
         },
         .backing => {
@@ -67776,6 +69080,7 @@ fn stepDerivedParseNominal(
     if (self.nominalDictKeyValueVars(nominal)) |args| {
         if (!try self.varSupportsStructuralDerive(.equality, args.key)) return .{ .done = .unsupported };
         if (!try self.varSupportsStructuralDerive(.hash, args.key)) return .{ .done = .unsupported };
+        frame.nominal.dict_calls_start = self.scratch_generated_codec_calls.items.len;
         frame.stage = .dict_keys;
         return try self.startParseMethodChecks(frame, &.{
             .{ .dict_protocol = .{ .subject_var = nominal_var, .method = .parse_dict_start } },
@@ -68059,10 +69364,39 @@ fn validateSetToListMethod(
         "to_list",
         &.{set_var},
         list_var,
+        .none,
         constraint,
         env,
         region,
     );
+}
+
+fn dictKeyRouteForDictKeyVar(
+    self: *Self,
+    key_var: Var,
+    closed_unit_tag_key: bool,
+) Allocator.Error!ModuleEnv.GeneratedCodecCall.DictKeyRoute {
+    if (closed_unit_tag_key or try self.varIsClosedUnitTagUnion(key_var)) return .unit_tag_key;
+    if (try self.varSupportsStringRenderedDictKey(key_var)) {
+        if (self.types.resolveThroughAliases(key_var).desc.content == .err) return .none;
+        return .scalar_key;
+    }
+    return .codec_with_key_start;
+}
+
+fn setDictKeyRouteForSubject(
+    self: *Self,
+    calls_start: usize,
+    subject_var: Var,
+    route: ModuleEnv.GeneratedCodecCall.DictKeyRoute,
+) void {
+    const resolved_subject = self.types.resolveVar(subject_var).var_;
+    for (self.scratch_generated_codec_calls.items[calls_start..]) |*call| {
+        const call_subject = call.subject_var.get() orelse continue;
+        if (self.types.resolveVar(@fromBackingInt(@intCast(call_subject))).var_ == resolved_subject) {
+            call.dict_key_route = @backingInt(route);
+        }
+    }
 }
 
 fn validateDictToListMethod(
@@ -68071,6 +69405,7 @@ fn validateDictToListMethod(
     dict_nominal: types_mod.NominalType,
     key_var: Var,
     value_var: Var,
+    dict_key_route: ModuleEnv.GeneratedCodecCall.DictKeyRoute,
     constraint: StaticDispatchConstraint,
     env: *Env,
     region: Region,
@@ -68086,6 +69421,7 @@ fn validateDictToListMethod(
         "to_list",
         &.{dict_var},
         entries_var,
+        dict_key_route,
         constraint,
         env,
         region,
@@ -68098,6 +69434,7 @@ fn validateDictConstructionMethods(
     dict_nominal: types_mod.NominalType,
     key_var: Var,
     value_var: Var,
+    dict_key_route: ModuleEnv.GeneratedCodecCall.DictKeyRoute,
     constraint: StaticDispatchConstraint,
     env: *Env,
     region: Region,
@@ -68109,6 +69446,7 @@ fn validateDictConstructionMethods(
         "with_capacity",
         &.{u64_var},
         dict_var,
+        dict_key_route,
         constraint,
         env,
         region,
@@ -68119,6 +69457,7 @@ fn validateDictConstructionMethods(
         "insert",
         &.{ dict_var, key_var, value_var },
         dict_var,
+        dict_key_route,
         constraint,
         env,
         region,
@@ -68132,6 +69471,7 @@ fn validateGeneratedNominalMethodCall(
     method_text: []const u8,
     arg_vars: []const Var,
     ret_var: Var,
+    dict_key_route: ModuleEnv.GeneratedCodecCall.DictKeyRoute,
     constraint: StaticDispatchConstraint,
     env: *Env,
     region: Region,
@@ -68158,7 +69498,12 @@ fn validateGeneratedNominalMethodCall(
             .method_name = method_name,
         },
     });
-    return try self.finishGeneratedCodecMethodValidation(result, method_name, dispatcher_var, expected_fn, expected_fn, dispatcher_var);
+    const prev_len = self.scratch_generated_codec_calls.items.len;
+    const validation = try self.finishGeneratedCodecMethodValidation(result, method_name, dispatcher_var, expected_fn, expected_fn, dispatcher_var);
+    if (validation == .ok and dict_key_route != .none and self.scratch_generated_codec_calls.items.len > prev_len) {
+        self.scratch_generated_codec_calls.items[self.scratch_generated_codec_calls.items.len - 1].dict_key_route = @backingInt(dict_key_route);
+    }
+    return validation;
 }
 
 /// One position of a derived-encoder validation walk.
@@ -68272,15 +69617,18 @@ fn stepDerivedEncode(
                 // its encoder, and the generated encoder gives a tag that
                 // carries it no branch.
                 .flex => .{ .done = if (walk.nominal_backing_depth > 0) .ok else .unsupported },
-                .rigid => .{
-                    .done = if (walk.nominal_backing_depth > 0) .ok else blk: {
-                        // Every occurrence of the variable is written by the one
-                        // validated call on it.
-                        if ((try walk.visited.getOrPut(resolved.var_)).found_existing) break :blk .ok;
-                        const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, err_var), env, region);
-                        const expected_runtime_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ var_, state_var }, expected_ret), env, region);
-                        const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{encoding_var}, expected_runtime_fn), env, region);
-                        break :blk try self.validateDerivedCodecVariable(var_, self.cir.idents.encoder_for, expected_fn, constraint, env, null);
+                .rigid => |rigid| .{
+                    .done = blk: {
+                        if (self.rigidCodecRequirement(rigid, self.cir.idents.encoder_for) != null) {
+                            // Every occurrence of the variable within one derivation is
+                            // written by one validated call on it.
+                            if (self.hasSubjectGeneratedCodecCall(resolved.var_, self.cir.idents.encoder_for, walk)) break :blk .ok;
+                            const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, err_var), env, region);
+                            const expected_runtime_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ var_, state_var }, expected_ret), env, region);
+                            const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{encoding_var}, expected_runtime_fn), env, region);
+                            break :blk try self.validateDerivedCodecVariable(var_, self.cir.idents.encoder_for, expected_fn, constraint, env, null);
+                        }
+                        break :blk if (walk.nominal_backing_depth > 0) .ok else .unsupported;
                     },
                 },
                 .field_presence => .{ .done = .unsupported },
@@ -68394,7 +69742,7 @@ fn stepDerivedEncodeNominal(
         .start => {},
         .dict_key => {
             if (derivedCodecFailed(input)) |failed| return .{ .done = failed };
-            if (derivedCodecFailed(try self.validateDictToListMethod(nominal_var, nominal, frame.vars.items[0], frame.nominal.dict_value, constraint, env, region))) |result| return .{ .done = result };
+            if (derivedCodecFailed(try self.validateDictToListMethod(nominal_var, nominal, frame.vars.items[0], frame.nominal.dict_value, frame.nominal.dict_key_route, constraint, env, region))) |result| return .{ .done = result };
             return component(frame.nominal.dict_value);
         },
         .backing => {
@@ -68443,8 +69791,11 @@ fn stepDerivedEncodeNominal(
         return component(payload_var);
     }
     if (self.nominalDictKeyValueVars(nominal)) |args| {
+        const dict_calls_start = self.scratch_generated_codec_calls.items.len;
         if (derivedCodecFailed(try self.validateEncodeFormatMethod(encoding_var, state_var, nominal_var, .dict, err_var, constraint, env, region))) |result| return .{ .done = result };
         const closed_unit_tag_key = try self.closeDerivedCodecUnitTagDictKeyRow(args.key, env, region);
+        const route = try self.dictKeyRouteForDictKeyVar(args.key, closed_unit_tag_key);
+        self.setDictKeyRouteForSubject(dict_calls_start, nominal_var, route);
         if (closed_unit_tag_key or try self.varSupportsStringRenderedDictKey(args.key)) {
             if (derivedCodecFailed(try self.validateEncodeKeyMethod(args.key, encoding_var, state_var, err_var, constraint, env, region))) |result| return .{ .done = result };
             if (try self.varIsClosedUnitTagUnion(args.key)) {
@@ -68456,11 +69807,12 @@ fn stepDerivedEncodeNominal(
             // the format cannot render as a key string.
             if (derivedCodecFailed(try self.validateEncodeKeyStartMethod(inputs))) |result| return .{ .done = result };
             try frame.vars.append(self.gpa, args.key);
+            frame.nominal.dict_key_route = route;
             frame.nominal.dict_value = args.value;
             frame.stage = .dict_key;
             return .{ .child = .{ .var_ = args.key } };
         }
-        if (derivedCodecFailed(try self.validateDictToListMethod(nominal_var, nominal, args.key, args.value, constraint, env, region))) |result| return .{ .done = result };
+        if (derivedCodecFailed(try self.validateDictToListMethod(nominal_var, nominal, args.key, args.value, route, constraint, env, region))) |result| return .{ .done = result };
         return component(args.value);
     }
     if (try self.nullTryInfoFromNominal(nominal)) |info| {
@@ -69075,10 +70427,12 @@ test "a probe relates random small type pairs as a direct relation does, and a d
 /// live solver state is disturbed. A relation stopped by an already-reported
 /// `.err` inside either type is accepted: that error owns the diagnostic, so
 /// the branch adds none.
-fn probeBranchCompatible(self: *Self, body_var: Var, target: Var, scope: *const ResultScope) std.mem.Allocator.Error!bool {
+fn probeBranchCompatible(self: *Self, body_var: Var, target: Var, scope: *const ResultScope, lifts_start: ?usize) std.mem.Allocator.Error!bool {
     var probe = self.beginProbe(.branch_compatible, null);
     defer self.probeDiscard(&probe);
-    return (try self.probeRelate(&probe, body_var, target, .{})).isAccepted() and !try scope.escapes(self);
+    return (try self.probeRelate(&probe, body_var, target, .{})).isAccepted() and
+        (lifts_start == null or try self.liftKeptTailSources(null, .none, &probe, lifts_start.?)) and
+        !try scope.escapes(self);
 }
 
 /// Record a branch-vs-`mismatch_against` diagnostic (actual = the expression
@@ -69145,6 +70499,7 @@ fn checkBranchBodyAgainstExpected(
     ctx: problem.Context,
     env: *Env,
     target: ResultTarget,
+    branch_lifts_start: usize,
 ) std.mem.Allocator.Error!BranchBodyRelation {
     const body_var = ModuleEnv.varFrom(body_expr_idx);
 
@@ -69178,7 +70533,7 @@ fn checkBranchBodyAgainstExpected(
     // Probe (1): does the body match the annotated return type? That relation
     // reads only this branch's value.
     try self.collectScopeRigids(&scope, expected_ret, env);
-    const compatible = try self.probeBranchCompatible(related_var, expected_ret, &scope);
+    const compatible = try self.probeBranchCompatible(related_var, expected_ret, &scope, if (widening) |w| w.lifts_start else null);
     if (!compatible) {
         if (widening) |w| self.discardResultWidening(w);
         const previous_relation = try self.enterRelation(.of(.value, body_expr_idx, 0));
@@ -69200,7 +70555,7 @@ fn checkBranchBodyAgainstExpected(
         const result = try self.probeRelate(&probe, related_var, acc, unifyOptionsForContext(ctx, .write_no_report));
         const accepted = result.isAccepted() and accepted: {
             try self.probeKeep(&probe, acc);
-            break :accepted widening == null or try self.liftKeptTailSources(env, ctx, &probe);
+            break :accepted try self.liftKeptTailSources(env, ctx, &probe, branch_lifts_start);
         };
         if (accepted) {
             try self.probeYes(&probe);
@@ -70067,4 +71422,51 @@ test "an unconstrained to_inspect taking any value is an inspect override" {
     defer test_env.deinit();
     try test_env.assertNoErrors();
     try std.testing.expectEqual(@as(usize, 1), test_env.module_env.inspect_override_instances.len());
+}
+
+test "liftKeptTailSources and liftPendingWidenedSources terminate on err and suppressed_by_error" {
+    const TestEnv = @import("test/TestEnv.zig");
+    var test_env = try TestEnv.initOpen("LiftErr",
+        \\Choice := [One(U64), Two(Str)]
+        \\c : Choice
+        \\c = One(1)
+    );
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+
+    const checker = &test_env.checker;
+    var env = try Env.init(checker.gpa, .outermost);
+    defer env.deinit(checker.gpa);
+
+    const c_var = ModuleEnv.varFrom(try test_env.defExpr("c"));
+    const c_nominal = checker.resolvedNominalOrNull(c_var).?;
+    const region = Region.zero();
+
+    // Case 1: `source` is directly `.err` while `copy` lifted to `Choice`.
+    const err_source = try checker.freshFromContent(.err, &env, region);
+    const err_copy = try checker.freshFromContent(.{ .structure = .{ .nominal_type = c_nominal } }, &env, region);
+    const start_1 = checker.widened_kept_tail_rows.items.len;
+    try checker.widened_kept_tail_rows.append(checker.gpa, .{ .source = err_source, .copy = err_copy });
+    try std.testing.expect(try checker.liftKeptTailSources(&env, .none, null, start_1));
+    try checker.liftPendingWidenedSources(&env, start_1, .branch_settle);
+
+    // Case 2: `source` is `[One(.err), ..flex]`, so `unifyTagUnionWithNominal`
+    // passes `tagRowLiftable`, absorbs `Two` into `flex`, and then hits `.err`
+    // on `One`'s payload, returning `.suppressed_by_error` while leaving `source`
+    // non-nominal.
+    const one_name = try test_env.module_env.insertIdent(Ident.for_text("One"));
+    const tag_err_payload = try checker.freshFromContent(.err, &env, region);
+    const open_tail = try checker.fresh(&env, region);
+    const suppressed_source = try checker.freshFromContent(
+        try checker.types.mkTagUnion(&.{.{ .name = one_name, .args = try checker.types.appendVars(&.{tag_err_payload}) }}, open_tail),
+        &env,
+        region,
+    );
+    const suppressed_copy = try checker.freshFromContent(.{ .structure = .{ .nominal_type = c_nominal } }, &env, region);
+    const start_2 = checker.widened_kept_tail_rows.items.len;
+    try checker.widened_kept_tail_rows.append(checker.gpa, .{ .source = suppressed_source, .copy = suppressed_copy });
+    try std.testing.expect(try checker.liftKeptTailSources(&env, .none, null, start_2));
+    try checker.liftPendingWidenedSources(&env, start_2, .branch_settle);
+    try std.testing.expect(checker.resolvedNominalOrNull(suppressed_source) == null);
+    try checker.liftPendingWidenedSources(&env, start_1, .finalize);
 }

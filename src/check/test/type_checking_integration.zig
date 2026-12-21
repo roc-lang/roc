@@ -16152,3 +16152,24 @@ test "methods on open rows - an annotation decides a built record before it is c
     defer test_env.deinit();
     try test_env.assertNoErrors();
 }
+
+test "methods on open rows - a held method a bounded result row cannot supply is a missing method" {
+    var test_env = try TestEnv.init("Test",
+        \\g : U64 -> [T]
+        \\g = |n| if n == 0 1 + 2 else T
+    );
+    defer test_env.deinit();
+    try test_env.assertTypeErrorTitles(&.{ "Type Mismatch", "Missing Method" });
+}
+
+test "methods on open rows - a held comparison joining a bounded result row is the plain union's" {
+    var test_env = try TestEnv.init("Test",
+        \\g : U64 -> [T, U]
+        \\g = |n| {
+        \\    v = if n == 0 T else U
+        \\    if v == T v else U
+        \\}
+    );
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+}

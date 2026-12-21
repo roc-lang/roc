@@ -28,7 +28,7 @@ Cap(a) := [Cap({ probe! : Box((I64 => I64)) })].{
         probe! : I64 => I64
         probe! = |offset| {
             taken : Box(a)
-            taken = Host.take_seed!()
+            taken = Host.take_seed!(Host.SeedType.SeedType)
             parts = Box.unbox(split_handle)(taken)
             left = Box.unbox(parts.out)
             _ = parts.keep
