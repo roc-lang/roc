@@ -2553,7 +2553,7 @@ fn finishLoweredOutput(
     // After the certifier has checked ARC's ledger, so that what it verified
     // is the placement ARC produced.
     var immortal_scope = PassStepScope.begin(target.timing, .immortal_locals);
-    _ = try ImmortalLocals.elide(allocator, &lowered.lir_result.store, if (target.immortal_string_literals) .static_data_and_strings else .static_data);
+    _ = try ImmortalLocals.elide(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts, if (target.immortal_string_literals) .static_data_and_strings else .static_data);
     immortal_scope.end();
 
     var guards_scope = PassStepScope.begin(target.timing, .comptime_value_guards);

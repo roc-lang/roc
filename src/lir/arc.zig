@@ -22573,10 +22573,10 @@ test "only a consumer that counts string literals as image data drops their rele
     // Each consumer takes an owned unit, so ARC retains the literal once.
     try testing.expectEqual(@as(usize, 1), f.countRc(text, .incref));
 
-    try testing.expectEqual(@as(usize, 0), try immortal_locals.elide(testing.allocator, &f.store, .static_data));
+    try testing.expectEqual(@as(usize, 0), try immortal_locals.elide(testing.allocator, &f.store, &f.layouts, .static_data));
     try testing.expectEqual(@as(usize, 1), f.countRc(text, .incref));
 
-    try testing.expectEqual(@as(usize, 1), try immortal_locals.elide(testing.allocator, &f.store, .static_data_and_strings));
+    try testing.expectEqual(@as(usize, 1), try immortal_locals.elide(testing.allocator, &f.store, &f.layouts, .static_data_and_strings));
     // The dropped statement stays in the store, unlinked from the body.
     var walk = try body_clone.ReachableStmts.initWithAllocator(&f.store, f.store.getProcSpec(proc).body.get().?, testing.allocator);
     defer walk.deinit();
@@ -22605,7 +22605,7 @@ test "ARC places no reference counts around a callable read from a type table" {
     // call borrows it, and the last call, where it dies, transfers its unit
     // to the callee instead of releasing it. No refcount statement remains.
     try d.f.expectRc(callable, 0, 0, 0);
-    var immortal = try @import("immortal_locals.zig").compute(testing.allocator, &d.f.store, .static_data);
+    var immortal = try @import("immortal_locals.zig").compute(testing.allocator, &d.f.store, &d.f.layouts, .static_data);
     defer immortal.deinit(testing.allocator);
     try testing.expect(immortal.contains(callable));
     var transfers: usize = 0;

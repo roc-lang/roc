@@ -29029,9 +29029,10 @@ branches.
   no allocation. Neither needs a lender: such a binding is borrowed with no
   anchor unless something demands it, in which case it is owned exactly as
   before, with a unit that no runtime count ever observes.
-  `immortal_locals` still elides the RC statements an owned literal
-  receives; this rule only stops ARC from creating them for values nothing
-  consumes.
+  `immortal_locals` still elides the RC statements an owned literal,
+  zero-refcounted aggregate, or single-immortal-operand aggregate receives in
+  optimized builds; this rule only stops ARC from creating them for values
+  nothing consumes.
 - **Single-unit aggregates.** `assign_struct` and `assign_tag` build by-value
   aggregates: committed layouts give `struct_` and `tag_union` values no
   reference count of their own (every recursive occurrence sits behind a
