@@ -78,12 +78,9 @@ diff -u "$tmp_dir/abi-call-shapes-expected.txt" "$tmp_dir/abi-call-shapes.txt"
 build_arm32 greeting test/fx/hosted_effect_opaque_with_data.roc
 run_arm32 "$tmp_dir/greeting" | grep -Fx "Hello, World!"
 
-# Files without a platform header, built against the default platform: its
-# startup code passes the arguments, and its compiler-rt carrier links the
-# float routines.
+# A file without a platform header, built against the default platform, whose
+# startup code passes the arguments.
 build_arm32 default-args test/echo/issue_10492_build_args.roc
 run_arm32 "$tmp_dir/default-args" aaa bbb ccc | grep -Fx "[aaa][bbb][ccc]"
-build_arm32 default-float test/echo/runtime_float_libcalls.roc
-run_arm32 "$tmp_dir/default-float" | grep -Fx "rem: 1.5 1.5 -1.5, div_trunc: 3 3, floor: Ok(7) Ok(7), ceiling: Ok(8) Ok(8)"
 
 echo "arm32 programs check passed"

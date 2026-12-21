@@ -33,16 +33,18 @@ pub const LeftOut = struct {
     reason: []const u8,
 };
 
-const compiler_binary = "its binary needs an arm32 `roc`, which takes 17 GB to compile";
+const compiler_binary = "its binary needs an arm32 `roc`, one more 17 GB compile, which CI leaves out to save time";
 
-/// Every suite CI does not run for arm32, so that none is left out silently.
+/// Every suite CI does not run for arm32. The tests below check that each one
+/// exists; a suite `build.zig` registers for other targets only must be added
+/// here by hand.
 pub const left_out = [_]LeftOut{
     // Suites with tests that assume a 64-bit host, or do not fit in a 32-bit one.
     .{ .suite = "module-unbundle", .reason = "one test skips a tar entry larger than usize holds, and std.Io.Reader's discard overflows" },
     .{ .suite = "module-eval", .reason = "8 tests build 64-bit data, and 12 need bytebox to reserve 4 GiB of wasm memory" },
     .{ .suite = "module-compile", .reason = "takes over an hour under qemu; some tests assume a 64-bit host; and in a long run the Debug test allocator, which keeps freed blocks mapped, leaves no room for a 64 MiB thread stack" },
     .{ .suite = "snapshot-tool", .reason = "its four workers each map 256 MiB of shared memory per REPL input, which does not fit in a 32-bit address space" },
-    // Suites in one binary that needs `roc`, whose arm32 compile takes 17 GB. The CI runner has 16 GB.
+    // Suites whose binary contains `roc`. They run by hand.
     .{ .suite = "builtin-doc", .reason = compiler_binary },
     .{ .suite = "cli-main", .reason = compiler_binary },
     .{ .suite = "checked-root-graph", .reason = compiler_binary },

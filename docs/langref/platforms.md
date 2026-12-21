@@ -171,7 +171,7 @@ roc install rust_glue https://example.com/7xkPZQ3dRKw4nNMBbsHA8JgTUWYqfVLe2MKxvS
 roc glue rust_glue platform/glue platform/main.roc
 ```
 
-`roc install` compiles the glue spec once, with full optimizations, so later `roc glue` runs that use the short name don't compile anything.
+`roc install` compiles the glue spec once, with full optimizations (except on 32-bit Arm), so later `roc glue` runs that use the short name don't compile anything.
 
 ## Summary
 

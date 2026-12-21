@@ -79,6 +79,11 @@ pub const HostSplice = struct {
         return compilerFunction(name);
     }
 
+    /// The function code with the builtins linked in calls by `name`.
+    pub fn runtimeFunction(name: []const u8) ?usize {
+        return hostRuntimeFunction(name);
+    }
+
     pub fn init(allocator: Allocator) HostSplice {
         return .{
             .allocator = allocator,
@@ -439,6 +444,12 @@ fn compilerFunction(name: []const u8) ?usize {
         if (builtin_fn == .dict_pseudo_seed) return @intFromPtr(&comptimeDictSeed);
         return builtin_fn.wrapperAddress();
     }
+    return hostRuntimeFunction(name);
+}
+
+/// What `compilerFunction` covers apart from the builtins: all an object that
+/// has the builtins linked in calls.
+fn hostRuntimeFunction(name: []const u8) ?usize {
     if (builtins.in_process_host.Symbol.fromName(name)) |symbol| return symbol.address();
     if (boxyRuntimeFunction(name)) |address| return address;
     return builtins.native_runtime_libcalls.resolve(name);

@@ -462,8 +462,16 @@ pub const StandardArgs = struct {
     /// Forked-child debugging aids; see `ChildDebugOptions`.
     child_debug: ChildDebugOptions = .{},
     /// `--partition K/N`: run only the K-th of N interleaved parts of the
-    /// selected tests, so CI can split one corpus across machines.
+    /// selected tests, so CI can split one corpus across machines. Only the
+    /// eval runner splits; the others call `rejectPartition`.
     partition: ?Partition = null,
+
+    /// Exits for a runner that would otherwise run every test in every part.
+    pub fn rejectPartition(self: StandardArgs) void {
+        if (self.partition == null) return;
+        std.debug.print("this runner does not support --partition\n", .{});
+        std.process.exit(2);
+    }
 };
 
 /// One of `count` parts of a test list: the tests at positions `index`,

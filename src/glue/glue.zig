@@ -169,7 +169,8 @@ pub fn rocGlue(gpa: Allocator, stderr: *std.Io.Writer, stdout: *std.Io.Writer, a
 fn rocGlueInner(gpa: Allocator, stderr: *std.Io.Writer, stdout: *std.Io.Writer, args: GlueArgs, std_io: std.Io) GlueError!void {
     // Unless the caller supplies its own generator or an installed plugin is
     // given, the optimized levels compile the spec into an LLVM plugin below,
-    // so a host LLVM compiles no procedures for is refused before any work.
+    // so a host that can't run LLVM's code in process is refused before any
+    // work.
     if (args.generator == null and args.installed_plugin_path == null and args.opt != .dev) {
         try requireLlvmPluginHost(args.host_arch, args.host_ptr_bit_width);
     }

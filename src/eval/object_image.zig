@@ -1,4 +1,4 @@
-//! Loads an object the LLVM backend compiled for in-process execution and
+//! Loads an object either backend compiled for in-process execution and
 //! binds it to this compiler's own host: the runtime symbols of
 //! `builtins.in_process_host`, the
 //! compiler-rt helpers native codegen emits, and the C memory and math
@@ -7,8 +7,6 @@
 //! the compiler out of reach), exactly as a platform host's are after a link.
 
 const std = @import("std");
-const builtins = @import("builtins");
-const boxy_runtime = @import("boxy_runtime");
 const backend = @import("backend");
 const relocatable_loader = @import("vendor_relocatable_loader");
 
@@ -23,23 +21,7 @@ pub fn load(gpa: Allocator, object_bytes: []const u8) LoadError!Image {
 }
 
 fn resolveHostSymbol(_: ?*anyopaque, name: []const u8) ?usize {
-    if (builtins.in_process_host.Symbol.fromName(name)) |symbol| return symbol.address();
-    if (boxyRuntimeSymbol(name)) |address| return address;
-    return builtins.native_runtime_libcalls.resolve(name);
-}
-
-/// The Boxy runtime entry point named `name` (`roc_desc_*`), which a
-/// `.boxy` program's code calls.
-fn boxyRuntimeSymbol(name: []const u8) ?usize {
-    const prefix = "roc_desc_";
-    if (!std.mem.startsWith(u8, name, prefix)) return null;
-    const exports = boxy_runtime.exports;
-    inline for (@typeInfo(exports).@"struct".decl_names) |decl| {
-        if (comptime std.mem.startsWith(u8, decl, prefix)) {
-            if (std.mem.eql(u8, name, decl)) return @intFromPtr(&@field(exports, decl));
-        }
-    }
-    return null;
+    return backend.dev.HostSplice.runtimeFunction(name);
 }
 
 pub const Parsed = relocatable_loader.Parsed;
