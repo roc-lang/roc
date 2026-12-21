@@ -14154,10 +14154,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         /// The frame offset at which a statement assembles the `size`-byte
         /// value it binds `target` to: the target's own slot, or a fresh one
-        /// when the value goes elsewhere (a null `target`) or an operand occupies any byte of the target's slot. The stack
-        /// plan gives a target the slot of an operand the statement reads last,
-        /// and such a statement writes part of its result before it has read
-        /// every operand.
+        /// when the value goes elsewhere (a null `target`) or an operand
+        /// occupies any byte of the target's slot. The stack plan gives a
+        /// target the slot of an operand the statement reads last, and such a
+        /// statement writes part of its result before it has read every
+        /// operand.
         fn resultSlot(self: *Self, target: ?LocalId, size: u32, operands: []const LocalSpan, operand: ?LocalId) i32 {
             const home = self.localStackExtent(target orelse return self.codegen.allocStackSlot(size)) orelse return self.codegen.allocStackSlot(size);
             std.debug.assert(home.size == size);
@@ -18276,11 +18277,32 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
         }
 
-        /// The most bytes `copyChunked` and `fillMem` move with one
-        /// instruction pair or store per word. A larger extent runs a loop,
-        /// which bounds the code a big aggregate takes but executes several
-        /// more instructions per word.
-        const unrolled_copy_limit: u32 = 256;
+        /// The most bytes `copyChunked` and `fillMem` move without a loop. A
+        /// loop bounds the code a big aggregate takes but executes several more
+        /// instructions per word.
+        const unrolled_copy_limit: u32 = 128;
+
+        /// The most bytes they address word by word from a base too far away
+        /// to encode. A longer extent first brings its base nearby.
+        const far_copy_limit: u32 = 32;
+
+        /// Whether every word of the `size` bytes at `offset` from a base
+        /// takes one instruction to address. x86-64 encodes any frame offset;
+        /// AArch64 encodes signed 9-bit ones.
+        fn wordsAreNear(offset: i32, size: u32) bool {
+            return switch (isa) {
+                .x86_64 => true,
+                .aarch64 => offset >= -256 and @as(i64, offset) + size <= 256,
+            };
+        }
+
+        /// A temporary register holding `base` plus `offset`.
+        fn allocAddress(self: *Self, base_reg: GeneralReg, offset: i32) Allocator.Error!GeneralReg {
+            const address = try self.allocTempGeneral();
+            try self.emitLoadImm(widths.word_width, address, offset);
+            try self.codegen.emitAdd(widths.word_width, address, address, base_reg);
+            return address;
+        }
 
         /// Copy exactly `size` bytes from [src_base + src_offset] to
         /// [dst_base + dst_offset], never a byte more, so it is safe for
@@ -18301,6 +18323,18 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 const count = try self.allocTempGeneral();
                 defer self.codegen.freeGeneral(count);
                 return self.copyLoop(temp_reg, src_base, src_offset, dst_base, dst_offset, size, src, dst, count);
+            }
+            if (size > far_copy_limit) {
+                if (!wordsAreNear(src_offset, size)) {
+                    const src = try self.allocAddress(src_base, src_offset);
+                    defer self.codegen.freeGeneral(src);
+                    return self.copyChunked(temp_reg, src, 0, dst_base, dst_offset, size);
+                }
+                if (!wordsAreNear(dst_offset, size)) {
+                    const dst = try self.allocAddress(dst_base, dst_offset);
+                    defer self.codegen.freeGeneral(dst);
+                    return self.copyChunked(temp_reg, src_base, src_offset, dst, 0, size);
+                }
             }
             if (size == 0) return;
             if (size == target_ptr_size) {
@@ -18400,12 +18434,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             defer self.codegen.freeGeneral(value);
             try self.emitLoadImm(widths.word_width, value, @bitCast(bits));
             if (size > unrolled_copy_limit) {
-                const dst = try self.allocTempGeneral();
+                const dst = try self.allocAddress(base_reg, offset);
                 defer self.codegen.freeGeneral(dst);
                 const count = try self.allocTempGeneral();
                 defer self.codegen.freeGeneral(count);
-                try self.emitLoadImm(widths.word_width, dst, offset);
-                try self.codegen.emitAdd(widths.word_width, dst, dst, base_reg);
                 try self.emitLoadImm(widths.word_width, count, size / target_ptr_size);
                 const loop = try self.loopHead();
                 try self.emitStore(widths.word_width, dst, 0, value);
@@ -18415,6 +18447,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 const repeat = try self.emitJumpIfNotEqual();
                 try self.codegen.patchJump(repeat, loop);
                 try self.fillSmall(value, dst, 0, size % target_ptr_size);
+            } else if (size > far_copy_limit and !wordsAreNear(offset, size)) {
+                const dst = try self.allocAddress(base_reg, offset);
+                defer self.codegen.freeGeneral(dst);
+                try self.fillSmall(value, dst, 0, size);
             } else {
                 try self.fillSmall(value, base_reg, offset, size);
             }
@@ -18718,7 +18754,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         }
 
         /// Bind a closed target of 1, 2, 4, or 8 bytes to the value in the low
-        /// bytes of `reg`, which the binding takes over.
+        /// bytes of `reg`, which the binding takes over. Only a word stays in
+        /// a register (`residentWidth`); a narrower value is stored at its own
+        /// width, so the register's other bytes may hold anything.
         fn bindScalarIn(self: *Self, dst_local: LocalId, reg: GeneralReg) Allocator.Error!void {
             if (self.localDyn(dst_local) != null) base.invariant("LIR/codegen invariant violated: dynamic local {d} received a scalar result", .{@backingInt(dst_local)});
             try self.bindAssignedLocal(dst_local, .{ .general_reg = reg });
@@ -24596,7 +24634,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .deref => |size| {
                         if (size == 0) continue;
                         try self.emitLoad(.w64, .IP1, frame_ptr, src_off);
-                        if (size > 32) {
+                        if (size > far_copy_limit) {
                             // This prefix precedes incoming argument spills and
                             // follows frame finalization. Use only non-argument
                             // caller-saved registers, without touching allocation.
@@ -25731,7 +25769,7 @@ test "aggregate parameter copy preserves following argument registers" {
 test "aggregate copies have bounded native code size at large frame offsets" {
     const allocator = std.testing.allocator;
     inline for (.{ RocTarget.x64linux, RocTarget.x64win, RocTarget.arm64mac, RocTarget.arm64win }) |target| {
-        for ([_]u32{ 33, 64, 1024, 8192, 1024 * 1024 + 7 }) |size| {
+        for ([_]u32{ 33, 64, 128, 129, 1024, 8192, 1024 * 1024 + 7 }) |size| {
             var store = LirStore.init(allocator);
             defer store.deinit();
             var state = try TestLayoutState.init(allocator);
@@ -25739,7 +25777,9 @@ test "aggregate copies have bounded native code size at large frame offsets" {
             var cg = try LirCodeGen(abiOf(target)).init(allocator, &store, &state.layout_store, .{}, .default);
             defer cg.deinit();
             try cg.copyStackRange(0x110000, 0x70000, size);
-            try std.testing.expect(cg.codegen.getCode().len < 192);
+            // The longest copy without a loop is the longest of all.
+            const longest: usize = if (size == 128) 256 else 192;
+            try std.testing.expect(cg.codegen.getCode().len < longest);
             const before_fill = cg.codegen.currentOffset();
             try cg.zeroStackArea(0x110000, size);
             try cg.poisonStackArea(0x110000, size);
@@ -25772,8 +25812,8 @@ test "aggregate copy loops preserve exact bytes and base registers" {
     var source: [8208]u8 = undefined;
     var dest: [8208]u8 = undefined;
     for (&source, 0..) |*byte, i| byte.* = @truncate(i *% 37 +% 11);
-    for (0..80) |case| {
-        const size: u32 = @intCast(if (case < 72) case else 8192 + case - 72);
+    for (0..160) |case| {
+        const size: u32 = @intCast(if (case < 152) case else 8192 + case - 152);
         @memset(&dest, 0xCD);
         var store = LirStore.init(allocator);
         defer store.deinit();
@@ -25806,8 +25846,8 @@ test "aggregate initialization loops preserve exact extent" {
     const allocator = std.testing.allocator;
     var dest: [8208]u8 = undefined;
     for ([_]u8{ 0, 0xAA }) |byte| {
-        for (0..80) |case| {
-            const size: u32 = @intCast(if (case < 72) case else 8192 + case - 72);
+        for (0..160) |case| {
+            const size: u32 = @intCast(if (case < 152) case else 8192 + case - 152);
             @memset(&dest, 0xCD);
             var store = LirStore.init(allocator);
             defer store.deinit();
