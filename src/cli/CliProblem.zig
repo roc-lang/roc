@@ -197,6 +197,15 @@ pub const CliProblem = union(enum) {
         target: []const u8,
     },
 
+    /// A `roc repl` input performs effects but the session's platform cannot
+    /// run effects in isolation
+    repl_effects_unsupported: struct {
+        platform_path: []const u8,
+        /// The target the platform lacks an isolated link for, or null when
+        /// it has one for no target at all.
+        target: ?[]const u8,
+    },
+
     /// A platform with app requirements was built without an app
     platform_requires_app: struct {
         platform_path: []const u8,
@@ -489,6 +498,7 @@ pub const CliProblem = union(enum) {
             .file_not_found,
             .no_platform_found,
             .isolated_effects_unsupported,
+            .repl_effects_unsupported,
             .platform_requires_app,
             .build_not_supported_for_headerless,
             .unsupported_opt_level,
@@ -560,6 +570,7 @@ pub const CliProblem = union(enum) {
             .cache_dir_unavailable => |info| try createCacheDirUnavailableReport(allocator, info),
             .no_platform_found => |info| try createNoPlatformFoundReport(allocator, info),
             .isolated_effects_unsupported => |info| try createIsolatedEffectsUnsupportedReport(allocator, info),
+            .repl_effects_unsupported => |info| try createReplEffectsUnsupportedReport(allocator, info),
             .platform_requires_app => |info| try createPlatformRequiresAppReport(allocator, info),
             .platform_source_not_found => |info| try createPlatformSourceNotFoundReport(allocator, info),
             .missing_platform_module => |info| try createMissingPlatformModuleReport(allocator, info),
@@ -1048,6 +1059,21 @@ fn createIsolatedEffectsUnsupportedReport(allocator: Allocator, info: anytype) A
     try report.document.addText("Running an `expect!` needs the platform to declare isolated inputs for the target ");
     try report.document.addAnnotated(info.target, .emphasized);
     try report.document.addText(" in the `targets` section of its header. To run only the pure `expect`s, pass `--pure=only`.");
+
+    return report;
+}
+
+fn createReplEffectsUnsupportedReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
+    var report = try Report.initWithPath(allocator, "Platform Cannot Run REPL Effects", "This input performs effects, which the platform ", info.platform_path, " does not support running in `roc repl`.", .fatal, .build);
+
+    try report.document.addText("`roc repl` runs effects in a process linked with a host the platform builds for that purpose. ");
+    if (info.target) |target| {
+        try report.document.addText("This platform declares no isolated inputs for the target ");
+        try report.document.addAnnotated(target, .emphasized);
+        try report.document.addText(" in the `targets` section of its header.");
+    } else {
+        try report.document.addText("This platform declares none: the `targets` section of its header has neither an `isolated` entry nor a target with `isolated_inputs`.");
+    }
 
     return report;
 }

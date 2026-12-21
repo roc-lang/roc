@@ -997,6 +997,9 @@ pub const Program = struct {
     static_descs: StaticDescs,
     workers: std.ArrayList(Worker) = .empty,
     worker_ids: std.AutoHashMapUnmanaged(WorkerKey, WorkerId) = .empty,
+    /// Different roots can store the same value at the same type. In a
+    /// module unit those restores name one procedure, not one per root.
+    restores_by_identity: std.AutoHashMapUnmanaged(LIR.ProcIdentity, WorkerId) = .empty,
     worklist: std.ArrayList(WorkerId) = .empty,
     /// The table holding or inheriting the scope inputs of each static
     /// table asked about (`scopeOwnerTable`).
@@ -1841,6 +1844,7 @@ pub const Program = struct {
         self.modules.deinit();
         self.workers.deinit(self.allocator);
         self.worker_ids.deinit(self.allocator);
+        self.restores_by_identity.deinit(self.allocator);
         self.scope_owner_tables.deinit(self.allocator);
         self.scope_envs.deinit(self.allocator);
         self.worklist.deinit(self.allocator);
@@ -4216,6 +4220,14 @@ pub const Program = struct {
         if (self.worker_ids.get(key)) |existing| return existing;
         const id: WorkerId = @fromBackingInt(@intCast(self.workers.items.len));
         const identity = try self.generatedWorkerIdentity(key, module_index, @backingInt(id), &.{ty});
+        if (self.moduleUnit() != null) {
+            const entry = try self.restores_by_identity.getOrPut(self.allocator, identity);
+            if (entry.found_existing) {
+                try self.worker_ids.put(self.allocator, key, entry.value_ptr.*);
+                return entry.value_ptr.*;
+            }
+            entry.value_ptr.* = id;
+        }
         return try self.addErasedWorkerWithIdentity(key, module_index, &.{}, &.{}, ty, identity, .isolated);
     }
 

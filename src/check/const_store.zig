@@ -1714,10 +1714,10 @@ pub const ConstStore = struct {
 
     /// Store `value` at `id`. Any slices in `value` are copied into the store's
     /// pools; the caller retains ownership of the input slices and frees them.
-    pub fn fill(self: *ConstStore, id: ConstNodeId, value: ConstValue) void {
+    pub fn fill(self: *ConstStore, id: ConstNodeId, value: ConstValue) Allocator.Error!void {
         const slot = &self.values.items()[@backingInt(id)];
         if (slot.* != .pending) constStoreInvariant("const node filled more than once");
-        slot.* = self.storeValue(value) catch constStoreInvariant("out of memory storing const value");
+        slot.* = try self.storeValue(value);
     }
 
     fn storeValue(self: *ConstStore, value: ConstValue) Allocator.Error!StoredValue {
@@ -1755,7 +1755,7 @@ pub const ConstStore = struct {
 
     pub fn append(self: *ConstStore, value: ConstValue) Allocator.Error!ConstNodeId {
         const id = try self.reserve();
-        self.fill(id, value);
+        try self.fill(id, value);
         return id;
     }
 
@@ -1795,7 +1795,10 @@ pub const ConstStore = struct {
         return id;
     }
 
+    /// Debug-only check of a compiler invariant; release builds skip it
+    /// along with the scratch allocation it needs.
     fn validateEvidenceFrames(allocator: Allocator, fn_value: ConstFn) Allocator.Error!void {
+        if (builtin.mode != .debug) return;
         if (!try evidenceFramesValid(allocator, fn_value)) {
             constStoreInvariant("stored function evidence frames were not one explicit lexical chain");
         }
@@ -2818,7 +2821,7 @@ test "ConstStore: exact function capture back-edge survives serialization" {
         .evidence_frames = &evidence_frames,
         .evidence_frame_head = 0,
     });
-    store.fill(fn_node, .{ .fn_value = fn_id });
+    try store.fill(fn_node, .{ .fn_value = fn_id });
     try store.verifyComplete();
 
     var arena = base.SingleThreadArena.init(gpa);
@@ -2904,6 +2907,22 @@ test "ConstStore.appendFn: no leak or double-free under allocation failure" {
                 .evidence_frames = &evidence_frames,
                 .evidence_frame_head = 0,
             });
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Helper.run, .{});
+}
+
+test "ConstStore.append reports allocation failure while storing a value" {
+    // Storing a tag appends its name and payloads to pools after the node is
+    // reserved; each of those allocations failing must surface as
+    // `error.OutOfMemory`, never as a violated compiler invariant.
+    const Helper = struct {
+        fn run(allocator: Allocator) Allocator.Error!void {
+            var store = ConstStore.init(allocator);
+            defer store.deinit();
+            const items = try store.append(.{ .list = .{ .items = &.{}, .capacity = 0 } });
+            const payload = try store.append(.{ .box = items });
+            _ = try store.append(.{ .tag = .{ .tag_name = "Ok", .payloads = &.{payload} } });
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Helper.run, .{});

@@ -3,6 +3,7 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 import pf.Bench
 import pf.Fuzz
 import pf.Star
+import OraclePolicy
 
 Input : { left : List(U8), right : List(U8) }
 
@@ -47,7 +48,7 @@ run_test! = |{ left, right }| {
 	a = copy(left)
 	b = copy(right)
 	shared = Star.measure!("shared", || left.concat(right))
-	if !in_budget(a.len() + b.len(), shared.stats) {
+	if OraclePolicy.lss_violated(!in_budget(a.len() + b.len(), shared.stats)) {
 		crash "shared concat used excess storage"
 	}
 	if check(a, b, shared.value) != Correct {

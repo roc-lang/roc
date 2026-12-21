@@ -1945,7 +1945,8 @@ const CompileTimeRequestScheduler = struct {
                 },
                 .local_proc, .structural => {},
             },
-            .use => |expr| {
+            .use, .pattern_base => {
+                const expr = edge.useExpr(self.compile_time_roots);
                 const ref_id = self.resolved_value_refs.lookupIdByExpr(expr) orelse return;
                 const template_ref = (try self.collectResolvedRefDependency(self.resolved_value_refs.ref(ref_id))) orelse return;
                 try self.collectTemplateDependencies(template_ref);
@@ -15266,7 +15267,17 @@ const EvidencePass = struct {
     /// The solver root of the scheme a compile-time root evaluates: the
     /// hoisted root's source pattern or the constant's definition. Expression
     /// roots, expect bodies and platform-required bindings have no scheme.
-    fn rootSchemeVar(root: CompileTimeRoot) ?Var {
+    fn rootSchemeVar(self: *const EvidencePass, root: CompileTimeRoot) ?Var {
+        if (root.hoisted_body) |body| {
+            if (body == .pattern_extraction) {
+                const pattern = body.pattern_extraction.scrutinee_pattern;
+                // Hoisting a weak binding does not quantify its unsolved
+                // variables. Callable bindings keep their callable scheme.
+                if (self.module_index.topLevelDef(pattern) == null) return null;
+                if (root.kind != .callable_binding and !self.module.moduleEnvConst().nodeIsBindingScheme(ModuleEnv.nodeIdxFrom(pattern))) return null;
+                return ModuleEnv.varFrom(body.pattern_extraction.result_pattern);
+            }
+        }
         if (root.source_pattern.get()) |source_pattern| return ModuleEnv.varFrom(source_pattern);
         return switch (root.source) {
             .def => |def_idx| ModuleEnv.varFrom(def_idx),
@@ -15284,7 +15295,7 @@ const EvidencePass = struct {
     ) ?Var {
         if (template_defs.get(@backingInt(template.template_id))) |scheme_var| return scheme_var;
         return switch (template.body) {
-            .entry_wrapper => |wrapper_id| rootSchemeVar(self.compile_time_roots.root(self.entry_wrappers.get(wrapper_id).root)),
+            .entry_wrapper => |wrapper_id| self.rootSchemeVar(self.compile_time_roots.root(self.entry_wrappers.get(wrapper_id).root)),
             .checked_body, .intrinsic_wrapper, .unimplemented => null,
         };
     }
@@ -15521,9 +15532,9 @@ const EvidencePass = struct {
         return switch (template.body) {
             .entry_wrapper => |wrapper_id| blk: {
                 const root = self.compile_time_roots.root(self.entry_wrappers.get(wrapper_id).root);
-                if (root.source_pattern.get()) |pattern| break :blk ModuleEnv.varFrom(pattern);
+                if (root.source_pattern != .none) break :blk self.rootSchemeVar(root);
                 break :blk switch (root.kind) {
-                    .callable_binding, .constant => rootSchemeVar(root),
+                    .callable_binding, .constant => self.rootSchemeVar(root),
                     .hoisted_constant, .hoisted_validation, .numeral_conversion, .quote_conversion, .interpolation_conversion, .literal_argument, .expect, .repl_expr => null,
                 };
             },
@@ -19744,6 +19755,8 @@ pub const CheckedProcedureTemplateTable = struct {
     /// The literal arguments of each procedure or local-function use, by
     /// use expression, ascending.
     literal_use_edges: collections.SafeList(LiteralEdgeEntry) = .{},
+    /// Base lookups of pattern extraction and validation roots, by root id.
+    literal_pattern_base_edges: collections.SafeList(LiteralEdgeEntry) = .{},
     /// Relation semantics of each
     /// `StaticDispatchPlanTable.dispatch_relation_refs` entry.
     dispatch_relation_kinds: collections.SafeList(DispatchRelationKind) = .{},
@@ -19775,6 +19788,7 @@ pub const CheckedProcedureTemplateTable = struct {
         literal_edge_args_pool: SerializedSlice(LiteralArgSource) = .{},
         literal_node_edges: SerializedSlice(LiteralEdgeEntry) = .{},
         literal_use_edges: SerializedSlice(LiteralEdgeEntry) = .{},
+        literal_pattern_base_edges: SerializedSlice(LiteralEdgeEntry) = .{},
         dispatch_relation_kinds: SerializedSlice(DispatchRelationKind) = .{},
         dispatch_scopes: SerializedSlice(DispatchRefScope) = .{},
         specialization_interface_relations: SerializedSlice(SpecializationInterfaceRelation) = .{},
@@ -20136,6 +20150,7 @@ pub const CheckedProcedureTemplateTable = struct {
         const entries: []const LiteralEdgeEntry, const key: u32 = switch (edge) {
             .node => |id| .{ self.literal_node_edges.items(), @backingInt(id) },
             .use => |expr| .{ self.literal_use_edges.items(), @backingInt(expr) },
+            .pattern_base => |root| .{ self.literal_pattern_base_edges.items(), @backingInt(root) },
             // The invocation's frame derives its literal arguments from its
             // types, as the platform's call does.
             .literal, .requirement, .canonical => return &.{},
@@ -20255,7 +20270,7 @@ fn nestedProcScopeMap(
     errdefer by_checked_expr.deinit();
     try by_checked_expr.ensureTotalCapacity(@intCast(scopes.len));
     for (scopes, 0..) |scope, raw_scope| {
-        const entry = by_checked_expr.getOrPutAssumeCapacity(scope.checked_expr);
+        const entry = try by_checked_expr.getOrPut(scope.checked_expr);
         if (entry.found_existing) {
             checkedArtifactInvariant("checked expression owned more than one generalized dispatch scope", .{});
         }
@@ -23880,15 +23895,26 @@ fn publishLiteralArgumentRoots(
 
         fn valueRef(self: *@This(), record: ResolvedValueRefRecord, scope: ?ScopeKey) Allocator.Error!void {
             try self.siteNodes(record.expr, scope);
-            if (self.destructured_lookups.contains(record.expr)) return;
+            const edge = self.useEdge(scope, record.expr);
+            // The alias declaration computes nothing, but a validation
+            // root matching its pattern must still read the whole value.
+            if (edge == .use and self.destructured_lookups.contains(record.expr)) return;
             const instantiation = try self.useInstantiation(record) orelse return;
             try self.add(.{
-                .key = .{ .use = record.expr },
+                .key = edge,
                 .callee = instantiation.callee,
                 .subst = instantiation.subst,
                 .scope = scope,
                 .owner_expr = record.expr,
             });
+        }
+
+        fn useEdge(self: *@This(), scope: ?ScopeKey, expr: CIR.Expr.Idx) LiteralEdge {
+            const ordinary: LiteralEdge = .{ .use = expr };
+            const template = (scope orelse return ordinary).template orelse return ordinary;
+            const body = self.templates.templates.items()[template].body;
+            if (body != .entry_wrapper) return ordinary;
+            return LiteralEdge.forUse(self.roots, self.entry_wrappers.get(body.entry_wrapper).root, expr);
         }
 
         const UseInstantiation = struct { callee: CalleeRef, subst: []const CheckedTypeId };
@@ -24314,6 +24340,7 @@ fn publishLiteralArgumentRoots(
                                 .literal => 0,
                                 .node => |id| @backingInt(id),
                                 .use => |use_expr| @backingInt(use_expr),
+                                .pattern_base => |root| @backingInt(root),
                                 .requirement => |requirement| requirement.requires_idx,
                                 .canonical => |template| @backingInt(template),
                             };
@@ -24380,6 +24407,7 @@ fn publishLiteralArgumentRoots(
                         .literal => 0,
                         .node => |id| @backingInt(id),
                         .use => |use_expr| @backingInt(use_expr),
+                        .pattern_base => |root| @backingInt(root),
                         .requirement => |requirement| requirement.requires_idx,
                         .canonical => |wrapper| @backingInt(wrapper),
                     };
@@ -24456,6 +24484,8 @@ fn publishLiteralArgumentRoots(
         errdefer node_edges.deinit(allocator);
         var use_edges = std.ArrayListUnmanaged(LiteralEdgeEntry).empty;
         errdefer use_edges.deinit(allocator);
+        var pattern_edges = std.ArrayListUnmanaged(LiteralEdgeEntry).empty;
+        errdefer pattern_edges.deinit(allocator);
         var demand = try allocator.alloc(std.ArrayListUnmanaged(ComptimeRootId), template_count);
         defer {
             for (demand) |*list| list.deinit(allocator);
@@ -24487,6 +24517,7 @@ fn publishLiteralArgumentRoots(
                 .key = switch (edge.key) {
                     .node => |id| @backingInt(id),
                     .use => |expr| @backingInt(expr),
+                    .pattern_base => |root| @backingInt(root),
                     .literal => checkedArtifactInvariant("a literal obligation's own literal is no edge", .{}),
                     .requirement, .canonical => unreachable, // the loop skips requirement and canonical edges above
                 },
@@ -24495,17 +24526,21 @@ fn publishLiteralArgumentRoots(
             switch (edge.key) {
                 .node => try node_edges.append(allocator, entry),
                 .use => try use_edges.append(allocator, entry),
+                .pattern_base => try pattern_edges.append(allocator, entry),
                 .literal, .requirement, .canonical => unreachable, // the entry's key switch above rejects these keys
             }
         }
         std.sort.pdq(LiteralEdgeEntry, node_edges.items, {}, literalEdgeEntryLessThan);
         std.sort.pdq(LiteralEdgeEntry, use_edges.items, {}, literalEdgeEntryLessThan);
+        std.sort.pdq(LiteralEdgeEntry, pattern_edges.items, {}, literalEdgeEntryLessThan);
         templates.literal_edge_args_pool.deinit(allocator);
         templates.literal_edge_args_pool = .fromOwnedSlice(try pool.toOwnedSlice(allocator));
         templates.literal_node_edges.deinit(allocator);
         templates.literal_node_edges = .fromOwnedSlice(try node_edges.toOwnedSlice(allocator));
         templates.literal_use_edges.deinit(allocator);
         templates.literal_use_edges = .fromOwnedSlice(try use_edges.toOwnedSlice(allocator));
+        templates.literal_pattern_base_edges.deinit(allocator);
+        templates.literal_pattern_base_edges = .fromOwnedSlice(try pattern_edges.toOwnedSlice(allocator));
 
         var demand_pool = std.ArrayListUnmanaged(ComptimeRootId).empty;
         errdefer demand_pool.deinit(allocator);
@@ -26908,6 +26943,8 @@ pub const LiteralEdge = union(enum(u8)) {
     literal,
     node: static_dispatch.EvidenceNodeId,
     use: CIR.Expr.Idx,
+    /// Each root matching the same lookup instantiates it at its own types.
+    pattern_base: ComptimeRootId,
     /// The platform's invocation of the app procedure that satisfies a
     /// requirement, which the app's checking instantiated
     /// (`PlatformRequirementSolution`).
@@ -26919,6 +26956,26 @@ pub const LiteralEdge = union(enum(u8)) {
     /// edge is held by no template, and its frame takes its types from that
     /// rule and its literal arguments from its types.
     canonical: canonical.CheckedProcedureTemplateId,
+
+    /// Only the base lookup itself belongs to the pattern root. References
+    /// within a non-lookup RHS are ordinary uses in a weak binding.
+    pub fn forUse(roots: *const CompileTimeRootTable, id: ComptimeRootId, expr: CIR.Expr.Idx) LiteralEdge {
+        const root = roots.root(id);
+        if (root.hoisted_body) |body| switch (body) {
+            inline .pattern_extraction, .pattern_validation => |pattern| if (pattern.base_expr == expr) return .{ .pattern_base = id },
+            .expr, .valueless_binding, .pattern_error => {},
+        };
+        return .{ .use = expr };
+    }
+
+    /// The source lookup supplying the substitution and dispatch evidence.
+    pub fn useExpr(self: LiteralEdge, roots: *const CompileTimeRootTable) CIR.Expr.Idx {
+        return switch (self) {
+            .use => |expr| expr,
+            .pattern_base => |id| roots.root(id).rootExpr(),
+            .node, .literal, .canonical, .requirement => checkedArtifactInvariant("expected a literal use edge", .{}),
+        };
+    }
 };
 
 /// A platform requirement's invocation of this module's procedure `template`.
@@ -35074,7 +35131,7 @@ pub const CheckedModuleArtifact = struct {
             // POD inline `key`/`source_hash`/`module_identity` contribute 0. Fixed at
             // compile time, independent of stored data size. Bodies are the module's
             // CIR, so no body column contributes a pointer.
-            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 232);
+            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 233);
         }
 
         /// Every field but the inline POD `key`, `source_hash`, and

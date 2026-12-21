@@ -1,5 +1,6 @@
 import pf.Fuzz
 import pf.Star
+import OraclePolicy
 
 ## Independent observations for custom list-backed producers. Indexed items
 ## expose repeated and skipped pulls even when every payload is identical.
@@ -136,7 +137,7 @@ PullTrace :: {}.{
 		xs = case.items
 		n = xs.len()
 		hint = case.hint
-		verdict = judge(xs, hint, got, stats.allocs + stats.reallocs, stats.requested_bytes)
+		verdict = judge(xs, hint, got, OraclePolicy.measured_allocations(stats.allocs + stats.reallocs), OraclePolicy.measured_allocations(stats.requested_bytes))
 		if verdict != Correct {
 			crash "collect ${Str.inspect(case)}: ${Str.inspect(verdict)} got ${Str.inspect(got)}, ${Str.inspect(stats)}"
 		}

@@ -116,6 +116,7 @@ pub fn run(buf: [*]u8, len: isize, debug: bool, mode: Mode) void {
         .type_errors => "/tmp/roc-fuzz-build-errors",
     };
     const abs_paths = FuzzHarness.writeGeneratedFiles(gpa, fuzz_io, tmp_root, generated_files) catch @panic("failed to write generated build fuzz source");
+    defer FuzzHarness.cleanGeneratedDirs(fuzz_io, tmp_root);
     defer FuzzHarness.freeGeneratedPaths(gpa, abs_paths);
 
     const cwd = std.Io.Dir.cwd().realPathFileAlloc(fuzz_io, ".", gpa) catch @panic("failed to resolve cwd");
