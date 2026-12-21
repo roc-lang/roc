@@ -1331,7 +1331,7 @@ const ArcLaneScratch = struct {
     deaths: std.ArrayList(ReleaseDecision) = .empty,
     transfer_positions: std.ArrayList(u32) = .empty,
     retain_args: std.ArrayList(LIR.LocalId) = .empty,
-    moved_residuals: std.ArrayList(ReleaseDecision) = .empty,
+    kept_retains: std.ArrayList(PreRetain) = .empty,
     dismantle_temps: std.ArrayList(LIR.LocalId) = .empty,
     dyn_operands: std.ArrayList(LIR.LocalId) = .empty,
 
@@ -1347,7 +1347,7 @@ const ArcLaneScratch = struct {
         self.deaths.deinit(self.allocator);
         self.transfer_positions.deinit(self.allocator);
         self.retain_args.deinit(self.allocator);
-        self.moved_residuals.deinit(self.allocator);
+        self.kept_retains.deinit(self.allocator);
         self.dismantle_temps.deinit(self.allocator);
         self.dyn_operands.deinit(self.allocator);
     }
@@ -1357,7 +1357,7 @@ const ArcLaneScratch = struct {
         self.deaths.clearRetainingCapacity();
         self.transfer_positions.clearRetainingCapacity();
         self.retain_args.clearRetainingCapacity();
-        self.moved_residuals.clearRetainingCapacity();
+        self.kept_retains.clearRetainingCapacity();
         self.dismantle_temps.clearRetainingCapacity();
         self.dyn_operands.clearRetainingCapacity();
     }
@@ -2381,6 +2381,9 @@ const ReleaseDecision = union(enum) {
 const PreRetain = struct {
     local: LIR.LocalId,
     reason: LIR.RcReason,
+    /// Set at a whole-move site: `local` is a dismantled container, and only
+    /// these committed pieces of it are raised, through supply reads.
+    kept_pieces: ?u64 = null,
 };
 
 /// Statement and solver decision that cause an ARC-emitted RC statement. The
@@ -2702,7 +2705,7 @@ const Inserter = struct {
     death_scratch: *std.ArrayList(ReleaseDecision) = undefined,
     transfer_position_scratch: *std.ArrayList(u32) = undefined,
     retain_arg_scratch: *std.ArrayList(LIR.LocalId) = undefined,
-    moved_residual_scratch: *std.ArrayList(ReleaseDecision) = undefined,
+    kept_retain_scratch: *std.ArrayList(PreRetain) = undefined,
     dyn_operand_scratch: *std.ArrayList(LIR.LocalId) = undefined,
     lane_allocator: Allocator = undefined,
     /// Storage that dies when the current ARC task callback returns.
@@ -2712,7 +2715,7 @@ const Inserter = struct {
         retain_args: []const LIR.LocalId = &.{},
         /// Fields of retained aggregate arguments that nothing reads after
         /// the call, released from the caller's unit before it.
-        moved_residuals: []const ReleaseDecision = &.{},
+        kept_retains: []const PreRetain = &.{},
         /// Ownership vector the call site demands; differs from the callee's
         /// solved signature only when borrowed positions upgrade to moves.
         demanded: arc_sig.RcSig = arc_sig.RcSig.all_owned,
@@ -2754,7 +2757,7 @@ const Inserter = struct {
         self.death_scratch = &env.lane.deaths;
         self.transfer_position_scratch = &env.lane.transfer_positions;
         self.retain_arg_scratch = &env.lane.retain_args;
-        self.moved_residual_scratch = &env.lane.moved_residuals;
+        self.kept_retain_scratch = &env.lane.kept_retains;
         self.dyn_operand_scratch = &env.lane.dyn_operands;
         self.dismantle_temps = &env.lane.dismantle_temps;
         self.lane_allocator = env.lane.allocator;
@@ -3636,7 +3639,6 @@ const Inserter = struct {
                     var transfer = AliasBindTransfer{ .retain_target = true, .release_old_target = false };
                     const complete_take_root = self.dismantles.completeTakeRoot(segment.cursor);
                     var complete_moved_root = false;
-                    var moved_residual: ?ReleaseDecision = null;
                     if (self.isBindingBorrowed(assign.target)) {
                         transfer.retain_target = false;
                     } else if (complete_take_root) |root| {
@@ -3655,10 +3657,14 @@ const Inserter = struct {
                                 if (assign.target != assign.op.source) {
                                     transfer = try self.transferForAliasBind(&segment.owned, assign.target, assign.op.source, assign.next);
                                     // An owned binding that retains its
-                                    // source holds a unit of every field,
-                                    // and so does the source.
+                                    // source takes the source's unit instead
+                                    // where the source keeps only some
+                                    // fields.
                                     if (transfer.retain_target) {
-                                        moved_residual = try self.wholeMoveResidual(&segment.owned, segment.cursor, 0, null, assign.op.source);
+                                        if (try self.wholeMoveRetain(&segment.owned, segment.cursor, 0, null, assign.op.source)) |retain| {
+                                            transfer.retain_target = false;
+                                            try self.appendStepRetain(step, retain);
+                                        }
                                     }
                                 } else {
                                     transfer.retain_target = false;
@@ -3700,7 +3706,6 @@ const Inserter = struct {
                     step.retain_assign_ref_target = transfer.retain_target;
                     const singles = [_]LIR.LocalId{ body_clone.refOpSource(assign.op), assign.target };
                     self.death_scratch.clearRetainingCapacity();
-                    if (moved_residual) |release| try self.death_scratch.append(self.lane_allocator, release);
                     try self.postStmtDeaths(&segment.owned, &singles, null, assign.next, self.death_scratch);
                     try self.copyDeathScratchToStep(step, &segment.owned);
                 },
@@ -3722,10 +3727,7 @@ const Inserter = struct {
                     const transfer = try self.transferForCall(&segment.owned, segment.cursor, tail_call, assign.proc, self.solution.sigOf(assign.proc), unique_demand, assign.args, assign.next, assign.target, null);
                     step.pre_release = if (transfer.release_old_target) self.releaseDecision(assign.target) else null;
                     for (transfer.args.retain_args) |arg| try self.appendStepRetain(step, .{ .local = arg, .reason = .owned_param_demand });
-                    if (transfer.args.moved_residuals.len != 0) {
-                        try step.pre_release_extra.append(ReleaseDecision, self.solve_allocator, &self.arc_plans.releases, transfer.args.moved_residuals);
-                        step.pre_release_extra_reason = .some(.moved_aggregate_dead_fields);
-                    }
+                    for (transfer.args.kept_retains) |retain| try self.appendStepRetain(step, retain);
                     step.retain_call_result = transfer.retain_call_result;
                     step.call_callee = .some(assign.proc);
                     step.call_demanded = transfer.args.demanded;
@@ -3755,6 +3757,9 @@ const Inserter = struct {
                     const transfer = try self.transferForCall(&segment.owned, null, null, null, arc_sig.RcSig.all_owned, false, assign.args, assign_stmt.next, assign_stmt.target, assign.closure);
                     step.pre_release = if (transfer.release_old_target) self.releaseDecision(assign_stmt.target) else null;
                     for (transfer.args.retain_args) |arg| try self.appendStepRetain(step, .{ .local = arg, .reason = .owned_param_demand });
+                    // Whole-move sites are solved at direct call statements
+                    // only.
+                    std.debug.assert(transfer.args.kept_retains.len == 0);
                     self.death_scratch.clearRetainingCapacity();
                     const owner = LIR.erasedCallOwner(assign);
                     if (self.ownsUnit(&segment.owned, owner) and !try self.groupUsedInPath(assign_stmt.next, owner)) {
@@ -3857,21 +3862,24 @@ const Inserter = struct {
                     } else {
                         const transfer = try self.transferForAggregate(&segment.owned, assign.fields, assign.target, assign.next, self.transfer_position_scratch);
                         step.pre_release = if (transfer.release_old_target) self.releaseDecision(assign.target) else null;
-                        try step.transfer_positions.append(u32, self.solve_allocator, &self.arc_plans.positions, self.transfer_position_scratch.items);
-                        self.death_scratch.clearRetainingCapacity();
                         // A container stored whole while it is read again
-                        // afterwards is retained after the store; the fields
-                        // nothing reads afterwards are then released from it,
-                        // so the aggregate holds their only unit.
+                        // afterwards moves its unit into the aggregate and
+                        // keeps a unit of only the fields read afterwards, so
+                        // the aggregate holds the only unit of the rest.
                         const fields = self.store.getLocalSpan(assign.fields);
+                        const transferred = self.transfer_position_scratch.items.len;
                         for (0..GuardedList.borrowLen(fields)) |position| {
                             const position8 = std.math.cast(u8, position) orelse break;
-                            if (std.mem.findScalar(u32, self.transfer_position_scratch.items, position8) != null) continue;
+                            if (std.mem.findScalar(u32, self.transfer_position_scratch.items[0..transferred], position8) != null) continue;
                             const local = GuardedList.at(fields, position);
-                            if (try self.wholeMoveResidual(&segment.owned, segment.cursor, position, assign.fields, local)) |release| {
-                                try self.death_scratch.append(self.lane_allocator, release);
+                            if (try self.wholeMoveRetain(&segment.owned, segment.cursor, position, assign.fields, local)) |retain| {
+                                try self.appendStepRetain(step, retain);
+                                try self.transfer_position_scratch.append(self.lane_allocator, position8);
                             }
                         }
+                        std.mem.sortUnstable(u32, self.transfer_position_scratch.items, {}, std.sort.asc(u32));
+                        try step.transfer_positions.append(u32, self.solve_allocator, &self.arc_plans.positions, self.transfer_position_scratch.items);
+                        self.death_scratch.clearRetainingCapacity();
                         try self.postStmtDeaths(&segment.owned, &singles, assign.fields, assign.next, self.death_scratch);
                         try self.copyDeathScratchToStep(step, &segment.owned);
                     }
@@ -6430,7 +6438,11 @@ const Inserter = struct {
         var i = retains.len;
         while (i > 0) {
             i -= 1;
-            current = try self.retainLocalIfRc(retains[i].local, .{ .stmt = stmt, .reason = retains[i].reason }, current);
+            const cause: RcCause = .{ .stmt = stmt, .reason = retains[i].reason };
+            current = if (retains[i].kept_pieces) |kept|
+                try self.retainKeptPieces(retains[i].local, kept, cause, current)
+            else
+                try self.retainLocalIfRc(retains[i].local, cause, current);
         }
         return current;
     }
@@ -7502,7 +7514,7 @@ const Inserter = struct {
         target: LIR.LocalId,
     ) ResourceError!CallArgOwnership {
         self.retain_arg_scratch.clearRetainingCapacity();
-        self.moved_residual_scratch.clearRetainingCapacity();
+        self.kept_retain_scratch.clearRetainingCapacity();
         var demanded = callee_sig;
         const locals = self.store.getLocalSpan(span);
         // A call across emission units adapts to the callee's base signature,
@@ -7760,13 +7772,17 @@ const Inserter = struct {
                 }
                 try owned.unset(owner);
             } else {
-                try self.retain_arg_scratch.append(self.lane_allocator, local);
-                if (call_stmt) |stmt_id| {
-                    if (tail_call == null and restitution == null and field_receipt == null and root_receipt == null) {
-                        if (try self.wholeMoveResidual(owned, stmt_id, position, span, local)) |release| {
-                            try self.moved_residual_scratch.append(self.lane_allocator, release);
-                        }
-                    }
+                const kept: ?PreRetain = if (call_stmt) |stmt_id|
+                    if (tail_call == null and restitution == null and field_receipt == null and root_receipt == null)
+                        try self.wholeMoveRetain(owned, stmt_id, position, span, local)
+                    else
+                        null
+                else
+                    null;
+                if (kept) |retain| {
+                    try self.kept_retain_scratch.append(self.lane_allocator, retain);
+                } else {
+                    try self.retain_arg_scratch.append(self.lane_allocator, local);
                 }
             }
         }
@@ -7777,7 +7793,7 @@ const Inserter = struct {
 
         return .{
             .retain_args = self.retain_arg_scratch.items,
-            .moved_residuals = self.moved_residual_scratch.items,
+            .kept_retains = self.kept_retain_scratch.items,
             .demanded = demanded,
         };
     }
@@ -8515,23 +8531,24 @@ const Inserter = struct {
         return null;
     }
 
-    /// An aggregate retained for an owned call position, or for an owned
-    /// same-value binding (`position` zero), gives the receiver one unit of
-    /// every field and leaves the aggregate's own unit intact. The fields of
-    /// that unit that nothing reads afterwards are dead there, so they are
-    /// released before the receiver runs rather than at the aggregate's last
-    /// read: the receiver then holds their only unit. Returns that release
-    /// and removes the fields from the aggregate's residual mask, or null
-    /// when the operand keeps its ordinary whole retain.
-    fn wholeMoveResidual(
+    /// An aggregate that an owned call position, an owned same-value binding
+    /// (`position` zero), or a fresh struct receives whole while it is read
+    /// again afterwards needs a second unit. At a whole-move site the
+    /// receiver takes the aggregate's original unit, and the aggregate keeps
+    /// a unit of only the fields read after the statement, raised field by
+    /// field (`retainKeptPieces`). The fields nothing reads afterwards are
+    /// never raised, so the receiver holds their only unit. Returns that
+    /// retain and removes the given-up fields from the aggregate's residual
+    /// mask, or null when the operand keeps its ordinary whole retain.
+    fn wholeMoveRetain(
         self: *Inserter,
         owned: *OwnedSet,
         stmt: LIR.CFStmtId,
         position: usize,
         span: ?LIR.LocalSpan,
         local: LIR.LocalId,
-    ) ResourceError!?ReleaseDecision {
-        const plan = self.dismantles.wholeMoveResidualAt(stmt, position) orelse return null;
+    ) ResourceError!?PreRetain {
+        const plan = self.dismantles.wholeMoveSiteAt(stmt, position) orelse return null;
         const root = self.unitOf(plan.root);
         if (root != self.unitOf(local)) return null;
         if (!owned.contains(root)) return null;
@@ -8549,8 +8566,9 @@ const Inserter = struct {
             if (self.otherOperandBorrowsThroughExtraAnchor(operands, position)) return null;
         }
         if (owned.residualMask(root) != container.full_mask) return null;
+        if (container.payload_view != null) arcInvariant("ARC whole-move site was solved for a tag union payload view");
         try owned.takeResidualField(root, plan.field_mask);
-        return .{ .residual = .{ .value = root, .field_mask = plan.field_mask, .extent = .fields } };
+        return .{ .local = root, .reason = .moved_aggregate_kept_fields, .kept_pieces = container.full_mask & ~plan.field_mask };
     }
 
     /// Moves the committed field unit out of the container's residual mask
@@ -8691,6 +8709,68 @@ const Inserter = struct {
         next: LIR.CFStmtId,
     ) ResourceError!LIR.CFStmtId {
         return try self.releaseResidualSlots(local, fields_source, container.layout_idx, 0, container, residual_mask, cause, next);
+    }
+
+    /// Raise the committed `kept` pieces of the dismantled container `local`
+    /// (`wholeMoveRetain`): each field whose slots are all kept is read with
+    /// a supply stamp (`LIR.TakeKind.supply`) and its read retained, which
+    /// gives the container one more unit of exactly those slots. A struct
+    /// field holding only some kept slots is itself read with a supply stamp
+    /// and raised field by field.
+    fn retainKeptPieces(self: *Inserter, local: LIR.LocalId, kept: u64, cause: RcCause, next: LIR.CFStmtId) ResourceError!LIR.CFStmtId {
+        if (kept == 0) return next;
+        const container = self.dismantleFor(local) orelse arcInvariant("ARC kept-field retain had no committed container");
+        if ((kept & ~container.full_mask) != 0) arcInvariant("ARC kept-field retain exceeded its committed aggregate field domain");
+        return try self.retainKeptSlots(local, local, container.layout_idx, 0, container, kept, cause, next);
+    }
+
+    /// Raise the kept stored units of the struct `source`, whose slots start
+    /// at `slot_base` among the container's (`retainKeptPieces`).
+    fn retainKeptSlots(
+        self: *Inserter,
+        local: LIR.LocalId,
+        source: LIR.LocalId,
+        layout_idx: layout_mod.Idx,
+        slot_base: u32,
+        container: arc_dismantle.Container,
+        kept: u64,
+        cause: RcCause,
+        next: LIR.CFStmtId,
+    ) ResourceError!LIR.CFStmtId {
+        std.debug.assert(self.store.getLocal(source).layout_idx == layout_idx);
+        const atomicity = self.rcAtomicity(local);
+        const fields = arc_dismantle.ProductFields.of(self.store, self.layouts, source) orelse arcInvariant("kept product has no ownership shape");
+        var tail = next;
+        var index = fields.len();
+        while (index > 0) {
+            index -= 1;
+            const field = fields.at(@intCast(index));
+            if (field.is_padding) continue;
+            if (!self.layouts.layoutContainsRefcounted(self.layouts.getLayout(field.layout))) continue;
+            const first = slot_base + fields.slotBaseAt(@intCast(index));
+            var coverage: SlotCoverage = .{};
+            self.residualCoverage(container, kept, field.layout, first, &coverage);
+            if (!coverage.residual) continue;
+            // A supply read borrows the field in place.
+            const temp = try self.store.addLocal(.{
+                .layout_idx = field.layout,
+                .dyn = if (self.layouts.getLayout(field.layout).tag == .dynamic) .{ .desc = field.desc.?, .storage = .view } else null,
+            });
+            try self.dismantle_temps.append(self.lane_allocator, temp);
+            if (coverage.absent) {
+                tail = try self.retainKeptSlots(local, temp, field.layout, first, container, kept, cause, tail);
+            } else {
+                const rc = self.rcHelperForLocal(.incref, temp);
+                tail = try addCanonicalRetain(self.store, temp, rc, atomicity, 1, self.rcOrigin(cause, .incref, local), tail);
+            }
+            tail = try self.store.addCFStmt(.{ .assign_ref = .{
+                .target = temp,
+                .op = LIR.RefOp.field(source, @intCast(field.index)),
+                .extra = try self.store.addOptionalStmtRow(LIR.RefExtra, .{ .take_kind = .supply }),
+                .next = tail,
+            } }, self.dismantleOrigin(cause, local));
+        }
+        return tail;
     }
 
     /// Which of a field's refcounted slots its container still holds.

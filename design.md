@@ -31391,13 +31391,12 @@ exactly.
 
 A whole use can give fields up too. An owned direct-call position, or an owned
 same-value binding, that receives the container while the container is read
-again afterwards cannot move it: the receiver gets a retained unit of every
-field and the container keeps its own. A field of the container's unit that
-nothing observes after that statement is dead there, but left to the
-container's ordinary release it stays shared until the container's last read,
-and the receiver copies a list only it uses: `a2 = push_a(s, 3)` followed by a
-read of `s.b` appends to a copy of `s.a`. Each such statement is a whole-move
-site, and its mask is the container's fields with no later observation on any
+again afterwards needs a unit while the container keeps one. Retaining the
+whole container would give the receiver and the container a unit of every
+field, so a field nothing observes after that statement would stay shared
+until the container's last read, and the receiver would copy a list only it
+uses: `a2 = push_a(s, 3)` followed by a read of `s.b` would append to a copy of
+`s.a`. Each such statement is a whole-move site, and its mask is the container's fields with no later observation on any
 path: no field read, no mention of a borrowed read's forest or of a lent
 result, no other whole use. The mask also leaves out every field another
 operand of the same statement reads through such a borrow: `build(s, s.a, 0)`
@@ -31424,22 +31423,36 @@ operands reach this rule through the owned binding lowering gives them; a
 borrowed operand retained directly at a low-level position keeps its whole
 retain.
 
-Emission applies a site only where it actually retains: the container is in
-the path state with every field, the call does not replace the frame, no
+Emission applies a site only where it would otherwise retain: the container is
+in the path state with every field, the call does not replace the frame, no
 outcome receipt covers the position, and no other operand of the statement
 borrows from the container through an extra anchor of a borrow with several
 lenders (see Borrows Beyond One Lender). Dismantle analysis follows each
 borrow's solved lender chain, so it cannot name the fields such a borrow
 reads, and the callee could release its unit of one while that operand still
-reads it. Emission then pays the ordinary whole retain,
-releases the masked fields from the container's own unit before the receiver
-runs (after a struct site's store and its retain, since the struct runs no
-code), and continues with the remaining fields as the container's residual.
-The RC statements are the ones the container's death would have emitted for
-those fields; only their position changes, from after the receiver to before
-it. The certifier needs no rule for it: a retained aggregate that dismantles
-one unit while an intact surplus unit is consumed whole is a form it already
-certifies.
+reads it. At a site the receiver takes the container's original unit, and the
+container keeps a second unit of only the fields outside the mask. Emission
+raises those fields one by one before the receiver runs: it reads each kept
+field with a supply stamp and retains the read, and a struct field holding
+only some kept slots is itself read with a supply stamp and raised field by
+field. The masked fields are never raised, so the receiver holds their only
+unit, and the container continues with the kept fields as its residual. A
+container that keeps no field (it is read afterwards only for scalars) raises
+nothing, and its original unit simply moves. A struct site's position is
+stored without a retain, like a dying operand's.
+
+The certifier credits each supply retain to the container its supply chain
+was read from, never to the read. The retain is a real unit of exactly the
+slots the read reaches, so the container holds one more unit of those slots:
+an undismantled container gains a further unit with every other slot claimed,
+and a dismantling container's claims give those slots back. After a site's
+supply retains the container therefore holds its original unit intact and a
+second unit missing exactly the masked fields. The receiver consumes the
+intact unit (an intact surplus unit consumed whole), and the second unit is
+the container's residual, released field by field at its death like any other
+dismantled unit. A supply retain is valid only as a retain of one unit, on a
+struct field of a container that is not conditional, and a refill only of
+slots the dismantling unit has claimed.
 
 A field can also die while its container lives on with no whole use at all.
 `{ list, tag } = make(n)` binds `list` as a borrowed read of the record, and
