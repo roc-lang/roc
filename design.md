@@ -35159,7 +35159,7 @@ through veneers in branch islands. The bookkeeping is the one aarch64 uses
   call to a procedure not placed yet, a reference-count helper call, the
   shared exit of a frame-replacing call and a call to a linked symbol are all
   such sites.
-- An island goes at a procedure, statement or list-element boundary, with a
+- An island goes at a procedure, statement or list-item boundary, with a
   branch over it, before the oldest open site could move out of reach. It
   holds one veneer for each site that needs one. A quarter of a MiB is kept
   for prologues placed in front of a body afterwards, and 4 MiB for the code

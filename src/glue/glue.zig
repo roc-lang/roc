@@ -1244,7 +1244,14 @@ test "glue plugin stamp is read-only data checked before loading" {
     }
 }
 
-fn expectStampCheckedBeforeLoading(gpa: Allocator, spec: *CompiledGlueSpec, opt: GlueOpt) !void {
+const StampTestError = GlueError || eval_mod.object_image.LoadError || error{
+    TestExpectedEqual,
+    TestExpectedError,
+    TestUnexpectedError,
+    TestUnexpectedResult,
+};
+
+fn expectStampCheckedBeforeLoading(gpa: Allocator, spec: *CompiledGlueSpec, opt: GlueOpt) StampTestError!void {
     var diagnostics = std.Io.Writer.Allocating.init(gpa);
     defer diagnostics.deinit();
     const stamp = gluePluginStamp(spec.root_artifact.executableIdentity(), .lss);

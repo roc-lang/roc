@@ -28453,7 +28453,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                             // The BL holds its relocation's addend.
                             .arm32 => CodeGen.resetCall(bytes, stub.call - start),
                             .aarch64 => std.mem.writeInt(u32, bytes[stub.call - start ..][0..4], 0x94000000, .little),
-                            .x86_64 => comptime unreachable,
+                            .x86_64 => comptime unreachable, // the outer switch only sends arm32 and aarch64 here
                         }
                     }
                 },
