@@ -14293,7 +14293,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     base.invariant(
                         "LIR/codegen invariant violated: assign_struct target local {?d} layout {d} ({s}) is not runtime struct or zst layout; proc={?d} stmt={?d}",
                         .{
-                            if (s.target) |target| @as(?u32, @backingInt(target)) else null,
+                            @as(?u32, if (s.target) |target| @backingInt(target) else null),
                             @backingInt(s.target_layout),
                             @tagName(target_layout.tag),
                             if (self.current_proc_name) |name| @as(?u64, name.raw()) else null,
@@ -18580,11 +18580,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         const field_slot_offset: i32 = @intCast(target_field_layout.of(.field_slot));
         const field_desc_offset: i32 = @intCast(target_field_layout.of(.desc));
         const field_entry_size: u32 = target_field_layout.size;
-        comptime {
-            // `emitDynFieldAddr` multiplies by 24 with shifts and an add; a
-            // 32-bit target (20-byte entries) needs its own sequence.
-            std.debug.assert(field_entry_size == 24);
-        }
 
         fn localDyn(self: *Self, local: LocalId) ?LIR.DynLocal {
             return self.store.getLocal(local).dyn;
@@ -19056,11 +19051,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 // The semantic index's entry names the field's memory slot.
                 const index_entry: i32 = @intCast(@as(u64, field_index) * field_entry_size);
                 try self.emitLoad(.w32, temp, entry, index_entry + field_slot_offset);
-                // A field entry is 24 bytes: the slot times three, then times eight.
-                try self.emitMovRegReg(widths.word_width, scale, temp);
-                try self.emitShiftImm(.shl, widths.word_width, temp, temp, 1);
-                try self.codegen.emitAdd(widths.word_width, temp, temp, scale);
-                try self.emitShiftImm(.shl, widths.word_width, temp, temp, 3);
+                try self.emitLoadImm(widths.word_width, scale, field_entry_size);
+                try self.codegen.emitMul(widths.word_width, temp, temp, scale);
                 try self.codegen.emitAdd(widths.word_width, entry, entry, temp);
                 try self.emitLoad(widths.word_width, temp, entry, field_desc_offset);
                 try self.emitLoadW8(temp, temp, desc_kind_offset);

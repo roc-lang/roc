@@ -63,20 +63,29 @@ pub fn componentAddr(desc: *const TypeDesc, slot: [*]u8) [*]u8 {
     return boxPayloadAddr(desc.child.?, @ptrCast(@alignCast(slot)));
 }
 
-/// Copy a component of `size` bytes that is not in a recursion box, or
-/// return false, having written nothing, when only a call can copy it. Its
-/// callers keep their whole body free of calls, and so of saved registers,
-/// by handing such a component to a function of their own.
-inline fn copySmall(dst: [*]u8, src: [*]const u8, size: u32) bool {
-    if (size == 8) {
-        walk.copyBytes(dst, src, 8);
-        return true;
-    }
-    switch (size) {
-        inline 0, 1, 2, 4, 16, 24 => |known| walk.copyBytes(dst, src, known),
-        else => return false,
-    }
-    return true;
+/// The most bytes `copySmall` copies.
+const max_small_copy = 32;
+
+/// Copy `size` bytes, at most `max_small_copy`, with loads and stores alone.
+/// Every byte is loaded before any is stored. A word, by far the most common
+/// component, takes one comparison.
+inline fn copySmall(dst: [*]u8, src: [*]const u8, size: u32) void {
+    std.debug.assert(size <= max_small_copy);
+    if (size == 8) return copyEnds(u64, dst, src, 8);
+    if (size > 16) return copyEnds(u128, dst, src, size);
+    if (size > 8) return copyEnds(u64, dst, src, size);
+    if (size >= 4) return copyEnds(u32, dst, src, size);
+    if (size >= 2) return copyEnds(u16, dst, src, size);
+    if (size == 1) dst[0] = src[0];
+}
+
+/// Copy `len` bytes, between one and two `T`s, by their first and last `T`.
+inline fn copyEnds(comptime T: type, dst: [*]u8, src: [*]const u8, len: u32) void {
+    const last = len - @sizeOf(T);
+    const head = @as(*align(1) const T, @ptrCast(src)).*;
+    const tail = @as(*align(1) const T, @ptrCast(src + last)).*;
+    @as(*align(1) T, @ptrCast(dst)).* = head;
+    @as(*align(1) T, @ptrCast(dst + last)).* = tail;
 }
 
 /// The most bytes `clearSmall` clears.
@@ -208,27 +217,25 @@ pub fn buildRecord(desc: *const TypeDesc, dst: [*]u8, fields: []const [*]const u
     if (!buildSmallRecord(record, dst, fields)) @call(.never_inline, buildAnyRecord, .{ record, dst, fields, ops });
 }
 
-/// `buildRecord` for a record without recursion boxes whose fields are all
-/// small, without a call. Returns false for any other record, whose bytes
-/// are then unspecified. No field's value has moved or been boxed by then, so
-/// the caller builds it from the start.
+/// `buildRecord` for a record without recursion boxes that is given all its
+/// fields, each of them small, without a call. Returns false for any other
+/// record, whose bytes are then unspecified. No field's value has moved or
+/// been boxed by then, so the caller builds it from the start.
 inline fn buildSmallRecord(record: *const TypeDesc, dst: [*]u8, fields: []const [*]const u8) bool {
-    if (record.flags.recursive) return false;
-    const entries = record.fields();
+    if (record.flags.recursive or fields.len != record.count) return false;
     var initialized_size: u32 = 0;
-    for (fields, 0..) |src, index| {
-        const field = &entries[entries[index].field_slot];
+    for (record.fields()) |*field| {
         std.debug.assert(field.desc.kind != .recursive_box);
         const size = field.desc.size;
-        if (!copySmall(dst + field.offset, src, size)) return false;
+        if (size > max_small_copy) return false;
+        copySmall(dst + field.offset, fields[field.field_index], size);
         initialized_size += size;
     }
-    if (initialized_size == record.size) return true;
-    // Structural order sorts fields by descending alignment, so a complete
-    // record's only unwritten bytes are the ones after its last field.
-    if (record.flags.declared_order or fields.len != record.count) return false;
     const gap = record.size - initialized_size;
-    if (gap > max_small_clear) return false;
+    if (gap == 0) return true;
+    // Structural order sorts fields by descending alignment, so its only
+    // unwritten bytes are the ones after the last field.
+    if (record.flags.declared_order or gap > max_small_clear) return false;
     clearSmall(dst + initialized_size, gap);
     return true;
 }
@@ -317,13 +324,17 @@ inline fn buildSmallTag(union_desc: *const TypeDesc, variant: *const Variant, ds
     if (union_desc.flags.recursive or payloads.len > 1) return false;
     const payload_size = if (payloads.len == 1) variant.payload.size else 0;
     const unused = union_desc.size - payload_size;
-    if (unused > max_small_clear) return false;
+    if (unused > max_small_clear or payload_size > max_small_copy) return false;
     if (payloads.len == 1) {
         std.debug.assert(variant.payload.kind != .recursive_box);
-        if (!copySmall(dst, payloads[0], payload_size)) return false;
+        copySmall(dst, payloads[0], payload_size);
     }
     clearSmall(dst + payload_size, unused);
-    writeDiscriminant(union_desc, dst, variant.discriminant);
+    if (union_desc.discriminant_size == 1) {
+        dst[union_desc.discriminant_offset] = @intCast(variant.discriminant);
+    } else {
+        @call(.never_inline, writeDiscriminant, .{ union_desc, dst, variant.discriminant });
+    }
     return true;
 }
 
