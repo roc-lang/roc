@@ -31205,6 +31205,11 @@ fn stepApplyAnnoGen(self: *Self, frame: *AnnoGenFrame, a: CIR.TypeAnno.Apply, in
             return annoGenChild(anno_args[arg_index], arg_ctx, arg_polarity);
         }
 
+        if (!try self.requireRecordRowArguments(state.positions, anno_arg_vars, env, anno_region)) {
+            try self.markErroneous(anno_var);
+            return anno_gen_done;
+        }
+
         // Both external forms need the same resolved reference; only how
         // the owning module is named differs, so resolve it once.
         const external_resolution: ?ExternalType = switch (a.base) {
@@ -31344,7 +31349,6 @@ fn stepApplyAnnoGen(self: *Self, frame: *AnnoGenFrame, a: CIR.TypeAnno.Apply, in
                         const decl_arg_rigid = decl_arg_resolved.rigid;
 
                         try self.rigid_var_substitutions.put(self.gpa, decl_arg_rigid.name, anno_arg_var);
-                        try self.requireFormalRowKind(decl_arg_var, anno_arg_var);
                     }
 
                     // Then instantiate the variable, substituting the rigid
@@ -31443,7 +31447,6 @@ fn stepApplyAnnoGen(self: *Self, frame: *AnnoGenFrame, a: CIR.TypeAnno.Apply, in
         const decl_arg_rigid = decl_arg_resolved.rigid;
 
         try self.rigid_var_substitutions.put(self.gpa, decl_arg_rigid.name, anno_arg_var);
-        try self.requireFormalRowKind(decl_arg_var, anno_arg_var);
     }
 
     // Then instantiate the variable, substituting the rigid
@@ -31800,13 +31803,53 @@ fn whereAliasLocalDecl(self: *Self, alias_anno_idx: CIR.TypeAnno.Idx) ?CIR.State
     };
 }
 
-/// A type declaration's formal that it writes after a record's `..` stands
-/// for a record row, so the type an application passes for it must be one
-/// too (design.md "Record Row Variables").
-fn requireFormalRowKind(self: *Self, decl_arg_var: Var, anno_arg_var: Var) Allocator.Error!void {
-    if (self.types.resolveVar(decl_arg_var).desc.flags.requires_record_row) {
-        try self.types.requireRecordRow(anno_arg_var);
+/// Require every argument an application passes for a formal its declaration
+/// writes after a record's `..` to be a record row (design.md "Record Row
+/// Variables"), returning whether they all are. The formal's positions answer
+/// for the whole declaration however its generation is ordered, so a recursive
+/// reference and an alias naming a nominal type not yet generated are held to
+/// the same rule.
+fn requireRecordRowArguments(
+    self: *Self,
+    positions: ApplicationPositions,
+    anno_arg_vars: []const Var,
+    env: *Env,
+    region: Region,
+) Allocator.Error!bool {
+    var all_rows = true;
+    for (anno_arg_vars, 0..) |arg_var, index| {
+        const formal = positions.at(index) orelse continue;
+        if (!formal.record_row) continue;
+        var current = arg_var;
+        var guard = types_mod.debug.IterationGuard.init("requireRecordRowArguments");
+        while (true) {
+            guard.tick();
+            switch (self.types.resolveVar(current).desc.content) {
+                .alias => |alias| {
+                    current = self.types.getAliasBackingVar(alias);
+                    continue;
+                },
+                .flex, .rigid => try self.types.requireRecordRow(current),
+                .structure => |flat_type| switch (flat_type) {
+                    .record, .empty_record => {},
+                    .tuple,
+                    .nominal_type,
+                    .fn_pure,
+                    .fn_effectful,
+                    .fn_unbound,
+                    .tag_union,
+                    .empty_tag_union,
+                    => {
+                        try self.reportInvalidAliasRow(.record, arg_var, env, region);
+                        all_rows = false;
+                    },
+                },
+                .field_presence, .err => {},
+            }
+            break;
+        }
     }
+    return all_rows;
 }
 
 fn validateAliasRows(self: *Self, var_: Var, env: *Env, region: Region) Allocator.Error!bool {

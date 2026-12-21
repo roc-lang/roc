@@ -7319,7 +7319,8 @@ rest is a Type Mismatch in `f`, not at its callers. The checker marks it
 (`DescriptorFlags.requires_record_row`, `Store.requireRecordRow`) at the rest
 binder, at each annotated record's extension, at an alias's record row tail,
 and at each argument an annotation passes for a declaration's record row
-formal (`Wrap(b)` where `Wrap(r) := { a : I64, ..r }`), and the unifier checks the kind before relating the class to anything
+formal (`Wrap(b)` where `Wrap(r) := { a : I64, ..r }`), and the unifier checks
+the kind before relating the class to anything
 (`Unifier.checkRecordRowKind`), exactly as it checks a tag row's suffix
 (`requires_tag_row`). A literal's type (a flex carrying a literal marker or a
 literal conversion requirement) is a number or a string, never a record row,
@@ -7329,6 +7330,19 @@ pattern matched against `r`, `[r, "x"]`) is a Type Mismatch at that use, as
 the same use of a whole record is. A method call on it (`r.foo()`) is a
 requirement decided by the record the caller supplies, as for any open record
 (Methods On Open Rows).
+
+An application must pass a record row for each formal its declaration writes
+after a record's `..`: `Wrap({ b : Str })`, `Wrap({})` and `Wrap(b)` are
+types, and `Wrap(U8)` is a Type Mismatch at the application
+(`Check.requireRecordRowArguments`). A nominal type is not a record row, even
+when its backing is a record. Which formals these are is part of the formal's
+declaration positions (`base.annotation_positions`, `Positions.record_row`):
+a formal is one when the declaration's body names it after a record's `..`,
+passes it for such a formal of another declaration, or places either inside
+a transparent alias there. The positions are solved over the declarations'
+source, so the answer does not depend on which declaration is generated first,
+and holds for a recursive reference, an alias naming a nominal declared after
+it, and an imported declaration.
 
 The mark rides the class: copies carry it, a merge keeps it while the class is
 a flex or rigid, and an uncommitted record tail drops it, being a record row

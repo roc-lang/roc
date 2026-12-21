@@ -180,3 +180,170 @@ test "issue 13657 - an annotated record row stays a record row through aliases, 
         \\w = local_fn({ a: 1, b: "x" })
     );
 }
+
+fn expectMismatches(source: []const u8, comptime count: usize) TestEnv.TestEnvError!void {
+    var env = try TestEnv.init("Repro", source);
+    defer env.deinit();
+
+    try env.assertTypeErrorTitles(&(.{"Type Mismatch"} ** count));
+}
+
+test "issue 13657 - a nominal applied to a number for its record's rest is a type error" {
+    try expectMismatches(
+        \\Repro :: [].{}
+        \\
+        \\T(b) := { x : U8, ..b }
+        \\
+        \\f : T(U8) -> U8
+        \\f = |_| 0
+    , 1);
+}
+
+test "issue 13657 - each type that is not a record is a type error for a nominal's record rest" {
+    try expectMismatches(
+        \\Repro :: [].{}
+        \\
+        \\T(b) := { x : U8, ..b }
+        \\N := { y : U8 }
+        \\Num : U8
+        \\
+        \\a : T(Str) -> U8
+        \\a = |_| 0
+        \\
+        \\b : T((U8, U8)) -> U8
+        \\b = |_| 0
+        \\
+        \\c : T(U8 -> U8) -> U8
+        \\c = |_| 0
+        \\
+        \\d : T([A, B]) -> U8
+        \\d = |_| 0
+        \\
+        \\e : T(N) -> U8
+        \\e = |_| 0
+        \\
+        \\g : T(Num) -> U8
+        \\g = |_| 0
+    , 6);
+}
+
+test "issue 13657 - an alias applying a later nominal to a number for its record's rest is a type error" {
+    try expectMismatches(
+        \\Repro :: [].{}
+        \\
+        \\A : T(U8)
+        \\T(b) := { x : U8, ..b }
+    , 1);
+}
+
+test "issue 13657 - a nominal's reference to itself with a number for its record's rest is a type error" {
+    try expectMismatches(
+        \\Repro :: [].{}
+        \\
+        \\T(b) := { next : [End, More(T(U8))], ..b }
+    , 1);
+}
+
+test "issue 13657 - mutually recursive nominals carry a record's rest to each other" {
+    try expectMismatches(
+        \\Repro :: [].{}
+        \\
+        \\P(b) := [End, More(Q(b))]
+        \\Q(b) := { back : P(b), ..b }
+        \\
+        \\f : P(U8) -> U8
+        \\f = |_| 0
+    , 1);
+}
+
+test "issue 13657 - a formal reaching a record's rest through an alias is held to a record" {
+    try expectMismatches(
+        \\Repro :: [].{}
+        \\
+        \\Same(a) : a
+        \\T(b) := { x : U8, ..Same(b) }
+        \\
+        \\f : T(U8) -> U8
+        \\f = |_| 0
+    , 1);
+}
+
+test "issue 13657 - a nominal in a function body applied to a number for its record's rest is a type error" {
+    try expectMismatches(
+        \\Repro :: [].{}
+        \\
+        \\f = |n| {
+        \\    T(b) := { x : U8, ..b }
+        \\    g : T(U8) -> U8
+        \\    g = |_| 0
+        \\    _ = g
+        \\    n
+        \\}
+    , 1);
+}
+
+test "issue 13657 - an imported nominal applied to a number for its record's rest is a type error" {
+    var api = try TestEnv.init("Api",
+        \\Api :: [].{
+        \\    T(b) := { x : U8, ..b }
+        \\}
+    );
+    defer api.deinit();
+    try api.assertNoErrors();
+
+    var env = try TestEnv.initWithImport("Repro",
+        \\import Api
+        \\
+        \\Repro :: [].{}
+        \\
+        \\f : Api.T(U8) -> U8
+        \\f = |_| 0
+        \\
+        \\g : Api.T({ y : Str }) -> U8
+        \\g = |_| 0
+    , "Api", &api);
+    defer env.deinit();
+    try env.assertTypeErrorTitles(&.{"Type Mismatch"});
+}
+
+test "issue 13657 - records and row variables are accepted for a nominal's record rest" {
+    try expectNoErrors(
+        \\Repro :: [].{}
+        \\
+        \\T(b) := { x : U8, ..b }
+        \\Fields : { y : Str }
+        \\Shell(b) : T(b)
+        \\Outer(b) := [Inner(T(b)), Done]
+        \\Chain(b) := { next : [End, More(Chain(b))], ..b }
+        \\Loop(b) := [Stop, Go(T(b), Loop(b))]
+        \\Free(a) := { value : a }
+        \\
+        \\closed : T({ y : Str }) -> U8
+        \\closed = |T.({ x, .. })| x
+        \\
+        \\empty : T({}) -> U8
+        \\empty = |T.({ x })| x
+        \\
+        \\named : T(Fields) -> U8
+        \\named = |T.({ x, .. })| x
+        \\
+        \\poly : T(r) -> U8
+        \\poly = |T.({ x, .. })| x
+        \\
+        \\extended : T({ y : Str, ..r }) -> U8
+        \\extended = |T.({ x, .. })| x
+        \\
+        \\inferred : T(_) -> U8
+        \\inferred = |T.({ x, .. })| x
+        \\
+        \\nested : Shell({ y : Str }), Outer({ y : Str }), Chain({ y : Str }), Loop({ y : Str }) -> U8
+        \\nested = |_, _, _, _| 0
+        \\
+        \\not_a_row : Free(U8) -> U8
+        \\not_a_row = |Free.({ value })| value
+        \\
+        \\v = closed(T.({ x: 1, y: "a" }))
+        \\w = poly(T.({ x: 1, y: "a" }))
+        \\z = empty(T.({ x: 1 }))
+    );
+}
