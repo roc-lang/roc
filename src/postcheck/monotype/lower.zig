@@ -24335,7 +24335,7 @@ const InstantiatingNodeMap = struct {
 
     /// The position of `key`'s building entry in `buildingSlice`.
     fn buildingPosition(self: *const InstantiatingNodeMap, key: checked.CheckedTypeId) ?usize {
-        if (self.usingOverflow()) return self.overflow_index.get(key);
+        if (self.usingOverflow()) return if (self.overflow_index.get(key)) |position| position else null;
         var i: usize = self.building_len;
         while (i > 0) {
             i -= 1;
