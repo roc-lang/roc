@@ -10704,6 +10704,11 @@ const Cloner = struct {
             },
             .tag => |tag_pat| {
                 if (value == .static_data_candidate) return self.bindStaticCandidateToMatchValue(task, value.static_data_candidate);
+                if (isOpaqueBehindWrappers(value)) {
+                    if (!tagPatternMatchesEveryValue(self.pass.program, pat.ty, tag_pat)) return .{ .ret = .{ .maybe_value = null } };
+                    task.mode = .reusable;
+                    return .{ .call = try self.makeReusableTask(value, bindings) };
+                }
                 const tag = tagFromValue(value) orelse return .{ .ret = .{ .maybe_value = null } };
                 if (!self.pass.program.names.tagLabelTextEql(tag.name, tag_pat.name)) return .{ .ret = .{ .maybe_value = null } };
                 if (self.pass.program.patSpan(tag_pat.payloads).len != tag.payloads.len) return .{ .ret = .{ .maybe_value = null } };
@@ -14497,7 +14502,10 @@ const Cloner = struct {
                 if (frame.stage == .start) {
                     switch (mode) {
                         .match => {
-                            if (isOpaqueBehindWrappers(value)) return .{ .done = .unknown };
+                            if (isOpaqueBehindWrappers(value)) {
+                                if (tagPatternMatchesEveryValue(self.pass.program, pat.ty, tag_pat)) return .{ .done = .match };
+                                return .{ .done = .unknown };
+                            }
                             frame.tag = tagFromValue(value) orelse switch (value) {
                                 .record, .tuple, .callable => Common.invariant("tag pattern matched a non-tag value"),
                                 .expr, .runtime_anchor, .static_data_candidate, .tag, .nominal => Common.invariant("tag value had no tag backing"),
@@ -17079,6 +17087,21 @@ fn sameType(program: *Ast.Program, lhs: Type.TypeId, rhs: Type.TypeId) bool {
     const lhs_digest = program.types.representationDigestCached(&program.names, lhs, null);
     const rhs_digest = program.types.representationDigestCached(&program.names, rhs, null);
     return std.mem.eql(u8, &lhs_digest.bytes, &rhs_digest.bytes);
+}
+
+/// Whether a tag pattern matches every value of its type whatever the value
+/// is: the type has no other tag, and the pattern reads no payload.
+fn tagPatternMatchesEveryValue(program: *const Ast.Program, ty: Type.TypeId, tag_pat: anytype) bool {
+    const content = program.types.get(ty);
+    if (content != .tag_union) return false;
+    const tags = program.types.tagSpan(content.tag_union);
+    if (tags.len != 1) return false;
+    if (!program.names.tagLabelTextEql(GuardedList.at(tags, 0).name, tag_pat.name)) return false;
+    const payloads = program.patSpan(tag_pat.payloads);
+    for (0..payloads.len) |index| {
+        if (program.getPat(GuardedList.at(payloads, index)).data != .wildcard) return false;
+    }
+    return true;
 }
 
 /// The tag of the tag union `ty` whose label is `name`'s, compared by text.
