@@ -96,6 +96,35 @@ pub fn appendTypes(
     }
 }
 
+/// `appendTypes` for a REPL session that runs effectful inputs. Such a
+/// session runs an input whose only errors are that its expression performs
+/// effects, so when an input has other errors too, those are the ones that
+/// keep it from running and the only ones worth reporting.
+pub fn appendTypesOfEffectsRepl(
+    gpa: Allocator,
+    reports: *std.ArrayList(Report),
+    env: *ModuleEnv,
+    checker: *const Check,
+    filename: []const u8,
+) Allocator.Error!void {
+    var builder = try report.ReportBuilder.init(
+        gpa,
+        env,
+        env,
+        &checker.snapshots,
+        &checker.problems,
+        filename,
+        &.{},
+        &checker.import_mapping,
+        null,
+    );
+    defer builder.deinit();
+    for (checker.problems.problems.items) |type_problem| {
+        if (type_problem == .effectful_comptime_expression) continue;
+        try appendOwned(gpa, reports, try builder.build(type_problem));
+    }
+}
+
 /// Appends the reports a checked module's checking and compile-time evaluation
 /// produced, rendered from the problems its checked cache entry stores with
 /// the same builders and inputs the compilation that stored them used:

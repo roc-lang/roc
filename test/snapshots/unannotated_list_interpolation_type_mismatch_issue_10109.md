@@ -190,7 +190,7 @@ expect f(["a"]) == "x"
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 350)
+												(e-call (constraint-fn-var 358)
 													(e-runtime-error (tag "erroneous_value_expr"))
 													(e-list
 														(elems
