@@ -11727,13 +11727,13 @@ fn scheduleVarUpdateMethodCall(
 ) std.mem.Allocator.Error!void {
     switch (syntax.try_) {
         .none => {},
-        .suffix => try stacks.push(.finish_suffix_single_question, frame_allocator, .{
+        .suffix => try stacks.pushChild(.finish_suffix_single_question, frame_allocator, .{
             .region = syntax.region,
             .free_vars_start = self.scratch_free_vars.top(),
         }),
         .handler => |bin_op| {
             const rhs_is_bare_tag = self.parse_ir.store.getExpr(bin_op.right) == .tag;
-            try stacks.push(.finish_single_question_binop, frame_allocator, .{
+            try stacks.pushChild(.finish_single_question_binop, frame_allocator, .{
                 .bin_op = bin_op,
                 .region = syntax.region,
                 .free_vars_start = self.scratch_free_vars.top(),
@@ -11751,7 +11751,7 @@ fn scheduleVarUpdateMethodCall(
     const method_name = self.parse_ir.tokens.resolveIdentifier(call.method_token) orelse unreachable;
     const method_name_region = self.parse_ir.tokens.resolve(call.method_token);
     const args_slice = self.parse_ir.store.exprSlice(call.args);
-    try stacks.push(.finish_method_call, frame_allocator, .{
+    try stacks.pushChild(.finish_method_call, frame_allocator, .{
         .region = self.parse_ir.tokenizedRegionToRegion(call.region),
         .free_vars_start = self.scratch_free_vars.top(),
         .method_name = method_name,
@@ -11801,25 +11801,32 @@ fn scheduleVarUpdateCallExpr(
         }),
         .not_var => |diagnostic| return try self.canonicalizedMalformedExpr(diagnostic),
         .unbound => |ident| {
-            try self.scheduleVarUpdateUnboundTarget(stacks, frame_allocator, syntax.call.target, ident);
+            try self.scheduleVarUpdateUnboundTarget(stacks, frame_allocator, syntax.call.target, ident, false);
             return null;
         },
     }
 }
 
 /// Schedules the left side of a var update call whose name no open scope
-/// binds, as an ordinary expression, and its rejection.
+/// binds, as an ordinary expression, and its rejection. `as_child` stores the
+/// rejection as a child of the work pushed before it.
 fn scheduleVarUpdateUnboundTarget(
     self: *Self,
     stacks: *ExprKernelWork,
     frame_allocator: std.mem.Allocator,
     target: AST.Expr.Idx,
     ident: Ident.Idx,
+    as_child: bool,
 ) std.mem.Allocator.Error!void {
-    try stacks.push(.finish_var_update_unbound_target, frame_allocator, .{
+    const finish: ExprFinishVarUpdateUnboundTargetWork = .{
         .ident = ident,
         .region = self.parse_ir.tokenizedRegionToRegion(self.parse_ir.store.getExpr(target).to_tokenized_region()),
-    });
+    };
+    if (as_child) {
+        try stacks.pushChild(.finish_var_update_unbound_target, frame_allocator, finish);
+    } else {
+        try stacks.push(.finish_var_update_unbound_target, frame_allocator, finish);
+    }
     try stacks.push(.parse, frame_allocator, .{ .idx = target, .target = .scratch });
 }
 
@@ -11866,7 +11873,7 @@ fn scheduleVarUpdateStatement(
                     .result_start = result_start,
                 }),
             }
-            try self.scheduleVarUpdateUnboundTarget(stacks, frame_allocator, syntax.call.target, ident);
+            try self.scheduleVarUpdateUnboundTarget(stacks, frame_allocator, syntax.call.target, ident, true);
             return null;
         },
     }
@@ -18946,6 +18953,15 @@ const ExprKernelWork = struct {
         try self.targets.append(allocator, target);
         errdefer _ = self.targets.pop();
         try self.work.push(label, allocator, item);
+    }
+
+    /// Pushes work whose result is a child of the work pushed before it,
+    /// whatever target is current.
+    inline fn pushChild(self: *ExprKernelWork, comptime label: ExprKernelLabel, allocator: std.mem.Allocator, item: exprKernelPayload(label)) std.mem.Allocator.Error!void {
+        const outer_target = self.current_target;
+        self.current_target = .scratch;
+        defer self.current_target = outer_target;
+        try self.push(label, allocator, item);
     }
 
     inline fn popLabel(self: *ExprKernelWork) ?ExprKernelLabel {
