@@ -36070,7 +36070,7 @@ pub const CheckedModuleArtifact = struct {
             // POD inline `key`/`source_hash`/`module_identity` contribute 0. Fixed at
             // compile time, independent of stored data size. Bodies are the module's
             // CIR, so no body column contributes a pointer.
-            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 242);
+            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 243);
         }
 
         /// Every field but the inline POD `key`, `source_hash`, and
@@ -42493,8 +42493,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0x62, 0x02, 0x95, 0x1E, 0x30, 0x9A, 0x98, 0xDB, 0xCE, 0x68, 0xEB, 0xE6, 0x7B, 0xEC, 0x8E, 0xC0,
-        0x06, 0x31, 0x9A, 0xC1, 0x4F, 0x17, 0x57, 0x12, 0x25, 0xE6, 0x57, 0x67, 0xF7, 0xC8, 0x6A, 0x28,
+        0xD3, 0x37, 0x33, 0x9D, 0x56, 0x0B, 0xBE, 0xD2, 0xA8, 0xBE, 0x06, 0x67, 0x4B, 0x8C, 0x25, 0xB9,
+        0x97, 0x59, 0xA5, 0xA5, 0xF9, 0xAA, 0xA8, 0xBF, 0xF5, 0xD7, 0xFC, 0x28, 0xF0, 0x92, 0x8C, 0x72,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }
