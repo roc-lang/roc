@@ -24,7 +24,6 @@ f = |items| {
 ~~~
 # EXPECTED
 VAR REASSIGNMENT ERROR - var_update_call_boundaries.md:4:15:4:20
-UNUSED VARIABLE - var_update_call_boundaries.md:4:9:4:13
 VAR REASSIGNED IN EXPECT - var_update_call_boundaries.md:6:3:6:8
 # PROBLEMS
 ~~~clojure
@@ -43,20 +42,6 @@ VAR REASSIGNED IN EXPECT - var_update_call_boundaries.md:6:3:6:8
 			(reflow "Variables declared with ")
 			(annotated keyword "var")
 			(reflow " can only be reassigned within the same function scope.")))
-	(report
-		(severity warning)
-		(title "Unused Variable")
-		(region (start 4 9) (end 4 13))
-		(headline
-			(reflow "Variable ")
-			(annotated symbol-unqualified "item")
-			(reflow " is defined here and then never used."))
-		(document
-			(reflow "If this variable is intentionally unused, rename it to ")
-			(annotated symbol-unqualified "_item")
-			(reflow ".")
-			(line-break)
-			(source-region (file "var_update_call_boundaries.md") (start 4 9) (end 4 13) (annotation error) (line-text "\tadd = |item| $list->append(item)"))))
 	(report
 		(severity runtime_error)
 		(title "Var Reassigned In Expect")
@@ -206,7 +191,7 @@ NO CHANGE
 									(e-typed-int (value "1") (type "U64")))))
 						(s-reassign (form "var-update-statement")
 							(p-var-assign (ident "$inner"))
-							(e-dispatch-call (method "append") (constraint-fn-var 271)
+							(e-dispatch-call (method "append") (constraint-fn-var 274)
 								(receiver
 									(e-lookup-local
 										(p-var-assign (ident "$inner"))))
