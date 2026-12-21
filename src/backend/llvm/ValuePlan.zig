@@ -977,9 +977,10 @@ pub fn clear(self: *Self) void {
 /// `carries(target, value)` (a whole-value write of `value` into `target`
 /// copies exactly `target`'s storage), `slotSize(local)` (the bytes of a
 /// memory local's storage), `storesElement(list, local)` (a list literal
-/// `list` stores exactly `local`'s storage as an element), `returnAccess()` (how a `ret` reads its
-/// value), and `resultStorage(local)` (the procedure writes its result
-/// through the caller's result pointer, in `local`'s layout).
+/// `list` stores exactly `local`'s storage as an element), `returnAccess()`
+/// (how a `ret` reads its value), and `resultStorage(local)` (the procedure
+/// writes its result through the caller's result pointer, in `local`'s
+/// layout).
 pub fn plan(
     self: *Self,
     store: *const LirStore,
