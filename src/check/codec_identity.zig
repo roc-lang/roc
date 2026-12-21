@@ -232,7 +232,7 @@ const ContentDigester = struct {
             .codec => unreachable, // this walk queues only evidence and refs tasks; nested codecs go through appendNestedCodec
             .evidence => |id| {
                 if ((try self.evidence_ordinals.getOrPut(self.allocator, id)).found_existing) continue;
-                const node = self.table.evidence_nodes.items()[id];
+                const node = self.table.evidenceNode(@fromBackingInt(id));
                 if (node.generated_codec_derivation.get()) |nested| try self.appendNestedCodec(@backingInt(nested));
                 switch (node.nested) {
                     .from_callable => {},
@@ -326,7 +326,7 @@ const ContentDigester = struct {
 
     fn writeEvidence(self: *ContentDigester, id: u32) Allocator.Error!void {
         if (!try self.firstVisit(&self.evidence_ordinals, id)) return;
-        const node = self.table.evidence_nodes.items()[id];
+        const node = self.table.evidenceNode(@fromBackingInt(id));
         self.writeTarget(node.target);
         try self.writeOptionalType(node.dispatcher_ty.get());
         self.writeU8(@backingInt(std.meta.activeTag(node.instantiation)));
@@ -649,8 +649,8 @@ const Comparer = struct {
                     }
                 },
                 .evidence => {
-                    const a = self.table.evidence_nodes.items()[pair.left];
-                    const b = self.table.evidence_nodes.items()[pair.right];
+                    const a = self.table.evidenceNode(@fromBackingInt(pair.left));
+                    const b = self.table.evidenceNode(@fromBackingInt(pair.right));
                     if (!std.meta.eql(a.target, b.target) or std.meta.activeTag(a.instantiation) != std.meta.activeTag(b.instantiation) or std.meta.activeTag(a.nested) != std.meta.activeTag(b.nested) or a.subst.len != b.subst.len) return false;
                     if (!try self.optionalTypes(a.dispatcher_ty.get(), b.dispatcher_ty.get())) return false;
                     if (!try self.codecs(a.generated_codec_derivation.get(), b.generated_codec_derivation.get())) return false;
