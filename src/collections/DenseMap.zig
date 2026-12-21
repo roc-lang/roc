@@ -167,10 +167,6 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
             result.value_ptr.* = value;
         }
 
-        pub fn putAssumeCapacity(self: *Self, key: K, value: V) void {
-            self.put(key, value) catch collectionsInvariant("{s}", .{"DenseMap.putAssumeCapacity exceeded reserved storage"});
-        }
-
         pub fn getOrPut(self: *Self, key: K) Allocator.Error!GetOrPutResult {
             const index = keyIndex(key);
             // One page lookup serves both the hit and an insertion into a
@@ -194,10 +190,6 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
             };
         }
 
-        pub fn getOrPutAssumeCapacity(self: *Self, key: K) GetOrPutResult {
-            return self.getOrPut(key) catch collectionsInvariant("{s}", .{"DenseMap.getOrPutAssumeCapacity exceeded reserved storage"});
-        }
-
         /// Insert or find `key` without allocating: the key's page must
         /// already exist (an entry in it was added before) and the dense
         /// columns must have room, as after a removal of the same key.
@@ -215,6 +207,11 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
                 .value_ptr = &self.vals()[position],
                 .found_existing = false,
             };
+        }
+
+        /// `put` into a reserved page; see `getOrPutInReservedPage`.
+        pub fn putInReservedPage(self: *Self, key: K, value: V) void {
+            self.getOrPutInReservedPage(key).value_ptr.* = value;
         }
 
         pub fn getOrPutValue(self: *Self, key: K, value: V) Allocator.Error!GetOrPutResult {
@@ -259,6 +256,9 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
             return copy;
         }
 
+        /// Reserve the dense key and value columns only. Inserting a key
+        /// whose page does not exist yet still allocates that page; only
+        /// `getOrPutInReservedPage` inserts without allocating.
         pub fn ensureTotalCapacity(self: *Self, expected_count: usize) Allocator.Error!void {
             if (expected_count <= self.slot_capacity) return;
             var better: usize = self.slot_capacity;
@@ -646,7 +646,7 @@ pub fn DenseMapUnmanaged(comptime K: type, comptime V: type) type {
 
         /// `put` into a reserved page; see `getOrPutInReservedPage`.
         pub fn putInReservedPage(self: *Self, key: K, value: V) void {
-            self.getOrPutInReservedPage(key).value_ptr.* = value;
+            self.map.putInReservedPage(key, value);
         }
 
         pub fn remove(self: *Self, key: K) bool {
