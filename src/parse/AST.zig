@@ -622,7 +622,8 @@ fn parseReport(ctx: ParseReportContext) Allocator.Error!reporting.Report {
         .where_expected_constraints => reportParseProblem(ctx, "Expected Where Constraint", "I was parsing a `where` clause, and I expected at least one constraint.", "Remove the empty `where` clause or add a constraint inside the brackets.", .{ .example = "where [a.hash : a -> U64]" }),
         .import_must_be_top_level => reportParseProblem(ctx, "Import Must Be Top Level", "I was parsing an import, but imports are only allowed at the top level.", "Move this import after the module header and before declarations or executable statements.", .{ .example = "import Json\n\nmain = 1" }),
         .invalid_type_arg => reportParseProblem(ctx, "Expected Type Argument", "I was parsing type parameters, and I expected a lowercase type variable or `_`.", "Type declaration parameters are lowercase names, named underscores, or `_`.", .{ .example = "Result(ok, err)" }),
-        .expr_arrow_expects_ident => reportParseProblem(ctx, "Expected Arrow Target", "I was parsing an arrow expression, and I expected a name or parenthesized expression after the arrow.", "The right side of this arrow form must start with a value name, tag name, or parenthesized expression.", .{ .example = "value -> next" }),
+        .expr_var_update_call_expects_method => reportParseProblem(ctx, "Expected Method Call After `->`", "I was parsing a var update call, and I expected a method call after `->`.", "`$x->f(args)` calls the method `f` on the `var` binding `$x` and stores the result back in `$x`. The right side of `->` must be one method name followed directly by its arguments in parentheses. To pass a value to a function, use `|>` instead.", .{ .example = "$items->append(item)\nvalue |> next" }),
+        .expr_var_update_call_suffix => reportParseProblem(ctx, "Var Update Call Cannot Be Continued", "I was parsing a var update call, and I found more syntax attached after its method call.", "A var update call covers exactly one method call, optionally followed by `?`. Give its result a name first, and then continue from that name.", .{ .example = "byte = $seed->u8()\nbyte.to_str()" }),
         .expr_pipe_expects_ident => reportParseProblem(ctx, "Expected Pipe Target", "I was parsing a pipe expression, and I expected a name or parenthesized expression after `|>`.", "The right side of a pipe must start with a value name, tag name, or parenthesized expression.", .{ .example = "value |> next" }),
         .expr_double_dot_is_not_range => reportParseProblem(ctx, "Not A Range Operator", "I was parsing an expression, and `..` is not a range operator.", "Use `..<` for an exclusive range or `..=` for an inclusive range.", .{ .example = "1..<10\n1..=10", .show_token_note = false }),
         .var_only_allowed_in_a_body => reportParseProblem(ctx, "Var Outside Body", "I was parsing a statement, and `var` appeared outside a function or block body.", "Mutable variables are local body statements. Move this `var` into a body, or use an ordinary top-level declaration.", .{ .example = "main = {\n    var $count = 0\n    $count\n}" }),
@@ -763,7 +764,11 @@ pub const Diagnostic = struct {
         where_expected_constraints,
         import_must_be_top_level,
         invalid_type_arg,
-        expr_arrow_expects_ident,
+        /// The right side of `->` in an expression is not a method call.
+        expr_var_update_call_expects_method,
+        /// Postfix syntax written directly after a var update call, as in
+        /// `$x->f(a).g()`, which the call does not cover.
+        expr_var_update_call_suffix,
         expr_pipe_expects_ident,
         /// `a..b` is not range syntax—ranges are `a..<b` (exclusive) or `a..=b` (inclusive)
         expr_double_dot_is_not_range,
@@ -1760,6 +1765,23 @@ pub const PipeTargetKind = enum {
 
 /// A pipe expression and the parser's final syntactic interpretation of its
 /// target.
+/// A var update call, `$x->method(args)`. The `->` token is always the token
+/// directly before `method_token`.
+pub const VarUpdateCall = struct {
+    /// The left side of `->`, which canonicalization requires to be a `var`
+    /// binding.
+    target: Expr.Idx,
+    /// The method name after `->`.
+    method_token: Token.Idx,
+    args: Expr.Span,
+    region: TokenizedRegion,
+
+    /// The `->` token.
+    pub fn operator(self: VarUpdateCall) Token.Idx {
+        return self.method_token - 1;
+    }
+};
+
 pub const ArrowCall = struct {
     left: Expr.Idx,
     right: Expr.Idx,
@@ -2846,6 +2868,8 @@ pub const Expr = union(enum) {
         region: TokenizedRegion,
     },
     arrow_call: ArrowCall,
+    /// Var update call, written `$x->method(args)`.
+    var_update_call: VarUpdateCall,
     bin_op: BinOp,
     suffix_single_question: Unary,
     unary_op: Unary,
@@ -2936,7 +2960,7 @@ pub const Expr = union(enum) {
     /// Extract the region from any Expr variant
     pub fn to_tokenized_region(self: @This()) TokenizedRegion {
         return switch (self) {
-            inline .ident, .int, .frac, .typed_int, .typed_frac, .string, .multiline_string, .typed_string, .typed_multiline_string, .tag, .list, .record, .tuple, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .lambda, .record_updater, .bin_op, .unary_op, .suffix_single_question, .apply, .if_then_else, .if_without_else, .match, .dbg, .crash, .block, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .for_expr, .malformed, .string_part, .single_quote => |v| v.region,
+            inline .ident, .int, .frac, .typed_int, .typed_frac, .string, .multiline_string, .typed_string, .typed_multiline_string, .tag, .list, .record, .tuple, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .var_update_call, .lambda, .record_updater, .bin_op, .unary_op, .suffix_single_question, .apply, .if_then_else, .if_without_else, .match, .dbg, .crash, .block, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .for_expr, .malformed, .string_part, .single_quote => |v| v.region,
         };
     }
 
@@ -3249,6 +3273,25 @@ pub const Expr = union(enum) {
                 const receiver_attrs = tree.beginNode();
                 try ast.store.getExpr(a.receiver).pushToSExprTree(gpa, env, ast, tree);
                 try tree.endNode(receiver, receiver_attrs);
+
+                const args = try tree.beginNamedNode("args");
+                const args_attrs = tree.beginNode();
+                for (ast.store.exprSlice(a.args)) |arg_id| {
+                    try ast.store.getExpr(arg_id).pushToSExprTree(gpa, env, ast, tree);
+                }
+                try tree.endNode(args, args_attrs);
+
+                try tree.endNode(begin, attrs);
+            },
+            .var_update_call => |a| {
+                const begin = try ast.beginSexprNodeAt(env, tree, "e-var-update-call", a.region);
+                try tree.pushStringPair("method", ast.resolve(a.method_token));
+                const attrs = tree.beginNode();
+
+                const target = try tree.beginNamedNode("target");
+                const target_attrs = tree.beginNode();
+                try ast.store.getExpr(a.target).pushToSExprTree(gpa, env, ast, tree);
+                try tree.endNode(target, target_attrs);
 
                 const args = try tree.beginNamedNode("args");
                 const args_attrs = tree.beginNode();

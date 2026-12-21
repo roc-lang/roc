@@ -2013,6 +2013,7 @@ const Formatter = struct {
             .lambda,
             .record_updater,
             .arrow_call,
+            .var_update_call,
             .bin_op,
             .unary_op,
             .if_then_else,
@@ -2133,6 +2134,7 @@ const Formatter = struct {
             .lambda,
             .record_updater,
             .arrow_call,
+            .var_update_call,
             .bin_op,
             .unary_op,
             .if_then_else,
@@ -2325,6 +2327,7 @@ const Formatter = struct {
                 .method_call,
                 .tuple_access,
                 .arrow_call,
+                .var_update_call,
                 .bin_op,
                 .suffix_single_question,
                 .unary_op,
@@ -2586,6 +2589,33 @@ const Formatter = struct {
                 },
                 else => return fmt.finishExpr(f),
             },
+            .var_update_call => |vu| switch (f.phase) {
+                0 => {
+                    f.phase = 1;
+                    if (fmt.postfixReceiverNeedsParens(vu.target)) {
+                        return call(parenthesizedFrame(null, vu.target, false));
+                    }
+                    return call(exprFrame(vu.target, .{}));
+                },
+                1 => {
+                    const target = result;
+                    const layout: PostfixLayout = if (target.ends_with_multiline_string_line)
+                        .continuation
+                    else if (multiline)
+                        .source
+                    else
+                        .compact;
+                    if (multiline) try fmt.formatPostfixBoundary(vu.operator(), layout, if (target.ends_with_multiline_string_line) .normal else format_behavior);
+                    try fmt.pushAll("->");
+                    try fmt.pushTokenText(vu.method_token);
+                    // Only the argument list decides whether the call's
+                    // arguments are written on separate lines.
+                    const args_region = AST.TokenizedRegion{ .start = vu.method_token + 1, .end = vu.region.end };
+                    f.phase = 2;
+                    return call(try fmt.applyArgsFrame(args_region, fmt.ast.store.getCollectionLayout(f.ei), fmt.ast.store.exprSlice(vu.args)));
+                },
+                else => return fmt.finishExpr(f),
+            },
             .arrow_call => |ld| switch (f.phase) {
                 0 => {
                     f.phase = 1;
@@ -2683,6 +2713,7 @@ const Formatter = struct {
                         .method_call,
                         .tuple_access,
                         .arrow_call,
+                        .var_update_call,
                         .bin_op,
                         .suffix_single_question,
                         .unary_op,
@@ -3394,6 +3425,7 @@ const Formatter = struct {
                             .method_call,
                             .tuple_access,
                             .arrow_call,
+                            .var_update_call,
                             .bin_op,
                             .suffix_single_question,
                             .unary_op,
@@ -5265,6 +5297,7 @@ const Formatter = struct {
             .incomplete_access,
             .suffix_single_question,
             .arrow_call,
+            .var_update_call,
             .match,
             .block,
             .ellipsis,
@@ -5311,6 +5344,7 @@ const Formatter = struct {
                 .lambda,
                 .record_updater,
                 .arrow_call,
+                .var_update_call,
                 .bin_op,
                 .unary_op,
                 .if_then_else,
@@ -5384,6 +5418,7 @@ const Formatter = struct {
                 .lambda,
                 .record_updater,
                 .arrow_call,
+                .var_update_call,
                 .bin_op,
                 .unary_op,
                 .if_then_else,
@@ -5700,6 +5735,9 @@ const Formatter = struct {
                 (grouped and fmt.ast.store.getExpr(m.receiver) == .arrow_call and try fmt.exprChild(sink, m.receiver)) or
                 try child(fmt, sink, m.receiver) or
                 try fmt.itemsLayout(sink, AST.Expr.Idx, fmt.ast.store.exprSlice(m.args)),
+            .var_update_call => |v| fmt.ast.store.getCollectionLayout(expr_idx) == .expanded or
+                try child(fmt, sink, v.target) or
+                try fmt.itemsLayout(sink, AST.Expr.Idx, fmt.ast.store.exprSlice(v.args)),
             .nominal_apply => |na| fmt.ast.store.getCollectionLayout(expr_idx) == .expanded or
                 try child(fmt, sink, na.mapper) or
                 try fmt.itemsLayout(sink, AST.Expr.Idx, fmt.ast.store.exprSlice(na.args)),
