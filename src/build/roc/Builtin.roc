@@ -1078,130 +1078,120 @@ Builtin :: [].{
 				}
 			}
 
+			## Skip one JSON value, checking its syntax without decoding it. Input decides
+			## how deeply a skipped value nests, so this is a loop rather than a recursion:
+			## each open container costs one bit, and only values nested more than 63
+			## levels deep allocate.
 			skip_json_value : JsonEncoding, JsonState -> Try(JsonState, [InvalidJson(Str)])
 			skip_json_value = |encoding, state|
 				match state {
 					Input(raw) => {
-						trimmed = json_trim_start(raw)
+						var $index = json_whitespace_end(raw, 0)
 
-						if Str.starts_with(trimmed, "\"") {
-							after_string = skip_json_string_tail(Str.drop_prefix(trimmed, "\""))?
-							Ok(JsonState.Input(json_trim_start(after_string)))
-						} else if Str.starts_with(trimmed, "{") {
-							Json.skip_json_object(encoding, trimmed)
-						} else if Str.starts_with(trimmed, "[") {
-							Json.skip_json_array(encoding, trimmed)
-						} else {
-							scalar_parts = Json.split_json_scalar_tail(trimmed)?
-							if Json.is_json_scalar(scalar_parts.value) {
-								Ok(JsonState.Input(json_trim_start(scalar_parts.after)))
+						# The open containers, innermost in the lowest bit: 1 for an object, 0
+						# for an array. The highest set bit is a marker rather than a container,
+						# so 1 means that nothing is open. A full word moves to $outer_open.
+						var $open = 1.U64
+						var $outer_open = []
+
+						while True {
+							# $index is at the start of a value.
+							byte = json_byte_at(raw, $index)
+							var $value_ended = True
+
+							if byte == '{' or byte == '[' {
+								is_object = byte == '{'
+								after_open = json_whitespace_end(raw, $index + 1)
+
+								if json_byte_at(raw, after_open) == json_closing_byte(is_object) {
+									$index = after_open + 1
+								} else {
+									if $open >= 0x8000_0000_0000_0000 {
+										$outer_open = List.append($outer_open, $open)
+										$open = 1
+									}
+
+									$open = $open.shl_wrap(1).bitwise_or(if (is_object) 1 else 0)
+									$index = if (is_object) Json.skip_json_object_key(raw, after_open)? else after_open
+									$value_ended = False
+								}
+							} else if byte == '"' {
+								$index = skip_json_string(raw, $index + 1)?
 							} else {
-								Err(Json.invalid_json({}))
+								scalar_end = json_scalar_end(raw, $index)
+
+								# both cut points are at ASCII bytes or the ends of raw
+								if !Json.is_json_scalar(str_substring_unsafe(raw, $index, scalar_end - $index)) {
+									return Err(Json.invalid_json({}))
+								}
+
+								$index = scalar_end
+							}
+
+							# $index is just past a value. Close every container that ends here,
+							# then move to the next value of the innermost one still open.
+							while $value_ended {
+								$index = json_whitespace_end(raw, $index)
+
+								if $open == 1 {
+									# a value ends at an ASCII byte or the end of raw
+									return Ok(JsonState.Input(str_drop_first_bytes_unsafe(raw, $index)))
+								}
+
+								in_object = $open.bitwise_and(1) == 1
+								closing_byte = json_closing_byte(in_object)
+								after_value = json_byte_at(raw, $index)
+
+								if after_value == ',' {
+									$index = json_whitespace_end(raw, $index + 1)
+
+									if json_byte_at(raw, $index) != closing_byte {
+										if in_object {
+											$index = Json.skip_json_object_key(raw, $index)?
+										}
+
+										break
+									}
+
+									if !JsonEncoding.allows_trailing_commas(encoding) {
+										return Err(Json.invalid_json({}))
+									}
+								} else if after_value != closing_byte {
+									return Err(Json.invalid_json({}))
+								}
+
+								$index = $index + 1
+								$open = $open.shr_zf_wrap(1)
+
+								if $open == 1 {
+									match List.last($outer_open) {
+										Ok(outer) => {
+											$open = outer
+											$outer_open = List.drop_last($outer_open, 1)
+										}
+										Err(_) => {}
+									}
+								}
 							}
 						}
 					}
 				}
 
-			skip_json_object : JsonEncoding, Str -> Try(JsonState, [InvalidJson(Str)])
-			skip_json_object = |encoding, raw| {
-				remaining = json_trim_start(raw)
-
-				if !Str.starts_with(remaining, "{") {
+			## Skip the object key at byte `index` and the colon after it. Returns the index
+			## of the first byte of the field's value.
+			skip_json_object_key : Str, U64 -> Try(U64, [InvalidJson(Str)])
+			skip_json_object_key = |s, index| {
+				if json_byte_at(s, index) != '"' {
 					return Err(Json.invalid_json({}))
 				}
 
-				var $after_field = json_trim_start(Str.drop_prefix(remaining, "{"))
+				colon = json_whitespace_end(s, skip_json_string(s, index + 1)?)
 
-				if Str.starts_with($after_field, "}") {
-					return Ok(JsonState.Input(json_trim_start(Str.drop_prefix($after_field, "}"))))
-				}
-
-				while True {
-					if !Str.starts_with($after_field, "\"") {
-						return Err(Json.invalid_json({}))
-					}
-
-					after_skipped_key = skip_json_string_tail(Str.drop_prefix($after_field, "\""))?
-					after_key = json_trim_start(after_skipped_key)
-
-					if !Str.starts_with(after_key, ":") {
-						return Err(Json.invalid_json({}))
-					}
-
-					after_colon = json_trim_start(Str.drop_prefix(after_key, ":"))
-					skipped = Json.skip_json_value(encoding, JsonState.Input(after_colon))?
-
-					match skipped {
-						Input(after_value) => {
-							after_value_trimmed = json_trim_start(after_value)
-
-							if Str.starts_with(after_value_trimmed, "}") {
-								return Ok(JsonState.Input(json_trim_start(Str.drop_prefix(after_value_trimmed, "}"))))
-							}
-
-							if !Str.starts_with(after_value_trimmed, ",") {
-								return Err(Json.invalid_json({}))
-							}
-
-							after_comma = json_trim_start(Str.drop_prefix(after_value_trimmed, ","))
-
-							if Str.starts_with(after_comma, "}") {
-								if JsonEncoding.allows_trailing_commas(encoding) {
-									return Ok(JsonState.Input(json_trim_start(Str.drop_prefix(after_comma, "}"))))
-								} else {
-									return Err(Json.invalid_json({}))
-								}
-							}
-
-							$after_field = after_comma
-						}
-					}
-				}
-			}
-
-			skip_json_array : JsonEncoding, Str -> Try(JsonState, [InvalidJson(Str)])
-			skip_json_array = |encoding, raw| {
-				remaining = json_trim_start(raw)
-
-				if !Str.starts_with(remaining, "[") {
+				if json_byte_at(s, colon) != ':' {
 					return Err(Json.invalid_json({}))
 				}
 
-				var $after_value = json_trim_start(Str.drop_prefix(remaining, "["))
-
-				if Str.starts_with($after_value, "]") {
-					return Ok(JsonState.Input(json_trim_start(Str.drop_prefix($after_value, "]"))))
-				}
-
-				while True {
-					skipped = Json.skip_json_value(encoding, JsonState.Input($after_value))?
-
-					match skipped {
-						Input(after_nested_value) => {
-							after_nested_value_trimmed = json_trim_start(after_nested_value)
-
-							if Str.starts_with(after_nested_value_trimmed, "]") {
-								return Ok(JsonState.Input(json_trim_start(Str.drop_prefix(after_nested_value_trimmed, "]"))))
-							}
-
-							if !Str.starts_with(after_nested_value_trimmed, ",") {
-								return Err(Json.invalid_json({}))
-							}
-
-							after_comma = json_trim_start(Str.drop_prefix(after_nested_value_trimmed, ","))
-
-							if Str.starts_with(after_comma, "]") {
-								if JsonEncoding.allows_trailing_commas(encoding) {
-									return Ok(JsonState.Input(json_trim_start(Str.drop_prefix(after_comma, "]"))))
-								} else {
-									return Err(Json.invalid_json({}))
-								}
-							}
-
-							$after_value = after_comma
-						}
-					}
-				}
+				Ok(json_whitespace_end(s, colon + 1))
 			}
 
 			parse_tag_union_from_json : Str, JsonEncoding, ParseTagUnionSpec(a, JsonEncoding, JsonState, [InvalidJson(Str)]) -> Try({ value : a, rest : JsonState }, [InvalidJson(Str)])
@@ -1583,37 +1573,14 @@ Builtin :: [].{
 			## keeps that delimiter. Both results are zero-copy slices.
 			split_json_scalar_tail : Str -> Try({ value : Str, after : Str }, [InvalidJson(Str)])
 			split_json_scalar_tail = |raw| {
-				len = Str.count_utf8_bytes(raw)
-				var $index = 0
-				var $found = False
+				end = json_scalar_end(raw, 0)
 
-				while $index < len {
-					if is_json_scalar_delimiter(str_get_utf8_byte_unsafe(raw, $index)) {
-						$found = True
-						break
-					} else {
-						$index = $index + 1
-					}
-				}
-
-				if $found {
-					if $index == 0 {
-						Err(Json.invalid_json({}))
-					} else {
-						value = match Str.drop_last_bytes(raw, len - $index) {
-							Ok(v) => v
-							Err(BadUtf8) => {
-								crash "Json scalar splitter invariant violated: ASCII delimiter was not a UTF-8 boundary"
-							}
-						}
-						# the cut is at an ASCII delimiter, so it is a UTF-8 boundary
-						after = str_drop_first_bytes_unsafe(raw, $index)
-						Ok({ value, after })
-					}
-				} else if $index == 0 {
+				if end == 0 {
 					Err(Json.invalid_json({}))
 				} else {
-					Ok({ value: raw, after: "" })
+					# the cut is at an ASCII delimiter or the end of raw, so it is a
+					# UTF-8 boundary
+					Ok({ value: str_substring_unsafe(raw, 0, end), after: str_drop_first_bytes_unsafe(raw, end) })
 				}
 			}
 		}
@@ -28311,31 +28278,40 @@ ScannedJsonString : { after : Str, body : [NoEscapes(Str), HasEscapes(Str)] }
 ## along the way.
 scan_json_string_tail : Str -> Try(ScannedJsonString, [InvalidJson(Str)])
 scan_json_string_tail = |tail| {
-	len = Str.count_utf8_bytes(tail)
-	var $index = 0
+	{ end, had_escape } = find_json_string_end(tail, 0)?
+
+	# The quote is ASCII, so both cut points are UTF-8 boundaries and the
+	# slices are valid strings; slicing past the quote also skips it.
+	raw = str_substring_unsafe(tail, 0, end)
+	after = str_drop_first_bytes_unsafe(tail, end + 1)
+
+	Ok({ after, body: if (had_escape) HasEscapes(raw) else NoEscapes(raw) })
+}
+
+## Find the closing (unescaped) quote of the JSON string whose body begins at
+## byte `start`, validating escapes along the way. `end` is the quote's index.
+find_json_string_end : Str, U64 -> Try({ end : U64, had_escape : Bool }, [InvalidJson(Str)])
+find_json_string_end = |s, start| {
+	len = Str.count_utf8_bytes(s)
+	var $index = start
 	var $had_escape = False
 
 	# Walk the string's bytes in place, consuming each escape atomically, until the
 	# closing quote. Every escape must be validated so that invalid escapes are
 	# rejected as invalid JSON (even inside skipped strings).
 	while $index < len {
-		byte = str_get_utf8_byte_unsafe(tail, $index)
+		byte = str_get_utf8_byte_unsafe(s, $index)
 		match byte {
 			# Because we consume escapes atomically, if we hit a quote we know that it's the end
 			# of the string.
 			'"' => {
-				# The quote is ASCII, so both cut points are UTF-8 boundaries and the
-				# slices are valid strings; slicing past the quote also skips it.
-				raw = str_substring_unsafe(tail, 0, $index)
-				after = str_drop_first_bytes_unsafe(tail, $index + 1)
-
-				return Ok({ after, body: if ($had_escape) HasEscapes(raw) else NoEscapes(raw) })
+				return Ok({ end: $index, had_escape: $had_escape })
 			}
 			# If we find any backslashes, we mark that we found an escape and consume the full
 			# escape sequence atomically
 			'\\' => {
 				$had_escape = True
-				escape = parse_json_escaped_code_point(tail, $index)?
+				escape = parse_json_escaped_code_point(s, $index)?
 				$index = $index + escape.consumed
 			}
 			# For any other byte besides a quote or a backslash, we continue.
@@ -28354,13 +28330,14 @@ scan_json_string_tail = |tail| {
 	Err(InvalidJson("unterminated string"))
 }
 
-## Find the end of a JSON string, for skipped values whose content is discarded.
-## Escapes are still validated (invalid escapes in skipped fields remain invalid
-## JSON), but the body is never decoded. Returns the text after the closing quote.
-skip_json_string_tail : Str -> Try(Str, [InvalidJson(Str)])
-skip_json_string_tail = |tail| {
-	{ after, .. } = scan_json_string_tail(tail)?
-	Ok(after)
+## The index just past the closing quote of the JSON string whose body begins at
+## byte `start`, for skipped values whose content is discarded. Escapes are still
+## validated (invalid escapes in skipped fields remain invalid JSON), but the
+## body is never decoded.
+skip_json_string : Str, U64 -> Try(U64, [InvalidJson(Str)])
+skip_json_string = |s, start| {
+	{ end, .. } = find_json_string_end(s, start)?
+	Ok(end + 1)
 }
 
 ## Decode a JSON string body: walk it, mapping each escape sequence to its code point and
@@ -28509,9 +28486,22 @@ is_json_whitespace = |byte|
 ## not treated as skippable. Only the whitespace prefix itself is ever copied
 ## or revalidated, so a call costs O(leading whitespace).
 json_trim_start : Str -> Str
-json_trim_start = |s| {
+json_trim_start = |s|
+	# Most calls find nothing to drop, so that case is decided before the loop.
+	if is_json_whitespace(json_byte_at(s, 0)) {
+		# the dropped prefix is ASCII whitespace, so the cut is a UTF-8 boundary
+		str_drop_first_bytes_unsafe(s, json_whitespace_end(s, 1))
+	} else {
+		s
+	}
+
+## The index of the first byte at or after `start` that is not JSON whitespace,
+## or the length of `s` when there is none.
+json_whitespace_end : Str, U64 -> U64
+json_whitespace_end = |s, start| {
 	len = Str.count_utf8_bytes(s)
-	var $index = 0
+	var $index = start
+
 	while $index < len {
 		if is_json_whitespace(str_get_utf8_byte_unsafe(s, $index)) {
 			$index = $index + 1
@@ -28520,13 +28510,40 @@ json_trim_start = |s| {
 		}
 	}
 
-	if $index == 0 {
-		s
-	} else {
-		# the dropped prefix is ASCII whitespace, so the cut is a UTF-8 boundary
-		str_drop_first_bytes_unsafe(s, $index)
-	}
+	$index
 }
+
+## The index of the delimiter that ends the JSON scalar beginning at byte
+## `start`, or the length of `s` when nothing follows the scalar.
+json_scalar_end : Str, U64 -> U64
+json_scalar_end = |s, start| {
+	len = Str.count_utf8_bytes(s)
+	var $index = start
+
+	while $index < len {
+		if is_json_scalar_delimiter(str_get_utf8_byte_unsafe(s, $index)) {
+			break
+		} else {
+			$index = $index + 1
+		}
+	}
+
+	$index
+}
+
+## The byte at `index`, or 0 past the end of `s`. No JSON token begins with a 0
+## byte, so a caller comparing against a token's first byte needs no end check.
+json_byte_at : Str, U64 -> U8
+json_byte_at = |s, index|
+	if index < Str.count_utf8_bytes(s) {
+		str_get_utf8_byte_unsafe(s, index)
+	} else {
+		0
+	}
+
+## The byte that closes a JSON object, or a JSON array when `is_object` is False.
+json_closing_byte : Bool -> U8
+json_closing_byte = |is_object| if (is_object) '}' else ']'
 
 ## Optional whitespace around HTTP header values per RFC 9110 (`OWS`):
 ## space and horizontal tab only.
