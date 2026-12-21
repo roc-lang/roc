@@ -1170,7 +1170,7 @@ const ClonedIfBranches = struct {
 /// One entry of a clone's recorded-value change log.
 const RecordedValueKey = union(enum) {
     arm_values: Ast.ExprId,
-    block_tail: Ast.ExprId,
+    tail_value: Ast.ExprId,
 };
 
 /// Half-open range of expression ids `[start, end)`.
@@ -1342,6 +1342,11 @@ const LetCaseJumpSite = struct {
     expr: Ast.ExprId,
     bindings: BindingChain,
     values: []const Value,
+    /// Whether the site's expression is the result of the value it lies in.
+    /// The site of an inlined callee's `return` is not: the value the
+    /// continuation produces belongs to the consumer of the call, so a join
+    /// such a site jumps to is never inlined at the site.
+    tail: bool = true,
 };
 
 /// One join point minted while rewriting a `let` of a branching value. The
@@ -1368,6 +1373,35 @@ const LetCasePatternBinding = struct {
 /// stack of these frames so nested rewrites resolve their own targets.
 const LetCaseBuild = struct {
     joins: []LetCaseJoin,
+    /// The open results in the value the rewrite consumed, whose return
+    /// sites it redirects to its joins. Empty until the walk over the
+    /// value's leaves has succeeded.
+    opens: []OpenResult = &.{},
+    /// Return sites the walk met as leaves and re-emitted at the
+    /// continuation's type. Applied only once the walk has succeeded, so a
+    /// declined rewrite leaves every site where it was.
+    site_moves: std.ArrayList(ReturnSiteMove) = .empty,
+};
+
+const ReturnSiteMove = struct { from: Ast.ExprId, to: Ast.ExprId };
+
+/// The result of an inlined call whose callee reached an early `return`
+/// (design.md "SpecConstr And Loop Scalarization"): `expr` is the cloned body
+/// and `sites` are its return sites, each an unpatched jump to `target`.
+const OpenResult = struct {
+    expr: Ast.ExprId,
+    target: Ast.JoinPointId,
+    sites: []LetCaseJumpSite,
+};
+
+/// The early returns of the callee body an inline frame is cloning.
+const ReturnFrame = struct {
+    /// The inline stack's depth while the callee's body is cloned.
+    depth: usize,
+    /// The join id the return sites' placeholder jumps name until a consumer
+    /// redirects them.
+    target: Ast.JoinPointId,
+    sites: std.ArrayList(LetCaseJumpSite) = .empty,
 };
 
 const CallableWorkerIdentity = struct {
@@ -4668,7 +4702,7 @@ const ClonerScratch = struct {
     let_case_builds: std.ArrayList(*LetCaseBuild),
     clone_templates: std.ArrayList(ExprIdRange),
     arm_values: collections.DenseMap(Ast.ExprId, []const Value),
-    block_tail_values: collections.DenseMap(Ast.ExprId, Value),
+    tail_values: collections.DenseMap(Ast.ExprId, Value),
     recorded_value_keys: std.ArrayList(RecordedValueKey),
     active_recursive_value_locals: collections.DenseMap(Ast.LocalId, void),
     rebased_inline_scopes: std.AutoHashMap(InlineScopeRebasePair, Ast.InlineScopeId),
@@ -4692,7 +4726,7 @@ const ClonerScratch = struct {
             .let_case_builds = .empty,
             .clone_templates = .empty,
             .arm_values = collections.DenseMap(Ast.ExprId, []const Value).init(allocator),
-            .block_tail_values = collections.DenseMap(Ast.ExprId, Value).init(allocator),
+            .tail_values = collections.DenseMap(Ast.ExprId, Value).init(allocator),
             .recorded_value_keys = .empty,
             .active_recursive_value_locals = collections.DenseMap(Ast.LocalId, void).init(allocator),
             .rebased_inline_scopes = std.AutoHashMap(InlineScopeRebasePair, Ast.InlineScopeId).init(allocator),
@@ -4717,7 +4751,7 @@ const ClonerScratch = struct {
         self.let_case_builds.clearRetainingCapacity();
         self.clone_templates.clearRetainingCapacity();
         self.arm_values.clearRetainingCapacity();
-        self.block_tail_values.clearRetainingCapacity();
+        self.tail_values.clearRetainingCapacity();
         self.recorded_value_keys.clearRetainingCapacity();
         self.active_recursive_value_locals.clearRetainingCapacity();
         self.rebased_inline_scopes.clearRetainingCapacity();
@@ -4734,7 +4768,7 @@ const ClonerScratch = struct {
         self.let_case_builds.deinit(allocator);
         self.clone_templates.deinit(allocator);
         self.arm_values.deinit();
-        self.block_tail_values.deinit();
+        self.tail_values.deinit();
         self.recorded_value_keys.deinit(allocator);
         self.active_recursive_value_locals.deinit();
         self.rebased_inline_scopes.deinit();
@@ -4796,14 +4830,18 @@ const Cloner = struct {
     /// The symbolic result value of every arm of each `match` or `if` this
     /// clone emitted from cloned arms, keyed by the emitted expression.
     /// Case-of-case distribution consumes these recorded values, so it never
-    /// re-derives an arm by cloning emitted output.
+    /// re-derives an arm by cloning emitted output. A join that a
+    /// let-of-case or case-of-case rewrite emitted has two such leaves, its
+    /// body and then its remainder.
     arm_values: collections.DenseMap(Ast.ExprId, []const Value),
     /// The symbolic value of the tail of each block this clone emitted
     /// statement by statement, keyed by the emitted block. A rewrite that
     /// reads an emitted arm's structure looks through such a block to its
-    /// tail value while keeping the block's statements as they stand.
-    block_tail_values: collections.DenseMap(Ast.ExprId, Value),
-    /// Keys recorded into `arm_values` and `block_tail_values`, in order, for
+    /// tail value while keeping the block's statements as they stand. Also
+    /// the value of a jump site that a join's body replaced in place, keyed
+    /// by the site.
+    tail_values: collections.DenseMap(Ast.ExprId, Value),
+    /// Keys recorded into `arm_values` and `tail_values`, in order, for
     /// rejected loop attempt rollback. The rewind reuses the attempt's
     /// expression ids, so values recorded during the attempt must not
     /// outlive it.
@@ -4871,6 +4909,19 @@ const Cloner = struct {
     current_loc: SourceLoc,
     current_region: Region,
     current_inline_scope: Ast.InlineScopeId,
+    /// The early returns of each callee body being inlined, innermost last.
+    return_frames: std.ArrayList(*ReturnFrame) = .empty,
+    /// Inlined calls' open results that no consumer has taken yet. An open
+    /// result is consumed or closed by the frame that asked for it, so this
+    /// holds only the results travelling up to that frame.
+    open_results: std.ArrayList(OpenResult) = .empty,
+    /// Whether the frame about to be pushed accepts an open result
+    /// (`CloneFrame.open_ok`). Set by a step just before it returns the
+    /// call, and consumed by that push.
+    pending_open_ok: bool = false,
+    /// The rewrite whose dispatch is being cloned at a return site. A jump
+    /// captured for one of its joins is not in tail position.
+    return_site_build: ?*LetCaseBuild = null,
 
     // Sized so realistic hot procedures never exhaust it: a saturated budget
     // leaves the remaining match-of-match results materialized as real tag
@@ -4912,7 +4963,7 @@ const Cloner = struct {
             .output_start = pass.program.exprCount(),
             .clone_templates = scratch.clone_templates,
             .arm_values = scratch.arm_values,
-            .block_tail_values = scratch.block_tail_values,
+            .tail_values = scratch.tail_values,
             .recorded_value_keys = scratch.recorded_value_keys,
             .active_recursive_value_locals = scratch.active_recursive_value_locals,
             .rebased_inline_scopes = scratch.rebased_inline_scopes,
@@ -4969,7 +5020,7 @@ const Cloner = struct {
             .let_case_builds = self.let_case_builds,
             .clone_templates = self.clone_templates,
             .arm_values = self.arm_values,
-            .block_tail_values = self.block_tail_values,
+            .tail_values = self.tail_values,
             .recorded_value_keys = self.recorded_value_keys,
             .active_recursive_value_locals = self.active_recursive_value_locals,
             .rebased_inline_scopes = self.rebased_inline_scopes,
@@ -4978,6 +5029,8 @@ const Cloner = struct {
             .spare_clone_frames = self.spare_clone_frames,
             .spare_lists = self.spare_lists,
         };
+        self.return_frames.deinit(self.pass.allocator);
+        self.open_results.deinit(self.pass.allocator);
         self.pass.returnClonerScratch(&scratch);
     }
 
@@ -5019,12 +5072,101 @@ const Cloner = struct {
     }
 
     /// Remember the tail value of a block emitted statement by statement.
-    fn recordBlockTailValue(self: *Cloner, emitted: Ast.ExprId, value: Value) Allocator.Error!void {
+    fn recordTailValue(self: *Cloner, emitted: Ast.ExprId, value: Value) Allocator.Error!void {
         if (@backingInt(emitted) < self.output_start) {
             Common.invariant("a block tail value was recorded for an expression this clone did not emit");
         }
-        try self.block_tail_values.putNoClobber(emitted, value);
-        try self.recorded_value_keys.append(self.pass.allocator, .{ .block_tail = emitted });
+        try self.tail_values.putNoClobber(emitted, value);
+        try self.recorded_value_keys.append(self.pass.allocator, .{ .tail_value = emitted });
+    }
+
+    /// The return frame of the callee body being cloned right now, when that
+    /// body is an inlined one. A callable worker's body cloned while an
+    /// inline is active is a root body, whose `return`s stay returns.
+    fn activeReturnFrame(self: *Cloner) ?*ReturnFrame {
+        const depth = self.inline_stack.items.len;
+        if (depth <= self.result_boundary) return null;
+        const frame = self.return_frames.getLastOrNull() orelse return null;
+        return if (frame.depth == depth) frame else null;
+    }
+
+    /// Whether `expr` is the unpatched jump of a return site: one of a
+    /// callee body still being cloned, or one of an open result that awaits
+    /// its consumer or that an active rewrite is redirecting.
+    fn isPendingReturnSite(self: *const Cloner, expr: Ast.ExprId) bool {
+        const data = self.pass.program.getExpr(expr).data;
+        if (data != .jump) return false;
+        const target = data.jump.target;
+        for (self.return_frames.items) |frame| {
+            if (frame.target == target) return true;
+        }
+        for (self.open_results.items) |open| {
+            if (open.target == target) return true;
+        }
+        for (self.let_case_builds.items) |build| {
+            for (build.opens) |open| {
+                if (open.target == target) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Point every record of the return site `from` at `to`, the same site
+    /// re-emitted elsewhere.
+    fn moveReturnSite(self: *Cloner, from: Ast.ExprId, to: Ast.ExprId) void {
+        for (self.return_frames.items) |frame| {
+            for (frame.sites.items) |*site| {
+                if (site.expr == from) site.expr = to;
+            }
+        }
+        for (self.open_results.items) |open| {
+            for (open.sites) |*site| {
+                if (site.expr == from) site.expr = to;
+            }
+        }
+        for (self.let_case_builds.items) |build| {
+            for (build.opens) |open| {
+                for (open.sites) |*site| {
+                    if (site.expr == from) site.expr = to;
+                }
+            }
+        }
+    }
+
+    /// Replace the emitted expression `target` by `source` in place, keeping
+    /// what the clone recorded about `source` and the result `value` it
+    /// produces readable through `target`.
+    fn replaceEmittedExpr(self: *Cloner, target: Ast.ExprId, source: Ast.ExprId, value: Value) Common.LowerError!void {
+        if (target == source) return;
+        try self.pass.program.setExprData(target, self.pass.program.getExpr(source).data);
+        if (self.arm_values.get(source)) |values| try self.recordArmValues(target, values);
+        if (self.tail_values.get(source)) |tail| {
+            try self.recordTailValue(target, tail);
+        } else if (value != .expr or (value.expr != source and value.expr != target)) {
+            try self.recordTailValue(target, value);
+        }
+    }
+
+    /// An emitted expression that produces no value, re-emitted at `ty`: the
+    /// tail of an arm a rewrite rebuilds at its continuation's type. A
+    /// return site moves to the new expression once `build`'s walk has
+    /// succeeded. Null when `expr` can produce a value, and for loop control,
+    /// whose loop reads it where it stands.
+    fn emittedDivergentTail(self: *Cloner, build: *LetCaseBuild, expr_id: Ast.ExprId, ty: Type.TypeId) Common.LowerError!?Ast.ExprId {
+        const data = self.pass.program.getExpr(expr_id).data;
+        switch (data) {
+            .jump => |jump| {
+                // Every other emitted jump names a finished join.
+                std.debug.assert(self.letCaseJoinFor(jump.target) == null);
+                const emitted = try self.addExpr(.{ .ty = ty, .data = data });
+                if (self.isPendingReturnSite(expr_id)) {
+                    try build.site_moves.append(self.arena.allocator(), .{ .from = expr_id, .to = emitted });
+                }
+                return emitted;
+            },
+            .@"unreachable", .crash, .checked_error, .comptime_exhaustiveness_failed, .return_ => return try self.addExpr(.{ .ty = ty, .data = data }),
+            .local, .unit, .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .dbg, .expect_err, .expect, .literal_rejected => return null,
+        }
     }
 
     /// The structure an emitted arm contributes to a rewrite: its recorded
@@ -5032,7 +5174,7 @@ const Cloner = struct {
     /// that block.
     fn emittedArmStructure(self: *const Cloner, arm_body: Ast.ExprId, recorded: Value) Value {
         if (recorded != .expr or recorded.expr != arm_body) return recorded;
-        return self.block_tail_values.get(arm_body) orelse recorded;
+        return self.tail_values.get(arm_body) orelse recorded;
     }
 
     fn admitInlineBodyGrowth(self: *Cloner, body_size: BodySize) bool {
@@ -5085,6 +5227,12 @@ const Cloner = struct {
     const CloneFrame = struct {
         cursor: u8 = 0,
         index: usize = 0,
+        /// Whether the frame that called this one takes an inlined call's
+        /// open result (design.md "SpecConstr And Loop Scalarization"): it
+        /// consumes the result, closes it, or passes it on to a caller that
+        /// asked in turn. A frame that was not asked returns closed values
+        /// only.
+        open_ok: bool = false,
         task: CloneTask,
     };
 
@@ -5109,11 +5257,15 @@ const Cloner = struct {
             switch (step) {
                 .call => {
                     const next = try frames.addOne(self.pass.allocator);
-                    next.* = .{ .task = step.call };
+                    next.* = .{ .task = step.call, .open_ok = self.pending_open_ok };
+                    self.pending_open_ok = false;
                     input = null;
                 },
+                // The replacing task's result is this frame's result, so it
+                // answers the same caller.
                 .tail => {
-                    frame.* = .{ .task = step.tail };
+                    frame.* = .{ .task = step.tail, .open_ok = frame.open_ok };
+                    self.pending_open_ok = false;
                     input = null;
                 },
                 .ret => {
@@ -5170,7 +5322,7 @@ const Cloner = struct {
                 task.scopes.deinit(allocator);
                 task.scopes = .empty;
             },
-            .expr, .keeping, .parts, .without_reuse, .expr_value_owned, .expr_value, .demanding, .callable_from_function_value, .wrapped_value, .plain, .join_point, .let_value, .let_with_value, .bind_let_value, .positioned_reusable, .loop_exit_values, .loop_body, .selected_loop_exit, .make_reusable, .let_of_case, .let_of_case_shared, .let_case_nested_case, .divergent_tail, .capture_let_case_jump, .inline_let_case_join, .finalize_let_case_join, .rebuild_let_case_join_value, .emit_block_with_tail, .append_exprs_from_value, .supply_loop_slot, .field_access_value, .tuple_access, .match, .select_known_match, .bind_pat_to_match_value, .local_value, .inline_value, .case_of_case, .distribute_value, .inline_callable, .inline_direct, .wrap_typed_boundary, .stmt, .expr_span, .capture_span, .field_span, .span, .branch_span, .if_branch_span, .materialize, .materialize_callable, .materialize_worker, .materialize_with_captures, .value_flow_bind => {},
+            .expr, .keeping, .parts, .without_reuse, .expr_value_owned, .expr_value, .demanding, .callable_from_function_value, .wrapped_value, .plain, .join_point, .let_value, .let_with_value, .bind_let_value, .positioned_reusable, .loop_exit_values, .loop_body, .selected_loop_exit, .make_reusable, .let_of_case, .let_of_case_shared, .let_case_nested_case, .let_case_join_tail, .capture_return, .close_open_results, .capture_let_case_jump, .inline_let_case_join, .finalize_let_case_join, .rebuild_let_case_join_value, .emit_block_with_tail, .append_exprs_from_value, .supply_loop_slot, .field_access_value, .tuple_access, .match, .select_known_match, .bind_pat_to_match_value, .local_value, .inline_value, .case_of_case, .distribute_value, .inline_callable, .inline_direct, .wrap_typed_boundary, .stmt, .expr_span, .capture_span, .field_span, .span, .branch_span, .if_branch_span, .materialize, .materialize_callable, .materialize_worker, .materialize_with_captures, .value_flow_bind => {},
         }
     }
 
@@ -5295,7 +5447,9 @@ const Cloner = struct {
         let_of_case_shared: LetOfCaseSharedTask,
         let_case_arm_body: LetCaseArmBodyTask,
         let_case_nested_case: LetCaseNestedCaseTask,
-        divergent_tail: DivergentTailTask,
+        let_case_join_tail: LetCaseJoinTailTask,
+        capture_return: CaptureReturnTask,
+        close_open_results: CloseOpenResultsTask,
         capture_let_case_jump: CaptureLetCaseJumpTask,
         inline_let_case_join: InlineLetCaseJoinTask,
         finalize_let_case_join: FinalizeLetCaseJoinTask,
@@ -5367,7 +5521,9 @@ const Cloner = struct {
             .let_of_case_shared => |*task| self.stepLetOfCaseShared(frame, task, input),
             .let_case_arm_body => |*task| self.stepLetCaseArmBody(frame, task, input),
             .let_case_nested_case => |*task| self.stepLetCaseNestedCase(frame, task, input),
-            .divergent_tail => |*task| self.stepDivergentTail(frame, task, input),
+            .let_case_join_tail => |*task| self.stepLetCaseJoinTail(frame, task, input),
+            .capture_return => |*task| self.stepCaptureReturn(frame, task, input),
+            .close_open_results => |*task| self.stepCloseOpenResults(frame, task, input),
             .capture_let_case_jump => |*task| self.stepCaptureLetCaseJump(frame, task, input),
             .inline_let_case_join => |*task| self.stepInlineLetCaseJoin(frame, task, input),
             .finalize_let_case_join => |*task| self.stepFinalizeLetCaseJoin(frame, task, input),
@@ -5477,6 +5633,7 @@ const Cloner = struct {
             task.saved = self.source_reuse;
             self.source_reuse = .none;
             frame.cursor = 1;
+            self.pending_open_ok = frame.open_ok;
             return .{ .call = task.child.* };
         }
         self.source_reuse = task.saved;
@@ -5521,6 +5678,7 @@ const Cloner = struct {
         other: Value = undefined,
         expr_out: Ast.ExprId = undefined,
         binding_mark: ?*BindingNode = null,
+        open_mark: usize = 0,
     };
 
     fn finishExprValue(self: *Cloner, task: *ExprValueTask, value: Value) CloneStep {
@@ -5651,6 +5809,7 @@ const Cloner = struct {
             .let_ => |let_| {
                 if (frame.cursor != 0) return self.finishExprValue(task, input.?.get(.value));
                 frame.cursor = 1;
+                self.pending_open_ok = frame.open_ok;
                 return .{ .call = .{ .let_value = .{ .let_ = LetParts.fromExpr(let_), .bindings = bindings } } };
             },
             .loop_ => |loop| {
@@ -5661,6 +5820,7 @@ const Cloner = struct {
             .block => |block| {
                 if (frame.cursor != 0) return self.finishExprValue(task, input.?.get(.value));
                 frame.cursor = 1;
+                self.pending_open_ok = frame.open_ok;
                 return .{ .call = .{ .block_value = .{ .ty = expr.ty, .block = block, .bindings = bindings } } };
             },
             .field_access => |field| {
@@ -5699,13 +5859,36 @@ const Cloner = struct {
                     // `loop_exit_selection` (where `demanding` only pins multi-child
                     // operands into fresh locals) must evaluate the scrutinee in
                     // place to preserve layout-resolved `match` sites.
+                    task.open_mark = self.askForOpenResult();
                     return .{ .call = if (self.purpose == .loop_exit_selection)
                         .{ .expr_value = .{ .expr = match.scrutinee, .bindings = bindings } }
                     else
                         .{ .demanding = .{ .expr = match.scrutinee, .bindings = bindings } } };
                 },
-                1 => {
-                    task.value = input.?.get(.value);
+                1, 6, 7 => {
+                    switch (frame.cursor) {
+                        1 => {
+                            task.value = input.?.get(.value);
+                            // A scrutinee built behind a join, or by an inlined call
+                            // that returned early, takes the match as its continuation.
+                            if (self.continuationTarget(task.value, task.open_mark, .joins_only)) |target| {
+                                frame.cursor = 6;
+                                return .{ .call = .{ .let_of_case = .{
+                                    .let_ = try self.matchAsLet(expr.ty, match),
+                                    .value_expr = target,
+                                    .open_mark = task.open_mark,
+                                } } };
+                            }
+                        },
+                        6 => {
+                            if (input.?.get(.maybe_expr)) |rewritten| return self.finishExprValue(task, .{ .expr = rewritten });
+                            if (self.open_results.items.len != task.open_mark) {
+                                frame.cursor = 7;
+                                return .{ .call = .{ .close_open_results = .{ .mark = task.open_mark, .expr = task.value.expr } } };
+                            }
+                        },
+                        else => task.value = .{ .expr = input.?.get(.expr) },
+                    }
                     frame.cursor = 2;
                     return .{ .call = .{ .select_known_match = .{ .scrutinee = task.value, .branches = match.branches, .bindings = bindings } } };
                 },
@@ -5749,6 +5932,7 @@ const Cloner = struct {
                     const callee_structure = structuralValue(task.value);
                     if (callee_structure == .callable and self.inline_calls.admits()) {
                         frame.cursor = 2;
+                        self.pending_open_ok = frame.open_ok;
                         return .{ .call = .{ .inline_callable = .{
                             .ty = expr.ty,
                             .callable = callee_structure.callable,
@@ -5788,6 +5972,7 @@ const Cloner = struct {
                     return .{ .call = .{ .plain = .{ .expr = expr_id } } };
                 }
                 frame.cursor = 2;
+                self.pending_open_ok = frame.open_ok;
                 return .{ .call = .{ .inline_direct = .{
                     .callee = callee,
                     .args_span = call.args,
@@ -5978,6 +6163,7 @@ const Cloner = struct {
                 const admission = try self.admitsDirectInline(expr_id, callee, call);
                 if (admission == .residual) return .{ .tail = value_task };
                 frame.cursor = 1;
+                self.pending_open_ok = frame.open_ok;
                 return .{ .call = .{ .inline_direct = .{
                     .callee = callee,
                     .args_span = call.args,
@@ -5998,6 +6184,7 @@ const Cloner = struct {
                     const callee_structure = structuralValue(task.value);
                     if (callee_structure == .callable and self.inline_calls.admits()) {
                         frame.cursor = 2;
+                        self.pending_open_ok = frame.open_ok;
                         return .{ .call = .{ .inline_callable = .{
                             .ty = expr.ty,
                             .callable = callee_structure.callable,
@@ -6544,7 +6731,14 @@ const Cloner = struct {
                 },
             },
             .return_ => |ret| {
-                if (cursor == 0) return .{ .call = .{ .expr = ret.value } };
+                if (cursor == 0) {
+                    if (self.activeReturnFrame()) |return_frame| {
+                        frame.cursor = 10;
+                        return .{ .call = .{ .capture_return = .{ .ty = expr.ty, .ret = ret, .frame = return_frame } } };
+                    }
+                    return .{ .call = .{ .expr = ret.value } };
+                }
+                if (cursor == 10) return self.finishPlainExpr(task, input.?.get(.expr));
                 return self.finishPlainData(task, expr, .{ .return_ = .{
                     .value = input.?.get(.expr),
                     .target = ret.target,
@@ -6655,6 +6849,7 @@ const Cloner = struct {
         let_: LetParts,
         bindings: *BindingChain,
         value_chain: *BindingChain = undefined,
+        open_mark: usize = 0,
     };
 
     fn stepLetValue(self: *Cloner, frame: *CloneFrame, task: *LetValueTask, input: ?CloneResult) Common.LowerError!CloneStep {
@@ -6669,11 +6864,12 @@ const Cloner = struct {
             else => {
                 const value = input.?.get(.value);
                 task.bindings.appendChain(task.value_chain.*);
-                return .{ .tail = .{ .let_with_value = .{ .let_ = task.let_, .value = value, .bindings = task.bindings } } };
+                return .{ .tail = .{ .let_with_value = .{ .let_ = task.let_, .value = value, .bindings = task.bindings, .open_mark = task.open_mark } } };
             },
         }
         task.value_chain = try self.newChain();
         frame.cursor = 2;
+        task.open_mark = self.askForOpenResult();
         return .{ .call = .{ .expr_value = .{ .expr = task.let_.value, .bindings = task.value_chain } } };
     }
 
@@ -6684,6 +6880,9 @@ const Cloner = struct {
         let_: LetParts,
         value: Value,
         bindings: *BindingChain,
+        /// The open results registered at and past this index lie in the
+        /// value.
+        open_mark: usize,
         value_expr: Ast.ExprId = undefined,
         change_start: usize = 0,
         bind: Ast.PatId = undefined,
@@ -6691,7 +6890,7 @@ const Cloner = struct {
 
     fn stepLetWithValue(self: *Cloner, frame: *CloneFrame, task: *LetWithValueTask, input: ?CloneResult) Common.LowerError!CloneStep {
         const let_ = task.let_;
-        const case_expr = if (self.purpose == .loop_exit_selection) null else self.caseExprFromValue(task.value);
+        const target = if (self.purpose == .loop_exit_selection) null else self.continuationTarget(task.value, task.open_mark, .with_cases);
         switch (frame.cursor) {
             0 => {
                 frame.cursor = 1;
@@ -6699,25 +6898,35 @@ const Cloner = struct {
             },
             1 => {
                 task.value_expr = input.?.get(.expr);
-                if (case_expr) |case| {
+                if (target) |value_expr| {
                     frame.cursor = 2;
-                    return .{ .call = .{ .let_of_case = .{ .let_ = let_, .value_expr = case } } };
+                    return .{ .call = .{ .let_of_case = .{ .let_ = let_, .value_expr = value_expr, .open_mark = task.open_mark } } };
                 }
             },
-            2 => if (input.?.get(.maybe_data)) |data| {
-                const rest_ty = self.pass.program.getExpr(let_.rest).ty;
-                return retValue(.{ .expr = try self.addExpr(.{ .ty = rest_ty, .data = data }) });
+            2 => {
+                if (input.?.get(.maybe_expr)) |rewritten| return retValue(.{ .expr = rewritten });
+                // A value no continuation was handed to binds as one value,
+                // which an open result does only once it is closed.
+                if (self.open_results.items.len != task.open_mark) {
+                    frame.cursor = 7;
+                    return .{ .call = .{ .close_open_results = .{ .mark = task.open_mark, .expr = task.value.expr } } };
+                }
+            },
+            7 => {
+                task.value_expr = input.?.get(.expr);
+                task.value = .{ .expr = task.value_expr };
             },
             3 => {
                 if (input.?.get(.flag)) {
                     frame.cursor = 4;
+                    self.pending_open_ok = frame.open_ok;
                     return .{ .call = .{ .expr_value = .{ .expr = let_.rest, .bindings = task.bindings } } };
                 }
                 // A branch-built value that cannot bind as one value transfers each
                 // branch result to one shared continuation.
-                if (case_expr) |case| {
+                if (target) |value_expr| {
                     frame.cursor = 5;
-                    return .{ .call = .{ .let_of_case = .{ .let_ = let_, .value_expr = case } } };
+                    return .{ .call = .{ .let_of_case = .{ .let_ = let_, .value_expr = value_expr, .open_mark = task.open_mark } } };
                 }
                 return try self.letWithValueRuntimeBinding(frame, task);
             },
@@ -6727,10 +6936,7 @@ const Cloner = struct {
                 return retValue(rest);
             },
             5 => {
-                if (input.?.get(.maybe_data)) |data| {
-                    const rest_ty = self.pass.program.getExpr(let_.rest).ty;
-                    return retValue(.{ .expr = try self.addExpr(.{ .ty = rest_ty, .data = data }) });
-                }
+                if (input.?.get(.maybe_expr)) |rewritten| return retValue(.{ .expr = rewritten });
                 return try self.letWithValueRuntimeBinding(frame, task);
             },
             else => {
@@ -7130,20 +7336,21 @@ const Cloner = struct {
         });
     }
 
-    /// Rewrite `let bind = <match/if> in rest` so every arm transfers its
-    /// result to shared continuation code through a join point, without
-    /// cloning that continuation into the arms and without losing the arms'
-    /// statically known value structure:
+    /// Rewrite `let bind = <branch-built value> in rest` so every leaf of the
+    /// value transfers its result to shared continuation code through a join
+    /// point, without cloning that continuation into the leaves and without
+    /// losing the leaves' statically known value structure (design.md
+    /// "SpecConstr And Loop Scalarization"):
     ///
-    /// - Each arm's result value must be a known structure (constructor,
-    ///   record, tuple, callable). An opaque arm result gains nothing from
+    /// - Each leaf's result value must be a known structure (constructor,
+    ///   record, tuple, callable). An opaque leaf result gains nothing from
     ///   the rewrite and would only push the continuation behind a join—
     ///   defeating downstream tail-call and loop-shape recognition—so the
     ///   rewrite declines and the let lowers as an ordinary binding, exactly
     ///   as arm sinking declined for the same reason.
     /// - When the continuation immediately matches on the bound value, each
-    ///   continuation branch becomes its own join point and the arms clone
-    ///   only the small dispatching match, which folds against an arm's
+    ///   continuation branch becomes its own join point and the leaves clone
+    ///   only the small dispatching match, which folds against a leaf's
     ///   known constructor into a direct jump. Only the dispatch is ever
     ///   copied; continuation code is stored once.
     /// - A join's parameters are the decomposed leaves of the values its
@@ -7151,185 +7358,174 @@ const Cloner = struct {
     ///   skeleton. The join body re-binds the structured value over the
     ///   parameter locals, so specialization inside the shared continuation
     ///   (loop-state scalarization, worker selection) still sees the shape.
+    /// - The return sites of every open result in the value are redirected
+    ///   to the same joins once the walk over the leaves has succeeded. A
+    ///   site whose value selects a continuation branch statically jumps
+    ///   straight to that branch's join; the others share one join whose
+    ///   body is the dispatching match.
     const LetOfCaseTask = struct {
         let_: LetParts,
         value_expr: Ast.ExprId,
-        recorded: ?[]const Value = null,
+        /// The open results registered at and past this index lie in the
+        /// value.
+        open_mark: usize,
         rest_ty: Type.TypeId = undefined,
         probe: Ast.LocalId = undefined,
         dispatch: Ast.ExprId = undefined,
+        /// The plan's joins, with room behind them for the dispatch join.
+        join_storage: []LetCaseJoin = &.{},
         joins: []LetCaseJoin = &.{},
+        build: *LetCaseBuild = undefined,
         frame_index: usize = 0,
-        match_branches: []const Ast.Branch = &.{},
-        match_rewritten: []Ast.Branch = &.{},
-        if_branches: []const Ast.IfBranch = &.{},
-        if_rewritten: []Ast.IfBranch = &.{},
         change_start: usize = 0,
-        result: Ast.ExprData = undefined,
+        result: Ast.ExprId = undefined,
+        open_index: usize = 0,
+        site_index: usize = 0,
     };
 
     fn stepLetOfCase(self: *Cloner, frame: *CloneFrame, task: *LetOfCaseTask, input: ?CloneResult) Common.LowerError!CloneStep {
-        const value_data = self.pass.program.getExpr(task.value_expr).data;
+        const arena = self.arena.allocator();
         switch (frame.cursor) {
             0 => {
-                if (value_data != .match_ and value_data != .if_) return .{ .ret = .{ .maybe_data = null } };
-
-                // The arms are read through the values recorded when the case was
-                // emitted. The only emitted cases without recorded values are join
-                // dispatches, whose arms transfer control and produce no value to
-                // bind. A source case reused unchanged by this clone is re-read as
-                // source.
-                task.recorded = self.arm_values.get(task.value_expr);
-                if (task.recorded == null and @backingInt(task.value_expr) >= self.output_start) return .{ .ret = .{ .maybe_data = null } };
-
-                const arm_count: usize = if (value_data == .match_)
-                    self.pass.program.branchSpan(value_data.match_.branches).len
-                else
-                    self.pass.program.ifBranchSpan(value_data.if_.branches).len + 1;
-                if (self.let_case_shape_growth.admit(arm_count) != .admitted) {
-                    return .{ .tail = .{ .let_of_case_shared = .{ .let_ = task.let_, .value_expr = task.value_expr } } };
+                const value = self.pass.program.getExpr(task.value_expr);
+                if (value.data == .match_ or value.data == .if_) {
+                    // The arms are read through the values recorded when the case
+                    // was emitted. The only emitted cases without recorded values
+                    // are join dispatches, whose arms transfer control and produce
+                    // no value to bind. A source case reused unchanged by this
+                    // clone is re-read as source.
+                    if (self.arm_values.get(task.value_expr) == null and @backingInt(task.value_expr) >= self.output_start) {
+                        return .{ .ret = .{ .maybe_expr = null } };
+                    }
+                    const arm_count: usize = if (value.data == .match_)
+                        self.pass.program.branchSpan(value.data.match_.branches).len
+                    else
+                        self.pass.program.ifBranchSpan(value.data.if_.branches).len + 1;
+                    if (self.let_case_shape_growth.admit(arm_count) != .admitted) {
+                        // The shared join binds each arm's value whole, which an
+                        // arm holding a return site cannot supply.
+                        if (self.open_results.items.len != task.open_mark) return .{ .ret = .{ .maybe_expr = null } };
+                        return .{ .tail = .{ .let_of_case_shared = .{ .let_ = task.let_, .value_expr = task.value_expr } } };
+                    }
                 }
-
-                const arena = self.arena.allocator();
-                const value_ty = self.pass.program.getExpr(task.value_expr).ty;
                 task.rest_ty = self.pass.program.getExpr(task.let_.rest).ty;
 
-                // The probe stands for "this arm's result value" while an arm clones
-                // the dispatch: each arm substitutes it with its own known value. The
+                // The probe stands for "this leaf's result value" while a leaf clones
+                // the dispatch: each leaf substitutes it with its own known value. The
                 // dispatch is a template this clone builds to clone repeatedly, so its
                 // expressions are registered as clone sources.
                 const template_start = self.pass.program.exprCount();
-                task.probe = try self.pass.program.addLocal(self.pass.symbols.fresh(), value_ty);
-                const probe_ref = try self.addExpr(.{ .ty = value_ty, .data = .{ .local = task.probe } });
+                task.probe = try self.pass.program.addLocal(self.pass.symbols.fresh(), value.ty);
+                const probe_ref = try self.addExpr(.{ .ty = value.ty, .data = .{ .local = task.probe } });
 
-                task.joins = try self.letCaseJoinPlan(task.let_, arena);
+                const planned = try self.letCaseJoinPlan(task.let_, arena);
+                task.join_storage = try arena.alloc(LetCaseJoin, planned.len + 1);
+                @memcpy(task.join_storage[0..planned.len], planned);
+                task.joins = task.join_storage[0..planned.len];
                 task.dispatch = try self.letCaseDispatchExpr(task.let_, task.joins, probe_ref, task.rest_ty);
                 try self.registerCloneTemplate(template_start);
 
-                const build = try arena.create(LetCaseBuild);
-                build.* = .{ .joins = task.joins };
+                task.build = try arena.create(LetCaseBuild);
+                task.build.* = .{ .joins = task.joins };
                 task.frame_index = self.let_case_builds.items.len;
-                try self.let_case_builds.append(self.pass.allocator, build);
+                try self.let_case_builds.append(self.pass.allocator, task.build);
 
-                switch (value_data) {
-                    .match_ => |match| {
-                        task.match_branches = try walkRows(self.pass.program, arena, Ast.Branch, match.branches);
-                        task.match_rewritten = try arena.alloc(Ast.Branch, task.match_branches.len);
-                    },
-                    .if_ => |if_| {
-                        task.if_branches = try walkRows(self.pass.program, arena, Ast.IfBranch, if_.branches);
-                        task.if_rewritten = try arena.alloc(Ast.IfBranch, task.if_branches.len);
-                    },
-                    .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => unreachable, // cursor 0 returned unless the value is a match or if
-                }
                 frame.cursor = 1;
+                return .{ .call = .{ .let_case_arm_body = .{
+                    .build = task.build,
+                    .probe = task.probe,
+                    .dispatch = task.dispatch,
+                    .branch_body = task.value_expr,
+                    .recorded_value = if (@backingInt(task.value_expr) >= self.output_start) .{ .expr = task.value_expr } else null,
+                    .case_admitted = true,
+                } } };
             },
-            // A rewritten arm.
+            // The value's control skeleton, rebuilt over the dispatch.
             1 => {
-                const body = input.?.get(.maybe_expr) orelse {
-                    if (value_data == .match_) self.subst.restore(task.change_start);
-                    self.let_case_builds.shrinkRetainingCapacity(task.frame_index);
-                    return .{ .ret = .{ .maybe_data = null } };
-                };
-                switch (value_data) {
-                    .match_ => {
-                        self.subst.restore(task.change_start);
-                        const branch = task.match_branches[frame.index];
-                        task.match_rewritten[frame.index] = .{
-                            .pat = branch.pat,
-                            .bindings = branch.bindings,
-                            .guard = branch.guard,
-                            .body = body,
-                        };
-                    },
-                    .if_ => {
-                        if (frame.index < task.if_branches.len) {
-                            task.if_rewritten[frame.index] = .{
-                                .cond = task.if_branches[frame.index].cond,
-                                .body = body,
-                            };
-                        } else {
-                            task.result = .{ .if_ = .{
-                                .branches = try self.pass.program.addIfBranchSpan(task.if_rewritten),
-                                .final_else = body,
-                            } };
-                        }
-                    },
-                    .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => unreachable, // cursor 0 returned unless the value is a match or if
+                task.result = input.?.get(.maybe_expr) orelse return self.declineLetOfCase(task);
+                const has_opens = self.open_results.items.len != task.open_mark;
+                // Different outer constructors cannot expose shared leaves to one
+                // continuation. Return sites need their join either way.
+                if (!has_opens and
+                    task.joins.len == 1 and
+                    task.joins[0].binding == .pattern and
+                    task.joins[0].sites.items.len > 1)
+                {
+                    const sites = task.joins[0].sites.items;
+                    const outer_values = try self.pass.allocator.alloc(Value, sites.len);
+                    defer self.pass.allocator.free(outer_values);
+                    for (sites, outer_values) |site, *value| {
+                        if (site.values.len != 1) Common.invariant("let-of-case pattern join site did not supply one value");
+                        value.* = site.values[0];
+                    }
+                    if (!self.valuesShareOuterSkeleton(outer_values)) return self.declineLetOfCase(task);
                 }
-                frame.index += 1;
+                // The walk has succeeded, so nothing below can decline: the
+                // rewrite owns the value's open results from here on.
+                task.build.opens = try arena.dupe(OpenResult, self.open_results.items[task.open_mark..]);
+                self.open_results.shrinkRetainingCapacity(task.open_mark);
+                for (task.build.site_moves.items) |move| self.moveReturnSite(move.from, move.to);
+                frame.cursor = 2;
+            },
+            // A return site's dispatch, cloned against the site's value.
+            2 => {
+                self.subst.restore(task.change_start);
+                self.return_site_build = null;
+                const site = task.build.opens[task.open_index].sites[task.site_index];
+                try self.patchReturnSite(task.build, site, input.?.get(.expr));
+                task.site_index += 1;
             },
             // A finalized join.
             else => {
                 if (input.?.get(.pieces)) |pieces| {
                     const join = &task.joins[frame.index];
-                    const remainder = try self.addExpr(.{ .ty = task.rest_ty, .data = task.result });
-                    task.result = .{ .join_point = .{
+                    const joined = try self.addExpr(.{ .ty = task.rest_ty, .data = .{ .join_point = .{
                         .id = join.id,
                         .params = pieces.params,
                         .body = pieces.body,
-                        .remainder = remainder,
-                    } };
+                        .remainder = task.result,
+                    } } });
+                    try self.recordJoinValues(joined, pieces.value, task.result);
+                    task.result = joined;
                 }
                 return try self.nextLetCaseJoin(frame, task);
             },
         }
-        switch (value_data) {
-            .match_ => |match| {
-                if (frame.index < task.match_branches.len) {
-                    const branch = task.match_branches[frame.index];
-                    task.change_start = self.subst.watermark();
-                    const recorded_value: ?Value = if (task.recorded) |values| values[frame.index] else null;
-                    if (recorded_value == null) {
-                        try self.shadowPatLocals(branch.pat);
-                        try self.shadowStmtSpanLocals(branch.bindings);
-                    }
-                    return .{ .call = .{ .let_case_arm_body = .{ .probe = task.probe, .dispatch = task.dispatch, .branch_body = branch.body, .recorded_value = recorded_value } } };
+
+        // Redirect the return sites of every open result in the value.
+        while (task.open_index < task.build.opens.len) {
+            const open = task.build.opens[task.open_index];
+            while (task.site_index < open.sites.len) {
+                const site = open.sites[task.site_index];
+                if (site.values.len != 1) Common.invariant("a return site did not supply one value");
+                const direct: ?*LetCaseJoin = if (task.joins.len != 0 and task.joins[0].binding == .pattern)
+                    &task.joins[0]
+                else if (try self.returnSiteFolds(task, site.values[0]))
+                    null
+                else
+                    try self.letCaseDispatchJoin(task);
+                if (direct) |join| {
+                    try join.sites.append(arena, .{
+                        .expr = site.expr,
+                        .bindings = site.bindings,
+                        .values = site.values,
+                        .tail = false,
+                    });
+                    task.site_index += 1;
+                    continue;
                 }
-                task.result = .{ .match_ = .{
-                    .scrutinee = match.scrutinee,
-                    .branches = try self.pass.program.addBranchSpan(task.match_rewritten),
-                    .comptime_site = match.comptime_site,
-                } };
-            },
-            .if_ => |if_| {
-                if (frame.index < task.if_branches.len) {
-                    return .{ .call = .{ .let_case_arm_body = .{
-                        .probe = task.probe,
-                        .dispatch = task.dispatch,
-                        .branch_body = task.if_branches[frame.index].body,
-                        .recorded_value = if (task.recorded) |values| values[frame.index] else null,
-                    } } };
-                }
-                if (frame.index == task.if_branches.len) {
-                    return .{ .call = .{ .let_case_arm_body = .{
-                        .probe = task.probe,
-                        .dispatch = task.dispatch,
-                        .branch_body = if_.final_else,
-                        .recorded_value = if (task.recorded) |values| values[task.if_branches.len] else null,
-                    } } };
-                }
-            },
-            .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => unreachable, // cursor 0 returned unless the value is a match or if
+                task.change_start = self.subst.watermark();
+                try self.subst.put(self.pass.program, task.probe, site.values[0]);
+                self.return_site_build = task.build;
+                return .{ .call = .{ .expr = task.dispatch } };
+            }
+            task.open_index += 1;
+            task.site_index = 0;
         }
 
-        // Different outer constructors cannot expose shared leaves to one continuation.
-        if (task.joins.len == 1 and task.joins[0].binding == .pattern and task.joins[0].sites.items.len > 1) {
-            const sites = task.joins[0].sites.items;
-            const outer_values = try self.pass.allocator.alloc(Value, sites.len);
-            defer self.pass.allocator.free(outer_values);
-            for (sites, outer_values) |site, *value| {
-                if (site.values.len != 1) Common.invariant("let-of-case pattern join site did not supply one value");
-                value.* = site.values[0];
-            }
-            if (!self.valuesShareOuterSkeleton(outer_values)) {
-                self.let_case_builds.shrinkRetainingCapacity(task.frame_index);
-                return .{ .ret = .{ .maybe_data = null } };
-            }
-        }
-
-        // Wrap the rewritten case in its live join points, innermost last so
-        // every jump site in the case sits inside each join's remainder.
+        // Wrap the rewritten value in its live join points, innermost last so
+        // every jump site in the value sits inside each join's remainder.
+        frame.cursor = 3;
         frame.index = task.joins.len;
         return try self.nextLetCaseJoin(frame, task);
     }
@@ -7339,11 +7535,78 @@ const Cloner = struct {
             frame.index -= 1;
             const join = &task.joins[frame.index];
             if (join.sites.items.len == 0) continue;
-            frame.cursor = 2;
             return .{ .call = .{ .finalize_let_case_join = .{ .join = join, .rest_ty = task.rest_ty } } };
         }
         self.let_case_builds.shrinkRetainingCapacity(task.frame_index);
-        return .{ .ret = .{ .maybe_data = task.result } };
+        return .{ .ret = .{ .maybe_expr = task.result } };
+    }
+
+    /// Decline a let-of-case rewrite whose walk failed. The walk changed
+    /// nothing in the value it read.
+    fn declineLetOfCase(self: *Cloner, task: *LetOfCaseTask) CloneStep {
+        self.let_case_builds.shrinkRetainingCapacity(task.frame_index);
+        return .{ .ret = .{ .maybe_expr = null } };
+    }
+
+    /// Remember the two leaves of a join a rewrite emitted: the value of its
+    /// body, and its remainder.
+    fn recordJoinValues(self: *Cloner, joined: Ast.ExprId, body: Value, remainder: Ast.ExprId) Allocator.Error!void {
+        const values = try self.arena.allocator().alloc(Value, 2);
+        values[0] = body;
+        values[1] = .{ .expr = remainder };
+        try self.recordArmValues(joined, values);
+    }
+
+    /// Whether cloning the dispatching match against a return site's value
+    /// yields a direct jump: the value selects one of its branches.
+    fn returnSiteFolds(self: *Cloner, task: *const LetOfCaseTask, value: Value) Common.LowerError!bool {
+        const dispatch = self.pass.program.getExpr(task.dispatch).data.match_;
+        return (try self.selectedBranch(dispatch.branches, value)) != null;
+    }
+
+    /// The join every return site whose value selects no continuation branch
+    /// statically jumps to: its body is the dispatching match over its one
+    /// parameter, so the match is stored once however many such sites there
+    /// are. Declared innermost, inside the joins its body jumps to.
+    fn letCaseDispatchJoin(self: *Cloner, task: *LetOfCaseTask) Common.LowerError!*LetCaseJoin {
+        const planned = task.join_storage.len - 1;
+        const join = &task.join_storage[planned];
+        if (task.joins.len == planned) {
+            const value_ty = self.pass.program.getExpr(task.value_expr).ty;
+            const template_start = self.pass.program.exprCount();
+            const param = try self.pass.program.addLocal(self.pass.symbols.fresh(), value_ty);
+            const param_ref = try self.addExpr(.{ .ty = value_ty, .data = .{ .local = param } });
+            const body = try self.letCaseDispatchExpr(task.let_, task.join_storage[0..planned], param_ref, task.rest_ty);
+            try self.registerCloneTemplate(template_start);
+            const locals = try self.arena.allocator().alloc(Ast.LocalId, 1);
+            locals[0] = param;
+            join.* = .{
+                .id = self.pass.freshJoinPoint(),
+                .binding = .{ .locals = locals },
+                .body = body,
+                .sites = .empty,
+            };
+            task.joins = task.join_storage;
+            task.build.joins = task.joins;
+        }
+        return join;
+    }
+
+    /// Put the dispatch cloned for a return site at the site, in place.
+    fn patchReturnSite(self: *Cloner, build: *LetCaseBuild, site: LetCaseJumpSite, dispatch: Ast.ExprId) Common.LowerError!void {
+        if (site.bindings.isEmpty()) {
+            // A bare jump is itself the jump site of the join it names, and
+            // that join patches its sites in place: the site moves here.
+            for (build.joins) |*join| {
+                if (join.sites.items.len == 0) continue;
+                const last = &join.sites.items[join.sites.items.len - 1];
+                if (last.expr == dispatch) last.expr = site.expr;
+            }
+            try self.pass.program.setExprData(site.expr, self.pass.program.getExpr(dispatch).data);
+            return;
+        }
+        const wrapped = try self.wrapBindings(site.bindings, dispatch);
+        try self.pass.program.setExprData(site.expr, self.pass.program.getExpr(wrapped).data);
     }
 
     /// The budget-exhausted shape: one join point whose single parameter is
@@ -7459,18 +7722,23 @@ const Cloner = struct {
         } };
     }
 
-    /// Clone the dispatch into one arm of the let's case. `recorded_value` is
-    /// the arm's result value recorded when the arm was emitted; the emitted
-    /// arm keeps its statements as they stand and only its tail changes, so
-    /// no emitted expression is ever re-derived. Only a source arm reused
-    /// unchanged by this clone has no recorded value, and re-reading it is
-    /// reading source. Returns null when the arm's value is opaque,
-    /// declining the whole rewrite.
+    /// Clone the dispatch into one leaf of the let's value, or rebuild the
+    /// control the value is built from around its leaves. `recorded_value` is
+    /// the value recorded for `branch_body` when it was emitted; an emitted
+    /// expression keeps its statements as they stand and only its tail
+    /// changes, so no emitted expression is ever re-derived. Only a source
+    /// arm reused unchanged by this clone has no recorded value, and
+    /// re-reading it is reading source. Returns null when a leaf's value is
+    /// opaque, declining the whole rewrite.
     const LetCaseArmBodyTask = struct {
+        build: *LetCaseBuild,
         probe: Ast.LocalId,
         dispatch: Ast.ExprId,
         branch_body: Ast.ExprId,
         recorded_value: ?Value,
+        /// Whether the shape growth budget already admitted `branch_body`'s
+        /// arms, when it is a case.
+        case_admitted: bool = false,
         statements: ?Ast.Span(Ast.StmtId) = null,
         change_start: usize = 0,
         arm: ClonedValue = undefined,
@@ -7485,20 +7753,46 @@ const Cloner = struct {
                 0 => {
                     const structure = self.emittedArmStructure(task.branch_body, recorded);
                     task.statements = if (branch_expr.data == .block) branch_expr.data.block.statements else null;
-                    const tail_expr = if (branch_expr.data == .block) branch_expr.data.block.final_expr else task.branch_body;
-                    if (structure == .expr) {
-                        frame.cursor = 1;
-                        if (self.letCaseNestedCase(tail_expr)) |nested| return .{ .call = .{ .let_case_nested_case = .{
-                            .probe = task.probe,
-                            .dispatch = task.dispatch,
-                            .case_expr = nested,
-                        } } };
-                        return .{ .call = .{ .divergent_tail = .{ .expr = tail_expr, .ty = dispatch_ty, .origin = .emitted } } };
+                    if (structure != .expr) {
+                        // A known value's strict parts are the statements of the
+                        // flat block it ends, which stay as they stand.
+                        task.change_start = self.subst.watermark();
+                        try self.subst.put(self.pass.program, task.probe, structure);
+                        frame.cursor = 2;
+                        return .{ .call = .{ .expr = task.dispatch } };
                     }
-                    task.change_start = self.subst.watermark();
-                    try self.subst.put(self.pass.program, task.probe, structure);
-                    frame.cursor = 2;
-                    return .{ .call = .{ .expr = task.dispatch } };
+                    switch (branch_expr.data) {
+                        .block => |block| {
+                            frame.cursor = 1;
+                            return .{ .call = .{ .let_case_arm_body = .{
+                                .build = task.build,
+                                .probe = task.probe,
+                                .dispatch = task.dispatch,
+                                .branch_body = block.final_expr,
+                                .recorded_value = .{ .expr = block.final_expr },
+                            } } };
+                        },
+                        .match_, .if_ => {
+                            if (self.arm_values.get(task.branch_body) == null) return .{ .ret = .{ .maybe_expr = null } };
+                            return .{ .tail = .{ .let_case_nested_case = .{
+                                .build = task.build,
+                                .probe = task.probe,
+                                .dispatch = task.dispatch,
+                                .case_expr = task.branch_body,
+                                .admitted = task.case_admitted,
+                            } } };
+                        },
+                        .join_point => {
+                            if (self.arm_values.get(task.branch_body) == null) return .{ .ret = .{ .maybe_expr = null } };
+                            return .{ .tail = .{ .let_case_join_tail = .{
+                                .build = task.build,
+                                .probe = task.probe,
+                                .dispatch = task.dispatch,
+                                .join_expr = task.branch_body,
+                            } } };
+                        },
+                        .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .loop_, .break_, .continue_, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => return .{ .ret = .{ .maybe_expr = try self.emittedDivergentTail(task.build, task.branch_body, dispatch_ty) } },
+                    }
                 },
                 else => {
                     const final = if (frame.cursor == 1)
@@ -7524,10 +7818,10 @@ const Cloner = struct {
                     // divergent: decline without re-deriving, so the nested
                     // rewrites inside it do not rerun just to be thrown away. A
                     // branch-built tail gives each of its own arms the dispatch.
-                    const nested: ?Ast.ExprId = switch (self.pass.program.getExpr(block.final_expr).data) {
+                    const nested: bool = switch (self.pass.program.getExpr(block.final_expr).data) {
                         .loop_ => return .{ .ret = .{ .maybe_expr = null } },
-                        .match_, .if_ => self.letCaseNestedCase(block.final_expr) orelse return .{ .ret = .{ .maybe_expr = null } },
-                        .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => null,
+                        .match_, .if_ => true,
+                        .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payloadinitialized_payload, .try_sequence, .try_record_sequence, .block, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => false,
                     };
 
                     task.change_start = self.subst.watermark();
@@ -7535,12 +7829,13 @@ const Cloner = struct {
                     for (0..GuardedList.borrowLen(source)) |index| {
                         try task.emitted_statements.append(self.pass.allocator, GuardedList.at(source, index));
                     }
-                    if (nested) |case_expr| {
+                    if (nested) {
                         frame.cursor = 4;
                         return .{ .call = .{ .let_case_nested_case = .{
+                            .build = task.build,
                             .probe = task.probe,
                             .dispatch = task.dispatch,
-                            .case_expr = case_expr,
+                            .case_expr = block.final_expr,
                         } } };
                     }
                     frame.cursor = 1;
@@ -7549,27 +7844,23 @@ const Cloner = struct {
                 1 => {
                     task.arm = input.?.get(.cloned);
                     if (task.arm.value == .expr) {
-                        frame.cursor = 2;
-                        return .{ .call = .{ .divergent_tail = .{ .expr = block.final_expr, .ty = dispatch_ty, .origin = .source } } };
+                        self.subst.restore(task.change_start);
+                        const divergent = try self.emittedDivergentTail(task.build, task.arm.value.expr, dispatch_ty) orelse {
+                            task.emitted_statements.deinit(self.pass.allocator);
+                            return .{ .ret = .{ .maybe_expr = null } };
+                        };
+                        try self.appendBindingStmts(task.arm.bindings, &task.emitted_statements);
+                        const emitted = try self.addExpr(.{ .ty = dispatch_ty, .data = .{ .block = .{
+                            .statements = try self.pass.program.addStmtSpan(task.emitted_statements.items),
+                            .final_expr = divergent,
+                        } } });
+                        task.emitted_statements.deinit(self.pass.allocator);
+                        return .{ .ret = .{ .maybe_expr = emitted } };
                     }
                     try self.subst.put(self.pass.program, task.probe, task.arm.value);
                     try self.appendBindingStmts(task.arm.bindings, &task.emitted_statements);
                     frame.cursor = 3;
                     return .{ .call = .{ .expr = task.dispatch } };
-                },
-                2 => {
-                    self.subst.restore(task.change_start);
-                    const divergent = input.?.get(.maybe_expr) orelse {
-                        task.emitted_statements.deinit(self.pass.allocator);
-                        return .{ .ret = .{ .maybe_expr = null } };
-                    };
-                    try self.appendBindingStmts(task.arm.bindings, &task.emitted_statements);
-                    const emitted = try self.addExpr(.{ .ty = dispatch_ty, .data = .{ .block = .{
-                        .statements = try self.pass.program.addStmtSpan(task.emitted_statements.items),
-                        .final_expr = divergent,
-                    } } });
-                    task.emitted_statements.deinit(self.pass.allocator);
-                    return .{ .ret = .{ .maybe_expr = emitted } };
                 },
                 // The block's nested case, with every arm rewritten.
                 4 => {
@@ -7596,14 +7887,13 @@ const Cloner = struct {
                 },
             },
             .loop_ => return .{ .ret = .{ .maybe_expr = null } },
-            .match_, .if_ => {
-                const case_expr = self.letCaseNestedCase(task.branch_body) orelse return .{ .ret = .{ .maybe_expr = null } };
-                return .{ .tail = .{ .let_case_nested_case = .{
-                    .probe = task.probe,
-                    .dispatch = task.dispatch,
-                    .case_expr = case_expr,
-                } } };
-            },
+            .match_, .if_ => return .{ .tail = .{ .let_case_nested_case = .{
+                .build = task.build,
+                .probe = task.probe,
+                .dispatch = task.dispatch,
+                .case_expr = task.branch_body,
+                .admitted = task.case_admitted,
+            } } },
             .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => switch (frame.cursor) {
                 0 => {
                     frame.cursor = 1;
@@ -7613,17 +7903,13 @@ const Cloner = struct {
                     task.arm = input.?.get(.cloned);
                     task.change_start = self.subst.watermark();
                     if (task.arm.value == .expr) {
-                        frame.cursor = 2;
-                        return .{ .call = .{ .divergent_tail = .{ .expr = task.branch_body, .ty = dispatch_ty, .origin = .source } } };
+                        const divergent = try self.emittedDivergentTail(task.build, task.arm.value.expr, dispatch_ty) orelse
+                            return .{ .ret = .{ .maybe_expr = null } };
+                        return .{ .ret = .{ .maybe_expr = try self.wrapBindings(task.arm.bindings, divergent) } };
                     }
                     try self.subst.put(self.pass.program, task.probe, task.arm.value);
                     frame.cursor = 3;
                     return .{ .call = .{ .expr = task.dispatch } };
-                },
-                2 => {
-                    self.subst.restore(task.change_start);
-                    const divergent = input.?.get(.maybe_expr) orelse return .{ .ret = .{ .maybe_expr = null } };
-                    return .{ .ret = .{ .maybe_expr = try self.wrapBindings(task.arm.bindings, divergent) } };
                 },
                 else => {
                     const rest = try self.wrapBindings(task.arm.bindings, input.?.get(.expr));
@@ -7634,27 +7920,20 @@ const Cloner = struct {
         }
     }
 
-    /// An arm's tail that is itself a `match` or `if` whose arms can be read:
-    /// one this clone emitted with recorded arm values, or a source case
-    /// reused unchanged. Null for any other expression, and for an emitted
-    /// case with no recorded values, whose arms transfer control.
-    fn letCaseNestedCase(self: *const Cloner, expr: Ast.ExprId) ?Ast.ExprId {
-        const data = self.pass.program.getExpr(expr).data;
-        if (data != .match_ and data != .if_) return null;
-        if (self.arm_values.get(expr) == null and @backingInt(expr) >= self.output_start) return null;
-        return expr;
-    }
-
-    /// Clone the dispatch into every arm of a case that is an outer arm's
-    /// tail, so each of its arms jumps to the let's joins with its own
+    /// Clone the dispatch into every arm of a case the let's value is built
+    /// from, so each of its arms jumps to the let's joins with its own
     /// value. The case keeps its scrutinee and arm statements; only each
-    /// arm's tail changes. Returns null when any arm's value is opaque,
-    /// declining the whole rewrite, or when the arms exceed the shape
-    /// growth budget.
+    /// arm's tail changes. The arms are read through the values recorded
+    /// when the case was emitted; a source case reused unchanged by this
+    /// clone has none and is re-read as source. Returns null when any arm's
+    /// value is opaque, declining the whole rewrite, or when the arms exceed
+    /// the shape growth budget.
     const LetCaseNestedCaseTask = struct {
+        build: *LetCaseBuild,
         probe: Ast.LocalId,
         dispatch: Ast.ExprId,
         case_expr: Ast.ExprId,
+        admitted: bool = false,
         recorded: ?[]const Value = null,
         match_branches: []const Ast.Branch = &.{},
         match_rewritten: []Ast.Branch = &.{},
@@ -7663,25 +7942,36 @@ const Cloner = struct {
         change_start: usize = 0,
     };
 
+    /// Remember that each arm of a case a rewrite rebuilt is read through
+    /// its own expression.
+    fn recordRebuiltArms(self: *Cloner, case_expr: Ast.ExprId, bodies: []const Ast.ExprId) Allocator.Error!void {
+        const values = try self.arena.allocator().alloc(Value, bodies.len);
+        for (values, bodies) |*value, body| value.* = .{ .expr = body };
+        try self.recordArmValues(case_expr, values);
+    }
+
     fn stepLetCaseNestedCase(self: *Cloner, frame: *CloneFrame, task: *LetCaseNestedCaseTask, input: ?CloneResult) Common.LowerError!CloneStep {
         const case_data = self.pass.program.getExpr(task.case_expr).data;
         const arena = self.arena.allocator();
+        const dispatch_ty = self.pass.program.getExpr(task.dispatch).ty;
         switch (frame.cursor) {
             0 => {
                 task.recorded = self.arm_values.get(task.case_expr);
-                switch (case_data) {
-                    .match_ => |match| {
+                if (task.recorded == null and @backingInt(task.case_expr) >= self.output_start) return .{ .ret = .{ .maybe_expr = null } };
+                const arm_count = switch (case_data) {
+                    .match_ => |match| arms: {
                         task.match_branches = try walkRows(self.pass.program, arena, Ast.Branch, match.branches);
                         task.match_rewritten = try arena.alloc(Ast.Branch, task.match_branches.len);
-                        if (self.let_case_shape_growth.admit(task.match_branches.len) != .admitted) return .{ .ret = .{ .maybe_expr = null } };
+                        break :arms task.match_branches.len;
                     },
-                    .if_ => |if_| {
+                    .if_ => |if_| arms: {
                         task.if_branches = try walkRows(self.pass.program, arena, Ast.IfBranch, if_.branches);
                         task.if_rewritten = try arena.alloc(Ast.IfBranch, task.if_branches.len);
-                        if (self.let_case_shape_growth.admit(task.if_branches.len + 1) != .admitted) return .{ .ret = .{ .maybe_expr = null } };
+                        break :arms task.if_branches.len + 1;
                     },
-                    .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => unreachable, // letCaseNestedCase admits only a match or if
-                }
+                    .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => unreachable, // a nested case is a match or if
+                };
+                if (!task.admitted and self.let_case_shape_growth.admit(arm_count) != .admitted) return .{ .ret = .{ .maybe_expr = null } };
                 frame.cursor = 1;
             },
             // A rewritten arm.
@@ -7707,13 +7997,17 @@ const Cloner = struct {
                             .body = body,
                         };
                     } else {
-                        const dispatch_ty = self.pass.program.getExpr(task.dispatch).ty;
-                        return .{ .ret = .{ .maybe_expr = try self.addExpr(.{ .ty = dispatch_ty, .data = .{ .if_ = .{
+                        const rebuilt = try self.addExpr(.{ .ty = dispatch_ty, .data = .{ .if_ = .{
                             .branches = try self.pass.program.addIfBranchSpan(task.if_rewritten),
                             .final_else = body,
-                        } } }) } };
+                        } } });
+                        const bodies = try arena.alloc(Ast.ExprId, task.if_rewritten.len + 1);
+                        for (task.if_rewritten, 0..) |branch, index| bodies[index] = branch.body;
+                        bodies[task.if_rewritten.len] = body;
+                        try self.recordRebuiltArms(rebuilt, bodies);
+                        return .{ .ret = .{ .maybe_expr = rebuilt } };
                     },
-                    .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => unreachable, // letCaseNestedCase admits only a match or if
+                    .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => unreachable, // a nested case is a match or if
                 }
                 frame.index += 1;
             },
@@ -7728,59 +8022,259 @@ const Cloner = struct {
                         try self.shadowPatLocals(branch.pat);
                         try self.shadowStmtSpanLocals(branch.bindings);
                     }
-                    return .{ .call = .{ .let_case_arm_body = .{ .probe = task.probe, .dispatch = task.dispatch, .branch_body = branch.body, .recorded_value = recorded_value } } };
+                    return .{ .call = .{ .let_case_arm_body = .{ .build = task.build, .probe = task.probe, .dispatch = task.dispatch, .branch_body = branch.body, .recorded_value = recorded_value } } };
                 }
-                const dispatch_ty = self.pass.program.getExpr(task.dispatch).ty;
-                return .{ .ret = .{ .maybe_expr = try self.addExpr(.{ .ty = dispatch_ty, .data = .{ .match_ = .{
+                const rebuilt = try self.addExpr(.{ .ty = dispatch_ty, .data = .{ .match_ = .{
                     .scrutinee = match.scrutinee,
                     .branches = try self.pass.program.addBranchSpan(task.match_rewritten),
                     .comptime_site = match.comptime_site,
-                } } }) } };
+                } } });
+                const bodies = try arena.alloc(Ast.ExprId, task.match_rewritten.len);
+                for (task.match_rewritten, bodies) |branch, *body| body.* = branch.body;
+                try self.recordRebuiltArms(rebuilt, bodies);
+                return .{ .ret = .{ .maybe_expr = rebuilt } };
             },
             .if_ => |if_| {
                 const branch_body = if (frame.index < task.if_branches.len) task.if_branches[frame.index].body else if_.final_else;
                 return .{ .call = .{ .let_case_arm_body = .{
+                    .build = task.build,
                     .probe = task.probe,
                     .dispatch = task.dispatch,
                     .branch_body = branch_body,
                     .recorded_value = if (task.recorded) |values| values[frame.index] else null,
                 } } };
             },
-            .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => unreachable, // letCaseNestedCase admits only a match or if
+            .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => unreachable, // a nested case is a match or if
         }
     }
 
-    /// Where a divergent tail lives: a source tail's operands are cloned,
-    /// while an emitted tail is dead once its arm is rebuilt, so its operands
-    /// move into the retyped tail as they stand.
-    const DivergentTailOrigin = enum { source, emitted };
+    /// Carry the dispatch into a join the let's value is built from (design.md
+    /// "SpecConstr And Loop Scalarization"): the join's body produces the
+    /// value at its tail, and the remainder at the leaves that do not jump
+    /// to the join. The join keeps its id and parameters, so the jumps in
+    /// its remainder still reach it.
+    const LetCaseJoinTailTask = struct {
+        build: *LetCaseBuild,
+        probe: Ast.LocalId,
+        dispatch: Ast.ExprId,
+        join_expr: Ast.ExprId,
+        body: Ast.ExprId = undefined,
+    };
 
-    const DivergentTailTask = struct { expr: Ast.ExprId, ty: Type.TypeId, origin: DivergentTailOrigin };
-
-    /// Emit a divergent tail at `ty` when `expr` is one, otherwise null.
-    fn stepDivergentTail(self: *Cloner, frame: *CloneFrame, task: *DivergentTailTask, input: ?CloneResult) Common.LowerError!CloneStep {
-        const expr = self.pass.program.getExpr(task.expr);
-        const ty = task.ty;
-        return .{ .ret = .{ .maybe_expr = switch (expr.data) {
-            .@"unreachable" => try self.addExpr(.{ .ty = ty, .data = .@"unreachable" }),
-            .crash => |msg| try self.addExpr(.{ .ty = ty, .data = .{ .crash = msg } }),
-            .checked_error => |msg| try self.addExpr(.{ .ty = ty, .data = .{ .checked_error = msg } }),
-            .comptime_exhaustiveness_failed => |site| try self.addExpr(.{ .ty = ty, .data = .{ .comptime_exhaustiveness_failed = site } }),
-            .return_ => |ret| blk: {
-                const value = switch (task.origin) {
-                    .source => if (frame.cursor == 0) {
-                        frame.cursor = 1;
-                        return .{ .call = .{ .expr = ret.value } };
-                    } else input.?.get(.expr),
-                    .emitted => ret.value,
-                };
-                break :blk try self.addExpr(.{ .ty = ty, .data = .{ .return_ = .{
-                    .value = value,
-                    .target = ret.target,
-                } } });
+    fn stepLetCaseJoinTail(self: *Cloner, frame: *CloneFrame, task: *LetCaseJoinTailTask, input: ?CloneResult) Common.LowerError!CloneStep {
+        const join = self.pass.program.getExpr(task.join_expr).data.join_point;
+        const values = self.arm_values.get(task.join_expr) orelse
+            Common.invariant("a join the let-of-case walk entered had no recorded leaves");
+        if (values.len != 2) Common.invariant("a join did not record its body and remainder");
+        switch (frame.cursor) {
+            0 => {
+                frame.cursor = 1;
+                return .{ .call = .{ .let_case_arm_body = .{
+                    .build = task.build,
+                    .probe = task.probe,
+                    .dispatch = task.dispatch,
+                    .branch_body = join.body,
+                    .recorded_value = values[0],
+                } } };
             },
-            .local, .unit, .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .dbg, .expect_err, .expect, .literal_rejected => null,
-        } } };
+            1 => {
+                task.body = input.?.get(.maybe_expr) orelse return .{ .ret = .{ .maybe_expr = null } };
+                frame.cursor = 2;
+                return .{ .call = .{ .let_case_arm_body = .{
+                    .build = task.build,
+                    .probe = task.probe,
+                    .dispatch = task.dispatch,
+                    .branch_body = join.remainder,
+                    .recorded_value = values[1],
+                } } };
+            },
+            else => {
+                const remainder = input.?.get(.maybe_expr) orelse return .{ .ret = .{ .maybe_expr = null } };
+                const rebuilt = try self.addExpr(.{ .ty = self.pass.program.getExpr(task.dispatch).ty, .data = .{ .join_point = .{
+                    .id = join.id,
+                    .params = join.params,
+                    .retained = join.retained,
+                    .body = task.body,
+                    .remainder = remainder,
+                } } });
+                try self.recordJoinValues(rebuilt, .{ .expr = task.body }, remainder);
+                return .{ .ret = .{ .maybe_expr = rebuilt } };
+            },
+        }
+    }
+
+    /// Clone a `return` of the callee body being inlined (design.md
+    /// "SpecConstr And Loop Scalarization"): the returned value's strict
+    /// parts stay at the site, and the site becomes a jump that the consumer
+    /// of the call's result gives its target and arguments.
+    const CaptureReturnTask = struct {
+        ty: Type.TypeId,
+        ret: Ast.Return,
+        frame: *ReturnFrame,
+        chain: *BindingChain = undefined,
+    };
+
+    fn stepCaptureReturn(self: *Cloner, frame: *CloneFrame, task: *CaptureReturnTask, input: ?CloneResult) Common.LowerError!CloneStep {
+        if (frame.cursor == 0) {
+            task.chain = try self.newChain();
+            frame.cursor = 1;
+            return .{ .call = .{ .demanding = .{ .expr = task.ret.value, .bindings = task.chain } } };
+        }
+        const arena = self.arena.allocator();
+        // A return is a row-join edge from its value to the callee's result
+        // type, which is the type the call's consumer reads.
+        const values = try arena.alloc(Value, 1);
+        values[0] = try self.widenedValue(input.?.get(.value), task.ret.target);
+        const placeholder = try self.addExpr(.{ .ty = task.ty, .data = .{ .jump = .{
+            .target = task.frame.target,
+            .args = try self.pass.program.addExprSpan(&[_]Ast.ExprId{}),
+        } } });
+        try task.frame.sites.append(arena, .{
+            .expr = placeholder,
+            .bindings = task.chain.*,
+            .values = values,
+            .tail = false,
+        });
+        return retExpr(placeholder);
+    }
+
+    /// Close the open results registered at and past `mark`, which lie along
+    /// the block tails of `expr`: each becomes a join whose one parameter is
+    /// the call's result, reached by a jump from every return site. Returns
+    /// the closed expression.
+    const CloseOpenResultsTask = struct {
+        mark: usize,
+        expr: Ast.ExprId,
+        open_index: usize = 0,
+        site_index: usize = 0,
+    };
+
+    fn stepCloseOpenResults(self: *Cloner, frame: *CloneFrame, task: *CloseOpenResultsTask, input: ?CloneResult) Common.LowerError!CloneStep {
+        if (frame.cursor == 1) {
+            // A site's value, materialized as its jump's argument.
+            const open = self.open_results.items[task.mark + task.open_index];
+            const site = open.sites[task.site_index];
+            const args = [_]Ast.ExprId{input.?.get(.expr)};
+            const jump = try self.addExpr(.{ .ty = self.pass.program.getExpr(site.expr).ty, .data = .{ .jump = .{
+                .target = open.target,
+                .args = try self.pass.program.addExprSpan(&args),
+            } } });
+            const wrapped = try self.wrapBindings(site.bindings, jump);
+            try self.pass.program.setExprData(site.expr, self.pass.program.getExpr(wrapped).data);
+            task.site_index += 1;
+        }
+        frame.cursor = 1;
+        while (task.mark + task.open_index < self.open_results.items.len) {
+            const open = self.open_results.items[task.mark + task.open_index];
+            if (task.site_index < open.sites.len) {
+                const site = open.sites[task.site_index];
+                if (site.values.len != 1) Common.invariant("a return site did not supply one value");
+                return .{ .call = .{ .materialize = .{ .value = site.values[0] } } };
+            }
+            task.open_index += 1;
+            task.site_index = 0;
+        }
+        const closed = try self.closedOpenExpr(task.expr, self.open_results.items[task.mark..]);
+        self.open_results.shrinkRetainingCapacity(task.mark);
+        return retExpr(closed);
+    }
+
+    /// Wrap each of `opens`, innermost first, in its closing join. They lie
+    /// along the block tails of `top`: a frame that passes an open result up
+    /// only ever places it at the tail of a block of its own statements.
+    fn closedOpenExpr(self: *Cloner, top: Ast.ExprId, opens: []const OpenResult) Common.LowerError!Ast.ExprId {
+        var path: std.ArrayList(Ast.ExprId) = .empty;
+        defer path.deinit(self.pass.allocator);
+        var cursor = top;
+        while (cursor != opens[0].expr) {
+            const data = self.pass.program.getExpr(cursor).data;
+            if (data != .block) Common.invariant("an open result did not lie along the tail of its value");
+            try path.append(self.pass.allocator, cursor);
+            cursor = data.block.final_expr;
+        }
+        var next_open: usize = 0;
+        var result = cursor;
+        while (next_open < opens.len and opens[next_open].expr == cursor) : (next_open += 1) {
+            result = try self.closingJoin(result, opens[next_open].target);
+        }
+        var depth = path.items.len;
+        while (depth > 0) {
+            depth -= 1;
+            const block_id = path.items[depth];
+            const block = self.pass.program.getExpr(block_id);
+            result = try self.addExpr(.{ .ty = block.ty, .data = .{ .block = .{
+                .statements = block.data.block.statements,
+                .final_expr = result,
+            } } });
+            while (next_open < opens.len and opens[next_open].expr == block_id) : (next_open += 1) {
+                result = try self.closingJoin(result, opens[next_open].target);
+            }
+        }
+        if (next_open != opens.len) Common.invariant("an open result did not lie along the tail of its value");
+        return result;
+    }
+
+    fn closingJoin(self: *Cloner, remainder: Ast.ExprId, target: Ast.JoinPointId) Common.LowerError!Ast.ExprId {
+        const ty = self.pass.program.getExpr(remainder).ty;
+        const param = try self.pass.program.addLocal(self.pass.symbols.fresh(), ty);
+        const params = [_]Ast.TypedLocal{.{ .local = param, .ty = ty }};
+        return try self.addExpr(.{ .ty = ty, .data = .{ .join_point = .{
+            .id = target,
+            .params = try self.pass.program.addTypedLocalSpan(&params),
+            .body = try self.addExpr(.{ .ty = ty, .data = .{ .local = param } }),
+            .remainder = remainder,
+        } } });
+    }
+
+    /// The emitted expression a let or match hands its continuation to
+    /// (design.md "SpecConstr And Loop Scalarization"): one holding the open
+    /// results registered at and past `open_mark`, a join a rewrite emitted
+    /// with its leaves recorded, or—for a let—a `match` or `if`.
+    fn continuationTarget(self: *Cloner, value: Value, open_mark: usize, cases: enum { with_cases, joins_only }) ?Ast.ExprId {
+        if (self.open_results.items.len != open_mark) {
+            if (value != .expr) Common.invariant("an open result arrived as a structured value");
+            return value.expr;
+        }
+        const candidate = switch (value) {
+            .expr => |expr| expr,
+            .runtime_anchor => |anchor| anchor.runtime,
+            .static_data_candidate => |static_candidate| switch (static_candidate.structure.*) {
+                .expr => |runtime| runtime,
+                .runtime_anchor => |anchor| anchor.runtime,
+                .static_data_candidate, .tag, .record, .tuple, .nominal, .callable => return null,
+            },
+            .tag, .record, .tuple, .nominal, .callable => return null,
+        };
+        return switch (self.pass.program.getExpr(candidate).data) {
+            .if_, .match_ => if (cases == .with_cases) candidate else null,
+            .join_point => if (@backingInt(candidate) >= self.output_start and self.arm_values.get(candidate) != null) candidate else null,
+            .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => null,
+        };
+    }
+
+    /// Ask the frame about to be called for an open result. Exit selection
+    /// consumes planned source continuations only, so it never asks.
+    fn askForOpenResult(self: *Cloner) usize {
+        self.pending_open_ok = self.purpose != .loop_exit_selection;
+        return self.open_results.items.len;
+    }
+
+    /// `match scrutinee { branches }` read as `let p = scrutinee in match p
+    /// { branches }`, the form a let-of-case rewrite consumes. The let is a
+    /// template this clone builds from source parts to read as source.
+    fn matchAsLet(self: *Cloner, ty: Type.TypeId, match: anytype) Common.LowerError!LetParts {
+        const scrutinee_ty = self.pass.program.getExpr(match.scrutinee).ty;
+        const template_start = self.pass.program.exprCount();
+        const local = try self.pass.program.addLocal(self.pass.symbols.fresh(), scrutinee_ty);
+        const bind = try self.pass.program.addPat(.{ .ty = scrutinee_ty, .data = .{ .bind = local } });
+        const scrutinee = try self.addExpr(.{ .ty = scrutinee_ty, .data = .{ .local = local } });
+        const rest = try self.addExpr(.{ .ty = ty, .data = .{ .match_ = .{
+            .scrutinee = scrutinee,
+            .branches = match.branches,
+            .comptime_site = match.comptime_site,
+        } } });
+        try self.registerCloneTemplate(template_start);
+        return .{ .bind = bind, .value = match.scrutinee, .rest = rest, .comptime_site = null };
     }
 
     /// Record a jump into an active let-of-case join: capture the symbolic
@@ -7813,24 +8307,43 @@ const Cloner = struct {
             .target = task.join.id,
             .args = try self.pass.program.addExprSpan(&[_]Ast.ExprId{}),
         } } });
-        try task.join.sites.append(arena, .{ .expr = placeholder, .bindings = task.chain.*, .values = task.values });
+        try task.join.sites.append(arena, .{
+            .expr = placeholder,
+            .bindings = task.chain.*,
+            .values = task.values,
+            .tail = !self.jumpStandsAtReturnSite(task.join),
+        });
         return retExpr(placeholder);
+    }
+
+    /// Whether a jump to `join` is being cloned for a return site of the
+    /// rewrite that owns the join.
+    fn jumpStandsAtReturnSite(self: *const Cloner, join: *const LetCaseJoin) bool {
+        const build = self.return_site_build orelse return false;
+        for (build.joins) |*candidate| {
+            if (candidate == join) return true;
+        }
+        return false;
     }
 
     /// Clone a join's continuation body directly at its only jump site,
     /// binding the continuation's binders to the site's symbolic values so
     /// the shared code keeps every statically known shape. The placeholder
-    /// jump expression is overwritten with the cloned body.
+    /// jump expression is overwritten with the cloned body, whose strict
+    /// parts join the site's own in one flat block, so the body's value
+    /// stays readable where the site stood.
     const InlineLetCaseJoinTask = struct {
         join: *LetCaseJoin,
         site: LetCaseJumpSite,
         rest_ty: Type.TypeId,
-        /// The site's bindings, then the strict parts of its values.
+        /// The site's bindings, then the strict parts of its values, then
+        /// those of the continuation body.
         bindings: *BindingChain = undefined,
         values: []Value = &.{},
         change_start: usize = 0,
         value_expr: Ast.ExprId = undefined,
         bind: Ast.PatId = undefined,
+        body_value: Value = undefined,
     };
 
     fn stepInlineLetCaseJoin(self: *Cloner, frame: *CloneFrame, task: *InlineLetCaseJoinTask, input: ?CloneResult) Common.LowerError!CloneStep {
@@ -7861,12 +8374,12 @@ const Cloner = struct {
                         }
                         for (locals, task.values) |local, value| try self.subst.put(self.pass.program, local, value);
                         frame.cursor = 2;
-                        return .{ .call = .{ .expr = join.body } };
+                        return .{ .call = .{ .parts = .{ .expr = join.body } } };
                     },
                     .pattern => |binding| {
                         if (try self.bindPatToFlowValue(binding.pat, task.values[0])) {
                             frame.cursor = 2;
-                            return .{ .call = .{ .expr = join.body } };
+                            return .{ .call = .{ .parts = .{ .expr = join.body } } };
                         }
                         // The pattern could not consume the value's structure; keep
                         // an ordinary let of the materialized value at the site.
@@ -7877,9 +8390,12 @@ const Cloner = struct {
                 }
             },
             2 => blk: {
-                const body = input.?.get(.expr);
-                self.subst.restore(task.change_start);
-                break :blk body;
+                const parts = input.?.get(.parts);
+                task.body_value = parts.value;
+                if (parts.reused) |reused| break :blk reused;
+                task.bindings.appendChain(parts.bindings);
+                frame.cursor = 5;
+                return .{ .call = .{ .materialize = .{ .value = parts.value } } };
             },
             3 => {
                 task.value_expr = input.?.get(.expr);
@@ -7888,33 +8404,37 @@ const Cloner = struct {
                 frame.cursor = 4;
                 return .{ .call = .{ .expr = join.body } };
             },
-            else => blk: {
-                const rest = input.?.get(.expr);
-                self.subst.restore(task.change_start);
-                break :blk try self.addExpr(.{ .ty = task.rest_ty, .data = .{ .let_ = .{
+            4 => blk: {
+                const let_expr = try self.addExpr(.{ .ty = task.rest_ty, .data = .{ .let_ = .{
                     .bind = task.bind,
                     .value = task.value_expr,
-                    .rest = rest,
+                    .rest = input.?.get(.expr),
                     .comptime_site = join.binding.pattern.comptime_site,
                 } } });
+                task.body_value = .{ .expr = let_expr };
+                break :blk let_expr;
             },
+            else => input.?.get(.expr),
         };
+        self.subst.restore(task.change_start);
         const wrapped = try self.wrapBindings(task.bindings.*, body);
-        try self.pass.program.setExprData(task.site.expr, self.pass.program.getExpr(wrapped).data);
+        try self.replaceEmittedExpr(task.site.expr, wrapped, task.body_value);
         return .{ .ret = .none };
     }
 
     const LetCaseJoinPieces = struct {
         params: Ast.Span(Ast.TypedLocal),
         body: Ast.ExprId,
+        /// The value the body produces.
+        value: Value,
     };
 
     /// Decompose a join's incoming values into shared parameters, clone the
     /// join's continuation body once against the rebuilt values, and patch
-    /// every jump site with its leaf arguments. A join with exactly one jump
-    /// site stores no continuation copy either way, so its body is cloned
-    /// directly at the site—against the site's full symbolic values—and
-    /// no join point is emitted (null).
+    /// every jump site with its leaf arguments. A join whose only jump site
+    /// stands in tail position stores no continuation copy either way, so
+    /// its body is cloned directly at the site—against the site's full
+    /// symbolic values—and no join point is emitted (null).
     const FinalizeLetCaseJoinTask = struct {
         join: *LetCaseJoin,
         rest_ty: Type.TypeId,
@@ -7927,6 +8447,7 @@ const Cloner = struct {
         param_local: Ast.LocalId = undefined,
         bind: Ast.PatId = undefined,
         body: Ast.ExprId = undefined,
+        value: Value = undefined,
     };
 
     fn stepFinalizeLetCaseJoin(self: *Cloner, frame: *CloneFrame, task: *FinalizeLetCaseJoinTask, input: ?CloneResult) Common.LowerError!CloneStep {
@@ -7935,7 +8456,7 @@ const Cloner = struct {
         const sites = join.sites.items;
         switch (frame.cursor) {
             0 => {
-                if (sites.len == 1) {
+                if (sites.len == 1 and sites[0].tail) {
                     frame.cursor = 1;
                     return .{ .call = .{ .inline_let_case_join = .{ .join = join, .site = sites[0], .rest_ty = task.rest_ty } } };
                 }
@@ -7960,7 +8481,9 @@ const Cloner = struct {
             },
             // The continuation body cloned against the rebuilt values.
             3 => {
-                task.body = input.?.get(.expr);
+                const arm = input.?.get(.arm);
+                task.body = arm.body;
+                task.value = arm.value;
                 self.subst.restore(task.change_start);
                 return .{ .ret = .{ .pieces = try self.patchLetCaseJoinSites(task) } };
             },
@@ -7980,6 +8503,7 @@ const Cloner = struct {
                     .rest = rest,
                     .comptime_site = join.binding.pattern.comptime_site,
                 } } });
+                task.value = .{ .expr = task.body };
                 return .{ .ret = .{ .pieces = try self.patchLetCaseJoinSites(task) } };
             },
         }
@@ -8004,12 +8528,12 @@ const Cloner = struct {
             .locals => |locals| {
                 for (locals, task.rebuilt) |local, value| try self.subst.put(self.pass.program, local, value);
                 frame.cursor = 3;
-                return .{ .call = .{ .expr = join.body } };
+                return .{ .call = .{ .keeping = .{ .expr = join.body } } };
             },
             .pattern => |binding| {
                 if (try self.bindPatToFlowValue(binding.pat, task.rebuilt[0])) {
                     frame.cursor = 3;
-                    return .{ .call = .{ .expr = join.body } };
+                    return .{ .call = .{ .keeping = .{ .expr = join.body } } };
                 }
                 // The pattern could not consume the rebuilt structure; fall
                 // back to one opaque parameter bound by an ordinary let.
@@ -8054,6 +8578,7 @@ const Cloner = struct {
         return .{
             .params = try self.pass.program.addTypedLocalSpan(task.params.items),
             .body = task.body,
+            .value = task.value,
         };
     }
 
@@ -8531,6 +9056,8 @@ const Cloner = struct {
         terminated: bool = false,
         stmt_context: ?SourceContext = null,
         case_value: ?Value = null,
+        /// Where the open results of the binding being cloned start.
+        open_mark: usize = 0,
         value: Value = undefined,
         pattern: Ast.PatId = undefined,
     };
@@ -8582,7 +9109,7 @@ const Cloner = struct {
             BlockValueCursor.let_value => {
                 const value = input.?.get(.value);
                 const let_ = self.pass.program.getStmt(GuardedList.at(self.pass.program.stmtSpan(block.statements), frame.index)).let_;
-                if (self.caseExprFromValue(value) == null) {
+                if (self.continuationTarget(value, task.open_mark, .with_cases) == null) {
                     task.value = value;
                     frame.cursor = @backingInt(BlockValueCursor.let_bound);
                     return .{ .call = .{ .bind_let_value = .{ .pat = let_.pat, .source_value = let_.value, .value = value, .bindings = task.block_bindings } } };
@@ -8684,6 +9211,7 @@ const Cloner = struct {
         const block = task.block;
         if (frame.index >= block.statements.len) {
             frame.cursor = @backingInt(BlockValueCursor.final);
+            self.pending_open_ok = frame.open_ok;
             return .{ .call = .{ .expr_value = .{ .expr = block.final_expr, .bindings = task.block_bindings } } };
         }
         const stmt_id = GuardedList.at(self.pass.program.stmtSpan(block.statements), frame.index);
@@ -8694,6 +9222,7 @@ const Cloner = struct {
             .let_ => |let_| {
                 if (!let_.recursive and !task.terminated) {
                     frame.cursor = @backingInt(BlockValueCursor.let_value);
+                    task.open_mark = self.askForOpenResult();
                     return .{ .call = .{ .expr_value = .{ .expr = let_.value, .bindings = task.block_bindings } } };
                 }
                 if (try self.blockLetTakesContinuation(task, let_, frame.index)) {
@@ -8761,8 +9290,10 @@ const Cloner = struct {
             .comptime_site = let_.comptime_site.get(),
         };
         frame.cursor = @backingInt(BlockValueCursor.let_continuation);
+        // The continuation's value is the block's value.
+        self.pending_open_ok = frame.open_ok;
         if (task.case_value) |cloned| {
-            return .{ .call = .{ .let_with_value = .{ .let_ = continuation, .value = cloned, .bindings = task.block_bindings } } };
+            return .{ .call = .{ .let_with_value = .{ .let_ = continuation, .value = cloned, .bindings = task.block_bindings, .open_mark = task.open_mark } } };
         }
         return .{ .call = .{ .let_value = .{ .let_ = continuation, .bindings = task.block_bindings } } };
     }
@@ -8910,7 +9441,7 @@ const Cloner = struct {
             .statements = try self.pass.program.addStmtSpan(task.statements.items),
             .final_expr = final_expr,
         } } });
-        try self.recordBlockTailValue(emitted, task.tail.value);
+        try self.recordTailValue(emitted, task.tail.value);
         return retExpr(emitted);
     }
 
@@ -10012,12 +10543,14 @@ const Cloner = struct {
         // A finalized join.
         if (frame.cursor == 2) {
             if (input.?.get(.pieces)) |pieces| {
-                task.result = try self.addExpr(.{ .ty = task.ty, .data = .{ .join_point = .{
+                const joined = try self.addExpr(.{ .ty = task.ty, .data = .{ .join_point = .{
                     .id = task.joins[frame.index].id,
                     .params = pieces.params,
                     .body = pieces.body,
                     .remainder = task.result,
                 } } });
+                try self.recordJoinValues(joined, pieces.value, task.result);
+                task.result = joined;
             }
             return self.nextCaseOfCaseJoin(frame, task);
         }
@@ -10435,7 +10968,7 @@ const Cloner = struct {
         prepared_args: []Value = &.{},
         saved_inline_scope: Ast.InlineScopeId = undefined,
         callee_expr: Ast.ExprId = undefined,
-        inlined: bool = false,
+        returning: ReturningBody = .{},
     };
 
     /// Cursor states of an inlined callable call.
@@ -10448,6 +10981,8 @@ const Cloner = struct {
         prepared_arg,
         body,
         boundary,
+        open_tail,
+        closed,
     };
 
     /// Keep a callable call residual: its callee materialized and its
@@ -10455,6 +10990,69 @@ const Cloner = struct {
     fn residualCallableCall(frame: *CloneFrame, task: *InlineCallableTask) CloneStep {
         frame.cursor = @backingInt(InlineCallableCursor.residual_callee);
         return .{ .call = .{ .materialize = .{ .value = .{ .callable = task.callable } } } };
+    }
+
+    /// The early returns of an inlined callee body (design.md "SpecConstr
+    /// And Loop Scalarization"). A body that holds a `return` is cloned over
+    /// a strict chain of its own, so that the body and its return sites can
+    /// be handed to the consumer of the call's result as one expression.
+    const ReturningBody = struct {
+        frame: ?*ReturnFrame = null,
+        chain: *BindingChain = undefined,
+        value: Value = undefined,
+    };
+
+    /// Start cloning an inlined callee's body, whose inline frame is already
+    /// pushed. Returns the chain the body's strict parts go to.
+    fn enterReturningBody(self: *Cloner, task: anytype) Common.LowerError!*BindingChain {
+        if (!try exprContainsReturn(self.pass.allocator, self.pass.program, task.source_expr)) return task.bindings;
+        const return_frame = try self.arena.allocator().create(ReturnFrame);
+        return_frame.* = .{ .depth = self.inline_stack.items.len, .target = self.pass.freshJoinPoint() };
+        try self.return_frames.append(self.pass.allocator, return_frame);
+        task.returning = .{ .frame = return_frame, .chain = try self.newChain() };
+        return task.returning.chain;
+    }
+
+    /// Finish cloning an inlined callee's body. Returns whether the clone
+    /// reached a `return`, which makes the call's result an open result; a
+    /// body that reached none is an ordinary inlined body.
+    fn leaveReturningBody(self: *Cloner, task: anytype, value: Value) Common.LowerError!bool {
+        const return_frame = task.returning.frame orelse return false;
+        const popped = self.return_frames.pop() orelse Common.invariant("return frame stack underflow");
+        if (popped != return_frame) Common.invariant("return frame stack was corrupted");
+        if (return_frame.sites.items.len == 0) {
+            task.bindings.appendChain(task.returning.chain.*);
+            return false;
+        }
+        task.returning.value = value;
+        return true;
+    }
+
+    /// Register the open result of an inlined call whose body reached a
+    /// `return`: the body's strict parts and materialized value `tail` as
+    /// one flat block, which records the value so its structure stays known.
+    fn openReturningBody(self: *Cloner, task: anytype, tail: Ast.ExprId) Common.LowerError!Ast.ExprId {
+        const return_frame = task.returning.frame.?;
+        const value = task.returning.value;
+        const body = if (value == .expr)
+            try self.wrapBindings(task.returning.chain.*, tail)
+        else body: {
+            var statements = std.ArrayList(Ast.StmtId).empty;
+            defer statements.deinit(self.pass.allocator);
+            try self.appendBindingStmts(task.returning.chain.*, &statements);
+            const block = try self.addExpr(.{ .ty = self.pass.program.getExpr(tail).ty, .data = .{ .block = .{
+                .statements = try self.pass.program.addStmtSpan(statements.items),
+                .final_expr = tail,
+            } } });
+            try self.recordTailValue(block, value);
+            break :body block;
+        };
+        try self.open_results.append(self.pass.allocator, .{
+            .expr = body,
+            .target = return_frame.target,
+            .sites = try self.arena.allocator().dupe(LetCaseJumpSite, return_frame.sites.items),
+        });
+        return body;
     }
 
     fn finishInlinedCall(self: *Cloner, task: anytype, value: Value, callee: Ast.FnId) CloneStep {
@@ -10473,9 +11071,7 @@ const Cloner = struct {
                 const source_fn = self.pass.program.getFn(callable.fn_id);
                 const source = try self.pass.inlineSourceBody(callable.fn_id) orelse return residualCallableCall(frame, task);
                 if (!source.size.admits()) return residualCallableCall(frame, task);
-                if (try exprContainsReturn(self.pass.allocator, self.pass.program, source.expr) or
-                    try exprContainsFreeLoopControl(self.pass.allocator, self.pass.program, source.expr))
-                {
+                if (try exprContainsFreeLoopControl(self.pass.allocator, self.pass.program, source.expr)) {
                     return residualCallableCall(frame, task);
                 }
                 // Independently specialized Monotype graphs can give the caller and
@@ -10534,6 +11130,10 @@ const Cloner = struct {
             },
             InlineCallableCursor.body => {
                 const inlined = input.?.get(.value);
+                if (try self.leaveReturningBody(task, inlined)) {
+                    frame.cursor = @backingInt(InlineCallableCursor.open_tail);
+                    return .{ .call = .{ .materialize = .{ .value = inlined } } };
+                }
                 if (task.needs_typed_boundary) {
                     frame.cursor = @backingInt(InlineCallableCursor.boundary);
                     return .{ .call = .{ .wrap_typed_boundary = .{ .target_ty = task.ty, .structure = inlined } } };
@@ -10541,6 +11141,13 @@ const Cloner = struct {
                 return self.finishInlinedCall(task, inlined, callable.fn_id);
             },
             InlineCallableCursor.boundary => return self.finishInlinedCall(task, input.?.get(.value), callable.fn_id),
+            InlineCallableCursor.open_tail => {
+                const open = try self.openReturningBody(task, input.?.get(.expr));
+                if (frame.open_ok) return self.finishInlinedCall(task, .{ .expr = open }, callable.fn_id);
+                frame.cursor = @backingInt(InlineCallableCursor.closed);
+                return .{ .call = .{ .close_open_results = .{ .mark = self.open_results.items.len - 1, .expr = open } } };
+            },
+            InlineCallableCursor.closed => return self.finishInlinedCall(task, .{ .expr = input.?.get(.expr) }, callable.fn_id),
         }
         if (frame.cursor == @backingInt(InlineCallableCursor.capture)) {
             if (frame.index < task.source_captures.len) {
@@ -10585,7 +11192,9 @@ const Cloner = struct {
         task.saved_inline_scope = self.current_inline_scope;
         try self.enterInlineScope(callable.fn_id, self.pass.program.exprLoc(task.original_expr));
         frame.cursor = @backingInt(InlineCallableCursor.body);
-        return .{ .call = try self.withoutReuseTask(.{ .expr_value = .{ .expr = task.source_expr, .bindings = task.bindings } }) };
+        const body_bindings = try self.enterReturningBody(task);
+        self.pending_open_ok = frame.open_ok;
+        return .{ .call = try self.withoutReuseTask(.{ .expr_value = .{ .expr = task.source_expr, .bindings = body_bindings } }) };
     }
 
     const InlineDirectTask = struct {
@@ -10612,6 +11221,7 @@ const Cloner = struct {
         prepared_captures: []Value = &.{},
         prepared_args: []Value = &.{},
         saved_inline_scope: Ast.InlineScopeId = undefined,
+        returning: ReturningBody = .{},
     };
 
     /// Cursor states of an inlined direct call.
@@ -10624,6 +11234,8 @@ const Cloner = struct {
         prepared_arg,
         body,
         boundary,
+        open_tail,
+        closed,
     };
 
     fn plainDirectCall(frame: *CloneFrame, task: *InlineDirectTask) CloneStep {
@@ -10645,9 +11257,7 @@ const Cloner = struct {
                 task.result_ty = original.ty;
                 const source = try self.pass.inlineSourceBody(callee) orelse return plainDirectCall(frame, task);
                 if (!source.size.admits()) return plainDirectCall(frame, task);
-                if (try exprContainsReturn(self.pass.allocator, self.pass.program, source.expr) or
-                    try exprContainsFreeLoopControl(self.pass.allocator, self.pass.program, source.expr))
-                {
+                if (try exprContainsFreeLoopControl(self.pass.allocator, self.pass.program, source.expr)) {
                     return plainDirectCall(frame, task);
                 }
                 // A callee result whose independently specialized type differs from
@@ -10708,6 +11318,10 @@ const Cloner = struct {
             },
             InlineDirectCursor.body => {
                 const inlined = input.?.get(.value);
+                if (try self.leaveReturningBody(task, inlined)) {
+                    frame.cursor = @backingInt(InlineDirectCursor.open_tail);
+                    return .{ .call = .{ .materialize = .{ .value = inlined } } };
+                }
                 if (task.needs_typed_boundary) {
                     frame.cursor = @backingInt(InlineDirectCursor.boundary);
                     return .{ .call = .{ .wrap_typed_boundary = .{ .target_ty = task.result_ty, .structure = inlined } } };
@@ -10715,6 +11329,13 @@ const Cloner = struct {
                 return self.finishInlinedCall(task, inlined, callee);
             },
             InlineDirectCursor.boundary => return self.finishInlinedCall(task, input.?.get(.value), callee),
+            InlineDirectCursor.open_tail => {
+                const open = try self.openReturningBody(task, input.?.get(.expr));
+                if (frame.open_ok) return self.finishInlinedCall(task, .{ .expr = open }, callee);
+                frame.cursor = @backingInt(InlineDirectCursor.closed);
+                return .{ .call = .{ .close_open_results = .{ .mark = self.open_results.items.len - 1, .expr = open } } };
+            },
+            InlineDirectCursor.closed => return self.finishInlinedCall(task, .{ .expr = input.?.get(.expr) }, callee),
         }
         if (frame.cursor == @backingInt(InlineDirectCursor.capture_value)) {
             if (frame.index < task.operands.len) {
@@ -10761,7 +11382,9 @@ const Cloner = struct {
         task.saved_inline_scope = self.current_inline_scope;
         try self.enterInlineScope(callee, self.pass.program.exprLoc(task.original_expr));
         frame.cursor = @backingInt(InlineDirectCursor.body);
-        return .{ .call = try self.withoutReuseTask(.{ .expr_value = .{ .expr = task.source_expr, .bindings = task.bindings } }) };
+        const body_bindings = try self.enterReturningBody(task);
+        self.pending_open_ok = frame.open_ok;
+        return .{ .call = try self.withoutReuseTask(.{ .expr_value = .{ .expr = task.source_expr, .bindings = body_bindings } }) };
     }
 
     const WrapTypedBoundaryTask = struct { target_ty: Type.TypeId, structure: Value };
@@ -10919,7 +11542,15 @@ const Cloner = struct {
                 return try self.finishStmt(task, .{ .dbg = input.?.get(.expr) });
             },
             .return_ => |ret| {
-                if (cursor == 0) return .{ .call = .{ .expr = ret.value } };
+                if (cursor == 0) {
+                    if (self.activeReturnFrame()) |return_frame| {
+                        frame.cursor = 10;
+                        const ty = self.pass.program.getExpr(ret.value).ty;
+                        return .{ .call = .{ .capture_return = .{ .ty = ty, .ret = ret, .frame = return_frame } } };
+                    }
+                    return .{ .call = .{ .expr = ret.value } };
+                }
+                if (cursor == 10) return try self.finishStmt(task, .{ .expr = input.?.get(.expr) });
                 return try self.finishStmt(task, .{ .return_ = .{
                     .value = input.?.get(.expr),
                     .target = ret.target,
@@ -12638,12 +13269,21 @@ const Cloner = struct {
         /// The jump sites of every active let-of-case join, as the attempt
         /// found them.
         let_case_sites: []const LetCaseSitesMark,
+        /// The return sites of every callee body being inlined, as the
+        /// attempt found them.
+        return_sites: []const ReturnSitesMark,
+        open_results: usize,
         /// Taken last, so everything above outlives the rewind.
         arena: collections.SingleThreadArena.Mark,
     };
 
     const LetCaseSitesMark = struct {
         join: *LetCaseJoin,
+        sites: std.ArrayList(LetCaseJumpSite),
+    };
+
+    const ReturnSitesMark = struct {
+        frame: *ReturnFrame,
         sites: std.ArrayList(LetCaseJumpSite),
     };
 
@@ -12659,6 +13299,10 @@ const Cloner = struct {
                 next += 1;
             }
         }
+        const return_sites = try self.arena.allocator().alloc(ReturnSitesMark, self.return_frames.items.len);
+        for (self.return_frames.items, return_sites) |return_frame, *entry| {
+            entry.* = .{ .frame = return_frame, .sites = return_frame.sites };
+        }
         return .{
             .analysis = self.pass.markAnalysis(),
             .callable_workers = self.pass.callable_workers.count(),
@@ -12667,6 +13311,8 @@ const Cloner = struct {
             .recorded_value_keys = self.recorded_value_keys.items.len,
             .clone_templates = self.clone_templates.items.len,
             .let_case_sites = let_case_sites,
+            .return_sites = return_sites,
+            .open_results = self.open_results.items.len,
             .arena = self.arena.mark(),
         };
     }
@@ -12691,6 +13337,9 @@ const Cloner = struct {
         // A site list's buffer from before the mark still holds its first
         // `len` sites: sites are only ever appended.
         for (mark.let_case_sites) |entry| entry.join.sites = entry.sites;
+        for (mark.return_sites) |entry| entry.frame.sites = entry.sites;
+        // An open result the attempt left behind lies in its discarded output.
+        self.open_results.shrinkRetainingCapacity(mark.open_results);
 
         // Recorded values live in the arena and belong to the attempt's
         // discarded output.
@@ -12699,7 +13348,7 @@ const Cloner = struct {
                 Common.invariant("recorded value change log underflow");
             const removed = switch (key) {
                 .arm_values => |emitted| self.arm_values.remove(emitted),
-                .block_tail => |emitted| self.block_tail_values.remove(emitted),
+                .tail_value => |emitted| self.tail_values.remove(emitted),
             };
             if (!removed) Common.invariant("recorded value change had no map entry");
         }
@@ -12744,22 +13393,6 @@ const Cloner = struct {
     fn currentLoopExitSelection(self: *Cloner) ?LoopExitSelection {
         if (self.loop_exit_stack.items.len == 0) return null;
         return self.loop_exit_stack.items[self.loop_exit_stack.items.len - 1];
-    }
-
-    fn caseExprFromValue(self: *Cloner, value: Value) ?Ast.ExprId {
-        const candidate = switch (value) {
-            .expr => |expr| expr,
-            .runtime_anchor => |anchor| anchor.runtime,
-            .static_data_candidate => |static_candidate| switch (static_candidate.structure.*) {
-                .expr => |runtime| runtime,
-                .runtime_anchor => |anchor| anchor.runtime,
-                .static_data_candidate, .tag, .record, .tuple, .nominal, .callable => return null,
-            },
-            .tag, .record, .tuple, .nominal, .callable => return null,
-        };
-        const candidate_data = self.pass.program.getExpr(candidate).data;
-        if (candidate_data != .if_ and candidate_data != .match_) return null;
-        return candidate;
     }
 
     const let_case_shape_arm_budget: usize = 4096;
