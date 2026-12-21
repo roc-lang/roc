@@ -7608,6 +7608,7 @@ const Inserter = struct {
                     if (callee_sig.paramMode(position) == .borrowed) {
                         const bit = arc_sig.paramBit(position).?;
                         demanded.borrowed_params &= ~bit;
+                        demanded.read_only_params &= ~bit;
                         if (callee_sig.ret_mode == .borrowed and (callee_sig.ret_lenders & bit) != 0) {
                             if (self.solution.isJoinParam(target) and self.solution.isBorrowed(target)) {
                                 arcInvariant("ARC took a field into a call whose borrowed return writes a borrowed join parameter");
@@ -7663,6 +7664,7 @@ const Inserter = struct {
                 if (!can_transfer and !requires_tail_transfer) continue;
                 if (!return_borrows_param and !seeds_unique_param and !enables_field_take and !requires_tail_transfer) continue;
                 demanded.borrowed_params &= ~bit;
+                demanded.read_only_params &= ~bit;
                 if (return_borrows_param) {
                     demanded.ret_mode = .owned;
                     demanded.ret_lenders = 0;

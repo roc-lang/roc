@@ -1877,7 +1877,13 @@ const arc_copies_of_live_record_fields_stdout =
     "shared text in a union in a union WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
     "[\"word0 lower case, word1 lower case, word2 lower case, \"]\n" ++
     "copy, then wrapped again WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
-    "[\"word0 lower case, word1 lower case, word2 lower case, \"]\n";
+    "[\"word0 lower case, word1 lower case, word2 lower case, \"]\n" ++
+    "parts, other match WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "[\"word0 lower case\", \" word1 lower case\", \" word2 lower case\", \" \"]\n" ++
+    "copy of a union's only field WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "[\"word0 lower case, word1 lower case, word2 lower case, \"]\n" ++
+    "field read before the wrap WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "54 word0 lower case, word1 lower case, word2 lower case, \n";
 
 /// Parts split from strings, the bytes of one, the rest of one after its
 /// prefix and a pattern's capture, from a string and from a record's field,

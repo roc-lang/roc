@@ -17,7 +17,7 @@ const StmtColumn = collections.OptionalIndexColumn(LIR.CFStmtId);
 /// Exact topology construction count for reuse tests.
 pub threadlocal var topology_builds: usize = 0;
 
-/// Memoized `usesAfter` answers keyed by `(stmt, local)`.
+/// Memoized `usesAfter` and `valueUsedAfter` answers keyed by `(stmt, local)`.
 pub const UseAnswers = struct {
     pub const Key = struct {
         stmt: LIR.CFStmtId,
@@ -26,6 +26,9 @@ pub const UseAnswers = struct {
 
     allocator: Allocator,
     answers: std.AutoArrayHashMapUnmanaged(Key, bool) = .empty,
+    /// `valueUsedAfter` answers. They differ from the `usesAfter` ones where
+    /// a jump leaves a join parameter unwritten.
+    value_answers: std.AutoArrayHashMapUnmanaged(Key, bool) = .empty,
 
     pub fn init(allocator: Allocator) UseAnswers {
         return .{ .allocator = allocator };
@@ -33,6 +36,7 @@ pub const UseAnswers = struct {
 
     pub fn deinit(self: *UseAnswers) void {
         self.answers.deinit(self.allocator);
+        self.value_answers.deinit(self.allocator);
     }
 
     pub fn get(self: *const UseAnswers, stmt: LIR.CFStmtId, local: LIR.LocalId) ?bool {
@@ -866,7 +870,7 @@ pub const UseOrder = struct {
     pub fn usesAfter(self: *UseOrder, from: u32, local: LIR.LocalId) Allocator.Error!bool {
         const from_stmt: LIR.CFStmtId = @fromBackingInt(@intCast(from));
         if (self.use_answers) |answers| if (answers.get(from_stmt, local)) |answer| return answer;
-        if (self.marked_local != collections.OptionalId(LIR.LocalId).some(local) or !self.marked_uses) {
+        if (self.marked_local != collections.OptionalId(LIR.LocalId).some(local) or !self.marked_uses or self.marked_held) {
             self.marked_held = false;
             try self.markFrom(local, self.topology.reads_of.row(local));
             self.marked_local = .some(local);
@@ -874,6 +878,24 @@ pub const UseOrder = struct {
         }
         const answer = self.after(from, local);
         if (self.use_answers) |answers| try answers.put(from_stmt, local, answer);
+        return answer;
+    }
+
+    /// Whether a read of the value `local` holds once `from` has run can
+    /// execute before a statement defines `local` again. A jump into a join
+    /// that declares `local` and leaves it unwritten hands the join's body
+    /// that value, so this query crosses the edge `usesAfter` stops at.
+    pub fn valueUsedAfter(self: *UseOrder, from: u32, local: LIR.LocalId) Allocator.Error!bool {
+        const key: UseAnswers.Key = .{ .stmt = @fromBackingInt(@intCast(from)), .local = local };
+        if (self.use_answers) |answers| if (answers.value_answers.get(key)) |answer| return answer;
+        if (self.marked_local != collections.OptionalId(LIR.LocalId).some(local) or !self.marked_uses or !self.marked_held) {
+            self.marked_held = true;
+            try self.markFrom(local, self.topology.reads_of.row(local));
+            self.marked_local = .some(local);
+            self.marked_uses = true;
+        }
+        const answer = self.after(from, local);
+        if (self.use_answers) |answers| try answers.value_answers.putNoClobber(answers.allocator, key, answer);
         return answer;
     }
 
@@ -1338,6 +1360,12 @@ test "use order follows the value given to a join parameter into the join body" 
     try testing.expect(!order.after(@backingInt(write), written));
     try order.markHeldAmong(written, &.{@backingInt(read_written)});
     try testing.expect(order.after(@backingInt(write), written));
+    // The two queries about a local's reads differ the same way, and
+    // neither answers from the other's marks.
+    try testing.expect(!try order.usesAfter(@backingInt(bind), bound));
+    try testing.expect(try order.valueUsedAfter(@backingInt(bind), bound));
+    try testing.expect(!try order.usesAfter(@backingInt(bind), bound));
+    try testing.expect(try order.valueUsedAfter(@backingInt(write), written));
     // A read the body makes before the marked statement is not after it.
     try order.markHeldAmong(bound, &.{});
     try testing.expect(!order.after(@backingInt(bind), bound));

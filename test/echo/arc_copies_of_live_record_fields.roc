@@ -54,6 +54,8 @@ Tagged : [Named(Rec), Anon]
 
 Wrapped : [Wrap(Tagged), Bare]
 
+Labeled : [Label(Str), Blank]
+
 names_when : Tagged, U64 -> List(Str)
 names_when = |t, k| match t {
 	Named(r) => if k > 1000 names_when(Anon, k - 1) else if k > 2 [r.name] else []
@@ -236,5 +238,38 @@ main! = |args| {
 		_ => ""
 	}
 	echo!("copy, then wrapped again ${x_upper}\n${Str.inspect(x_kept)}\n")
+
+	y = tagged(n)
+	y_parts = match y {
+		Named(r) => r.name.split_on(",")
+		Anon => []
+	}
+	y_upper = match y {
+		Named(r) => r.name.with_ascii_uppercased()
+		Anon => ""
+	}
+	echo!("parts, other match ${y_upper}\n${Str.inspect(y_parts)}\n")
+
+	z : Labeled
+	z = if n > 100 Blank else Label(text(n))
+	z_kept = match z {
+		Label(t) => [t]
+		Blank => []
+	}
+	z_upper = match z {
+		Label(t) => t.with_ascii_uppercased()
+		Blank => ""
+	}
+	echo!("copy of a union's only field ${z_upper}\n${Str.inspect(z_kept)}\n")
+
+	aa = named(n)
+	aa_name = aa.name
+	aa_tagged : Tagged
+	aa_tagged = if n > 100 Anon else Named(aa)
+	aa_upper = match aa_tagged {
+		Named(r) => r.name.with_ascii_uppercased()
+		Anon => ""
+	}
+	echo!("field read before the wrap ${aa_upper}\n${aa_name.count_utf8_bytes().to_str()} ${aa_name}\n")
 	Ok({})
 }

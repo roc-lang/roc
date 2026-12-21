@@ -32220,9 +32220,11 @@ unit of its own while the payload stays in the union (a kept view) is
 retained where it is bound, and a field moved out of it is a copy of the
 field the union still stores. The definition that hands a container's fields
 to its view (the union built around a record, the join parameter written,
-the alias bound) consumes its source, and adds a unit only when the source
-is used again afterwards. An emitted body states each of these as an
-`incref`, which is what the certifier reads.
+the alias bound) consumes its source, and adds a unit only when the source,
+or a value the source lends, is read again afterwards. A jump that leaves a
+join parameter unwritten hands the join's body the value the parameter
+already holds, so a read in a later round of a loop counts. An emitted body
+states each of these as an `incref`, which is what the certifier reads.
 
 Between a read and a take of one container the order stops where the
 container is redefined. Between two containers the value is followed from
@@ -32260,8 +32262,10 @@ each check-free claim against the births and against these holders: a claim
 on a value used after a holder of its allocation is bound, named directly or
 through a chain of single-source aliases, is rejected, and so is a
 `read_only_params` claim on a parameter the emitted body marks as shared with
-a result. The emitted procedure
-names the consuming operation it chose and states each unit a view holds as
+a result. The claim describes a borrowed position: an ownership variant that
+takes a parameter owned drops the claim with the borrow, and the certifier
+rejects a signature that states it for a parameter it owns. The emitted
+procedure names the consuming operation it chose and states each unit a view holds as
 an `incref` of the view, of a value aliasing it, or of the matched string at
 the head of the arm that binds a capture.
 

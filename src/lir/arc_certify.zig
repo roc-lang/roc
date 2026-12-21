@@ -565,15 +565,22 @@ fn certifyUniqueArgs(
         );
         defer uniqueness.deinit(allocator);
 
-        // A parameter the signature says the body only reads lets a caller
-        // keep its argument's uniqueness, and that of every field the
-        // argument stores, across the call. A body that gives the
+        // A borrowed parameter the signature says the body only reads lets
+        // a caller keep its argument's uniqueness, and that of every field
+        // the argument stores, across the call. A body that gives the
         // parameter's allocation, or part of what it stores, another holder
-        // breaks that.
+        // breaks that. The claim describes a borrowed position only: a
+        // caller hands an owned parameter its unit, so a signature that owns
+        // the position states no such claim.
         for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
             const bit = arc_sig.paramBit(position) orelse break;
             if ((sig.read_only_params & bit) == 0) continue;
             const raw = @backingInt(GuardedList.at(params, position));
+            if (sig.paramMode(position) != .borrowed) {
+                diag.context_proc = proc_id;
+                diag.set("read-only claim on parameter {d} (local {d}) that the signature owns", .{ position, raw });
+                return error.Certification;
+            }
             const dense = (if (raw < local_to_dense.len()) local_to_dense.get(raw) else null) orelse continue;
             if (!uniqueness.shared_with_result.isSet(@backingInt(dense))) continue;
             diag.context_proc = proc_id;
@@ -8579,22 +8586,29 @@ test "unique-argument certification rejects a claim on a field of a record a cal
 test "unique-argument certification rejects a read-only claim on a parameter whose field the body keeps" {
     // pick(record) = { name = record.0; return name }, with `record` claimed
     // only read. A body that retains the field it read hands the caller a
-    // second holder of part of the record.
-    for ([_]bool{ false, true }) |retains| {
+    // second holder of part of the record. The claim is one about a borrowed
+    // parameter, so a signature that owns `record` must not state it.
+    const Body = enum { reads, retains, reads_owned };
+    for ([_]Body{ .reads, .retains, .reads_owned }) |body| {
         var f = try CertifyTest.init(testing.allocator);
         defer f.deinit();
         const record = try f.local(f.pair_str);
         const name = try f.local(.str);
         const ret = try f.ret(name);
-        const read = try fieldReadStmt(&f, name, record, 0, if (retains) try f.increfStmt(name, .str, ret) else ret);
+        const read = try fieldReadStmt(&f, name, record, 0, if (body == .retains) try f.increfStmt(name, .str, ret) else ret);
         _ = try f.addProc(&.{record}, read, .str);
 
-        const sigs = [_]arc_sig.RcSig{.{ .borrowed_params = 1, .read_only_params = 1 }};
-        if (retains) {
-            try testing.expectError(error.Certification, f.certifyUniqueArgsWith(.{ .sigs = &sigs }));
-            try testing.expect(std.mem.find(u8, f.diag.message(), "read-only claim on parameter 0") != null);
-        } else {
-            try f.certifyUniqueArgsWith(.{ .sigs = &sigs });
+        const sigs = [_]arc_sig.RcSig{.{ .borrowed_params = if (body == .reads_owned) 0 else 1, .read_only_params = 1 }};
+        switch (body) {
+            .reads => try f.certifyUniqueArgsWith(.{ .sigs = &sigs }),
+            .retains => {
+                try testing.expectError(error.Certification, f.certifyUniqueArgsWith(.{ .sigs = &sigs }));
+                try testing.expect(std.mem.find(u8, f.diag.message(), "read-only claim on parameter 0 (local 0) that the body gives another holder") != null);
+            },
+            .reads_owned => {
+                try testing.expectError(error.Certification, f.certifyUniqueArgsWith(.{ .sigs = &sigs }));
+                try testing.expect(std.mem.find(u8, f.diag.message(), "read-only claim on parameter 0 (local 0) that the signature owns") != null);
+            },
         }
     }
 }
