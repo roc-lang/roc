@@ -1,0 +1,7 @@
+roc-package-deps 8
+kind app
+expanded_bytes 256
+content_bytes 128
+root_source_hash 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+deps 1
+dep 1 glue 0 10 2:pf 4:glue
