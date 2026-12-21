@@ -2826,9 +2826,11 @@ any other image data.
 
 A listed expression in a function called from many places is one static
 datum per program and concrete representation, read at every call. Lowering
-shares a candidate's datum between two demands exactly when their lowered types
-are equivalent as representations, callable members and nominal backings
-included (`Lowerer.lirStaticDataFor`). A shared layout is not enough: two
+shares a candidate's datum between two demands exactly when they have the same
+layout and their lowered types are equivalent as representations, callable
+members and nominal backings included (`Lowerer.lirStaticDataFor`). A recursive
+type can be laid out differently at a nested occurrence than at its root, so
+the type alone is not enough. A shared layout is not enough either: two
 lambda sets of the same size lay out alike yet number different members, so an
 expression holding closures that is read under two lambda set instances has a
 datum for each. Equal listed expressions in one program each have their own

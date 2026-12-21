@@ -522,22 +522,26 @@ comptime {
     if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(LayoutRequest) == 68);
 }
 
-/// A static-data candidate demanded at one lowered type. The same
-/// candidate is demanded at a different type under each instance whose
-/// representation of it differs (a lambda set's members, for one), so the
-/// type is part of the demand.
+/// A static-data candidate demanded at one lowered type and layout. The
+/// same candidate is demanded at a different type under each instance whose
+/// representation of it differs (a lambda set's members, for one), and a
+/// recursive type is laid out differently at a nested occurrence than at its
+/// root, so both are part of the demand.
 const StaticInitializerRequest = struct {
     static_data: Common.StaticDataId,
     ty: Type.TypeId,
+    layout_idx: layout.Idx,
 };
 
 /// Bucket key for a static-data candidate's slots. Representation-equivalent
 /// types share a `RepresentationShape`, so a slot that can serve a demand is
 /// in the demand's bucket; `representationTypesEquivalent` decides which one
 /// does. One layout can serve distinct representations, such as two lambda
-/// sets of the same size whose members differ, so a layout cannot decide.
+/// sets of the same size whose members differ, so a layout alone cannot
+/// decide.
 const StaticInitializerKey = struct {
     static_data: Common.StaticDataId,
+    layout_idx: layout.Idx,
     shape: Lowerer.RepresentationShape,
 };
 
@@ -949,8 +953,8 @@ const Lowerer = struct {
     const_mono_type_map: collections.DenseMap(MonoType.TypeId, const_store.ConstTypeId),
     callable_source_fn_map: collections.DenseMap(Type.TypeId, Ref),
     static_initializer_map: std.AutoHashMap(StaticInitializerRequest, LIR.StaticDataId),
-    /// The slots holding each static-data candidate, one per representation
-    /// it is demanded at.
+    /// The slots holding each static-data candidate, one per layout and
+    /// representation it is demanded at.
     static_initializer_slots: std.AutoHashMap(StaticInitializerKey, std.ArrayList(StaticInitializerSlot)),
     /// The static-data slot holding each capture-free erased callable, by
     /// its procedure: one slot per procedure in the program.
@@ -5916,10 +5920,11 @@ const Lowerer = struct {
         return .{ .bytes = hasher.finalResult() };
     }
 
-    /// The slot holding `candidate` at `ty`, created on its first demand at
-    /// that representation. A value's bytes follow its type's representation,
-    /// callable members included, so two demands share a slot exactly when
-    /// their types are equivalent as representations.
+    /// The slot holding `candidate` at `ty` in `layout_idx`, created on its
+    /// first demand there. A value's bytes follow its layout and its type's
+    /// representation, callable members included, so two demands share a slot
+    /// exactly when their layouts are the same and their types are equivalent
+    /// as representations.
     fn lirStaticDataFor(
         self: *Lowerer,
         candidate: Mono.StaticDataCandidate,
@@ -5929,6 +5934,7 @@ const Lowerer = struct {
         const request = StaticInitializerRequest{
             .static_data = candidate.static_data,
             .ty = ty,
+            .layout_idx = layout_idx,
         };
         if (self.worker_callback) {
             return self.static_initializer_map.get(request) orelse
@@ -5937,6 +5943,7 @@ const Lowerer = struct {
         if (self.static_initializer_map.get(request)) |existing| return existing;
         const bucket = try self.static_initializer_slots.getOrPut(.{
             .static_data = candidate.static_data,
+            .layout_idx = layout_idx,
             .shape = try self.representationShape(ty),
         });
         if (!bucket.found_existing) bucket.value_ptr.* = .empty;
@@ -5946,9 +5953,6 @@ const Lowerer = struct {
             for (bucket.value_ptr.items) |existing| {
                 visited.clearRetainingCapacity();
                 if (!try self.representationTypesEquivalent(ty, existing.ty, &visited)) continue;
-                if (self.result.static_data_values.items[@backingInt(existing.slot)].layout_idx != layout_idx) {
-                    Common.invariant("one static data representation committed two layouts");
-                }
                 try self.static_initializer_map.put(request, existing.slot);
                 return existing.slot;
             }
