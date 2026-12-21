@@ -417,8 +417,10 @@ pub fn createValidationReport(
             try report.document.addLineBreak();
             try report.document.addText("  ");
             try report.document.addAnnotated(@tagName(RocTarget.x64musl), .emphasized);
-            try report.document.addText(" or ");
+            try report.document.addText(", ");
             try report.document.addAnnotated(@tagName(RocTarget.arm64musl), .emphasized);
+            try report.document.addText(" or ");
+            try report.document.addAnnotated(@tagName(RocTarget.arm32musl), .emphasized);
             try report.document.addLineBreak();
 
             return report;
