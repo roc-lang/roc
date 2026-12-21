@@ -1066,6 +1066,8 @@ fn materializedComptimeFloatBitsMatch(
         import_views[index] = check.CheckedArtifact.importedView(artifact);
     }
 
+    const runtime_requests = try resources.checked_artifact.root_requests.runtimeRequests().toOwnedSlice(allocator);
+    defer allocator.free(runtime_requests);
     var lowered = try lir.CheckedPipeline.lowerCheckedModulesToLir(
         allocator,
         .{
@@ -1073,7 +1075,7 @@ fn materializedComptimeFloatBitsMatch(
             .imports = import_views,
         },
         .{
-            .requests = resources.checked_artifact.root_requests.runtime_requests.items(),
+            .requests = runtime_requests,
             .static_data_requests = &.{static_request},
             .include_internal_static_data = true,
         },
