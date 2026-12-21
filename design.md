@@ -20698,7 +20698,13 @@ is filed per strategy only because of its stored images, Stored Images).
   (`test/fx-open/rejected_quote_in_main_result.roc`); when the binding is
   a value such as `main! = run!`, the edge instantiates the binding's entry wrapper, and
   `PlatformRequirementEdge.invokes` says which), a
-  generalized local function's use or construction), recording the type after the edge's
+  generalized local function's use or construction; a use of a local
+  function whose scope quantifies only the enclosing scheme's variables
+  instantiates nothing, and checking publishes its substitution with each
+  variable its own instance, so `inner = |x| [other, (holder.run)(x)]`,
+  whose read of the polymorphic constant `holder` names only the enclosing
+  function's variable, forwards that read's requirement to the enclosing
+  scheme at each call of `inner`), recording the type after the edge's
   substitution, the edge, and the callee's literal requirement index. Literal requirements are
   computed to a fixpoint over the module's schemes and deduplicated by
   literal, type key, and the type's variables, so a recursive call at the same
@@ -24913,28 +24919,48 @@ binding checking rejected makes the method a rejected declaration (see
 procedure, so the binding is an associated value, not a method target.
 
 A top-level method binding whose callable no procedure stands behind
-(`to_inspect = make()`, or a reference to such a binding, which checking
-never forwards) is a method whose value is computed: the registry's target is
-the binding's own callable-eval template (`MethodTargetKind.callable_binding`),
-whose compile-time root evaluates the function value. The binding is a value,
-so it is monomorphic: the target carries no scheme, no evidence, and no
+(`to_inspect = make()`, or a reference to such a binding, which checking never
+forwards) is a method whose value is computed: the registry's target is the
+binding's own callable-eval template (`MethodTargetKind.callable_binding`),
+whose compile-time root evaluates the function value. The target carries no
 alias, and its callable type is the template's root in the declaring module's
-store. A dispatch calls the value exactly as a call of the binding by name
-does: Monotype restores the stored value at the call (a value call, which a
+store. The binding is a top-level constant, so its type may keep variables
+(Polymorphic Constants): one no requirement is on, which makes it a polymorphic
+constant, or one a requirement is on, which its entry wrapper takes as a
+dictionary (Procedure Aliases). Its scheme is its entry wrapper's, and a
+dispatch instantiates it as a read of the binding by name does: the evidence
+node carries the substitution and the nested evidence for the wrapper's
+requirements, and its literal edge names the instance. This holds for a
+dispatch in a module that imports the binding, where nothing pins the variable.
+A dispatch calls the value exactly as a call of the binding by name does:
+Monotype restores the stored value at the call (a value call, which a
 capture-free value makes a call of a known function), or lowers the root's
-wrapper body in place where this program evaluated no root; Boxy restores it
-through `restore_callable_eval` and makes an erased call. A Boxy dictionary
-or descriptor that names such a method holds its erased entry worker
-(`WorkerKey.callable_eval_entry`), which restores the value when called,
-never the value itself: the value may hold the owner's descriptor (a computed
+wrapper body in place where this program evaluated no root, with the evidence
+vector the dispatch derives for the wrapper's scheme. A generated body emitted
+after relation freeze (a derived codec, equality, hash or inspection) can
+restore no value, and may call one method any number of times, so preparing
+such a call, while relations are still open, gives the draft one entry
+definition per binding and request (`callableBindingEntry`): a procedure that
+restores the value and calls it with its own arguments, which every generated
+call names. Boxy restores it through `restore_callable_eval`, whose read is the
+dispatch's evidence node, and makes an erased call. A Boxy dictionary or
+descriptor that names such a method holds its erased entry worker
+(`WorkerKey.callable_eval_entry`), which restores the value when called, never
+the value itself: the value may hold the owner's descriptor (a computed
 callable over a type variable takes its descriptor), and the descriptor holds
 the method, so restoring while composing would evaluate the binding's root to
-build what the root's evaluation needs. The entry has no captures, so a
-descriptor holding it may still be static data. The root is ordered before
-its readers as any read is: Monotype's producer graph records the restore,
-and Boxy's checked root graph reads the root at the dispatch. Such a method
-is an inspect override when its instance qualifies, since a stored top-level
-value needs no declaration context.
+build what the root's evaluation needs. The entry's type table is its entry
+wrapper's (the descriptors of the wrapper's scheme variables, its dictionaries,
+and its literal arguments), which the dictionary or descriptor composing it
+supplies at the instance it names, exactly as a procedure's method entry takes
+its target's: the entry reads a polymorphic constant's instance from its own
+literal argument and calls the wrapper with its table where the wrapper takes
+requirements. A closed binding's entry has no inputs, so a descriptor holding
+it may still be static data. The root is ordered before its readers as any read
+is: Monotype's producer graph records the restore, and Boxy's checked root
+graph reads the root at the dispatch. Such a method is an inspect override when
+its instance qualifies, since a stored top-level value needs no declaration
+context.
 
 ### Static Dispatch In Monotype
 

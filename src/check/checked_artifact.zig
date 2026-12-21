@@ -18178,7 +18178,15 @@ const EvidencePass = struct {
         // A monomorphic local procedure use does not instantiate a scheme, so
         // checking has no SchemeUseRecord for it. Its declaration scope still
         // owns an explicit evidence schema; publish that schema's finished
-        // vector from the settled source variables now.
+        // vector from the settled source variables now, with the use's
+        // substitution: each of the scope's variables is shared, so it is
+        // its own instance. The substitution is published even for a scope
+        // with no evidence parameter, because the scope's literal
+        // requirements are instantiated through it: a read of a polymorphic
+        // constant at a type naming only the enclosing scheme's variables
+        // (`inner = |x| [other, (holder.run)(x)]`) is such a requirement,
+        // and the use forwards it to the enclosing scheme (design.md
+        // "Literal Arguments").
         if (rec.ref == .local_proc) {
             const local = rec.ref.local_proc;
             const scope_id = local.dispatch_scope orelse return;
@@ -18191,7 +18199,6 @@ const EvidencePass = struct {
                 checkedArtifactInvariant("local procedure use evidence scope belonged to a different checked expression", .{});
             }
             const params = try self.paramsForScope(scope_id, scope.scheme_var);
-            if (params.len == 0) return;
 
             self.current_chain = chain;
             defer self.current_chain = &.{};
