@@ -5567,45 +5567,54 @@ The rules:
   union (`Unifier.liftIntoNonExhaustive`, reached from
   `unifyTagUnionWithNominal` when the declaration's flag is set), the
   anonymous row's tail, through segments and aliases, must be a flex
-  variable (`tagRowEndsOpen`). A row that ends any other way is refused,
-  whatever its tags: a row a match, a pattern, or inference closed has
-  exactly the tags its consumer handles, and a consumer that handles exactly
-  today's tags would reject tomorrow's. The refusal is
+  variable or the declaration's own unlisted-tags tail (below;
+  `tagRowEndsOpen`). A row that ends any other way is refused, whatever its
+  tags: a row a match, a pattern, or inference closed has exactly the tags
+  its consumer handles, and a consumer that handles exactly today's tags
+  would reject tomorrow's. The refusal is
   `RecordTailRefusal.closed_tags_non_exhaustive`, whose report names the
   type, explains its `..`, and says the consumer needs a default branch.
   Rows an annotation wrote are refused earlier, as for every nominal type.
-- An open row's tags must be tags the declaration lists, with the same
-  payloads, and its tail becomes the listed tags it lacks followed by an
-  _unlisted-tags tail_: a fresh empty tag union carrying
-  `DescriptorFlags.unlisted_tags_tail`. Unification does this by relating the
-  anonymous row to `[listed tags | unlisted-tags tail]`, so the declaration's
-  own backing is never touched. The unlisted-tags tail stands for every tag
-  the declaration does not list yet. Unification relates it only to a flex
-  variable or to another unlisted-tags tail, never to the empty tag union,
-  so no relation closes, extends, or commits it, and a row ending in it never
-  lifts into a nominal type again (`tagRowLiftable` refuses it as it refuses
-  every committed closed row). Exhaustiveness treats it as a rigid tail, an
+- An accepted row's tags must be tags the declaration lists, checked before
+  anything is related so a refused row keeps the tags it was written with,
+  and its payloads relate to the listed payloads. Its tail becomes the
+  listed tags it lacks followed by the declaration's _unlisted-tags tail_:
+  one variable per non-exhaustive declaration in each type store, holding an
+  empty tag union marked `DescriptorFlags.unlisted_tags_tail` at the
+  outermost rank, which registering the declaration creates
+  (`Store.unlisted_tag_tails`, `Store.unlistedTagTail`). Unification does
+  this by relating the anonymous row to `[listed tags | unlisted-tags
+  tail]`, so the declaration's own backing is never touched. The tail stands
+  for every tag the declaration does not list yet. Unification relates it
+  only to a flex variable or to an unlisted-tags tail of the same
+  declaration (a copy of one, which no store entry names, relates to any),
+  never to the empty tag union, so no relation closes, extends, or commits
+  it. A row ending in it lifts into its own declaration again, which is how
+  a widened copy of a value and the value itself, which share a tail, both
+  become the type (`Check.liftKeptTailSources`), and into no other nominal
+  type (`tagRowLiftable`). Exhaustiveness treats it as a rigid tail, an
   open alternative no match closes (`buildUnionFromTagUnion`, and an
   inhabited row in `InhabitedGraph`), so a match on any row ending in it
   needs a default branch. Every post-check stage reads it as the empty tag
-  union it is, so layouts are exactly those of the listed tags.
+  union it is, so layouts are exactly those of the listed tags. Sealing
+  releases the store's table, since only checking reads it, and an imported
+  type's copy of such a tail is a copy no entry names.
 - This is not a solver-mutating rewrite: no probe decides it. Unification
   reads the declaration's flag and relates the two types by the rule above,
   as it relates any two types, and the result is order-independent: the
-  refusal depends only on the anonymous row's tail, and the relation to
-  `[listed | tail]` is ordinary row unification.
+  refusal depends only on the anonymous row's tags and tail, and the
+  relation to `[listed | tail]` is ordinary row unification.
 - Why the invariant holds: a program accepted before the tag was added
-  relates the type only to open rows whose tags are listed tags, and listed
-  tags stay listed. Each such row's tail held the missing listed tags and an
-  unlisted-tags tail before, and holds those plus the new tag after. An
-  unlisted-tags tail relates only to flex variables and other unlisted-tags
-  tails, so nothing that accepted the first tail rejects the second: an open
-  row on the other side extends, and a closed one was refused already. Two
-  lifts into one row cannot happen, since the first leaves the row ending in
-  an unlisted-tags tail and the second is refused, so two declarations never
-  have to agree on a tag set. A match on the type or on any row ending in an
-  unlisted-tags tail already has a default branch, which still covers the
-  new tag.
+  relates the type only to rows whose tags are listed tags and whose tails
+  are open or end in the declaration's own unlisted-tags tail, and listed
+  tags stay listed. Each such row's tail held the missing listed tags and
+  that tail before, and holds those plus the new tag after. The tail relates
+  only to flex variables and to itself, so nothing that accepted the first
+  form rejects the second: an open row on the other side extends, a closed
+  one was refused already, and another declaration's tail was refused
+  already. Every row ending in one declaration's tail lists all its tags, so
+  two such rows always agree. A match on the type or on any row ending in
+  its tail already has a default branch, which still covers the new tag.
 - Because the tail closing a lifted row is never a plain empty tag union,
   the exact listed tags never leak through a row variable that a lift
   shares with another row.
