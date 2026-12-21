@@ -12,26 +12,27 @@
 //! compaction and before ARC. A procedure's parameters may change only when
 //! the procedure is entered by nothing but direct calls in this program's
 //! bodies (`ReachableProcs.runReportingEntered`) and its signature is this
-//! program's to choose: it has a body, the Roc ABI, no hosted or erased-call
-//! role, and is neither stable (`LIR.LirProcSpec.stable_signature`), exported,
-//! a module worker, external, linked, nor a static initializer. When no
-//! procedure qualifies, as in a dev build, where every procedure is stable,
-//! the pass reads no statement.
+//! program's to choose (`mayChangeParams`). Compaction also reports every
+//! direct call of such a procedure with the procedure making it
+//! (`CallSites`). When no procedure qualifies, as in a dev build, where every
+//! procedure is stable, the pass reads nothing.
 //!
-//! Compaction leaves exactly the statements some body reaches, so the pass
-//! scans the statement array in order rather than walking bodies. Liveness is
-//! solved over every local at once. A read makes its local live unless the
-//! reader is a pure definition (`pureNext`) of a local with no other
-//! definition, which makes it live only once that definition's target is, or a
-//! direct call of a procedure whose parameters may change, which makes it live
-//! only once the parameter at that position is. A live parameter makes the
-//! argument every call passes at its position live. A parameter something
-//! defines (a self-tail-call join that reuses it), or names as an erased-call
-//! marker, is live, and so is every local another local's metadata names
-//! (`PruneJoinParams.tryForEachMetadataLocal`). When some parameter is not live, every such parameter is
-//! removed together with each call's argument at its position, and every pure
-//! definition whose target is not live is deleted: among them the ones that
-//! fed only a removed argument, or read a removed parameter.
+//! The pass examines only the bodies of procedures whose parameters may
+//! change, then the bodies of the callers of the ones that lose a parameter.
+//! Liveness is solved over the examined statements. A read makes its local
+//! live unless the reader is a pure definition (`pureNext`) of a local with no
+//! other examined definition, which makes it live only once that definition's
+//! target is, or a direct call of a procedure whose parameters may change,
+//! which makes it live only once the parameter at that position is. A live
+//! parameter makes the argument every call passes at its position live. A
+//! parameter something defines (a self-tail-call join that reuses it), or
+//! names as an erased-call marker, is live, and so is every local another
+//! local's metadata names (`PruneJoinParams.tryForEachMetadataLocal`). The
+//! callers of every procedure that loses a parameter are examined too, until
+//! the examined bodies settle. Then every parameter that is not live is
+//! removed, together with each call's argument at its position, and every examined
+//! pure definition whose target is not live is deleted: among them the ones
+//! that fed only a removed argument, or read a removed parameter.
 
 const std = @import("std");
 const collections = @import("collections");
@@ -48,29 +49,138 @@ const LocalId = LIR.LocalId;
 const LirProcSpecId = LIR.LirProcSpecId;
 const pureNext = PruneJoinParams.pureNext;
 
-/// Remove the unread parameters of the procedures `entered` leaves unmarked.
-/// `entered` is indexed by procedure id. `guarded_reads` holds the static data
-/// slots whose reads can fail (see `ProcPasses.runSegmentTimed`); a read of
-/// one is never deleted.
+/// One direct call of a procedure whose parameters may change.
+pub const CallSite = struct {
+    callee: LirProcSpecId,
+    caller: LirProcSpecId,
+    stmt: CFStmtId,
+};
+
+/// Every direct call of each procedure whose parameters may change, grouped
+/// by callee.
+pub const CallSites = struct {
+    sites: []CallSite = &.{},
+    /// Each procedure's range of `sites`; empty when no procedure qualifies.
+    start: []u32 = &.{},
+
+    pub const empty: CallSites = .{};
+
+    /// Group `sites` by callee. Takes ownership of `sites`.
+    pub fn init(allocator: Allocator, proc_count: usize, sites: []CallSite) Allocator.Error!CallSites {
+        errdefer allocator.free(sites);
+        const start = try allocator.alloc(u32, proc_count + 1);
+        errdefer allocator.free(start);
+        @memset(start, 0);
+        for (sites) |site| start[@backingInt(site.callee) + 1] += 1;
+        for (1..proc_count + 1) |index| start[index] += start[index - 1];
+        const grouped = try allocator.alloc(CallSite, sites.len);
+        const cursor = try allocator.dupe(u32, start[0..proc_count]);
+        defer allocator.free(cursor);
+        for (sites) |site| {
+            const callee = @backingInt(site.callee);
+            grouped[cursor[callee]] = site;
+            cursor[callee] += 1;
+        }
+        allocator.free(sites);
+        return .{ .sites = grouped, .start = start };
+    }
+
+    pub fn deinit(self: *CallSites, allocator: Allocator) void {
+        allocator.free(self.sites);
+        allocator.free(self.start);
+    }
+
+    fn of(self: *const CallSites, callee: usize) []const CallSite {
+        if (self.start.len == 0) return &.{};
+        return self.sites[self.start[callee]..self.start[callee + 1]];
+    }
+};
+
+/// Whether a direct call of `proc` is a call `CallSites` records: `proc`'s
+/// signature is this program's to choose and it has a parameter to lose.
+/// The caller decides separately that only direct calls enter it.
+pub fn isCandidate(proc: *const LIR.LirProcSpec) bool {
+    return proc.args.len != 0 and mayChangeParams(proc);
+}
+
+/// Remove the unread parameters of the procedures `entered` leaves unmarked,
+/// finding their calls by walking every body. `entered` is indexed by
+/// procedure id. `guarded_reads` holds the static data slots whose reads can
+/// fail (see `ProcPasses.runSegmentTimed`); a read of one is never deleted.
 pub fn run(
     allocator: Allocator,
     store: *LirStore,
     entered: *const std.bit_set.DynamicBitSetUnmanaged,
     guarded_reads: ?*const std.DynamicBitSetUnmanaged,
 ) Allocator.Error!void {
-    var pass = Pass{ .allocator = allocator, .store = store, .guarded_reads = guarded_reads };
+    var sites = std.ArrayList(CallSite).empty;
+    errdefer sites.deinit(allocator);
+    var scratch = BodyClone.AnalysisScratch.init(allocator);
+    defer scratch.deinit();
+    for (0..store.procSpecCount()) |proc_index| {
+        const caller: LirProcSpecId = @fromBackingInt(@intCast(proc_index));
+        var walk = try startWalk(store, caller, &scratch) orelse continue;
+        defer walk.deinit();
+        while (try walk.next()) |stmt_id| {
+            const stmt = store.getCFStmt(stmt_id);
+            if (stmt != .assign_call) continue;
+            const callee = stmt.assign_call.proc;
+            if (entered.isSet(@backingInt(callee)) or !isCandidate(store.getProcSpecImmediate(callee))) continue;
+            try sites.append(allocator, .{ .callee = callee, .caller = caller, .stmt = stmt_id });
+        }
+    }
+    var calls = try CallSites.init(allocator, store.procSpecCount(), try sites.toOwnedSlice(allocator));
+    defer calls.deinit(allocator);
+    try runWithCalls(allocator, store, entered, &calls, guarded_reads);
+}
+
+/// `run`, given every direct call of each candidate procedure.
+pub fn runWithCalls(
+    allocator: Allocator,
+    store: *LirStore,
+    entered: *const std.bit_set.DynamicBitSetUnmanaged,
+    calls: *const CallSites,
+    guarded_reads: ?*const std.DynamicBitSetUnmanaged,
+) Allocator.Error!void {
+    var pass = Pass{ .allocator = allocator, .store = store, .guarded_reads = guarded_reads, .calls = calls };
     defer pass.deinit();
     if (!try pass.collectParams(entered)) return;
-    try pass.scan();
-    try pass.solve();
+    for (0..store.procSpecCount()) |proc_index| {
+        if (pass.changeable[proc_index] and store.getProcSpecImmediate(@fromBackingInt(@intCast(proc_index))).args.len != 0) {
+            try pass.examine(@fromBackingInt(@intCast(proc_index)));
+        }
+    }
+    // The callers of a procedure that loses a parameter lose the argument,
+    // and with it possibly the definitions that fed it, so their bodies join
+    // the examined ones. That only adds live locals, so the procedures that
+    // lose a parameter only shrink, and the examined bodies settle.
+    while (true) {
+        try pass.solve();
+        if (!try pass.decide()) return;
+        const examined_before = pass.stmts.items.len;
+        for (pass.pruned.items) |proc_index| {
+            for (calls.of(proc_index)) |site| try pass.examine(site.caller);
+        }
+        if (pass.stmts.items.len == examined_before) break;
+    }
     try pass.rewrite();
+}
+
+fn startWalk(store: *const LirStore, proc_id: LirProcSpecId, scratch: *BodyClone.AnalysisScratch) Allocator.Error!?BodyClone.ReachableStmts {
+    const proc = store.getProcSpecImmediate(proc_id);
+    const body = proc.body.get() orelse return null;
+    var walk = try BodyClone.ReachableStmts.initWithScratch(store, body, scratch);
+    errdefer walk.deinit();
+    const join_points = store.getJoinPointSpan(proc.join_points);
+    for (0..join_points.len) |index| try walk.work.append(walk.allocator, GuardedList.at(join_points, index).body);
+    return walk;
 }
 
 /// One argument position of a procedure whose parameters may change, chained
 /// to the next position the same local is the parameter of.
 const Param = struct { proc: u32, position: u32, next: collections.OptionalU32 };
 
-/// `Pass.defs` entry of a local nothing defines.
+/// `Pass.defs` entry of a local no examined statement defines.
 const no_def: u32 = std.math.maxInt(u32);
 /// `Pass.defs` entry of a local defined more than once, or by a statement that
 /// is not pure.
@@ -80,39 +190,40 @@ const Pass = struct {
     allocator: Allocator,
     store: *LirStore,
     guarded_reads: ?*const std.DynamicBitSetUnmanaged,
+    calls: *const CallSites,
+    scratch: ?BodyClone.AnalysisScratch = null,
     /// Procedures whose parameters may change.
     changeable: []bool = &.{},
+    /// Procedures whose bodies are examined.
+    examined: []bool = &.{},
+    /// Examined statements, in examination order.
+    stmts: std.ArrayList(CFStmtId) = .empty,
     /// Every argument position of procedures whose parameters may change.
     param_positions: std.ArrayList(Param) = .empty,
     /// Each parameter local's first entry in `param_positions`.
     params: collections.DenseMap(LocalId, u32) = undefined,
-    /// Per local, the single pure statement defining it, `no_def`, or
-    /// `other_def`.
+    /// Per local, the single examined pure statement defining it, `no_def`,
+    /// or `other_def`.
     defs: []u32 = &.{},
-    /// Calls of procedures whose parameters may change, grouped by callee.
-    calls: []CFStmtId = &.{},
-    /// Each procedure's range of `calls`.
-    call_start: []u32 = &.{},
     live: std.bit_set.DynamicBitSetUnmanaged = .{},
     work: std.ArrayList(LocalId) = .empty,
+    /// Procedures that lose a parameter, and per procedure (indexed like
+    /// `param_positions`), whether its parameter at each position stays.
+    pruned: std.ArrayList(u32) = .empty,
+    keeps: std.bit_set.DynamicBitSetUnmanaged = .{},
 
     fn deinit(self: *Pass) void {
         if (self.changeable.len != 0) self.params.deinit();
+        if (self.scratch) |*scratch| scratch.deinit();
         self.param_positions.deinit(self.allocator);
         self.allocator.free(self.changeable);
+        self.allocator.free(self.examined);
+        self.stmts.deinit(self.allocator);
         self.allocator.free(self.defs);
-        self.allocator.free(self.calls);
-        self.allocator.free(self.call_start);
         self.live.deinit(self.allocator);
         self.work.deinit(self.allocator);
-    }
-
-    fn stmts(self: *const Pass) []const LIR.CFStmt {
-        return self.store.getCFStmts();
-    }
-
-    fn procCalls(self: *const Pass, callee: usize) []const CFStmtId {
-        return self.calls[self.call_start[callee]..self.call_start[callee + 1]];
+        self.pruned.deinit(self.allocator);
+        self.keeps.deinit(self.allocator);
     }
 
     /// Decide which procedures' parameters may change and index their
@@ -123,15 +234,19 @@ const Pass = struct {
         var any = false;
         for (0..proc_count) |proc_index| {
             if (entered.isSet(proc_index)) continue;
-            const proc = store.getProcSpecImmediate(@fromBackingInt(@intCast(proc_index)));
-            if (proc.args.len != 0 and mayChangeParams(proc)) any = true;
+            if (isCandidate(store.getProcSpecImmediate(@fromBackingInt(@intCast(proc_index))))) any = true;
         }
         if (!any) return false;
 
         self.changeable = try self.allocator.alloc(bool, proc_count);
         @memset(self.changeable, false);
+        self.examined = try self.allocator.alloc(bool, proc_count);
+        @memset(self.examined, false);
+        self.scratch = BodyClone.AnalysisScratch.init(self.allocator);
         self.params = collections.DenseMap(LocalId, u32).init(self.allocator);
         self.live = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(self.allocator, store.localCount());
+        self.defs = try self.allocator.alloc(u32, store.localCount());
+        @memset(self.defs, no_def);
         for (0..proc_count) |proc_index| {
             if (entered.isSet(proc_index)) continue;
             const proc = store.getProcSpecImmediate(@fromBackingInt(@intCast(proc_index)));
@@ -148,63 +263,52 @@ const Pass = struct {
             if (proc.erased_reuse_arg.get()) |marker| try self.markLive(marker);
             if (proc.erased_capture_arg.get()) |marker| try self.markLive(marker);
         }
-        return true;
-    }
-
-    /// Record every local's definition and every call of a procedure whose
-    /// parameters may change, and seed liveness with every read that is live
-    /// whatever the solution.
-    fn scan(self: *Pass) Allocator.Error!void {
-        const store = self.store;
-        const all = self.stmts();
-        const proc_count = store.procSpecCount();
-
-        self.defs = try self.allocator.alloc(u32, store.localCount());
-        @memset(self.defs, no_def);
-        self.call_start = try self.allocator.alloc(u32, proc_count + 1);
-        @memset(self.call_start, 0);
         // A local's metadata names are read wherever the local is, by
         // statements, ARC, and the backends, though no operand names them.
         for (0..store.localCount()) |index| {
             try PruneJoinParams.tryForEachMetadataLocal(store, @fromBackingInt(@intCast(index)), self, Pass.markLive);
         }
-        for (all, 0..) |stmt, index| {
-            var defs: DefCollector = .{ .pass = self, .stmt = @intCast(index) };
-            try BodyClone.tryForEachStmtDef(store, stmt, &defs, DefCollector.note);
-            if (stmt == .assign_call and self.changeable[@backingInt(stmt.assign_call.proc)]) {
-                self.call_start[@backingInt(stmt.assign_call.proc) + 1] += 1;
-            }
-        }
-        for (1..proc_count + 1) |callee| self.call_start[callee] += self.call_start[callee - 1];
-        self.calls = try self.allocator.alloc(CFStmtId, self.call_start[proc_count]);
-        const cursor = try self.allocator.dupe(u32, self.call_start[0..proc_count]);
-        defer self.allocator.free(cursor);
+        return true;
+    }
 
-        for (all, 0..) |stmt, index| {
-            const stmt_id: CFStmtId = @fromBackingInt(@intCast(index));
-            if (stmt == .assign_call and self.changeable[@backingInt(stmt.assign_call.proc)]) {
-                const callee = @backingInt(stmt.assign_call.proc);
-                self.calls[cursor[callee]] = stmt_id;
-                cursor[callee] += 1;
-                // Arguments past the explicit parameters (a dynamic result's
-                // storage) are live.
-                const explicit = store.getProcSpecImmediate(stmt.assign_call.proc).args.len;
-                const call_args = store.getLocalSpan(stmt.assign_call.args);
-                std.debug.assert(call_args.len >= explicit);
-                for (explicit..call_args.len) |arg_index| try self.markLive(GuardedList.at(call_args, arg_index));
-                continue;
-            }
-            try BodyClone.tryForEachStmtDef(store, stmt, self, Pass.markIfParam);
-            if (BodyClone.definedTarget(stmt)) |target| {
-                if (self.defs[@backingInt(target)] == index) continue;
-            }
-            try BodyClone.tryForEachStmtRead(store, stmt, self, Pass.markLive);
-            if (stmt == .join) {
-                const extra = store.stmtRowOrDefault(stmt.join.extra);
-                try self.markSpanLive(extra.retained);
-                try self.markSpanLive(extra.maybe_uninitialized_params);
-                try self.markSpanLive(extra.maybe_uninitialized_conditions);
-            }
+    /// Record the definitions of `proc_id`'s statements and seed liveness with
+    /// every read that is live whatever the solution.
+    fn examine(self: *Pass, proc_id: LirProcSpecId) Allocator.Error!void {
+        const proc_index = @backingInt(proc_id);
+        if (self.examined[proc_index]) return;
+        self.examined[proc_index] = true;
+        var walk = try startWalk(self.store, proc_id, &self.scratch.?) orelse return;
+        defer walk.deinit();
+        while (try walk.next()) |stmt_id| {
+            try self.stmts.append(self.allocator, stmt_id);
+            try self.note(stmt_id);
+        }
+    }
+
+    fn note(self: *Pass, stmt_id: CFStmtId) Allocator.Error!void {
+        const store = self.store;
+        const stmt = store.getCFStmt(stmt_id);
+        var defs: DefCollector = .{ .pass = self, .stmt = @backingInt(stmt_id) };
+        try BodyClone.tryForEachStmtDef(store, stmt, &defs, DefCollector.note);
+        if (stmt == .assign_call and self.changeable[@backingInt(stmt.assign_call.proc)]) {
+            // Arguments past the explicit parameters (a dynamic result's
+            // storage) are live.
+            const explicit = store.getProcSpecImmediate(stmt.assign_call.proc).args.len;
+            const call_args = store.getLocalSpan(stmt.assign_call.args);
+            std.debug.assert(call_args.len >= explicit);
+            for (explicit..call_args.len) |arg_index| try self.markLive(GuardedList.at(call_args, arg_index));
+            return;
+        }
+        try BodyClone.tryForEachStmtDef(store, stmt, self, Pass.markIfParam);
+        if (BodyClone.definedTarget(stmt)) |target| {
+            if (self.defs[@backingInt(target)] == @backingInt(stmt_id)) return;
+        }
+        try BodyClone.tryForEachStmtRead(store, stmt, self, Pass.markLive);
+        if (stmt == .join) {
+            const extra = store.stmtRowOrDefault(stmt.join.extra);
+            try self.markSpanLive(extra.retained);
+            try self.markSpanLive(extra.maybe_uninitialized_params);
+            try self.markSpanLive(extra.maybe_uninitialized_conditions);
         }
     }
 
@@ -215,73 +319,90 @@ const Pass = struct {
         while (self.work.pop()) |local| {
             const def = self.defs[@backingInt(local)];
             if (def != no_def and def != other_def) {
-                try BodyClone.tryForEachStmtRead(store, self.stmts()[def], self, Pass.markLive);
+                try BodyClone.tryForEachStmtRead(store, store.getCFStmt(@fromBackingInt(def)), self, Pass.markLive);
             }
             var cursor: ?u32 = self.params.get(local);
             while (cursor) |index| : (cursor = self.param_positions.items[index].next.get()) {
                 const param = self.param_positions.items[index];
-                for (self.procCalls(param.proc)) |call_id| {
-                    const call = store.getCFStmt(call_id).assign_call;
+                for (self.calls.of(param.proc)) |site| {
+                    const call = store.getCFStmt(site.stmt).assign_call;
                     try self.markLive(GuardedList.at(store.getLocalSpan(call.args), param.position));
                 }
             }
         }
     }
 
-    /// Remove every parameter that is not live and each call's argument at
-    /// its position, then delete every pure definition whose target is not
-    /// live.
+    /// Fix which parameters stay; report whether any procedure loses one.
+    fn decide(self: *Pass) Allocator.Error!bool {
+        const store = self.store;
+        self.pruned.clearRetainingCapacity();
+        self.keeps.deinit(self.allocator);
+        self.keeps = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(self.allocator, self.param_positions.items.len);
+        for (self.param_positions.items, 0..) |param, index| {
+            const args = store.getLocalSpan(store.getProcSpecImmediate(@fromBackingInt(param.proc)).args);
+            if (self.live.isSet(@backingInt(GuardedList.at(args, param.position)))) self.keeps.set(index);
+        }
+        var index: usize = 0;
+        while (index < self.param_positions.items.len) {
+            const proc = self.param_positions.items[index].proc;
+            const arg_count = store.getProcSpecImmediate(@fromBackingInt(proc)).args.len;
+            var all = true;
+            for (index..index + arg_count) |position| all = all and self.keeps.isSet(position);
+            if (!all) try self.pruned.append(self.allocator, proc);
+            index += arg_count;
+        }
+        return self.pruned.items.len != 0;
+    }
+
+    /// Remove every parameter `decide` dropped and each call's argument at
+    /// its position, then delete every examined pure definition whose target
+    /// is not live.
     fn rewrite(self: *Pass) Allocator.Error!void {
         const store = self.store;
-        const proc_count = store.procSpecCount();
         var kept = std.ArrayList(LocalId).empty;
         defer kept.deinit(self.allocator);
         var call_kept = std.ArrayList(LocalId).empty;
         defer call_kept.deinit(self.allocator);
 
-        var pruned_any = false;
-        for (0..proc_count) |proc_index| {
-            if (!self.changeable[proc_index]) continue;
-            const proc_id: LirProcSpecId = @fromBackingInt(@intCast(proc_index));
+        var first: usize = 0;
+        for (self.pruned.items) |proc_index| {
+            const proc_id: LirProcSpecId = @fromBackingInt(proc_index);
+            while (self.param_positions.items[first].proc != proc_index) first += 1;
             const args = store.getLocalSpan(store.getProcSpecImmediate(proc_id).args);
             const arg_count = args.len;
             kept.clearRetainingCapacity();
             for (0..arg_count) |position| {
-                const arg = GuardedList.at(args, position);
-                if (self.live.isSet(@backingInt(arg))) try kept.append(self.allocator, arg);
+                if (self.keeps.isSet(first + position)) try kept.append(self.allocator, GuardedList.at(args, position));
             }
-            if (kept.items.len == arg_count) continue;
-            pruned_any = true;
-            for (self.procCalls(proc_index)) |call_id| {
-                const call_args = store.getLocalSpan(store.getCFStmt(call_id).assign_call.args);
-                const params = store.getLocalSpan(store.getProcSpecImmediate(proc_id).args);
+            for (self.calls.of(proc_index)) |site| {
+                const call_args = store.getLocalSpan(store.getCFStmt(site.stmt).assign_call.args);
                 call_kept.clearRetainingCapacity();
                 for (0..call_args.len) |index| {
-                    if (index < arg_count and !self.live.isSet(@backingInt(GuardedList.at(params, index)))) continue;
+                    if (index < arg_count and !self.keeps.isSet(first + index)) continue;
                     try call_kept.append(self.allocator, GuardedList.at(call_args, index));
                 }
                 const span = try store.addLocalSpan(call_kept.items);
-                store.getCFStmtPtr(call_id).assign_call.args = span;
+                store.getCFStmtPtr(site.stmt).assign_call.args = span;
             }
             const span = try store.addLocalSpan(kept.items);
             store.getProcSpecPtr(proc_id).args = span;
         }
-        if (!pruned_any) return;
 
         var deleted = Deleted.init(self.allocator);
         defer deleted.deinit();
-        for (self.stmts(), 0..) |stmt, index| {
+        for (self.stmts.items) |stmt_id| {
+            const stmt = store.getCFStmt(stmt_id);
             const target = BodyClone.definedTarget(stmt) orelse continue;
-            if (self.defs[@backingInt(target)] != index or self.live.isSet(@backingInt(target))) continue;
-            try deleted.map.put(@fromBackingInt(@intCast(index)), pureNext(stmt).?);
+            if (self.defs[@backingInt(target)] != @backingInt(stmt_id) or self.live.isSet(@backingInt(target))) continue;
+            try deleted.map.put(stmt_id, pureNext(stmt).?);
         }
         if (deleted.map.count() == 0) return;
-        for (0..self.stmts().len) |index| {
-            const stmt_id: CFStmtId = @fromBackingInt(@intCast(index));
+        for (self.stmts.items) |stmt_id| {
             if (deleted.map.contains(stmt_id)) continue;
             BodyClone.redirectSuccessors(store, stmt_id, &deleted, Deleted.resolve);
         }
-        for (0..proc_count) |proc_index| {
+        for (self.examined, 0..) |was_examined, proc_index| {
+            if (!was_examined) continue;
             const proc_id: LirProcSpecId = @fromBackingInt(@intCast(proc_index));
             const proc = store.getProcSpecPtr(proc_id);
             const body = proc.body.get() orelse continue;
@@ -315,7 +436,7 @@ const Pass = struct {
 
 /// Whether this program chooses the procedure's signature, given that only
 /// direct calls in its bodies enter it.
-fn mayChangeParams(proc: *const LIR.LirProcSpec) bool {
+pub fn mayChangeParams(proc: *const LIR.LirProcSpec) bool {
     if (proc.body.get() == null) return false;
     if (proc.abi != .roc) return false;
     if (proc.hosted.get() != null) return false;
@@ -332,14 +453,22 @@ const DefCollector = struct {
     pass: *Pass,
     stmt: u32,
 
+    /// A second definition makes the first one's reads live whatever the
+    /// solution, since its target no longer names one value.
     fn note(self: *DefCollector, local: LocalId) Allocator.Error!void {
-        const def = &self.pass.defs[@backingInt(local)];
+        const pass = self.pass;
+        const def = &pass.defs[@backingInt(local)];
         if (def.* != no_def) {
+            if (def.* != other_def and def.* != self.stmt) {
+                const first = def.*;
+                def.* = other_def;
+                try BodyClone.tryForEachStmtRead(pass.store, pass.store.getCFStmt(@fromBackingInt(first)), pass, Pass.markLive);
+            }
             def.* = other_def;
             return;
         }
-        const stmt = self.pass.stmts()[self.stmt];
-        def.* = if (pureNext(stmt) != null and !PruneJoinParams.readCanFailIn(self.pass.guarded_reads, stmt)) self.stmt else other_def;
+        const stmt = pass.store.getCFStmt(@fromBackingInt(self.stmt));
+        def.* = if (pureNext(stmt) != null and !PruneJoinParams.readCanFailIn(pass.guarded_reads, stmt)) self.stmt else other_def;
     }
 };
 

@@ -2431,7 +2431,7 @@ fn finishLoweredOutput(
     // value at the call, which keeps it shared past any consuming use before
     // the call (design.md "Unread Procedure-Parameter Pruning").
     var prune_params_scope = PassStepScope.begin(target.timing, .prune_proc_params);
-    try PruneProcParams.run(allocator, &lowered.lir_result.store, &entered, compact_guarded);
+    try PruneProcParams.runWithCalls(allocator, &lowered.lir_result.store, &entered.entered, &entered.calls, compact_guarded);
     prune_params_scope.end();
     PassDump.program(&lowered.lir_result, "after_prune_proc_params");
     if (target.scoped_gvn) {

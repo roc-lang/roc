@@ -17,6 +17,7 @@ const LirProgram = core.Program;
 const LirStore = core.LirStore;
 const GuardedList = collections.GuardedList;
 const BodyClone = @import("body_clone.zig");
+const PruneProcParams = @import("prune_proc_params.zig");
 
 /// Remove proc specs unreachable from roots, closed static initializers, and
 /// explicit constant callable plans, then rewrite every retained proc reference
@@ -31,27 +32,47 @@ pub fn runWithFrozen(result: *LirProgram.Result, frozen: *LirProgram.FrozenStati
     try compactProgram(result, frozen);
 }
 
+/// What `runReportingEntered` reports, in the compact id space.
+pub const Entered = struct {
+    /// Every procedure something other than a direct call enters.
+    entered: std.bit_set.DynamicBitSetUnmanaged,
+    /// Every direct call of a procedure `entered` leaves unmarked that is a
+    /// `PruneProcParams.isCandidate`.
+    calls: PruneProcParams.CallSites,
+
+    pub fn deinit(self: *Entered, allocator: Allocator) void {
+        self.entered.deinit(allocator);
+        self.calls.deinit(allocator);
+    }
+};
+
 /// Compact the program as `runWithFrozen` does (as `run` does when
 /// `frozen` is null), and report, in the compact id space, every procedure
 /// something other than a direct call enters: a root, an exported or
 /// compile-time procedure, a static initializer, and every procedure whose
 /// address a statement, plan, or data value takes. Every other retained
-/// procedure is entered only by `assign_call` statements of retained bodies.
+/// procedure is entered only by `assign_call` statements of retained bodies,
+/// and the walk that remaps those bodies records each such call of a
+/// candidate for parameter pruning.
 pub fn runReportingEntered(
     allocator: Allocator,
     result: *LirProgram.Result,
     frozen: ?*LirProgram.FrozenStaticData,
-) Allocator.Error!std.bit_set.DynamicBitSetUnmanaged {
+) Allocator.Error!Entered {
     var pass = try Pass.init(result, frozen);
     defer pass.deinit();
+    pass.report_calls = true;
     try pass.run();
     var entered = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, result.store.procSpecCount());
+    errdefer entered.deinit(allocator);
     for (pass.entered, 0..) |is_entered, old_index| {
         if (!is_entered) continue;
         const new = pass.old_to_new.get(old_index) orelse reachableProcInvariant("an entered procedure was not retained");
         entered.set(@backingInt(new));
     }
-    return entered;
+    if (pass.candidates.len == 0) return .{ .entered = entered, .calls = .empty };
+    const sites = try allocator.dupe(PruneProcParams.CallSite, pass.call_sites.items);
+    return .{ .entered = entered, .calls = try PruneProcParams.CallSites.init(allocator, result.store.procSpecCount(), sites) };
 }
 
 fn compactProgram(result: *LirProgram.Result, frozen: ?*LirProgram.FrozenStaticData) Allocator.Error!void {
@@ -108,6 +129,12 @@ const Pass = struct {
     export_queue: std.ArrayList(LirProgram.StaticDataSymbolId),
     plan_stack: std.ArrayList(LirProgram.ConstPlanId),
     stmt_stack: std.ArrayList(LIR.CFStmtId),
+    /// Whether to record the direct calls of parameter-pruning candidates.
+    report_calls: bool = false,
+    /// Per compact procedure id, whether it is a candidate whose direct
+    /// calls are recorded; empty when none is.
+    candidates: []bool = &.{},
+    call_sites: std.ArrayList(PruneProcParams.CallSite) = .empty,
     /// The compile-time values this program's own roots produce, which a
     /// program with completed values evaluates itself; built on first use.
     own_values: ?std.AutoHashMapUnmanaged(OwnValue, void) = null,
@@ -223,6 +250,8 @@ const Pass = struct {
         self.old_export_to_new.deinit(self.allocator);
         self.allocator.free(self.reachable_exports);
         self.stmt_stack.deinit(self.allocator);
+        self.allocator.free(self.candidates);
+        self.call_sites.deinit(self.allocator);
         self.proc_queue.deinit(self.allocator);
         self.static_data_queue.deinit(self.allocator);
         self.export_queue.deinit(self.allocator);
@@ -473,19 +502,42 @@ const Pass = struct {
 
     fn remapReachableProcBodies(self: *Pass) Allocator.Error!void {
         self.visited_stmts.unsetAll();
+        if (self.report_calls) try self.findCandidates();
         for (0..self.store.procSpecCount()) |index| {
             if (!self.reachable[index]) continue;
+            const caller = self.old_to_new.get(index).?;
             const proc = self.store.getProcSpec(@fromBackingInt(@intCast(@as(u32, @intCast(index)))));
-            if (proc.body.get()) |body| try self.remapStmtProcRefs(body);
+            if (proc.body.get()) |body| try self.remapStmtProcRefs(body, caller);
             const join_points = self.store.getJoinPointSpan(proc.join_points);
             for (0..join_points.len) |join_index| {
                 const join_point = GuardedList.at(join_points, join_index);
-                try self.remapStmtProcRefs(join_point.body);
+                try self.remapStmtProcRefs(join_point.body, caller);
             }
         }
     }
 
-    fn remapStmtProcRefs(self: *Pass, body: LIR.CFStmtId) Allocator.Error!void {
+    /// Mark the retained procedures only direct calls enter that are
+    /// parameter-pruning candidates, by compact id.
+    fn findCandidates(self: *Pass) Allocator.Error!void {
+        var any = false;
+        for (self.reachable, 0..) |is_reachable, index| {
+            if (!is_reachable or self.entered[index]) continue;
+            if (PruneProcParams.isCandidate(self.store.getProcSpecImmediate(@fromBackingInt(@intCast(index))))) any = true;
+        }
+        if (!any) return;
+        var count: usize = 0;
+        for (self.reachable) |is_reachable| count += @intFromBool(is_reachable);
+        self.candidates = try self.allocator.alloc(bool, count);
+        @memset(self.candidates, false);
+        for (self.reachable, 0..) |is_reachable, index| {
+            if (!is_reachable or self.entered[index]) continue;
+            if (PruneProcParams.isCandidate(self.store.getProcSpecImmediate(@fromBackingInt(@intCast(index))))) {
+                self.candidates[@backingInt(self.old_to_new.get(index).?)] = true;
+            }
+        }
+    }
+
+    fn remapStmtProcRefs(self: *Pass, body: LIR.CFStmtId, caller: LIR.LirProcSpecId) Allocator.Error!void {
         try self.stmt_stack.append(self.allocator, body);
         while (self.stmt_stack.pop()) |stmt_id| {
             const stmt_index = @backingInt(stmt_id);
@@ -497,6 +549,12 @@ const Pass = struct {
             try BodyClone.appendSuccessors(self.store, &self.stmt_stack, stmt_id, self.allocator);
             try self.remapStmtRefs(stmt_id);
             BodyClone.redirectSuccessors(self.store, stmt_id, self, remapStmt);
+            if (self.candidates.len != 0) {
+                const stmt = self.store.getCFStmtImmediate(stmt_id);
+                if (stmt.* == .assign_call and self.candidates[@backingInt(stmt.assign_call.proc)]) {
+                    try self.call_sites.append(self.allocator, .{ .callee = stmt.assign_call.proc, .caller = caller, .stmt = self.remapStmt(stmt_id) });
+                }
+            }
         }
     }
 
