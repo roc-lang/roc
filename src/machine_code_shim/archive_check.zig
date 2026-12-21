@@ -45,8 +45,6 @@ const Contract = struct {
     /// executable's C runtime then allocates. The interpreter keeps per-thread
     /// state; the freestanding machine-code shim has no TLS startup of its own.
     tls: bool,
-    /// libSystem routines this shim calls beyond `darwin_imports`.
-    darwin_imports: []const []const u8 = &.{},
 };
 /// The most exports any contract has.
 const max_exports = 4;
@@ -64,6 +62,7 @@ const machine_code: Contract = .{
         symbols.roc_shim_get_ops,
         symbols.roc_entrypoint,
         symbols.roc_shim_default_main,
+        symbols.roc_isolated_run,
     },
     .imports = &(symbols.runtime_set ++ .{
         symbols.roc_shim_hosted_fns,
@@ -91,8 +90,6 @@ const interpreter: Contract = .{
         symbols.roc_shim_hosted_count,
     } ++ in_process_recorders),
     .tls = true,
-    // The crash boundary's jumps (src/sljmp/unix.zig), without the signal mask.
-    .darwin_imports = &.{ "_setjmp", "_longjmp" },
 };
 
 comptime {
@@ -134,6 +131,8 @@ const darwin_imports = [_][]const u8{
                    "memset_pattern16",
     // libunwind's registration of a run image's call frame information.
           "__register_frame",      "__deregister_frame",
+    // Leaving crashed Roc code (`sljmp`).
+    "_setjmp",               "_longjmp",
 };
 const windows_imports = c_imports ++ .{
     // Kernel32/ntdll APIs used by the mapping and minimal std.Io implementations.
@@ -179,8 +178,7 @@ const Check = struct {
         const permitted = switch (self.os) {
             .linux => contains(&linux_imports, name) or
                 (self.contract.tls and contains(&linux_tls_imports, name)),
-            .macos => contains(&darwin_imports, name) or contains(&c_imports, name) or
-                contains(self.contract.darwin_imports, name),
+            .macos => contains(&darwin_imports, name) or contains(&c_imports, name),
             .windows => contains(&windows_imports, if (std.mem.startsWith(u8, name, "__imp_")) name[6..] else name),
         };
         if (!permitted) {
@@ -759,7 +757,7 @@ test "COFF parser checks weak externs and skips auxiliary records" {
 }
 
 /// A one-section COFF object whose section is a COMDAT, holding an 8-byte
-/// value with one relocation against symbol 3, and whose symbols are
+/// value with one relocation against the last symbol, and whose symbols are
 /// external definitions in that section, named `names`.
 fn testCoffObject(bytes: *[512]u8, names: []const []const u8) []u8 {
     const table_start = 20 + 40 + 8 + 10;
@@ -776,7 +774,7 @@ fn testCoffObject(bytes: *[512]u8, names: []const []const u8) []u8 {
     putInt(u16, bytes, 20 + 32, 1);
     putInt(u32, bytes, 20 + 36, 0x40001040); // read-only initialized COMDAT
     putInt(u64, bytes, 60, 0x12345678);
-    putInt(u32, bytes, 68 + 4, 3); // Relocation addresses symbol index 3.
+    putInt(u32, bytes, 68 + 4, @intCast(names.len - 1)); // The relocation addresses the last symbol.
     putInt(u16, bytes, 68 + 8, 1); // IMAGE_REL_AMD64_ADDR64
     var strsize: usize = 4;
     for (names, 0..) |name, i| {
@@ -812,7 +810,7 @@ test "COFF preparation preserves relocations and indexes only public roots" {
     const object = testCoffObject(&bytes, names);
     const original = bytes;
     try localizeCoff(object, &machine_code);
-    try std.testing.expectEqual(@as(u8, 3), bytes[table_start + 3 * 18 + 16]);
+    try std.testing.expectEqual(@as(u8, 3), bytes[table_start + exports.len * 18 + 16]);
     for (0..exports.len) |i| try std.testing.expectEqual(@as(u8, 2), bytes[table_start + i * 18 + 16]);
     try std.testing.expectEqualSlices(u8, original[60..78], bytes[60..78]);
     try std.testing.expectEqual(@as(u32, 0), (try int(u32, object, 56)) & 0x1000);
