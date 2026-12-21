@@ -20002,11 +20002,12 @@ metadata.
 
 The Boxy runtime builds the common shapes without a call. A descriptor without
 `flags.recursive` has no recursion box among its components, so every operand
-is moved by a byte copy. When each of those is 0, 1, 2, 4, 8, 16, or 24 bytes
-and a tag has at most one payload, construction is loads and stores in the
-entry point itself, which then saves no registers. A record in structural
-order that is given all its fields has unwritten bytes only after its last
-one, since its fields are sorted by descending alignment. Every other record
+is moved by a byte copy. When each operand is at most 32 bytes, at most 16
+bytes are left to clear, and a tag has at most one payload, construction is
+loads and stores in the entry point itself. A record in structural order that
+is given all its fields has unwritten bytes only after its last one, since its
+fields are sorted by descending alignment; a record in declared order takes
+this path only when its fields leave no unwritten bytes. Every other record
 and tag takes the general path, and both paths write the same bytes. Releasing
 the box a moved component leaves behind returns at once for a descriptor
 without `flags.recursive`.
