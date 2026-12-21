@@ -3,6 +3,7 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 import pf.Bench
 import pf.Fuzz
 import pf.Star
+import OraclePolicy
 
 Input : { start : U8, end : U8, inclusive : Bool }
 
@@ -39,7 +40,7 @@ test! = |input| {
 		crash "range differs from widened arithmetic"
 	}
 	# The exact size hint permits a single byte buffer plus its header.
-	if measured.stats.allocs + measured.stats.reallocs > 1 or measured.stats.requested_bytes > 64 + values.len() {
+	if OraclePolicy.lss_violated(measured.stats.allocs + measured.stats.reallocs > 1 or measured.stats.requested_bytes > 64 + values.len()) {
 		crash "range allocated more than one exact-sized buffer"
 	}
 	if input.start > input.end {
