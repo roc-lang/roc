@@ -13,12 +13,17 @@
 # by the extra iterations. Instruction counts are exact and repeatable, so this
 # measures the generated code rather than the machine it runs on.
 #
-# Each budget leaves room for unrelated code generation changes. A loop that
-# exceeds one has lost one of the properties above.
+# Each budget leaves about a tenth of the loop's cost as room for unrelated
+# code generation changes.
 set -euo pipefail
 
 if [ "$(uname -s)" != "Linux" ]; then
     echo "dev range loop cost check needs Valgrind, which is Linux-only here"
+    exit 0
+fi
+
+if [ "$(uname -m)" != "x86_64" ]; then
+    echo "dev range loop cost budgets are x86-64 instruction counts"
     exit 0
 fi
 
@@ -42,8 +47,8 @@ extra_iterations=$(((${#long_count} - ${#short_count}) * 1000))
 
 # strategy:largest instruction count per iteration
 budgets=(
-    "no:NO_BUDGET"
-    "yes:YES_BUDGET"
+    "no:4150"
+    "yes:850"
 )
 
 count_instructions() {

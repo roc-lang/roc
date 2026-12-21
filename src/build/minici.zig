@@ -343,7 +343,7 @@ const jobs = [_]Job{
     .{
         .name = "run-check-dev-range-loop-cost",
         .placement = .primary_host,
-        .skip_reason = if (builtin.os.tag == .linux) null else "needs Valgrind on a Linux host (see ci/check_dev_range_loop_cost.sh)\n",
+        .skip_reason = if (host_is_linux_x86_64) null else "needs Valgrind on a Linux x86-64 host (see ci/check_dev_range_loop_cost.sh)\n",
         .fast_skip_reason = "skipped by --minici-fast (Valgrind codegen check)\n",
     },
     .{
