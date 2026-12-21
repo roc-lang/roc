@@ -1847,7 +1847,7 @@ checker recovery. The recovery rules:
   own dispatch and what derives from it, a loop's iterable for what derives
   from the loop's dispatch, and otherwise the failure expression of the queued
   entry carrying it, if it has one. In `match h { 1 => [1] }` over a
-  `List(I32 -> I64)`, the element equality that the pattern's `is_eq` leaves
+  `List(I32 -> I64)`, the item equality that the pattern's `is_eq` leaves
   behind fails at the pattern and retires the `match`, never the branch body
   being checked when the queue drains.
 - A literal expression whose conversion checking seals as rejected when it
