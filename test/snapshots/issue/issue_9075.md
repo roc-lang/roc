@@ -13,36 +13,65 @@ y = 5 |> call(|i| {i + 1})
 main = "${y}"
 ~~~
 # EXPECTED
-INVALID VAR UPDATE TARGET - issue_9075.md:4:5:4:6
+TYPE MISMATCH - issue_9075.md:6:11:6:12
 # PROBLEMS
 ~~~clojure
 (reports
 	(report
 		(severity runtime_error)
-		(title "Invalid Var Update Target")
-		(region (start 4 5) (end 4 6))
+		(title "Type Mismatch")
+		(region (start 6 11) (end 6 12))
 		(headline
-			(reflow "The left side of ")
-			(annotated code "->")
-			(reflow " must be a ")
-			(annotated keyword "var")
-			(reflow " binding."))
+			(reflow "This expression is used in an unexpected way."))
 		(document
-			(source-region (file "issue_9075.md") (start 4 5) (end 4 6) (annotation error) (line-text "y = 5 |> call(|i| {i + 1})"))
+			(source-region (file "issue_9075.md") (start 6 11) (end 6 12) (annotation error) (line-text "main = \"${y}\""))
 			(line-break)
-			(reflow "A var update call, like ")
-			(annotated code "$items->append(item)")
-			(reflow ", calls a method on a ")
-			(annotated keyword "var")
-			(reflow " binding and stores the result back into that binding. To pass a value to a function, use ")
-			(annotated code "|>")
+			(reflow "It has the type:")
+			(line-break)
+			(line-break)
+			(annotation-start code-block)
+			(indent 1)
+			(text "item")
+			(line-break)
+			(indent 1)
+			(text "  where [")
+			(line-break)
+			(indent 1)
+			(text "    item.from_numeral : Numeral -> Try(item, [InvalidNumeral(Str)]),")
+			(line-break)
+			(indent 1)
+			(text "    item.plus : item, item -> item,")
+			(line-break)
+			(indent 1)
+			(text "  ]")
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(reflow "But you are trying to use it as:")
+			(line-break)
+			(line-break)
+			(annotation-start code-block)
+			(indent 1)
+			(text "Str")
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(annotated emphasis "Hint:")
+			(reflow " ")
+			(reflow "Convert it to a")
+			(reflow " ")
+			(annotated code "Str")
+			(reflow " ")
+			(reflow "with")
+			(reflow " ")
+			(annotated code ".to_str()")
 			(reflow "."))))
 ~~~
 # TOKENS
 ~~~zig
 LowerIdent,OpColon,LowerIdent,Comma,OpenRound,LowerIdent,OpArrow,LowerIdent,CloseRound,OpArrow,LowerIdent,
 LowerIdent,OpAssign,OpBar,LowerIdent,Comma,LowerIdent,OpBar,OpenCurly,LowerIdent,NoSpaceOpenRound,LowerIdent,CloseRound,CloseCurly,
-LowerIdent,OpAssign,Int,OpArrow,LowerIdent,NoSpaceOpenRound,OpBar,LowerIdent,OpBar,OpenCurly,LowerIdent,OpPlus,Int,CloseCurly,CloseRound,
+LowerIdent,OpAssign,Int,OpPizza,LowerIdent,NoSpaceOpenRound,OpBar,LowerIdent,OpBar,OpenCurly,LowerIdent,OpPlus,Int,CloseCurly,CloseRound,
 LowerIdent,OpAssign,StringStart,StringPart,OpenStringInterpolation,LowerIdent,CloseStringInterpolation,StringPart,StringEnd,
 EndOfFile,
 ~~~
@@ -71,10 +100,10 @@ EndOfFile,
 							(e-ident (raw "thing")))))))
 		(s-decl
 			(p-ident (raw "y"))
-			(e-var-update-call (method "call")
-				(target
-					(e-int (raw "5")))
-				(args
+			(e-arrow-call
+				(e-int (raw "5"))
+				(e-apply
+					(e-ident (raw "call"))
 					(e-lambda
 						(args
 							(p-ident (raw "i")))
@@ -97,11 +126,12 @@ call = |thing, f| {
 	f(thing)
 }
 
-y = (5)->call(
-	|i| {
-		i + 1
-	},
-)
+y = 5
+	|> call(
+		|i| {
+			i + 1
+		},
+	)
 
 main = "${y}"
 ~~~
@@ -115,7 +145,7 @@ main = "${y}"
 				(p-assign (ident "thing"))
 				(p-assign (ident "f")))
 			(e-block
-				(e-call (constraint-fn-var 244)
+				(e-call (constraint-fn-var 251)
 					(e-lookup-local
 						(p-assign (ident "f")))
 					(e-lookup-local
@@ -130,24 +160,42 @@ main = "${y}"
 				(ty-rigid-var-lookup (ty-rigid-var (name "b"))))))
 	(d-let
 		(p-assign (ident "y"))
-		(e-runtime-error (tag "var_update_call_target_not_binding")))
+		(e-call (constraint-fn-var 256)
+			(e-lookup-local
+				(p-assign (ident "call")))
+			(e-num (value "5"))
+			(e-lambda
+				(args
+					(p-assign (ident "i")))
+				(e-block
+					(e-dispatch-call (method "plus") (constraint-fn-var 255)
+						(receiver
+							(e-lookup-local
+								(p-assign (ident "i"))))
+						(args
+							(e-num (value "1"))))))))
 	(d-let
 		(p-assign (ident "main"))
 		(e-block
-			(s-runtime-error (tag "erroneous_value_expr"))
+			(s-let
+				(p-assign (ident "#interp_0"))
+				(e-lookup-local
+					(p-assign (ident "y"))))
 			(e-runtime-error (tag "erroneous_value_expr")
 				(e-literal (string ""))
-				(e-runtime-error (tag "erroneous_value_expr"))))))
+				(e-lookup-local
+					(p-assign (ident "#interp_0")))
+				(e-literal (string ""))))))
 ~~~
 # TYPES
 ~~~clojure
 (inferred-types
 	(defs
 		(patt (type "a, (a -> b) -> b"))
-		(patt (type "Error"))
-		(patt (type "_c")))
+		(patt (type "Dec"))
+		(patt (type "Str")))
 	(expressions
 		(expr (type "a, (a -> b) -> b"))
-		(expr (type "Error"))
-		(expr (type "_c"))))
+		(expr (type "Dec"))
+		(expr (type "Str"))))
 ~~~

@@ -22,62 +22,9 @@ RBMut(k) := [
 }
 ~~~
 # EXPECTED
-VAR UPDATE OF IMMUTABLE BINDING - mutual_recursion_parametric.md:7:20:7:21
-VAR UPDATE OF IMMUTABLE BINDING - mutual_recursion_parametric.md:12:24:12:29
+NIL
 # PROBLEMS
-~~~clojure
-(reports
-	(report
-		(severity runtime_error)
-		(title "Var Update Of Immutable Binding")
-		(region (start 7 20) (end 7 21))
-		(headline
-			(annotated symbol-unqualified "x")
-			(reflow " is not a ")
-			(annotated keyword "var")
-			(reflow ", so ")
-			(annotated code "->")
-			(reflow " cannot update it."))
-		(document
-			(source-region (file "mutual_recursion_parametric.md") (start 7 20) (end 7 21) (annotation error) (line-text "\t\tRBMut.Node(x) => x |> delB()"))
-			(line-break)
-			(reflow "A var update call stores the method's result back into the binding on the left of ")
-			(annotated code "->")
-			(reflow ", so that binding must be declared with ")
-			(annotated keyword "var")
-			(reflow ". To call a method without storing its result, use ")
-			(annotated code ".")
-			(reflow " instead of ")
-			(annotated code "->")
-			(reflow ". To pass a value to a function, use ")
-			(annotated code "|>")
-			(reflow ".")))
-	(report
-		(severity runtime_error)
-		(title "Var Update Of Immutable Binding")
-		(region (start 12 24) (end 12 29))
-		(headline
-			(annotated symbol-unqualified "inner")
-			(reflow " is not a ")
-			(annotated keyword "var")
-			(reflow ", so ")
-			(annotated code "->")
-			(reflow " cannot update it."))
-		(document
-			(source-region (file "mutual_recursion_parametric.md") (start 12 24) (end 12 29) (annotation error) (line-text "\t\tRBMut.Node(inner) => inner |> delA()"))
-			(line-break)
-			(reflow "A var update call stores the method's result back into the binding on the left of ")
-			(annotated code "->")
-			(reflow ", so that binding must be declared with ")
-			(annotated keyword "var")
-			(reflow ". To call a method without storing its result, use ")
-			(annotated code ".")
-			(reflow " instead of ")
-			(annotated code "->")
-			(reflow ". To pass a value to a function, use ")
-			(annotated code "|>")
-			(reflow "."))))
-~~~
+NIL
 # TOKENS
 ~~~zig
 UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpColonEqual,OpenSquare,
@@ -86,12 +33,12 @@ UpperIdent,NoSpaceOpenRound,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,Cl
 CloseSquare,Dot,OpenCurly,
 LowerIdent,OpColon,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpArrow,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,
 LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,KwMatch,LowerIdent,OpenCurly,
-UpperIdent,NoSpaceDotUpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpFatArrow,LowerIdent,OpArrow,LowerIdent,NoSpaceOpenRound,CloseRound,
+UpperIdent,NoSpaceDotUpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpFatArrow,LowerIdent,OpPizza,LowerIdent,NoSpaceOpenRound,CloseRound,
 UpperIdent,OpFatArrow,UpperIdent,
 CloseCurly,
 LowerIdent,OpColon,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpArrow,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,
 LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,KwMatch,LowerIdent,OpenCurly,
-UpperIdent,NoSpaceDotUpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpFatArrow,LowerIdent,OpArrow,LowerIdent,NoSpaceOpenRound,CloseRound,
+UpperIdent,NoSpaceDotUpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpFatArrow,LowerIdent,OpPizza,LowerIdent,NoSpaceOpenRound,CloseRound,
 Underscore,OpFatArrow,LowerIdent,
 CloseCurly,
 CloseCurly,
@@ -134,10 +81,10 @@ EndOfFile,
 								(branch
 									(p-tag (raw ".Node")
 										(p-ident (raw "x")))
-									(e-var-update-call (method "delB")
-										(target
-											(e-ident (raw "x")))
-										(args)))
+									(e-arrow-call
+										(e-ident (raw "x"))
+										(e-apply
+											(e-ident (raw "delB")))))
 								(branch
 									(p-tag (raw "Empty"))
 									(e-tag (raw "Empty")))))))
@@ -160,17 +107,31 @@ EndOfFile,
 								(branch
 									(p-tag (raw ".Node")
 										(p-ident (raw "inner")))
-									(e-var-update-call (method "delA")
-										(target
-											(e-ident (raw "inner")))
-										(args)))
+									(e-arrow-call
+										(e-ident (raw "inner"))
+										(e-apply
+											(e-ident (raw "delA")))))
 								(branch
 									(p-underscore)
 									(e-ident (raw "t")))))))))))
 ~~~
 # FORMATTED
 ~~~roc
-NO CHANGE
+RBMut(k) := [
+	Empty,
+	Node(RBMut(k)),
+].{
+	delA : RBMut(k) -> RBMut(k)
+	delA = |inner| match inner {
+		RBMut.Node(x) => x |> delB
+		Empty => Empty
+	}
+	delB : RBMut(k) -> RBMut(k)
+	delB = |t| match t {
+		RBMut.Node(inner) => inner |> delA
+		_ => t
+	}
+}
 ~~~
 # CANONICALIZE
 ~~~clojure
@@ -192,7 +153,11 @@ NO CHANGE
 									(p-nominal
 										(p-applied-tag))))
 							(value
-								(e-runtime-error (tag "var_update_call_target_immutable"))))
+								(e-call (constraint-fn-var 285)
+									(e-lookup-local
+										(p-assign (ident "RBMut.delB")))
+									(e-lookup-local
+										(p-assign (ident "x"))))))
 						(branch
 							(patterns
 								(pattern (degenerate false)
@@ -222,7 +187,11 @@ NO CHANGE
 									(p-nominal
 										(p-applied-tag))))
 							(value
-								(e-runtime-error (tag "var_update_call_target_immutable"))))
+								(e-call (constraint-fn-var 297)
+									(e-lookup-local
+										(p-assign (ident "RBMut.delA")))
+									(e-lookup-local
+										(p-assign (ident "inner"))))))
 						(branch
 							(patterns
 								(pattern (degenerate false)

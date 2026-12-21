@@ -231,7 +231,7 @@ UNUSED VARIABLE - syntax_grab_bag.md:108:23:108:27
 NOT IMPLEMENTED - syntax_grab_bag.md:111:4:111:9
 UNUSED VARIABLE - syntax_grab_bag.md:115:6:115:10
 NOT IMPLEMENTED - syntax_grab_bag.md:120:7:120:12
-INVALID VAR UPDATE TARGET - syntax_grab_bag.md:121:33:121:35
+NAME NOT IN SCOPE - syntax_grab_bag.md:121:39:121:42
 UNUSED VARIABLE - syntax_grab_bag.md:121:21:121:27
 UNUSED VARIABLE - syntax_grab_bag.md:127:4:128:9
 NOT IMPLEMENTED - syntax_grab_bag.md:130:18:130:23
@@ -494,24 +494,17 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 			(line-break)))
 	(report
 		(severity runtime_error)
-		(title "Invalid Var Update Target")
-		(region (start 121 33) (end 121 35))
+		(title "Name Not In Scope")
+		(region (start 121 39) (end 121 42))
 		(headline
-			(reflow "The left side of ")
-			(annotated code "->")
-			(reflow " must be a ")
-			(annotated keyword "var")
-			(reflow " binding."))
+			(reflow "Nothing is named ")
+			(annotated symbol-unqualified "add")
+			(reflow " in this scope."))
 		(document
-			(source-region (file "syntax_grab_bag.md") (start 121 33) (end 121 35) (annotation error) (line-text "\t\t{ foo: 1, bar: 2, ..rest } => 12 |> add(34)"))
+			(reflow "Is it misspelled, or is there an import missing?")
 			(line-break)
-			(reflow "A var update call, like ")
-			(annotated code "$items->append(item)")
-			(reflow ", calls a method on a ")
-			(annotated keyword "var")
-			(reflow " binding and stores the result back into that binding. To pass a value to a function, use ")
-			(annotated code "|>")
-			(reflow ".")))
+			(line-break)
+			(source-region (file "syntax_grab_bag.md") (start 121 39) (end 121 42) (annotation error) (line-text "\t\t{ foo: 1, bar: 2, ..rest } => 12 |> add(34)"))))
 	(report
 		(severity warning)
 		(title "Unused Variable")
@@ -1352,7 +1345,7 @@ Float,OpFatArrow,Int,
 Float,OpBar,Float,OpFatArrow,Int,
 OpenRound,Int,Comma,Int,Comma,Int,CloseRound,OpFatArrow,Int,
 OpenRound,Int,Comma,Int,OpBar,Int,Comma,Int,CloseRound,OpFatArrow,Int,
-OpenCurly,LowerIdent,OpColon,Int,Comma,LowerIdent,OpColon,Int,Comma,DoubleDot,LowerIdent,CloseCurly,OpFatArrow,Int,OpArrow,LowerIdent,NoSpaceOpenRound,Int,CloseRound,
+OpenCurly,LowerIdent,OpColon,Int,Comma,LowerIdent,OpColon,Int,Comma,DoubleDot,LowerIdent,CloseCurly,OpFatArrow,Int,OpPizza,LowerIdent,NoSpaceOpenRound,Int,CloseRound,
 OpenCurly,
 LowerIdent,
 OpColon,
@@ -1711,10 +1704,10 @@ EndOfFile,
 								(field (name "bar") (rest false)
 									(p-int (raw "2")))
 								(field (name "rest") (rest true)))
-							(e-var-update-call (method "add")
-								(target
-									(e-int (raw "12")))
-								(args
+							(e-arrow-call
+								(e-int (raw "12"))
+								(e-apply
+									(e-ident (raw "add"))
 									(e-int (raw "34")))))
 						(branch
 							(p-record
@@ -2099,7 +2092,7 @@ match_time = |
 		3.14 | 6.28 => 314
 		(1, 2, 3) => 123
 		(1, 2 | 5, 3) => 123
-		{ foo: 1, bar: 2, ..rest } => (12)->add(34)
+		{ foo: 1, bar: 2, ..rest } => 12 |> add(34)
 		{ # After pattern record open
 			foo # After pattern record field name
 				: # Before pattern record field value
@@ -2385,7 +2378,7 @@ expect {
 	blah == 1")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 1664)
+								(e-call (constraint-fn-var 1685)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0")))))))))))
@@ -2479,15 +2472,15 @@ expect {
 }")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 1691)
+								(e-call (constraint-fn-var 1712)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))
-								(e-call (constraint-fn-var 1694)
+								(e-call (constraint-fn-var 1715)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_2"))))
-								(e-call (constraint-fn-var 1698)
+								(e-call (constraint-fn-var 1719)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_3"))))))))))))
