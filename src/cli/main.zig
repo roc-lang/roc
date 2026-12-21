@@ -21154,7 +21154,7 @@ fn monotypeSpecializationCounters(diagnostics: postcheck.Monotype.Lower.Diagnost
     };
 }
 
-fn monotypeGraphCounters(diagnostics: postcheck.Monotype.Lower.Diagnostics) [43]progress.Counter {
+fn monotypeGraphCounters(diagnostics: postcheck.Monotype.Lower.Diagnostics) [42]progress.Counter {
     const graph = diagnostics.graph;
     return .{
         .{ .name = "Graphs created", .count = diagnostics.body.graphs_created },
@@ -21199,7 +21199,6 @@ fn monotypeGraphCounters(diagnostics: postcheck.Monotype.Lower.Diagnostics) [43]
         .{ .name = "Analysis peak payload bytes", .count = graph.analysis_peak_payload_bytes },
         .{ .name = "Analysis invalidated groups", .count = graph.analysis_invalidated_groups },
         .{ .name = "Request capture nodes merged", .count = graph.request_capture_nodes_merged },
-        .{ .name = "Request capture merge candidates", .count = graph.request_capture_merge_candidates },
     };
 }
 
