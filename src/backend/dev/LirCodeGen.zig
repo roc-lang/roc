@@ -19238,21 +19238,23 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             // The `frame` locals, each linked to the next one sharing its
             // descriptor local, and the runs in order of their first locals.
             const Run = struct { desc: LocalId, first: u32, last: u32 };
-            var runs: std.AutoArrayHashMapUnmanaged(LocalId, Run) = .empty;
-            defer runs.deinit(self.allocator);
+            var runs = collections.DenseMap(LocalId, Run).init(self.allocator);
+            defer runs.deinit();
             const next_in_run = try self.allocator.alloc(collections.OptionalU32, locals.len);
             defer self.allocator.free(next_in_run);
             for (next_in_run, 0..) |*next, i| {
                 next.* = .none;
                 const dyn = self.localDyn(GuardedList.at(locals, i)) orelse continue;
                 if (dyn.storage != .frame) continue;
-                const entry = try runs.getOrPut(self.allocator, dyn.desc);
+                const entry = try runs.getOrPut(dyn.desc);
                 if (entry.found_existing) {
                     next_in_run[entry.value_ptr.last] = .some(@intCast(i));
                     entry.value_ptr.last = @intCast(i);
                 } else entry.value_ptr.* = .{ .desc = dyn.desc, .first = @intCast(i), .last = @intCast(i) };
             }
-            for (runs.values()) |run| {
+            var run_entries = runs.iterator();
+            while (run_entries.next()) |entry| {
+                const run = entry.value_ptr;
                 try self.emitLoad(widths.word_width, size, frame_ptr, try self.localSlot(run.desc));
                 try self.emitLoad(.w32, field, size, desc_alignment_offset);
                 try self.emitLoad(.w32, size, size, desc_size_offset);

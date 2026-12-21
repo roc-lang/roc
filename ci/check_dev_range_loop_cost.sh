@@ -13,8 +13,12 @@
 # by the extra iterations. Instruction counts are exact and repeatable, so this
 # measures the generated code rather than the machine it runs on.
 #
-# Each budget leaves about a tenth of the loop's cost as room for unrelated
-# code generation changes.
+# Only instructions in the program's own procedures (`roc__*`) and the Boxy
+# runtime (`roc_desc_*`) count. The Boxy runtime is always optimized, but the
+# builtins linked into the program are built in the compiler's own mode, so
+# their cost says more about how the compiler was built than about its output.
+#
+# Each budget leaves a little room for unrelated code generation changes.
 set -euo pipefail
 
 if [ "$(uname -s)" != "Linux" ]; then
@@ -47,7 +51,7 @@ extra_iterations=$(((${#long_count} - ${#short_count}) * 1000))
 
 # strategy:largest instruction count per iteration
 budgets=(
-    "no:4150"
+    "no:3600"
     "yes:850"
 )
 
@@ -55,22 +59,73 @@ count_instructions() {
     local exe="$1"
     local count="$2"
     local log="$tmp_dir/callgrind.log"
+    local profile="$tmp_dir/callgrind.out"
 
-    if ! valgrind --tool=callgrind --callgrind-out-file=/dev/null "$exe" for "$count" >/dev/null 2>"$log"; then
+    if ! valgrind --tool=callgrind --callgrind-out-file="$profile" "$exe" for "$count" >/dev/null 2>"$log"; then
         echo "the fixture failed with a ${#count}-byte count argument" >&2
         cat "$log" >&2
         return 1
     fi
 
-    local collected
-    collected="$(sed -n 's/^==[0-9]*== Collected *: *\([0-9][0-9]*\).*$/\1/p' "$log" | head -n 1)"
-    if [ -z "$collected" ]; then
-        echo "no instruction count in Valgrind's output for a ${#count}-byte count argument" >&2
-        cat "$log" >&2
-        return 1
-    fi
+    nm "$exe" >"$tmp_dir/symbols"
+    python3 - "$profile" "$tmp_dir/symbols" <<'PY'
+import bisect
+import re
+import sys
 
-    echo "$collected"
+# Valgrind loads a position-independent executable here. It does not read the
+# symbols of an executable Roc links, so the profile names each function by its
+# address, which the symbol table resolves.
+LOAD_ADDRESS = 0x4000000
+
+profile_path, symbols_path = sys.argv[1:]
+symbols = []
+with open(symbols_path) as symbol_lines:
+    for line in symbol_lines:
+        parts = line.split()
+        if len(parts) == 3 and parts[1] in "tTwW":
+            symbols.append((int(parts[0], 16), parts[2]))
+symbols.sort()
+addresses = [address for address, _ in symbols]
+
+
+def symbol_of(function):
+    # A recursive call level is written after the name as 'N.
+    address = int(function.split("'")[0], 16) - LOAD_ADDRESS
+    index = bisect.bisect_right(addresses, address) - 1
+    return symbols[index][1] if index >= 0 else ""
+
+
+names = {}
+current = None
+after_call = False
+cost = {"roc__": 0, "roc_desc_": 0}
+started = False
+with open(profile_path) as profile_lines:
+    for line in profile_lines:
+        function = re.match(r"(c?)fn=\((\d+)\)(?: (.*))?", line)
+        if function:
+            if function[3]:
+                names[function[2]] = symbol_of(function[3])
+            if not function[1]:
+                current = names[function[2]]
+                started = started or current == "_start"
+        elif line.startswith("calls="):
+            # The next line is the callee's cost, which its own record has.
+            after_call = True
+        elif re.match(r"[+\-*0-9]\S* \d+$", line):
+            if not after_call:
+                for prefix in cost:
+                    if current.startswith(prefix):
+                        cost[prefix] += int(line.split()[1])
+            after_call = False
+
+if not started:
+    sys.exit("the profile's addresses do not match the executable's symbols")
+if cost["roc__"] == 0:
+    sys.exit("the profile holds no instructions in the program's own procedures")
+print(sum(cost.values()))
+PY
 }
 
 failed=0
@@ -102,5 +157,8 @@ where its instructions go, profile the fixture:
     roc build --opt=dev --no-cache --output=/tmp/dev-range-loop $fixture
     valgrind --tool=callgrind --dump-instr=yes /tmp/dev-range-loop for $long_count
     callgrind_annotate callgrind.out.*
+
+Callgrind prints addresses in place of names; subtract 0x4000000 from one and
+look it up in the output of \`nm -n /tmp/dev-range-loop\`.
 EOF
 exit 1
