@@ -459,7 +459,7 @@ pub const Constants = struct {
     /// `expect!`.
     /// 219: nominal declarations record whether their tag list ends with `..`.
     /// 220: a type store marks the tail a non-exhaustive nominal type's value
-    /// gives a plain tag row it becomes.
+    /// gives a plain tag row it becomes, and a rank is 13 bits.
     pub const CACHE_VERSION = 220;
 };
 
