@@ -95,7 +95,10 @@ pub const Solver = struct {
                     std.debug.assert(func.effect_deps.len() == 0);
                     return .pure;
                 },
-                .fn_effectful => return .effectful,
+                .fn_effectful => |func| {
+                    std.debug.assert(func.effect_deps.len() == 0);
+                    return .effectful;
+                },
                 .fn_unbound => |func| {
                     if (func.effect_deps.len() == 0) return .unresolved;
                 },
@@ -113,7 +116,10 @@ pub const Solver = struct {
                 .err, .field_presence => {},
                 .structure => |flat| switch (flat) {
                     .fn_pure => |func| std.debug.assert(func.effect_deps.len() == 0),
-                    .fn_effectful => try self.promote(id, .effectful),
+                    .fn_effectful => |func| {
+                        std.debug.assert(func.effect_deps.len() == 0);
+                        try self.promote(id, .effectful);
+                    },
                     .fn_unbound => |func| {
                         if (func.effect_deps.len() == 0) try self.promote(id, .unresolved);
                         for (store.sliceVars(func.effect_deps)) |dep| try self.depend(store, id, dep);
