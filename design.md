@@ -7223,10 +7223,8 @@ use cannot change what a function it does not own built, and keeping that
 true keeps the rule identical within a module and across modules.
 
 The rule keeps a function from needing an annotation merely because its
-record is later used as a same-fields named type: deleting a type annotation
-does not change whether or how a program compiles, except where deleting it
-creates a static dispatch ambiguity. A record checked directly against a
-known type in the same function is not a use's copy: a literal annotated as
+record is later used as a same-fields named type. A record checked directly
+against a known type in the same function is not a use's copy: a literal annotated as
 a nominal (`row : Row = { columns: 3, values: 4 }`), or passed straight to a
 function annotated to take one, is built at that type, padded or not, with
 its optional and defaulted fields filled. `Row.{ ... }` construction is the
