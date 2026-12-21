@@ -46,13 +46,23 @@ pub const Item = struct {
     };
 
     pub const Alias = struct {
-        arity: u32,
+        /// The declaration's type parameters, in header order.
+        /// Normalization numbers them first, so every variable in `target`
+        /// is numbered by the parameter it is.
+        formals: []const TypeId,
         target: TypeId,
     };
 
     pub const Nominal = struct {
-        arity: u32,
+        /// The declaration's type parameters, in header order.
+        /// Normalization numbers them first, so every variable in `backing`
+        /// is numbered by the parameter it is.
+        formals: []const TypeId,
         is_opaque: bool,
+        /// The declaration's tag list ends with `..`, so every match on it
+        /// needs a default branch. Always false for an opaque type, whose
+        /// tags no consumer can match on.
+        non_exhaustive: bool = false,
         /// The declared backing type. Null iff `is_opaque`: an opaque type's
         /// backing is invisible to consumers, so changing it is patch-level
         /// by construction.
@@ -255,8 +265,14 @@ fn normalizeItem(self: *PackageApi, item: Item) std.mem.Allocator.Error!void {
 
     switch (item.kind) {
         .value => |ty| try self.normalizeType(ty, &state),
-        .alias => |alias| try self.normalizeType(alias.target, &state),
-        .nominal => |nominal| if (nominal.backing) |backing| try self.normalizeType(backing, &state),
+        .alias => |alias| {
+            for (alias.formals) |formal| try self.normalizeType(formal, &state);
+            try self.normalizeType(alias.target, &state);
+        },
+        .nominal => |nominal| {
+            for (nominal.formals) |formal| try self.normalizeType(formal, &state);
+            if (nominal.backing) |backing| try self.normalizeType(backing, &state);
+        },
     }
 }
 
@@ -292,6 +308,7 @@ fn normalizeType(self: *PackageApi, id: TypeId, state: *NormalizeState) std.mem.
             for (elems) |elem| try self.normalizeType(elem, state);
         },
         .tag_union => |*tag_union| {
+            try self.flattenTagRow(tag_union);
             std.mem.sort(Tag, tag_union.tags, {}, tagLessThan);
             for (tag_union.tags) |tag| {
                 for (tag.args) |arg| try self.normalizeType(arg, state);
@@ -303,6 +320,43 @@ fn normalizeType(self: *PackageApi, id: TypeId, state: *NormalizeState) std.mem.
         },
         .empty_record, .empty_tag_union => {},
     }
+}
+
+/// Merge into `tag_union` the tags of the unions its extension chain
+/// continues with, so a row checking split across extensions writes exactly
+/// like the same row in one piece.
+fn flattenTagRow(self: *PackageApi, tag_union: *TagUnion) std.mem.Allocator.Error!void {
+    var count = tag_union.tags.len;
+    var tail = tag_union.ext;
+    while (tail) |id| {
+        switch (self.getType(id).*) {
+            .tag_union => |inner| {
+                count += inner.tags.len;
+                tail = inner.ext;
+            },
+            .empty_tag_union => tail = null,
+            .variable, .function, .record, .tuple, .named, .empty_record => break,
+        }
+    }
+    if (tail == tag_union.ext) return;
+    const tags = try self.allocator().alloc(Tag, count);
+    @memcpy(tags[0..tag_union.tags.len], tag_union.tags);
+    var next = tag_union.tags.len;
+    var ext = tag_union.ext;
+    while (ext != tail) {
+        switch (self.getType(ext.?).*) {
+            .tag_union => |inner| {
+                @memcpy(tags[next..][0..inner.tags.len], inner.tags);
+                next += inner.tags.len;
+                ext = inner.ext;
+            },
+            .empty_tag_union => ext = null,
+            .variable, .function, .record, .tuple, .named, .empty_record => unreachable, // the first loop stopped at the first such extension
+        }
+    }
+    std.debug.assert(next == count);
+    tag_union.tags = tags;
+    tag_union.ext = tail;
 }
 
 const WriteError = std.mem.Allocator.Error || std.Io.Writer.Error;
@@ -322,12 +376,13 @@ pub fn writeItemSExpr(self: *const PackageApi, gpa: std.mem.Allocator, item: Ite
             try writer.writeAll(")");
         },
         .alias => |alias| {
-            try writer.print("(alias (arity {d}) ", .{alias.arity});
+            try writer.print("(alias (arity {d}) ", .{alias.formals.len});
             try self.writeTypeSExpr(alias.target, writer, &state);
             try writer.writeAll(")");
         },
         .nominal => |nominal| {
-            try writer.print("(nominal (arity {d})", .{nominal.arity});
+            try writer.print("(nominal (arity {d})", .{nominal.formals.len});
+            if (nominal.non_exhaustive) try writer.writeAll(" (non-exhaustive)");
             if (nominal.is_opaque) {
                 std.debug.assert(nominal.backing == null);
                 try writer.writeAll(" (opaque)");
@@ -345,6 +400,15 @@ const SExprState = struct {
     gpa: std.mem.Allocator,
     visited: *collections.DenseMapUnmanaged(TypeId, void),
 };
+
+/// The tags of a closed tag union backing, or null for any other type.
+fn closedBackingTags(self: *const PackageApi, backing: TypeId) ?[]const Tag {
+    return switch (self.getType(backing).*) {
+        .tag_union => |tag_union| if (tag_union.ext == null) tag_union.tags else null,
+        .empty_tag_union => &.{},
+        .variable, .function, .record, .tuple, .named, .empty_record => null,
+    };
+}
 
 fn writeTypeSExpr(self: *const PackageApi, id: TypeId, writer: *std.Io.Writer, state: *SExprState) WriteError!void {
     const ty = self.getType(id);
@@ -508,7 +572,11 @@ pub fn renderItemSignature(self: *const PackageApi, gpa: std.mem.Allocator, item
                 try writer.writeAll("(opaque type)");
             } else {
                 try writer.writeAll(":= ");
-                try self.renderType(nominal.backing.?, writer, &state);
+                if (nominal.non_exhaustive) {
+                    try self.renderNonExhaustiveBacking(nominal.backing.?, writer, &state);
+                } else {
+                    try self.renderType(nominal.backing.?, writer, &state);
+                }
             }
         },
     }
@@ -555,6 +623,29 @@ fn renderVariableName(variable: Variable, writer: *std.Io.Writer) WriteError!voi
     } else {
         try writer.print("t{d}", .{variable.index});
     }
+}
+
+fn renderTags(self: *const PackageApi, tags: []const Tag, writer: *std.Io.Writer, state: *SExprState) WriteError!void {
+    for (tags, 0..) |tag, i| {
+        if (i > 0) try writer.writeAll(", ");
+        try writer.writeAll(tag.name);
+        if (tag.args.len > 0) {
+            try writer.writeAll("(");
+            for (tag.args, 0..) |arg, j| {
+                if (j > 0) try writer.writeAll(", ");
+                try self.renderType(arg, writer, state);
+            }
+            try writer.writeAll(")");
+        }
+    }
+}
+
+/// Render a non-exhaustive declaration's backing: its tags, then `..`.
+fn renderNonExhaustiveBacking(self: *const PackageApi, backing: TypeId, writer: *std.Io.Writer, state: *SExprState) WriteError!void {
+    const tags = self.closedBackingTags(backing) orelse unreachable; // a non-exhaustive declaration's backing is the closed union of its listed tags, which normalization flattens into one node
+    try writer.writeAll("[");
+    try self.renderTags(tags, writer, state);
+    try writer.writeAll(if (tags.len > 0) ", ..]" else "..]");
 }
 
 fn renderType(self: *const PackageApi, id: TypeId, writer: *std.Io.Writer, state: *SExprState) WriteError!void {
@@ -607,18 +698,7 @@ fn renderType(self: *const PackageApi, id: TypeId, writer: *std.Io.Writer, state
         },
         .tag_union => |tag_union| {
             try writer.writeAll("[");
-            for (tag_union.tags, 0..) |tag, i| {
-                if (i > 0) try writer.writeAll(", ");
-                try writer.writeAll(tag.name);
-                if (tag.args.len > 0) {
-                    try writer.writeAll("(");
-                    for (tag.args, 0..) |arg, j| {
-                        if (j > 0) try writer.writeAll(", ");
-                        try self.renderType(arg, writer, state);
-                    }
-                    try writer.writeAll(")");
-                }
-            }
+            try self.renderTags(tag_union.tags, writer, state);
             try writer.writeAll("]");
             if (tag_union.ext) |ext| {
                 try self.renderType(ext, writer, state);
