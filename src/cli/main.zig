@@ -8626,7 +8626,17 @@ fn rocBuildCommand(ctx: *CliCtx, args_in: cli_args.BuildArgs, arg0: []const u8) 
     try finishCheckDiagnostics(ctx, result.diagnostics);
 }
 
+fn requireFuzzBackend(ctx: *CliCtx, opt: cli_args.OptLevel) CliMainError!void {
+    if (opt.toBackend() == .llvm) return;
+    try ctx.io.stderr().writeAll("Error: `roc build --fuzz` requires the LLVM backend; use --opt=speed or --opt=size.\n");
+    return error.UnsupportedTarget;
+}
+
 fn rocBuildOnce(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult {
+    // A level given with `--opt` is known before any file is read or package
+    // downloaded; the target's default is checked in `rocBuildSelected`.
+    if (args.fuzz and args.explicit_opt) try requireFuzzBackend(ctx, args.opt);
+
     // Default apps build through a synthetic default platform.
     const prepared = stageDefaultApp(ctx, args.path, .building) catch |err| {
         // Preparation can fail before a BuildEnv exists. The watch parent
@@ -18156,7 +18166,7 @@ test "watch child argv forwards every dependency replacement" {
 
     const commands = [_]WatchCommand{
         .{ .check = .{ .path = "app.roc", .main = null, .resolve_limits = .{ .replace_deps = replace_deps } } },
-        .{ .build = .{ .path = "app.roc", .opt = .dev, .resolve_limits = .{ .replace_deps = replace_deps } } },
+        .{ .build = .{ .path = "app.roc", .opt = .dev, .explicit_opt = true, .resolve_limits = .{ .replace_deps = replace_deps } } },
         .{ .test_cmd = .{ .path = "app.roc", .opt = .dev, .main = null, .resolve_limits = .{ .replace_deps = replace_deps } } },
     };
     for (commands) |command| {
