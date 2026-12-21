@@ -5384,6 +5384,18 @@ const Cloner = struct {
     fn replaceEmittedExpr(self: *Cloner, target: Ast.ExprId, source: Ast.ExprId, value: Value) Common.LowerError!void {
         if (target == source) return;
         try self.pass.program.setExprData(target, self.pass.program.getExpr(source).data);
+        // A jump that awaits its target is patched where its site records
+        // it, so the record follows the jump to where it now stands.
+        if (self.pass.program.getExpr(source).data == .jump) {
+            self.moveReturnSite(source, target);
+            for (self.let_case_builds.items) |build| {
+                for (build.joins) |*join| {
+                    for (join.sites.items) |*site| {
+                        if (site.expr == source) site.expr = target;
+                    }
+                }
+            }
+        }
         if (self.arm_values.get(source)) |values| try self.recordArmValues(target, values);
         if (self.tail_values.get(source)) |tail| {
             try self.recordTailValue(target, tail);
