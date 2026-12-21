@@ -116,7 +116,9 @@ const checked_reports_layout: [32]u8 = check.rootLayoutVersionHash(check.Checked
 /// Version 68 records unchanged imported-file ranges in stored images.
 /// Version 69 stores a recursive tag union's payload that is a record or
 /// tuple through nominal wrappers inline, with its own recursive slots boxed.
-const checked_envelope_version: u32 = 69;
+/// Version 71 stores a separate base lookup per pattern root and preserves
+/// the payload scheme of a destructuring alias across field-kind judgment.
+const checked_envelope_version: u32 = 71;
 
 /// Version of the canonicalized-module envelope: its magic, header layout, and
 /// body order and alignment. Version 5 rejects builtin-conflicting import
