@@ -73,11 +73,6 @@ import bisect
 import re
 import sys
 
-# Valgrind loads a position-independent executable here. It does not read the
-# symbols of an executable Roc links, so the profile names each function by its
-# address, which the symbol table resolves.
-LOAD_ADDRESS = 0x4000000
-
 profile_path, symbols_path = sys.argv[1:]
 symbols = []
 with open(symbols_path) as symbol_lines:
@@ -86,42 +81,52 @@ with open(symbols_path) as symbol_lines:
         if len(parts) == 3 and parts[1] in "tTwW":
             symbols.append((int(parts[0], 16), parts[2]))
 symbols.sort()
-addresses = [address for address, _ in symbols]
+symbol_addresses = [address for address, _ in symbols]
 
-
-def symbol_of(function):
-    # A recursive call level is written after the name as 'N.
-    address = int(function.split("'")[0], 16) - LOAD_ADDRESS
-    index = bisect.bisect_right(addresses, address) - 1
-    return symbols[index][1] if index >= 0 else ""
-
-
-names = {}
+# Valgrind does not read the symbols of an executable Roc links, so the profile
+# names each function by the address it was loaded at.
+function_addresses = {}
+own_cost = {}
+called = set()
 current = None
 after_call = False
-cost = {"roc__": 0, "roc_desc_": 0}
-started = False
 with open(profile_path) as profile_lines:
     for line in profile_lines:
         function = re.match(r"(c?)fn=\((\d+)\)(?: (.*))?", line)
         if function:
             if function[3]:
-                names[function[2]] = symbol_of(function[3])
-            if not function[1]:
-                current = names[function[2]]
-                started = started or current == "_start"
+                # A recursive call level is written after the name as 'N.
+                function_addresses[function[2]] = int(function[3].split("'")[0], 16)
+            address = function_addresses[function[2]]
+            if function[1]:
+                called.add(address)
+            else:
+                current = address
+                own_cost.setdefault(current, 0)
         elif line.startswith("calls="):
             # The next line is the callee's cost, which its own record has.
             after_call = True
         elif re.match(r"[+\-*0-9]\S* \d+$", line):
             if not after_call:
-                for prefix in cost:
-                    if current.startswith(prefix):
-                        cost[prefix] += int(line.split()[1])
+                own_cost[current] += int(line.split()[1])
             after_call = False
 
-if not started:
-    sys.exit("the profile's addresses do not match the executable's symbols")
+# The entry point is the one function nothing calls. Where it was loaded gives
+# the executable's load address, which depends on the Valgrind version.
+entries = [address for address in own_cost if address not in called]
+starts = [address for address, name in symbols if name == "_start"]
+if len(entries) != 1 or len(starts) != 1:
+    sys.exit(f"expected one entry point, found {len(entries)} in the profile and {len(starts)} in the symbols")
+load_address = entries[0] - starts[0]
+if load_address % 4096 != 0:
+    sys.exit("the profile's entry point is not the executable's _start")
+
+cost = {"roc__": 0, "roc_desc_": 0}
+for address, instructions in own_cost.items():
+    index = bisect.bisect_right(symbol_addresses, address - load_address) - 1
+    for prefix in cost:
+        if index >= 0 and symbols[index][1].startswith(prefix):
+            cost[prefix] += instructions
 if cost["roc__"] == 0:
     sys.exit("the profile holds no instructions in the program's own procedures")
 print(sum(cost.values()))
@@ -158,7 +163,8 @@ where its instructions go, profile the fixture:
     valgrind --tool=callgrind --dump-instr=yes /tmp/dev-range-loop for $long_count
     callgrind_annotate callgrind.out.*
 
-Callgrind prints addresses in place of names; subtract 0x4000000 from one and
-look it up in the output of \`nm -n /tmp/dev-range-loop\`.
+Callgrind prints load addresses in place of names. Subtract the load address,
+which is where it shows the entry point minus the address of _start in the
+output of \`nm -n /tmp/dev-range-loop\`, then look the rest up in that output.
 EOF
 exit 1
