@@ -3101,7 +3101,7 @@ never look inside expect bodies, so both expect modes read the same plans.
 Compile-time evaluation is a function of the checked program alone. Every
 command that finalizes checking specializes the same roots, every checked
 module's compile-time requests plus the platform entrypoints of the
-program's root module, taken from its checked `runtime_requests`, and the
+program's root module, taken from its checked runtime requests (`runtimeRequests`), and the
 `test_expect` requests of every module `roc test` would run (the root
 package and the packages it reaches through filesystem paths), with every
 literal conversion those roots reach hoisted, at the host's width, with
@@ -35540,10 +35540,10 @@ body the same `Bool` requirement and the same `?` treatment as a top-level
 `expect`, but in an effectful context, and records it as a root of kind
 `test_expect_effectful`.
 
-Publication writes the `expect!` requests of a module to
-`RootRequestTable.effectful_expect_requests` as it collects the module's other
+Publication records the positions of a module's `expect!` requests in
+`RootRequestTable.effectful_expect_orders` as it collects the module's other
 root request subsets, so a consumer that needs a module's `expect!`s reads
-that list instead of scanning every root.
+them through `effectfulExpectRequests` instead of scanning every root.
 
 That root kind is never a compile-time root. Checking does not evaluate it,
 `roc check`, `roc build` and `roc run` never lower it, and no lowered program
