@@ -5811,8 +5811,8 @@ const Inserter = struct {
         value: LIR.LocalId,
         next: LIR.CFStmtId,
     ) ResourceError!AliasBindTransfer {
-        // A value that is the target itself, or a borrowed same-value alias
-        // whose unit is the target's own binding, hands the target the unit
+        // A value that is the target itself, or a borrowed alias or complete
+        // projection keyed to the target's own unit, hands the target the unit
         // it already holds: releasing the old binding would free the value
         // being written.
         if (target == value or self.unitOf(value) == target) return .{ .retain_target = false, .release_old_target = false };
