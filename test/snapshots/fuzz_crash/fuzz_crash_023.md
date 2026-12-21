@@ -234,7 +234,7 @@ UNUSED VARIABLE - fuzz_crash_023.md:108:23:108:27
 NOT IMPLEMENTED - fuzz_crash_023.md:111:4:111:9
 UNUSED VARIABLE - fuzz_crash_023.md:115:6:115:10
 NOT IMPLEMENTED - fuzz_crash_023.md:120:7:120:12
-NAME NOT IN SCOPE - fuzz_crash_023.md:121:37:121:40
+INVALID VAR UPDATE TARGET - fuzz_crash_023.md:121:33:121:35
 UNUSED VARIABLE - fuzz_crash_023.md:121:21:121:27
 UNUSED VARIABLE - fuzz_crash_023.md:127:4:128:9
 NOT IMPLEMENTED - fuzz_crash_023.md:130:18:130:23
@@ -572,17 +572,24 @@ DECLARATION HAS NO VALUE - fuzz_crash_023.md:201:1:201:25
 			(line-break)))
 	(report
 		(severity runtime_error)
-		(title "Name Not In Scope")
-		(region (start 121 37) (end 121 40))
+		(title "Invalid Var Update Target")
+		(region (start 121 33) (end 121 35))
 		(headline
-			(reflow "Nothing is named ")
-			(annotated symbol-unqualified "add")
-			(reflow " in this scope."))
+			(reflow "The left side of ")
+			(annotated code "->")
+			(reflow " must be a ")
+			(annotated keyword "var")
+			(reflow " binding."))
 		(document
-			(reflow "Is it misspelled, or is there an import missing?")
+			(source-region (file "fuzz_crash_023.md") (start 121 33) (end 121 35) (annotation error) (line-text "\t\t{ foo: 1, bar: 2, ..rest } => 12->add(34)"))
 			(line-break)
-			(line-break)
-			(source-region (file "fuzz_crash_023.md") (start 121 37) (end 121 40) (annotation error) (line-text "\t\t{ foo: 1, bar: 2, ..rest } => 12->add(34)"))))
+			(reflow "A var update call, like ")
+			(annotated code "$items->append(item)")
+			(reflow ", calls a method on a ")
+			(annotated keyword "var")
+			(reflow " binding and stores the result back into that binding. To pass a value to a function, use ")
+			(annotated code "|>")
+			(reflow ".")))
 	(report
 		(severity warning)
 		(title "Unused Variable")
@@ -1813,10 +1820,10 @@ EndOfFile,
 								(field (name "bar") (rest false)
 									(p-int (raw "2")))
 								(field (name "rest") (rest true)))
-							(e-arrow-call
-								(e-int (raw "12"))
-								(e-apply
-									(e-ident (raw "add"))
+							(e-var-update-call (method "add")
+								(target
+									(e-int (raw "12")))
+								(args
 									(e-int (raw "34")))))
 						(branch
 							(p-record
@@ -2192,7 +2199,7 @@ match_time = |
 		3.14 | 6.28 => 314
 		(1, 2, 3) => 123
 		(1, 2 | 5, 3) => 123
-		{ foo: 1, bar: 2, ..rest } => 12 |> add(34)
+		{ foo: 1, bar: 2, ..rest } => (12)->add(34)
 		{ # After pattern record open
 			foo # After pattern record field name
 				: # Before pattern record field value
@@ -2484,7 +2491,7 @@ expect {
 	blah == 1")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 1668)
+								(e-call (constraint-fn-var 1647)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0")))))))))))
@@ -2578,15 +2585,15 @@ expect {
 }")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 1695)
+								(e-call (constraint-fn-var 1674)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))
-								(e-call (constraint-fn-var 1698)
+								(e-call (constraint-fn-var 1677)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_2"))))
-								(e-call (constraint-fn-var 1702)
+								(e-call (constraint-fn-var 1681)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_3"))))))))))))

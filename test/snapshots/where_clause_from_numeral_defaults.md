@@ -20,14 +20,36 @@ sum = |iter| {
 	$s
 }
 
-total = (1..=10)->sum()
+total = (1..=10) |> sum()
 
 main! = |_| {}
 ~~~
 # EXPECTED
-NIL
+INVALID VAR UPDATE TARGET - where_clause_from_numeral_defaults.md:16:9:16:17
 # PROBLEMS
-NIL
+~~~clojure
+(reports
+	(report
+		(severity runtime_error)
+		(title "Invalid Var Update Target")
+		(region (start 16 9) (end 16 17))
+		(headline
+			(reflow "The left side of ")
+			(annotated code "->")
+			(reflow " must be a ")
+			(annotated keyword "var")
+			(reflow " binding."))
+		(document
+			(source-region (file "where_clause_from_numeral_defaults.md") (start 16 9) (end 16 17) (annotation error) (line-text "total = (1..=10) |> sum()"))
+			(line-break)
+			(reflow "A var update call, like ")
+			(annotated code "$items->append(item)")
+			(reflow ", calls a method on a ")
+			(annotated keyword "var")
+			(reflow " binding and stores the result back into that binding. To pass a value to a function, use ")
+			(annotated code "|>")
+			(reflow "."))))
+~~~
 # TOKENS
 ~~~zig
 KwApp,OpenSquare,LowerIdent,CloseSquare,OpenCurly,LowerIdent,OpColon,KwPlatform,StringStart,StringPart,StringEnd,CloseCurly,
@@ -111,13 +133,13 @@ EndOfFile,
 						(e-ident (raw "$s"))))))
 		(s-decl
 			(p-ident (raw "total"))
-			(e-arrow-call
-				(e-tuple
-					(e-binop (op "..=")
-						(e-int (raw "1"))
-						(e-int (raw "10"))))
-				(e-apply
-					(e-ident (raw "sum")))))
+			(e-var-update-call (method "sum")
+				(target
+					(e-tuple
+						(e-binop (op "..=")
+							(e-int (raw "1"))
+							(e-int (raw "10")))))
+				(args)))
 		(s-decl
 			(p-ident (raw "main!"))
 			(e-lambda
@@ -143,7 +165,7 @@ sum = |iter| {
 	$s
 }
 
-total = (1..=10) |> sum
+total = (1..=10) |> sum()
 
 main! = |_| {}
 ~~~
@@ -166,7 +188,7 @@ main! = |_| {}
 					(e-block
 						(s-reassign
 							(p-var-assign (ident "$s"))
-							(e-dispatch-call (method "plus") (constraint-fn-var 338)
+							(e-dispatch-call (method "plus") (constraint-fn-var 335)
 								(receiver
 									(e-lookup-local
 										(p-var-assign (ident "$s"))))
@@ -201,14 +223,7 @@ main! = |_| {}
 						(ty-rigid-var-lookup (ty-rigid-var (name "b"))))))))
 	(d-let
 		(p-assign (ident "total"))
-		(e-call (constraint-fn-var 385)
-			(e-lookup-local
-				(p-assign (ident "sum")))
-			(e-dispatch-call (method "range_inclusive_to") (constraint-fn-var 359)
-				(receiver
-					(e-num (value "1")))
-				(args
-					(e-num (value "10"))))))
+		(e-runtime-error (tag "var_update_call_target_not_binding")))
 	(d-let
 		(p-assign (ident "main!"))
 		(e-lambda
@@ -221,10 +236,10 @@ main! = |_| {}
 (inferred-types
 	(defs
 		(patt (type "a -> b where [a.iter : a -> Iter(b), b.from_numeral : Numeral -> Try(b, [InvalidNumeral(Str)]), b.plus : b, b -> b]"))
-		(patt (type "Dec"))
+		(patt (type "Error"))
 		(patt (type "_arg -> {}")))
 	(expressions
 		(expr (type "a -> b where [a.iter : a -> Iter(b), b.from_numeral : Numeral -> Try(b, [InvalidNumeral(Str)]), b.plus : b, b -> b]"))
-		(expr (type "Dec"))
+		(expr (type "Error"))
 		(expr (type "_arg -> {}"))))
 ~~~

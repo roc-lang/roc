@@ -3146,11 +3146,15 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
 
             break :blk report;
         },
-        .var_across_function_boundary => blk: {
+        .var_across_function_boundary => |data| blk: {
+            const region_info = self.calcRegionInfo(data.region);
+
             var report = try Report.init(allocator, "Var Reassignment Error", "", .runtime_error, .source);
             try report.headline.addReflowingText("Cannot reassign a ");
             try report.headline.addKeyword("var");
             try report.headline.addReflowingText(" from outside the function where it was declared.");
+            try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
+            try report.document.addLineBreak();
             try report.document.addReflowingText("Variables declared with ");
             try report.document.addKeyword("var");
             try report.document.addReflowingText(" can only be reassigned within the same function scope.");

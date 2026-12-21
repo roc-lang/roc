@@ -233,6 +233,37 @@ fn peekIsPostfixSuffix(self: *Parser) bool {
     };
 }
 
+/// Steps past a chain of postfix syntax (`.name`, `.0`, argument lists,
+/// `?`, `-> name`), stopping at the first token that cannot continue it.
+fn skipPostfixChain(self: *Parser) void {
+    while (self.peekIsPostfixSuffix()) {
+        switch (self.peek()) {
+            .NoSpaceOpenRound => self.skipBalancedRound(),
+            .OpArrow => {
+                self.advance();
+                if (self.peek() == .LowerIdent) self.advance();
+            },
+            else => self.advance(),
+        }
+    }
+}
+
+/// Steps past a parenthesized group, starting at its `(`, through its
+/// matching `)` or to the end of the file.
+fn skipBalancedRound(self: *Parser) void {
+    var depth: usize = 0;
+    while (true) {
+        switch (self.peek()) {
+            .EndOfFile => return,
+            .OpenRound, .NoSpaceOpenRound => depth += 1,
+            .CloseRound => depth -= 1,
+            else => {},
+        }
+        self.advance();
+        if (depth == 0) return;
+    }
+}
+
 pub fn peekNext(self: *Parser) Token.Tag {
     const next = self.pos + 1;
     if (next >= self.tok_buf.tokens.len) {
@@ -4374,10 +4405,9 @@ fn runExprStatementKernel(
                     continue :expr_kernel .prefix;
                 }
 
-                // Like the legacy arrow, parentheses around a pipe target are
-                // grouping syntax rather than a one-element tuple. Once the
-                // grouped target closes, postfix calls and access still belong
-                // to the pipe RHS.
+                // Parentheses around a pipe target are grouping syntax rather
+                // than a one-element tuple. Once the grouped target closes,
+                // postfix calls and access still belong to the pipe RHS.
                 const inner_start = self.pos;
                 self.advance();
                 try open_syntax.pushExpr(open_allocator, .expr_pipe_inner, ExprPipeInnerState, .{
@@ -4481,7 +4511,21 @@ fn runExprStatementKernel(
                     });
                     continue :expr_kernel .collection_next;
                 }
-                const expr = try self.pushMalformed(AST.Expr.Idx, .expr_var_update_call_expects_method, self.pos);
+                // Step past the whole right side, so one diagnostic covers
+                // it rather than each of its pieces.
+                const error_pos = self.pos;
+                switch (self.peek()) {
+                    .EndOfFile => {},
+                    .OpenRound, .NoSpaceOpenRound => self.skipBalancedRound(),
+                    else => self.advance(),
+                }
+                self.skipPostfixChain();
+                const expr = try self.addMalformedNode(
+                    AST.Expr.Idx,
+                    .expr_var_update_call_expects_method,
+                    .{ .start = error_pos, .end = error_pos + 1 },
+                    .{ .start = expr_finish_state.start, .end = self.pos },
+                );
                 expr_finish_state = .{ .start = expr_finish_state.start, .min_bp = expr_finish_state.min_bp, .expr = expr };
                 continue :expr_kernel .suffix;
             }
@@ -5037,7 +5081,14 @@ fn runExprStatementKernel(
                             // `?`; postfix syntax after that is rejected rather
                             // than applied to the call's result.
                             if (self.peekIsPostfixSuffix()) {
-                                expr = try self.pushMalformed(AST.Expr.Idx, .expr_var_update_call_suffix, self.pos);
+                                const suffix_start = self.pos;
+                                self.skipPostfixChain();
+                                expr = try self.addMalformedNode(
+                                    AST.Expr.Idx,
+                                    .expr_var_update_call_suffix,
+                                    .{ .start = suffix_start, .end = self.pos },
+                                    .{ .start = update_state.start, .end = self.pos },
+                                );
                             }
                             expr_finish_state = .{ .start = update_state.start, .min_bp = update_state.min_bp, .expr = expr };
                             continue :expr_kernel .suffix;
