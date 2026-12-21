@@ -24289,6 +24289,9 @@ const InstantiatingNodeMap = struct {
     building_inline: [inline_building_cap]BuildingEntry = undefined,
     building_len: u32 = 0,
     building_overflow: std.ArrayListUnmanaged(BuildingEntry) = .empty,
+    /// Each overflow entry's position by key. A type nested deep in another
+    /// keeps every level building at once, so the overflow is not scanned.
+    overflow_index: std.AutoHashMapUnmanaged(checked.CheckedTypeId, u32) = .empty,
 
     fn init(allocator: Allocator) InstantiatingNodeMap {
         return .{
@@ -24298,6 +24301,7 @@ const InstantiatingNodeMap = struct {
 
     fn deinit(self: *InstantiatingNodeMap) void {
         self.building_overflow.deinit(self.completed.allocator);
+        self.overflow_index.deinit(self.completed.allocator);
         self.completed.deinit();
     }
 
@@ -24310,6 +24314,7 @@ const InstantiatingNodeMap = struct {
     fn clearRetainingCapacity(self: *InstantiatingNodeMap) void {
         self.building_len = 0;
         self.building_overflow.clearRetainingCapacity();
+        self.overflow_index.clearRetainingCapacity();
         self.completed.clearRetainingCapacity();
     }
 
@@ -24328,19 +24333,20 @@ const InstantiatingNodeMap = struct {
         return self.building_inline[0..self.building_len];
     }
 
-    inline fn buildingSliceMut(self: *InstantiatingNodeMap) []BuildingEntry {
-        if (self.usingOverflow()) return self.building_overflow.items;
-        return self.building_inline[0..self.building_len];
+    /// The position of `key`'s building entry in `buildingSlice`.
+    fn buildingPosition(self: *const InstantiatingNodeMap, key: checked.CheckedTypeId) ?usize {
+        if (self.usingOverflow()) return self.overflow_index.get(key);
+        var i: usize = self.building_len;
+        while (i > 0) {
+            i -= 1;
+            if (self.building_inline[i].key == key) return i;
+        }
+        return null;
     }
 
     fn get(self: *const InstantiatingNodeMap, key: checked.CheckedTypeId) ?InstantiatingNode {
         if (self.building_len != 0) {
-            const slice = self.buildingSlice();
-            var i = slice.len;
-            while (i > 0) {
-                i -= 1;
-                if (slice[i].key == key) return .{ .building = slice[i].value };
-            }
+            if (self.buildingPosition(key)) |position| return .{ .building = self.buildingSlice()[position].value };
         }
         return .{ .node = self.completed.get(key) orelse return null };
     }
@@ -24350,27 +24356,29 @@ const InstantiatingNodeMap = struct {
     }
 
     fn putBuilding(self: *InstantiatingNodeMap, key: checked.CheckedTypeId, reserved: ?NodeId) Allocator.Error!void {
-        const slice = self.buildingSliceMut();
-        var i = slice.len;
-        while (i > 0) {
-            i -= 1;
-            if (slice[i].key == key) {
-                slice[i].value = reserved;
-                return;
+        const allocator = self.completed.allocator;
+        if (self.buildingPosition(key)) |position| {
+            if (self.usingOverflow()) {
+                self.building_overflow.items[position].value = reserved;
+            } else {
+                self.building_inline[position].value = reserved;
             }
-        }
-        if (self.usingOverflow()) {
-            try self.building_overflow.append(self.completed.allocator, .{ .key = key, .value = reserved });
-            self.building_len += 1;
             return;
         }
-        if (self.building_len < inline_building_cap) {
+        if (!self.usingOverflow() and self.building_len < inline_building_cap) {
             self.building_inline[self.building_len] = .{ .key = key, .value = reserved };
             self.building_len += 1;
             return;
         }
-        try self.building_overflow.ensureTotalCapacity(self.completed.allocator, inline_building_cap + 1);
-        self.building_overflow.appendSliceAssumeCapacity(self.building_inline[0..inline_building_cap]);
+        try self.overflow_index.ensureUnusedCapacity(allocator, inline_building_cap + 1);
+        try self.building_overflow.ensureUnusedCapacity(allocator, inline_building_cap + 1);
+        if (!self.usingOverflow()) {
+            for (self.building_inline[0..inline_building_cap], 0..) |entry, position| {
+                self.overflow_index.putAssumeCapacityNoClobber(entry.key, @intCast(position));
+            }
+            self.building_overflow.appendSliceAssumeCapacity(self.building_inline[0..inline_building_cap]);
+        }
+        self.overflow_index.putAssumeCapacityNoClobber(key, @intCast(self.building_overflow.items.len));
         self.building_overflow.appendAssumeCapacity(.{ .key = key, .value = reserved });
         self.building_len += 1;
     }
@@ -24378,17 +24386,14 @@ const InstantiatingNodeMap = struct {
     fn removeBuilding(self: *InstantiatingNodeMap, key: checked.CheckedTypeId) bool {
         if (self.building_len == 0) return false;
         if (self.usingOverflow()) {
-            const items = self.building_overflow.items;
-            var i = items.len;
-            while (i > 0) {
-                i -= 1;
-                if (items[i].key == key) {
-                    _ = self.building_overflow.swapRemove(i);
-                    self.building_len -= 1;
-                    return true;
-                }
+            const removed = self.overflow_index.fetchRemove(key) orelse return false;
+            _ = self.building_overflow.swapRemove(removed.value);
+            if (removed.value < self.building_overflow.items.len) {
+                const moved = self.building_overflow.items[removed.value].key;
+                self.overflow_index.getPtr(moved).?.* = removed.value;
             }
-            return false;
+            self.building_len -= 1;
+            return true;
         }
         var i: usize = self.building_len;
         while (i > 0) {
@@ -24420,7 +24425,7 @@ const InstantiatingNodeMap = struct {
     /// Record a completed node that was never registered as `.building`.
     fn putCompletedOnly(self: *InstantiatingNodeMap, key: checked.CheckedTypeId, node: NodeId) Allocator.Error!void {
         if (std.debug.runtime_safety) {
-            for (self.buildingSlice()) |entry| std.debug.assert(entry.key != key);
+            std.debug.assert(self.buildingPosition(key) == null);
         }
         try self.completed.putPermanent(key, node);
     }
