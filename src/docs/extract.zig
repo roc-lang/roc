@@ -490,7 +490,7 @@ fn renamedNominalEntry(
         .all = alias_scope.routing.all,
         .page_name = alias_scope.routing.page_name,
         .page_path = alias_scope.routing.page_path,
-    }, nominal.anno);
+    }, nominal.anno, nominal.is_non_exhaustive);
     errdefer if (type_sig) |sig| {
         sig.deinit(gpa);
         gpa.destroy(sig);
@@ -856,7 +856,7 @@ fn collectScopeEntries(
                     continue;
                 }
 
-                const type_sig = try extractDeclTypeSig(gpa, module_env, local_module_path, reference_routing, decl.anno);
+                const type_sig = try extractDeclTypeSig(gpa, module_env, local_module_path, reference_routing, decl.anno, false);
                 errdefer if (type_sig) |s| {
                     s.deinit(gpa);
                     gpa.destroy(s);
@@ -891,7 +891,7 @@ fn collectScopeEntries(
                 const doc_extract = try extractDocComment(gpa, source, region.start.offset, line_index);
                 errdefer if (doc_extract) |d| gpa.free(d.text);
 
-                const type_sig = try extractDeclTypeSig(gpa, module_env, local_module_path, reference_routing, decl.anno);
+                const type_sig = try extractDeclTypeSig(gpa, module_env, local_module_path, reference_routing, decl.anno, decl.is_non_exhaustive);
                 errdefer if (type_sig) |s| {
                     s.deinit(gpa);
                     gpa.destroy(s);
@@ -1653,7 +1653,7 @@ fn extractDefEntry(
                     const doc_extract = try extractDocComment(gpa, source, region.start.offset, line_index);
                     errdefer if (doc_extract) |d| gpa.free(d.text);
 
-                    const type_sig = try extractDeclTypeSig(gpa, module_env, local_module_path, reference_routing, decl.anno);
+                    const type_sig = try extractDeclTypeSig(gpa, module_env, local_module_path, reference_routing, decl.anno, decl.is_non_exhaustive);
                     errdefer if (type_sig) |s| {
                         s.deinit(gpa);
                         gpa.destroy(s);
@@ -1797,11 +1797,35 @@ fn extractDeclTypeSig(
     local_module_path: []const u8,
     reference_routing: PublicReferenceRouting,
     anno_idx: CIR.TypeAnno.Idx,
+    /// The declaration is a nominal type whose tag list ends with `..`.
+    non_exhaustive: bool,
 ) Allocator.Error!?*const DocType {
     // Extract the backing type from the CIR annotation. The inferred type for a
     // nominal resolves to the nominal itself, so we use the annotation instead.
     // DocEntry.writeToSExpr generates the declaration prefix from kind + name.
-    return try extractTypeAnnoAsDocType(gpa, module_env, local_module_path, reference_routing, anno_idx);
+    const sig = try extractTypeAnnoAsDocType(gpa, module_env, local_module_path, reference_routing, anno_idx) orelse return null;
+    if (!non_exhaustive) return sig;
+    // The backing annotation is the closed union of the listed tags; the
+    // declaration's `..` is shown on it.
+    switch (sig.*) {
+        .tag_union => |tag_union| {
+            errdefer {
+                sig.deinit(gpa);
+                gpa.destroy(sig);
+            }
+            const open = try allocDocType(gpa, .{ .tag_union = .{
+                .tags = tag_union.tags,
+                .ext = tag_union.ext,
+                .is_open = true,
+                .layout = tag_union.layout,
+            } });
+            gpa.destroy(sig);
+            return open;
+        },
+        // A backing that failed to canonicalize documents as the error it is.
+        .@"error" => return sig,
+        .type_ref, .type_var, .function, .record, .tuple, .apply, .where_clause, .wildcard => unreachable, // a non-exhaustive declaration's backing is a tag union
+    }
 }
 
 fn extractAnnotationAsDocType(

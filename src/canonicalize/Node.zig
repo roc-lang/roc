@@ -297,6 +297,7 @@ pub const Tag = enum {
     diag_redundant_exposed,
     diag_if_expr_without_else,
     diag_break_outside_loop,
+    diag_effectful_expect_not_top_level,
     diag_infinite_loop_never_exits,
     diag_trailing_try_suffix,
     diag_return_outside_fn,
@@ -339,6 +340,7 @@ pub const Payload = extern union {
     statement_reassign: StatementReassign,
     statement_crash: StatementCrash,
     statement_single_expr: StatementSingleExpr,
+    statement_expect: StatementExpect,
     statement_for: StatementFor,
     statement_while: StatementWhile,
     statement_return: StatementReturn,
@@ -512,6 +514,13 @@ pub const Payload = extern union {
         _padding: [12]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
     };
 
+    /// statement_expect: body + kind
+    pub const StatementExpect = extern struct {
+        body: u32,
+        kind: u32,
+        _padding: [8]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+
     /// statement_for: patt + expr + body
     pub const StatementFor = extern struct {
         patt: u32,
@@ -548,12 +557,12 @@ pub const Payload = extern union {
         _padding: [8]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
     };
 
-    /// statement_nominal_decl: header + anno + is_opaque flag
+    /// statement_nominal_decl: header + anno + is_opaque and is_non_exhaustive flags
     pub const StatementNominalDecl = extern struct {
         header: u32,
         anno: u32,
         is_opaque: u32, // 0 or 1
-        _reserved: [4]u8 = .{ 0, 0, 0, 0 },
+        is_non_exhaustive: u32, // 0 or 1
     };
 
     /// statement_where_alias_decl: header + receiver + where clause
