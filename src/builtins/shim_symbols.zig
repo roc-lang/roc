@@ -61,6 +61,10 @@ pub const in_process_recorder_set = [_][:0]const u8{
     roc_expect_err_region,
     roc_checked_error_reached,
 };
+/// Runs the entrypoint an isolated-effects process was started for. The
+/// compiler defines it; a platform's isolated-effects host calls it once,
+/// between its own setup and teardown.
+pub const roc_isolated_run = "roc_isolated_run";
 /// The default platform's `main` implementation inside the machine-code shim.
 pub const roc_shim_default_main = "roc_shim_default_main";
 /// The default platform's pre-main runtime initialization hook.
