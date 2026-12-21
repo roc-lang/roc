@@ -30,7 +30,7 @@ test "non-exhaustive rows - an unannotated match without a default refuses the t
     );
     defer env.deinit();
     try env.assertOneTypeProblemMsgContains("Type Mismatch", refusal);
-    try env.assertOneTypeProblemMsgContains("Type Mismatch", "like `_`");
+    try env.assertOneTypeProblemMsgContains("Type Mismatch", "`_` branch");
 }
 
 test "non-exhaustive rows - an unannotated match with a default accepts the type" {
@@ -371,6 +371,72 @@ test "non-exhaustive rows - a construction naming a tag the declaration lacks is
     );
     defer env.deinit();
     try env.assertOneTypeError("Type Mismatch");
+}
+
+test "non-exhaustive rows - a refused construction keeps the tags it was written with" {
+    var env = try TestEnv.init("Test",
+        \\Origin := [ListMap, IterMap, ListSort, ..]
+        \\
+        \\pick : Bool -> Origin
+        \\pick = |flag| if flag ListMap else Other
+    );
+    defer env.deinit();
+    try env.assertOneTypeProblemMsgContains("Type Mismatch", "[Other]");
+}
+
+test "non-exhaustive rows - a construction whose payload a match closed becomes the type" {
+    var env = try TestEnv.init("Test",
+        \\Event := [Click([Left, Right]), Key(Str), ..]
+        \\
+        \\make : Bool -> Event
+        \\make = |flag| {
+        \\    button = if flag Left else Right
+        \\    _count = match button {
+        \\        Left => 1
+        \\        Right => 2
+        \\    }
+        \\    event = Click(button)
+        \\    event
+        \\}
+    );
+    defer env.deinit();
+    try env.assertNoErrors();
+}
+
+test "non-exhaustive rows - a value a match closed refuses the type" {
+    var env = try TestEnv.init("Test",
+        \\Event := [Click([Left, Right]), Key(Str), ..]
+        \\
+        \\make : Bool -> Event
+        \\make = |flag| {
+        \\    event = if flag Click(Left) else Key("k")
+        \\    _count = match event {
+        \\        Click(_) => 1
+        \\        Key(_) => 2
+        \\    }
+        \\    event
+        \\}
+    );
+    defer env.deinit();
+    try env.assertOneTypeProblemMsgContains("Type Mismatch", refusal);
+}
+
+test "non-exhaustive rows - a value a match with a default left open becomes the type" {
+    var env = try TestEnv.init("Test",
+        \\Event := [Click([Left, Right]), Key(Str), ..]
+        \\
+        \\make : Bool -> Event
+        \\make = |flag| {
+        \\    event = if flag Click(Left) else Key("k")
+        \\    _count = match event {
+        \\        Click(_) => 1
+        \\        _ => 2
+        \\    }
+        \\    event
+        \\}
+    );
+    defer env.deinit();
+    try env.assertNoErrors();
 }
 
 test "non-exhaustive rows - an imported type refuses a match without a default" {

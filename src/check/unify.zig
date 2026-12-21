@@ -2238,8 +2238,14 @@ const Unifier = struct {
                 switch (b_flat_type) {
                     .empty_tag_union => {
                         // An unlisted-tags tail stands for tags a declaration
-                        // may gain, which a closed row has no room for.
+                        // may gain, which a closed row has no room for, and
+                        // two declarations' tails stand for different tags.
                         if (vars.a.desc.flags.unlisted_tags_tail != vars.b.desc.flags.unlisted_tags_tail) return error.TypeMismatch;
+                        if (vars.a.desc.flags.unlisted_tags_tail) {
+                            const a_decl = self.types_store.unlistedTagTailDecl(vars.a.var_);
+                            const b_decl = self.types_store.unlistedTagTailDecl(vars.b.var_);
+                            if (a_decl != null and b_decl != null and a_decl != b_decl) return error.TypeMismatch;
+                        }
                         try self.merge(vars, Content{ .structure = .empty_tag_union });
                     },
                     .tag_union => |b_tag_union| {
@@ -2795,7 +2801,8 @@ const Unifier = struct {
             .a_is_nominal => vars.b.desc,
             .b_is_nominal => vars.a.desc,
         };
-        if (!self.tagRowLiftable(anon_desc, anon_tag_union.ext)) {
+        const unlisted_decl = self.unlistedTagsDecl(nominal_type);
+        if (!self.tagRowLiftable(anon_desc, anon_tag_union.ext, unlisted_decl)) {
             if (self.rowEndsComparedPlain(anon_tag_union.ext)) self.refuseRecordTail(.{ .compared_plain_tags = nominal_type.ident.ident_idx }) else self.refusePlainRow(nominal_type, .tag_union, anonVar(vars, direction), direction);
             return error.TypeMismatch;
         }
@@ -2825,8 +2832,8 @@ const Unifier = struct {
 
         const nominal_backing_flat = nominal_backing_content.structure;
 
-        if (self.declaresUnlistedTags(nominal_type)) {
-            return self.liftIntoNonExhaustive(vars, nominal_type, nominal_backing_var, anon_tag_union, direction);
+        if (unlisted_decl) |decl_idx| {
+            return self.liftIntoNonExhaustive(vars, nominal_type, decl_idx, nominal_backing_var, anon_tag_union, direction);
         }
 
         // Handle empty tag union case
@@ -2895,29 +2902,31 @@ const Unifier = struct {
         }
     }
 
-    /// Whether `nominal_type`'s declaration ends its tag list with `..`.
-    fn declaresUnlistedTags(self: *Self, nominal_type: NominalType) bool {
-        const decl_idx = self.types_store.lookupNominalDecl(nominal_type) orelse return false;
-        return self.types_store.getNominalDecl(decl_idx).flags.non_exhaustive;
+    /// The declaration of `nominal_type` when it ends its tag list with `..`.
+    fn unlistedTagsDecl(self: *Self, nominal_type: NominalType) ?types_mod.NominalDecl.Idx {
+        const decl_idx = self.types_store.lookupNominalDecl(nominal_type) orelse return null;
+        return if (self.types_store.getNominalDecl(decl_idx).flags.non_exhaustive) decl_idx else null;
     }
 
     /// Lift an anonymous tag union into a non-exhaustive nominal type
     /// (design.md "Non-Exhaustive Nominal Tag Unions"). The anonymous row
-    /// must still be open: a row a match or pattern closed has exactly the
-    /// tags its branches handle, and the type may gain others. The row's
-    /// tags must be listed ones, and its tail becomes the listed tags it
-    /// lacks followed by an unlisted-tags tail, so whatever else shares that
+    /// must still be open, or end in the declaration's own unlisted-tags
+    /// tail: a row a match or pattern closed has exactly the tags its
+    /// branches handle, and the type may gain others. The row's tags must be
+    /// listed ones, and its tail becomes the listed tags it lacks followed by
+    /// the declaration's unlisted-tags tail, so whatever else shares that
     /// tail sees a row that may gain tags, never one whose tags are exactly
     /// the declaration's.
     fn liftIntoNonExhaustive(
         self: *Self,
         vars: *const ResolvedVarDescs,
         nominal_type: NominalType,
+        decl_idx: types_mod.NominalDecl.Idx,
         backing_var: Var,
         anon_tag_union: TagUnion,
         direction: NominalDirection,
     ) Error!void {
-        if (!self.tagRowEndsOpen(anon_tag_union.ext)) {
+        if (!self.tagRowEndsOpen(anon_tag_union.ext, decl_idx)) {
             self.refuseRecordTail(.{ .closed_tags_non_exhaustive = nominal_type.ident.ident_idx });
             return error.TypeMismatch;
         }
@@ -2928,15 +2937,14 @@ const Unifier = struct {
                 break :blk tag_union.tags;
             },
             .empty_tag_union => .empty(),
-            .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record => return error.TypeMismatch,
+            // A non-exhaustive declaration's backing is the closed union of
+            // its listed tags.
+            .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record => unreachable,
         };
-        const unlisted_tail = try self.types_store.register(.{
-            .content = .{ .structure = .empty_tag_union },
-            .rank = Rank.min(vars.a.desc.rank, vars.b.desc.rank),
-            .flags = .{ .unlisted_tags_tail = true },
-        });
-        _ = try self.scratch.fresh_vars.append(self.scratch.gpa, unlisted_tail);
-        const open_backing: TagUnion = .{ .tags = listed, .ext = unlisted_tail };
+        // Refuse a tag the declaration does not list before relating
+        // anything, so a refused row keeps the tags it was written with.
+        if (!self.tagsAllListed(anon_tag_union, listed)) return error.TypeMismatch;
+        const open_backing: TagUnion = .{ .tags = listed, .ext = self.types_store.unlistedTagTail(decl_idx) };
 
         try self.scheduleMergeToNominal(vars, direction);
         switch (direction) {
@@ -2945,9 +2953,42 @@ const Unifier = struct {
         }
     }
 
+    /// Whether every tag of `row`, through its segments and aliases, is
+    /// among `listed`.
+    fn tagsAllListed(self: *Self, row: TagUnion, listed: Tag.SafeMultiList.Range) bool {
+        const listed_names = self.types_store.tags.sliceRange(listed).items(.name);
+        var tags = row.tags;
+        var current = row.ext;
+        var remaining = self.types_store.len();
+        while (remaining > 0) : (remaining -= 1) {
+            for (self.types_store.tags.sliceRange(tags).items(.name)) |name| {
+                for (listed_names) |listed_name| {
+                    if (name.eql(listed_name)) break;
+                } else return false;
+            }
+            while (remaining > 0) : (remaining -= 1) {
+                const resolved = self.types_store.resolveVar(current);
+                switch (resolved.desc.content) {
+                    .alias => |alias| current = self.types_store.getAliasBackingVar(alias),
+                    .structure => |flat_type| switch (flat_type) {
+                        .tag_union => |tag_union| {
+                            tags = tag_union.tags;
+                            current = tag_union.ext;
+                            break;
+                        },
+                        .empty_tag_union, .record, .empty_record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => return true,
+                    },
+                    .flex, .rigid, .field_presence, .err => return true,
+                }
+            }
+        }
+        base.invariant("checker invariant violated: a tag row's extension chain is cyclic", .{});
+    }
+
     /// Whether the tag row extension `ext` ends, through its segments and
-    /// aliases, in a flex variable.
-    fn tagRowEndsOpen(self: *Self, ext: Var) bool {
+    /// aliases, in a flex variable or in the unlisted-tags tail of
+    /// `decl_idx`.
+    fn tagRowEndsOpen(self: *Self, ext: Var, decl_idx: types_mod.NominalDecl.Idx) bool {
         var current = ext;
         var remaining = self.types_store.len();
         while (remaining > 0) : (remaining -= 1) {
@@ -2956,7 +2997,8 @@ const Unifier = struct {
                 .alias => |alias| current = self.types_store.getAliasBackingVar(alias),
                 .structure => |flat_type| switch (flat_type) {
                     .tag_union => |tag_union| current = tag_union.ext,
-                    .empty_tag_union, .record, .empty_record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => return false,
+                    .empty_tag_union => return resolved.desc.flags.unlisted_tags_tail and self.types_store.unlistedTagTailDecl(resolved.var_) == decl_idx,
+                    .record, .empty_record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => return false,
                 },
                 .flex => return true,
                 .rigid, .field_presence, .err => return false,
@@ -3681,7 +3723,11 @@ const Unifier = struct {
     /// annotation wrote any part of its row, and the row's tail is an unbound
     /// flex variable no annotation bounds or an uncommitted tag tail
     /// (design.md "Uncommitted Record Tails", "Uncommitted Tag Tails").
-    fn tagRowLiftable(self: *Self, union_desc: types_mod.Descriptor, ext: Var) bool {
+    /// `unlisted_decl` is the declaration being lifted into when it is
+    /// non-exhaustive: a row ending in its own unlisted-tags tail lifts into
+    /// it, and a row ending in any other unlisted-tags tail lifts into
+    /// nothing.
+    fn tagRowLiftable(self: *Self, union_desc: types_mod.Descriptor, ext: Var, unlisted_decl: ?types_mod.NominalDecl.Idx) bool {
         if (union_desc.flags.annotation_tag_union) return false;
         var current = ext;
         var remaining = self.types_store.len();
@@ -3698,7 +3744,13 @@ const Unifier = struct {
                     // one closed against the row of an opening of a nominal
                     // declaration's backing, which fixes only its own row;
                     // one an annotation or a commitment closed does not.
-                    .empty_tag_union => return resolved.desc.flags.uncommitted_tag_tail or resolved.desc.flags.nominal_backing_structure,
+                    .empty_tag_union => {
+                        if (resolved.desc.flags.unlisted_tags_tail) {
+                            const decl = unlisted_decl orelse return false;
+                            return self.types_store.unlistedTagTailDecl(resolved.var_) == decl;
+                        }
+                        return resolved.desc.flags.uncommitted_tag_tail or resolved.desc.flags.nominal_backing_structure;
+                    },
                     .record, .empty_record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => return false,
                 },
                 .flex => return !resolved.desc.flags.bounded_row_ext,

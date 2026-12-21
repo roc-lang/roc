@@ -28262,7 +28262,9 @@ fn tagRowCanLift(self: *const Self, row: Var) bool {
                     if (resolved.desc.flags.annotation_tag_union) return false;
                     current = tag_union.ext;
                 },
-                .empty_tag_union => return resolved.desc.flags.uncommitted_tag_tail or resolved.desc.flags.nominal_backing_structure,
+                // A row ending in an unlisted-tags tail lifts into that
+                // tail's declaration, which the lift itself checks.
+                .empty_tag_union => return resolved.desc.flags.uncommitted_tag_tail or resolved.desc.flags.nominal_backing_structure or resolved.desc.flags.unlisted_tags_tail,
                 .record, .empty_record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => return false,
             },
             .flex => return !resolved.desc.flags.bounded_row_ext,

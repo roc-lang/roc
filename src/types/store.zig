@@ -138,6 +138,12 @@ const DerivedMapPlanEntry = struct {
     const SafeList = collections.SafeList(@This());
 };
 
+/// One declaration's entry in `Store.unlisted_tag_tails`.
+const UnlistedTagTail = struct {
+    decl: NominalDecl.Idx,
+    tail: Var,
+};
+
 /// One class's entry in `Store.tag_tail_closings`.
 const TagTailClosingEntry = struct {
     class: DescStore.Idx,
@@ -538,6 +544,17 @@ pub const Store = struct {
     /// serialized or cloned; sealing releases it.
     tag_tail_closings: std.ArrayListUnmanaged(TagTailClosingEntry) = .empty,
 
+    /// The unlisted-tags tail of each non-exhaustive nominal declaration
+    /// registered here (design.md "Non-Exhaustive Nominal Tag Unions"): one
+    /// variable per declaration, holding the empty tag union marked
+    /// `DescriptorFlags.unlisted_tags_tail` at the outermost rank, which
+    /// every row a value of the declaration's type lifts ends in. Being the
+    /// same class for one declaration and different classes for two is what
+    /// lets a row lift into the declaration it already ended in and into no
+    /// other. Registration creates it, outside any probe; sealing releases
+    /// it, since only checking reads it.
+    unlisted_tag_tails: std.ArrayListUnmanaged(UnlistedTagTail) = .empty,
+
     /// Descriptors no slot names any more: a class merge keeps one side's
     /// descriptor and orphans the other's. The next class created takes the
     /// most recently freed one (and its `root_metas` entry) instead of
@@ -743,6 +760,7 @@ pub const Store = struct {
         // Canonicalization renumbers classes, and no report reads a closing
         // once checking has finished.
         self.tag_tail_closings.clearRetainingCapacity();
+        self.unlisted_tag_tails.clearRetainingCapacity();
         var columns = try SealColumns.init(self, fixed_vars);
         defer columns.deinit(self.gpa);
         holders.visitSealHolders(SealHolderVisitor(.keep){ .columns = &columns });
@@ -1536,6 +1554,8 @@ pub const Store = struct {
         self.undo_log = .empty;
         self.tag_tail_closings.deinit(self.gpa);
         self.tag_tail_closings = .empty;
+        self.unlisted_tag_tails.deinit(self.gpa);
+        self.unlisted_tag_tails = .empty;
         self.free_descs.deinit(self.gpa);
         self.free_descs = .empty;
         self.pending_free_descs.deinit(self.gpa);
@@ -1606,6 +1626,7 @@ pub const Store = struct {
             .derived_map_plans = try self.derived_map_plans.clone(gpa),
             .nominal_identities = try self.nominal_identities.clone(gpa),
             .alias_identities = try self.alias_identities.clone(gpa),
+            .unlisted_tag_tails = try self.unlisted_tag_tails.clone(gpa),
         };
     }
 
@@ -3886,6 +3907,7 @@ pub const Store = struct {
                     const existing = entries[mid].decl;
                     self.noteNominalDeclWrite(decl);
                     self.nominal_decls.set(existing, decl);
+                    if (decl.flags.non_exhaustive) try self.ensureUnlistedTagTail(existing);
                     return existing;
                 },
             }
@@ -3898,7 +3920,42 @@ pub const Store = struct {
             .statement = statement,
             .decl = decl_idx,
         });
+        if (decl.flags.non_exhaustive) try self.ensureUnlistedTagTail(decl_idx);
         return decl_idx;
+    }
+
+    /// Give a non-exhaustive declaration its unlisted-tags tail
+    /// (`unlisted_tag_tails`) unless it has one.
+    fn ensureUnlistedTagTail(self: *Self, decl_idx: NominalDecl.Idx) Allocator.Error!void {
+        for (self.unlisted_tag_tails.items) |entry| {
+            if (entry.decl == decl_idx) return;
+        }
+        const tail = try self.register(.{
+            .content = .{ .structure = .empty_tag_union },
+            .rank = Rank.outermost,
+            .flags = .{ .unlisted_tags_tail = true },
+        });
+        try self.unlisted_tag_tails.append(self.gpa, .{ .decl = decl_idx, .tail = tail });
+    }
+
+    /// The unlisted-tags tail of `decl_idx`, a registered non-exhaustive
+    /// declaration (`unlisted_tag_tails`).
+    pub fn unlistedTagTail(self: *const Self, decl_idx: NominalDecl.Idx) Var {
+        for (self.unlisted_tag_tails.items) |entry| {
+            if (entry.decl == decl_idx) return entry.tail;
+        }
+        base.invariant("a non-exhaustive nominal declaration was registered without its unlisted-tags tail", .{});
+    }
+
+    /// The declaration whose unlisted-tags tail `var_` is, if it is one
+    /// (`unlisted_tag_tails`). A copy of such a tail that no relation has
+    /// joined to it is none.
+    pub fn unlistedTagTailDecl(self: *const Self, var_: Var) ?NominalDecl.Idx {
+        const class = self.resolveVar(var_).desc_idx;
+        for (self.unlisted_tag_tails.items) |entry| {
+            if (self.resolveVar(entry.tail).desc_idx == class) return entry.decl;
+        }
+        return null;
     }
 
     /// Look up a nominal declaration by its key: the declaring module's

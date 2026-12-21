@@ -6119,11 +6119,11 @@ pub const ReportBuilder = struct {
                 try report.document.addLineBreaks(2);
                 try D.renderSlice(&.{
                     D.bytes("Hint:").withAnnotation(.emphasized),
-                    D.bytes("Add a branch that handles every other tag, like"),
+                    D.bytes("Wherever these tags are handled, handle every other tag too, for example with a"),
                     D.bytes("_").withAnnotation(.inline_code),
-                    D.bytes(", to the").withNoPrecedingSpace(),
+                    D.bytes("branch in a"),
                     D.bytes("match").withAnnotation(.inline_code),
-                    D.bytes("that handles these tags."),
+                    D.bytes(".").withNoPrecedingSpace(),
                 }, self, report);
             },
         }
