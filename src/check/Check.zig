@@ -22821,11 +22821,16 @@ const HostedTarget = struct {
     def: CIR.Def.Idx,
 };
 
-/// Record every hosted function `module` declares, keeping one display name per
-/// definition for the missing-entry diagnostic.
+/// Hosted functions a platform's modules declare, with the display name of
+/// each. Insertion-ordered: a `HostedTarget` hashes by its module's address,
+/// so only insertion order is the same in every run.
+const DeclaredHostedFunctions = std.AutoArrayHashMapUnmanaged(HostedTarget, []const u8);
+
+/// Record every hosted function `module` declares, in declaration order,
+/// keeping one display name per definition for the missing-entry diagnostic.
 fn collectDeclaredHostedFunctions(
     self: *Self,
-    declared: *std.AutoHashMap(HostedTarget, []const u8),
+    declared: *DeclaredHostedFunctions,
     module: *const ModuleEnv,
 ) std.mem.Allocator.Error!void {
     for (module.store.sliceDefs(module.hosted_defs)) |def_idx| {
@@ -22843,7 +22848,7 @@ fn collectDeclaredHostedFunctions(
             try hostedOwnDeclarationDisplayName(self.gpa, module, expr.?.symbol_name)
         else
             try hostedDefinitionDisplayName(self.gpa, module, expr.?.symbol_name);
-        const gop = try declared.getOrPut(.{ .module = module, .def = def_idx });
+        const gop = try declared.getOrPut(self.gpa, .{ .module = module, .def = def_idx });
         if (gop.found_existing) {
             self.gpa.free(name);
         } else {
@@ -22859,11 +22864,10 @@ fn checkPlatformHostedSection(self: *Self) std.mem.Allocator.Error!void {
 
     // Exact definitions of every hosted function declared by imported modules.
     // Display names are retained only for missing-entry diagnostics.
-    var declared = std.AutoHashMap(HostedTarget, []const u8).init(self.gpa);
+    var declared: DeclaredHostedFunctions = .empty;
     defer {
-        var value_it = declared.valueIterator();
-        while (value_it.next()) |name| self.gpa.free(name.*);
-        declared.deinit();
+        for (declared.values()) |name| self.gpa.free(name);
+        declared.deinit(self.gpa);
     }
     // Walk owner modules (direct imports plus their transitive public
     // dependencies), since hosted functions can live in modules the platform
@@ -22943,11 +22947,11 @@ fn checkPlatformHostedSection(self: *Self) std.mem.Allocator.Error!void {
         try self.checkHostSymbol(symbol_text, &symbols);
     }
 
-    // Every declared hosted function needs exactly one section entry.
-    var declared_it = declared.iterator();
-    while (declared_it.next()) |decl| {
-        if (mapped.contains(decl.key_ptr.*)) continue;
-        const name_idx = try self.problems.putExtraString(decl.value_ptr.*);
+    // Every declared hosted function needs exactly one section entry. Missing
+    // ones report in module order, then declaration order.
+    for (declared.keys(), declared.values()) |target, name| {
+        if (mapped.contains(target)) continue;
+        const name_idx = try self.problems.putExtraString(name);
         _ = try self.problems.appendProblem(.{ .platform_hosted_section = .{
             .name = name_idx,
             .reason = .function_not_in_section,
