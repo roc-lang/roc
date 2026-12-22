@@ -10562,8 +10562,8 @@ const ArcTest = struct {
 };
 
 test "ARC takes an erased frame's captures only for what consumes them or the allocation holding them" {
-    const Use = enum { read, consume_field, repack_owner };
-    for ([_]Use{ .read, .consume_field, .repack_owner }) |use| {
+    const Use = enum { read, update_field, repack_owner };
+    for ([_]Use{ .read, .update_field, .repack_owner }) |use| {
         var f = try ArcTest.init(testing.allocator);
         defer f.deinit();
         const erased_callable = try f.layouts.insertErasedCallable();
@@ -10571,6 +10571,7 @@ test "ARC takes an erased frame's captures only for what consumes them or the al
         const owner = try f.local(erased_callable);
         const record = try f.local(f.pair_str);
         const field = try f.local(.str);
+        const updated = try f.local(.str);
         const len = try f.local(.u64);
         const word = try f.local(.i64);
         const repacked = try f.local(erased_callable);
@@ -10578,11 +10579,14 @@ test "ARC takes an erased frame's captures only for what consumes them or the al
 
         const result, const ret_layout: layout_mod.Idx = switch (use) {
             .read => .{ len, .u64 },
-            .consume_field => .{ field, .str },
+            .update_field => .{ updated, .str },
             .repack_owner => .{ repacked, erased_callable },
         };
         var body = try f.ret(result);
-        if (use != .consume_field) body = try f.assignLowLevel(len, &.{field}, .{}, body);
+        body = switch (use) {
+            .read, .repack_owner => try f.assignLowLevel(len, &.{field}, .{}, body),
+            .update_field => try f.assignLowLevel(updated, &.{field}, LIR.LowLevel.RcEffect.runtimeUniqueness(1), body),
+        };
         body = try f.assignRefField(field, record, 0, body);
         if (use == .repack_owner) body = try f.assignI64(word, 1, try f.store.addCFStmt(.{ .assign_packed_erased_fn = .{
             .target = repacked,
@@ -10624,10 +10628,7 @@ test "ARC takes an erased frame's captures only for what consumes them or the al
         };
         const expected: LIR.LowLevel = if (use == .read) .erased_capture_load_borrowed else .erased_capture_take;
         try testing.expectEqual(expected, emitted.?);
-        for ([_]LIR.LocalId{ capture, owner, record, field }) |local| {
-            if (f.countRc(local, .incref) != 0) std.debug.print("DEBUG {s}: local {d} of {any}\n", .{ @tagName(use), @backingInt(local), .{ capture, owner, record, field } });
-            try testing.expectEqual(@as(usize, 0), f.countRc(local, .incref));
-        }
+        for ([_]LIR.LocalId{ capture, owner, record, field }) |local| try testing.expectEqual(@as(usize, 0), f.countRc(local, .incref));
     }
 }
 
