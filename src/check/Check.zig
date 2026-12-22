@@ -11309,6 +11309,7 @@ fn retireCodeReachingErrors(self: *Self) Allocator.Error!void {
     if (!self.types.mayContainErrorState()) return;
     const tags = self.cir.store.nodes.field(.tag);
     var reach = RejectedCycleReach.init(self);
+    reach.follow_requirements = true;
     defer reach.deinit();
     {
         self.closed_walk_seen.beginTraversal();
@@ -11600,6 +11601,9 @@ const RejectedCycleReach = struct {
     /// The collected variables whose own content is an error: `.err`, or an
     /// application of an invalid nominal declaration.
     errors: std.ArrayListUnmanaged(Var) = .empty,
+    /// Whether a type variable reaches the signatures its method requirements
+    /// state.
+    follow_requirements: bool = false,
 
     const no_edge = std.math.maxInt(u32);
 
@@ -11644,7 +11648,9 @@ const RejectedCycleReach = struct {
             if (try visitOnce(&checker.closed_walk_seen, parent)) continue;
             switch (types.resolveVar(parent).desc.content) {
                 .err => try self.errors.append(checker.gpa, parent),
-                .flex, .rigid, .field_presence => {},
+                .field_presence => {},
+                .flex => |flex| try self.requirements(parent, flex.constraints),
+                .rigid => |rigid| try self.requirements(parent, rigid.constraints),
                 .alias => |alias| {
                     try self.child(parent, types.getAliasBackingVar(alias));
                     for (types.sliceAliasArgs(alias)) |arg| try self.child(parent, arg);
@@ -11678,6 +11684,14 @@ const RejectedCycleReach = struct {
                 },
             }
         }
+    }
+
+    /// Lowering instantiates a type variable's method requirements with it,
+    /// so an error in one is an error in the variable. A rejected cycle is not
+    /// followed into them: `varContainsError`, which decides those, is not.
+    fn requirements(self: *RejectedCycleReach, parent: Var, range: StaticDispatchConstraint.SafeList.Range) Allocator.Error!void {
+        if (!self.follow_requirements) return;
+        for (self.checker.types.sliceStaticDispatchConstraints(range)) |constraint| try self.child(parent, constraint.fn_var);
     }
 
     /// Record the edge from `parent` to `child_var`, reversed, and walk it.
