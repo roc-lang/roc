@@ -9932,6 +9932,7 @@ fn contextShowsValueAsStr(context: problem.Context) bool {
         .try_operator_value,
         .early_return,
         .statement_value,
+        .var_update_call,
         .nominal_constructor,
         .fn_args_bound_var,
         .platform_requirement,
@@ -10027,12 +10028,14 @@ fn unifyNominalConstructorBacking(
 /// (`CIR.Pattern.Idx`), and standalone checked expressions (`CIR.Expr.Idx`,
 /// REPL roots), once the settled walk has found a cycle. Returns whether the
 /// root's type was rejected (and set to `.err`); every variable a rejected
-/// root's type reaches is added to `reported`.
+/// root's type reaches is added to `reported`, and every variable made
+/// `.err` to `rejected`.
 fn checkForInfiniteType(
     self: *Self,
     comptime Idx: anytype,
     idx: Idx,
     reported: *collections.DenseMap(Var, void),
+    rejected: *std.ArrayListUnmanaged(Var),
 ) std.mem.Allocator.Error!bool {
     const trace = tracy.trace(@src());
     defer trace.end();
@@ -10048,8 +10051,8 @@ fn checkForInfiniteType(
     const err_var = self.occurs_scratch.err_var.?;
     const data: problem.VarWithSnapshot = .{
         .var_ = var_,
-        .region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(idx)),
-        .snapshot = try self.snapshotVarForError(err_var),
+        .region = self.bindingRootRegion(Idx, idx),
+        .snapshot = try self.snapshotSettledVarForError(err_var),
         .def_name = self.bindingRootName(Idx, idx),
     };
     _ = try self.problems.appendProblem(switch (occurs_result) {
@@ -10070,6 +10073,7 @@ fn checkForInfiniteType(
     // type and every other type that reaches the cycle reaches the error.
     try self.types.setVarContent(err_var, .err);
     try self.types.setVarContent(var_, .err);
+    try rejected.appendSlice(self.gpa, &.{ err_var, var_ });
     return true;
 }
 
@@ -11132,8 +11136,8 @@ fn nextTagRowPart(self: *Self, cursor: *Var) ?types_mod.Tag.SafeMultiList.Range 
 /// root, named by its binding. Any other cycle is in a type no binding's type
 /// reaches (a lambda passed to a call, say), and is reported at the published
 /// root whose walk found it; one of its types becomes `.err`, after every
-/// report has its snapshot, so no checked type holds the cycle, and the code
-/// whose types reach it is retired (`retireCodeReachingRejectedCycles`).
+/// report has its snapshot, so no checked type holds the cycle. The code whose
+/// types reach either kind is retired (`retireCodeReachingRejectedCycles`).
 fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_root: ?CIR.Expr.Idx, env: *Env) std.mem.Allocator.Error!void {
     if (cycles.len == 0) return;
     const trace = tracy.trace(@src());
@@ -11141,14 +11145,16 @@ fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_ro
 
     var reported = collections.DenseMap(Var, void).init(self.gpa);
     defer reported.deinit();
-    if (repl_root) |expr_idx| _ = try self.checkForInfiniteType(CIR.Expr.Idx, expr_idx, &reported);
-    var rejected_defs = collections.DenseMap(CIR.Def.Idx, void).init(self.gpa);
-    defer rejected_defs.deinit();
-    try self.checkBindingRootsForInfiniteTypes(&reported, &rejected_defs);
-    try self.retireDispatchesOfRejectedDefs(&rejected_defs, env);
-
+    // Every variable this check makes `.err`.
     var rejected: std.ArrayListUnmanaged(Var) = .empty;
     defer rejected.deinit(self.gpa);
+    if (repl_root) |expr_idx| _ = try self.checkForInfiniteType(CIR.Expr.Idx, expr_idx, &reported, &rejected);
+    var rejected_defs = collections.DenseMap(CIR.Def.Idx, void).init(self.gpa);
+    defer rejected_defs.deinit();
+    try self.checkBindingRootsForInfiniteTypes(&reported, &rejected_defs, &rejected);
+    try self.retireDispatchesOfRejectedDefs(&rejected_defs, env);
+
+    const rejected_roots_len = rejected.items.len;
     for (cycles) |cycle| {
         if (reported.contains(self.types.resolveVar(cycle.head).var_)) continue;
         // A row the settled walk rejected may have broken the cycle.
@@ -11159,7 +11165,7 @@ fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_ro
         const data: problem.VarWithSnapshot = .{
             .var_ = source_var,
             .region = self.getRegionAt(source_var),
-            .snapshot = try self.snapshotVarForError(err_var),
+            .snapshot = try self.snapshotSettledVarForError(err_var),
             .def_name = null,
         };
         _ = try self.problems.appendProblem(switch (occurs_result) {
@@ -11170,20 +11176,21 @@ fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_ro
         try occurs.collectReachable(self.types, &self.occurs_scratch, cycle.head, &reported);
         try rejected.append(self.gpa, err_var);
     }
-    for (rejected.items) |var_| {
+    for (rejected.items[rejected_roots_len..]) |var_| {
         try self.types.setVarContent(var_, .err);
     }
     if (rejected.items.len != 0) try self.retireCodeReachingRejectedCycles(rejected.items);
 }
 
 /// Retire the code whose types reach a cycle `rejectSettledInfiniteTypes`
-/// rejected outside every binding root, once each such cycle's rejected
-/// variable is `.err` (`rejected`). The `.err` is the cycle's diagnostic
-/// recovery only: post-check lowering instantiates the type of every
-/// expression and pattern it lowers, so each one whose type reaches a rejected
-/// variable must be explicit recovery data (design.md "Every Rejection Is
-/// Explicit Recovery"). No binding's type reaches such a cycle, so the code
-/// holding it is a region of one expression, which this retires:
+/// rejected, once each cycle's rejected variables are `.err` (`rejected`). The
+/// `.err` is the cycle's diagnostic recovery only: post-check lowering
+/// instantiates the type of every expression and pattern it lowers, so each
+/// one whose type reaches a rejected variable must be explicit recovery data
+/// (design.md "Every Rejection Is Explicit Recovery"). Code around a binding
+/// root shares the class rejected there: in `d.update(k, |v| { b = v.ok_or(0)
+/// b + 1 })` the cycle is `b`'s type, and the lambda, its parameter, the call,
+/// and every value derived from it reach that class. This retires:
 ///
 /// - Every expression whose own type, or whose call or dispatch type, reaches
 ///   a rejected variable is an erroneous value.
@@ -11959,6 +11966,7 @@ fn checkBindingRootsForInfiniteTypes(
     self: *Self,
     reported: *collections.DenseMap(Var, void),
     rejected_defs: *collections.DenseMap(CIR.Def.Idx, void),
+    rejected: *std.ArrayListUnmanaged(Var),
 ) std.mem.Allocator.Error!void {
     const trace = tracy.trace(@src());
     defer trace.end();
@@ -11972,7 +11980,7 @@ fn checkBindingRootsForInfiniteTypes(
     // root's binders carry parts of it, so the statement and every use of its
     // binders become runtime errors, as for a rejected pattern/RHS relation.
     for (self.local_binding_roots.items) |root| {
-        if (!try self.checkForInfiniteType(CIR.Pattern.Idx, root.pattern, reported)) continue;
+        if (!try self.checkForInfiniteType(CIR.Pattern.Idx, root.pattern, reported, rejected)) continue;
         const initialized = root.initialized orelse continue;
         try self.erroneous_value_exprs.put(self.gpa, initialized.expr, {});
         try self.erroneous_statements.put(self.gpa, initialized.statement, .some(initialized.expr));
@@ -11980,7 +11988,7 @@ fn checkBindingRootsForInfiniteTypes(
     }
     for (0..self.cir.all_defs.span.len) |def_offset| {
         const def_idx = self.cir.store.defAt(self.cir.all_defs, def_offset);
-        if (try self.checkForInfiniteType(CIR.Def.Idx, def_idx, reported)) {
+        if (try self.checkForInfiniteType(CIR.Def.Idx, def_idx, reported, rejected)) {
             try rejected_defs.put(def_idx, {});
         }
     }
@@ -12115,6 +12123,17 @@ fn expressionErrorAlreadyEncloses(self: *const Self, region: Region, reported: [
         if (outer.start.offset <= region.start.offset and region.end.offset <= outer.end.offset) return true;
     }
     return false;
+}
+
+/// The region a report about a binding root's type points at: the binding's
+/// pattern for a top-level def, as for a local binding, so the report names
+/// the binding without quoting its whole definition.
+fn bindingRootRegion(self: *const Self, comptime Idx: anytype, idx: Idx) Region {
+    if (comptime Idx == CIR.Def.Idx) {
+        const def = self.cir.store.getDef(idx);
+        return self.cir.store.getPatternRegion(def.pattern);
+    }
+    return self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(idx));
 }
 
 /// The display name for a binding root being occurs-checked, when it has one.
@@ -13957,6 +13976,7 @@ fn groundTypeHash(self: *Self, var_: Var) std.mem.Allocator.Error!?u64 {
         }
         visit.value_ptr.* = @intCast(seen.count() - 1);
         std.hash.autoHash(&hasher, @as(u16, @bitCast(resolved.desc.flags.copied())));
+        std.hash.autoHash(&hasher, self.types.isUnlistedTagsTail(resolved.var_));
         std.hash.autoHash(&hasher, std.meta.activeTag(resolved.desc.content));
         switch (resolved.desc.content) {
             .flex, .rigid, .field_presence, .err => return null,
@@ -14036,6 +14056,7 @@ fn groundTypesIdentical(self: *Self, left: Var, right: Var) std.mem.Allocator.Er
         const r = self.types.resolveVar(pair.right);
         if ((try seen.getOrPut(self.gpa, .{ .left = l.var_, .right = r.var_ })).found_existing) continue;
         if (l.desc.flags.copied() != r.desc.flags.copied()) return false;
+        if (self.types.isUnlistedTagsTail(l.var_) != self.types.isUnlistedTagsTail(r.var_)) return false;
         switch (l.desc.content) {
             .flex, .rigid, .field_presence, .err => return false,
             .alias => |la| {
@@ -20270,6 +20291,21 @@ fn poisonPatternBindings(self: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!
     }
 }
 
+/// Poison the names a rejected reassignment binds for the first time, such as
+/// `count` in `(count, $x) = $x.f()`. The rejected statement is retired, so
+/// those names are bound nowhere and every use of them must be retired too. A
+/// `var` the pattern reassigns keeps its earlier binding and value.
+fn poisonReassignIntroducedBindings(self: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!void {
+    var bindings = std.ArrayList(PatternBinding).empty;
+    defer bindings.deinit(self.gpa);
+    try self.collectPatternBindings(pattern, &bindings);
+    for (bindings.items) |binding| {
+        if (self.cir.store.patternKind(binding.pattern_idx) != .var_assign) {
+            try self.markErroneousValuePattern(binding.pattern_idx);
+        }
+    }
+}
+
 /// Reject the construct that owns a pattern which a judgment made after the
 /// pattern was checked rejected: a literal pattern whose conversion fails, or
 /// a record destructure whose binder relation fails. Such a judgment can run
@@ -20772,6 +20808,18 @@ fn enterDeferredEntryConstraint(
             .loop_derived => ownership.entry.relation_owner,
         } else ownership.entry.relation_owner;
     }
+    // The scheme uses this constraint's resolution instantiates are uses
+    // made by the expression that owns it: the dispatching expression itself
+    // for its own dispatch, as when that expression's checking queued it, the
+    // iterable for a loop's own dispatch (`loop_dispatch_iterables`), and
+    // otherwise the expression its children inherit as their failure
+    // expression. An entry with none leaves them unowned until
+    // `passOnDeferredEntryFailureExpr` gives them the entry's.
+    self.instantiation_source_expr = if (site) |current| switch (current.kind) {
+        .own, .own_derived, .loop_derived => current.expr,
+        .use_owned => explicitDeferredConstraintFailureExpr(ownership.entry),
+    } else self.loop_dispatch_iterables.get(constraint.fn_var) orelse
+        explicitDeferredConstraintFailureExpr(ownership.entry);
     if (site) |current| return siteFailureExpr(current, ownership.entry);
     return explicitDeferredConstraintFailureExpr(ownership.entry);
 }
@@ -22922,11 +22970,16 @@ const HostedTarget = struct {
     def: CIR.Def.Idx,
 };
 
-/// Record every hosted function `module` declares, keeping one display name per
-/// definition for the missing-entry diagnostic.
+/// Hosted functions a platform's modules declare, with the display name of
+/// each. Insertion-ordered: a `HostedTarget` hashes by its module's address,
+/// so only insertion order is the same in every run.
+const DeclaredHostedFunctions = std.AutoArrayHashMapUnmanaged(HostedTarget, []const u8);
+
+/// Record every hosted function `module` declares, in declaration order,
+/// keeping one display name per definition for the missing-entry diagnostic.
 fn collectDeclaredHostedFunctions(
     self: *Self,
-    declared: *std.AutoHashMap(HostedTarget, []const u8),
+    declared: *DeclaredHostedFunctions,
     module: *const ModuleEnv,
 ) std.mem.Allocator.Error!void {
     for (module.store.sliceDefs(module.hosted_defs)) |def_idx| {
@@ -22944,7 +22997,7 @@ fn collectDeclaredHostedFunctions(
             try hostedOwnDeclarationDisplayName(self.gpa, module, expr.?.symbol_name)
         else
             try hostedDefinitionDisplayName(self.gpa, module, expr.?.symbol_name);
-        const gop = try declared.getOrPut(.{ .module = module, .def = def_idx });
+        const gop = try declared.getOrPut(self.gpa, .{ .module = module, .def = def_idx });
         if (gop.found_existing) {
             self.gpa.free(name);
         } else {
@@ -22960,11 +23013,10 @@ fn checkPlatformHostedSection(self: *Self) std.mem.Allocator.Error!void {
 
     // Exact definitions of every hosted function declared by imported modules.
     // Display names are retained only for missing-entry diagnostics.
-    var declared = std.AutoHashMap(HostedTarget, []const u8).init(self.gpa);
+    var declared: DeclaredHostedFunctions = .empty;
     defer {
-        var value_it = declared.valueIterator();
-        while (value_it.next()) |name| self.gpa.free(name.*);
-        declared.deinit();
+        for (declared.values()) |name| self.gpa.free(name);
+        declared.deinit(self.gpa);
     }
     // Walk owner modules (direct imports plus their transitive public
     // dependencies), since hosted functions can live in modules the platform
@@ -23044,11 +23096,11 @@ fn checkPlatformHostedSection(self: *Self) std.mem.Allocator.Error!void {
         try self.checkHostSymbol(symbol_text, &symbols);
     }
 
-    // Every declared hosted function needs exactly one section entry.
-    var declared_it = declared.iterator();
-    while (declared_it.next()) |decl| {
-        if (mapped.contains(decl.key_ptr.*)) continue;
-        const name_idx = try self.problems.putExtraString(decl.value_ptr.*);
+    // Every declared hosted function needs exactly one section entry. Missing
+    // ones report in module order, then declaration order.
+    for (declared.keys(), declared.values()) |target, name| {
+        if (mapped.contains(target)) continue;
+        const name_idx = try self.problems.putExtraString(name);
         _ = try self.problems.appendProblem(.{ .platform_hosted_section = .{
             .name = name_idx,
             .reason = .function_not_in_section,
@@ -28402,7 +28454,9 @@ fn tagRowCanLift(self: *const Self, row: Var) bool {
                     if (resolved.desc.flags.annotation_tag_union) return false;
                     current = tag_union.ext;
                 },
-                .empty_tag_union => return resolved.desc.flags.uncommitted_tag_tail or resolved.desc.flags.nominal_backing_structure,
+                // A row ending in an unlisted-tags tail lifts into that
+                // tail's declaration, which the lift itself checks.
+                .empty_tag_union => return resolved.desc.flags.uncommitted_tag_tail or resolved.desc.flags.nominal_backing_structure or self.types.isUnlistedTagsTail(resolved.var_),
                 .record, .empty_record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => return false,
             },
             .flex => return !resolved.desc.flags.bounded_row_ext,
@@ -37839,6 +37893,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             if (self.call_operand_type_error_exprs.items[nodeSlot(reassign.expr)]) {
                 try self.markErroneousValueExpr(reassign.expr);
                 try self.erroneous_statements.put(self.gpa, stmt_idx, .some(reassign.expr));
+                try self.poisonReassignIntroducedBindings(reassign.pattern_idx);
                 try self.markErroneous(stmt_var);
                 return .done;
             }
@@ -37851,13 +37906,14 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
                 reassign_pattern_var,
                 reassign_expr_var,
                 env,
-                .none,
+                self.reassignContext(reassign.pattern_idx, reassign.form),
                 .construction,
             );
 
             if (reassign_pattern_result.isProblem()) {
                 try self.markErroneousValueExpr(reassign.expr);
                 try self.erroneous_statements.put(self.gpa, stmt_idx, .some(reassign.expr));
+                try self.poisonReassignIntroducedBindings(reassign.pattern_idx);
             }
 
             _ = try self.unify(stmt_var, reassign_expr_var, env);
@@ -37926,10 +37982,11 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             // rejection owns the diagnostic and retires the expression and
             // the statement without poisoning that class.
             const empty_rec = try self.freshFromContent(.{ .structure = .empty_record }, env, stmt_region);
-            if (try self.discardedVarUpdate(expr.expr, empty_rec)) |var_ident| {
+            if (try self.discardedVarUpdate(expr.expr, empty_rec)) |update| {
                 _ = try self.problems.appendProblem(.{ .discarded_var_update = .{
                     .expr_region = self.cir.store.getExprRegion(expr.expr),
-                    .var_ident = var_ident,
+                    .method_name_region = update.method_name_region,
+                    .var_ident = update.var_ident,
                 } });
                 _ = try self.unify(stmt_var, empty_rec, env);
                 return .done;
@@ -38045,17 +38102,45 @@ const ForLoopCheck = struct {
     phase: enum { start, iterable, body } = .start,
 };
 
+/// The context a mismatch in a reassignment to `pattern_idx` is reported in,
+/// which follows the syntax the reassignment was written in.
+fn reassignContext(self: *const Self, pattern_idx: CIR.Pattern.Idx, form: CIR.Statement.ReassignForm) problem.Context {
+    const store = &self.cir.store;
+    return switch (form) {
+        .assignment => .none,
+        .var_update_statement => blk: {
+            const var_pattern = store.patternAs(pattern_idx, .var_assign) orelse unreachable; // a var update statement reassigns its `var` pattern itself
+            break :blk .{ .var_update_call = .{ .form = .statement, .var_ident = var_pattern.ident } };
+        },
+        .var_update_expression => blk: {
+            // A var update call used as a value reassigns the pair
+            // `(returned, $x)`.
+            const pair = store.patternAs(pattern_idx, .tuple) orelse unreachable; // a var update expression's pattern is its result pair
+            const updated = store.slicePatterns(pair.patterns)[1];
+            const var_pattern = store.patternAs(updated, .var_assign) orelse unreachable; // the pair's second element is the updated `var`
+            break :blk .{ .var_update_call = .{ .form = .expression, .var_ident = var_pattern.ident } };
+        },
+    };
+}
+
+/// A discarded updated copy of a `var`: the binding and the method that
+/// produced the copy.
+const DiscardedUpdate = struct {
+    var_ident: Ident.Idx,
+    method_name_region: base.Region,
+};
+
 /// design.md "Discarded Var Update": a statement written as a method call on
 /// a `var` binding, whose value is not `{}` but could be assigned back to that
 /// binding, discards an updated copy of it. The statement is accepted with a
-/// warning, and its value is discarded. Returns the binding's name when the
-/// rule applies.
-fn discardedVarUpdate(self: *Self, expr_idx: CIR.Expr.Idx, empty_rec: Var) std.mem.Allocator.Error!?Ident.Idx {
+/// warning, and its value is discarded. Returns the binding and the method
+/// call's source when the rule applies.
+fn discardedVarUpdate(self: *Self, expr_idx: CIR.Expr.Idx, empty_rec: Var) std.mem.Allocator.Error!?DiscardedUpdate {
     const expr = self.cir.store.getExpr(expr_idx);
-    const receiver = if (expr == .e_method_call)
-        expr.e_method_call.receiver
+    const receiver, const method_name_region = if (expr == .e_method_call)
+        .{ expr.e_method_call.receiver, expr.e_method_call.method_name_region }
     else if (expr == .e_dispatch_call and expr.e_dispatch_call.surface_origin == .method_call)
-        expr.e_dispatch_call.receiver
+        .{ expr.e_dispatch_call.receiver, expr.e_dispatch_call.method_name_region }
     else
         return null;
     const receiver_expr = self.cir.store.exprAs(receiver, .e_lookup_local) orelse return null;
@@ -38065,7 +38150,7 @@ fn discardedVarUpdate(self: *Self, expr_idx: CIR.Expr.Idx, empty_rec: Var) std.m
     const expr_var = ModuleEnv.varFrom(expr_idx);
     if (try self.probeCanUseAs(empty_rec, expr_var)) return null;
     if (!try self.probeCanUseAs(ModuleEnv.varFrom(binding), expr_var)) return null;
-    return binding_pattern.ident;
+    return .{ .var_ident = binding_pattern.ident, .method_name_region = method_name_region };
 }
 
 /// Whether `actual_var` could be used where `expected_var` is expected, decided
@@ -53014,6 +53099,16 @@ fn snapshotPreDefaultType(self: *Self, var_: Var, stating_record: ?usize) Alloca
     return try self.snapshots.snapshotVarForErrorWithFlexViews(self.types, &self.type_writer, var_, &views);
 }
 
+/// Snapshot `var_` for a report made once the module's types are settled,
+/// after every default has been committed. No diagnostic names a default
+/// (design.md "Diagnostics About Defaulted Types"), so each class a
+/// defaulting decision chose shows as the program wrote it, as in
+/// `snapshotPreDefaultType`.
+fn snapshotSettledVarForError(self: *Self, var_: Var) Allocator.Error!snapshot_mod.SnapshotContentIdx {
+    try self.linkAllDeferredUses();
+    return self.snapshotPreDefaultType(var_, null);
+}
+
 const PreDefaultGroup = struct {
     name: ?Ident.Idx,
     constraints: std.ArrayListUnmanaged(StaticDispatchConstraint),
@@ -57521,7 +57616,9 @@ fn freezeTypeGraphRoots(self: *Self, roots: []const Var, functions: FreezeFuncti
         // keeps exactly the flags an instantiated copy keeps; it is frozen
         // below.
         const flags = self.types.resolveVar(original).desc.flags.copied();
-        try self.types.dangerousSetVarDesc(self.scratch_freeze_map.get(original).?, .{ .content = content, .rank = .outermost, .flags = flags });
+        const copy = self.scratch_freeze_map.get(original).?;
+        try self.types.dangerousSetVarDesc(copy, .{ .content = content, .rank = .outermost, .flags = flags });
+        if (self.types.isUnlistedTagsTail(original)) try self.types.markUnlistedTagsTail(copy);
     }
     for (self.scratch_freeze_order.items) |original| {
         try self.types.freezeClass(self.scratch_freeze_map.get(original).?);
@@ -60393,6 +60490,21 @@ inline fn processDeferredDispatchEntryRelations(
     // scheme's. One entry can carry relations several schemes created.
     const active_scheme_root_before = self.active_scheme_root;
     defer self.active_scheme_root = active_scheme_root_before;
+    // Nor does any expression the drain's caller is checking own them: no
+    // source expression is checked while a relation resolves. Each
+    // constraint's resolution runs under the expression that owns it
+    // (`enterDeferredEntryConstraint`), which is not a callee being checked.
+    const instantiation_source_before = self.instantiation_source_expr;
+    const instantiation_is_immediate_callee_before = self.instantiation_is_immediate_callee;
+    const discarded_binding_rhs_before = self.discarded_binding_rhs_expr;
+    self.instantiation_source_expr = null;
+    self.instantiation_is_immediate_callee = false;
+    self.discarded_binding_rhs_expr = null;
+    defer {
+        self.instantiation_is_immediate_callee = instantiation_is_immediate_callee_before;
+        self.instantiation_source_expr = instantiation_source_before;
+        self.discarded_binding_rhs_expr = discarded_binding_rhs_before;
+    }
     const retained_top = self.scratch_deferred_static_dispatch_constraints.top();
     const scheme_owned_codecs_top = self.scratch_scheme_owned_codec_fns.items.len;
     defer self.scratch_scheme_owned_codec_fns.shrinkRetainingCapacity(scheme_owned_codecs_top);
@@ -71394,7 +71506,7 @@ pub fn createImportMapping(
                 const stmt_idx: CIR.Statement.Idx = @field(indices, spec.type_field);
 
                 // Every builtin index names a statement of the Builtin
-                // module (`validateBuiltinIndices`), never its node store's
+                // module (`builtinIndicesMatch`), never its node store's
                 // reserved node.
                 std.debug.assert(@backingInt(stmt_idx) != 0);
                 {
