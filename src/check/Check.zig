@@ -1039,6 +1039,10 @@ implicit_parse_requests: std.ArrayListUnmanaged(ImplicitParseRequest) = .empty,
 /// Tracks bindings whose defining expression is known erroneous and whose
 /// subsequent local lookups must therefore become explicit runtime errors.
 erroneous_value_patterns: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty,
+/// The size of `erroneous_value_patterns` when the erroneous-use sweep last
+/// ran. The set only grows, so an equal size means every use of a name in it
+/// is retired.
+erroneous_patterns_swept: usize = 0,
 /// The value each name was bound from, for the names that bind nothing when
 /// that value is erroneous: an unannotated local assignment's own name, every
 /// name a local destructure binds, every name a `match` branch pattern binds
@@ -2182,6 +2186,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .implicit_parse_mode = .lexical,
     .implicit_parse_requests = .frame_partitioned,
     .erroneous_value_patterns = .settled,
+    .erroneous_patterns_swept = .settled,
     .binder_source_exprs = .keyed,
     .binder_source_path = .scratch,
     .relation_owner = .lexical,
@@ -11312,11 +11317,7 @@ fn retireCodeReachingRejectedCycles(self: *Self, rejected: []const Var) Allocato
             (if (reaching.isSet(nodeSlot(expr_idx))) .some(expr_idx) else .none)
         else
             .none;
-        const recorded = try self.erroneous_statements.getOrPut(self.gpa, statement);
-        if (!recorded.found_existing) recorded.value_ptr.* = value;
-        // A rejected statement binds nothing, so the erroneous-use sweep
-        // retires every use of its binders.
-        try self.poisonRejectedStatementBinders(statement);
+        try self.rejectStatement(statement, value);
     }
 }
 
@@ -11395,6 +11396,37 @@ fn retireCodeReachingErrors(self: *Self) Allocator.Error!void {
     for (retired.items) |expr_idx| try self.recordRejectedCycleOperandSequence(expr_idx, &reaching);
 }
 
+/// Reject a statement: the erroneous-value sweep (`poisonErroneousValueExprs`)
+/// replaces it with a runtime error, which evaluates `value`, the statement's
+/// own value expression, when there is one that crashes. A rejected statement
+/// binds nothing, so the erroneous-use sweep retires every use of the names it
+/// binds. Every statement rejection goes through here, so none leaves a use of
+/// a name nothing binds.
+fn rejectStatement(self: *Self, statement: CIR.Statement.Idx, value: collections.OptionalId(CIR.Expr.Idx)) Allocator.Error!void {
+    const recorded = try self.erroneous_statements.getOrPut(self.gpa, statement);
+    if (!recorded.found_existing or value.get() != null) recorded.value_ptr.* = value;
+    try self.poisonRejectedStatementBinders(statement);
+}
+
+/// Mark every name a rejected reassignment introduces as binding nothing. A
+/// destructuring reassignment (`(word, $index) = pair`) can introduce names
+/// beside the variables it reassigns. A variable it reassigns keeps the value
+/// it held, which code before the reassignment reads; its binder is the node
+/// its own declaration made, so it lies outside the reassignment's pattern.
+fn poisonReassignmentBinders(self: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!void {
+    // A pattern that is a lone variable introduces nothing.
+    if (self.cir.store.patternKind(pattern) == .var_assign) return;
+    const region = self.cir.store.getPatternRegion(pattern);
+    var bindings = std.ArrayList(PatternBinding).empty;
+    defer bindings.deinit(self.gpa);
+    try self.collectPatternBindings(pattern, &bindings);
+    for (bindings.items) |binding| {
+        const binder = self.cir.store.getPatternRegion(binding.pattern_idx);
+        if (binder.start.offset < region.start.offset or binder.end.offset > region.end.offset) continue;
+        try self.markErroneousValuePattern(binding.pattern_idx);
+    }
+}
+
 /// Mark every name a rejected statement binds as binding nothing.
 fn poisonRejectedStatementBinders(self: *Self, statement: CIR.Statement.Idx) Allocator.Error!void {
     const view = self.cir.store.statementView(statement);
@@ -11403,9 +11435,7 @@ fn poisonRejectedStatementBinders(self: *Self, statement: CIR.Statement.Idx) All
         .s_var => try self.poisonPatternBindings(view.s_var.get(.pattern_idx)),
         .s_for => try self.poisonPatternBindings(view.s_for.get(.patt)),
         .s_var_uninitialized => try self.poisonPatternBindings(view.s_var_uninitialized.get(.pattern_idx)),
-        // A destructuring reassignment can introduce names beside the
-        // variables it reassigns.
-        .s_reassign => try self.poisonPatternBindings(view.s_reassign.get(.pattern_idx)),
+        .s_reassign => try self.poisonReassignmentBinders(view.s_reassign.get(.pattern_idx)),
         .s_dbg,
         .s_expr,
         .s_expect,
@@ -11438,8 +11468,7 @@ fn retireStatementReachingError(
         (if (reaching.isSet(nodeSlot(expr_idx)) or self.cir.store.exprKind(expr_idx) == .e_runtime_error) .some(expr_idx) else .none)
     else
         .none;
-    try self.erroneous_statements.put(self.gpa, statement, value);
-    try self.poisonRejectedStatementBinders(statement);
+    try self.rejectStatement(statement, value);
 }
 
 /// Whether a pattern that is a direct child of a node reaches an error
@@ -12146,8 +12175,7 @@ fn checkBindingRootsForInfiniteTypes(
         if (!try self.checkForInfiniteType(CIR.Pattern.Idx, root.pattern, reported, rejected)) continue;
         const initialized = root.initialized orelse continue;
         try self.erroneous_value_exprs.put(self.gpa, initialized.expr, {});
-        try self.erroneous_statements.put(self.gpa, initialized.statement, .some(initialized.expr));
-        try self.poisonPatternBindings(root.pattern);
+        try self.rejectStatement(initialized.statement, .some(initialized.expr));
     }
     for (0..self.cir.all_defs.span.len) |def_offset| {
         const def_idx = self.cir.store.defAt(self.cir.all_defs, def_offset);
@@ -20470,15 +20498,11 @@ fn rejectPatternFailureOwner(self: *Self, owner: CIR.Node.Idx) Allocator.Error!v
     // The remaining producer-owned contexts are binding and loop statements.
     // The statement binds nothing and is replaced with a runtime error.
     const stmt_idx: CIR.Statement.Idx = @fromBackingInt(@intCast(@backingInt(owner)));
-    const pattern = switch (self.cir.store.statementKind(stmt_idx)) {
-        .s_decl => self.cir.store.statementView(stmt_idx).s_decl.get(.pattern),
-        inline .s_var, .s_var_uninitialized, .s_reassign => |kind| @field(self.cir.store.statementView(stmt_idx), @tagName(kind)).get(.pattern_idx),
-        .s_for => self.cir.store.statementView(stmt_idx).s_for.get(.patt),
+    switch (self.cir.store.statementKind(stmt_idx)) {
+        .s_decl, .s_var, .s_var_uninitialized, .s_reassign, .s_for => {},
         .s_crash, .s_dbg, .s_expr, .s_expect, .s_while, .s_infinite_loop, .s_breakable_loop, .s_break, .s_return, .s_import, .s_alias_decl, .s_nominal_decl, .s_where_alias_decl, .s_type_anno, .s_type_var_alias, .s_runtime_error => unreachable, // pattern-failure owners that are not expressions or defs are binding or loop statements
-    };
-    try self.poisonPatternBindings(pattern);
-    const recorded = try self.erroneous_statements.getOrPut(self.gpa, stmt_idx);
-    if (!recorded.found_existing) recorded.value_ptr.* = .none;
+    }
+    try self.rejectStatement(stmt_idx, .none);
 }
 
 /// Retire a top-level definition whose pattern was rejected. The binders keep
@@ -37735,8 +37759,7 @@ fn startStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *S
                         // initializer to type it either, the declaration
                         // binds nothing: its binders are erroneous and the
                         // statement becomes an explicit runtime error.
-                        try self.poisonPatternBindings(var_stmt.pattern_idx);
-                        try self.erroneous_statements.put(self.gpa, stmt_idx, .none);
+                        try self.rejectStatement(stmt_idx, .none);
                     } else {
                         _ = try self.unifyInContext(annotation_var, var_pattern_var, env, .type_annotation);
                     }
@@ -37903,8 +37926,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
 
             if (decl_pattern_result.isProblem() or self.types.resolveVar(decl_expr_var).desc.content == .err) {
                 try self.markErroneousValueExpr(decl_stmt.expr);
-                try self.erroneous_statements.put(self.gpa, stmt_idx, .some(decl_stmt.expr));
-                try self.poisonPatternBindings(decl_stmt.pattern);
+                try self.rejectStatement(stmt_idx, .some(decl_stmt.expr));
             }
 
             if (decl_pattern_result.isEstablished()) {
@@ -38025,7 +38047,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             // statement's (`call_operand_type_error_exprs`).
             if (self.call_operand_type_error_exprs.items[nodeSlot(reassign.expr)]) {
                 try self.markErroneousValueExpr(reassign.expr);
-                try self.erroneous_statements.put(self.gpa, stmt_idx, .some(reassign.expr));
+                try self.rejectStatement(stmt_idx, .some(reassign.expr));
                 try self.markErroneous(stmt_var);
                 return .done;
             }
@@ -38044,7 +38066,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
 
             if (reassign_pattern_result.isProblem()) {
                 try self.markErroneousValueExpr(reassign.expr);
-                try self.erroneous_statements.put(self.gpa, stmt_idx, .some(reassign.expr));
+                try self.rejectStatement(stmt_idx, .some(reassign.expr));
             }
 
             _ = try self.unify(stmt_var, reassign_expr_var, env);
@@ -38101,7 +38123,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             // the expression's erroneous type.
             if (self.call_operand_type_error_exprs.items[nodeSlot(expr.expr)]) {
                 try self.markErroneousValueExpr(expr.expr);
-                try self.erroneous_statements.put(self.gpa, stmt_idx, .some(expr.expr));
+                try self.rejectStatement(stmt_idx, .some(expr.expr));
                 try self.markErroneous(stmt_var);
                 return .done;
             }
@@ -38142,7 +38164,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             // becomes the evaluation of the operand's runtime error.
             if (self.call_operand_type_error_exprs.items[nodeSlot(expr.expr)]) {
                 try self.markErroneousValueExpr(expr.expr);
-                try self.erroneous_statements.put(self.gpa, stmt_idx, .some(expr.expr));
+                try self.rejectStatement(stmt_idx, .some(expr.expr));
                 try self.markErroneous(stmt_var);
                 return .done;
             }
@@ -46823,6 +46845,7 @@ fn evaluatedLambda(self: *const Self, expr: CIR.Expr.Idx) ?@FieldType(CIR.Expr, 
 }
 
 fn poisonErroneousValueUses(self: *Self) Allocator.Error!void {
+    self.erroneous_patterns_swept = self.erroneous_value_patterns.count();
     // Mismatch poisoning is the only way a use's own occurrence becomes
     // erroneous, and it always reports a type problem, so a module without
     // problems has no occurrence to retire.
@@ -46872,10 +46895,7 @@ fn retireForLoopsOverLateRejectedIterables(self: *Self) Allocator.Error!void {
         // statement that evaluates it.
         try self.erroneous_value_exprs.put(self.gpa, loop.iterable, {});
         switch (loop.owner) {
-            .statement => |stmt_idx| {
-                const recorded = try self.erroneous_statements.getOrPut(self.gpa, stmt_idx);
-                if (!recorded.found_existing) recorded.value_ptr.* = .some(loop.iterable);
-            },
+            .statement => |stmt_idx| try self.rejectStatement(stmt_idx, .some(loop.iterable)),
             .expr => |expr_idx| {
                 if (self.cir.store.exprKind(expr_idx) == .e_runtime_error) continue;
                 const diagnostic_idx = try self.cir.addDiagnostic(.{ .erroneous_value_expr = .{
@@ -46922,8 +46942,7 @@ fn retireConsumersOfLateErroneousOperands(self: *Self) Allocator.Error!void {
                     continue;
                 }
                 try self.markErroneousValueExpr(statement.operand);
-                const recorded = try self.erroneous_statements.getOrPut(self.gpa, statement.statement);
-                if (!recorded.found_existing) recorded.value_ptr.* = .some(statement.operand);
+                try self.rejectStatement(statement.statement, .some(statement.operand));
             },
         }
         _ = self.late_rejectable_operand_consumers.swapRemove(index);
@@ -47004,7 +47023,13 @@ fn poisonErroneousValueExprs(self: *Self) Allocator.Error!void {
     try self.retireErroneousExpectCaptures();
     try self.retireCodeReachingErrors();
     try self.retireForLoopsOverLateRejectedIterables();
-    try self.retireConsumersOfLateErroneousOperands();
+    while (true) {
+        try self.retireConsumersOfLateErroneousOperands();
+        // A rejection above can leave names binding nothing. Retiring their
+        // uses can leave another consumer with an erroneous operand.
+        if (self.erroneous_value_patterns.count() == self.erroneous_patterns_swept) break;
+        try self.poisonErroneousValueUses();
+    }
     try self.endEvaluatedOperandsAtLateErroneousOperands();
 
     var rejected_defs = self.rejected_destructure_defs.iterator();

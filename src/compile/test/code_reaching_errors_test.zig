@@ -175,6 +175,42 @@ test "names a destructuring reassignment introduces bind nothing when its patter
     , &.{"Undeclared Type"});
 }
 
+test "names a destructuring reassignment introduces bind nothing when its value is rejected" {
+    try expectReports(
+        \\main! = |_args| {
+        \\    var $x = "ok"
+        \\    (word, $x) = nope
+        \\    echo!(word)
+        \\    Ok({})
+        \\}
+        \\
+    , &.{"Name Not In Scope"});
+}
+
+test "names a destructuring reassignment introduces bind nothing when a variable it reassigns has another type" {
+    try expectReports(
+        \\main! = |_args| {
+        \\    var $x = "ok"
+        \\    (word, $x) = ("a", 2.U64)
+        \\    echo!(word)
+        \\    Ok({})
+        \\}
+        \\
+    , &.{"Type Mismatch"});
+}
+
+test "a variable a destructuring reassignment introduces binds nothing when the reassignment is rejected" {
+    try expectReports(
+        \\main! = |_args| {
+        \\    var $x = "ok"
+        \\    (var $y, $x) = nope
+        \\    echo!($y)
+        \\    Ok({})
+        \\}
+        \\
+    , &.{"Name Not In Scope"});
+}
+
 test "a parser is not derived over a field whose own parser_for names an undeclared type" {
     try expectReports(
         \\Format := [Other].{
