@@ -7,6 +7,7 @@
 //! - Only the coordinator mutates state
 
 const std = @import("std");
+const base = @import("base");
 const can = @import("can");
 const check = @import("check");
 const parse = @import("parse");
@@ -28,6 +29,8 @@ pub const DiscoveredLocalImport = struct {
     import_name: []const u8,
     /// The single outcome lexical resolution selected for this import.
     target: Target,
+    /// Source span of the import, for reports about it.
+    region: base.Region,
 
     /// Lexical import resolution produces exactly one of these per import, so
     /// the coordinator never re-derives a rejected target from an absent entry.
@@ -52,6 +55,8 @@ pub const DiscoveredLocalImport = struct {
 pub const DiscoveredExternalImport = struct {
     /// The qualified import name (e.g., "pf.Stdout")
     import_name: []const u8,
+    /// Source span of the import, for reports about it.
+    region: base.Region,
 };
 
 /// The outcome import resolution selected for one import identity, passed into

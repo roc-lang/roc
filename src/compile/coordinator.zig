@@ -625,7 +625,7 @@ pub const ModuleState = struct {
     /// canonicalization as explicit rejected outcomes. A rejected import never
     /// appears in `imports` or `external_imports`: it names no module, so it
     /// has no dependency edge and no environment.
-    rejected_imports: std.ArrayList([]const u8),
+    rejected_imports: std.ArrayList(RejectedImport),
     /// Modules that depend on this one (for waking dependents)
     dependents: std.ArrayList(ModuleId),
     /// Modules in other packages whose external imports select this one.
@@ -666,7 +666,7 @@ pub const ModuleState = struct {
             .completion = .pending,
             .imports = std.ArrayList(LocalImportEdge).empty,
             .external_imports = std.ArrayList(ExternalImportEdge).empty,
-            .rejected_imports = std.ArrayList([]const u8).empty,
+            .rejected_imports = std.ArrayList(RejectedImport).empty,
             .dependents = std.ArrayList(ModuleId).empty,
             .external_dependents = std.ArrayList(ModuleRef).empty,
             .reports = std.ArrayList(Report).empty,
@@ -817,7 +817,7 @@ pub const ModuleState = struct {
         }
         self.external_imports.deinit(gpa);
         for (self.rejected_imports.items) |imp| {
-            gpa.free(imp);
+            gpa.free(imp.import_name);
         }
         self.rejected_imports.deinit(gpa);
         self.dependents.deinit(gpa);
@@ -868,7 +868,29 @@ pub const PublicModuleTarget = struct {
     }
 };
 
+/// An import that import resolution rejected.
+const RejectedImport = struct {
+    /// The exact source spelling of the import.
+    import_name: []const u8,
+    /// Set when the module's source file does not exist. The report shows the
+    /// import, so it is made once the importing module's source is installed
+    /// (`applyCanonicalizedModule`); every other rejection is reported where
+    /// it is recorded.
+    missing_source: ?MissingSource = null,
+
+    const MissingSource = struct {
+        /// The path the import's source was looked for at. Borrowed from the
+        /// owning package's `PackageState.import_source_outcomes`.
+        path: []const u8,
+        /// Source span of the import.
+        region: base.Region,
+    };
+};
+
 const ImportSourcePathProblem = union(enum) {
+    /// No file exists at this path, which is borrowed from
+    /// `PackageState.import_source_outcomes`.
+    source_not_found: []const u8,
     not_public,
     incorrect_spelling,
     outside_package,
@@ -913,6 +935,11 @@ pub const PackageState = struct {
     /// imported by many modules reaches validation once per import edge, and
     /// validation reads the filesystem, so each pair is validated once.
     import_source_outcomes: ImportSourceOutcomes = .empty,
+    /// The path of each imported source file of this package that does not
+    /// exist, borrowed from `import_source_outcomes`. No module is registered
+    /// for one, and it is still an input of the build: creating the file
+    /// changes the result.
+    missing_import_sources: std.ArrayList([]const u8) = .empty,
     /// Package name (alias in workspace)
     name: []const u8,
     /// Root directory for the package
@@ -973,6 +1000,7 @@ pub const PackageState = struct {
             gpa.free(key.path);
         }
         self.import_source_outcomes.deinit(gpa);
+        self.missing_import_sources.deinit(gpa);
         if (comptime trace_build) {
             std.debug.print("[PKG DEINIT] {s}: deiniting {} modules\n", .{ self.name, self.modules.items.len });
         }
@@ -5014,7 +5042,7 @@ pub const Coordinator = struct {
                     .{ member.name, target.name },
                 );
             _ = target.dependents.orderedRemove(dependent_index);
-            member.rejected_imports.appendAssumeCapacity(edge.import_name);
+            member.rejected_imports.appendAssumeCapacity(.{ .import_name = edge.import_name });
         }
         member.imports.shrinkRetainingCapacity(kept);
         // Removing edges can leave a marked module unreachable; the next
@@ -6325,14 +6353,13 @@ pub const Coordinator = struct {
                 // module. Record it as a rejected edge so canonicalization
                 // binds it as missing.
                 .rejected => {
-                    try self.recordRejectedImport(importer, imp.import_name);
+                    try self.recordRejectedImport(importer, imp.import_name, null);
                     continue;
                 },
                 .resolved => |resolved| resolved,
             };
             if (try self.validateImportSourcePath(pkg, resolved.module_name, resolved.path)) |problem| {
-                try self.appendInvalidImportReport(importer, imp.import_name, resolved.module_name, problem);
-                try self.recordRejectedImport(importer, imp.import_name);
+                try self.rejectImport(importer, imp.import_name, imp.region, resolved.module_name, problem);
                 continue;
             }
             const child_id = try pkg.ensureModule(self.gpa, resolved.module_name, resolved.path);
@@ -6365,8 +6392,7 @@ pub const Coordinator = struct {
             const current_mod = registeredModule(pkg, package_name, module_id, module_name, "after scheduling external import");
             if (rejection) |invalid| {
                 const logical_name = base.module_path.parseQualifiedImport(ext_imp.import_name).?.module;
-                try self.appendInvalidImportReport(current_mod, ext_imp.import_name, logical_name, invalid);
-                try self.recordRejectedImport(current_mod, ext_imp.import_name);
+                try self.rejectImport(current_mod, ext_imp.import_name, ext_imp.region, logical_name, invalid);
                 continue;
             }
             const target = self.resolveExternalImport(pkg, ext_imp.import_name);
@@ -6386,6 +6412,24 @@ pub const Coordinator = struct {
         return if (mod_after_imports.completion == .pending) .proceed else .halted;
     }
 
+    /// Reject one of `mod`'s imports for `problem`.
+    fn rejectImport(
+        self: *Coordinator,
+        mod: *ModuleState,
+        import_name: []const u8,
+        region: base.Region,
+        logical_name: []const u8,
+        problem: ImportSourcePathProblem,
+    ) Allocator.Error!void {
+        switch (problem) {
+            .source_not_found => |path| try self.recordRejectedImport(mod, import_name, .{ .path = path, .region = region }),
+            .not_public, .incorrect_spelling, .outside_package, .physical_alias => {
+                try self.appendInvalidImportReport(mod, import_name, logical_name, problem);
+                try self.recordRejectedImport(mod, import_name, null);
+            },
+        }
+    }
+
     /// Record that import resolution rejected `import_name` for this module.
     ///
     /// The rejection is a user diagnostic, not a module outcome: the module
@@ -6402,10 +6446,33 @@ pub const Coordinator = struct {
         self: *Coordinator,
         mod: *ModuleState,
         import_name: []const u8,
+        missing_source: ?RejectedImport.MissingSource,
     ) Allocator.Error!void {
         const owned = try self.gpa.dupe(u8, import_name);
         errdefer self.gpa.free(owned);
-        try mod.rejected_imports.append(self.gpa, owned);
+        try mod.rejected_imports.append(self.gpa, .{ .import_name = owned, .missing_source = missing_source });
+    }
+
+    /// Report, at the import, that `import_name` names a module whose source
+    /// file does not exist. `source` is the importing module's.
+    fn appendMissingImportReport(
+        self: *Coordinator,
+        mod: *ModuleState,
+        source: *const base.CommonEnv,
+        import_name: []const u8,
+        missing: RejectedImport.MissingSource,
+    ) Allocator.Error!void {
+        var report = try Report.init(self.gpa, "Module Not Found", "", .runtime_error, .build);
+        {
+            errdefer report.deinit();
+            try report.headline.addText("The module ");
+            try report.headline.addInlineCode(try report.addOwnedString(import_name));
+            try report.headline.addReflowingText(" was not found, because there is no file at ");
+            try report.headline.addAnnotated(missing.path, .path);
+            try report.headline.addReflowingText(".");
+            try addSourceRegionToReport(&report, source, missing.region, mod.path);
+        }
+        try appendReportOwned(self.gpa, &mod.reports, report);
     }
 
     fn appendInvalidImportReport(
@@ -6416,6 +6483,10 @@ pub const Coordinator = struct {
         problem: ImportSourcePathProblem,
     ) Allocator.Error!void {
         const title: []const u8, const headline = switch (problem) {
+            .source_not_found => |path| coordinatorInvariant(
+                "the missing source '{s}' was reported without the import that names it",
+                .{path},
+            ),
             .not_public => .{
                 "Package Module Is Private",
                 try std.fmt.allocPrint(
@@ -6454,10 +6525,9 @@ pub const Coordinator = struct {
         try mod.reports.append(self.gpa, report);
     }
 
-    /// Validate the single source target selected by the parsed import. Missing
-    /// files deliberately continue to the parse task so the ordinary exact-path
-    /// diagnostic and watch state are produced. Each (logical module, path)
-    /// pair is validated once per package; later edges reuse its outcome.
+    /// Validate the single source target selected by the parsed import. Each
+    /// (logical module, path) pair is validated once per package; later edges
+    /// reuse its outcome.
     fn validateImportSourcePath(
         self: *Coordinator,
         pkg: *PackageState,
@@ -6467,13 +6537,17 @@ pub const Coordinator = struct {
         const key: ImportSourceKey = .{ .logical_name = logical_name, .path = path };
         if (pkg.import_source_outcomes.get(key)) |outcome| return outcome;
 
-        const outcome = try self.computeImportSourcePathProblem(pkg, logical_name, path);
-
         const owned_name = try self.gpa.dupe(u8, logical_name);
         errdefer self.gpa.free(owned_name);
         const owned_path = try self.gpa.dupe(u8, path);
         errdefer self.gpa.free(owned_path);
+
+        // The outcome can borrow the key's path.
+        const outcome = try self.computeImportSourcePathProblem(pkg, logical_name, owned_path);
+        const source_is_missing = if (outcome) |problem| problem == .source_not_found else false;
+        if (source_is_missing) try pkg.missing_import_sources.ensureUnusedCapacity(self.gpa, 1);
         try pkg.import_source_outcomes.put(self.gpa, .{ .logical_name = owned_name, .path = owned_path }, outcome);
+        if (source_is_missing) pkg.missing_import_sources.appendAssumeCapacity(owned_path);
         return outcome;
     }
 
@@ -6483,7 +6557,17 @@ pub const Coordinator = struct {
         logical_name: []const u8,
         path: []const u8,
     ) Allocator.Error!?ImportSourcePathProblem {
-        if (!self.roc_ctx.fileExists(path)) return null;
+        if (!self.roc_ctx.fileExists(path)) {
+            // A module registered without an import is an entry the build was
+            // given; its own parse task reads its source, or already holds it.
+            if (pkg.module_names.contains(logical_name)) return null;
+            if (self.roc_ctx.stat(path)) |_| {} else |err| switch (err) {
+                error.FileNotFound => return .{ .source_not_found = path },
+                // Something is there, or whether anything is cannot be told.
+                // The parse task's read reports the I/O failure.
+                error.AccessDenied, error.IoError => return null,
+            }
+        }
 
         const package_root = if (pkg.root_module_id) |root_id|
             pkg.getModule(root_id).?.source_dir_override orelse pkg.root_dir
@@ -6625,6 +6709,11 @@ pub const Coordinator = struct {
                     try can.HostedCompiler.replaceAnnoOnlyWithHosted(env);
                 }
             }
+        }
+
+        for (mod.rejected_imports.items) |rejected| {
+            const missing = rejected.missing_source orelse continue;
+            try self.appendMissingImportReport(mod, &module_env.common, rejected.import_name, missing);
         }
 
         // Append reports - we take ownership, so clear them after copying.
@@ -6865,8 +6954,10 @@ pub const Coordinator = struct {
             var scope = try check.CheckingInterface.makeScope(task_payload_alloc, mod.moduleEnv().?, self.builtin_modules.builtin_module.env, imported_envs, owner_envs);
             errdefer scope.deinit();
             const context = try task_payload_alloc.create(checked_cache_entry.Context);
+            const missing_import_sources = try buildMissingImportSources(mod, task_payload_alloc);
+            defer task_payload_alloc.free(missing_import_sources);
             const requirement_owner = if (platform_surface) |surface| scope.ordinal(surface.env.contentIdentityHash().?.*) else null;
-            const key: CheckedArtifact.CheckedModuleArtifactKey = .{ .bytes = checkedEntryKey(CheckedArtifact.typingCacheKeyFromModuleEnv(mod.moduleEnv().?, scope.digest(), requirement_owner, explicit_roots, mod.validation, canonicalized_cache_entry.pinValidationHash(mod.has_source_version_pin, self.source_pin_version), missing_public_types), self.specialization_strategy) };
+            const key: CheckedArtifact.CheckedModuleArtifactKey = .{ .bytes = checkedEntryKey(CheckedArtifact.typingCacheKeyFromModuleEnv(mod.moduleEnv().?, scope.digest(), requirement_owner, explicit_roots, mod.validation, canonicalized_cache_entry.pinValidationHash(mod.has_source_version_pin, self.source_pin_version), missing_public_types, missing_import_sources), self.specialization_strategy) };
             context.* = .{ .allocator = task_payload_alloc, .key = key, .scope = scope, .owner_envs = owner_envs };
             typing_context = context;
             mod.typing_storage_key = key;
@@ -6931,6 +7022,16 @@ pub const Coordinator = struct {
                 return std.mem.order(u8, a, b) == .lt;
             }
         }.lessThan);
+        return missing.toOwnedSlice(allocator);
+    }
+
+    /// The imports of `mod` whose source file does not exist, in import order.
+    fn buildMissingImportSources(mod: *const ModuleState, allocator: Allocator) Allocator.Error![]const []const u8 {
+        var missing = std.ArrayList([]const u8).empty;
+        errdefer missing.deinit(allocator);
+        for (mod.rejected_imports.items) |rejected| {
+            if (rejected.missing_source != null) try missing.append(allocator, rejected.import_name);
+        }
         return missing.toOwnedSlice(allocator);
     }
 
@@ -7242,10 +7343,10 @@ pub const Coordinator = struct {
         // Imports that resolution rejected are replayed with their recorded
         // outcome, so canonicalization binds them as missing instead of
         // treating an absent entry as an import it cannot judge.
-        for (mod.rejected_imports.items) |rejected_name| {
+        for (mod.rejected_imports.items) |rejected| {
             try imports.append(allocator, .{
-                .import_name = rejected_name,
-                .resolution = .rejected,
+                .import_name = rejected.import_name,
+                .resolution = if (rejected.missing_source != null) .source_not_found else .rejected,
             });
         }
 
@@ -7833,6 +7934,7 @@ pub const Coordinator = struct {
             try discovered.append(worker_alloc, .{
                 .import_name = owned_import_name,
                 .target = .rejected,
+                .region = local_import.region,
             });
             return;
         };
@@ -7846,6 +7948,7 @@ pub const Coordinator = struct {
                 .module_name = owned_name,
                 .path = path,
             } },
+            .region = local_import.region,
         });
     }
 
@@ -8037,10 +8140,10 @@ pub const Coordinator = struct {
         }
 
         for (0..record.external_imports.len) |i| {
-            const import_name = record.externalImport(i);
-            const owned_name = try worker_alloc.dupe(u8, import_name);
+            const external_import = record.externalImport(i);
+            const owned_name = try worker_alloc.dupe(u8, external_import.import_name);
             errdefer worker_alloc.free(owned_name);
-            try stage.external_imports.append(worker_alloc, .{ .import_name = owned_name });
+            try stage.external_imports.append(worker_alloc, .{ .import_name = owned_name, .region = external_import.region });
         }
 
         return stage;
@@ -8143,12 +8246,13 @@ pub const Coordinator = struct {
             for (discovered_external_imports.items) |imp| worker_alloc.free(imp.import_name);
             discovered_external_imports.deinit(worker_alloc);
         }
-        const qualified_import_names = try module_discovery.extractQualifiedImportsFromDeclIndex(parse_ast, task_allocs.scratch);
-        for (qualified_import_names) |import_name| {
-            const owned_name = try worker_alloc.dupe(u8, import_name);
+        const qualified_imports = try module_discovery.extractQualifiedImportsFromDeclIndex(parse_ast, task_allocs.scratch);
+        for (qualified_imports) |qualified_import| {
+            const owned_name = try worker_alloc.dupe(u8, qualified_import.import_name);
             errdefer worker_alloc.free(owned_name);
             try discovered_external_imports.append(worker_alloc, .{
                 .import_name = owned_name,
+                .region = qualified_import.region,
             });
         }
 
@@ -8284,12 +8388,19 @@ pub const Coordinator = struct {
             });
         }
 
-        const external_imports = try module_discovery.extractQualifiedImportsFromDeclIndex(ast, scratch);
+        const qualified_imports = try module_discovery.extractQualifiedImportsFromDeclIndex(ast, scratch);
+        var external_imports = try std.ArrayList(canonicalized_cache_entry.ExternalImport).initCapacity(scratch, qualified_imports.len);
+        for (qualified_imports) |qualified_import| {
+            external_imports.appendAssumeCapacity(.{
+                .import_name = qualified_import.import_name,
+                .region = qualified_import.region,
+            });
+        }
 
         self.storeCanonicalizedModuleInCache(task_allocs, task.canonicalized_cache_key, env, .{
             .diagnostics = diagnostics.items,
             .local_imports = local_imports.items,
-            .external_imports = external_imports,
+            .external_imports = external_imports.items,
             .pin_validation = canonicalized_cache_entry.pinValidationForAst(ast, self.source_pin_version),
         });
     }
