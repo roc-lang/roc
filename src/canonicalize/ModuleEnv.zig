@@ -1283,6 +1283,12 @@ display_module_name_idx: Ident.Idx,
 /// checked, fresh or loaded from a cache. Empty for environments built outside
 /// the coordinator; `qualifiedModuleName` then reports the bare name.
 qualified_module_name: []const u8,
+/// Where debug information says this module's file is
+/// (`base.SourceFileEntry.path`), borrowed from the coordinator's module
+/// state. Workspace information like `qualified_module_name`: never
+/// serialized, and recorded by the coordinator on every environment it
+/// installs. Empty for environments built outside the coordinator.
+source_path: []const u8 = "",
 /// How this module's source lines up with the user's file when the CLI
 /// compiles it from a staged copy (a default app), so post-check source
 /// locations name the user's lines. Workspace information like
@@ -4514,6 +4520,7 @@ pub const Serialized = extern struct {
         .Owner = Self,
         .owner_only_fields = &.{
             "qualified_module_name", // Workspace information, recorded by the coordinator.
+            "source_path", // Workspace information, recorded by the coordinator.
             "staged_source_map", // Workspace information, recorded by the coordinator.
             "loaded_entry", // The process-local mapping or buffer a loaded environment lives in.
         },

@@ -328,6 +328,8 @@ pub const BuildEnv = struct {
     /// The user's file when the root is a staged copy of it, so crash reports
     /// name the user's file. Borrowed like the source mapping above.
     staged_entry_user_path: ?[]const u8 = null,
+    /// What the user's file says that its staged copy does not.
+    staged_root: ?package_identity.StagedRoot = null,
 
     /// The bundle URL the root itself came from, when the build was launched
     /// from a URL or installed source. The URL—never the extracted path—
@@ -685,6 +687,12 @@ pub const BuildEnv = struct {
     /// `user_path`; see the `staged_entry_user_path` field.
     pub fn setStagedEntryUserPath(self: *BuildEnv, user_path: []const u8) void {
         self.staged_entry_user_path = user_path;
+    }
+
+    /// Record what the user's file says that its staged copy does not, which
+    /// the build borrows.
+    pub fn setStagedRoot(self: *BuildEnv, staged_root: package_identity.StagedRoot) void {
+        self.staged_root = staged_root;
     }
 
     pub fn setSyntheticRootPackageIdentity(self: *BuildEnv) void {
@@ -1142,6 +1150,7 @@ pub const BuildEnv = struct {
             .root_file = pkg_root_file,
             .root_file_state = header_info.source_file_state,
             .root_dir = pkg_root_dir,
+            .source_dir = try (package_identity.SourceDirectory{ .kind = .root_package, .path = "." }).dupe(self.gpa),
             .url = if (self.root_url) |*root_url| try package_source.UrlSource.init(self.gpa, root_url.view()) else null,
         });
         self.discovered_pkg_name = key_pkg;
@@ -1248,6 +1257,7 @@ pub const BuildEnv = struct {
             else
                 try coord.ensurePackage(entry.key_ptr.*, pkg.root_dir);
             try coord_pkg.setRootFile(self.gpa, pkg.root_file);
+            if (pkg.source_dir) |source_dir| try coord_pkg.setSourceDir(self.gpa, source_dir);
             for (pkg.public_surface.modules.items) |public_module| {
                 try coord_pkg.addPublicModule(
                     self.gpa,
@@ -1526,6 +1536,10 @@ pub const BuildEnv = struct {
         root_file: []u8,
         root_file_state: ?watch_inputs.State,
         root_dir: []u8,
+        /// Where debug information says the package's files are, null when
+        /// nothing but a path of this machine says so
+        /// (`package_identity.sourceDirectories`).
+        source_dir: ?package_identity.SourceDirectory = null,
         url: ?package_source.UrlSource = null,
         shorthands: std.StringHashMapUnmanaged(PackageRef) = .{},
         /// Source-local public declarations from a package or platform header.
@@ -1556,6 +1570,7 @@ pub const BuildEnv = struct {
             freeSlice(gpa, self.name);
             freeSlice(gpa, self.root_file);
             freeSlice(gpa, self.root_dir);
+            if (self.source_dir) |source_dir| gpa.free(source_dir.path);
         }
     };
 
@@ -2038,11 +2053,15 @@ pub const BuildEnv = struct {
             try self.addWorkspaceRoot(package.root_dir);
         }
 
-        var package_keys = try package_identity.buildPackageKeys(self.gpa, self.filesystem, resolved, .{
+        const key_options: package_identity.PackageKeyOptions = .{
             .synthetic_root = self.synthetic_root_identity,
             .synthetic_platform = self.synthetic_root_platform_identity,
-        });
+        };
+        var package_keys = try package_identity.buildPackageKeys(self.gpa, self.filesystem, resolved, key_options);
         defer package_keys.deinit();
+        var source_dirs_arena = base.SingleThreadArena.init(self.gpa);
+        defer source_dirs_arena.deinit();
+        const source_dirs = try package_identity.sourceDirectories(source_dirs_arena.allocator(), resolved, key_options, if (self.staged_root) |staged| staged.dependencies else &.{});
         if (!std.mem.eql(u8, package_keys.identity(package_resolution.Resolved.root_index), root_pkg_name)) {
             return error.Internal;
         }
@@ -2068,6 +2087,10 @@ pub const BuildEnv = struct {
             else
                 null;
             try self.ensurePackage(package_keys.identity(i), kind, package.root_file, root_file_state, url_view);
+            const entry = self.packages.getPtr(package_keys.identity(i)) orelse return error.Internal;
+            if (entry.source_dir == null) if (source_dirs[i]) |source_dir| {
+                entry.source_dir = try source_dir.dupe(self.gpa);
+            };
         }
 
         self.selected_platform_package_name = if (resolved.selected_platform_index) |index| blk: {

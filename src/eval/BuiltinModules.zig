@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const base = @import("base");
 const can = @import("can");
 const check = @import("check");
 const builtin_static = can.BuiltinStatic;
@@ -45,6 +46,7 @@ pub const BuiltinModules = struct {
 
         var builtin_module = try builtin_static.moduleView(allocator, compiled_builtins.builtin_bin[0..], "Builtin", compiled_builtins.builtin_source);
         errdefer builtin_module.deinit();
+        builtin_module.env.source_path = base.source_root.builtin ++ "/Builtin.roc";
 
         if (builtin.mode == .debug) {
             try builtin_static.validateBuiltinIndices(builtin_module.env, indices);

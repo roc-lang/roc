@@ -8699,6 +8699,7 @@ fn rocBuildDefaultApp(ctx: *CliCtx, args: cli_args.BuildArgs, staged: *default_a
     synthetic_args.synthetic_root_original_source = staged.original_source;
     synthetic_args.synthetic_root_header_len = staged.header_len;
     synthetic_args.synthetic_root_header_lines = staged.header_lines;
+    synthetic_args.staged_root = staged.user_file;
     try setDefaultAppOutputBasename(ctx, &synthetic_args, args.path);
 
     switch (synthetic_args.opt) {
@@ -10705,6 +10706,7 @@ fn initBuildCommandEnv(ctx: *CliCtx, args: cli_args.BuildArgs) InitCliBuildEnvEr
             build_env.setSyntheticRootSourceMappingWithLineOffset(original_path, original_source, args.synthetic_root_header_len, args.synthetic_root_header_lines);
         }
     }
+    if (args.staged_root) |staged_root| build_env.setStagedRoot(staged_root);
     return build_env;
 }
 

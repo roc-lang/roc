@@ -796,6 +796,7 @@ pub const Program = struct {
         for (self.source_files.unsafeRawItemsForView()) |file| {
             self.allocator.free(file.name);
             self.allocator.free(file.qualified_name);
+            self.allocator.free(file.path);
         }
         self.source_files.deinit(self.allocator);
         self.lowering_modules.deinit(self.allocator);

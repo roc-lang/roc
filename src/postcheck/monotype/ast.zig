@@ -2590,9 +2590,15 @@ pub const ProgramBuilder = struct {
                 allocator.free(copied.name);
                 return err;
             };
+            copied.path = allocator.dupe(u8, file.path) catch |err| {
+                allocator.free(copied.name);
+                allocator.free(copied.qualified_name);
+                return err;
+            };
             result.source_files.append(allocator, copied) catch |err| {
                 allocator.free(copied.name);
                 allocator.free(copied.qualified_name);
+                allocator.free(copied.path);
                 return err;
             };
         }
@@ -2619,6 +2625,7 @@ pub const ProgramBuilder = struct {
         for (self.source_files.unsafeRawItemsForView()) |file| {
             self.allocator.free(file.name);
             self.allocator.free(file.qualified_name);
+            self.allocator.free(file.path);
         }
         self.source_files.deinit(self.allocator);
         self.comptime_sites.deinit(self.allocator);
@@ -2904,7 +2911,7 @@ pub const ProgramBuilder = struct {
     }
 
     /// Register a source file (module display name, package-qualified module
-    /// name, and module content identity) and return its index for
+    /// name, module content identity, and debug path) and return its index for
     /// `SourceLoc.file`. Callers deduplicate; this always appends.
     pub fn addSourceFile(self: *ProgramBuilder, file: base.SourceFileEntry) std.mem.Allocator.Error!u32 {
         const id: u32 = @intCast(self.source_files.len());
@@ -2912,10 +2919,13 @@ pub const ProgramBuilder = struct {
         errdefer self.allocator.free(owned_name);
         const owned_qualified = try self.allocator.dupe(u8, file.qualified_name);
         errdefer self.allocator.free(owned_qualified);
+        const owned_path = try self.allocator.dupe(u8, file.path);
+        errdefer self.allocator.free(owned_path);
         try self.source_files.append(self.allocator, .{
             .name = owned_name,
             .qualified_name = owned_qualified,
             .module_identity = file.module_identity,
+            .path = owned_path,
         });
         return id;
     }

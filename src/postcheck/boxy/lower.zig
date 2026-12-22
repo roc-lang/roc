@@ -5767,6 +5767,12 @@ fn seedSourceFiles(program: *Program) Allocator.Error!void {
                 .program => view.view.module_env.qualifiedModuleName(),
             },
             .module_identity = program.modules.linkName(view.index),
+            // Nor do they say where a file is: the link that places a cached
+            // unit in a program does (`backend.dev.Dwarf.placeFiles`).
+            .path = switch (program.input.unit) {
+                .module => "",
+                .program => view.view.module_env.source_path,
+            },
         };
         program.source_files[module_position] = @intCast(file_index);
         // A module unit's object outlives the compilation that built it, and

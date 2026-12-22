@@ -122,7 +122,9 @@ pub const MAGIC: u32 = 0x52494c52; // "RLIR" in little-endian bytes.
 ///      (`struct_field_ownership_slots`).
 /// v93: `RefExtra` marks representation-only list field reads
 ///      (`representation_list_field`).
-pub const FORMAT_VERSION: u32 = 93;
+/// v94: the source-file table records where debug information says each file
+///      is (`source_file_path_bytes`).
+pub const FORMAT_VERSION: u32 = 94;
 const StaticDataImage = @import("lir_image_static_data.zig").Schema(@This());
 
 /// Public `ImageError` declaration.
@@ -237,6 +239,8 @@ pub const LirStoreImage = extern struct {
     source_file_ends: ArrayRef,
     source_file_qualified_bytes: ArrayRef,
     source_file_qualified_ends: ArrayRef,
+    source_file_path_bytes: ArrayRef,
+    source_file_path_ends: ArrayRef,
     source_file_identities: ArrayRef,
     lowering_module_identities: ArrayRef,
     cf_stmt_sources: ArrayRef,
@@ -272,6 +276,8 @@ pub const LirStoreImage = extern struct {
             .source_file_ends = try encoder.ref(store.source_file_ends.unsafeRawItemsForView()),
             .source_file_qualified_bytes = try encoder.ref(store.source_file_qualified_bytes.unsafeRawItemsForView()),
             .source_file_qualified_ends = try encoder.ref(store.source_file_qualified_ends.unsafeRawItemsForView()),
+            .source_file_path_bytes = try encoder.ref(store.source_file_path_bytes.unsafeRawItemsForView()),
+            .source_file_path_ends = try encoder.ref(store.source_file_path_ends.unsafeRawItemsForView()),
             .source_file_identities = try encoder.ref(store.source_file_identities.unsafeRawItemsForView()),
             .lowering_module_identities = try encoder.ref(store.lowering_module_identities.unsafeRawItemsForView()),
             .cf_stmt_sources = try encoder.ref(store.cf_stmt_sources.unsafeRawItemsForView()),
@@ -326,6 +332,8 @@ pub const LirStoreImage = extern struct {
             .source_file_ends = try guardedListFromRef(u32, "LirStore.source_file_ends", base_ptr, image_size, self.source_file_ends),
             .source_file_qualified_bytes = try guardedListFromRef(u8, "LirStore.source_file_qualified_bytes", base_ptr, image_size, self.source_file_qualified_bytes),
             .source_file_qualified_ends = try guardedListFromRef(u32, "LirStore.source_file_qualified_ends", base_ptr, image_size, self.source_file_qualified_ends),
+            .source_file_path_bytes = try guardedListFromRef(u8, "LirStore.source_file_path_bytes", base_ptr, image_size, self.source_file_path_bytes),
+            .source_file_path_ends = try guardedListFromRef(u32, "LirStore.source_file_path_ends", base_ptr, image_size, self.source_file_path_ends),
             .source_file_identities = try guardedListFromRef([32]u8, "LirStore.source_file_identities", base_ptr, image_size, self.source_file_identities),
             .lowering_module_identities = try guardedListFromRef([32]u8, "LirStore.lowering_module_identities", base_ptr, image_size, self.lowering_module_identities),
             .cf_stmt_sources = try guardedListFromRef(LirStore.StmtSourceId, "LirStore.cf_stmt_sources", base_ptr, image_size, self.cf_stmt_sources),
@@ -552,7 +560,7 @@ comptime {
     // `recursive_digests` serve only commits,
     // which a view never makes; and its `commit_scratch` and
     // `scratch_field_offsets` are scratch that views start empty.
-    std.debug.assert(@typeInfo(LirStore).@"struct".field_names.len == 41);
+    std.debug.assert(@typeInfo(LirStore).@"struct".field_names.len == 43);
     std.debug.assert(@typeInfo(layout_mod.Store).@"struct".field_names.len == 23);
     std.debug.assert(@typeInfo(base.StringLiteral.Store).@"struct".field_names.len == 1);
 
@@ -949,6 +957,8 @@ const serialized_guarded_fields = [_][]const u8{
     "source_file_ends",
     "source_file_qualified_bytes",
     "source_file_qualified_ends",
+    "source_file_path_bytes",
+    "source_file_path_ends",
     "source_file_identities",
     "lowering_module_identities",
     "cf_stmt_sources",

@@ -335,6 +335,11 @@ pub const Resolved = struct {
         /// root-file path). Downstream stages read replacement decisions
         /// from here rather than reconstructing them from aliases or paths.
         replaced_by: ?[]const u8 = null,
+        /// The declared path goes through a symbolic link, and resolution
+        /// followed it: the target, and what the target's own paths are
+        /// relative to, are where the link leads. Resolution only follows
+        /// links when there are replacements to match.
+        through_link: bool = false,
     };
 
     pub const Package = struct {
@@ -671,6 +676,8 @@ const EffectiveSource = union(enum) {
     source: struct {
         spec: []const u8,
         replacement: ?usize,
+        /// `Resolved.Dep.through_link`
+        through_link: bool = false,
     },
     /// A local declaration whose root file has no canonical path, so it has
     /// no identity to match against replacements. Holds the lexical absolute
@@ -703,6 +710,8 @@ const Edge = struct {
     /// Index into `Resolver.replacements` when a flag redirected this edge.
     /// `spec` stays the declared source; `target` is the effective one.
     replacement: ?usize = null,
+    /// `Resolved.Dep.through_link`
+    through_link: bool = false,
 
     const Target = union(enum) {
         url: UrlTarget,
@@ -1109,7 +1118,7 @@ pub const Resolver = struct {
                     continue;
                 }
 
-                const effective = switch (try self.effectiveSource(item.node.root_dir, dep.spec)) {
+                const effective = switch (try self.effectiveSource(item.node, dep.spec)) {
                     .source => |source| source,
                     .unresolvable_local => |lexical| {
                         try result.edges.append(self.arena(), .{
@@ -1223,6 +1232,7 @@ pub const Resolver = struct {
                         .is_platform = dep.is_platform,
                         .target = .{ .local = group },
                         .replacement = effective.replacement,
+                        .through_link = effective.through_link,
                     });
 
                     try self.seen_group_locals.put(self.arena(), group, abs);
@@ -1408,7 +1418,7 @@ pub const Resolver = struct {
     /// Apply replacements to one declared source. Matching happens on the
     /// declaration alone, before version selection and before anything is
     /// fetched. Without replacements this is the identity.
-    fn effectiveSource(self: *Resolver, parent_dir: []const u8, declared: []const u8) Allocator.Error!EffectiveSource {
+    fn effectiveSource(self: *Resolver, parent: FetchedPackage, declared: []const u8) Allocator.Error!EffectiveSource {
         if (self.replacements.len == 0) return .{ .source = .{ .spec = declared, .replacement = null } };
 
         if (specIsUrlLike(declared)) {
@@ -1420,13 +1430,31 @@ pub const Resolver = struct {
         // of one file is one source and shares one package instance. A path
         // with no canonical form has no identity to match, so it is reported
         // as such rather than compared by its spelling.
-        const lexical = try self.resolveLocalPath(parent_dir, declared);
+        const lexical = try self.resolveLocalPath(parent.root_dir, declared);
         const canonical = self.canonicalizeLocal(lexical) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.CannotCanonicalize => return .{ .unresolvable_local = lexical },
         };
-        const index = self.replacement_index.get(canonical) orelse return .{ .source = .{ .spec = canonical, .replacement = null } };
+        const index = self.replacement_index.get(canonical) orelse return .{ .source = .{
+            .spec = canonical,
+            .replacement = null,
+            .through_link = try self.followsLink(parent, declared, canonical),
+        } };
         return .{ .source = .{ .spec = self.replacements[index].new_spec, .replacement = index } };
+    }
+
+    /// Whether `declared`, a path in the header of `parent`, has a link below
+    /// the directory it starts in: from the canonical form of that directory
+    /// its spelling does not lead to `canonical`. A link above both, such as
+    /// one to the whole project, is no such link.
+    fn followsLink(self: *Resolver, parent: FetchedPackage, declared: []const u8, canonical: []const u8) Allocator.Error!bool {
+        const parent_file = self.canonicalizeLocal(parent.root_file) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.CannotCanonicalize => return true,
+        };
+        const spelled = try self.resolveLocalPath(std.fs.path.dirname(parent_file) orelse "", declared);
+        // Both in the host's separators.
+        return !std.mem.eql(u8, spelled, try std.fs.path.resolve(self.arena(), &.{canonical}));
     }
 
     /// Replacements are exact and every flag must take effect. Checked over
@@ -1634,7 +1662,7 @@ pub const Resolver = struct {
                 self.config.max_platform_transitive_expanded_bytes
             else
                 self.config.max_transitive_expanded_bytes) orelse continue;
-            const start_group = (try self.groupKeyForDep(root_node.root_dir, dep)) orelse continue;
+            const start_group = (try self.groupKeyForDep(root_node, dep)) orelse continue;
 
             var seen_groups: std.StringHashMapUnmanaged(void) = .{};
             var seen_hashes: std.StringHashMapUnmanaged(void) = .{};
@@ -1672,7 +1700,7 @@ pub const Resolver = struct {
 
                 for (nodes.items) |node| {
                     for (node.deps) |child_dep| {
-                        const child_group = (try self.groupKeyForDep(node.root_dir, child_dep)) orelse continue;
+                        const child_group = (try self.groupKeyForDep(node, child_dep)) orelse continue;
                         const group_gop = try seen_groups.getOrPut(self.arena(), child_group);
                         if (!group_gop.found_existing) {
                             try frontier.append(self.arena(), child_group);
@@ -1717,12 +1745,12 @@ pub const Resolver = struct {
         });
     }
 
-    fn groupKeyForDep(self: *Resolver, parent_dir: []const u8, dep: ScannedDep) Allocator.Error!?[]const u8 {
+    fn groupKeyForDep(self: *Resolver, parent: FetchedPackage, dep: ScannedDep) Allocator.Error!?[]const u8 {
         if (dep.compiler_owned_platform) |platform| {
             return compiler_platforms.groupKey(platform);
         }
 
-        const spec = switch (try self.effectiveSource(parent_dir, dep.spec)) {
+        const spec = switch (try self.effectiveSource(parent, dep.spec)) {
             .source => |source| source.spec,
             .unresolvable_local => return null,
         };
@@ -1731,7 +1759,7 @@ pub const Resolver = struct {
             const parsed = base.url.parseUrlPath(spec) catch return null;
             return try self.urlGroupKey(parsed, spec);
         }
-        const abs = try self.resolveLocalPath(parent_dir, spec);
+        const abs = try self.resolveLocalPath(parent.root_dir, spec);
         return try std.fmt.allocPrint(self.arena(), "l@{s}", .{abs});
     }
 
@@ -2003,6 +2031,7 @@ pub const Resolver = struct {
                     null,
                 .declared_spec = try out.dupe(u8, edge.spec),
                 .replaced_by = if (edge.replacement) |index| try out.dupe(u8, self.replacements[index].new_spec) else null,
+                .through_link = edge.through_link,
             });
         }
 
@@ -5152,6 +5181,41 @@ test "replace-dep: local and versionless sources match by canonical path and exa
     const mid = testFindPackage(&resolved, "/repo/mid/main.roc").?;
     try std.testing.expectEqual(root.deps[0].target, mid.deps[0].target);
     try std.testing.expectEqualStrings("../link/json/main.roc", mid.deps[0].declared_spec);
+}
+
+test "replace-dep: a declaration through a link is told apart from one in a linked project" {
+    const gpa = std.testing.allocator;
+    var registry = TestRegistry.init(gpa);
+    defer registry.deinit();
+
+    // The project is opened through a link, and in it `json` is one too.
+    try registry.symlinks.put("/link/app/main.roc", "/real/app/main.roc");
+    try registry.locals.put("/link/app/main.roc", .{ .kind = .app, .deps = &.{
+        .{ .alias = "json", .spec = "./json/main.roc", .is_platform = false },
+        .{ .alias = "util", .spec = "../util/main.roc", .is_platform = false },
+        .{ .alias = "old", .spec = test_ascii_url, .is_platform = false },
+    } });
+    try registry.symlinks.put("/link/app/json/main.roc", "/real/app/vendor/json/main.roc");
+    try registry.locals.put("/real/app/vendor/json/main.roc", .{ .deps = &.{
+        .{ .alias = "inner", .spec = "../inner/main.roc", .is_platform = false },
+    } });
+    try registry.locals.put("/real/app/vendor/inner/main.roc", .{});
+    try registry.symlinks.put("/link/util/main.roc", "/real/util/main.roc");
+    try registry.locals.put("/real/util/main.roc", .{});
+    try registry.urls.put(test_ascii_url, .{});
+    try registry.locals.put("/work/roc-ascii/main.roc", .{});
+
+    var resolver = Resolver.init(gpa, registry.fetcher(), try testReplaceConfig(&.{
+        .{ .old = test_ascii_url, .new = "/work/roc-ascii/main.roc" },
+    }));
+    defer resolver.deinit();
+    var resolved = try resolver.resolve("/link/app/main.roc");
+    defer resolved.deinit();
+    const root = resolved.packages[Resolved.root_index];
+    try std.testing.expect(root.deps[0].through_link);
+    try std.testing.expect(!root.deps[1].through_link);
+    // From where the link leads, the spelling is the path again.
+    try std.testing.expect(!testFindPackage(&resolved, "/real/app/vendor/json/main.roc").?.deps[0].through_link);
 }
 
 test "replace-dep: a local declaration with no canonical path is an error, not a lexical match" {
