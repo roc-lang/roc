@@ -7731,6 +7731,61 @@ requirement whose callable reaches only variables the type reaches is not
 recorded separately: evidence already finds them through the type.
 `test/cli/GeneralizedLocalReturnsEvidenceClosure.roc` pins the program above.
 
+### Requirements Of A Recursive Group
+
+A reference to a definition that has not generalized shares the definition's
+own type variables (the ML binding-group rule, above). What the definition
+requires of those variables, the referring definition requires too, whatever
+its own type says. In
+
+```roc
+show = |n, v| if n == 0 Json.to_str({ v }) else count(n - 1)
+
+count = |n| show(n, 41)
+```
+
+`show` and `count` generalize together. `show`'s type is
+`U64, a -> Str`, and `show` holds the relation that encodes `{ v : a }`.
+`count`'s type is `U64 -> Str`, which reaches neither the relation nor `a`,
+yet a call of `count` runs `show` at some `a` and must supply both.
+
+The boundary that generalizes the definitions decides this
+(`Check.shareInFlightRequirements`). The checker records each reference made
+to a definition that has not generalized, whether the reference is written as
+a name or selected by a static dispatch: which definition refers, which it
+refers to, and where (`Check.in_flight_references`). A group nested in another
+group's traversal can refer back to it, so the finished group's references
+pass to the enclosing group, whose boundary generalizes both. For each
+requirement that some definition holds, the boundary follows the references
+from its holders back to their users and gives each user one answer:
+
+- **Held.** The definition's type reaches the requirement's variables. A
+  requirement attached to such a variable is already part of the scheme; an
+  explicit relation, such as a structural codec's, joins it.
+- **Decided at each use.** The definition's type does not reach the
+  variables, and defaulting or row closing gives every one of them a type.
+  The requirement joins the scheme, which quantifies the variables, and each
+  use copies them and decides its own copy (Scheme Relations Through Unrooted
+  Variables). `count` above is one: every use of it encodes a `Dec`.
+- **Undetermined.** Nothing gives the variables a type, and the requirement
+  runs whether or not a value of the type exists: a codec, or a contract the
+  body dispatches. The reference that leaves them undetermined is then checked
+  as a use of a finished definition is, and reports what such a use reports.
+- **Vacuous.** The requirement dispatches only on a value of the undetermined
+  type, and no such value exists. Nothing is recorded.
+
+A definition whose references are only mentions takes no requirement from
+them: `_ = show` binds nothing, and a local `g = show` refers to `show` only
+where `g` itself is looked up. Its evidence still states every requirement of
+`show`'s scheme, and no edge supplies the one for a codec that only a use can
+choose (`BindingSchemeCodecRequirement.requires_instantiation`). Nothing
+reached from the definition runs that codec, so the evidence is `unreachable`.
+The same is true of a mention of a finished definition.
+
+Every definition of the group takes the requirements in the order the boundary
+collected them, so evidence parameters do not depend on which reference was
+checked first.
+
 ### Value Bindings Generalize By Expression
 
 Adding an annotation may only make a binding's type less flexible, never more.

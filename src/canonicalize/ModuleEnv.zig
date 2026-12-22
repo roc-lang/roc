@@ -1157,10 +1157,12 @@ pub const CheckingDependency = struct {
 
 /// One dispatch relation that remains part of a binding's scheme across
 /// checked-module boundaries: a generated-codec relation, which every later
-/// specialization revalidates, or a relation of a function-body binding's
-/// scheme whose callable reaches a variable the scheme quantifies but its type
-/// does not, which evidence reads that variable through (design.md "Scheme
-/// Relations Through Unrooted Variables"). `scheme_root` preserves alias
+/// specialization revalidates, or a relation whose callable reaches a variable
+/// the scheme quantifies but its type does not, which evidence reads that
+/// variable through. A function-body binding holds the latter for its own
+/// relations (design.md "Scheme Relations Through Unrooted Variables"), and a
+/// definition for those of the definitions it generalizes with (design.md
+/// "Requirements Of A Recursive Group"). `scheme_root` preserves alias
 /// identity when a cached checked environment is rechecked, and
 /// `constraint_index` names the exact `StaticDispatchConstraint` in this
 /// environment's serialized `TypeStore`; import copying therefore preserves
