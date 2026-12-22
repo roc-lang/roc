@@ -9093,9 +9093,7 @@ const Cloner = struct {
         /// The index of the last argument whose clone produced strict
         /// bindings. Those bindings are placed ahead of the call, so every
         /// earlier argument's own work is named in the chain at its position
-        /// first; left in the argument list it would run after them. Naming
-        /// an argument can replace some of its known structure with a local,
-        /// so the callee is chosen from the named values.
+        /// first; left in the argument list it would run after them.
         strict_before: usize = 0,
         /// The work budget every argument named for `strict_before` starts
         /// from; allocated by the first one.
@@ -9108,11 +9106,12 @@ const Cloner = struct {
         plain_args,
         plain_captures,
         analyzed_arg,
-        pinned_arg,
         specialized_arg,
         specialized_captures,
         residual_arg,
         residual_captures,
+        specialized_pinned,
+        residual_pinned,
     };
 
     fn stepCallProc(self: *Cloner, frame: *CloneFrame, task: *CallProcTask, input: ?CloneResult) Common.LowerError!CloneStep {
@@ -9150,11 +9149,6 @@ const Cloner = struct {
                 task.values[frame.index] = task.analyzed[frame.index].value;
                 frame.index += 1;
             },
-            CallProcCursor.pinned_arg => {
-                task.values[frame.index] = input.?.get(.value);
-                frame.index += 1;
-                return try self.nextPinnedCallArg(frame, task);
-            },
             CallProcCursor.specialized_arg => {
                 frame.index += 1;
                 return try self.nextSpecializedCallArg(frame, task);
@@ -9183,12 +9177,23 @@ const Cloner = struct {
                 } } });
                 return retExpr(try self.wrapBindings(task.chain.*, residual));
             },
+            CallProcCursor.specialized_pinned => {
+                task.values[frame.index] = input.?.get(.value);
+                frame.cursor = @backingInt(CallProcCursor.specialized_arg);
+                return .{ .call = .{ .append_exprs_from_value = .{ .shape = task.spec_pattern.?.args[frame.index], .value = task.values[frame.index], .out = task.out } } };
+            },
+            CallProcCursor.residual_pinned => {
+                task.values[frame.index] = input.?.get(.value);
+                frame.cursor = @backingInt(CallProcCursor.residual_arg);
+                return .{ .call = .{ .materialize = .{ .value = task.values[frame.index] } } };
+            },
         }
         const raw = @backingInt(Ast.localDirectCallee(call).?);
         if (frame.index < task.args.len) {
             const callee_uses = self.pass.plans[raw].used_args;
             return .{ .call = .{ .expr_value_owned = .{ .expr = task.args[frame.index], .demand_shape = callee_uses[frame.index] } } };
         }
+        try self.pass.ensureCallPatternForValues(Ast.localDirectCallee(call).?, task.values);
 
         // Every outcome below reads the argument values produced above
         // rather than cloning the source arguments again: a second clone
@@ -9201,28 +9206,6 @@ const Cloner = struct {
         for (task.analyzed, 0..) |analyzed, index| {
             if (!analyzed.bindings.isEmpty()) task.strict_before = index;
         }
-        frame.index = 0;
-        return try self.nextPinnedCallArg(frame, task);
-    }
-
-    /// Name the work of every argument ahead of `strict_before`, then choose
-    /// the callee.
-    fn nextPinnedCallArg(self: *Cloner, frame: *CloneFrame, task: *CallProcTask) Common.LowerError!CloneStep {
-        if (frame.index < task.strict_before) {
-            task.chain.appendChain(task.analyzed[frame.index].bindings);
-            frame.cursor = @backingInt(CallProcCursor.pinned_arg);
-            return .{ .call = try self.pinCallArgTask(task, frame.index) };
-        }
-        return try self.selectCallTarget(frame, task);
-    }
-
-    /// Choose the specialization whose pattern the argument values match, or
-    /// leave the call residual. The values are the ones the call passes.
-    fn selectCallTarget(self: *Cloner, frame: *CloneFrame, task: *CallProcTask) Common.LowerError!CloneStep {
-        const arena = self.arena.allocator();
-        const callee = Ast.localDirectCallee(task.call).?;
-        const raw = @backingInt(callee);
-        try self.pass.ensureCallPatternForValues(callee, task.values);
         task.out = try arena.create(std.ArrayList(Ast.ExprId));
         task.out.* = self.spare_lists.exprs.take();
         task.out_owned = true;
@@ -9245,7 +9228,11 @@ const Cloner = struct {
     fn nextSpecializedCallArg(self: *Cloner, frame: *CloneFrame, task: *CallProcTask) Common.LowerError!CloneStep {
         const pattern = task.spec_pattern.?;
         if (frame.index < pattern.args.len) {
-            if (frame.index >= task.strict_before) task.chain.appendChain(task.analyzed[frame.index].bindings);
+            task.chain.appendChain(task.analyzed[frame.index].bindings);
+            if (frame.index < task.strict_before) {
+                frame.cursor = @backingInt(CallProcCursor.specialized_pinned);
+                return .{ .call = try self.pinCallArgTask(task, frame.index) };
+            }
             frame.cursor = @backingInt(CallProcCursor.specialized_arg);
             return .{ .call = .{ .append_exprs_from_value = .{ .shape = pattern.args[frame.index], .value = task.values[frame.index], .out = task.out } } };
         }
@@ -9269,7 +9256,11 @@ const Cloner = struct {
 
     fn nextResidualCallArg(self: *Cloner, frame: *CloneFrame, task: *CallProcTask) Common.LowerError!CloneStep {
         if (frame.index < task.values.len) {
-            if (frame.index >= task.strict_before) task.chain.appendChain(task.analyzed[frame.index].bindings);
+            task.chain.appendChain(task.analyzed[frame.index].bindings);
+            if (frame.index < task.strict_before) {
+                frame.cursor = @backingInt(CallProcCursor.residual_pinned);
+                return .{ .call = try self.pinCallArgTask(task, frame.index) };
+            }
             frame.cursor = @backingInt(CallProcCursor.residual_arg);
             return .{ .call = .{ .materialize = .{ .value = task.values[frame.index] } } };
         }
