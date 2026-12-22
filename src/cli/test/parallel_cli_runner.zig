@@ -14164,7 +14164,7 @@ fn customBoxyReusedObjectFailure(
             return failureFromRun(allocator, timer, ran, "compile-time evaluation did not classify the reused object's failure");
         }
         if (std.mem.count(u8, ran.stderr, "invalid string interpolation") != 2 or
-            std.mem.find(u8, ran.stderr, "main.roc:9:1") == null or
+            std.mem.find(u8, ran.stderr, "main.roc:9:8") == null or
             std.mem.find(u8, ran.stderr, "B.roc:6:18") == null)
         {
             return failureFromRun(allocator, timer, ran, "the rejection was not reported at the constant and at the literal");
