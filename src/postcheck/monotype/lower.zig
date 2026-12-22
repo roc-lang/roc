@@ -5067,6 +5067,23 @@ fn nominalConstructionLayer(types: *const Type.Store, ty: Type.TypeId) ?NominalC
     }
 }
 
+/// The builtin primitive a literal at `ty` converts to directly, or null when
+/// its target is custom. A nominal type converts through its own methods
+/// whatever its backing is, so only transparent aliases are looked through.
+fn literalTargetPrimitive(types: *const Type.Store, ty: Type.TypeId) ?Type.Primitive {
+    var current = ty;
+    while (true) {
+        switch (types.get(current)) {
+            .primitive => |primitive| return primitive,
+            .named => |named| {
+                if (named.kind != .alias) return null;
+                current = (named.backing.get() orelse Common.invariant("transparent alias type had no explicit backing")).ty;
+            },
+            .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst, .hole => return null,
+        }
+    }
+}
+
 // Name import helpers. Each copies one checked name from `view`'s name store
 // into the destination store a scope interns into: `Builder.activeNameStore()`
 // or `BodyContext.nameStoreMut()`.
@@ -56868,10 +56885,8 @@ const BodyContext = struct {
         node: u32,
         target_ty: Type.TypeId,
     ) Allocator.Error!DraftExprId {
-        const primitive = switch (shapeContent(self.typeStore(), target_ty)) {
-            .primitive => |p| p,
-            .named, .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst, .hole => return try self.lowerSpecializedLiteralConversion(expr_id, try self.graph.importMono(target_ty)),
-        };
+        const primitive = literalTargetPrimitive(self.typeStore(), target_ty) orelse
+            return try self.lowerSpecializedLiteralConversion(expr_id, try self.graph.importMono(target_ty));
         const data = (try self.numeralBits(self.view.bodies.numeralLiteral(node), primitive)) orelse blk: {
             // A value that does not fit its concrete integer or Dec target (a
             // literal forced to an unrepresentable type after monomorphization;
@@ -56893,21 +56908,18 @@ const BodyContext = struct {
         node: u32,
         target_ty: Type.TypeId,
     ) Allocator.Error!DraftExprId {
-        switch (shapeContent(self.typeStore(), target_ty)) {
-            .primitive => |primitive| {
-                if (primitive != .str) {
-                    // Checking reports this literal-conversion mismatch. Keep
-                    // error-path lowering total, matching raw strings and
-                    // unrepresentable numerals, so diagnostics can complete.
-                    return try self.addExpr(.{
-                        .ty = target_ty,
-                        .data = .{ .crash = try self.addStringLiteral("invalid string literal") },
-                    });
-                }
-                return try self.lowerQuoteValue(expr_id.rawNode() orelse Common.invariant("a quote literal had no CIR node"), self.view.bodies.quoteText(node), target_ty);
-            },
-            .named, .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst, .hole => return try self.lowerSpecializedLiteralConversion(expr_id, try self.graph.importMono(target_ty)),
+        const primitive = literalTargetPrimitive(self.typeStore(), target_ty) orelse
+            return try self.lowerSpecializedLiteralConversion(expr_id, try self.graph.importMono(target_ty));
+        if (primitive != .str) {
+            // Checking reports this literal-conversion mismatch. Keep
+            // error-path lowering total, matching raw strings and
+            // unrepresentable numerals, so diagnostics can complete.
+            return try self.addExpr(.{
+                .ty = target_ty,
+                .data = .{ .crash = try self.addStringLiteral("invalid string literal") },
+            });
         }
+        return try self.lowerQuoteValue(expr_id.rawNode() orelse Common.invariant("a quote literal had no CIR node"), self.view.bodies.quoteText(node), target_ty);
     }
 
     /// A numeric literal's scalar constant at a builtin numeric primitive—
