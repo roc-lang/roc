@@ -448,6 +448,9 @@ const copied_diagnostic_shapes = [_]DiagnosticShape{
     .{ .cir = "default_not_allowed_on_local_type_decl", .tag = .diag_default_not_allowed_on_local_type_decl, .payload = null, .names = &.{} },
     .{ .cir = "module_header_deprecated", .tag = .diag_module_header_deprecated, .payload = null, .names = &.{} },
     .{ .cir = "var_across_function_boundary", .tag = .diag_var_across_function_boundary, .payload = null, .names = &.{} },
+    .{ .cir = "var_update_call_target_immutable", .tag = .diag_var_update_call_target_immutable, .payload = "diag_single_ident", .names = &.{"ident"} },
+    .{ .cir = "var_update_call_target_field", .tag = .diag_var_update_call_target_field, .payload = null, .names = &.{} },
+    .{ .cir = "var_update_call_target_not_binding", .tag = .diag_var_update_call_target_not_binding, .payload = null, .names = &.{} },
     .{ .cir = "crash_expects_string", .tag = .diag_crash_expects_string, .payload = null, .names = &.{} },
     .{ .cir = "f64_pattern_literal", .tag = .diag_f64_pattern_literal, .payload = null, .names = &.{} },
     .{ .cir = "break_outside_loop", .tag = .diag_break_outside_loop, .payload = null, .names = &.{} },
@@ -1052,6 +1055,9 @@ const DiagnosticNodeTag = enum {
     diag_pattern_not_canonicalized,
     diag_if_expr_without_else,
     diag_var_across_function_boundary,
+    diag_var_update_call_target_immutable,
+    diag_var_update_call_target_field,
+    diag_var_update_call_target_not_binding,
     diag_shadowing_warning,
     diag_binding_name_does_not_match_mutability,
     diag_var_in_binder_pattern,
@@ -1624,7 +1630,7 @@ pub fn deinit(store: *NodeStore) void {
 /// when adding/removing variants from ModuleEnv unions. Update these when modifying the unions.
 ///
 /// Count of the diagnostic nodes in the ModuleEnv
-pub const MODULEENV_DIAGNOSTIC_NODE_COUNT = 98;
+pub const MODULEENV_DIAGNOSTIC_NODE_COUNT = 101;
 /// Count of the expression nodes in the ModuleEnv
 pub const MODULEENV_EXPR_NODE_COUNT = 59;
 /// Count of the statement nodes in the ModuleEnv
@@ -5946,6 +5952,9 @@ pub fn addDiagnosticUnregistered(store: *NodeStore, reason: CIR.Diagnostic) Allo
         .default_not_allowed_on_local_type_decl,
         .record_default_reference_cycle,
         .var_across_function_boundary,
+        .var_update_call_target_immutable,
+        .var_update_call_target_field,
+        .var_update_call_target_not_binding,
         .shadowing_warning,
         .binding_name_does_not_match_mutability,
         .var_in_binder_pattern,
@@ -6127,6 +6136,9 @@ pub fn getDiagnostic(store: *const NodeStore, diagnostic: CIR.Diagnostic.Idx) CI
         .diag_pattern_not_canonicalized,
         .diag_if_expr_without_else,
         .diag_var_across_function_boundary,
+        .diag_var_update_call_target_immutable,
+        .diag_var_update_call_target_field,
+        .diag_var_update_call_target_not_binding,
         .diag_shadowing_warning,
         .diag_binding_name_does_not_match_mutability,
         .diag_var_in_binder_pattern,
