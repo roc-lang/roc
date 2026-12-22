@@ -399,7 +399,7 @@ pub fn functionUnitKey(ordinary: Key) Key {
 }
 
 /// The bytes of an export record with no return conditions, outcome rows or
-/// needs: its identity, six 64-bit masks, six flags, and its condition
+/// needs: its identity, seven 64-bit masks, six flags, and its condition
 /// count, outcome-word count, needs length, slot fill count and template
 /// position.
 const min_export_record_size = 32 + 7 * @sizeOf(u64) + 6 + 5 * @sizeOf(u32);
