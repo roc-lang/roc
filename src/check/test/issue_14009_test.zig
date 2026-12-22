@@ -41,5 +41,5 @@ test "issue 14009: ? on a callback whose error row ends in the rigid tail is rej
         \\}
     );
     defer env.deinit();
-    try env.assertOneTypeError("TYPE MISMATCH");
+    try env.assertOneTypeError("Type Mismatch");
 }
