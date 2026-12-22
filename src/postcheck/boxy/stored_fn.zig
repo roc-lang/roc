@@ -1638,9 +1638,10 @@ const Encoder = struct {
                 try self.worker(key.target);
             },
             .root_slot => |key| {
-                const argument = program.module(key.module).view.compile_time_roots.root(key.root).literal_argument;
-                if (argument != null and argument.?.site.kind == .constant_instance) {
-                    try self.constantInstance(argument.?.site, record.ret);
+                const argument = program.module(key.module).view.compile_time_roots.root(key.root).literal_argument orelse
+                    invariant("a root slot thunk's root records no literal argument");
+                if (argument.site.kind == .constant_instance) {
+                    try self.constantInstance(argument.site, record.ret);
                 } else {
                     try self.tag(.root_slot);
                     try self.module(key.module);
