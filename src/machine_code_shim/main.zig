@@ -17,7 +17,7 @@ const sljmp = @import("sljmp");
 const shim_host_abi = @import("shim_host_abi");
 const shim_io = @import("shim_io");
 /// The shim's own compiler-rt helpers, which the build supplies on Linux x86
-/// and arm (`createMachineCodeShimCompilerRtModule` in build.zig).
+/// and arm (`shimNeedsPrivateCompilerRt` in build.zig).
 const private_compiler_rt = if (builtin.os.tag == .linux and (builtin.cpu.arch == .x86 or builtin.cpu.arch.isArm()))
     @import("private_compiler_rt")
 else
