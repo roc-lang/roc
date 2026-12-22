@@ -20278,6 +20278,21 @@ fn poisonPatternBindings(self: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!
     }
 }
 
+/// Poison the names a rejected reassignment binds for the first time, such as
+/// `count` in `(count, $x) = $x.f()`. The rejected statement is retired, so
+/// those names are bound nowhere and every use of them must be retired too. A
+/// `var` the pattern reassigns keeps its earlier binding and value.
+fn poisonReassignIntroducedBindings(self: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!void {
+    var bindings = std.ArrayList(PatternBinding).empty;
+    defer bindings.deinit(self.gpa);
+    try self.collectPatternBindings(pattern, &bindings);
+    for (bindings.items) |binding| {
+        if (self.cir.store.patternKind(binding.pattern_idx) != .var_assign) {
+            try self.markErroneousValuePattern(binding.pattern_idx);
+        }
+    }
+}
+
 /// Reject the construct that owns a pattern which a judgment made after the
 /// pattern was checked rejected: a literal pattern whose conversion fails, or
 /// a record destructure whose binder relation fails. Such a judgment can run
@@ -37863,6 +37878,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             if (self.call_operand_type_error_exprs.items[nodeSlot(reassign.expr)]) {
                 try self.markErroneousValueExpr(reassign.expr);
                 try self.erroneous_statements.put(self.gpa, stmt_idx, .some(reassign.expr));
+                try self.poisonReassignIntroducedBindings(reassign.pattern_idx);
                 try self.markErroneous(stmt_var);
                 return .done;
             }
@@ -37882,6 +37898,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             if (reassign_pattern_result.isProblem()) {
                 try self.markErroneousValueExpr(reassign.expr);
                 try self.erroneous_statements.put(self.gpa, stmt_idx, .some(reassign.expr));
+                try self.poisonReassignIntroducedBindings(reassign.pattern_idx);
             }
 
             _ = try self.unify(stmt_var, reassign_expr_var, env);
