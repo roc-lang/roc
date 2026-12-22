@@ -699,7 +699,8 @@ const Analysis = struct {
     /// First root slot of each view.
     view_base: []u32,
     /// Targets of refcounted reads through a view. Each is a read of the
-    /// view's root in its own right, so the view's borrow forest skips it.
+    /// view's root in its own right, so a borrow forest that does not hold
+    /// that root skips it.
     read_through_view: []bool,
     /// The view each view local belongs to: the view a field read defined,
     /// for that read's target and every borrowed alias of it. Written when a
@@ -828,7 +829,7 @@ const Analysis = struct {
     }
 
     /// The container a source local stands for: itself, or its alias root.
-    fn resolveRoot(self: *Analysis, local: LIR.LocalId) LIR.LocalId {
+    fn resolveRoot(self: *const Analysis, local: LIR.LocalId) LIR.LocalId {
         const index = @backingInt(local);
         if (self.equivalencedTo(local)) |representative| return representative;
         if (self.state[index] == .transparent_alias or self.state[index] == .view) {
@@ -1123,6 +1124,14 @@ const Analysis = struct {
             try self.noteMention(stmt, source);
         }
         const root = self.resolveRoot(source);
+        // A tag-union view's payload is a container of its own, so this read
+        // belongs to the payload. It also reads the slot the enclosing
+        // container lends the tag-union view.
+        if (through_view and self.rc_local[target_index]) {
+            if (self.view_root.items[@backingInt(root)].get()) |viewed_union| {
+                if (self.isView(@fromBackingInt(viewed_union))) try self.noteMention(stmt, root);
+            }
+        }
         const representative_index = self.projected_container[target_index].get() orelse target_index;
         if (representative_index != target_index) {
             // The root settles this read against the representative's plan,
@@ -1896,8 +1905,8 @@ const ReadKind = struct {
     visited: bool = false,
     /// A consuming operand of a borrowed read's binding rather than a read.
     site: bool = false,
-    /// A whole use of the tag union a payload view dismantles, and nothing
-    /// else. The flow follows every path from the view's definition, so a
+    /// A whole use of the tag union a payload view dismantles, or a use of a
+    /// value the union lends as a whole, and nothing else. The flow follows every path from the view's definition, so a
     /// use it never reaches runs after no take and observes nothing taken.
     union_whole_use: bool = false,
 };
@@ -3492,7 +3501,12 @@ fn collectBorrowForest(
             const child_edge = borrow_child_edges[child_index];
             if (!forest_mark[child_edge.local]) {
                 const lender = if (analysis.materialized_lenders.count() == 0) null else analysis.materialized_lenders.get(child_edge.local);
-                if (if (lender) |parent| parent == borrower else !analysis.read_through_view[child_edge.local]) {
+                // A read through a view is a read of the view's container in
+                // its own right, so it belongs to this forest only when that
+                // container does.
+                if (if (lender) |parent| parent == borrower else !analysis.read_through_view[child_edge.local] or
+                    forest_mark[@backingInt(analysis.resolveRoot(@fromBackingInt(borrower)))])
+                {
                     forest_mark[child_edge.local] = true;
                     try borrow_stack.append(gpa, child_edge.local);
                 }
@@ -5145,12 +5159,14 @@ pub fn compute(
                     // of every binding borrowed onward from it, is a borrow of
                     // every field at once, exactly like a whole use.
                     const union_lent_results: []const LIR.LocalId = if (union_root) |root_entry| root_entry.lent_results.items else &.{};
-                    for ([_][]const LIR.LocalId{ candidate.lent_results.items, union_lent_results }) |lent_results| for (lent_results) |lent| {
+                    for ([_][]const LIR.LocalId{ candidate.lent_results.items, union_lent_results }, [_]bool{ false, true }) |lent_results, lent_by_union| for (lent_results) |lent| {
                         try collectBorrowForest(gpa, store, &analysis, borrow_child_heads, borrow_child_edges.items, &borrow_stack, &forest, forest_mark, @backingInt(lent));
                         for (forest.items) |borrower| {
                             forest_mark[borrower] = false;
                             for (analysis.mentions.group(borrower)) |mention| {
-                                try read_kinds.put(@fromBackingInt(mention), .{ .bit = ~@as(u64, 0), .consuming = false });
+                                const slot = try read_kinds.getOrPut(@fromBackingInt(mention));
+                                const only_union = lent_by_union and (!slot.found_existing or slot.value_ptr.union_whole_use);
+                                slot.value_ptr.* = .{ .bit = ~@as(u64, 0), .consuming = false, .union_whole_use = only_union };
                             }
                         }
                     };

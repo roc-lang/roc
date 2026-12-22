@@ -14029,10 +14029,11 @@ test "RC tag union dismantles through its payload view when the payload dies fie
 }
 
 /// A tag union whose `Pair` payload's two strings are each passed to a call,
-/// read through the payload view, and which is also passed whole to a call:
-/// on the default path of the variant switch when `whole_after_takes` is
-/// false, and after the two field calls when it is true.
-fn checkUnionWholeUse(whole_after_takes: bool) (Allocator.Error || error{TestExpectedEqual})!void {
+/// read through the payload view, and which is also used whole: passed to a
+/// call on the default path of the variant switch, passed to a call after the
+/// two field calls, or lent to a call inside a borrowed wrapper before the
+/// variant switch.
+fn checkUnionWholeUse(whole_use: enum { default_path, after_takes, wrapped_before }) (Allocator.Error || error{TestExpectedEqual})!void {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
     const tag_pair = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
@@ -14054,7 +14055,7 @@ fn checkUnionWholeUse(whole_after_takes: bool) (Allocator.Error || error{TestExp
 
     const ret = try f.ret(result);
     const whole_call = try f.assignCall(whole_sink, &.{tag_value}, ret);
-    const second_call = try f.assignCall(second_sink, &.{second_read}, if (whole_after_takes) whole_call else ret);
+    const second_call = try f.assignCall(second_sink, &.{second_read}, if (whole_use == .after_takes) whole_call else ret);
     const first_call = try f.assignCall(first_sink, &.{first_read}, second_call);
     const read_second = try f.assignRefField(second_read, view, 1, first_call);
     const read_first = try f.assignRefField(first_read, view, 0, read_second);
@@ -14063,10 +14064,23 @@ fn checkUnionWholeUse(whole_after_takes: bool) (Allocator.Error || error{TestExp
         .op = .tagPayloadStruct(tag_value, 1, 1),
         .next = read_first,
     } }, .test_fixture);
-    const default_body = if (whole_after_takes) try f.assignI64(result, 0, ret) else whole_call;
+    const default_body = if (whole_use == .default_path) whole_call else try f.assignI64(result, 0, ret);
     const switch_stmt = try f.switchStmt(disc, view_read, default_body, ret);
     const disc_read = try f.assignDiscriminant(disc, tag_value, switch_stmt);
-    const tag_assign = try f.assignTag(tag_value, 1, pair, disc_read);
+    const before_switch = if (whole_use == .wrapped_before) wrapped: {
+        const wrapped = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), tag_pair });
+        const param = try f.local(wrapped);
+        const shown = try f.local(.i64);
+        const inspect = try f.addProc(&.{param}, try f.assignI64(shown, 1, try f.ret(shown)), .i64);
+        const wrapper = try f.local(wrapped);
+        break :wrapped try f.assignTag(wrapper, 1, tag_value, try f.store.addCFStmt(.{ .assign_call = .{
+            .target = whole_sink,
+            .proc = inspect,
+            .args = try f.span(&.{wrapper}),
+            .next = disc_read,
+        } }, .test_fixture));
+    } else disc_read;
+    const tag_assign = try f.assignTag(tag_value, 1, pair, before_switch);
     const assign_pair = try f.assignStruct(pair, &.{ first, second }, tag_assign);
     const assign_second = try f.assignFreshStr(second, assign_pair);
     const assign_result = try f.assignI64(result, 7, assign_second);
@@ -14074,7 +14088,7 @@ fn checkUnionWholeUse(whole_after_takes: bool) (Allocator.Error || error{TestExp
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
 
-    const field_retains: usize = if (whole_after_takes) 1 else 0;
+    const field_retains: usize = if (whole_use == .after_takes) 1 else 0;
     try testing.expectEqual(field_retains, f.countRc(first_read, .incref));
     try testing.expectEqual(field_retains, f.countRc(second_read, .incref));
     try testing.expectEqual(@as(usize, 0), f.countRc(tag_value, .incref));
@@ -14084,14 +14098,20 @@ fn checkUnionWholeUse(whole_after_takes: bool) (Allocator.Error || error{TestExp
 // reaches, so the strings still move out of the payload view without a
 // retain on the `Pair` path.
 test "RC tag union used whole only on another path dismantles through its payload view" {
-    try checkUnionWholeUse(false);
+    try checkUnionWholeUse(.default_path);
 }
 
 // The union moves whole into its call after both strings were passed on, so
 // the call must receive the intact union: each string read retains, and
 // nothing is taken.
 test "RC tag union used whole after its payload's fields keeps them" {
-    try checkUnionWholeUse(true);
+    try checkUnionWholeUse(.after_takes);
+}
+
+// The wrapper is read before the payload view is, so nothing has been taken
+// when it is, and the strings still move out of the view without a retain.
+test "RC tag union read through a borrowed wrapper before its match dismantles through its payload view" {
+    try checkUnionWholeUse(.wrapped_before);
 }
 
 test "RC balancing a tagged field before a join leaves the other variant owned" {
@@ -23812,6 +23832,99 @@ test "RC field death: a tag union field read for its discriminant and its payloa
     const start = try f.assignFreshStr(s, make_tag);
     _ = try f.addProc(&.{}, start, .i64);
     try f.run();
+}
+
+/// A record's tag union has a payload read on each arm of its match. One
+/// payload holds a pair of lists beside a third list. The payload and the pair are read through borrows, then a list is read out
+/// of the pair, and the record's number is read last. With `retained` the list
+/// is appended to; without, it is only read.
+fn checkListReadThroughPayload(retained: bool) (Allocator.Error || error{TestUnexpectedResult})!void {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const payload_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.pair_list },
+        .{ .index = 1, .layout = f.list_i64 },
+    });
+    const other_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = .str },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const union_layout = try f.layouts.putTagUnion(&.{ other_layout, payload_layout });
+    const outer = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = union_layout },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const a = try f.local(f.list_i64);
+    const b = try f.local(f.list_i64);
+    const c = try f.local(f.list_i64);
+    const made_pair = try f.local(f.pair_list);
+    const made_payload = try f.local(payload_layout);
+    const made_union = try f.local(union_layout);
+    const n = try f.local(.i64);
+    const rec = try f.local(outer);
+    const viewed = try f.local(union_layout);
+    const d = try f.local(.u32);
+    const payload = try f.local(payload_layout);
+    const pair = try f.local(f.pair_list);
+    const pair_alias = try f.local(f.pair_list);
+    const list = try f.local(f.list_i64);
+    const used = try f.local(f.list_i64);
+    const last = try f.local(.i64);
+    const other = try f.local(.i64);
+    const other_payload = try f.local(other_layout);
+    const text = try f.local(.str);
+
+    const read_last = try f.assignRefField(last, rec, 1, try f.ret(last));
+    const use_list = if (retained)
+        try f.assignLowLevel(used, &.{ list, n }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), read_last)
+    else
+        try f.expectStmt(list, read_last);
+    const read_list = try f.assignRefField(list, pair_alias, 0, use_list);
+    const alias_pair = try f.assignRefLocal(pair_alias, pair, read_list);
+    const read_pair = try f.assignRefField(pair, payload, 0, alias_pair);
+    const read_payload = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = payload,
+        .op = .tagPayloadStruct(viewed, 1, 1),
+        .next = read_pair,
+    } }, .test_fixture);
+    const read_other = try f.assignRefField(other, rec, 1, try f.ret(other));
+    const use_text = try f.expectStmt(text, read_other);
+    const read_text = try f.assignRefField(text, other_payload, 0, use_text);
+    const other_arm = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = other_payload,
+        .op = .tagPayloadStruct(viewed, 0, 0),
+        .next = read_text,
+    } }, .test_fixture);
+    const dispatch = try f.switchStmt(d, read_payload, other_arm, null);
+    const read_d = try f.assignDiscriminant(d, viewed, dispatch);
+    const read_union = try f.assignRefField(viewed, rec, 0, read_d);
+    const build = try f.assignStruct(rec, &.{ made_union, n }, read_union);
+    const make_union = try f.assignTag(made_union, 1, made_payload, build);
+    const make_payload = try f.assignStruct(made_payload, &.{ made_pair, c }, make_union);
+    const n_assign = try f.assignI64(n, 7, make_payload);
+    const make_pair = try f.assignStruct(made_pair, &.{ a, b }, n_assign);
+    const c_assign = try f.assignList(c, &.{}, make_pair);
+    const b_assign = try f.assignList(b, &.{}, c_assign);
+    _ = try f.addProc(&.{}, try f.assignList(a, &.{}, b_assign), .i64);
+    try f.run();
+
+    // Nothing is released before the list is read out of the pair.
+    const arms = f.walkToSwitch(f.procBody()).branches;
+    var cursor = GuardedList.at(f.store.getCFSwitchBranches(arms), 0).body;
+    while (true) {
+        const stmt = f.store.getCFStmt(cursor);
+        if (stmt == .assign_ref and stmt.assign_ref.target == list) break;
+        try testing.expect(stmt != .decref);
+        cursor = body_clone.linearNextOrNull(stmt) orelse return error.TestUnexpectedResult;
+    }
+}
+
+test "RC field death: a list borrowed out of a record inside a tag union field's payload" {
+    try checkListReadThroughPayload(false);
+}
+
+test "RC field death: a list retained out of a record inside a tag union field's payload" {
+    try checkListReadThroughPayload(true);
 }
 
 test "RC field death: a tag union field read only for its discriminant" {
