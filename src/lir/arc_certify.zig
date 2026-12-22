@@ -87,14 +87,15 @@
 //! most (relevant locals - 1) times, each conditional cell's
 //! may-already-released fact changes from false to true at most once, each
 //! name's known variant is dropped at most once, each active discriminant
-//! association is dropped at most once, and each name's lender
-//! conjunction grows at most (relevant locals - 1) times. A group is re-walked
-//! only for one of those strict changes, so each group walks at most n²+2n
-//! times—the lattice height replaces summary enumeration. Group *creation* is
+//! association is dropped at most once, each name's lender
+//! conjunction grows at most (relevant locals - 1) times, and an immortal
+//! value's balance only falls until a mortal value takes its place. A group is
+//! re-walked only for one of those strict changes, so the lattice height
+//! replaces summary enumeration. Group *creation* is
 //! bounded by
 //! Dickson's lemma: mode vectors and partitions are finite, and among
-//! groups sharing both, balance vectors that keep growing pointwise are
-//! reported as a per-iteration accumulation finding after
+//! groups sharing both, balance vectors of mortal values that keep growing
+//! pointwise are reported as a per-iteration accumulation finding after
 //! `balance_growth_finding_threshold` strictly-increasing witnesses (two
 //! mode- and partition-identical entries with different balances cannot
 //! both certify against the one shared body: every terminal path consumes a
@@ -4086,8 +4087,39 @@ const Certifier = struct {
         return true;
     }
 
+    /// Gives an alias set the same balance in both aligned summaries when
+    /// either side's value is immortal. No runtime count observes an immortal
+    /// value's units and none has to be spent, so its balance says nothing
+    /// the other entry must match: a mortal side's balance stands, and of two
+    /// immortal balances the lower one, which demands more of the body.
+    /// Reports whether a group entry changed.
+    fn reconcileImmortalBalances(group: []LocalSummary, incoming: []LocalSummary) bool {
+        var changed = false;
+        for (group, incoming) |a, b| {
+            if (a.class != .owned or a.balance == b.balance) continue;
+            if (!a.immortal and !b.immortal) continue;
+            if (a.dense != a.repr or b.dense != b.repr) continue;
+            // Names aliased on one side only are attributed by the partition
+            // meet instead.
+            const same_names = for (group, incoming) |other_a, other_b| {
+                if (other_a.class != .owned) continue;
+                if ((other_a.repr == a.repr) != (other_b.repr == b.repr)) break false;
+            } else true;
+            if (!same_names) continue;
+            const balance = if (!a.immortal) a.balance else if (!b.immortal) b.balance else @min(a.balance, b.balance);
+            if (balance != a.balance) changed = true;
+            for (group, incoming) |*entry, *arriving| {
+                if (entry.class != .owned or entry.repr != a.repr) continue;
+                entry.balance = balance;
+                arriving.balance = balance;
+            }
+        }
+        return changed;
+    }
+
     /// True when `b` and `a` have identical partitions and `a`'s balances
-    /// are pointwise >= `b`'s with at least one strictly greater.
+    /// are pointwise >= `b`'s with at least one strictly greater, over the
+    /// values that are mortal in both.
     fn summaryBalanceAbove(a: []const LocalSummary, b: []const LocalSummary) bool {
         var strict = false;
         var pairs = SummaryPairs{ .a = a, .b = b };
@@ -4096,6 +4128,7 @@ const Certifier = struct {
             const eb = pair.b;
             if (ea.repr != eb.repr) return false;
             if (ea.class != .owned and ea.class != .conditional_owned) continue;
+            if (ea.immortal or eb.immortal) continue;
             if (ea.balance < eb.balance) return false;
             if (ea.balance > eb.balance) strict = true;
         }
@@ -4107,7 +4140,8 @@ const Certifier = struct {
         unchanged,
         /// The group's partition was refined (and balances re-attributed), a
         /// conditional cell gained a may-already-released fact, a known
-        /// variant or discriminant association was dropped, or a lender
+        /// variant or discriminant association was dropped, an immortal
+        /// value's balance fell or gave way to a mortal one, or a lender
         /// conjunction grew. The body must be re-walked under the stricter
         /// state. Each of these moves one name strictly down a finite chain.
         refined,
@@ -4147,6 +4181,7 @@ const Certifier = struct {
         }
         const g = self.align_left_scratch.items;
         const incoming = self.align_right_scratch.items;
+        const immortal_balance_changed = reconcileImmortalBalances(g, incoming);
         // Identical partitions already state every constraint's solution.
         // Validate balances directly and avoid allocating or hashing a meet
         // graph for unchanged arrivals (the usual case for field parsers).
@@ -4159,7 +4194,7 @@ const Certifier = struct {
         }
         if (same_partition) {
             if (!same_balances or !lenderUnionsAreExact(g, incoming)) return .conflict;
-            var changed = false;
+            var changed = immortal_balance_changed;
             for (g, incoming) |*entry, arriving| {
                 if (!entry.maybe_uninitialized_released and arriving.maybe_uninitialized_released) {
                     entry.maybe_uninitialized_released = true;
@@ -4209,7 +4244,7 @@ const Certifier = struct {
         const solved = scratch.units.items;
 
         // Commit: rewrite the group's partition and balances.
-        var changed = false;
+        var changed = immortal_balance_changed;
         for (g, incoming, 0..) |*entry, arriving, position| {
             if (!entry.maybe_uninitialized_released and arriving.maybe_uninitialized_released) {
                 entry.maybe_uninitialized_released = true;
@@ -10158,6 +10193,68 @@ test "certify flags a use after release inside a state-complex loop" {
     try buildAliasLoop(&f, 6, .use_after_release_on_exit);
     try testing.expectError(error.Certification, f.certify());
     try testing.expect(std.mem.find(u8, f.diag.message(), "dead refcounted local") != null);
+}
+
+/// `count` joins in sequence, each choosing its own cell between a literal and
+/// a fresh string, before one body reads every cell. `release_last` controls
+/// whether the body also releases the last cell.
+fn certifyCellsChosenBetweenLiteralAndFresh(comptime count: usize, release_last: bool) (Allocator.Error || CertifyError)!void {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    const cond = try f.local(.i64);
+    const result = try f.local(.i64);
+    var cells: [count]LIR.LocalId = undefined;
+    for (&cells) |*cell| cell.* = try f.local(.str);
+
+    var next = try f.assignI64(result, try f.ret(result));
+    for (cells, 0..) |cell, index| {
+        if (index == count - 1 and !release_last) continue;
+        next = try f.decrefStmt(cell, .str, next);
+    }
+    var remaining = cells.len;
+    while (remaining > 0) {
+        remaining -= 1;
+        const cell = cells[remaining];
+        const join_id = f.freshJoinPointId();
+        const literal = try f.local(.str);
+        const fresh_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        const make_fresh = try f.assignStr(cell, fresh_jump);
+        const literal_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        const retain = try f.increfStmt(cell, .str, literal_jump);
+        const choose_literal = try f.store.addCFStmt(.{ .assign_ref = .{
+            .target = cell,
+            .op = .local(literal),
+            .next = retain,
+        } }, .test_fixture);
+        const make_literal = try f.store.addCFStmt(.{ .assign_literal = .{
+            .target = literal,
+            .value = .{ .str_literal = try f.store.insertStringView("", 0, 0) },
+            .next = choose_literal,
+        } }, .test_fixture);
+        const choose = try f.store.addCFStmt(.{ .switch_stmt = .{
+            .cond = cond,
+            .branches = try f.store.addCFSwitchBranches(&[_]LIR.CFSwitchBranch{
+                .{ .value = 1, .body = make_fresh },
+            }),
+            .default_branch = make_literal,
+        } }, .test_fixture);
+        next = try f.store.addCFStmt(.{ .join = .{
+            .id = join_id,
+            .params = try f.store.addLocalSpan(&.{cell}),
+            .body = next,
+            .remainder = choose,
+        } }, .test_fixture);
+    }
+    _ = try f.addProc(&.{}, try f.assignI64(cond, next), .i64);
+    try f.certify();
+}
+
+test "certify meets a literal's spare units with a fresh value's across many joins" {
+    try certifyCellsChosenBetweenLiteralAndFresh(8, true);
+}
+
+test "certify flags a fresh value left unreleased where a literal needs no release" {
+    try testing.expectError(error.Certification, certifyCellsChosenBetweenLiteralAndFresh(8, false));
 }
 
 test "certify joins entries whose partitions differ but balances agree" {
