@@ -540,6 +540,8 @@ closed_dispatch_targets: std.AutoArrayHashMapUnmanaged(Var, ClosedDispatchTarget
 current_expect_effect_slot: ?ExpectEffectSlotId = null,
 /// Dense table of top-level patterns, and whether their defs have been processed.
 top_level_ptrns: std.ArrayListUnmanaged(?DefProcessed),
+/// The definition behind each pattern of `ModuleEnv.bodyless_local_defs`.
+bodyless_local_ptrns: collections.DenseMapUnmanaged(CIR.Pattern.Idx, CIR.Def.Idx) = .{},
 /// Read-only platform requirement surface used only when checking an app root.
 platform_requirements: ?PlatformRequirementInput = null,
 /// How this module's compile-time roots are established, which decides
@@ -2083,6 +2085,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .closed_dispatch_targets = .settled,
     .current_expect_effect_slot = .lexical,
     .top_level_ptrns = .keyed,
+    .bodyless_local_ptrns = .keyed,
     .platform_requirements = .input,
     .validation = .input,
     .platform_required_defs = .keyed,
@@ -5175,6 +5178,12 @@ fn initAssumePrepared(
         entry.value_ptr.* = @intCast(record_idx);
     }
 
+    var bodyless_local_ptrns: collections.DenseMapUnmanaged(CIR.Pattern.Idx, CIR.Def.Idx) = .{};
+    errdefer bodyless_local_ptrns.deinit(gpa);
+    for (cir.bodyless_local_defs.items()) |def_idx| {
+        try bodyless_local_ptrns.put(gpa, cir.store.getDef(def_idx).pattern, def_idx);
+    }
+
     self.* = .{
         .gpa = gpa,
         .types = types,
@@ -5218,6 +5227,7 @@ fn initAssumePrepared(
         .int_unbound_vars = collections.DenseMap(Var, void).init(gpa),
         .reported_constraint_errors = std.AutoHashMap(ReportedConstraintError, void).init(gpa),
         .top_level_ptrns = try initNodeSlots(?DefProcessed, gpa, node_count, null),
+        .bodyless_local_ptrns = bodyless_local_ptrns,
         .def_group = try initNodeSlots(collections.OptionalU32, gpa, node_count, .none),
         .predeclared_scheme_vars = try initNodeSlots(?Var, gpa, node_count, null),
         .type_schemes = rehydrated_type_schemes,
@@ -35629,6 +35639,8 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
             const mb_processing_def = self.topLevelPattern(lookup.pattern_idx);
             const mb_referenced_def: ?CIR.Def = if (mb_processing_def) |processing_def|
                 self.cir.store.getDef(processing_def.def_idx)
+            else if (self.bodyless_local_ptrns.get(lookup.pattern_idx)) |def_idx|
+                self.cir.store.getDef(def_idx)
             else
                 null;
             if (mb_referenced_def) |referenced_def| {

@@ -1,0 +1,120 @@
+//! Regression tests for https://github.com/roc-lang/roc/issues/14075.
+//!
+//! A closure that captures a local annotation-only declaration (one with a
+//! type annotation but no value) reports "Reference Has No Value" and still
+//! lowers to LIR under both specialization strategies.
+
+const harness = @import("lower_to_lir_harness.zig");
+
+const source =
+    \\main! = |_args| {
+    \\    _ = 1
+    \\    d : U64
+    \\    _ = (|| d)()
+    \\    Ok({})
+    \\}
+;
+
+test "issue 14075: a closure capturing a local annotation-only declaration lowers under boxy" {
+    try harness.expectLowersToLirWithOptions(source, .{
+        .specialization_strategy = .boxy,
+        .allow_user_errors = true,
+        .expected_report_title = "Reference Has No Value",
+    });
+}
+
+test "issue 14075: a closure capturing a local annotation-only declaration lowers under lss" {
+    try harness.expectLowersToLirWithOptions(source, .{
+        .specialization_strategy = .lss,
+        .allow_user_errors = true,
+        .expected_report_title = "Reference Has No Value",
+    });
+}
+
+fn expectLowers(app: []const u8, expected_report_title: ?[]const u8) !void {
+    for ([_]harness.LirLoweringOptions{
+        .{ .specialization_strategy = .boxy },
+        .{ .specialization_strategy = .lss },
+    }) |strategy| {
+        var options = strategy;
+        options.allow_user_errors = expected_report_title != null;
+        options.expected_report_title = expected_report_title;
+        try harness.expectLowersToLirWithOptions(app, options);
+    }
+}
+
+test "a local function and a nested closure using a local annotation-only declaration lower" {
+    try expectLowers(
+        \\main! = |args| {
+        \\    n = List.len(args)
+        \\    d : U64
+        \\    f = |x| {
+        \\        g = |y| (|z| z + d + n)(y)
+        \\        g(x)
+        \\    }
+        \\    _ = f(1)
+        \\    Ok({})
+        \\}
+    , "Reference Has No Value");
+}
+
+test "a polymorphic annotation-only declaration captured inside a generalized lambda lowers" {
+    try expectLowers(
+        \\o = {
+        \\    || {
+        \\        _ = {}
+        \\        d : i
+        \\        || d
+        \\    }
+        \\}
+        \\
+        \\main! = |_args| Ok({})
+    , "Reference Has No Value");
+}
+
+test "annotation-only associated declarations of a local type lower wherever they are read" {
+    try expectLowers(
+        \\main! = |_args| {
+        \\    T := [A].{
+        \\        f = |x| T.g(x)
+        \\        g : U64 -> U64
+        \\        v : U64
+        \\    }
+        \\    h = |x| T.g(x) + T.v
+        \\    _ = h(1)
+        \\    _ = T.f(1)
+        \\    _ = T.v
+        \\    Ok({})
+        \\}
+    , "Reference Has No Value");
+}
+
+test "a derived method of a local type called by name lowers" {
+    try expectLowers(
+        \\main! = |_args| {
+        \\    T := [A, B].{
+        \\        same = |x, y| T.is_eq(x, y)
+        \\        is_eq : _
+        \\    }
+        \\    a : T
+        \\    a = A
+        \\    f = |b| T.is_eq(a, b)
+        \\    _ = f(B)
+        \\    _ = T.is_eq(a, A)
+        \\    _ = T.same(a, B)
+        \\    Ok({})
+        \\}
+    , null);
+}
+
+test "a closure capturing an uninitialized var lowers" {
+    try expectLowers(
+        \\main! = |_args| {
+        \\    var $x : Str
+        \\    f = || $x
+        \\    $x = "assigned after the closure was created"
+        \\    _ = f()
+        \\    Ok({})
+        \\}
+    , "Reading Uninitialized Var");
+}

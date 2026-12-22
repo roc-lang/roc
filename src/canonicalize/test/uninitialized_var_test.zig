@@ -66,3 +66,75 @@ test "write occurrences retain each destructured target and exclude fresh binder
     try testing.expect(writes[1].start < writes[2].start);
     try testing.expect(writes[2].start < writes[3].start);
 }
+
+/// Canonicalize `source` as an expression and expect a `read_uninitialized_var`
+/// diagnostic at each entry of `reads`, in order, and nothing else.
+fn expectUninitializedReads(source: []const u8, reads: []const []const u8) !void {
+    var test_env = try TestEnv.init(source);
+    defer test_env.deinit();
+    _ = try test_env.canonicalizeExpr() orelse return error.TestUnexpectedResult;
+    try testing.expect(!test_env.hasParseErrors());
+
+    const diagnostics = try test_env.getDiagnostics();
+    defer testing.allocator.free(diagnostics);
+    try testing.expectEqual(reads.len, diagnostics.len);
+    for (reads, diagnostics) |expected, diagnostic| {
+        const region = diagnostic.read_uninitialized_var.region;
+        try testing.expectEqualStrings(expected, source[region.start.offset..][0..expected.len]);
+    }
+}
+
+test "creating a closure reads the uninitialized var it captures" {
+    try expectUninitializedReads(
+        \\{
+        \\    var $x
+        \\    f = || $x + 1
+        \\    $x = 2
+        \\    f()
+        \\}
+    , &.{"$x + 1"});
+}
+
+test "each lookup of a captured uninitialized var is reported, at any closure depth" {
+    try expectUninitializedReads(
+        \\{
+        \\    var $x
+        \\    var $y = 1
+        \\    f = |a| {
+        \\        g = |b| b + $x - $y
+        \\        g(a) + $x * 2
+        \\    }
+        \\    $x = 2
+        \\    f($x)
+        \\}
+    , &.{ "$x - $y", "$x * 2" });
+}
+
+test "a closure created on a path that assigned the var reads no uninitialized var" {
+    try expectUninitializedReads(
+        \\{
+        \\    var $x
+        \\    if Bool.True { $x = 1 } else { $x = 2 }
+        \\    f = || $x
+        \\    f()
+        \\}
+    , &.{});
+}
+
+test "a closure captures only the vars assigned before it was created" {
+    const source =
+        \\{
+        \\    var $x
+        \\    var $y = 1
+        \\    || ($y, $x)
+        \\}
+    ;
+    var test_env = try TestEnv.init(source);
+    defer test_env.deinit();
+    const result = try test_env.canonicalizeExpr() orelse return error.TestUnexpectedResult;
+    const store = &test_env.module_env.store;
+    const closure = store.getExpr(store.getExpr(result.get_idx()).e_block.final_expr).e_closure;
+    const captures = store.sliceCaptures(closure.captures);
+    try testing.expectEqual(@as(usize, 1), captures.len);
+    try testing.expectEqualStrings("$y", test_env.getIdent(store.getCapture(captures[0]).name));
+}

@@ -1225,6 +1225,12 @@ value_binding_defs: CIR.Def.Span,
 /// Every definition whose value is a hosted lambda: the annotation-only
 /// declarations the hosted transform rewrote, or a default app's `echo!`.
 hosted_defs: CIR.Def.Span,
+/// Every declaration in a function body that has no implementation: an
+/// annotation-only declaration, or a compiler-derived method of a type
+/// declared there. Each is also a statement of its enclosing block, and none
+/// is in `all_defs`. It has no value, so nothing captures it, and checking
+/// consults this list to report or resolve a reference to one.
+bodyless_local_defs: collections.SafeList(CIR.Def.Idx),
 /// Diagnostic-only host origins of callable results, indexed by definition node.
 /// Names are owned by this module; NONE means no established origin.
 diagnostic_hosted_returns: collections.SafeList(Ident.Idx),
@@ -1787,6 +1793,7 @@ pub fn initWithSourceDigest(
         .top_level_value_defs = .{ .span = .{ .start = 0, .len = 0 } },
         .value_binding_defs = .{ .span = .{ .start = 0, .len = 0 } },
         .hosted_defs = .{ .span = .{ .start = 0, .len = 0 } },
+        .bodyless_local_defs = .{},
         .diagnostic_hosted_returns = .{},
         .all_statements = .{ .span = .{ .start = 0, .len = 0 } },
         .type_decls = .{ .span = .{ .start = 0, .len = 0 } },
@@ -1883,6 +1890,7 @@ pub fn deinit(self: *Self) void {
     self.for_clause_aliases.deinit(self.gpa);
     self.provides_entries.deinit(self.gpa);
     self.hosted_entries.deinit(self.gpa);
+    self.bodyless_local_defs.deinit(self.gpa);
     self.diagnostic_hosted_returns.deinit(self.gpa);
     self.imports.deinit(self.gpa);
     self.file_dependencies.deinit(self.gpa);
@@ -4511,6 +4519,7 @@ pub const Serialized = extern struct {
     top_level_value_defs: CIR.Def.Span,
     value_binding_defs: CIR.Def.Span,
     hosted_defs: CIR.Def.Span,
+    bodyless_local_defs: collections.SafeList(CIR.Def.Idx).Serialized,
     diagnostic_hosted_returns: collections.SafeList(Ident.Idx).Serialized,
     all_statements: CIR.Statement.Span,
     type_decls: CIR.Statement.Span,
@@ -4630,6 +4639,7 @@ pub const Serialized = extern struct {
         self.top_level_value_defs = env.top_level_value_defs;
         self.value_binding_defs = env.value_binding_defs;
         self.hosted_defs = env.hosted_defs;
+        try self.bodyless_local_defs.serialize(&env.bodyless_local_defs, allocator, writer);
         try self.diagnostic_hosted_returns.serialize(&env.diagnostic_hosted_returns, allocator, writer);
         self.all_statements = env.all_statements;
         self.type_decls = env.type_decls;
@@ -4776,6 +4786,7 @@ pub const Serialized = extern struct {
             .top_level_value_defs = self.top_level_value_defs,
             .value_binding_defs = self.value_binding_defs,
             .hosted_defs = self.hosted_defs,
+            .bodyless_local_defs = self.bodyless_local_defs.deserializeInto(base_addr),
             .diagnostic_hosted_returns = self.diagnostic_hosted_returns.deserializeInto(base_addr),
             .all_statements = self.all_statements,
             .type_decls = self.type_decls,
