@@ -274,11 +274,11 @@ DOES NOT EXIST - fuzz_crash_023.md:191:2:191:14
 TYPE MISMATCH - fuzz_crash_023.md:70:5:70:8
 TYPE MISMATCH - fuzz_crash_023.md:99:3:99:8
 TYPE MISMATCH - fuzz_crash_023.md:99:3:99:8
-TYPE MISMATCH - fuzz_crash_023.md:84:2:84:2
-DECLARATION HAS NO VALUE - fuzz_crash_023.md:178:47:178:71
+TYPE MISMATCH - fuzz_crash_023.md:102:3:102:24
 TYPE MISMATCH - fuzz_crash_023.md:150:3:150:6
 TOO FEW ARGS - fuzz_crash_023.md:155:2:157:3
-TYPE MISMATCH - fuzz_crash_023.md:167:3:167:3
+TYPE MISMATCH - fuzz_crash_023.md:168:4:169:11
+DECLARATION HAS NO VALUE - fuzz_crash_023.md:178:47:178:71
 DECLARATION HAS NO VALUE - fuzz_crash_023.md:201:1:201:25
 # PROBLEMS
 ~~~clojure
