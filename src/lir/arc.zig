@@ -24088,6 +24088,162 @@ test "RC field take: a wrapper around a nested record read after one of its list
     for ([_]bool{ false, true }) |keep_whole| try checkWrappedViewReadAfterAppend(keep_whole);
 }
 
+/// A record's inner record is read twice. A pair of lists is read through the
+/// second read, then a list out of the pair, and the record's number is read
+/// last.
+fn checkListReadThroughRepeatedRead(siblings: SiblingLists, retained: bool) (Allocator.Error || error{TestUnexpectedResult})!void {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const inner_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.pair_list },
+        .{ .index = 1, .layout = f.list_i64 },
+    });
+    const a = try f.local(f.list_i64);
+    const b = try f.local(f.list_i64);
+    const c = try f.local(f.list_i64);
+    const made_pair = try f.local(f.pair_list);
+    const made_inner = try f.local(inner_layout);
+    const n = try f.local(.i64);
+    const rec = try f.local(try recordHolding(&f, inner_layout, siblings));
+    const first_read = try f.local(inner_layout);
+    const second_read = try f.local(inner_layout);
+    const pair = try f.local(f.pair_list);
+    const list = try f.local(f.list_i64);
+    const appended = try f.local(f.list_i64);
+    const last = try f.local(.i64);
+
+    const read_last = try f.assignRefField(last, rec, 1, try f.ret(last));
+    const use_list = if (retained)
+        try f.assignLowLevel(appended, &.{ list, n }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), read_last)
+    else
+        try f.expectStmt(list, read_last);
+    const read_list = try f.assignRefField(list, pair, 0, use_list);
+    const read_pair = try f.assignRefField(pair, second_read, 0, read_list);
+    const read_again = try f.assignRefField(second_read, rec, 0, read_pair);
+    const read_inner = try f.assignRefField(first_read, rec, 0, read_again);
+    const build = switch (siblings) {
+        .none => try f.assignStruct(rec, &.{ made_inner, n }, read_inner),
+        .one => sibling: {
+            const list_field = try f.local(f.list_i64);
+            const build = try f.assignStruct(rec, &.{ made_inner, n, list_field }, read_inner);
+            break :sibling try f.assignList(list_field, &.{}, build);
+        },
+    };
+    const n_assign = try f.assignI64(n, 7, build);
+    const make_inner = try f.assignStruct(made_inner, &.{ made_pair, c }, n_assign);
+    const c_assign = try f.assignList(c, &.{}, make_inner);
+    const make_pair = try f.assignStruct(made_pair, &.{ a, b }, c_assign);
+    const b_assign = try f.assignList(b, &.{}, make_pair);
+    const proc = try f.addProc(&.{}, try f.assignList(a, &.{}, b_assign), .i64);
+    try f.run();
+
+    // Once the inner record is read again, nothing is released before the
+    // list is read, or used when it is lent.
+    var cursor = f.store.getProcSpecImmediate(proc).body.get().?;
+    var read_twice = false;
+    while (true) {
+        const stmt = f.store.getCFStmt(cursor);
+        if (stmt == .assign_ref and stmt.assign_ref.target == second_read) read_twice = true;
+        if (if (retained) stmt == .assign_ref and stmt.assign_ref.target == list else stmt == .expect) break;
+        try testing.expect(!read_twice or stmt != .decref);
+        cursor = body_clone.linearNextOrNull(stmt) orelse return error.TestUnexpectedResult;
+    }
+}
+
+test "RC field death: a list borrowed through a repeated read of a nested record" {
+    for ([_]SiblingLists{ .none, .one }) |siblings| try checkListReadThroughRepeatedRead(siblings, false);
+}
+
+test "RC field death: a list retained through a repeated read of a nested record" {
+    for ([_]SiblingLists{ .none, .one }) |siblings| try checkListReadThroughRepeatedRead(siblings, true);
+}
+
+test "RC field take: a wrapper around a repeated read used after the first read's list is appended to" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const wrapped = try f.layouts.putTagUnion(&.{ .zst, f.pair_list });
+    const param = try f.local(wrapped);
+    const shown = try f.local(.i64);
+    const inspect = try f.addProc(&.{param}, try f.assignI64(shown, 1, try f.ret(shown)), .i64);
+
+    const a = try f.local(f.list_i64);
+    const b = try f.local(f.list_i64);
+    const made_pair = try f.local(f.pair_list);
+    const n = try f.local(.i64);
+    const rec = try f.local(try recordHolding(&f, f.pair_list, .none));
+    const first_read = try f.local(f.pair_list);
+    const second_read = try f.local(f.pair_list);
+    const wrapper = try f.local(wrapped);
+    const list = try f.local(f.list_i64);
+    const appended = try f.local(f.list_i64);
+    const inspected = try f.local(.i64);
+
+    const call_inspect = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = inspected,
+        .proc = inspect,
+        .args = try f.span(&.{wrapper}),
+        .next = try f.ret(inspected),
+    } }, .test_fixture);
+    const append = try f.assignLowLevel(appended, &.{ list, n }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), call_inspect);
+    const read_list = try f.assignRefField(list, first_read, 0, append);
+    const wrap = try f.assignTag(wrapper, 1, second_read, read_list);
+    const read_again = try f.assignRefField(second_read, rec, 0, wrap);
+    const read_first = try f.assignRefField(first_read, rec, 0, read_again);
+    const build = try f.assignStruct(rec, &.{ made_pair, n }, read_first);
+    const n_assign = try f.assignI64(n, 7, build);
+    const make_pair = try f.assignStruct(made_pair, &.{ a, b }, n_assign);
+    const b_assign = try f.assignList(b, &.{}, make_pair);
+    _ = try f.addProc(&.{}, try f.assignList(a, &.{}, b_assign), .i64);
+    try f.run();
+
+    // The callee reads the list through the wrapper, so the append cannot
+    // spend the only unit the two share.
+    try testing.expect(f.countRc(list, .incref) + f.countRc(first_read, .incref) + f.countRc(second_read, .incref) != 0);
+}
+
+/// A dynamic value borrowed from a record is inspected, then the record's
+/// number is read.
+fn checkListReadThroughDynamicBorrow(borrow: enum { copy, field_addr }) (Allocator.Error || ResourceError || error{TestUnexpectedResult})!void {
+    var d = try DynFixture.init();
+    defer d.deinit();
+    const record = try listAndNumberLayout(&d.f);
+    const desc = try d.desc();
+    const names = try d.desc();
+    const list = try d.f.local(d.f.list_i64);
+    const n = try d.f.local(.i64);
+    const rec = try d.f.local(record);
+    const view = try d.value(desc, .view);
+    const text = try d.f.local(.str);
+    const last = try d.f.local(.i64);
+
+    const read_last = try d.f.assignRefField(last, rec, 1, try d.f.ret(last));
+    const inspect = try d.op(text, .{ .inspect = .{ .value = view, .desc = desc, .names = names } }, read_last);
+    const read_view = try d.op(view, switch (borrow) {
+        .copy => .{ .copy = .{ .src = rec, .desc = desc } },
+        .field_addr => .{ .field_addr = .{ .base = rec, .desc = desc, .field_index = .{ .immediate = 0 } } },
+    }, inspect);
+    const build = try d.f.assignStruct(rec, &.{ list, n }, read_view);
+    const n_assign = try d.f.assignI64(n, 7, build);
+    const proc = try d.proc(&.{ desc, names }, try d.f.assignList(list, &.{}, n_assign), .i64, null);
+    try d.run(&.{proc});
+
+    var cursor = d.f.store.getProcSpecImmediate(proc).body.get().?;
+    while (true) {
+        const stmt = d.f.store.getCFStmt(cursor);
+        if (stmt == .dyn and stmt.dyn.target == text) break;
+        try testing.expect(stmt != .decref);
+        cursor = body_clone.linearNextOrNull(stmt) orelse return error.TestUnexpectedResult;
+    }
+}
+
+test "RC field death: a record's list read through a dynamic copy of the record" {
+    try checkListReadThroughDynamicBorrow(.copy);
+}
+
+test "RC field death: a record's list read through a dynamic field address" {
+    try checkListReadThroughDynamicBorrow(.field_addr);
+}
+
 test "RC field death: a tag union field read only for its discriminant" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();

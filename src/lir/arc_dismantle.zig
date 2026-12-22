@@ -706,6 +706,10 @@ const Analysis = struct {
     /// for that read's target and every borrowed alias of it. Written when a
     /// local becomes a view and read only for views.
     view_head: collections.WriteFirstSlice(u32),
+    /// For each view's head, the local outside every view that the outermost
+    /// enclosing view was read out of. It is the view's root, an alias of it,
+    /// or a repeated complete read that stands for it.
+    view_source: collections.WriteFirstSlice(u32),
     /// For each view, the view its defining read went through, absent
     /// when that read named the container or a transparent alias of it.
     /// Written when the view is defined and read only for views.
@@ -781,6 +785,7 @@ const Analysis = struct {
         self.gpa.free(self.view_base);
         self.gpa.free(self.read_through_view);
         self.view_head.deinit(self.gpa);
+        self.view_source.deinit(self.gpa);
         self.view_parent.deinit(self.gpa);
         self.mention_builder.deinit(self.gpa);
         self.mentions.deinit(self.gpa);
@@ -851,6 +856,16 @@ const Analysis = struct {
         return @fromBackingInt(container);
     }
 
+    /// The local outside every view that a field read of `source` reads
+    /// through: `source` itself, or the local its view was read out of. A
+    /// repeated complete read is its own container here rather than the
+    /// representative it stands for, because only a mention of the repeat
+    /// reaches the containers the repeat borrows from.
+    fn readContainer(self: *const Analysis, source: LIR.LocalId) LIR.LocalId {
+        if (!self.isView(source)) return source;
+        return @fromBackingInt(self.view_source.get(self.view_head.get(@backingInt(source))));
+    }
+
     fn isView(self: *const Analysis, local: LIR.LocalId) bool {
         return self.state[@backingInt(local)] == .view;
     }
@@ -907,8 +922,8 @@ const Analysis = struct {
         try candidate.whole_uses.append(self.gpa, stmt);
     }
 
-    /// Records a call or low-level result, or an aggregate over a single
-    /// refcounted operand, solved borrowed from a container as one value: a
+    /// Records a call, low-level, or dynamic operation's result, or an
+    /// aggregate over a single refcounted operand, solved borrowed from a container as one value: a
     /// later use of it reads every stored unit of the container, or of the view
     /// once the view holds its slots. A result borrowed from a view or from a
     /// field read's binding is also a member of that read's borrow forest.
@@ -924,7 +939,9 @@ const Analysis = struct {
             try self.viewCandidateOf(root).lent_results.append(self.gpa, target);
             return;
         }
-        const candidate = (try self.entryOf(root)) orelse return;
+        // A repeated complete read is an alias of its representative once the
+        // representative takes, so the representative is the lender.
+        const candidate = (try self.entryOf(self.resolveRoot(root))) orelse return;
         try candidate.lent_results.append(self.gpa, target);
     }
 
@@ -1008,10 +1025,11 @@ const Analysis = struct {
         // If the view itself takes the union, the ordinary complete-projection
         // move applies instead. It cannot also dismantle via a borrowed payload.
         try self.touchUnion(op.source);
-        // The view's root can itself be borrowed from an enclosing container,
-        // whose stored unit this read observes through it.
+        // The local the view was read out of can itself be borrowed from an
+        // enclosing container, whose stored unit this read observes through
+        // it.
+        try self.noteMention(stmt, self.readContainer(op.source));
         const root = self.resolveRoot(op.source);
-        try self.noteMention(stmt, root);
         const candidate = (try self.entryOf(root)) orelse return false;
         try self.recordSlotRead(candidate, .{
             .stmt = stmt,
@@ -1122,12 +1140,13 @@ const Analysis = struct {
         // A refcounted field read through a borrowed source observes the
         // source's stored unit at the read itself when the target retains.
         // A read through a view is a read of the view's root in its own
-        // right instead. That root can itself be borrowed from an enclosing
-        // container (a complete projection, or a tag union's payload), whose
-        // stored unit the read then observes through it.
+        // right instead. The local the view was read out of can itself be
+        // borrowed from an enclosing container (a complete projection, or a
+        // tag union's payload), whose stored unit the read then observes
+        // through it.
         if (self.rc_local[target_index]) {
             if (through_view) self.read_through_view[target_index] = true;
-            try self.noteMention(stmt, if (through_view) root else source);
+            try self.noteMention(stmt, self.readContainer(source));
         } else if (!through_view and self.solution.mergeSourcesOf(source).len != 0) {
             try self.noteMention(stmt, source);
         }
@@ -1165,6 +1184,7 @@ const Analysis = struct {
             self.alias_root.set(target_index, @backingInt(root));
             self.view_base[target_index] = slots.first;
             self.view_head.set(target_index, target_index);
+            self.view_source.set(target_index, @backingInt(self.readContainer(source)));
             self.view_parent.set(target_index, through);
             try self.view_candidates.put(self.gpa, target_index, .{ .def_stmt = .some(stmt), .def_count = 1 });
         }
@@ -3121,7 +3141,10 @@ fn classifyStatement(
             };
             const use: Use = .{ .analysis = analysis, .current = current };
             try DynOps.Operands.of(store.stmtRow(stmt.data)).each(store, &use, Use.visit);
-            if (stmt.target) |target| try analysis.noteDef(target, current);
+            if (stmt.target) |target| {
+                try analysis.noteLentResult(target);
+                try analysis.noteDef(target, current);
+            }
         },
     }
 }
@@ -3474,8 +3497,10 @@ fn aggregateMovesWhole(
 
 /// Collects the borrow forest of `root` into `forest` and marks each member in
 /// `forest_mark`: the binding itself and every binding borrowed onward from it.
-/// A read through a view is a read of the view's root in its own right, with
-/// its own slots and observations, so the forest stops there.
+/// A read through a view is a read of the view's container in its own right,
+/// with its own slots and observations. When `root` is itself a view of that
+/// container, the forest stops there. Any other root lent the container, so
+/// the read observes what the root borrows too and belongs to the forest.
 fn collectBorrowForest(
     gpa: Allocator,
     store: *const LirStore,
@@ -3487,6 +3512,8 @@ fn collectBorrowForest(
     forest_mark: []bool,
     root: u32,
 ) Error!void {
+    const root_local: LIR.LocalId = @fromBackingInt(root);
+    const root_container: ?LIR.LocalId = if (analysis.isView(root_local)) analysis.resolveRoot(root_local) else null;
     forest.clearRetainingCapacity();
     borrow_stack.clearRetainingCapacity();
     try borrow_stack.append(gpa, root);
@@ -3501,11 +3528,8 @@ fn collectBorrowForest(
             const child_edge = borrow_child_edges[child_index];
             if (!forest_mark[child_edge.local]) {
                 const lender = if (analysis.materialized_lenders.count() == 0) null else analysis.materialized_lenders.get(child_edge.local);
-                // A read through a view is a read of the view's container in
-                // its own right, so it belongs to this forest only when that
-                // container does.
                 if (if (lender) |parent| parent == borrower else !analysis.read_through_view[child_edge.local] or
-                    forest_mark[@backingInt(analysis.resolveRoot(@fromBackingInt(borrower)))])
+                    root_container != analysis.resolveRoot(@fromBackingInt(borrower)))
                 {
                     forest_mark[child_edge.local] = true;
                     try borrow_stack.append(gpa, child_edge.local);
@@ -4222,6 +4246,7 @@ pub fn compute(
         .view_base = try gpa.alloc(u32, store.localCount()),
         .read_through_view = try gpa.alloc(bool, store.localCount()),
         .view_head = try .init(gpa, store.localCount()),
+        .view_source = try .init(gpa, store.localCount()),
         .view_parent = try .init(gpa, store.localCount()),
         .view_candidates = .empty,
         // Only ownership-complete payload views of tag unions have a root,
