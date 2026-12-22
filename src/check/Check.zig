@@ -10582,6 +10582,8 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
     const TagRowTail = struct { row: Var, tail: Var, repeats: bool };
     var tag_row_tails: std.ArrayListUnmanaged(TagRowTail) = .empty;
     defer tag_row_tails.deinit(self.gpa);
+    var mixed_tails: std.ArrayListUnmanaged(Var) = .empty;
+    defer mixed_tails.deinit(self.gpa);
 
     for (row_roots.items) |row_root| {
         seen_names.clearRetainingCapacity();
@@ -10681,6 +10683,7 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
             self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.types.actual_var = tag_row.row;
             self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.actual_region = self.getRegionAt(tag_row.row);
             try invalid_rows.append(self.gpa, tag_row.row);
+            try mixed_tails.append(self.gpa, tag_row.tail);
         } else if (tag_row.repeats) {
             try repeating_rows.append(self.gpa, tag_row.row);
         }
@@ -10706,6 +10709,31 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
     for (invalid_rows.items) |row_root| {
         try self.types.setVarContent(row_root, .err);
     }
+    for (mixed_tails.items) |tail| try self.dropRequirementsOnErroneousRows(tail);
+}
+
+/// Drop each requirement the row variable `tail` states on a tag union that
+/// was rejected because `tail` also ends a record
+/// (`validateSettledValueRows`). The union is no type, so nothing can supply
+/// the method it required; the requirements on the records `tail` ends stay.
+fn dropRequirementsOnErroneousRows(self: *Self, tail: Var) Allocator.Error!void {
+    const content = self.types.resolveVar(tail).desc.content;
+    const range = contentConstraintRange(content) orelse return;
+    var kept: std.ArrayListUnmanaged(StaticDispatchConstraint) = .empty;
+    defer kept.deinit(self.gpa);
+    for (self.types.sliceStaticDispatchConstraints(range)) |constraint| {
+        if (constraint.openRowValue()) |value| {
+            if (self.types.resolveVar(value).desc.content == .err) continue;
+        }
+        try kept.append(self.gpa, constraint);
+    }
+    if (kept.items.len == range.len()) return;
+    const kept_range = try self.types.appendStaticDispatchConstraints(kept.items);
+    try self.types.setVarContent(tail, switch (content) {
+        .rigid => |rigid| .{ .rigid = rigid.withConstraints(kept_range) },
+        .flex => |flex| .{ .flex = flex.withConstraints(kept_range) },
+        .alias, .structure, .field_presence, .err => unreachable, // only a type variable holds requirements
+    });
 }
 
 /// Two occurrences of one label along a row's extension chain that cannot be
