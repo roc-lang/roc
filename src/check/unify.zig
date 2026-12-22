@@ -3048,9 +3048,7 @@ const Unifier = struct {
                 break :blk tag_union.tags;
             },
             .empty_tag_union => .empty(),
-            // A non-exhaustive declaration's backing is the closed union of
-            // its listed tags.
-            .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record => unreachable,
+            .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record => unreachable, // canonicalization gives a non-exhaustive declaration the closed union of its listed tags as its backing
         };
         // Refuse a tag the declaration does not list before relating
         // anything, so a refused row keeps the tags it was written with.

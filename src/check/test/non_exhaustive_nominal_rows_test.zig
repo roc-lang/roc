@@ -9,7 +9,6 @@
 //! never turns an accepted program into a rejected one. Each route a value can
 //! take into a plain union is pinned below on its rejected and accepted sides.
 
-const std = @import("std");
 const TestEnv = @import("./TestEnv.zig");
 
 const refusal = "is declared non-exhaustive: its tag list ends with";
