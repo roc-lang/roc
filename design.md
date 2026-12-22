@@ -21182,7 +21182,10 @@ is filed per strategy only because of its stored images, Stored Images).
   (`test/fx-open/rejected_quote_in_main_result.roc`); when the binding is
   a value such as `main! = run!`, the edge instantiates the binding's entry wrapper, and
   `PlatformRequirementEdge.invokes` says which), a
-  generalized local function's use or construction; a use of a local
+  generalized local function's use or construction, where a dispatch that
+  selects a method declared in a function body is a use of that local function
+  keyed by its evidence node (a literal of such a method can have the enclosing
+  function's type, which only the edge can forward); a use of a local
   function whose scope quantifies only the enclosing scheme's variables
   instantiates nothing, and checking publishes its substitution with each
   variable its own instance, so `inner = |x| [other, (holder.run)(x)]`,
