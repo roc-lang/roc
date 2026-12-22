@@ -8349,7 +8349,7 @@ pub const Builder = struct {
         defer self.allocator.free(related);
         // Without a recorded instantiation, a variable the function type
         // doesn't mention is one the target's own requirements fix.
-        if (!recorded and related.len != 0) try self.program.relateThroughTargetRequirements(callee, related);
+        if (!recorded and related.len != 0) try self.program.relateThroughTargetRequirementsDefaulting(callee, related);
         for (bound, 0..) |*slot, index| {
             const ty = if (index < related.len) related[index].get() else null;
             if (row_vars[index] and ty != null) {
