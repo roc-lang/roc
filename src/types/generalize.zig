@@ -851,7 +851,7 @@ pub const VarPool = struct {
     /// the `popRank` that pairs with its push, before any scope with a rank.
     declined_scopes: u32 = 0,
     /// The deepest rank a scope gets. Always `Rank.deepest` outside tests,
-    /// which lower it to reach the limit without nesting 16,382 scopes.
+    /// which lower it to reach the limit without nesting 8,190 scopes.
     deepest_rank: Rank = .deepest,
 
     pub fn init(allocator: std.mem.Allocator) std.mem.Allocator.Error!Self {
