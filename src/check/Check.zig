@@ -62641,15 +62641,12 @@ fn redispatchOpenRowValueRelations(self: *Self, env: *Env, entry: DeferredConstr
     while (constraints.next()) |constraint| {
         const at_value = constraint.onItsValue();
         var redirected = entry;
-        redirected.var_ = self.openRowValueReceiver(constraint) orelse {
-            // An erroneous signature was reported where it failed; a
-            // placeholder waits until its use links it.
-            if (self.types.resolveThroughAliases(constraint.fn_var).desc.content == .err) continue;
-            var waiting = entry;
-            waiting.constraints = try self.types.appendStaticDispatchConstraints(&.{constraint});
-            try self.scratch_deferred_static_dispatch_constraints.append(waiting);
-            continue;
-        };
+        // An erroneous signature was reported where it failed. Any other
+        // callable is linked (`linkEntryUses`), so one that is not a function
+        // is what the `where` clause wrote, and is decided against the value
+        // as the same requirement on any type variable is.
+        if (self.types.resolveThroughAliases(constraint.fn_var).desc.content == .err) continue;
+        redirected.var_ = constraint.openRowValue().?;
         if (self.open_row_failure_exprs.get(at_value.fn_var)) |failure_expr| redirected.failure_expr = failure_expr;
         redirected.constraints = try self.types.appendStaticDispatchConstraints(&.{at_value});
         redirected.region = self.queuedReceiverRegion(redirected.var_);
