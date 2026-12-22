@@ -28,6 +28,13 @@ narrow = |keys, rule| {
 	$out
 }
 
+## Unlike ListHoProbe.text, distinct bytes give distinct strings.
+text : U8, U64 -> Str
+text = |k, i| if (k % 4 == 0) k.to_str() else ListHoProbe.text(k, i)
+
+texts : U8, U64 -> List(Str)
+texts = |k, i| [text(k, i), text(k // 2 + 1, i)]
+
 model : List(U8) -> List((U8, U64))
 model = |keys| {
 	var $out = []
@@ -229,8 +236,8 @@ test! = |input| {
 	base = Star.live_alloc_count!()
 	for shape in ListHoProbe.shapes {
 		tally!(keys, shape, ListHoProbe.u64, 0, ListHoProbe.heap_none)
-		tally!(keys, shape, ListHoProbe.text, "", ListHoProbe.heap_text)
-		tally!(keys, shape, ListHoProbe.texts, [], ListHoProbe.heap_texts)
+		tally!(keys, shape, text, "", ListHoProbe.heap_text)
+		tally!(keys, shape, texts, [], ListHoProbe.heap_texts)
 		ListHoProbe.settled!(base, || "tally of a ${ListHoProbe.name(shape)} list")
 		zst!(keys, shape)
 		ListHoProbe.settled!(base, || "ZST tally of a ${ListHoProbe.name(shape)} list")
