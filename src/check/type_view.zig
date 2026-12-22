@@ -404,7 +404,10 @@ fn viewChild(self: *Self, projection: *Projection, source_var: Var) Allocator.Er
     const dependency = projection.children[projection.next];
     projection.next += 1;
     if (std.debug.runtime_safety) {
-        std.debug.assert(projection.dependencies.nodes.items[dependency].root == self.source.resolveVar(source_var).var_);
+        // Frozen classes merge while the graph is shared between analyses, so
+        // the node's root names its class without having to represent it.
+        const dependency_root = projection.dependencies.nodes.items[dependency].root;
+        std.debug.assert(self.source.resolveVar(dependency_root).var_ == self.source.resolveVar(source_var).var_);
     }
     return self.view(projection.dependencies, dependency, projection.scope);
 }

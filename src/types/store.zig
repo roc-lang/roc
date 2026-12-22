@@ -4833,9 +4833,11 @@ pub const Store = struct {
 
     /// Poison one occurrence the way `poisonOnMismatch` poisons each operand:
     /// an occurrence that only joined its class (a lookup of a binding) is
-    /// detached and poisoned alone, and the class keeps its type.
+    /// detached and poisoned alone, and the class keeps its type. An anchor of
+    /// a frozen class is no occurrence, and stays as it is.
     pub fn poisonOccurrence(self: *Self, var_: Var) Allocator.Error!void {
         self.debugAssertUnsealed();
+        if (!try self.isolateFromFrozenClass(.plain, var_)) return;
         const class = self.resolveStorageRoot(var_);
         const err_desc = Desc{
             .content = .err,
@@ -6221,14 +6223,6 @@ test "a merge of two frozen classes keeps both anchors" {
     try std.testing.expectEqual(second.anchor, store.resolveVar(first.anchor).var_);
     try std.testing.expectEqual(first_desc, store.free_descs.items[store.free_descs.items.len - 1]);
 
-    // Types still refer to both anchors, so a mismatch at either leaves it as
-    // it is.
-    const mismatch = try store.fresh();
-    try store.poisonOnMismatch(first.anchor, mismatch);
-    try std.testing.expectEqual(Content.err, store.resolveVar(mismatch).desc.content);
-    try expectFrozenEmptyRecord(&store, first.anchor);
-    try expectFrozenEmptyRecord(&store, second.anchor);
-
     // The reissued descriptor is an ordinary class: not frozen, not anchored.
     const reissued = try store.fresh();
     try std.testing.expectEqual(first_desc, store.resolveVar(reissued).desc_idx);
@@ -6236,6 +6230,14 @@ test "a merge of two frozen classes keeps both anchors" {
     try store.setVarContent(reissued, .{ .structure = .empty_record });
     try std.testing.expectEqual(Content{ .structure = .empty_record }, store.resolveVar(reissued).desc.content);
     try expectFrozenEmptyRecord(&store, first.use);
+
+    // Types still refer to both anchors, so a mismatch at either leaves it as
+    // it is.
+    const mismatch = try store.fresh();
+    try store.poisonOnMismatch(first.anchor, mismatch);
+    try std.testing.expectEqual(Content.err, store.resolveVar(mismatch).desc.content);
+    try expectFrozenEmptyRecord(&store, first.anchor);
+    try expectFrozenEmptyRecord(&store, second.anchor);
 
     try store.thawFrozenClasses();
     try std.testing.expect(!store.resolveVar(first.use).desc.flags.frozen);
