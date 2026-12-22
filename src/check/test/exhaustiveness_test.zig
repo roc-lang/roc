@@ -2256,8 +2256,8 @@ test "a pattern naming some tags of a declared union matches a value of it" {
         \\    from_pairs = |list|
         \\        match list.first() {
         \\            Ok((Always, 404)) => "always"
-        \\            Ok((Off | Auto, _)) => "other"
-        \\            Ok(_) => "always, not 404"
+        \\            Ok((Off, _)) => "off"
+        \\            Ok(_) => "other"
         \\            Err(_) => "none"
         \\        }
         \\}
