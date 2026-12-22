@@ -2058,6 +2058,12 @@ pub const ProcShapes = packed struct(u32) {
     }
 };
 
+/// The parameter positions whose ownership modes ARC solves, one bit each.
+/// Every refcounted parameter at a later position is owned.
+pub const ParamMask = u16;
+/// Number of parameter positions a `ParamMask` represents.
+pub const tracked_param_count = @bitSizeOf(ParamMask);
+
 /// Lowered proc specification rooted either at a statement body or at explicit
 /// hosted-proc metadata.
 pub const LirProcSpec = struct {

@@ -22706,6 +22706,34 @@ test "RC pinned signature borrows a parameter holding a demand hole" {
     try f.expectRc(list, 0, 1, 0);
 }
 
+// repro for https://github.com/roc-lang/roc/issues/14078
+test "RC pinned signature borrows a record parameter holding a demand hole" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    const hole = try f.layouts.insertLayout(layout_mod.Layout.hole());
+    const list_hole = try f.layouts.insertList(hole);
+    const shaped = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = .u64 },
+        .{ .index = 1, .layout = list_hole },
+    });
+
+    // A demand-shaped procedure that never reads its record parameter. It
+    // carries a code key, so ARC pins its signature.
+    const param = try f.local(shaped);
+    const answer = try f.local(.u64);
+    const callee = try f.addProc(&.{ param, answer }, try f.ret(answer), .u64);
+    f.store.getProcSpecPtr(callee).code_key = @splat(1);
+
+    try f.run();
+
+    const pinned: arc_sig.RcSig = .{
+        .borrowed_params = @intCast(f.store.getProcSpecImmediate(callee).rc_borrowed_params),
+    };
+    try testing.expectEqual(arc_sig.Mode.borrowed, pinned.paramMode(0));
+    try f.expectRc(param, 0, 0, 0);
+}
+
 test "ARC ownership iteration skips absent resources and preserves release order" {
     var arena = collections.SingleThreadArena.init(testing.allocator);
     defer arena.deinit();

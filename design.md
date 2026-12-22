@@ -25099,8 +25099,10 @@ identity digest, its lookup, and its body all follow the shaped type, and two
 requests that agree on everything their body demands reuse one
 specialization. A request is not shaped when a slot is a checking error, when
 its function is also used as a value (a value's type is the program's), when
-its identity depends on its lexical context or a codec contract, or when the
-shaped signature would hold, anywhere in an argument or the result, a type
+its identity depends on its lexical context or a codec contract, when it has
+more parameters than ARC tracks modes for (`LIR.tracked_param_count`, past which
+every position is owned, while a parameter holding a hole must be borrowed), or
+when the shaped signature would hold, anywhere in an argument or the result, a type
 Lambda Solved could change (`LayoutKey.solvingCanChange`): a function, a boxed
 erased callable included, or a tag row other than the backing of a builtin
 whose layout is fixed (`Bool`'s). Lambda Solved relates nothing across
@@ -25130,15 +25132,24 @@ lifting preserves the mark.
 The hole is a type of its own in Monotype, Monotype's instantiation graph,
 Lambda Solved, and Lambda Mono, and a layout of its own (`LayoutTag.hole`):
 zero-sized, never refcounted, equal only to itself. Analysis places it only
-as a `List` item or `Box` payload in a parameter type, so a hole-holding value
-is always a list or box header, which every item type shares. A list or box of
-holes is an ordinary list or box layout, distinct from the zero-sized-item
-forms, and `builtinListAbi`/`builtinBoxAbi` report no item for it.
+behind a `List` or `Box` in a parameter type, so a hole-holding value is a list
+or box header, which every item type shares, or a struct with such a header in
+one of its fields. The list or box may hold the hole itself or an item that
+holds one in turn (`List(List(a))`, `List(Key(a))`, a recursive record's list of
+itself). A list or box of holes is an ordinary list or box layout, distinct from
+the zero-sized-item forms, and `builtinListAbi`/`builtinBoxAbi` report no item
+for it.
+
+`layout.Store.layoutHoldsHole` answers whether a layout reaches a hole at any
+depth. The store settles that fact when it finishes the layout, beside the
+layout's recursive-cycle fact (`Store.LayoutFacts`), so each query is one read;
+a recursive component's members hold a hole together.
 
 `layout.Store.acceptsAtHoles` is the one relation later stages use where a
 value meets a hole: a layout accepts another when they are equal, when the
 expected one is a list or box of holes and the actual one is a list or box,
-or when both are structs of one shape whose fields accept pairwise. Direct LIR lowers a shaped call's arguments at their own types, and
+when both are lists or both boxes whose items accept, or when both are structs
+of one shape whose fields accept pairwise. Direct LIR lowers a shaped call's arguments at their own types, and
 its local assignments and representation boundaries accept a value at a
 hole-holding layout; an inlined shaped body binds its parameters to the
 caller's locals directly. When a header-only operand is snapshotted inside
@@ -25157,8 +25168,8 @@ every value the loop rebinds it to is a borrow of a parameter that lives for
 the whole call. Two invariants pin this: requesting a
 refcount operation on such a value fails, and so does a procedure signature
 that owns such a parameter. The interpreter's refcount-effect conformance
-observer names such a value's own allocation, a list or box header, and
-nothing behind it.
+observer names the allocations of the list and box headers in such a value
+that hold the hole, and nothing behind them.
 
 A shaped specialization's procedure identity renders its holes as holes,
 and the specialization set stays a function of the source tree: the demand

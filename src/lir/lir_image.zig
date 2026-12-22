@@ -123,7 +123,9 @@ pub const MAGIC: u32 = 0x52494c52; // "RLIR" in little-endian bytes.
 /// v93: `RefExtra` marks representation-only list field reads
 ///      (`representation_list_field`).
 /// v94: a `for` loop's step slot is a dynamic operation (`erased_slot`).
-pub const FORMAT_VERSION: u32 = 94;
+/// v95: the layout store's per-layout facts record demand holes beside
+///      recursive cycles (`layout_facts`).
+pub const FORMAT_VERSION: u32 = 95;
 const StaticDataImage = @import("lir_image_static_data.zig").Schema(@This());
 
 /// Public `ImageError` declaration.
@@ -386,7 +388,7 @@ pub const StringLiteralStoreImage = extern struct {
 pub const LayoutStoreImage = extern struct {
     layouts: ArrayRef,
     resolved_list_layouts: ArrayRef,
-    layouts_on_cycle: ArrayRef,
+    layout_facts: ArrayRef,
     tuple_elems: ArrayRef,
     struct_fields: StructFieldsImage,
     struct_field_offsets: ArrayRef,
@@ -400,7 +402,7 @@ pub const LayoutStoreImage = extern struct {
         return .{
             .layouts = try encoder.ref(store.layouts.items()),
             .resolved_list_layouts = try encoder.ref(store.resolved_list_layouts.items()),
-            .layouts_on_cycle = try encoder.ref(store.layouts_on_cycle.items()),
+            .layout_facts = try encoder.ref(store.layout_facts.items()),
             .tuple_elems = try encoder.ref(store.tuple_elems.items()),
             .struct_fields = try StructFieldsImage.fromStore(encoder, &store.struct_fields),
             .struct_field_offsets = try encoder.ref(store.struct_field_offsets.items()),
@@ -421,7 +423,7 @@ pub const LayoutStoreImage = extern struct {
     ) ViewError!layout_mod.Store {
         const layouts = try safeListFromRef(layout_mod.Layout, base_ptr, image_size, self.layouts);
         const resolved_list_layouts = try safeListFromRef(collections.OptionalId(layout_mod.Idx), base_ptr, image_size, self.resolved_list_layouts);
-        const layouts_on_cycle = try safeListFromRef(bool, base_ptr, image_size, self.layouts_on_cycle);
+        const layout_facts = try safeListFromRef(layout_mod.Store.LayoutFacts, base_ptr, image_size, self.layout_facts);
         const tuple_elems = try safeListFromRef(layout_mod.Idx, base_ptr, image_size, self.tuple_elems);
         const struct_field_offsets = try safeListFromRef(layout_mod.WidthValues(u32), base_ptr, image_size, self.struct_field_offsets);
         const struct_field_original_order = try safeListFromRef(u32, base_ptr, image_size, self.struct_field_original_order);
@@ -437,7 +439,7 @@ pub const LayoutStoreImage = extern struct {
             .allocator = allocator,
             .layouts = layouts,
             .resolved_list_layouts = resolved_list_layouts,
-            .layouts_on_cycle = layouts_on_cycle,
+            .layout_facts = layout_facts,
             .tuple_elems = tuple_elems,
             .struct_fields = struct_fields,
             .struct_field_offsets = struct_field_offsets,
@@ -1155,7 +1157,7 @@ test "LIR image copies and round-trips every populated store field" {
         .allocator = gpa,
         .layouts = try h.safeList(layout_mod.Layout, source_allocator, 3, 0x40),
         .resolved_list_layouts = try h.safeList(collections.OptionalId(layout_mod.Idx), source_allocator, 4, 0x50),
-        .layouts_on_cycle = try h.safeList(bool, source_allocator, 4, 0x58),
+        .layout_facts = try h.safeList(layout_mod.Store.LayoutFacts, source_allocator, 4, 0x58),
         .tuple_elems = try h.safeList(layout_mod.Idx, source_allocator, 5, 0x60),
         .struct_fields = try h.multiList(layout_mod.StructField, source_allocator, 6, 0x70),
         .struct_field_offsets = try h.safeList(layout_mod.WidthValues(u32), source_allocator, 6, 0x74),
@@ -1224,8 +1226,8 @@ test "LIR image copies and round-trips every populated store field" {
         std.mem.sliceAsBytes(view.layouts.resolved_list_layouts.items()),
     );
     try h.expectBytesEq(
-        std.mem.sliceAsBytes(layouts.layouts_on_cycle.items()),
-        std.mem.sliceAsBytes(view.layouts.layouts_on_cycle.items()),
+        std.mem.sliceAsBytes(layouts.layout_facts.items()),
+        std.mem.sliceAsBytes(view.layouts.layout_facts.items()),
     );
     try h.expectBytesEq(
         std.mem.sliceAsBytes(layouts.tuple_elems.items()),
