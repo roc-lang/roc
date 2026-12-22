@@ -142,10 +142,18 @@ pub const ArithmeticMethodIdents = struct {
 /// Whether a constraint is a desugared arithmetic operation whose receiver
 /// may default (to Dec) when nothing else pins it: `a + b` on an otherwise
 /// unconstrained var behaves like a numeric literal for defaulting purposes.
+/// A requirement a row variable holds about its record or tag union
+/// (design.md "Methods On Open Rows") never defaults: its receiver is that
+/// record or tag union, which is never a number, and the row variable it is
+/// held on is a row, never a value.
 pub fn isDefaultableArithmeticConstraint(
     idents: ArithmeticMethodIdents,
     constraint: StaticDispatchConstraint,
 ) bool {
+    switch (constraint.receiver) {
+        .holder => {},
+        .open_row_value => return false,
+    }
     return switch (constraint.origin) {
         .desugared_binop => constraint.fn_name.eql(idents.plus) or
             constraint.fn_name.eql(idents.minus) or
