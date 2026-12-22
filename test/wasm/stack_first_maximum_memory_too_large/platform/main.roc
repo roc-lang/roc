@@ -8,7 +8,7 @@ platform "stack-first-maximum-memory-too-large"
         inputs_dir: "targets/",
         wasm32: {
             inputs: ["host.wasm", app],
-            maximum_memory: 4294967296,
+            maximum_memory: 4294901760,
             exports: ["wasm_main", "wasm_result_len", "wasm_reset_alloc_counts", "wasm_alloc_count", "wasm_dealloc_count"],
         },
     }
