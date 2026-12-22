@@ -21546,6 +21546,18 @@ is still running, and no image loads before one whose symbols it imports.
 Dependencies are acyclic: imports are, and a module outside the app's import
 closure that the app sees is a platform module, which does not see the app.
 
+A method of a type declared in a function body is a local procedure of that
+body, and a caller of the declaring function in another module can build its
+function value from a declaration context (Structural Serialization Methods),
+as a lambda of the function's own worker capturing the instantiation of the
+method's scheme. The method registry lists those methods, so a unit lowers
+that lambda for each one, and for each other local procedure it refers to,
+whether or not a body of the module builds it (`seedLocalMethod`). No other
+local procedure has a function value another module can build.
+
+Only a library unit has importers. A root unit and a compile-time program's
+unit lower what their roots reach and export nothing.
+
 Unit lowering finishes the closure of those module-definition workers and
 records their export inventory in `seedUnitWorkers`, with which of them are
 importer-visible and where each template's worker lies in its module
@@ -34649,12 +34661,14 @@ of the counters keep the shared program's convention, one copy of the
 program's sites per module, so the reporting merge is unchanged.
 
 The command builds a test unit for each planned module and everything they
-import, restored from the per-module cache or lowered and filed there. As
-in a composed run, an app's program is rooted at its program root, the
-platform module paired with the app: the app is a library unit like every
-module without platform requirements, and when a planned module has
-platform requirements, those modules lower together in a root unit keyed as
-a test unit with the paired platforms' keys. It loads the builtins'
+import, restored from the per-module cache or lowered and filed there. Every
+module without platform requirements, the app included, is a library unit.
+The planned modules with platform requirements lower together in a root unit,
+whose roots are their test roots and which lowers only what those reach: a
+test pairs no app with a platform, so a platform procedure reading a
+requirement has nothing to read it from, and an `expect` that needs one
+(`requires_pairing`) is reported without running and is no root of the unit.
+It loads the builtins'
 unit, then every other unit after everything it imports, then the root
 unit, binding imports to the in-process host's symbols, the builtins'
 implementations, the compiler's Boxy runtime, the loaded images' exports,

@@ -16626,6 +16626,9 @@ fn unitTestRootImage(
         defer ctx.gpa.free(roots);
         const digest = program.tables.digests.nameOf(artifact.key.bytes);
         for (roots, 0..) |root, index| {
+            // An expect that reads a requirement has no app to read it from
+            // and is reported without running.
+            if (root.requires_pairing) continue;
             try requests.append(ctx.gpa, root);
             try source_modules.append(ctx.gpa, artifact.key.digest());
             try module_digests.append(ctx.gpa, digest);

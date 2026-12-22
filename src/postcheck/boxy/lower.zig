@@ -1713,6 +1713,14 @@ pub const Program = struct {
         };
     }
 
+    /// Whether this lowering emits a library unit, whose object the other
+    /// objects of its link call into, rather than a program or the root unit
+    /// that calls into the library units.
+    pub fn libraryUnit(self: *const Program) bool {
+        const unit = self.moduleUnit() orelse return false;
+        return !unit.root;
+    }
+
     /// Note that a link's encoding of this unit (`StoredFn.LinkTemplates`)
     /// writes `identity` for template `template` of module `module_index`,
     /// which every reader resolves through the records of the objects it
@@ -5551,14 +5559,14 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
     try initHosted(program);
     if (input.timing) |timing| step_started = timing.lap(step_started, .setup);
 
-    // A module unit lowers every worker of its modules as a root: the
+    // A library unit lowers every worker of its module as a root: the
     // workers other objects reach by symbol (design.md "Per-Module Output").
-    // A compile-time program's unit lowers only what its roots reach: nothing
-    // links against it.
+    // The root unit and a compile-time program's unit lower only what their
+    // roots reach: nothing links against them.
     // Seeding drains the worklist, which attributes its own time to worker
     // bodies and type tables; seeding keeps only the remainder.
     const drained_before: u64 = if (input.timing) |timing| timing.drainedNs() else 0;
-    if (program.moduleUnit() != null and !input.compile_time) try seedUnitWorkers(program);
+    if (program.libraryUnit() and !input.compile_time) try seedUnitWorkers(program);
     if (input.timing) |timing| {
         const finished = timing.now();
         const elapsed: u64 = @intCast(@max(0, finished - step_started));
@@ -5659,7 +5667,7 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
     try program.fillStepSlots();
     // The worker's cross-unit ownership contract is independent of whether
     // this lowering produces separate objects or one program.
-    if (program.moduleUnit() == null) {
+    if (!program.libraryUnit()) {
         for (program.workers.items) |worker| {
             if (!Program.exportableKind(worker.key)) continue;
             program.result.store.getProcSpecPtr(worker.proc).module_worker = true;
@@ -5729,7 +5737,7 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
     };
 }
 
-/// Queue every worker a module unit's modules define for other objects:
+/// Queue every worker a library unit's module defines for other objects:
 /// each template and its dictionary entry (a template is a function value
 /// wherever another module names it, and a method wherever one dispatches
 /// to it), and each `??` default expression (design.md "Per-Module
@@ -5786,7 +5794,11 @@ fn seedUnitWorkers(program: *Program) Allocator.Error!void {
             const target = entry.target orelse continue;
             const template = switch (target.kind) {
                 .procedure => |procedure| procedure.template,
-                .local_proc, .structural, .callable_binding => continue,
+                .local_proc => |local| {
+                    try seedLocalMethod(program, view, local.expr);
+                    continue;
+                },
+                .structural, .callable_binding => continue,
             };
             const owner = program.moduleByKey(.{ .bytes = template.artifact.bytes });
             if (try templateRejected(program, owner, owner.view.checked_procedure_templates.get(template.template))) continue;
@@ -5811,6 +5823,47 @@ fn seedUnitWorkers(program: *Program) Allocator.Error!void {
         try program.result.exported_procs.append(program.allocator, worker.proc);
     }
     try recordExports(program, stored_value_workers.items);
+}
+
+/// Set up the workers a function value of `method`, a local procedure that
+/// is a method of a type `view` declares in a function body, is built from
+/// in a declaration context. A caller of the declaring function in another
+/// module builds one when a dictionary it passes calls the method, as a
+/// lambda of the function's own worker capturing the instantiation of the
+/// method's scheme (`Builder.localProcDeclaration`), and with it the other
+/// local procedures the method refers to.
+fn seedLocalMethod(program: *Program, view: *const types.ModuleView, method: ExprId) Allocator.Error!void {
+    const bodies = view.bodies();
+    var seen: std.AutoHashMapUnmanaged(ExprId, void) = .empty;
+    defer seen.deinit(program.allocator);
+    var pending: std.ArrayList(ExprId) = .empty;
+    defer pending.deinit(program.allocator);
+    try pending.append(program.allocator, method);
+    while (pending.pop()) |procedure| {
+        if ((try seen.getOrPut(program.allocator, procedure)).found_existing) continue;
+        if (try program.hasError(view.index, bodies.exprType(procedure))) continue;
+        const site_index = (try program.nestedProcSite(view.index, procedure)) orelse
+            invariant("a local procedure has no nested procedure site");
+        const site = view.view.nested_proc_sites.sites.items()[site_index];
+        // A default's own local procedures are reached only in its body.
+        const owner = switch (site.owner) {
+            .template => |ref| ref,
+            .default_root => continue,
+        };
+        if (try templateRejected(program, view, view.view.checked_procedure_templates.get(owner.template))) continue;
+        for (try program.siteCaptures(view.index, procedure)) |capture| {
+            const local = (try program.localProcBinding(view.index, capture.pattern)) orelse continue;
+            try pending.append(program.allocator, local.expr);
+        }
+        // A procedure only direct calls reach has no function value.
+        if (site.direct_calls_only) continue;
+        const lambda_expr = if (bodies.exprDataKind(procedure) == .closure) bodies.exprDataOf(procedure, .closure).lambda else procedure;
+        const outer = try program.templateRefScope(owner);
+        var builder = try Body.Builder.init(program, outer);
+        defer builder.deinit();
+        _ = try builder.storedLambdaWorker(outer, lambda_expr, false);
+        _ = try builder.storedLambdaWorker(outer, lambda_expr, true);
+    }
 }
 
 /// Set up the workers the stored function values of `view`'s compile-time
