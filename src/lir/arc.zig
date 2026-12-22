@@ -21030,7 +21030,7 @@ test "RC field death keeps a union field a later owned complete read folds into 
     const read_scalar = try f.assignRefField(scalar, record, 0, make_result);
     const project_again = try f.assignRefField(second_union, record, 1, read_scalar);
     const jump = struct {
-        fn to(fix: *ArcTest, id: LIR.JoinPointId) !LIR.CFStmtId {
+        fn to(fix: *ArcTest, id: LIR.JoinPointId) Allocator.Error!LIR.CFStmtId {
             return fix.store.addCFStmt(.{ .jump = .{ .target = id } }, .test_fixture);
         }
     }.to;
