@@ -54051,16 +54051,20 @@ const BodyContext = struct {
         if (try self.graph.containsGeneratedPrivate(slot_node)) {
             return .{ .slot = slot_node, .requires_witness = false };
         }
-        // The child now has the slot's own representation in a class of its
-        // own (as a field a record update carries over from its base can),
-        // completes the slot, or carries explicit representation evidence the
-        // slot lacks; anything else is a compiler bug. Both queries only
-        // confirm that, so they run in debug builds alone.
+        // The child now completes the slot, carries explicit representation
+        // evidence the slot lacks, or has the slot's own type in a class of
+        // its own, as a field a record update carries over from its base can;
+        // anything else is a compiler bug. The queries only confirm that, so
+        // they run in debug builds alone.
         if (@import("builtin").mode == .debug and
             (try self.requestCompletionRelation(slot_node, child_node, null)) == .mismatch and
             !(try self.producedValueHasExplicitRepresentationEvidence(slot_node, child_node)))
         {
-            Common.invariant(missing_evidence_message);
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena.deinit();
+            if (!(try self.sameSettledType(arena.allocator(), slot_node, child_node))) {
+                Common.invariant(missing_evidence_message);
+            }
         }
         return .{ .slot = child_node, .requires_witness = true };
     }
