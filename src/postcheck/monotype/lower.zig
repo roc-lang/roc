@@ -24376,7 +24376,8 @@ const InstantiatingNodeMap = struct {
                 try self.overflow_index.put(allocator, entry.key, @intCast(position));
             }
         }
-        try self.overflow_index.put(allocator, key, @intCast(self.building_overflow.items.len + if (self.usingOverflow()) 0 else inline_building_cap));
+        const position: usize = if (self.usingOverflow()) self.building_overflow.items.len else inline_building_cap;
+        try self.overflow_index.put(allocator, key, @intCast(position));
         if (!self.usingOverflow()) self.building_overflow.appendSliceAssumeCapacity(self.building_inline[0..inline_building_cap]);
         self.building_overflow.appendAssumeCapacity(.{ .key = key, .value = reserved });
         self.building_len += 1;
