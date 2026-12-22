@@ -814,6 +814,12 @@ pub const Instantiator = struct {
     /// the copy stands for the annotation itself, which the definition's
     /// body must fit (design.md "Polarity").
     close_bounded_row_exts: bool = false,
+    /// When set, each closed tag row is copied with a fresh extension, which
+    /// is recorded here with the closed extension it replaces: an
+    /// expected-shape copy guides construction, and a row it meets can hold
+    /// a residual tail that repeats a tag the row lists (design.md "Expected
+    /// Shape Context").
+    opened_closed_exts: ?*std.ArrayListUnmanaged(OpenedClosedExt) = null,
 
     /// A rank-1 scheme can contain quantified leaves below monomorphic
     /// structural nodes. While instantiating such a scheme, copy exactly the
@@ -1080,6 +1086,13 @@ pub const Instantiator = struct {
         /// coercion's reach (design.md "Closed Result Rows At Template
         /// Boundaries").
         defer_open,
+    };
+
+    /// A closed tag row's extension that a copy replaced with `fresh`
+    /// (`opened_closed_exts`).
+    pub const OpenedClosedExt = struct {
+        fresh: Var,
+        closed: Var,
     };
 
     /// A polarity marker this instantiation resolved open: the fresh flex
@@ -1859,6 +1872,9 @@ pub const Instantiator = struct {
                 const copied = try self.pushLeafCopy(resolved_var, Content{ .structure = FlatType.empty_tag_union }, flags);
                 // A copy of a tail a match closed carries that closing.
                 if (flags.uncommitted_tag_tail) try self.store.carryTagTailClosing(resolved_var, self.scratch().value_stack.getLast());
+                // A copy of an unlisted-tags tail is one too, whose
+                // declaration no relation has named yet.
+                if (resolved.word.unlistedTagsTail()) try self.store.markUnlistedTagsTail(self.scratch().value_stack.getLast());
                 return copied;
             },
             .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .tag_union => {
@@ -2066,6 +2082,21 @@ pub const Instantiator = struct {
         return &self.store.static_dispatch_constraints.items()[frame.fresh_start + frame.cons_idx];
     }
 
+    /// Whether `var_` resolves to a type constructor rather than a leaf.
+    ///
+    /// A copied requirement is a new obligation of the copied receiver, and
+    /// dispatch resolves each obligation at its own callable. So a structural
+    /// callable root is always copied, even when nothing below it is
+    /// generalized (`d.config : {} -> Str`); its children follow ordinary
+    /// sharing. A leaf callable that is not generalized is a variable of an
+    /// enclosing scope, which every copy must keep naming.
+    fn isStructuralVar(self: *const Self, var_: Var) bool {
+        return switch (self.store.resolveVarWord(var_).word.kind) {
+            .alias, .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .tag_union, .empty_tag_union => true,
+            .flex, .rigid, .field_presence, .err => false,
+        };
+    }
+
     fn stepFlexLike(self: *Self, frame: *FlexLikeFrame) std.mem.Allocator.Error!bool {
         const machine = self.scratch();
         while (true) {
@@ -2095,7 +2126,7 @@ pub const Instantiator = struct {
                         base.invariant("an instantiation reached a deferred requirement callable before its use linked it", .{});
                     }
                     self.current_reach = .nested;
-                    if (!try self.requestVar(constraint.fn_var, false)) return false;
+                    if (!try self.requestVar(constraint.fn_var, self.isStructuralVar(constraint.fn_var))) return false;
                 },
                 .await_fn => {
                     frame.fresh_fn_var = machine.value_stack.pop().?;
@@ -2433,6 +2464,14 @@ pub const Instantiator = struct {
                         frame.tags_range = try self.store.appendTags(machine.pending_tags.items[frame.tags_base..]);
                         machine.pending_tags.items.len = frame.tags_base;
                         frame.stage = .await_ext;
+                        if (self.opened_closed_exts) |sink| {
+                            if (self.store.resolveVarWord(frame.ext).word.kind == .empty_tag_union) {
+                                const fresh_ext = try self.store.freshFromContentWithRank(.{ .flex = Flex.init() }, self.current_rank);
+                                try sink.append(self.store.gpa, .{ .fresh = fresh_ext, .closed = frame.ext });
+                                try machine.value_stack.append(self.store.gpa, fresh_ext);
+                                continue;
+                            }
+                        }
                         // The ext is the position a polarity marker occupies,
                         // so it keeps this union's own reach.
                         self.current_reach = frame.saved_reach;

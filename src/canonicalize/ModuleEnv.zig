@@ -791,8 +791,17 @@ pub const GeneratedCodecCall = extern struct {
     /// The value shape this call handles (`Var`), absent when the method has
     /// no shape-specific call contract.
     subject_var: collections.OptionalU32,
+    /// Explicit dict key route (`DictKeyRoute`) for dict-subject calls, `.none` otherwise.
+    dict_key_route: u32 = 0,
 
     pub const SafeList = collections.SafeList(@This());
+
+    pub const DictKeyRoute = enum(u32) {
+        none = 0,
+        scalar_key = 1,
+        unit_tag_key = 2,
+        codec_with_key_start = 3,
+    };
 };
 
 /// A type a generated codec derivation's snapshot copied because it contains a
@@ -851,6 +860,57 @@ pub const InspectOverrideInstance = extern struct {
 
     pub fn callableVar(self: InspectOverrideInstance) TypeVar {
         return @fromBackingInt(@intCast(self.callable_var));
+    }
+};
+
+/// One record of the capture report a top-level `expect` builds when it
+/// fails (design.md "Expect Failure Diagrams"). Canonicalization appends a
+/// root's records in the order it creates their nodes, so the list is sorted
+/// by `node` and each root's records are contiguous.
+pub const ExpectCapture = extern struct {
+    /// The top-level `s_expect` statement the record belongs to.
+    expect_stmt: u32,
+    /// The node the record describes: the capture block of a `value` or
+    /// `region`, the `e_expect_err` of a `try_site` or `root_site`, the
+    /// statement of a `slot_decl`.
+    node_idx: u32,
+    kind: u32,
+    /// For a `value` or `region`, the capture slot it writes. For a
+    /// `try_site` or `root_site`, how many slots its failure message lists:
+    /// the slots that exist when control can reach it. For a `slot_decl`,
+    /// the `{}` expression inside its initial value, which the checker turns
+    /// the declaration into when it rejects the slot's type.
+    slot: u32,
+    /// Where a `value`'s diagram line hangs: the token that names it.
+    anchor_start: u32,
+    anchor_end: u32,
+    /// The whole source expression: the captured value, the conditionally
+    /// evaluated region, the `?` expression, or the expect's final expression.
+    region_start: u32,
+    region_end: u32,
+
+    /// Stored capture records.
+    pub const SafeList = collections.SafeList(@This());
+
+    /// What a record describes.
+    pub const Kind = enum(u32) {
+        /// An intermediate value of the final expression.
+        value,
+        /// Source that only runs on some paths: a branch, or the right side
+        /// of `and`/`or`. Its slot records whether control entered it.
+        region,
+        /// A `?` whose `Err` fails the expect.
+        try_site,
+        /// The final expression evaluating to `False`.
+        root_site,
+        /// The `s_var` statement that declares one capture slot. It binds no
+        /// source name, so it is not a binding root of the program.
+        slot_decl,
+    };
+
+    /// Decode the record's kind.
+    pub fn kindOf(self: ExpectCapture) Kind {
+        return @fromBackingInt(self.kind);
     }
 };
 
@@ -1309,6 +1369,8 @@ numeral_literals: NumeralLiteral.SafeList,
 numeral_nodes: NumeralNodeIndex,
 /// Scope-resolved explicit numeric suffix targets attached by canonicalization.
 numeric_suffix_targets: NumericSuffixTarget.SafeList,
+/// Capture records of every diagrammed top-level `expect`, sorted by node.
+expect_captures: ExpectCapture.SafeList,
 /// Constrained-scheme uses recorded by checking for static-dispatch evidence;
 /// consumed at checked-module publication.
 scheme_uses: SchemeUseRecord.SafeList,
@@ -1766,6 +1828,7 @@ pub fn initWithSourceDigest(
         .numeral_literals = try NumeralLiteral.SafeList.initCapacity(gpa, 8),
         .numeral_nodes = try NumeralNodeIndex.init(gpa),
         .numeric_suffix_targets = try NumericSuffixTarget.SafeList.initCapacity(gpa, 8),
+        .expect_captures = try ExpectCapture.SafeList.initCapacity(gpa, 8),
         .scheme_uses = try SchemeUseRecord.SafeList.initCapacity(gpa, 8),
         .scheme_use_pairs = try SchemeUsePair.SafeList.initCapacity(gpa, 8),
         .dispatch_relation_merges = try DispatchRelationMerge.SafeList.initCapacity(gpa, 0),
@@ -1834,6 +1897,7 @@ pub fn deinit(self: *Self) void {
     self.numeral_literals.deinit(self.gpa);
     self.numeral_nodes.deinit(self.gpa);
     self.numeric_suffix_targets.deinit(self.gpa);
+    self.expect_captures.deinit(self.gpa);
     self.scheme_uses.deinit(self.gpa);
     self.scheme_use_pairs.deinit(self.gpa);
     self.dispatch_relation_merges.deinit(self.gpa);
@@ -3082,14 +3146,86 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
 
             break :blk report;
         },
-        .var_across_function_boundary => blk: {
+        .var_across_function_boundary => |data| blk: {
+            const region_info = self.calcRegionInfo(data.region);
+
             var report = try Report.init(allocator, "Var Reassignment Error", "", .runtime_error, .source);
             try report.headline.addReflowingText("Cannot reassign a ");
             try report.headline.addKeyword("var");
             try report.headline.addReflowingText(" from outside the function where it was declared.");
+            try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
+            try report.document.addLineBreak();
             try report.document.addReflowingText("Variables declared with ");
             try report.document.addKeyword("var");
             try report.document.addReflowingText(" can only be reassigned within the same function scope.");
+
+            break :blk report;
+        },
+        .var_update_call_target_immutable => |data| blk: {
+            const region_info = self.calcRegionInfo(data.region);
+            const ident_name = self.getIdent(data.ident);
+
+            var report = try Report.init(allocator, "Var Update Of Immutable Binding", "", .runtime_error, .source);
+            const owned_ident = try report.addOwnedString(ident_name);
+            try report.headline.addUnqualifiedSymbol(owned_ident);
+            try report.headline.addReflowingText(" is not a ");
+            try report.headline.addKeyword("var");
+            try report.headline.addReflowingText(", so ");
+            try report.headline.addInlineCode("->");
+            try report.headline.addReflowingText(" cannot update it.");
+
+            try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
+            try report.document.addLineBreak();
+            try report.document.addReflowingText("A var update call stores the method's result back into the binding on the left of ");
+            try report.document.addInlineCode("->");
+            try report.document.addReflowingText(", so that binding must be declared with ");
+            try report.document.addKeyword("var");
+            try report.document.addReflowingText(". To call a method without storing its result, use ");
+            try report.document.addInlineCode(".");
+            try report.document.addReflowingText(" instead of ");
+            try report.document.addInlineCode("->");
+            try report.document.addReflowingText(". To pass a value to a function, use ");
+            try report.document.addInlineCode("|>");
+            try report.document.addReflowingText(".");
+
+            break :blk report;
+        },
+        .var_update_call_target_field => |data| blk: {
+            const region_info = self.calcRegionInfo(data.region);
+
+            var report = try Report.init(allocator, "Var Update Of A Field", "", .runtime_error, .source);
+            try report.headline.addReflowingText("A var update call cannot update a record field.");
+
+            try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
+            try report.document.addLineBreak();
+            try report.document.addInlineCode("->");
+            try report.document.addReflowingText(" stores the method's result back into a ");
+            try report.document.addKeyword("var");
+            try report.document.addReflowingText(" binding, and a field is part of a record rather than a binding of its own. Update the whole record instead:");
+            try report.document.addLineBreaks(2);
+            try report.document.addCodeBlock("$record = { ..$record, field: $record.field.method(args) }");
+
+            break :blk report;
+        },
+        .var_update_call_target_not_binding => |data| blk: {
+            const region_info = self.calcRegionInfo(data.region);
+
+            var report = try Report.init(allocator, "Invalid Var Update Target", "", .runtime_error, .source);
+            try report.headline.addReflowingText("The left side of ");
+            try report.headline.addInlineCode("->");
+            try report.headline.addReflowingText(" must be a ");
+            try report.headline.addKeyword("var");
+            try report.headline.addReflowingText(" binding.");
+
+            try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
+            try report.document.addLineBreak();
+            try report.document.addReflowingText("A var update call, like ");
+            try report.document.addInlineCode("$items->append(item)");
+            try report.document.addReflowingText(", calls a method on a ");
+            try report.document.addKeyword("var");
+            try report.document.addReflowingText(" binding and stores the result back into that binding. To pass a value to a function, use ");
+            try report.document.addInlineCode("|>");
+            try report.document.addReflowingText(".");
 
             break :blk report;
         },
@@ -3959,6 +4095,22 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
 
             break :blk report;
         },
+        .effectful_expect_not_top_level => |data| blk: {
+            const region_info = self.calcRegionInfo(data.region);
+
+            var report = try Report.init(allocator, "Effectful Expect Not At Top Level", "", .runtime_error, .source);
+            try report.headline.addReflowingText("An ");
+            try report.headline.addAnnotated("expect!", .inline_code);
+            try report.headline.addReflowingText(" can only be written at the top level of a module. Only ");
+            try report.headline.addAnnotated("roc test", .inline_code);
+            try report.headline.addReflowingText(" runs it, so it cannot be part of a function body. Use a plain ");
+            try report.headline.addAnnotated("expect", .inline_code);
+            try report.headline.addReflowingText(" here instead.");
+
+            try self.addSourceRegionTo(&report.document, region_info, .error_highlight, filename);
+
+            break :blk report;
+        },
         .infinite_loop_never_exits => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
@@ -4406,6 +4558,7 @@ pub const Serialized = extern struct {
     numeral_literals: NumeralLiteral.SafeList.Serialized,
     numeral_nodes: NumeralNodeIndex.Serialized,
     numeric_suffix_targets: NumericSuffixTarget.SafeList.Serialized,
+    expect_captures: ExpectCapture.SafeList.Serialized,
     scheme_uses: SchemeUseRecord.SafeList.Serialized,
     scheme_use_pairs: SchemeUsePair.SafeList.Serialized,
     dispatch_relation_merges: DispatchRelationMerge.SafeList.Serialized,
@@ -4542,6 +4695,7 @@ pub const Serialized = extern struct {
         try self.numeral_literals.serialize(&env.numeral_literals, allocator, writer);
         try self.numeral_nodes.serialize(&env.numeral_nodes, allocator, writer);
         try self.numeric_suffix_targets.serialize(&env.numeric_suffix_targets, allocator, writer);
+        try self.expect_captures.serialize(&env.expect_captures, allocator, writer);
         try self.scheme_uses.serialize(&env.scheme_uses, allocator, writer);
         try self.scheme_use_pairs.serialize(&env.scheme_use_pairs, allocator, writer);
         try self.dispatch_relation_merges.serialize(&env.dispatch_relation_merges, allocator, writer);
@@ -4578,11 +4732,13 @@ pub const Serialized = extern struct {
         gpa: std.mem.Allocator,
         source: []const u8,
         module_basename: []const u8,
-    ) (std.mem.Allocator.Error || error{CorruptSerializedModuleEnv})!Self {
+    ) std.mem.Allocator.Error!Self {
         std.debug.assert(@intFromPtr(self) == @intFromPtr(backing.ptr));
-        if (self.imports.imports.len != 0) return error.CorruptSerializedModuleEnv;
-        if (self.imports.import_idents.len != 0) return error.CorruptSerializedModuleEnv;
-        if (self.imports.resolved_modules.len != 0) return error.CorruptSerializedModuleEnv;
+        if (base.checks_cache_contents and
+            (self.imports.imports.len != 0 or self.imports.import_idents.len != 0 or self.imports.resolved_modules.len != 0))
+        {
+            base.invariant("the embedded Builtin module records imports", .{});
+        }
         // The view's lists hold mutable item pointers, so this is where the
         // bytes' constness is dropped. Nothing writes through a static view;
         // an optimized native build keeps the bytes in read-only data, where a
@@ -4661,6 +4817,7 @@ pub const Serialized = extern struct {
             .numeral_literals = self.numeral_literals.deserializeInto(base_addr),
             .numeral_nodes = self.numeral_nodes.deserializeInto(base_addr),
             .numeric_suffix_targets = self.numeric_suffix_targets.deserializeInto(base_addr),
+            .expect_captures = self.expect_captures.deserializeInto(base_addr),
             .scheme_uses = self.scheme_uses.deserializeInto(base_addr),
             .scheme_use_pairs = self.scheme_use_pairs.deserializeInto(base_addr),
             .dispatch_relation_merges = self.dispatch_relation_merges.deserializeInto(base_addr),
@@ -4861,6 +5018,48 @@ fn findSortedByNode(comptime T: type, entries: []const T, raw_node: u32) ?T {
     const slot = sortedNodeSlot(T, entries, raw_node);
     if (slot < entries.len and entries[slot].node_idx == raw_node) return entries[slot];
     return null;
+}
+
+/// Record one capture of a diagrammed top-level `expect`. Canonicalization
+/// creates the nodes these describe in increasing order.
+pub fn recordExpectCapture(self: *Self, capture: ExpectCapture) std.mem.Allocator.Error!void {
+    if (builtin.mode == .debug) {
+        const recorded = self.expect_captures.items();
+        if (recorded.len != 0) std.debug.assert(recorded[recorded.len - 1].node_idx < capture.node_idx);
+    }
+    _ = try self.expect_captures.append(self.gpa, capture);
+}
+
+/// Whether block `expr_idx` binds one captured value of a diagrammed
+/// `expect`: its first statement binds the source expression the block
+/// stands for.
+pub fn blockIsExpectValueCapture(self: *const Self, expr_idx: CIR.Expr.Idx) bool {
+    const captures = self.expect_captures.items();
+    if (captures.len == 0) return false;
+    const capture = findSortedByNode(ExpectCapture, captures, @backingInt(nodeIdxFrom(expr_idx))) orelse return false;
+    return capture.kindOf() == .value;
+}
+
+/// When statement `stmt_idx` declares a capture slot of a diagrammed
+/// `expect`, the `{}` expression inside the slot's initial value.
+pub fn expectSlotDeclUnit(self: *const Self, stmt_idx: CIR.Statement.Idx) ?CIR.Expr.Idx {
+    const captures = self.expect_captures.items();
+    if (captures.len == 0) return null;
+    const capture = findSortedByNode(ExpectCapture, captures, @backingInt(nodeIdxFrom(stmt_idx))) orelse return null;
+    if (capture.kindOf() != .slot_decl) return null;
+    return @fromBackingInt(capture.slot);
+}
+
+/// The capture records of top-level `expect` statement `stmt_idx`, in node
+/// order. Empty when the expect is not diagrammed.
+pub fn expectCapturesOf(self: *const Self, stmt_idx: CIR.Statement.Idx) []const ExpectCapture {
+    const captures = self.expect_captures.items();
+    const raw_stmt = @backingInt(stmt_idx);
+    var start: usize = 0;
+    while (start < captures.len and captures[start].expect_stmt != raw_stmt) start += 1;
+    var end = start;
+    while (end < captures.len and captures[end].expect_stmt == raw_stmt) end += 1;
+    return captures[start..end];
 }
 
 /// Record that `node_idx` names a rank-1 polymorphic value scheme. This is

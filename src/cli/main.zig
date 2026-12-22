@@ -83,6 +83,7 @@ var debug_threaded_io_instance: std.Io.Threaded = .init_single_threaded;
 pub const std_options_debug_threaded_io: *std.Io.Threaded = &debug_threaded_io_instance;
 
 const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const shim_symbols = @import("builtins").shim_symbols;
 const Sha256Rounds = @import("builtins").sha256.Rounds;
 const Utf8Kernel = @import("builtins").utf8.Kernel;
@@ -165,6 +166,7 @@ const install_store = @import("install.zig");
 const host_symbols = @import("host_symbols.zig");
 const link_artifacts = @import("link_artifacts.zig");
 const test_outcome_file = @import("test_outcome_file.zig");
+const expect_diagram = @import("expect_diagram.zig");
 const roc_target = @import("target.zig");
 const target_selection = @import("target_selection.zig");
 pub const targets_validator = @import("targets_validator.zig");
@@ -194,6 +196,7 @@ comptime {
         std.testing.refAllDecls(cli_problem);
         std.testing.refAllDecls(link_artifacts);
         std.testing.refAllDecls(test_outcome_file);
+        std.testing.refAllDecls(expect_diagram);
         std.testing.refAllDecls(@import("builder.zig"));
         std.testing.refAllDecls(@import("host_symbols.zig"));
         std.testing.refAllDecls(host_prelink);
@@ -213,6 +216,8 @@ comptime {
         std.testing.refAllDecls(@import("test/platform_config.zig"));
         std.testing.refAllDecls(@import("ReplLine.zig"));
         std.testing.refAllDecls(@import("ReplSession.zig"));
+        std.testing.refAllDecls(isolated_run);
+        std.testing.refAllDecls(repl_root);
         std.testing.refAllDecls(@import("macho/DyldExportStrip.zig"));
         std.testing.refAllDecls(@import("macho/DwarfSplice.zig"));
     }
@@ -230,6 +235,8 @@ const wasm_link = @import("wasm_link.zig");
 const wasm_host_image = @import("wasm_host_image.zig");
 const run_image_link = @import("run_image_link.zig");
 const unit_walk = @import("unit_walk.zig");
+const isolated_run = @import("isolated_run.zig");
+const repl_root = @import("repl_root.zig");
 const builder = @import("builder.zig");
 const llvm_codegen = @import("llvm_codegen");
 
@@ -269,6 +276,9 @@ const CliBuildEnvOptions = struct {
     resolution_config: compile.package_resolution.Config = .{},
     track_watch_inputs: bool = false,
     source_dir_override: ?[]const u8 = null,
+    /// Resolve the root header's relative package and platform paths against
+    /// this directory instead of the root file's own.
+    dependency_dir_override: ?[]const u8 = null,
     post_check_publication_mode: compile.build.PostCheckPublicationMode = .executable_artifacts,
     runtime_lowering: ?compile.build.RuntimeLoweringConfig = null,
     /// The command's compile-time and runtime strategy
@@ -300,7 +310,7 @@ fn initCliBuildEnv(ctx: *CliCtx, opts: CliBuildEnvOptions) InitCliBuildEnvError!
     var build_env = try BuildEnv.init(ctx.gpa, mode, thread_count, roc_target.host_cpu.nativeTarget(), cwd, ctx.io.std_io, opts.specialization_strategy);
     errdefer build_env.deinit();
 
-    build_env.compiler_version = build_options.compiler_compatibility_id;
+    build_env.compiler_version = compiler_identity.compiler_compatibility_id;
     build_env.source_pin_version = @import("compiler_version").compiler_version;
     build_env.detailed_monotype_diagnostics = opts.timings;
     build_env.resolution_config = opts.resolution_config;
@@ -311,6 +321,9 @@ fn initCliBuildEnv(ctx: *CliCtx, opts: CliBuildEnvOptions) InitCliBuildEnvError!
     if (opts.runtime_lowering) |config| build_env.setRuntimeLowering(config);
     if (opts.source_dir_override) |source_dir| {
         build_env.setRootSourceDirOverride(source_dir);
+    }
+    if (opts.dependency_dir_override) |dependency_dir| {
+        build_env.setRootDependencyDirOverride(dependency_dir);
     }
     if (opts.root_source_url) |url| {
         build_env.setRootUrl(url) catch |err| switch (err) {
@@ -599,6 +612,30 @@ fn embeddedBoxyUnits() compile.boxy_embedded_units.Units {
     return .{ .table = table[0..linked.roc_embedded_boxy_units_len] };
 }
 
+/// Whether this compiler binary was built by `zig build roc-debug` with
+/// embedded target objects for the host OS and architecture only.
+const host_only_targets = if (builtin.is_test) false else @import("config").host_only;
+
+fn checkTargetAvailableForBuild(
+    stderr: *std.Io.Writer,
+    target: RocTarget,
+    host_only: bool,
+) error{ UnsupportedTarget, WriteFailed }!void {
+    if (!host_only or target.matchesHostOsAndArch()) return;
+    try stderr.print(
+        "Error: target `{s}` is not available: this compiler was built by `zig build roc-debug` without cross-compilation targets; use `zig build roc`.\n",
+        .{@tagName(target)},
+    );
+    return error.UnsupportedTarget;
+}
+
+fn requireTargetAvailableInBuild(
+    ctx: *CliCtx,
+    target: RocTarget,
+) error{ UnsupportedTarget, WriteFailed }!void {
+    return checkTargetAvailableForBuild(ctx.io.stderr(), target, host_only_targets);
+}
+
 /// The link inputs embedded in `roc` for one target. Cross-compilation
 /// inputs live under `targets/<name>/` in the embedded assets; a target
 /// without its own builtins uses the native ones.
@@ -727,6 +764,20 @@ const EmbeddedTargetObjects = struct {
         return objects;
     }
 
+    fn hostOnlyCross(comptime target: RocTarget, comptime default_platform: DefaultPlatform) EmbeddedTargetObjects {
+        if (comptime !host_only_targets or target.matchesHostOsAndArch()) {
+            return comptime cross(target, default_platform);
+        }
+        unreachable; // host-only compiler rejects non-host targets before reading embedded target objects
+    }
+
+    fn hostOnlyElfAlias(comptime musl_target: RocTarget, comptime default_platform: DefaultPlatform) EmbeddedTargetObjects {
+        if (comptime !host_only_targets or musl_target.matchesHostOsAndArch()) {
+            return comptime elfAlias(cross(musl_target, default_platform));
+        }
+        unreachable; // host-only compiler rejects non-host targets before reading embedded target objects
+    }
+
     /// The embedded objects for `requested`, compiled for its CPU contract
     /// (`dev_object_targets` in build.zig). A generic Linux target links its
     /// glibc twin's objects and a freestanding ELF target its musl twin's,
@@ -746,7 +797,7 @@ const EmbeddedTargetObjects = struct {
             .x64v1freebsd,
             .x64netbsd,
             .x64v1netbsd,
-            => |target| comptime cross(target, .runtime_and_compiler_rt),
+            => |target| hostOnlyCross(target, .runtime_and_compiler_rt),
             inline .x64mac,
             .x64v1mac,
             .arm64mac,
@@ -758,17 +809,17 @@ const EmbeddedTargetObjects = struct {
             .arm64v1win,
             .arm64mingw,
             .arm64v1mingw,
-            => |target| comptime cross(target, .runtime),
+            => |target| hostOnlyCross(target, .runtime),
             inline .x64openbsd,
             .x64v1openbsd,
-            => |target| comptime cross(target, .runtime_libc_stub_and_compiler_rt),
-            inline .wasm32, .wasm32v1 => |target| comptime cross(target, .none),
-            .x64linux => comptime cross(.x64glibc, .runtime_and_compiler_rt),
-            .x64v1linux => comptime cross(.x64v1glibc, .runtime_and_compiler_rt),
-            .arm64linux => comptime cross(.arm64glibc, .runtime_and_compiler_rt),
-            .arm64v1linux => comptime cross(.arm64v1glibc, .runtime_and_compiler_rt),
-            .x64elf => comptime elfAlias(cross(.x64musl, .runtime_and_compiler_rt)),
-            .x64v1elf => comptime elfAlias(cross(.x64v1musl, .runtime_and_compiler_rt)),
+            => |target| hostOnlyCross(target, .runtime_libc_stub_and_compiler_rt),
+            inline .wasm32, .wasm32v1 => |target| hostOnlyCross(target, .none),
+            .x64linux => hostOnlyCross(.x64glibc, .runtime_and_compiler_rt),
+            .x64v1linux => hostOnlyCross(.x64v1glibc, .runtime_and_compiler_rt),
+            .arm64linux => hostOnlyCross(.arm64glibc, .runtime_and_compiler_rt),
+            .arm64v1linux => hostOnlyCross(.arm64v1glibc, .runtime_and_compiler_rt),
+            .x64elf => hostOnlyElfAlias(.x64musl, .runtime_and_compiler_rt),
+            .x64v1elf => hostOnlyElfAlias(.x64v1musl, .runtime_and_compiler_rt),
             .arm32linux, .arm32musl => native,
         };
     }
@@ -786,6 +837,9 @@ const EmbeddedTargetObjects = struct {
 const WasmCompilerRtObject = struct {
     fn forTarget(target: RocTarget) []const u8 {
         if (builtin.is_test) return &[_]u8{};
+        if (comptime host_only_targets) {
+            unreachable; // host-only compiler rejects wasm targets before reading embedded wasm compiler-rt
+        }
         std.debug.assert(target == .wasm32 or target == .wasm32v1);
         if (target == .wasm32v1) return @import("embedded_assets").file("targets/wasm32v1/roc_compiler_rt.o");
         return @import("embedded_assets").file("targets/wasm32/roc_compiler_rt.o");
@@ -1407,7 +1461,7 @@ fn generatePlatformHostShimFromLirData(
     package_symbols: []const []const u8,
     embedded_lir_image: ?[]const u8,
     image_cache_len: usize,
-    default_run_start: bool,
+    process_start: llvm_codegen.MonoLlvmCodeGen.ShimProcessStart,
     debug: bool,
 ) (Allocator.Error || error{ CliError, LLVMCompilationFailed })!?[]const u8 {
     // Check if LLVM is available (this is a compile-time check)
@@ -1449,7 +1503,7 @@ fn generatePlatformHostShimFromLirData(
         hosted_symbols,
         package_symbols,
         embedded_lir_image,
-        default_run_start,
+        process_start,
     ) catch |err| {
         return ctx.fail(.{ .shim_generation_failed = .{ .err = err } });
     };
@@ -1475,7 +1529,11 @@ fn generatePlatformHostShimFromLirData(
     std.mem.writeInt(u64, &image_len_bytes, @intCast(image_cache_len), .little);
     hash.update(&image_len_bytes);
     hash.update(if (embedded_lir_image != null) "embed" else "dispatch");
-    hash.update(if (default_run_start) "default-run-start" else "host-provided-start");
+    hash.update(switch (process_start) {
+        .host => "host-provided-start",
+        .default_run => "default-run-start",
+        .default_isolated => "default-isolated-start",
+    });
     for (entrypoint_names) |name| {
         hash.update(name);
         hash.update(&[_]u8{0});
@@ -1558,7 +1616,7 @@ fn generatePlatformHostShim(
     target: RocTarget,
     lir_image: []const u8,
     embed_image: bool,
-    default_run_start: bool,
+    process_start: llvm_codegen.MonoLlvmCodeGen.ShimProcessStart,
     debug: bool,
 ) (Allocator.Error || error{ CliError, LLVMCompilationFailed })!?[]const u8 {
     // Check if LLVM is available before viewing the image.
@@ -1593,7 +1651,7 @@ fn generatePlatformHostShim(
         &.{},
         if (embed_image) lir_image else null,
         lir_image.len,
-        default_run_start,
+        process_start,
         debug,
     );
 }
@@ -2292,11 +2350,11 @@ const PlatformShimSource = union(enum) {
     lir: *const lir.CheckedPipeline.LoweredProgram,
     /// The LIR image the interpreter shim embeds.
     lir_image: []const u8,
+    /// The LIR of a program an isolated-effects process runs. The shim
+    /// defines no platform entrypoint: the host calls `roc_isolated_run`.
+    isolated: *const lir.CheckedPipeline.LoweredProgram,
 };
 
-/// The host executable a shared-memory run launches: the platform's host
-/// linked with the shim library and a generated platform shim, cached by
-/// the checked host interface and the link inputs.
 fn updateHashBool(hasher: *base.Sha256, value: bool) void {
     hasher.update(if (value) "\x01" else "\x00");
 }
@@ -2442,7 +2500,7 @@ const ShimHostExeCacheInputs = struct {
 fn shimHostExeCacheDigest(inputs: ShimHostExeCacheInputs) [32]u8 {
     var hasher = base.Sha256.init(.{});
     updateHashBytes(&hasher, "roc-run-shim-host-cache-v3");
-    updateHashBytes(&hasher, build_options.compiler_compatibility_id);
+    updateHashBytes(&hasher, compiler_identity.compiler_compatibility_id);
     updateHashBytes(&hasher, @tagName(inputs.shim_kind));
     updateHashBytes(&hasher, @tagName(inputs.target));
     updateHashBool(&hasher, inputs.debug);
@@ -2453,6 +2511,9 @@ fn shimHostExeCacheDigest(inputs: ShimHostExeCacheInputs) [32]u8 {
     return hasher.finalResult();
 }
 
+/// The host executable a shared-memory run launches: the platform's host
+/// linked with the shim library and a generated platform shim, cached by
+/// the checked host interface and the link inputs.
 const RunShimHost = struct {
     shim_kind: ShimLibraryKind,
     platform_link: RunPlatformLink,
@@ -2465,6 +2526,9 @@ const RunShimHost = struct {
     /// run without one.
     cache: ?*CacheManager,
     enable_debug: bool,
+    /// The host is the compiler's own default platform: its startup object
+    /// and the rest of its inputs are linked around the platform's items.
+    default_platform: bool = false,
 
     const cache_scope = "run-host";
 
@@ -2529,7 +2593,7 @@ const RunShimHost = struct {
         self: *const RunShimHost,
         ctx: *CliCtx,
         entrypoint_names: []const []const u8,
-        hosted_symbols: []const []const u8,
+        hosted_symbols: ?[]const []const u8,
         platform_shim_source: PlatformShimSource,
         referenced_hosted_symbols: []const []const u8,
         run_package_objects: RunPackageObjects,
@@ -2575,7 +2639,7 @@ const RunShimHost = struct {
                     run_package_objects.symbols,
                     null,
                     0,
-                    false,
+                    .host,
                     enable_debug,
                 );
             },
@@ -2587,7 +2651,22 @@ const RunShimHost = struct {
                 selected_target,
                 shm_image_bytes,
                 false,
-                false,
+                .host,
+                enable_debug,
+            ),
+            .isolated => |lowered| try generatePlatformHostShimFromLirData(
+                ctx,
+                temp_dir_path,
+                &.{},
+                hosted_symbols,
+                selected_target,
+                &lowered.lir_result.store,
+                &lowered.lir_result.layouts,
+                &.{},
+                run_package_objects.symbols,
+                null,
+                0,
+                if (self.default_platform) .default_isolated else .host,
                 enable_debug,
             ),
         };
@@ -2605,6 +2684,13 @@ const RunShimHost = struct {
 
         // Process each link item in order
         var host_input_paths = std.ArrayList([]const u8).empty;
+
+        var default_inputs = std.array_list.Managed([]const u8).init(ctx.arena);
+        if (self.default_platform) {
+            try appendDefaultPlatformLinkInputs(ctx, &default_inputs, temp_dir_path, selected_target);
+            try object_files.append(default_inputs.items[0]);
+            try host_input_paths.appendSlice(ctx.arena, default_inputs.items);
+        }
 
         for (platform_link.items) |item| {
             switch (item) {
@@ -2651,9 +2737,14 @@ const RunShimHost = struct {
             }
         }
 
+        if (self.default_platform) try object_files.appendSlice(default_inputs.items[1..]);
+
         // Carry the target's runtime ABI into the linker without reconstructing
         // it from the object format or platform inputs.
-        const target_abi = linker.TargetAbi.fromRocTarget(platform_link.target);
+        const target_abi = if (self.default_platform)
+            buildLinkAbi(platform_link.target, true)
+        else
+            linker.TargetAbi.fromRocTarget(platform_link.target);
         std.log.debug("Target ABI: {?}", .{target_abi});
 
         // No pre/post files needed - everything comes from link spec in order
@@ -2672,10 +2763,10 @@ const RunShimHost = struct {
             host_input_paths.items,
             referenced_hosted_symbols,
             target_name,
-            false,
+            self.default_platform,
         );
 
-        const link_config = linker.LinkConfig{
+        var link_config = linker.LinkConfig{
             .target_abi = target_abi,
             .output_path = self.exe_path,
             .object_files = object_files.items,
@@ -2687,6 +2778,11 @@ const RunShimHost = struct {
             .platform_files_dir = platform_files_dir,
             .scratch_dir = temp_dir_path,
         };
+        if (self.default_platform) {
+            link_config.target_format = linker.TargetFormat.detectFromOs(selected_target.toOsTag());
+            link_config.target_os = selected_target.toOsTag();
+            link_config.target_arch = selected_target.toCpuArch();
+        }
 
         linker.link(ctx, link_config) catch |err| {
             return failLink(ctx, err, @tagName(platform_link.target));
@@ -3428,6 +3524,8 @@ fn rocRunDefaultAppSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, staged
         return error.UnsupportedTarget;
     }
 
+    try requireTargetAvailableInBuild(ctx, selected_target);
+
     if (EmbeddedTargetObjects.forTarget(selected_target).default_runtime == null) {
         return rejectRunTargetNotExecutable(ctx, selected_target);
     }
@@ -3512,7 +3610,7 @@ fn rocRunDefaultAppSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, staged
             if (boxy_runtime) backend.boxy_runtime_symbols else &.{},
             null,
             0,
-            true,
+            .default_run,
             enable_debug,
         )) orelse return ctx.fail(.{ .shim_generation_failed = .{ .err = error.LLVMCompilationFailed } });
 
@@ -5945,6 +6043,7 @@ fn rocInternalHotReloadDev(ctx: *CliCtx, raw_args: []const []const u8) CliMainEr
         try ctx.io.stderr().print("Error: invalid internal hot-reload target: {s}\n", .{args.target});
         return error.InvalidTarget;
     };
+    try requireTargetAvailableInBuild(ctx, selected_target);
 
     const page_size = try SharedMemoryAllocator.getSystemPageSize();
     const handle = try ipc.coordination.parseHandle(args.shm_handle);
@@ -6019,7 +6118,7 @@ fn rocInternalHotReloadDev(ctx: *CliCtx, raw_args: []const []const u8) CliMainEr
         ctx,
         &shm,
         selected_target,
-        lowered_result.entrypoint_names,
+        .{ .platform = lowered_result.entrypoint_names },
         lowered,
         successfulInternalStaticData(&lowered_result, "hot reload compiler"),
         .{
@@ -6105,11 +6204,21 @@ fn rebuildComposedRunImage(ctx: *CliCtx, args: HotReloadDevWorkerArgs, shm: *Sha
     shm.updateHeader();
 }
 
+/// Which of a lowered program's roots a dev run image exposes as entrypoints.
+const DevRunImageRoots = union(enum) {
+    /// The program's platform entrypoints, each at its platform ordinal, by
+    /// the symbol names the host calls them through.
+    platform: []const []const u8,
+    /// These root procedures, each at its index in the slice: the top-level
+    /// `expect!`s an isolated-effects process runs by ordinal.
+    isolated: []const lir.LirProcSpecId,
+};
+
 fn writeDevRunImageToSharedMemory(
     ctx: *CliCtx,
     shm: *SharedMemoryAllocator,
     selected_target: RocTarget,
-    entrypoint_names: []const []const u8,
+    roots: DevRunImageRoots,
     lowered: *const lir.CheckedPipeline.LoweredProgram,
     internal_static_data: []const backend.StaticDataExport,
     hot_reload_allocation: ?HotReloadImageAllocation,
@@ -6198,33 +6307,61 @@ fn writeDevRunImageToSharedMemory(
             };
             initialized_code_symbols += 1;
         }
-        const platform_entrypoints = try lowered.platformEntrypoints(ctx.gpa);
-        defer ctx.gpa.free(platform_entrypoints);
+        const entrypoints = switch (roots) {
+            .platform => |entrypoint_names| entrypoints: {
+                const platform_entrypoints = try lowered.platformEntrypoints(ctx.gpa);
+                defer ctx.gpa.free(platform_entrypoints);
 
-        const entrypoints = try ctx.gpa.alloc(backend.RunImage.EntrypointInput, platform_entrypoints.len);
+                const entrypoints = try ctx.gpa.alloc(backend.RunImage.EntrypointInput, platform_entrypoints.len);
+                errdefer ctx.gpa.free(entrypoints);
+
+                for (platform_entrypoints, 0..) |platform_entrypoint, i| {
+                    const ordinal: usize = @intCast(platform_entrypoint.ordinal);
+                    if (ordinal >= entrypoint_names.len) {
+                        base.invariant("dev run invariant violated: platform entrypoint ordinal {d} exceeds name table length {d}", .{ ordinal, entrypoint_names.len });
+                    }
+
+                    const proc = store.getProcSpec(platform_entrypoint.root_proc);
+                    const arg_layouts = try argLayoutsForProc(ctx.gpa, store, platform_entrypoint.root_proc);
+                    defer ctx.gpa.free(arg_layouts);
+
+                    const exported = try codegen.generateEntrypointWrapper(
+                        entrypoint_names[ordinal],
+                        platform_entrypoint.root_proc,
+                        arg_layouts,
+                        proc.ret_layout,
+                    );
+                    entrypoints[i] = .{
+                        .ordinal = platform_entrypoint.ordinal,
+                        .code_offset = exported.offset,
+                    };
+                }
+                break :entrypoints entrypoints;
+            },
+            .isolated => |root_procs| entrypoints: {
+                const entrypoints = try ctx.gpa.alloc(backend.RunImage.EntrypointInput, root_procs.len);
+                errdefer ctx.gpa.free(entrypoints);
+
+                for (root_procs, entrypoints, 0..) |root_proc, *entrypoint, ordinal| {
+                    const proc = store.getProcSpec(root_proc);
+                    const arg_layouts = try argLayoutsForProc(ctx.gpa, store, root_proc);
+                    defer ctx.gpa.free(arg_layouts);
+
+                    const exported = try codegen.generateEntrypointWrapper(
+                        try std.fmt.allocPrint(ctx.arena, "roc_isolated_expect_{d}", .{ordinal}),
+                        root_proc,
+                        arg_layouts,
+                        proc.ret_layout,
+                    );
+                    entrypoint.* = .{
+                        .ordinal = @intCast(ordinal),
+                        .code_offset = exported.offset,
+                    };
+                }
+                break :entrypoints entrypoints;
+            },
+        };
         defer ctx.gpa.free(entrypoints);
-
-        for (platform_entrypoints, 0..) |platform_entrypoint, i| {
-            const ordinal: usize = @intCast(platform_entrypoint.ordinal);
-            if (ordinal >= entrypoint_names.len) {
-                base.invariant("dev run invariant violated: platform entrypoint ordinal {d} exceeds name table length {d}", .{ ordinal, entrypoint_names.len });
-            }
-
-            const proc = store.getProcSpec(platform_entrypoint.root_proc);
-            const arg_layouts = try argLayoutsForProc(ctx.gpa, store, platform_entrypoint.root_proc);
-            defer ctx.gpa.free(arg_layouts);
-
-            const exported = try codegen.generateEntrypointWrapper(
-                entrypoint_names[ordinal],
-                platform_entrypoint.root_proc,
-                arg_layouts,
-                proc.ret_layout,
-            );
-            entrypoints[i] = .{
-                .ordinal = platform_entrypoint.ordinal,
-                .code_offset = exported.offset,
-            };
-        }
 
         try codegen.finishImage();
         const generated_code = codegen.getGeneratedCode();
@@ -6360,7 +6497,7 @@ fn writeDevRunImageFromSource(
     hot_reload_allocation: ?HotReloadImageAllocation,
 ) CliMainError!DevRunImagePublication {
     return switch (source) {
-        .lowered => |program| writeDevRunImageToSharedMemory(ctx, shm, selected_target, program.entrypoint_names, program.lowered, program.internal_static_data, hot_reload_allocation),
+        .lowered => |program| writeDevRunImageToSharedMemory(ctx, shm, selected_target, .{ .platform = program.entrypoint_names }, program.lowered, program.internal_static_data, hot_reload_allocation),
         .composed => |composed| writeComposedRunImage(ctx, composed.reporter, shm, composed.units, hot_reload_allocation),
     };
 }
@@ -6924,7 +7061,7 @@ fn lowerRunUnits(
     const cache_manager = build_env.cache_manager orelse base.invariant("roc run invariant violated: a run composed from unit images has no cache manager", .{});
     const root_key = try boxyObjectKey(ctx.gpa, &tables.digests, root_artifact, boxyUnitPlatform(root_artifact, library.?.platform), policy, target, library.?.paired_platforms, true);
 
-    const selected_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(ctx.gpa, root_artifact.root_requests.runtime_requests.items());
+    const selected_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(ctx.gpa, root_artifact.root_requests.runtimeRequests());
     defer ctx.gpa.free(selected_roots);
     const entrypoint_names = try ctx.arena.alloc([]const u8, selected_roots.len);
     for (selected_roots, entrypoint_names) |root, *name| name.* = try ctx.arena.dupe(u8, nativeEntrypointSymbolName(root_artifact, root));
@@ -8496,8 +8633,38 @@ test "default app output keeps the target's default extension" {
     try testing.expectEqualStrings("out/app", try buildFinalOutputPath(&ctx, explicit, explicit_base, .exe, .x64win));
 }
 
+test "host-only target guard allows host targets and rejects cross targets explicitly" {
+    const testing = std.testing;
+    var stderr_buf: [512]u8 = undefined;
+    var stderr_writer = std.Io.Writer.fixed(&stderr_buf);
+
+    // Host target is allowed under both full and host-only builds.
+    const native = RocTarget.detectNative();
+    try checkTargetAvailableForBuild(&stderr_writer, native, false);
+    try checkTargetAvailableForBuild(&stderr_writer, native, true);
+    if (native.baselineCpuTarget()) |baseline| {
+        try checkTargetAvailableForBuild(&stderr_writer, baseline, true);
+    }
+    try testing.expectEqualStrings("", stderr_writer.buffered());
+
+    // Non-host targets are allowed in full builds and rejected explicitly in host-only builds.
+    try checkTargetAvailableForBuild(&stderr_writer, .wasm32, false);
+    try testing.expectEqualStrings("", stderr_writer.buffered());
+    try testing.expectError(error.UnsupportedTarget, checkTargetAvailableForBuild(&stderr_writer, .wasm32, true));
+    try testing.expectEqualStrings(
+        "Error: target `wasm32` is not available: this compiler was built by `zig build roc-debug` without cross-compilation targets; use `zig build roc`.\n",
+        stderr_writer.buffered(),
+    );
+}
+
 fn rocBuildDefaultApp(ctx: *CliCtx, args: cli_args.BuildArgs, staged: *default_app.Staged) CliMainError!BuildResult {
     defer staged.deinit(ctx.gpa);
+
+    if (args.target) |target_str| {
+        if (RocTarget.fromString(target_str)) |requested| {
+            try requireTargetAvailableInBuild(ctx, requested);
+        }
+    }
 
     const temp_dir = createUniqueTempDir(ctx) catch |err| {
         return ctx.fail(.{ .temp_dir_failed = .{ .err = err } });
@@ -8518,7 +8685,11 @@ fn rocBuildDefaultApp(ctx: *CliCtx, args: cli_args.BuildArgs, staged: *default_a
     try std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = platform_main_path, .data = defaultBuildPlatformSource(args) });
     try std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = echo_module_path, .data = echo_platform.echo_module_source });
 
-    try writeDefaultWindowsRuntime(ctx, platform_dir, args);
+    if (args.target) |name| {
+        if (RocTarget.fromString(name)) |target| try writeDefaultWindowsRuntime(ctx, platform_dir, target);
+    } else {
+        try writeDefaultWindowsRuntime(ctx, platform_dir, roc_target.host_cpu.nativeTarget());
+    }
 
     var synthetic_args = args;
     synthetic_args.path = app_path;
@@ -8539,33 +8710,37 @@ fn rocBuildDefaultApp(ctx: *CliCtx, args: cli_args.BuildArgs, staged: *default_a
 
 /// Writes the embedded C runtime a Windows default-platform link declares as
 /// explicit inputs. Neither Windows ABI takes anything from the machine.
-fn writeDefaultWindowsRuntime(ctx: *CliCtx, platform_dir: []const u8, args: cli_args.BuildArgs) CliMainError!void {
-    const target = if (args.target) |name|
-        RocTarget.fromString(name) orelse return
-    else
-        roc_target.host_cpu.nativeTarget();
+fn writeDefaultWindowsRuntime(ctx: *CliCtx, platform_dir: []const u8, target: RocTarget) CliMainError!void {
     const abi = target.windowsAbi() orelse return;
     const target_dir = try std.fs.path.join(ctx.arena, &.{ platform_dir, "targets", @tagName(target) });
     try std.Io.Dir.cwd().createDirPath(ctx.io.std_io, target_dir);
     const is_x64 = target.toCpuArch() == .x86_64;
     std.debug.assert(is_x64 or target.toCpuArch() == .aarch64);
     switch (abi) {
-        .mingw => inline for (echo_platform.mingw_runtime.files) |filename| {
-            const bytes = if (builtin.is_test) "" else if (is_x64)
-                @import("embedded_assets").file("targets/x64mingw/" ++ filename)
-            else
-                @import("embedded_assets").file("targets/arm64mingw/" ++ filename);
-            const path = try std.fs.path.join(ctx.arena, &.{ target_dir, filename });
-            try std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = path, .data = bytes });
-        },
-        .msvc => inline for (echo_platform.msvc_runtime.files) |filename| {
-            const bytes = if (builtin.is_test) "" else if (is_x64)
-                @import("embedded_assets").file("targets/x64win/" ++ filename)
-            else
-                @import("embedded_assets").file("targets/arm64win/" ++ filename);
-            const path = try std.fs.path.join(ctx.arena, &.{ target_dir, filename });
-            try std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = path, .data = bytes });
-        },
+        .mingw => if (comptime !host_only_targets or builtin.target.os.tag == .windows) {
+            inline for (echo_platform.mingw_runtime.files) |filename| {
+                const bytes = if (builtin.is_test) "" else if (comptime host_only_targets)
+                    @import("embedded_assets").file((if (builtin.target.cpu.arch == .x86_64) "targets/x64mingw/" else "targets/arm64mingw/") ++ filename)
+                else if (is_x64)
+                    @import("embedded_assets").file("targets/x64mingw/" ++ filename)
+                else
+                    @import("embedded_assets").file("targets/arm64mingw/" ++ filename);
+                const path = try std.fs.path.join(ctx.arena, &.{ target_dir, filename });
+                try std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = path, .data = bytes });
+            }
+        } else unreachable, // host-only compiler rejects non-host Windows targets before staging runtime files
+        .msvc => if (comptime !host_only_targets or builtin.target.os.tag == .windows) {
+            inline for (echo_platform.msvc_runtime.files) |filename| {
+                const bytes = if (builtin.is_test) "" else if (comptime host_only_targets)
+                    @import("embedded_assets").file((if (builtin.target.cpu.arch == .x86_64) "targets/x64win/" else "targets/arm64win/") ++ filename)
+                else if (is_x64)
+                    @import("embedded_assets").file("targets/x64win/" ++ filename)
+                else
+                    @import("embedded_assets").file("targets/arm64win/" ++ filename);
+                const path = try std.fs.path.join(ctx.arena, &.{ target_dir, filename });
+                try std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = path, .data = bytes });
+            }
+        } else unreachable, // host-only compiler rejects non-host Windows targets before staging runtime files
     }
 }
 
@@ -8649,8 +8824,14 @@ fn selectBuildPlatformTarget(
     platform_source: ?[]const u8,
     target_arg: ?[]const u8,
 ) (Allocator.Error || error{ InvalidTarget, MissingWasmExports, UnsupportedTarget, WriteFailed })!target_selection.SelectedTarget {
+    if (target_arg) |target_str| {
+        if (RocTarget.fromString(target_str)) |requested| {
+            try requireTargetAvailableInBuild(ctx, requested);
+        }
+    }
     return switch (target_selection.selectBuildTarget(targets_config, target_arg, roc_target.host_cpu.level())) {
         .selected => |selected| blk: {
+            try requireTargetAvailableInBuild(ctx, selected.target);
             try requireLinkedWasmExports(ctx, selected, platform_source);
             break :blk selected;
         },
@@ -8739,7 +8920,10 @@ fn selectRunPlatformTarget(
     target_arg: ?[]const u8,
 ) error{ InvalidTarget, UnsupportedTarget, WriteFailed }!target_selection.SelectedTarget {
     return switch (target_selection.selectRunTarget(targets_config, target_arg, roc_target.host_cpu.level())) {
-        .selected => |selected| selected,
+        .selected => |selected| blk: {
+            try requireTargetAvailableInBuild(ctx, selected.target);
+            break :blk selected;
+        },
         .invalid_target => |target_str| {
             const result = platform_validation.targets_validator.ValidationResult{
                 .invalid_target = .{ .target_str = target_str },
@@ -9419,9 +9603,11 @@ fn linkWasmOutput(
     const global_base = if (link_inputs.wasm) |wasm| wasm.global_base else null;
     const maximum_memory = if (link_inputs.wasm) |wasm| wasm.maximum_memory else null;
     const initial_memory = configuredWasmMinimumMemory(args, link_inputs.wasm);
+    const stack_layout = linker.wasmStackLayout(global_base);
     // The maximum the link declares, as `linker.link` passes it to wasm-ld.
-    const declared_maximum: ?u64 = switch (linker.wasmStackLayout(global_base)) {
-        .stack_first => maximum: {
+    const declared_maximum = linker.declaredMaximumMemory(stack_layout, maximum_memory, stack_size);
+    switch (stack_layout) {
+        .stack_first => {
             const limit = linker.stackFirstMaximumMemory(stack_size);
             if (maximum_memory) |bytes| {
                 if (bytes > limit) return ctx.fail(.{ .wasm_maximum_memory_too_large = .{
@@ -9434,16 +9620,14 @@ fn linkWasmOutput(
             // The stack is the lowest region of memory, so memory holds at
             // least the stack. wasm-ld reads a maximum of 0 as no maximum at
             // all, so a maximum the stack does not fit under never reaches it.
-            const maximum = maximum_memory orelse limit;
-            if (maximum < stack_size) return ctx.fail(wasmMemoryLayoutProblem(link_inputs.target_name, .{
+            if (declared_maximum < stack_size) return ctx.fail(wasmMemoryLayoutProblem(link_inputs.target_name, .{
                 .what = .maximum_memory_too_small,
                 .needed = stack_size,
-                .configured = maximum,
+                .configured = declared_maximum,
             }));
-            break :maximum maximum;
         },
-        .data_first => maximum_memory,
-    };
+        .data_first => {},
+    }
     var memory_problem: ?linker.WasmMemoryProblem = null;
     const link_config = linker.LinkConfig{
         .target_format = .wasm,
@@ -9472,21 +9656,15 @@ fn linkWasmOutput(
         .scratch_dir = scratch_dir,
     };
     linker.link(ctx, link_config) catch |err| {
-        // wasm-ld finds a size too small only when that size was passed to it.
-        if (memory_problem) |problem| {
-            const configured: ?u64 = switch (problem.what) {
-                .initial_memory_too_small => initial_memory,
-                .maximum_memory_too_small => declared_maximum,
-            };
-            if (configured) |bytes| return ctx.fail(wasmMemoryLayoutProblem(link_inputs.target_name, .{
-                .what = switch (problem.what) {
-                    .initial_memory_too_small => .initial_memory_too_small,
-                    .maximum_memory_too_small => .maximum_memory_too_small,
-                },
+        if (memory_problem) |problem| switch (problem.what) {
+            // wasm-ld finds an initial size too small only when one was passed to it.
+            .initial_memory_too_small => if (initial_memory) |bytes| return ctx.fail(wasmMemoryLayoutProblem(link_inputs.target_name, .{
+                .what = .initial_memory_too_small,
                 .needed = problem.needed,
                 .configured = bytes,
-            }));
-        }
+            })),
+            .maximum_memory_too_small => return ctx.fail(wasmMemoryLayoutProblem(link_inputs.target_name, wasm_link.maximumMemoryProblem(stack_layout, maximum_memory, declared_maximum, problem.needed))),
+        };
         return failLink(ctx, err, link_inputs.target_name);
     };
 }
@@ -13208,7 +13386,7 @@ fn rocBuildEmbedded(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildRe
         target,
         lir_image,
         true,
-        false,
+        .host,
         enable_debug,
     );
 
@@ -13278,6 +13456,8 @@ const CliTestTranscriptEventKind = enum(u8) {
     expect_failed = 1,
     crashed = 2,
     crash_diagnostic = 3,
+    /// What an `expect!`'s process wrote to a standard stream, verbatim.
+    host_output = 4,
 };
 
 const CliTestTranscriptStream = enum(u8) {
@@ -13328,6 +13508,11 @@ const CliTestResultItem = struct {
     transcript: []const CliTestTranscriptEvent = &.{},
     failure_detail: ?[]const u8,
     failure_detail_visibility: CliTestFailureDetailVisibility = .always,
+    /// The diagram of a failed top-level expect's intermediate values, drawn
+    /// in place of its source excerpt and `failure_detail`. Built from the
+    /// current checked module and the execution's `failure_detail`, so a
+    /// reused outcome has it too.
+    diagram: ?expect_diagram.Diagram = null,
 };
 
 const CliModuleTestResult = struct {
@@ -13539,18 +13724,23 @@ const CliTestPlan = struct {
     entries: []CliTestPlanEntry,
     /// Every entry's `symbol_name`, each followed by its terminator.
     symbol_names: []u8,
+    /// The `expect!` roots the selection runs, in module and source order.
+    /// They run in isolated-effects processes, apart from the entries.
+    isolated_roots: []CliIsolatedTestRoot,
 
     fn deinit(self: *CliTestPlan, allocator: Allocator) void {
         for (self.modules) |*module| module.deinit(allocator);
         allocator.free(self.modules);
         allocator.free(self.entries);
         allocator.free(self.symbol_names);
+        allocator.free(self.isolated_roots);
     }
 };
 
 fn deinitCliTestResultItemPayload(allocator: Allocator, result: CliTestResultItem) void {
     deinitCliTestTranscriptEvents(allocator, result.transcript);
     if (result.failure_detail) |message| allocator.free(message);
+    if (result.diagram) |diagram| diagram.deinit(allocator);
 }
 
 fn deinitCliTestResultItemPayloads(allocator: Allocator, results: []const CliTestResultItem) void {
@@ -13652,31 +13842,76 @@ fn summarizeTestResults(results: []const CliTestResultItem) CliTestRunSummary {
 
 fn collectTestRootRequests(
     allocator: std.mem.Allocator,
+    module: BuildEnv.CompiledModuleInfo,
     artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
+    selection: cli_args.PureSelection,
+    repl: ?cli_args.ReplInput,
 ) Allocator.Error![]check.CheckedArtifact.RootRequest {
     var roots = std.ArrayList(check.CheckedArtifact.RootRequest).empty;
     errdefer roots.deinit(allocator);
+    if (!selection.runsPure()) return try roots.toOwnedSlice(allocator);
 
     for (artifact.root_requests.requests.items()) |root| {
         if (root.kind != .test_expect or root.requires_pairing) continue;
+        if (!replRunsExpect(repl, module, testRootRegion(module.semantic.env, root.source))) continue;
         try roots.append(allocator, root);
     }
 
     return try roots.toOwnedSlice(allocator);
 }
 
+/// Whether the command runs the top-level expect at `region` of `module`.
+/// Every command but `roc repl` runs each one it selects. A `roc repl`
+/// program runs the expect that holds its input and none of the expects of
+/// the root module or of the packages it loads.
+fn replRunsExpect(repl: ?cli_args.ReplInput, module: BuildEnv.CompiledModuleInfo, region: base.Region) bool {
+    const input = repl orelse return true;
+    return std.mem.eql(u8, module.source, input.source) and region.start.offset >= input.input_offset;
+}
+
+/// Whether `selection` runs a top-level expect of this kind.
+fn pureSelectionRunsRootKind(selection: cli_args.PureSelection, kind: check.CheckedArtifact.RootRequestKind) bool {
+    return switch (kind) {
+        .test_expect => selection.runsPure(),
+        .test_expect_effectful => selection.runsEffectful(),
+        .runtime_entrypoint,
+        .provided_export,
+        .platform_required_binding,
+        .hosted_export,
+        .repl_expr,
+        .dev_expr,
+        .compile_time_constant,
+        .compile_time_callable,
+        => false,
+    };
+}
+
+/// One top-level `expect!` that `roc test` runs in an isolated-effects
+/// process (design.md "Isolated Effects").
+const CliIsolatedTestRoot = struct {
+    module: BuildEnv.CompiledModuleInfo,
+    artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
+    /// Index in the complete source module plan.
+    module_index: u32,
+    root: check.CheckedArtifact.RootRequest,
+};
+
 fn buildCliTestPlan(
     ctx: *CliCtx,
     modules: []const BuildEnv.CompiledModuleInfo,
     module_results: *std.ArrayList(CliModuleTestResult),
+    selection: cli_args.PureSelection,
+    repl: ?cli_args.ReplInput,
 ) Allocator.Error!CliTestPlan {
     var planned_modules = std.ArrayList(CliTestPlanModule).empty;
     var entries = std.ArrayList(CliTestPlanEntry).empty;
     var modules_with_tests: u32 = 0;
+    var isolated_roots = std.ArrayList(CliIsolatedTestRoot).empty;
     errdefer {
         for (planned_modules.items) |*module| module.deinit(ctx.gpa);
         planned_modules.deinit(ctx.gpa);
         entries.deinit(ctx.gpa);
+        isolated_roots.deinit(ctx.gpa);
     }
 
     for (modules, 0..) |module, module_index| {
@@ -13690,7 +13925,7 @@ fn buildCliTestPlan(
             .fetched, .compiler_owned => continue,
         }
         const artifact = module.semantic.checked_artifact orelse continue;
-        const test_roots = try collectTestRootRequests(ctx.gpa, artifact);
+        const test_roots = try collectTestRootRequests(ctx.gpa, module, artifact, selection, repl);
         errdefer ctx.gpa.free(test_roots);
 
         // An expect's condition is a `Bool`, so its root is ineligible only
@@ -13699,8 +13934,11 @@ fn buildCliTestPlan(
         // the checker's diagnostic is its only report.
         var checking_results = std.ArrayList(CliTestResultItem).empty;
         defer checking_results.deinit(ctx.gpa);
+        var runs_effectful_root = false;
         for (artifact.compile_time_roots.roots.items()) |root| {
             if (root.kind != .expect or root.request_eligibility != .ineligible) continue;
+            if (!(if (root.effectful_expect) selection.runsEffectful() else selection.runsPure())) continue;
+            if (!replRunsExpect(repl, module, testRootRegion(module.semantic.env, root.source))) continue;
             try checking_results.append(ctx.gpa, .{
                 .result = .compiler_error,
                 .order = @backingInt(root.id),
@@ -13711,7 +13949,20 @@ fn buildCliTestPlan(
         // `roc test` pairs no platform with an app, so an expect that reads a
         // value the platform `requires` has nothing to read and cannot run.
         for (artifact.root_requests.requests.items()) |root| {
-            if (root.kind != .test_expect or !root.requires_pairing) continue;
+            if (!pureSelectionRunsRootKind(selection, root.kind)) continue;
+            if (!replRunsExpect(repl, module, testRootRegion(module.semantic.env, root.source))) continue;
+            if (!root.requires_pairing) {
+                if (root.kind == .test_expect_effectful) {
+                    runs_effectful_root = true;
+                    try isolated_roots.append(ctx.gpa, .{
+                        .module = module,
+                        .artifact = artifact,
+                        .module_index = @intCast(module_index),
+                        .root = root,
+                    });
+                }
+                continue;
+            }
             try checking_results.append(ctx.gpa, .{
                 .result = .compiler_error,
                 .order = root.order,
@@ -13719,7 +13970,7 @@ fn buildCliTestPlan(
                 .failure_detail = try ctx.gpa.dupe(u8, "This expect reads a value the platform requires from its app, and `roc test` runs platform expects without an app."),
             });
         }
-        if (test_roots.len != 0 or checking_results.items.len != 0) modules_with_tests += 1;
+        if (test_roots.len != 0 or checking_results.items.len != 0 or runs_effectful_root) modules_with_tests += 1;
         if (checking_results.items.len != 0) {
             const results = try checking_results.toOwnedSlice(ctx.gpa);
             errdefer ctx.gpa.free(results);
@@ -13777,6 +14028,7 @@ fn buildCliTestPlan(
         .modules = owned_modules,
         .entries = owned_entries,
         .symbol_names = symbol_names,
+        .isolated_roots = try isolated_roots.toOwnedSlice(ctx.gpa),
     };
 }
 
@@ -13799,7 +14051,7 @@ const cli_test_outcome_scope = "test outcomes";
 fn cliTestOutcomeFileKey(artifact: *const check.CheckedArtifact.CheckedModuleArtifact, strategy: base.SpecializationStrategy, opt: cli_args.OptLevel) [32]u8 {
     const inputs = test_outcome_file.Inputs{
         .artifact_key = artifact.key.bytes,
-        .compiler = build_options.compiler_compatibility_id,
+        .compiler = compiler_identity.compiler_compatibility_id,
         .target = @tagName(RocTarget.detectNative()),
         .strategy = @tagName(strategy),
         .opt = @tagName(opt),
@@ -13902,10 +14154,16 @@ fn appendReusedCliTestOutcome(
         .message => |message| try ctx.gpa.dupe(u8, message),
     };
     errdefer if (failure_detail) |message| ctx.gpa.free(message);
+    const result_region = if (outcome.region) |region| base.Region.from_raw_offsets(region.start, region.end) else testRootRegion(env, root.source);
+    const diagram = if (outcome.detail == .message and !outcome.passed)
+        try expectFailureDiagram(ctx.gpa, env, root, result_region, failure_detail.?)
+    else
+        null;
     own.appendAssumeCapacity(.{
         .result = if (outcome.passed) .passed else .failed,
         .order = root.order,
-        .region = if (outcome.region) |region| base.Region.from_raw_offsets(region.start, region.end) else testRootRegion(env, root.source),
+        .region = result_region,
+        .diagram = diagram,
         .detail_origin = switch (outcome.detail) {
             .none => .none,
             .source => .source,
@@ -14287,6 +14545,21 @@ fn buildExpectFailureDetail(
     };
 }
 
+/// The diagram of a top-level expect that failed at `failure_region` with
+/// `message`, when the failure is a diagrammed one (`expect_diagram.plan`).
+fn expectFailureDiagram(
+    allocator: Allocator,
+    env: *const ModuleEnv,
+    root: check.CheckedArtifact.RootRequest,
+    failure_region: base.Region,
+    message: []const u8,
+) Allocator.Error!?expect_diagram.Diagram {
+    return switch (root.source) {
+        .statement => |statement| try expect_diagram.plan(allocator, env, statement, failure_region, message),
+        .def, .expr, .required_binding, .hoisted, .literal, .literal_argument => null,
+    };
+}
+
 const CliTestExecutionMode = enum {
     interpreter,
     dev,
@@ -14429,8 +14702,8 @@ fn lowerCheckedSourceToLir(
     boxy_unit: ?postcheck.Boxy.Lower.ModuleUnit,
 ) eval.CompileTimeFinalization.RuntimeMaterializationError!lir.CheckedPipeline.LoweredProgram {
     const selected_roots: []const check.CheckedArtifact.RootRequest = switch (roots) {
-        .platform_entrypoints => try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root_artifact.root_requests.runtime_requests.items()),
-        .linked_output => try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root_artifact.root_requests.runtime_requests.items()),
+        .platform_entrypoints => try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root_artifact.root_requests.runtimeRequests()),
+        .linked_output => try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root_artifact.root_requests.runtimeRequests()),
         .test_plan => |plan| plan.requests,
     };
     defer switch (roots) {
@@ -14720,10 +14993,12 @@ fn copyCliTestResultItem(
     else
         null;
     errdefer if (failure_detail) |message| allocator.free(message);
+    const diagram = if (result.diagram) |diagram| try diagram.clone(allocator) else null;
 
     var copied = result;
     copied.transcript = transcript;
     copied.failure_detail = failure_detail;
+    copied.diagram = diagram;
     return copied;
 }
 
@@ -14919,10 +15194,22 @@ fn runInterpreterTestRoots(
                         break :blk message;
                     },
                 };
+                const diagram = switch (err) {
+                    error.ExpectErr => try expectFailureDiagram(ctx.gpa, run.env, run.root, failure_region, message),
+                    error.Crash,
+                    error.DivisionByZero,
+                    error.InvalidHostedFunctionSignature,
+                    error.OutOfMemory,
+                    error.RuntimeError,
+                    error.UnsupportedHostedFunction,
+                    => null,
+                };
+                errdefer if (diagram) |owned| owned.deinit(ctx.gpa);
                 try results.append(ctx.gpa, .{
                     .result = .failed,
                     .order = run.root.order,
                     .region = failure_region,
+                    .diagram = diagram,
                     .detail_origin = if (failure_detail == null) .none else .execution,
                     .reusable = switch (err) {
                         error.OutOfMemory => false,
@@ -15172,10 +15459,12 @@ fn cliTestResultItemFromEval(
             // whose Err failed the expect.
             const message = try ctx.gpa.dupe(u8, failure.message);
             errdefer ctx.gpa.free(message);
+            const failure_region = base.Region.from_raw_offsets(failure.region_start, failure.region_end);
             return .{
                 .result = .failed,
                 .order = run.root.order,
-                .region = base.Region.from_raw_offsets(failure.region_start, failure.region_end),
+                .region = failure_region,
+                .diagram = try expectFailureDiagram(ctx.gpa, run.env, run.root, failure_region, message),
                 .detail_origin = .execution,
                 .transcript = transcript,
                 .failure_detail = message,
@@ -15688,7 +15977,7 @@ fn checkCliOutcomeOwnership(operation: CliOutcomeOwnershipTest) (Allocator.Error
     var roots: [2]check.CheckedArtifact.RootRequest = undefined;
     for (&roots, 0..) |*root, index| {
         const start: u32 = @intCast(index * 10);
-        const statement = try env.store.addStatement(.{ .s_expect = .{ .body = body } }, base.Region.from_raw_offsets(start, start + 9));
+        const statement = try env.store.addStatement(.{ .s_expect = .{ .body = body, .kind = .pure } }, base.Region.from_raw_offsets(start, start + 9));
         root.* = .{
             .order = @intCast(index),
             .module_idx = 0,
@@ -17415,6 +17704,7 @@ fn buildWatchChildArgv(ctx: *CliCtx, arg0: []const u8, command: WatchCommand, in
         .test_cmd => |args| {
             try argv.append(ctx.gpa, "test");
             try appendOwnedArg(ctx.gpa, &argv, &owned, "--opt={s}", .{@tagName(args.opt)});
+            if (args.pure != .included) try appendOwnedArg(ctx.gpa, &argv, &owned, "--pure={s}", .{@tagName(args.pure)});
             if (args.main) |main_path| try appendOwnedArg(ctx.gpa, &argv, &owned, "--main={s}", .{main_path});
             if (args.timings) try argv.append(ctx.gpa, "--timings");
             if (args.no_cache) try argv.append(ctx.gpa, "--no-cache");
@@ -17700,7 +17990,18 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     const stdout = ctx.io.stdout();
     const stderr = ctx.io.stderr();
 
-    var reporter = makeReporter(ctx, "roc test", args.timings);
+    // A REPL input shares the terminal with the command, which therefore
+    // draws no progress over it.
+    var reporter = if (args.repl != null)
+        progress.Reporter.init(.{
+            .std_io = ctx.io.std_io,
+            .writer = ctx.io.stderr(),
+            .op_label = "roc repl",
+            .timings_flag = false,
+            .is_tty = false,
+        })
+    else
+        makeReporter(ctx, "roc test", args.timings);
     defer reporter.deinit();
     reporter.start();
     errdefer reporter.fail();
@@ -17721,9 +18022,16 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
         // artifacts: the app/platform entrypoint pairing is not part of what
         // running the root file's `expect`s needs.
         .post_check_publication_mode = .none,
+        .source_dir_override = if (args.repl) |repl| repl.source_dir else null,
+        .dependency_dir_override = if (args.repl) |repl| repl.source_dir else null,
     });
     defer build_env.deinit();
     build_env.defer_post_check = true;
+    if (args.repl) |repl| {
+        const shown = repl.source[repl.shown_offset..];
+        const lines_before: u32 = @intCast(std.mem.countScalar(u8, repl.source[0..repl.shown_offset], '\n'));
+        build_env.setRootReportSourceMapping(repl.shown_name, shown, repl.shown_offset, lines_before);
+    }
 
     // `roc test` runs the file's top-level `expect`s and nothing else, so the
     // file needs no entrypoint: a headerless file that is neither a type module
@@ -17791,8 +18099,21 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
         module_results.deinit(ctx.gpa);
     }
 
-    var test_plan = try buildCliTestPlan(ctx, modules, &module_results);
+    var test_plan = try buildCliTestPlan(ctx, modules, &module_results, args.pure, args.repl);
     defer test_plan.deinit(ctx.gpa);
+
+    // Top-level `expect!`s run after the pure expects, each in a process
+    // linked with the platform's isolated-effects host. A platform that
+    // cannot run them is reported before anything runs.
+    const collected_isolated_roots: []const CliIsolatedTestRoot = test_plan.isolated_roots;
+    const isolated_link: ?IsolatedTestLink = if (collected_isolated_roots.len != 0)
+        requireIsolatedTestLink(ctx, &build_env, args.repl != null) catch |err| {
+            reporter.fail();
+            return err;
+        }
+    else
+        null;
+    const isolated_roots: []const CliIsolatedTestRoot = if (isolated_link != null) collected_isolated_roots else &.{};
 
     const specialization_strategy = currentRuntimeSpecializationStrategy(args.specialization_strategy, args.opt);
 
@@ -17828,6 +18149,18 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
             });
         }
     }
+    // Specialization prepares one program for every root the command runs,
+    // so its `expect!` roots are declared with the pure ones. A `.boxy`
+    // command lowers them on their own (`lowerCliIsolatedTestRoots`).
+    const isolated_in_shared_program = isolated_roots.len != 0 and specialization_strategy == .lss;
+    const pure_request_count = runtime_requests.items.len;
+    if (isolated_in_shared_program) {
+        for (isolated_roots, 0..) |isolated_root, isolated_index| {
+            try runtime_requests.append(ctx.gpa, isolated_root.root);
+            try runtime_sources.append(ctx.gpa, isolated_root.artifact.key.digest());
+            try runtime_metadata.append(ctx.gpa, isolatedTestPlanMetadata(isolated_root, isolated_index, runtime_metadata.items.len));
+        }
+    }
     const runtime_roots: lir.CheckedPipeline.RootRequestSet = .{
         .requests = runtime_requests.items,
         .source_modules = runtime_sources.items,
@@ -17844,8 +18177,8 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
         .requests = discovery_requests.items,
         .source_modules = discovery_sources.items,
     };
-    if (test_plan.modules.len != 0) {
-        runtime_config.root_module = test_plan.modules[0].artifact;
+    if (test_plan.modules.len != 0 or isolated_roots.len != 0) {
+        runtime_config.root_module = if (test_plan.modules.len != 0) test_plan.modules[0].artifact else isolated_roots[0].artifact;
         // Even an all-hit plan explicitly supplies empty execution demand.
         // A file with no test plan instead retains ordinary checking, which
         // also handles modules that have no executable ownership anchor.
@@ -17858,8 +18191,40 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     const command_diagnostics = try build_env.drainReports();
     defer build_env.freeDrainedReports(command_diagnostics);
     var diag = BuildEnv.RenderDiagnosticsResult{ .errors = 0, .warnings = 0 };
+    var effectful_expect_errors: usize = 0;
     for (command_diagnostics) |module| for (module.reports) |*report| {
         if (report.severity.isError()) diag.errors += 1 else diag.warnings += 1;
+        if (report.severity.isError() and report.expect_performs_effects) effectful_expect_errors += 1;
+    };
+    if (args.repl) |repl| {
+        // The input is sound everywhere but in where it runs, so the session
+        // runs it in an `expect!` instead and there is nothing to report.
+        if (repl.kind == .pure and diag.errors != 0 and diag.errors == effectful_expect_errors) {
+            repl.performs_effects.* = true;
+            reporter.fail();
+            return error.CompilationFailed;
+        }
+    }
+    for (command_diagnostics) |module| for (module.reports) |*report| {
+        // The REPL shows an input's warnings no more than it shows a pure
+        // input's.
+        if (args.repl != null and !report.severity.isError()) continue;
+        if (args.repl) |repl| {
+            // The session wrote the `expect!` that holds the input; the user
+            // wrote only the input inside it. An `expect!` before the input
+            // is the root module's own.
+            if (report.lacks_isolated_effects_host) |lack| {
+                // The program's own module is reported under the name the
+                // session gave it.
+                if (std.mem.eql(u8, module.abs_path, repl.shown_name) and lack.expect_offset >= repl.input_offset) {
+                    try ctx.addProblem(.{ .repl_effects_unsupported = .{
+                        .platform_path = try ctx.arena.dupe(u8, lack.platform_path),
+                        .target = null,
+                    } });
+                    continue;
+                }
+            }
+        }
         reporting.renderReportToTerminal(report, stderr, reporting.ColorUtils.getPaletteForConfig(ctx.reportConfig(.stderr)), ctx.reportConfig(.stderr)) catch {};
     };
     reporter.recordCounters("Test outcome admission", &.{
@@ -17885,9 +18250,9 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
         false;
     var unit_test_program: if (unit_image_tests_supported) ?UnitImageTestProgram else ?void = null;
     defer if (comptime unit_image_tests_supported) if (unit_test_program) |*program| program.deinit();
-    if (runtime_requests.items.len != 0 and unit_image_tests) {
+    if (pure_request_count != 0 and unit_image_tests) {
         if (comptime unit_image_tests_supported) unit_test_program = try prepareUnitImageTests(ctx, &build_env, &reporter, &test_plan);
-    } else if (runtime_requests.items.len != 0) {
+    } else if (runtime_requests.items.len != 0 and !unit_image_tests) {
         shared_test_program = try build_env.runtimeProgramSession().?.takeRuntime(ctx.gpa, runtime_roots, runtime_config.target);
         const session_modules = build_env.runtimeProgramSession().?.modules;
         const test_static_data = compile.static_data_exports.buildStaticData(
@@ -17974,6 +18339,9 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     // expensive subsets without pretending their durations are extra work.
     reporter.begin("Compile + Run Tests (wall)");
     const unit_program: if (unit_image_tests_supported) ?*UnitImageTestProgram else ?*void = if (unit_test_program) |*program| program else null;
+    // The shared program also holds the `expect!` roots under `.lss`, so it
+    // can exist when no pure root needs running.
+    const pure_program: ?*lir.CheckedPipeline.LoweredProgram = if (pure_request_count == 0) null else if (shared_test_program) |*program| program else null;
     if (unit_program) |program| {
         if (comptime unit_image_tests_supported) try runUnitImageTestPlan(
             ctx,
@@ -17987,7 +18355,7 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
             &source_modules,
             outcome_store,
         );
-    } else if (shared_test_program) |*program| switch (test_mode) {
+    } else if (pure_program) |program| switch (test_mode) {
         .llvm_size, .llvm_speed, .dev => try runCompiledTestPlan(
             ctx,
             program,
@@ -18023,8 +18391,8 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
             }
         },
     } else {
-        // Every planned root's outcome is reused: nothing was lowered, and
-        // each module's results are its outcome file's.
+        // Every planned pure root's outcome is reused: nothing was lowered
+        // for them, and each module's results are its outcome file's.
         if (live_output) |*live| try publishReusedCliTestOutcomesLive(ctx, live, &test_plan, &source_modules);
         for (test_plan.modules) |*planned| {
             const results = try completePlannedModuleResults(ctx, outcome_store, planned, &.{}, &source_modules);
@@ -18036,6 +18404,21 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
             total.modules_with_tests += summary.modules_with_tests;
         }
     }
+    if (isolated_link) |link| runCliIsolatedTests(
+        ctx,
+        &build_env,
+        args,
+        link,
+        isolated_roots,
+        if (isolated_in_shared_program) &shared_test_program.? else null,
+        runtime_config.target,
+        &module_results,
+        &total,
+        &source_modules,
+    ) catch |err| {
+        reporter.fail();
+        return err;
+    };
     try coalesceInlineExpectResults(ctx.gpa, module_results.items, &total);
     total.modules_with_tests = test_plan.modules_with_tests;
     total.diagnostic_errors = diag.errors;
@@ -18043,6 +18426,13 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     recordPostCheckLowering(&reporter, &spec_timing, specialization_strategy);
     if (test_mode == .dev) recordDevTestExecution(&reporter, &dev_timing);
     reporter.finish();
+
+    if (args.repl) |repl| {
+        try renderReplResults(stdout, stderr, module_results.items, repl);
+        if (diag.errors > 0) return error.CompilationFailed;
+        if (!total.allPassed()) return error.TestsFailed;
+        return;
+    }
 
     // Calculate elapsed time
     const end_time = std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds;
@@ -18093,6 +18483,416 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     return error.TestsFailed;
 }
 
+/// Report what a `roc repl` input did besides what it wrote itself to the
+/// terminal it shares with the REPL: its `dbg` values, then its own value,
+/// or why it stopped when it did not run to its end.
+///
+/// The expect that holds an expression input reports the expression's value
+/// as its last `dbg` (`ReplSession.expressionExpect`), so the last `dbg` of a
+/// root that ran to its end is the value and the ones before it are the
+/// input's own. An effectful input whose value is the empty record ran for
+/// its effects, and its value is not shown.
+fn renderReplResults(
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+    module_results: []const CliModuleTestResult,
+    repl: cli_args.ReplInput,
+) ReportRenderError!void {
+    for (module_results) |module_result| {
+        for (module_result.results) |result| {
+            var events = result.transcript;
+            var value: ?[]const u8 = null;
+            if (result.result == .passed and !result.inline_expect and events.len != 0 and events[events.len - 1].kind == .dbg) {
+                value = events[events.len - 1].payload;
+                events = events[0 .. events.len - 1];
+            }
+            try renderCliTestTranscriptEvents(stderr, stderr, events);
+            if (value) |text| {
+                if (!(repl.kind == .effectful and std.mem.eql(u8, text, "{}"))) try stdout.print("{s}\n", .{text});
+            }
+            if (result.result == .passed) continue;
+            if (result.failure_detail) |detail| {
+                try stderr.writeAll(detail);
+                if (detail.len != 0 and detail[detail.len - 1] != '\n') try stderr.writeByte('\n');
+            } else {
+                // An `expect` statement the input ran, whose condition was
+                // false. The expect that holds the input itself ends in
+                // `Bool.True`.
+                const source = if (result.source_env) |env| env.getSourceAll() else repl.source;
+                try stderr.print("This expect failed:\n\n{s}\n", .{source[result.region.start.offset..result.region.end.offset]});
+            }
+        }
+    }
+}
+
+/// The test-plan slot of one `expect!` root: its index among the command's
+/// `expect!` roots is both its result slot and its entrypoint ordinal.
+fn isolatedTestPlanMetadata(root: CliIsolatedTestRoot, isolated_index: usize, request_index: usize) postcheck.Common.RootTestPlanMetadata {
+    return .{
+        .request_index = @intCast(request_index),
+        .root_order = root.root.order,
+        .result_index = @intCast(isolated_index),
+        .module_index = root.module_index,
+        .root_index = @intCast(isolated_index),
+    };
+}
+
+/// What `roc test` links this machine's isolated-effects processes from.
+const IsolatedTestLink = union(enum) {
+    /// The selected platform's isolated-effects link.
+    platform: RunPlatformLink,
+    /// The compiler's default platform, for a root no platform was selected
+    /// for. Its inputs are staged where the link runs.
+    default_platform,
+};
+
+/// The isolated-effects link `roc test` runs this machine's `expect!`s
+/// with. Null when the platform declares none for any target, which checking
+/// reports at each `expect!`. Otherwise a missing link is reported here.
+fn requireIsolatedTestLink(ctx: *CliCtx, build_env: *BuildEnv, repl: bool) CliMainError!?IsolatedTestLink {
+    const root_file = build_env.getPlatformRootFile() orelse return .default_platform;
+    const config = build_env.getPlatformTargetsConfig() orelse return null;
+    if (!config.supportsIsolatedEffects()) return null;
+    const spec = target_selection.selectIsolatedTarget(config, roc_target.host_cpu.level()) orelse {
+        const target = @tagName(roc_target.host_cpu.nativeTarget());
+        return ctx.fail(if (repl)
+            .{ .repl_effects_unsupported = .{ .platform_path = root_file, .target = target } }
+        else
+            .{ .isolated_effects_unsupported = .{ .platform_path = root_file, .target = target } });
+    };
+    build_env.validateIsolatedTargetFiles(spec) catch |err| {
+        _ = try build_env.renderDiagnostics(ctx.io.stderr(), ctx.reportConfig(.stderr));
+        return err;
+    };
+    return .{ .platform = try RunPlatformLink.init(ctx.arena, .{ .root_file = root_file, .config = config }, spec, build_env.getPlatformBundleHash()) };
+}
+
+/// Stage the default platform under `temp_dir_path` and return the link of
+/// the target this machine runs. The default platform's host is the
+/// compiler's own startup object, so the isolated-effects link differs from
+/// the ordinary one only in what the compiler generates for `app`.
+fn stageDefaultIsolatedLink(ctx: *CliCtx, temp_dir_path: []const u8) CliMainError!RunPlatformLink {
+    const source = try ctx.arena.dupe(u8, echo_platform.platform_main_source);
+    var env = try base.CommonEnv.init(ctx.gpa, source);
+    defer env.deinit(ctx.gpa);
+    const ast = try parse.file(ctx.gpa, &env);
+    defer ast.deinit();
+    var diagnostic: roc_target.TargetsConfigDiagnostic = undefined;
+    const config = (roc_target.TargetsConfig.fromAST(ctx.arena, ast, &diagnostic) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidTargetConfig => base.invariant("roc test invariant violated: the default platform's targets section is invalid", .{}),
+    }) orelse base.invariant("roc test invariant violated: the default platform has no targets section", .{});
+    const spec = target_selection.selectHostRunnableTarget(config, roc_target.host_cpu.level()) orelse
+        return ctx.fail(.{ .isolated_effects_unsupported = .{
+            .platform_path = "the default platform",
+            .target = @tagName(roc_target.host_cpu.nativeTarget()),
+        } });
+
+    const platform_dir = try std.fs.path.join(ctx.arena, &.{ temp_dir_path, default_app.platform_dir_name });
+    std.Io.Dir.cwd().createDirPath(ctx.io.std_io, platform_dir) catch |err| {
+        return ctx.fail(.{ .directory_create_failed = .{ .path = platform_dir, .err = err } });
+    };
+    try writeDefaultWindowsRuntime(ctx, platform_dir, spec.target);
+    return RunPlatformLink.init(
+        ctx.arena,
+        .{ .root_file = try std.fs.path.join(ctx.arena, &.{ platform_dir, "main.roc" }), .config = config },
+        spec,
+        null,
+    );
+}
+
+/// Lower a `.boxy` command's `expect!` roots as a program of their own.
+fn lowerCliIsolatedTestRoots(
+    ctx: *CliCtx,
+    build_env: *BuildEnv,
+    roots: []const CliIsolatedTestRoot,
+    target_config: lir.CheckedPipeline.TargetConfig,
+) CliMainError!lir.CheckedPipeline.LoweredProgram {
+    const session = build_env.runtimeProgramSession() orelse
+        base.invariant("roc test invariant violated: expect! roots have no program session", .{});
+    const requests = try ctx.gpa.alloc(check.CheckedArtifact.RootRequest, roots.len);
+    defer ctx.gpa.free(requests);
+    const sources = try ctx.gpa.alloc(check.CheckedArtifact.ModuleId, roots.len);
+    defer ctx.gpa.free(sources);
+    const metadata = try ctx.gpa.alloc(postcheck.Common.RootTestPlanMetadata, roots.len);
+    defer ctx.gpa.free(metadata);
+    for (roots, requests, sources, metadata, 0..) |root, *request, *source, *slot, index| {
+        request.* = root.root;
+        source.* = root.artifact.key.digest();
+        slot.* = isolatedTestPlanMetadata(root, index, index);
+    }
+
+    var program = try eval.CompileTimeFinalization.lowerBoxyRuntime(ctx.gpa, session.modules, .{
+        .requests = requests,
+        .source_modules = sources,
+        .test_plan_metadata = metadata,
+    }, target_config);
+    errdefer program.deinit();
+    const static_data = compile.static_data_exports.buildStaticData(
+        ctx.gpa,
+        .{ .root = session.modules.root, .imports = session.modules.imports },
+        &program,
+        roc_target.RocTarget.detectNative(),
+        .{ .include_provided_exports = false },
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnsupportedTarget => return error.UnsupportedPlatform,
+    };
+    if (program.frozen_static_data) |*previous| previous.deinit();
+    program.frozen_static_data = .{ .allocator = ctx.gpa, .exports = static_data };
+    return program;
+}
+
+/// Run every `expect!` root in an isolated-effects process of its own and
+/// append each module's results (design.md "Isolated Effects").
+///
+/// `shared` is the command's lowered program when it already holds the
+/// roots; otherwise they are lowered here.
+fn runCliIsolatedTests(
+    ctx: *CliCtx,
+    build_env: *BuildEnv,
+    args: cli_args.TestArgs,
+    test_link: IsolatedTestLink,
+    roots: []const CliIsolatedTestRoot,
+    shared: ?*lir.CheckedPipeline.LoweredProgram,
+    target_config: lir.CheckedPipeline.TargetConfig,
+    module_results: *std.ArrayList(CliModuleTestResult),
+    total: *CliTestRunSummary,
+    source_modules: *const CliTestSourceModuleMap,
+) CliMainError!void {
+    const temp_dir_path = createUniqueTempDir(ctx) catch |err| {
+        return ctx.fail(.{ .temp_dir_failed = .{ .err = err } });
+    };
+    defer releaseScratchDir(ctx, temp_dir_path);
+    const default_platform = test_link == .default_platform;
+    const link: RunPlatformLink = switch (test_link) {
+        .platform => |platform_link| platform_link,
+        .default_platform => try stageDefaultIsolatedLink(ctx, temp_dir_path),
+    };
+
+    var owned_program: ?lir.CheckedPipeline.LoweredProgram = null;
+    defer if (owned_program) |*program| program.deinit();
+    const program: *lir.CheckedPipeline.LoweredProgram = shared orelse lowered: {
+        owned_program = try lowerCliIsolatedTestRoots(ctx, build_env, roots, target_config);
+        break :lowered &owned_program.?;
+    };
+
+    // Each root's entrypoint ordinal is its index among the roots.
+    const root_procs = try ctx.gpa.alloc(lir.LirProcSpecId, roots.len);
+    defer ctx.gpa.free(root_procs);
+    var found_roots: usize = 0;
+    for (program.lir_result.root_procs.items, program.lir_result.root_metadata.items) |root_proc, metadata| {
+        if (metadata.kind != .test_expect_effectful) continue;
+        const slot = metadata.test_plan orelse
+            base.invariant("roc test invariant violated: a lowered expect! root has no test-plan slot", .{});
+        root_procs[slot.result_index] = root_proc;
+        found_roots += 1;
+    }
+    if (found_roots != roots.len) base.invariant("roc test invariant violated: {d} expect! roots lowered to {d} root procedures", .{ roots.len, found_roots });
+
+    const worker_count: u32 = @intCast(@min(args.max_threads orelse base.cpu_count.workerCount(), roots.len));
+
+    // Publish the image and the control block its processes record into.
+    const page_size = try SharedMemoryAllocator.getSystemPageSize();
+    var shm = try createExecutableSharedMemory(ctx.io.std_io, page_size);
+    var shm_owned = true;
+    errdefer if (shm_owned) shm.deinit(ctx.gpa);
+    _ = try writeDevRunImageToSharedMemory(
+        ctx,
+        &shm,
+        link.target,
+        .{ .isolated = root_procs },
+        program,
+        if (program.frozen_static_data) |frozen| frozen.exports else &.{},
+        null,
+    );
+    const image_offset = @sizeOf(SharedMemoryAllocator.Header);
+    const image_header: *const backend.RunImage.Header = @ptrCast(@alignCast(shm.base_ptr + image_offset));
+    // Every `expect` statement the image can run has a counter in each slot.
+    const slot_layout: ipc.isolated.Layout = .{
+        .event_capacity = ipc.isolated.default_event_capacity,
+        .expect_site_count = @intCast(program.lir_result.expect_sites.items.len),
+    };
+    const control_region = try shm.allocator().alignedAlloc(
+        u8,
+        .of(ipc.isolated.Control),
+        ipc.isolated.regionSize(worker_count, slot_layout),
+    );
+    @memset(control_region, 0);
+    const control: *ipc.isolated.Control = @ptrCast(control_region.ptr);
+    control.* = .{
+        .slot_count = worker_count,
+        .event_capacity = slot_layout.event_capacity,
+        .expect_site_count = slot_layout.expect_site_count,
+        .image_offset = image_offset,
+        .image_end = image_header.image_size,
+    };
+    shm.updateHeader();
+    const shm_handle: SharedMemoryHandle = .{
+        .fd = shm.handle,
+        .ptr = shm.base_ptr,
+        .size = shm.getUsedSize(),
+        .mapped_size = shm.total_size,
+        .page_size = shm.page_size,
+    };
+    shm_owned = false;
+    defer closeSharedMemoryHandle(shm_handle);
+
+    // Link the isolated-effects host with the machine-code shim, or take
+    // the executable an earlier command filed.
+    const exe_path = try std.fs.path.join(ctx.arena, &.{ temp_dir_path, if (is_windows) "roc-isolated-effects.exe" else "roc-isolated-effects" });
+    const referenced_hosted_symbols = try hostedSymbolsFromLir(ctx.arena, &program.lir_result.store);
+    // A platform's shim lists every hosted function its header declares, so
+    // the executable serves every program of that platform. The default
+    // platform has no header to read them from, and lists the ones called.
+    const hosted_symbols: ?[]const []const u8 = if (default_platform)
+        null
+    else if (build_env.getPlatformLinkSymbols()) |symbols|
+        symbols.hosted
+    else
+        base.invariant("roc test invariant violated: the isolated-effects platform has no link symbols", .{});
+    var run_package_objects: RunPackageObjects = .{};
+    const boxy_runtime = program.lir_result.store.runtime_contract == .boxy;
+    if (boxy_runtime) {
+        const object = EmbeddedTargetObjects.forTarget(link.target).boxy_runtime orelse return error.UnsupportedTarget;
+        run_package_objects = try run_package_objects.withBoxyRuntime(ctx.arena, object);
+    }
+    var identity_hasher = base.Sha256.init(.{});
+    updateHashBytes(&identity_hasher, "roc-isolated-effects-host-v1");
+    updateHashBool(&identity_hasher, default_platform);
+    const identity_symbols = hosted_symbols orelse referenced_hosted_symbols;
+    updateHashU32(&identity_hasher, @intCast(identity_symbols.len));
+    for (identity_symbols) |symbol| updateHashBytes(&identity_hasher, symbol);
+    updateHashBool(&identity_hasher, boxy_runtime);
+    if (boxy_runtime) {
+        if (EmbeddedTargetObjects.forTarget(link.target).boxy_runtime_digest) |digest| identity_hasher.update(&digest);
+    }
+    if (default_platform) {
+        const embedded = EmbeddedTargetObjects.forTarget(link.target);
+        if (embedded.default_platform_link_digest) |digest| identity_hasher.update(&digest);
+        if (embedded.default_compiler_rt_link_digest) |digest| identity_hasher.update(&digest);
+    }
+    var shim_host = try RunShimHost.init(ctx, .machine_code, link, if (args.no_cache) null else build_env.cache_manager, temp_dir_path, exe_path, &.{}, identity_hasher.finalResult());
+    shim_host.default_platform = default_platform;
+    if (!shim_host.restore(ctx)) {
+        try shim_host.link(ctx, &.{}, hosted_symbols, .{ .isolated = program }, referenced_hosted_symbols, run_package_objects);
+        shim_host.publish();
+    }
+
+    try makeSharedMemoryHandleInheritable(ctx, shm_handle);
+    var session = isolated_run.Session.prepare(ctx.gpa, ctx.io.std_io, .{
+        .handle = if (is_windows) @intFromPtr(shm_handle.fd) else @intCast(shm_handle.fd),
+        .base = @ptrCast(shm_handle.ptr),
+        .size = shm_handle.size,
+        .page_size = shm_handle.page_size,
+        .control_offset = @intFromPtr(control) - @intFromPtr(shm_handle.ptr),
+    }, exe_path, temp_dir_path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |prepare_err| return ctx.fail(.{ .file_write_failed = .{ .path = temp_dir_path, .err = prepare_err } }),
+    };
+    defer session.deinit();
+
+    const ordinals = try ctx.gpa.alloc(u32, roots.len);
+    defer ctx.gpa.free(ordinals);
+    for (ordinals, 0..) |*ordinal, index| ordinal.* = @intCast(index);
+    const outcomes = try ctx.gpa.alloc(isolated_run.Outcome, roots.len);
+    defer ctx.gpa.free(outcomes);
+    // A REPL input is interactive: its process shares the terminal.
+    try session.run(ordinals, outcomes, if (args.repl != null) .inherited else .captured);
+    defer for (outcomes) |*outcome| outcome.deinit(ctx.gpa);
+
+    // The roots are in module order, so each module's results are a run.
+    var module_start: usize = 0;
+    while (module_start < roots.len) {
+        const module = roots[module_start].module;
+        var module_end = module_start;
+        while (module_end < roots.len and roots[module_end].module_index == roots[module_start].module_index) module_end += 1;
+
+        var results = std.ArrayList(CliTestResultItem).empty;
+        errdefer {
+            deinitCliTestResultItemPayloads(ctx.gpa, results.items);
+            results.deinit(ctx.gpa);
+        }
+        for (roots[module_start..module_end], outcomes[module_start..module_end]) |root, outcome| {
+            var item = try cliTestResultItemFromIsolatedOutcome(ctx, root, outcome);
+            errdefer deinitCliTestResultItemPayload(ctx.gpa, item);
+            item.reusable = false;
+            addCliTestResultToSummary(total, item.result);
+            try results.append(ctx.gpa, item);
+
+            // The `expect` statements the root's process ran.
+            if (outcome.expect_counts.len == 0) continue;
+            const counts = try ctx.gpa.alloc(eval.Inspected.ExpectCounts, outcome.expect_counts.len);
+            defer ctx.gpa.free(counts);
+            for (counts, outcome.expect_counts) |*count, observed| count.* = .{ .passed = observed.passed(), .failed = observed.failed() };
+            const inline_start = results.items.len;
+            try appendInlineExpectResults(ctx, &program.lir_result.store, program.lir_result.expect_sites.items, counts, &results, total, source_modules);
+            for (results.items[inline_start..]) |*inline_item| {
+                inline_item.owner_order = root.root.order;
+                inline_item.reusable = false;
+            }
+        }
+        const owned_results = try results.toOwnedSlice(ctx.gpa);
+        errdefer deinitCliTestResultItems(ctx.gpa, owned_results);
+        try module_results.append(ctx.gpa, .{
+            .env = &module.semantic.env.common,
+            .path = module.path,
+            .results = owned_results,
+        });
+        module_start = module_end;
+    }
+}
+
+/// The report item of one `expect!` root from what its process observed.
+/// A root that did not pass also shows what its process wrote to standard
+/// output and error.
+fn cliTestResultItemFromIsolatedOutcome(
+    ctx: *CliCtx,
+    root: CliIsolatedTestRoot,
+    outcome: isolated_run.Outcome,
+) Allocator.Error!CliTestResultItem {
+    const events = try ctx.gpa.alloc(eval.Inspected.BoolRootEvent, outcome.events.len);
+    defer ctx.gpa.free(events);
+    for (outcome.events, events) |event, *copy| copy.* = switch (event.kind) {
+        .dbg => .{ .dbg = event.payload },
+        .expect_failed => .{ .expect_failed = event.payload },
+    };
+    var item = try cliTestResultItemFromEval(ctx, .{
+        .root = root.root,
+        .env = root.module.semantic.env,
+        .region = testRootRegion(root.module.semantic.env, root.root.source),
+    }, .{
+        .outcome = switch (outcome.verdict) {
+            .returned => |passed| .{ .passed = passed },
+            .crashed => |message| .{ .crashed = message },
+            .expect_err => |failure| .{ .expect_err = .{
+                .message = failure.message,
+                .region_start = failure.region_start,
+                .region_end = failure.region_end,
+            } },
+            .checked_error => .checked_error,
+        },
+        .events = events,
+    });
+    errdefer deinitCliTestResultItemPayload(ctx.gpa, item);
+    // A passing expect reports nothing, and an expect that reached a
+    // compilation error is reported by that error alone.
+    if (outcome.verdict == .checked_error or item.result == .passed) return item;
+
+    if (outcome.events_truncated) {
+        item.transcript = try appendCliTestTranscriptEvent(ctx.gpa, item.transcript, .stderr, .host_output, "(some `dbg` and `expect` output was dropped because there was too much of it)\n");
+    }
+    // What a failing expect's process wrote is part of its report, so both
+    // of its streams go where the report goes.
+    if (outcome.stdout.len != 0) {
+        item.transcript = try appendCliTestTranscriptEvent(ctx.gpa, item.transcript, .stderr, .host_output, outcome.stdout);
+    }
+    if (outcome.stderr.len != 0) {
+        item.transcript = try appendCliTestTranscriptEvent(ctx.gpa, item.transcript, .stderr, .host_output, outcome.stderr);
+    }
+    return item;
+}
+
 fn testReportingConfig(ctx: *CliCtx) reporting.ReportingConfig {
     return ctx.reportConfig(.stderr);
 }
@@ -18121,6 +18921,10 @@ fn renderCliTestTranscriptEvent(
         .expect_failed => try writer.print("Expect failed: {s}\n", .{event.payload}),
         .crashed => {},
         .crash_diagnostic => try writer.print("Roc application crashed with this message:\n\n\t{s}\n\n", .{event.payload}),
+        .host_output => {
+            try writer.writeAll(event.payload);
+            if (event.payload.len != 0 and event.payload[event.payload.len - 1] != '\n') try writer.writeByte('\n');
+        },
     }
 }
 
@@ -18153,6 +18957,7 @@ fn renderCliTestTranscriptEventRecords(
             1 => .expect_failed,
             2 => .crashed,
             3 => .crash_diagnostic,
+            4 => .host_output,
             else => return error.WriteFailed,
         };
         const stream_raw = readU8(bytes, &offset) orelse return error.WriteFailed;
@@ -18812,7 +19617,7 @@ fn renderCliTestResultEntry(
             try stdout_body.print("{s}PASS{s}: {f}:{}\n", .{ green, reset, base.bidi.Display{ .bytes = display_path }, region_info.start_line_idx + 1 });
         },
         .failed => {
-            const region_info = source_env.calcRegionInfo(entry.result.region);
+            const region_info = source_env.calcRegionInfo(if (entry.result.diagram) |diagram| diagram.statement else entry.result.region);
             try printTestProblem(
                 allocator,
                 stderr_body,
@@ -18825,6 +19630,7 @@ fn renderCliTestResultEntry(
                 entry.result.failure_detail_visibility,
                 verbose,
                 report_config,
+                entry.result.diagram,
             );
         },
         .compiler_error => {
@@ -18844,6 +19650,7 @@ fn renderCliTestResultEntry(
                 entry.result.failure_detail_visibility,
                 verbose,
                 report_config,
+                null,
             );
         },
     }
@@ -18933,6 +19740,7 @@ fn printTestProblem(
     failure_detail_visibility: CliTestFailureDetailVisibility,
     verbose: bool,
     report_config: reporting.ReportingConfig,
+    diagram: ?expect_diagram.Diagram,
 ) ReportRenderError!void {
     const src = env.getSourceAll();
 
@@ -18965,15 +19773,28 @@ fn printTestProblem(
     var report = try reporting.Report.init(allocator, label, headline, severity, .build);
     defer report.deinit();
 
-    try report.addSourceContext(region_info, path, src, env.getLineStartsAll());
+    if (diagram) |known| {
+        // The diagram shows the expect's source itself, so the report's
+        // location is all the excerpt would add.
+        try report.setFilePosition(path, .{ .line = region_info.start_line_idx + 1, .column = region_info.start_col_idx + 1 });
+        try report.document.startAnnotation(.code_block);
+        try expect_diagram.render(allocator, &report.document, src, known, report_config.getMaxLineWidth());
+        try report.document.endAnnotation();
+        if (known.detail) |detail| {
+            try report.document.addLineBreak();
+            try report.addErrorMessage(detail);
+        }
+    } else {
+        try report.addSourceContext(region_info, path, src, env.getLineStartsAll());
 
-    const should_print_detail = switch (failure_detail_visibility) {
-        .always => true,
-        .verbose_only => verbose,
-    };
-    if (should_print_detail) {
-        if (failure_detail) |msg| {
-            if (severity.isError()) try report.addErrorMessage(msg) else try report.addWarningMessage(msg);
+        const should_print_detail = switch (failure_detail_visibility) {
+            .always => true,
+            .verbose_only => verbose,
+        };
+        if (should_print_detail) {
+            if (failure_detail) |msg| {
+                if (severity.isError()) try report.addErrorMessage(msg) else try report.addWarningMessage(msg);
+            }
         }
     }
 
@@ -19035,6 +19856,46 @@ fn rocRepl(ctx: *CliCtx, repl_args: cli_args.ReplArgs) CliMainError!void {
         .boxy,
     );
     defer session.deinit();
+
+    var program_runner: ReplProgramRunner = .{ .ctx = ctx, .mode = mode, .opt = repl_args.opt, .source_dir = "." };
+    session.program_runner = .{ .context = &program_runner, .run = ReplProgramRunner.run };
+
+    // The session's root module: the file named on the command line, or
+    // `main.roc` when the working directory has one, or none.
+    const root_path: ?[]const u8 = repl_args.path orelse default: {
+        std.Io.Dir.cwd().access(ctx.io.std_io, cli_args.default_roc_file, .{}) catch break :default null;
+        break :default cli_args.default_roc_file;
+    };
+    if (root_path) |path| {
+        const source = std.Io.Dir.cwd().readFileAlloc(ctx.io.std_io, path, ctx.arena, .unlimited) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.FileNotFound => return ctx.fail(.{ .file_not_found = .{ .path = path } }),
+            else => return ctx.fail(.{ .file_read_failed = .{ .path = path, .err = err } }),
+        };
+        const source_dir = std.fs.path.dirname(path) orelse ".";
+        program_runner.source_dir = source_dir;
+        session.module_root = source_dir;
+        var root_reader: ReplRootReader = .{ .ctx = ctx, .source_dir = source_dir };
+        const root = try repl_root.load(ctx.gpa, source, std.fs.path.basename(path), .{ .context = &root_reader, .read = ReplRootReader.read });
+        switch (root) {
+            .rejected => |why| {
+                defer ctx.gpa.free(why);
+                try ctx.io.stderr().print("{s} {s}\n", .{ path, why });
+                return error.CliError;
+            },
+            .program => |program| {
+                // The session owns the text from here.
+                session.root_program = program;
+                // The root module's own problems are reported once, here,
+                // not with every input.
+                if (!try session.rootProgramChecks(report_config, path)) return error.CliError;
+            },
+            .inputs => |inputs| {
+                defer ctx.gpa.free(inputs);
+                if (!try loadReplRootInputs(ctx, &session, inputs, report_config)) return error.CliError;
+            },
+        }
+    }
 
     if (mode == .interactive) {
         try stdout.writeAll(if (use_color) REPL_WELCOME_COLOR else REPL_WELCOME_PLAIN);
@@ -19111,6 +19972,154 @@ fn rocRepl(ctx: *CliCtx, repl_args: cli_args.ReplArgs) CliMainError!void {
     if (mode == .batch and had_diagnostics) {
         return error.CliError;
     }
+}
+
+/// Reads the files a root module's header names, for `repl_root.load`.
+const ReplRootReader = struct {
+    ctx: *CliCtx,
+    source_dir: []const u8,
+
+    fn read(context: *anyopaque, gpa: Allocator, relative_path: []const u8) Allocator.Error!?[]u8 {
+        const self: *ReplRootReader = @ptrCast(@alignCast(context));
+        const path = try std.fs.path.join(gpa, &.{ self.source_dir, relative_path });
+        defer gpa.free(path);
+        return std.Io.Dir.cwd().readFileAlloc(self.ctx.io.std_io, path, gpa, .unlimited) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+    }
+};
+
+/// Checks and runs the programs of a `roc repl` session through the
+/// `roc test` pipeline (design.md "`roc repl` Sessions"): a pure input in the
+/// compiler's own process, an effectful one in an isolated-effects process
+/// that shares the REPL's terminal.
+const ReplProgramRunner = struct {
+    ctx: *CliCtx,
+    mode: ReplMode,
+    /// What runs the inputs that perform no effects.
+    opt: cli_args.OptLevel,
+    /// The directory the session's programs resolve sibling imports and
+    /// relative package paths from.
+    source_dir: []const u8,
+
+    fn run(context: *anyopaque, program: ReplSession.ProgramRunner.Program) ReplSession.ReplStepError!ReplSession.ProgramRunner.Outcome {
+        const self: *ReplProgramRunner = @ptrCast(@alignCast(context));
+        const ctx = self.ctx;
+        // Everything one program's run allocates for the command is released
+        // with it, so a long session does not grow with every input.
+        var input_arena = std.heap.ArenaAllocator.init(ctx.gpa);
+        defer input_arena.deinit();
+        const session_arena = ctx.arena;
+        ctx.arena = input_arena.allocator();
+        defer ctx.arena = session_arena;
+
+        var performs_effects = false;
+        self.runProgram(program, &performs_effects) catch |err| {
+            if (performs_effects) return .performs_effects;
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // Both were reported where they were found.
+                error.CompilationFailed, error.TestsFailed => {},
+                // The program could not be run. Say why, and keep the session.
+                else => if (!ctx.hasProblems()) {
+                    ctx.addProblemIgnoreError(.{ .unreported_error = .{ .err_name = @errorName(err) } });
+                },
+            }
+            ctx.renderProblemsTo(ctx.io.stderr()) catch |render_err| switch (render_err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.WriteFailed => {},
+            };
+            ctx.clear();
+            return .failed;
+        };
+        return .done;
+    }
+
+    fn runProgram(self: *ReplProgramRunner, program: ReplSession.ProgramRunner.Program, performs_effects: *bool) CliMainError!void {
+        const ctx = self.ctx;
+        const dir = try createUniqueTempDir(ctx);
+        defer {
+            std.Io.Dir.cwd().deleteTree(ctx.io.std_io, dir) catch {};
+            releaseScratchDir(ctx, dir);
+        }
+        const path = try std.fs.path.join(ctx.arena, &.{ dir, "repl.roc" });
+        try std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = path, .data = program.source });
+
+        // What the REPL has printed so far precedes what the input prints.
+        ctx.io.flush();
+
+        // The interactive REPL ignores SIGINT, and an ignored signal stays
+        // ignored in a child process. A handler does not, so Ctrl-C stops an
+        // effectful input and leaves the REPL running.
+        const restore_sigint = program.kind == .effectful and self.mode == .interactive and builtin.os.tag != .windows;
+        var previous_sigint: std.posix.Sigaction = undefined;
+        if (restore_sigint) {
+            const handle_sigint = std.posix.Sigaction{
+                .handler = .{ .handler = ignoreSignal },
+                .mask = std.posix.sigemptyset(),
+                .flags = std.posix.SA.RESTART,
+            };
+            std.posix.sigaction(std.posix.SIG.INT, &handle_sigint, &previous_sigint);
+        }
+        defer if (restore_sigint) std.posix.sigaction(std.posix.SIG.INT, &previous_sigint, null);
+
+        try rocTest(ctx, .{
+            .path = path,
+            .opt = self.opt,
+            .pure = switch (program.kind) {
+                .definitions, .pure => .only,
+                .effectful => .excluded,
+            },
+            .repl = .{
+                .source_dir = self.source_dir,
+                .source = program.source,
+                .input_offset = program.input_offset,
+                .shown_name = program.shown_name,
+                .shown_offset = program.shown_offset,
+                .kind = switch (program.kind) {
+                    .definitions => .definitions,
+                    .pure => .pure,
+                    .effectful => .effectful,
+                },
+                .performs_effects = performs_effects,
+            },
+        }, "roc");
+    }
+
+    fn ignoreSignal(_: std.posix.SIG) callconv(.c) void {}
+};
+
+/// Give a session the definitions of its root module, which it takes as
+/// inputs without answering them. Returns whether every one was accepted;
+/// the ones that were not have been reported.
+fn loadReplRootInputs(
+    ctx: *CliCtx,
+    session: *ReplSession,
+    inputs: []const u8,
+    report_config: reporting.ReportingConfig,
+) CliMainError!bool {
+    const stderr = ctx.io.stderr();
+    const statements = try session.splitInputIntoStatements(inputs);
+    defer session.freeStatementSlices(statements);
+
+    var accepted = true;
+    for (statements) |statement| {
+        const result = try session.stepLanguageWithConfig(statement, report_config);
+        defer result.deinit(ctx.gpa);
+        switch (result) {
+            .expression, .definition, .statement, .none => {},
+            .diagnostic => |diagnostic| {
+                accepted = false;
+                if (diagnostic.message.len > 0) try stderr.print("{s}\n", .{diagnostic.message});
+            },
+            .runtime_crash => |message| {
+                accepted = false;
+                try stderr.print("This Roc code crashed with: \"{f}\"\n", .{std.zig.fmtString(message)});
+            },
+        }
+    }
+    return accepted;
 }
 
 fn processReplInput(
@@ -19293,7 +20302,7 @@ const UnitImageGlueGenerator = struct {
         const units = &self.units.?;
         const root_artifact = units.root_artifact;
 
-        const selected_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(ctx.gpa, root_artifact.root_requests.runtime_requests.items());
+        const selected_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(ctx.gpa, root_artifact.root_requests.runtimeRequests());
         defer ctx.gpa.free(selected_roots);
         const request = for (selected_roots) |root| {
             if (std.mem.eql(u8, nativeEntrypointSymbolName(root_artifact, root), shim_symbols.roc_make_glue)) break root;
@@ -21114,16 +22123,12 @@ fn handleProcessFileError(err: ProcessFileError, stderr: anytype, path: []const 
         error.AntivirusInterference,
         error.BadPathName,
         error.BrokenPipe,
-        error.BuiltinArtifactVersionMismatch,
         error.BuiltinLowLevelAnnotationMustBeFunction,
         error.Canceled,
         error.CheckFailed,
         error.CliError,
         error.ConcurrencyUnavailable,
         error.ConnectionResetByPeer,
-        error.CorruptArtifact,
-        error.CorruptBuiltinArtifact,
-        error.CorruptEmbeddedBuiltins,
         error.CurrentDirUnlinked,
         error.DeviceBusy,
         error.DiskQuota,
@@ -21176,7 +22181,6 @@ fn handleProcessFileError(err: ProcessFileError, stderr: anytype, path: []const 
         error.ResourceLimitReached,
         error.RuntimeError,
         error.SocketUnconnected,
-        error.StaleEmbeddedBuiltins,
         error.StreamTooLong,
         error.Streaming,
         error.SymLinkLoop,
@@ -21279,12 +22283,8 @@ fn requireReportableCheckFailure(err: CheckFileWithBuildEnvPreservedError) error
         error.AccessDenied,
         error.AntivirusInterference,
         error.BadPathName,
-        error.BuiltinArtifactVersionMismatch,
         error.BuiltinLowLevelAnnotationMustBeFunction,
         error.Canceled,
-        error.CorruptArtifact,
-        error.CorruptBuiltinArtifact,
-        error.CorruptEmbeddedBuiltins,
         error.DeviceBusy,
         error.DownloadFailed,
         error.EmptyCode,
@@ -21323,7 +22323,6 @@ fn requireReportableCheckFailure(err: CheckFileWithBuildEnvPreservedError) error
         error.PermissionDenied,
         error.PipeBusy,
         error.ProcessFdQuotaExceeded,
-        error.StaleEmbeddedBuiltins,
         error.StreamTooLong,
         error.SymLinkLoop,
         error.SystemFdQuotaExceeded,

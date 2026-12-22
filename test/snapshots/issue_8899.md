@@ -253,7 +253,7 @@ EndOfFile,
 						(e-empty_record)))
 				(e-lookup-local
 					(p-var-assign (ident "$total"))))))
-	(e-call (constraint-fn-var 332)
+	(e-call (constraint-fn-var 340)
 		(e-lookup-local
 			(p-assign (ident "sum_with_last")))
 		(e-list
