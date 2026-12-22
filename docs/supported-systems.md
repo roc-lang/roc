@@ -94,7 +94,8 @@ roc build --target=x64v1musl app.roc
 
 A program started on a CPU below its level is killed with `Illegal instruction`.
 It can't report the problem first, because the instructions can be anywhere in
-it.
+it. The exception is a 32-bit Arm program built without a platform, which checks
+the CPU when it starts and says what is missing.
 
 ## Building the Compiler
 

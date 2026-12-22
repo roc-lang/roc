@@ -2700,10 +2700,11 @@ pub fn build(b: *std.Build) void {
     const run_arm32_encoding_oracle_step = b.step("run-arm32-encoding-oracle", "Regenerate the arm32 encoder tests from the assembler oracle");
     const run_check_arm32_link_smoke_step = b.step("run-check-arm32-link-smoke", "Check that an arm32 object links and its relocations resolve to their targets");
     const run_check_zig_libc_runtime_step = b.step("run-check-zig-libc-runtime-relative-cache", "Check that the C runtime copy tool works with a relative Zig global cache");
-    const run_check_arm32_linked_step = b.step("run-check-arm32-linked", "Run small Roc programs the arm32 dev backend compiles, under qemu-arm-static");
+    const run_check_arm32_linked_step = b.step("run-check-arm32-linked", "Run small Roc programs the arm32 dev backend compiles, and roc's arm32 entry, under qemu-arm-static");
     const run_check_arm32_linked_kept_step = b.step("run-check-arm32-linked-kept", "Run the executables build-arm32-linked keeps, with their run.sh, under qemu-arm-static on the CPU floor");
     const build_arm32_linked_step = b.step("build-arm32-linked", "Build the arm32 linked tests' executables, their expected output and a script that runs them, into zig-out/arm32-linked, without running them");
     const run_test_arm32_unit_step = b.step(arm32_unit.small_step, "Run the Zig unit tests built for arm32 Linux, except the large suites, under qemu-arm-static on the arm32 CPU floor");
+    const run_check_arm32_cpu_floor_step = b.step("run-check-arm32-cpu-floor", "Run roc's arm32 entry, in a small program, under qemu-arm-static on the CPU floor and on CPUs below it");
     const run_check_arm32_programs_step = b.step("run-check-arm32-programs", "Build Roc programs for arm32musl with the dev backend and check what they print under qemu-arm-static");
     const run_check_str_eq_same_allocation_step = b.step("run-check-str-eq-same-allocation", "Check that comparing a string against itself does not read its bytes");
     const run_check_dev_range_loop_cost_step = b.step("run-check-dev-range-loop-cost", "Check that a for loop over a range stays within its per-iteration instruction budget in dev builds");
@@ -3509,6 +3510,29 @@ pub fn build(b: *std.Build) void {
     if (run_args.len != 0) run_arm32_linked.addArgs(run_args);
     run_arm32_linked.has_side_effects = true;
     run_check_arm32_linked_step.dependOn(&run_arm32_linked.step);
+
+    // `roc`'s arm32 entry, in a small program that links libc and starts at
+    // the same symbol, so the check needs no arm32 `roc`. CI runs it as part
+    // of `run-check-arm32-linked`.
+    const arm32_cpu_floor_exe = b.addExecutable(.{
+        .name = "arm32-cpu-floor-entry",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("ci/arm32_cpu_floor_entry.zig"),
+            .target = b.resolveTargetQuery(roc_target.RocTarget.arm32musl.llvmTargetQuery()),
+            .optimize = .debug,
+            .link_libc = true,
+            .imports = &.{.{ .name = "arm32_floor_check", .module = b.createModule(.{
+                .root_source_file = b.path("src/target/arm32_floor_check.zig"),
+            }) }},
+        }),
+    });
+    arm32_cpu_floor_exe.entry = .{ .symbol_name = roc_target.arm32_floor_check.roc_entry_symbol };
+    build_check_tools_step.dependOn(&arm32_cpu_floor_exe.step);
+    const run_arm32_cpu_floor = b.addSystemCommand(&.{ "bash", "ci/check_arm32_cpu_floor.sh" });
+    run_arm32_cpu_floor.addArtifactArg(arm32_cpu_floor_exe);
+    run_arm32_cpu_floor.has_side_effects = true;
+    run_check_arm32_cpu_floor_step.dependOn(&run_arm32_cpu_floor.step);
+    run_check_arm32_linked_step.dependOn(&run_arm32_cpu_floor.step);
     // The same executables, kept with their expected output and run.sh
     // instead of run, so they can be copied to arm32 hardware and run there.
     const keep_arm32_linked = b.addRunArtifact(arm32_linked_exe);
@@ -7223,6 +7247,9 @@ fn addDefaultPlatformObject(
     root.addImport("memory_fault", roc_modules.memory_fault);
     root.addImport("shim_symbols", roc_modules.shim_symbols);
     root.addImport("shim_io", createShimIoModule(b));
+    root.addImport("arm32_floor_check", b.createModule(.{
+        .root_source_file = b.path("src/target/arm32_floor_check.zig"),
+    }));
     root.addImport("proc_record", roc_modules.proc_record);
     root.addImport("eh_frame", roc_modules.eh_frame);
     root.addImport("static_pie", b.createModule(.{
@@ -8065,6 +8092,11 @@ fn addMainExe(
     exe.each_lib_rpath = false;
     splitCompilerSections(exe);
     configureBackend(exe, target);
+    // libc's startup code is built for the CPU floor, so an arm32 Linux `roc`
+    // starts at the floor check instead, which then runs libc's `_start`.
+    if (target.result.cpu.arch == .arm and target.result.os.tag == .linux) {
+        exe.entry = .{ .symbol_name = roc_target.arm32_floor_check.roc_entry_symbol };
+    }
     exe.root_module.addImport("llvm_codegen", llvm_codegen_module);
     exe.root_module.addImport("compiler_identity", roc_modules.compiler_identity);
     exe.root_module.addImport("shim_io", createShimIoModule(b));

@@ -109,6 +109,10 @@ This is essentially what happens behind the scenes when you run `roc build`. Spe
 
 This process works for small platforms and large applications (for example, a very large web server application) as well as for large platforms and small applications (for example, a very large C++ game which serves as a platform for a small amount of Roc application code that the game uses for scripting).
 
+> Note that since the host starts first, Roc can't check the CPU before the host's code runs. This matters on 32-bit Arm, where Roc's compiled code needs an ARMv7-A CPU with VFPv3 and NEON. (Every Raspberry Pi has one, except the Pi 1, Zero and Zero W.) A program that uses the [Echo Platform](modules#headerless-application-modules) checks for this when it starts, and on an older CPU it prints an error instead of crashing.
+>
+> A 32-bit Arm host should be built for that same CPU: for example, `-march=armv7-a -mfpu=neon-vfpv3 -mfloat-abi=hard` in C, or `-Dcpu=generic+v7a+vfp3+neon` in Zig. On an older CPU, that host crashes with an illegal instruction instead of printing an error, unless it checks the CPU itself before running anything else.
+
 ### Glue {#glue}
 
 The host and the compiled application pass Roc values back and forth. The host receives them as arguments to its implementations of [hosted functions](modules#hosted-type-modules) like `Stdout.line!`, and gets them back as return values when it calls the Roc functions listed in the platform's [`provides`](modules#provides) section. For this to work, the host has to agree with the compiler on exactly how each of those values is laid out in memory:
