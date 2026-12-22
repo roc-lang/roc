@@ -14696,8 +14696,9 @@ fn diagramFailedExpects(ctx: *CliCtx, args: cli_args.TestArgs, results: []CliMod
     rerun_args.pure = .only;
     rerun_args.timings = false;
     rerun_args.watch_inputs_file = null;
-    runTestPipeline(ctx, rerun_args, &pass) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
+    runTestPipeline(ctx, rerun_args, &pass) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {},
     };
 }
 
