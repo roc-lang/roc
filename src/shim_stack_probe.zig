@@ -1,7 +1,7 @@
-//! Compiler-owned stack probing for the machine-code shim.
+//! Compiler-owned stack probing for the machine-code and interpreter shims.
 //!
 //! Safe Zig builds emit calls to `__zig_probe_stack` for large x86 and
-//! x86_64 ELF and Mach-O stack frames. The shim is linked into programs whose
+//! x86_64 ELF and Mach-O stack frames. Each shim is linked into programs whose
 //! platform host need not carry Zig's compiler-rt, so the shim must define that
 //! helper itself. Local binding resolves the generated calls without exposing
 //! a compiler-private symbol to the platform link.

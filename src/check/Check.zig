@@ -1307,6 +1307,16 @@ test_ambiguity_candidate_visits: if (builtin.is_test) usize else void = if (buil
 /// whole prefix; afterward committed target probes only append a suffix and
 /// each compatibility round visits that suffix once.
 ambiguity_candidates_residual_checked: usize = 0,
+/// The receivers on `ambiguity_candidates` whose method choice may still be
+/// pending: each is a flex or rigid variable carrying static-dispatch
+/// constraints, and no generalization has quantified it. A receiver that
+/// stops being one never becomes one again, so `pendingMethodReceivers`
+/// drops it for good.
+pending_method_receivers: std.ArrayListUnmanaged(Var) = .empty,
+/// How much of `ambiguity_candidates` `pending_method_receivers` has taken
+/// in. Only a probe's rollback shrinks that list, and the receivers are taken
+/// in only while no probe is open, so the prefix stays valid.
+pending_method_receivers_taken: usize = 0,
 /// Ambiguity verdicts produced by the local judgment, applied (problem
 /// reports + runtime-error poisoning) in one batch at end of check so that
 /// problem order and CIR mutation timing follow the settled-state contract:
@@ -1852,6 +1862,15 @@ checked_lambda_params: std.ArrayListUnmanaged(CIR.Pattern.Span) = .empty,
 /// `types_mod.TagTailClosing` the type store keeps for the tail class it
 /// closed and for every copy of it. Only a type mismatch's report reads it.
 tag_tail_closings: std.ArrayListUnmanaged(problem.TagTailClosing) = .empty,
+/// Every `match` and destructure whose exhaustiveness check would close a
+/// tag row that a pending method choice decides (design.md "Exhaustiveness
+/// Waits For Pending Method Choices"). Each recorded a provisional pending
+/// diagnostic where it was checked; the boundary that owns its rows, or the
+/// module's final pass, analyzes it once more against the settled type.
+postponed_exhaustiveness: std.ArrayListUnmanaged(PostponedExhaustiveness) = .empty,
+/// The lambdas enclosing each site in `postponed_exhaustiveness`, outermost
+/// first (`PostponedExhaustiveness.lambdas`).
+postponed_exhaustiveness_lambdas: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty,
 /// Every tag pattern of a user-written `match` branch, in check order. Each is
 /// judged once the module's types are settled (`reportPatternOnlyMatchTags`):
 /// whether its tag is still pattern-only depends on every later relation of
@@ -2224,6 +2243,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .ambiguity_candidates_def_start = .lexical,
     .test_ambiguity_candidate_visits = .scratch,
     .ambiguity_candidates_residual_checked = .keyed,
+    .pending_method_receivers = .keyed,
+    .pending_method_receivers_taken = .keyed,
     .ambiguity_verdicts = .settled,
     .default_materializations = .settled,
     .checked_lambda_params_def_start = .lexical,
@@ -2410,6 +2431,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .checked_lambda_params = .keyed,
     .tag_tail_closings = .keyed,
     .match_tag_patterns = .settled,
+    .postponed_exhaustiveness = .boundary,
+    .postponed_exhaustiveness_lambdas = .keyed,
     .useless_match_parts = .keyed,
     .matching_lambda_params = .settled,
     .effectful_lambda_bodies = .keyed,
@@ -6695,6 +6718,27 @@ fn dispatchDerivationParent(self: *const Self, fn_var: Var) ?Var {
     return self.component_derivation_by_child_fn_var.get(fn_var);
 }
 
+/// The parent a relation's dispatch edge records when its target is selected:
+/// its recorded derivation edge, or, for a component of a structural
+/// comparison or hash, the nearest dispatch edge the comparison descends from.
+/// Both lineage detectors walk the selected edges' parents, so a component
+/// relation keeps the lineage of the comparison it serves. Without it, a
+/// nominal method whose requirement reaches the nominal again through a
+/// structural component would start a new chain at every step, and neither
+/// detector would ever see the repeated state.
+fn dispatchLineageParent(self: *const Self, fn_var: Var) ?Var {
+    if (self.dispatch_derivation_by_child_fn_var.get(fn_var)) |parent| return parent;
+    var current = self.component_derivation_by_child_fn_var.get(fn_var) orelse return null;
+    var steps: usize = 0;
+    while (true) {
+        if (self.dispatch_target_instantiation_by_fn_var.contains(current)) return current;
+        current = self.dispatchDerivationParent(current) orelse return null;
+        // Each step follows one recorded edge, and the edges form no cycle.
+        steps += 1;
+        std.debug.assert(steps <= self.dispatch_derivations.items.len + self.component_derivations.items.len);
+    }
+}
+
 /// The right-hand side and name of a method of a type declared in a function
 /// body, keyed by the method binding's pattern.
 const LocalMethod = struct {
@@ -9983,12 +10027,14 @@ fn unifyNominalConstructorBacking(
 /// (`CIR.Pattern.Idx`), and standalone checked expressions (`CIR.Expr.Idx`,
 /// REPL roots), once the settled walk has found a cycle. Returns whether the
 /// root's type was rejected (and set to `.err`); every variable a rejected
-/// root's type reaches is added to `reported`.
+/// root's type reaches is added to `reported`, and every variable made
+/// `.err` to `rejected`.
 fn checkForInfiniteType(
     self: *Self,
     comptime Idx: anytype,
     idx: Idx,
     reported: *collections.DenseMap(Var, void),
+    rejected: *std.ArrayListUnmanaged(Var),
 ) std.mem.Allocator.Error!bool {
     const trace = tracy.trace(@src());
     defer trace.end();
@@ -10026,6 +10072,7 @@ fn checkForInfiniteType(
     // type and every other type that reaches the cycle reaches the error.
     try self.types.setVarContent(err_var, .err);
     try self.types.setVarContent(var_, .err);
+    try rejected.appendSlice(self.gpa, &.{ err_var, var_ });
     return true;
 }
 
@@ -11088,8 +11135,8 @@ fn nextTagRowPart(self: *Self, cursor: *Var) ?types_mod.Tag.SafeMultiList.Range 
 /// root, named by its binding. Any other cycle is in a type no binding's type
 /// reaches (a lambda passed to a call, say), and is reported at the published
 /// root whose walk found it; one of its types becomes `.err`, after every
-/// report has its snapshot, so no checked type holds the cycle, and the code
-/// whose types reach it is retired (`retireCodeReachingRejectedCycles`).
+/// report has its snapshot, so no checked type holds the cycle. The code whose
+/// types reach either kind is retired (`retireCodeReachingRejectedCycles`).
 fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_root: ?CIR.Expr.Idx, env: *Env) std.mem.Allocator.Error!void {
     if (cycles.len == 0) return;
     const trace = tracy.trace(@src());
@@ -11097,14 +11144,16 @@ fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_ro
 
     var reported = collections.DenseMap(Var, void).init(self.gpa);
     defer reported.deinit();
-    if (repl_root) |expr_idx| _ = try self.checkForInfiniteType(CIR.Expr.Idx, expr_idx, &reported);
-    var rejected_defs = collections.DenseMap(CIR.Def.Idx, void).init(self.gpa);
-    defer rejected_defs.deinit();
-    try self.checkBindingRootsForInfiniteTypes(&reported, &rejected_defs);
-    try self.retireDispatchesOfRejectedDefs(&rejected_defs, env);
-
+    // Every variable this check makes `.err`.
     var rejected: std.ArrayListUnmanaged(Var) = .empty;
     defer rejected.deinit(self.gpa);
+    if (repl_root) |expr_idx| _ = try self.checkForInfiniteType(CIR.Expr.Idx, expr_idx, &reported, &rejected);
+    var rejected_defs = collections.DenseMap(CIR.Def.Idx, void).init(self.gpa);
+    defer rejected_defs.deinit();
+    try self.checkBindingRootsForInfiniteTypes(&reported, &rejected_defs, &rejected);
+    try self.retireDispatchesOfRejectedDefs(&rejected_defs, env);
+
+    const rejected_roots_len = rejected.items.len;
     for (cycles) |cycle| {
         if (reported.contains(self.types.resolveVar(cycle.head).var_)) continue;
         // A row the settled walk rejected may have broken the cycle.
@@ -11126,20 +11175,21 @@ fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_ro
         try occurs.collectReachable(self.types, &self.occurs_scratch, cycle.head, &reported);
         try rejected.append(self.gpa, err_var);
     }
-    for (rejected.items) |var_| {
+    for (rejected.items[rejected_roots_len..]) |var_| {
         try self.types.setVarContent(var_, .err);
     }
     if (rejected.items.len != 0) try self.retireCodeReachingRejectedCycles(rejected.items);
 }
 
 /// Retire the code whose types reach a cycle `rejectSettledInfiniteTypes`
-/// rejected outside every binding root, once each such cycle's rejected
-/// variable is `.err` (`rejected`). The `.err` is the cycle's diagnostic
-/// recovery only: post-check lowering instantiates the type of every
-/// expression and pattern it lowers, so each one whose type reaches a rejected
-/// variable must be explicit recovery data (design.md "Every Rejection Is
-/// Explicit Recovery"). No binding's type reaches such a cycle, so the code
-/// holding it is a region of one expression, which this retires:
+/// rejected, once each cycle's rejected variables are `.err` (`rejected`). The
+/// `.err` is the cycle's diagnostic recovery only: post-check lowering
+/// instantiates the type of every expression and pattern it lowers, so each
+/// one whose type reaches a rejected variable must be explicit recovery data
+/// (design.md "Every Rejection Is Explicit Recovery"). Code around a binding
+/// root shares the class rejected there: in `d.update(k, |v| { b = v.ok_or(0)
+/// b + 1 })` the cycle is `b`'s type, and the lambda, its parameter, the call,
+/// and every value derived from it reach that class. This retires:
 ///
 /// - Every expression whose own type, or whose call or dispatch type, reaches
 ///   a rejected variable is an erroneous value.
@@ -11915,6 +11965,7 @@ fn checkBindingRootsForInfiniteTypes(
     self: *Self,
     reported: *collections.DenseMap(Var, void),
     rejected_defs: *collections.DenseMap(CIR.Def.Idx, void),
+    rejected: *std.ArrayListUnmanaged(Var),
 ) std.mem.Allocator.Error!void {
     const trace = tracy.trace(@src());
     defer trace.end();
@@ -11928,7 +11979,7 @@ fn checkBindingRootsForInfiniteTypes(
     // root's binders carry parts of it, so the statement and every use of its
     // binders become runtime errors, as for a rejected pattern/RHS relation.
     for (self.local_binding_roots.items) |root| {
-        if (!try self.checkForInfiniteType(CIR.Pattern.Idx, root.pattern, reported)) continue;
+        if (!try self.checkForInfiniteType(CIR.Pattern.Idx, root.pattern, reported, rejected)) continue;
         const initialized = root.initialized orelse continue;
         try self.erroneous_value_exprs.put(self.gpa, initialized.expr, {});
         try self.erroneous_statements.put(self.gpa, initialized.statement, .some(initialized.expr));
@@ -11936,7 +11987,7 @@ fn checkBindingRootsForInfiniteTypes(
     }
     for (0..self.cir.all_defs.span.len) |def_offset| {
         const def_idx = self.cir.store.defAt(self.cir.all_defs, def_offset);
-        if (try self.checkForInfiniteType(CIR.Def.Idx, def_idx, reported)) {
+        if (try self.checkForInfiniteType(CIR.Def.Idx, def_idx, reported, rejected)) {
             try rejected_defs.put(def_idx, {});
         }
     }
@@ -40426,8 +40477,6 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
     const cond_is_error = resolved_cond.desc.content == .err;
 
     if (!match.skip_exhaustiveness and !state.had_type_error and !cond_is_error and !state.has_invalid_try and !state.cond_always_crashes) {
-        const match_region = self.cir.store.getExprRegion(expr_idx);
-
         // Exhaustiveness analysis (and its union-closing) walks the
         // SCRUTINEE type, so every record-destructure binder in the branch
         // patterns must already be bound through its row (the closure of a
@@ -40442,80 +40491,7 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
         try self.judgeRecordDestructBinds(env);
         if (self.erroneous_value_exprs.contains(expr_idx)) return .done;
 
-        const cond_constructed_tags = try self.scrutineeConstructedTags(match.cond);
-
-        var open_cache = exhaustive.NominalOpenCache.initShared(self.gpa, self.sharedNominalDependencies(), &self.argless_inhabitedness);
-        defer open_cache.deinit();
-        self.beginExhaustivenessArena();
-        defer self.endExhaustivenessArena();
-        // A match whose patterns leave alternatives uncovered closes the
-        // free payload variables of those alternatives and is analyzed once
-        // more. A `?` match covers both of its alternatives by construction,
-        // and its `Err` branch forwards whatever the value holds.
-        var closed_free_payloads = match.is_try_suffix;
-        const result = while (true) {
-            const attempt = exhaustive.checkMatch(
-                &self.exhaustiveness_arena,
-                self.types,
-                self.cir,
-                &self.cir.store,
-                self.exhaustiveBuiltinIdents(&open_cache),
-                match.branches,
-                cond_var,
-                match_region,
-                cond_constructed_tags,
-            ) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                // A type error in a pattern: exhaustiveness checking cannot
-                // proceed, and reports nothing.
-                error.TypeError => return .done,
-            };
-            if (attempt.is_exhaustive or closed_free_payloads) break attempt;
-            closed_free_payloads = true;
-            var branch_patterns: std.ArrayListUnmanaged(CIR.Pattern.Idx) = .empty;
-            defer branch_patterns.deinit(self.gpa);
-            for (branch_idxs) |branch_idx| {
-                const branch = self.cir.store.getMatchBranch(branch_idx);
-                for (self.cir.store.sliceMatchBranchPatterns(branch.patterns)) |branch_pattern_idx| {
-                    try branch_patterns.append(self.gpa, self.cir.store.getMatchBranchPattern(branch_pattern_idx).pattern);
-                }
-            }
-            if (!try self.closeFreeUncoveredPayloadVars(branch_patterns.items, cond_constructed_tags, env, match_region)) break attempt;
-        };
-
-        try self.closeExhaustiveVars(result, env, match_region, expr_idx);
-
-        // Report non-exhaustive match if any patterns are missing
-        if (!result.is_exhaustive) {
-            const condition_snapshot = try self.snapshotVarForError(cond_var);
-
-            // Format missing patterns and store in problems store for lifecycle management
-            // Track the start position for the missing patterns range
-            const missing_patterns_start = self.problems.missing_patterns_backing.items.len;
-
-            for (result.missing_patterns) |pattern| {
-                const idx = try exhaustive.formatPattern(&self.problems.extra_strings_backing, &self.cir.common.idents, &self.cir.common.strings, pattern, "_");
-                try self.problems.missing_patterns_backing.append(idx);
-            }
-
-            const missing_patterns_range = problem.MissingPatternsRange{
-                .start = missing_patterns_start,
-                .count = self.problems.missing_patterns_backing.items.len - missing_patterns_start,
-            };
-
-            try self.problems.appendPendingStaticExhaustiveness(.match, self.pendingExhaustivenessMode(), .{ .match_expr = expr_idx }, match_region, .{
-                .non_exhaustive_match = .{
-                    .match_expr = expr_idx,
-                    .condition_type = try self.problems.putExtraString(try self.snapshots.formatType(condition_snapshot)),
-                    .missing_patterns = missing_patterns_range,
-                    .unlisted_missing = result.unlisted_missing,
-                    .unlisted_tags_type = try self.unlistedTagsTypeDisplay(result.unlisted_tags_type),
-                },
-            });
-        }
-
-        try self.reportUselessMatchRows(expr_idx, match, result.redundant_rows, .redundant);
-        try self.reportUselessMatchRows(expr_idx, match, result.unmatchable_rows, .unmatchable);
+        _ = try self.judgeMatchExhaustiveness(expr_idx, &.{}, env, .at_site);
     }
 
     // A match whose pattern matrix, guard contract, or branch result failed
@@ -40527,6 +40503,120 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
         try self.markErroneousValueExpr(expr_idx);
     }
     return .done;
+}
+
+/// Judge a `match`'s exhaustiveness and redundancy against its scrutinee
+/// type, close the inferred rows its branches cover, and record what is
+/// missing. `judgment` says where the judgment runs (`ExhaustivenessJudgment`),
+/// and `enclosing_lambdas` are a postponed match's own (`PostponedExhaustiveness`).
+fn judgeMatchExhaustiveness(self: *Self, expr_idx: CIR.Expr.Idx, enclosing_lambdas: []const CIR.Expr.Idx, env: *Env, judgment: ExhaustivenessJudgment) Allocator.Error!ExhaustivenessVerdict {
+    std.debug.assert(judgment != .settled);
+    const match = self.cir.store.getExpr(expr_idx).e_match;
+    const cond_var = ModuleEnv.varFrom(match.cond);
+    const branch_idxs = self.cir.store.sliceMatchBranches(match.branches);
+    const match_region = self.cir.store.getExprRegion(expr_idx);
+    const source: ProblemStore.ExhaustivenessSiteSource = .{ .match_expr = expr_idx };
+
+    switch (judgment) {
+        .at_site, .settled => {},
+        // A postponed match judges its binds again, since its scrutinee's
+        // rows have changed since it was checked. A match a later relation
+        // retired, or whose scrutinee became erroneous, has a type error of
+        // its own and is no longer analyzed.
+        .boundary, .module_end => {
+            try self.judgeRecordDestructBinds(env);
+            if (self.erroneous_value_exprs.contains(expr_idx) or self.types.resolveVar(cond_var).desc.content == .err) {
+                self.problems.settlePendingStaticExhaustiveness(source, null);
+                return .covered;
+            }
+        },
+    }
+
+    const cond_constructed_tags = try self.scrutineeConstructedTags(match.cond);
+
+    var open_cache = exhaustive.NominalOpenCache.initShared(self.gpa, self.sharedNominalDependencies(), &self.argless_inhabitedness);
+    defer open_cache.deinit();
+    self.beginExhaustivenessArena();
+    defer self.endExhaustivenessArena();
+    // A match whose patterns leave alternatives uncovered closes the
+    // free payload variables of those alternatives and is analyzed once
+    // more. A `?` match covers both of its alternatives by construction,
+    // and its `Err` branch forwards whatever the value holds.
+    var closed_free_payloads = match.is_try_suffix;
+    var awaiting_payloads: std.ArrayListUnmanaged(Var) = .empty;
+    defer awaiting_payloads.deinit(self.gpa);
+    const result = while (true) {
+        const attempt = exhaustive.checkMatch(
+            &self.exhaustiveness_arena,
+            self.types,
+            self.cir,
+            &self.cir.store,
+            self.exhaustiveBuiltinIdents(&open_cache),
+            match.branches,
+            cond_var,
+            match_region,
+            cond_constructed_tags,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // A type error in a pattern: exhaustiveness checking cannot
+            // proceed, and reports nothing. A postponed match withdraws its
+            // provisional diagnostic.
+            error.TypeError => {
+                switch (judgment) {
+                    .at_site, .settled => {},
+                    .boundary, .module_end => self.problems.settlePendingStaticExhaustiveness(source, null),
+                }
+                return .covered;
+            },
+        };
+        if (attempt.is_exhaustive or closed_free_payloads) break attempt;
+        closed_free_payloads = true;
+        var branch_patterns: std.ArrayListUnmanaged(CIR.Pattern.Idx) = .empty;
+        defer branch_patterns.deinit(self.gpa);
+        for (branch_idxs) |branch_idx| {
+            const branch = self.cir.store.getMatchBranch(branch_idx);
+            for (self.cir.store.sliceMatchBranchPatterns(branch.patterns)) |branch_pattern_idx| {
+                try branch_patterns.append(self.gpa, self.cir.store.getMatchBranchPattern(branch_pattern_idx).pattern);
+            }
+        }
+        if (!try self.closeFreeUncoveredPayloadVars(branch_patterns.items, cond_constructed_tags, enclosing_lambdas, env, match_region, &awaiting_payloads)) break attempt;
+    };
+
+    var waiting_rows: std.ArrayListUnmanaged(Var) = .empty;
+    defer waiting_rows.deinit(self.gpa);
+    const awaits_choice = try self.exhaustivenessAwaitsMethodChoice(result, awaiting_payloads.items, cond_var, judgment, env, &waiting_rows);
+    try self.closeExhaustiveVars(result, waiting_rows.items, env, match_region, expr_idx);
+    if (awaits_choice) {
+        if (judgment == .at_site) {
+            try self.postponeExhaustiveness(.{ .match = expr_idx }, env, match_region);
+            try self.problems.appendPendingStaticExhaustiveness(.match, self.pendingExhaustivenessMode(), source, match_region, try self.nonExhaustiveMatchProblem(expr_idx, cond_var, result));
+        }
+        return .waiting;
+    }
+
+    const uncovered: ?problem.Problem = if (result.is_exhaustive) null else try self.nonExhaustiveMatchProblem(expr_idx, cond_var, result);
+    switch (judgment) {
+        .at_site, .settled => if (uncovered) |pending_problem| {
+            try self.problems.appendPendingStaticExhaustiveness(.match, self.pendingExhaustivenessMode(), source, match_region, pending_problem);
+        },
+        .boundary, .module_end => self.problems.settlePendingStaticExhaustiveness(source, uncovered),
+    }
+
+    try self.reportUselessMatchRows(expr_idx, match, result.redundant_rows, .redundant);
+    try self.reportUselessMatchRows(expr_idx, match, result.unmatchable_rows, .unmatchable);
+    return if (uncovered == null) .covered else .uncovered;
+}
+
+/// The values of a `match`'s scrutinee its branches leave uncovered.
+fn nonExhaustiveMatchProblem(self: *Self, expr_idx: CIR.Expr.Idx, cond_var: Var, result: exhaustive.CheckResult) Allocator.Error!problem.Problem {
+    const condition_snapshot = try self.snapshotVarForError(cond_var);
+    return .{ .non_exhaustive_match = .{
+        .match_expr = expr_idx,
+        .condition_type = try self.problems.putExtraString(try self.snapshots.formatType(condition_snapshot)),
+        .missing_patterns = try self.formatMissingPatterns(result.missing_patterns),
+        .unlisted_missing = result.unlisted_missing,
+        .unlisted_tags_type = try self.unlistedTagsTypeDisplay(result.unlisted_tags_type),
+    } };
 }
 
 const UselessPatternKind = enum { redundant, unmatchable };
@@ -42019,9 +42109,12 @@ fn endExhaustivenessArena(self: *Self) void {
     _ = self.exhaustiveness_arena.reset(.{ .retain_with_limit = 1 << 20 });
 }
 
+/// Close the inferred rows an exhaustiveness analysis covers, leaving each
+/// row in `waiting` for the pending method choice that decides it.
 fn closeExhaustiveVars(
     self: *Self,
     result: exhaustive.CheckResult,
+    waiting: []const Var,
     env: *Env,
     region: Region,
     match_expr: ?CIR.Expr.Idx,
@@ -42032,6 +42125,7 @@ fn closeExhaustiveVars(
     // another tag in the tail's place when that is why it closes, for a
     // report of a use the closed row rejects.
     for (result.ext_vars_to_close, result.uncovered_open_rows) |ext_var, uncovered| {
+        if (varListContains(waiting, ext_var)) continue;
         const empty_tu_var = try self.freshUncommittedTagTail(env, region);
         _ = try self.unify(ext_var, empty_tu_var, env);
         const expr = match_expr orelse continue;
@@ -42128,7 +42222,7 @@ fn scrutineeConstructedTags(self: *Self, expr: CIR.Expr.Idx) Allocator.Error!?[]
 /// exhaustive. `constructed_tags` are the root tags the scrutinee's value
 /// expression constructs, when it is a tag construction: a root alternative
 /// it never constructs needs no branch, so its payload is left undecided.
-fn closeFreeUncoveredPayloadVars(self: *Self, patterns: []const CIR.Pattern.Idx, constructed_tags: ?[]const Ident.Idx, env: *Env, region: Region) Allocator.Error!bool {
+fn closeFreeUncoveredPayloadVars(self: *Self, patterns: []const CIR.Pattern.Idx, constructed_tags: ?[]const Ident.Idx, enclosing_lambdas: []const CIR.Expr.Idx, env: *Env, region: Region, awaiting: *std.ArrayListUnmanaged(Var)) Allocator.Error!bool {
     // The type of each tag pattern, nested ones included, is the union it
     // tests. A pattern that binds or ignores a value tests nothing. A tag
     // pattern reached without passing through another pattern's payload,
@@ -42187,13 +42281,84 @@ fn closeFreeUncoveredPayloadVars(self: *Self, patterns: []const CIR.Pattern.Idx,
         .{ .union_vars = root_unions.items, .tags = tags }
     else
         null;
-    return try self.closeFreePayloadVars(tested_unions.items, tested_tags.items, constructed_root, env, region);
+    return try self.closeFreePayloadVars(tested_unions.items, tested_tags.items, constructed_root, enclosing_lambdas, env, region, awaiting);
+}
+
+/// Append the signature of every pending method choice that can decide a
+/// variable `roots` reach: a static-dispatch constraint on a variable they
+/// reach, the constraints of every receiver whose method choice is still
+/// open (`pendingMethodReceivers`), every constraint deferred to a
+/// generalization boundary, and every generated-codec relation parked for
+/// finalization. A pending method choice decides every variable its
+/// signature mentions.
+fn appendPendingMethodChoiceSignatures(self: *Self, roots: []const Var, env: *Env, signature_vars: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
+    {
+        var roots_reach: collections.DenseMapUnmanaged(Var, void) = .empty;
+        defer roots_reach.deinit(self.gpa);
+        try self.collectReachedVars(roots, &roots_reach);
+        var reached = roots_reach.keyIterator();
+        while (reached.next()) |reached_var| try self.appendReceiverConstraintSignatures(reached_var.*, signature_vars);
+    }
+    for (try self.pendingMethodReceivers()) |receiver| {
+        try signature_vars.append(self.gpa, receiver);
+        try self.appendReceiverConstraintSignatures(receiver, signature_vars);
+    }
+    for (env.deferred_static_dispatch_constraints.items()) |deferred| {
+        try signature_vars.append(self.gpa, deferred.var_);
+        for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |constraint| try signature_vars.append(self.gpa, constraint.fn_var);
+    }
+    for (self.final_codec_dispatch_constraints.items) |parked| {
+        try signature_vars.append(self.gpa, parked.dispatcher_var);
+        try signature_vars.append(self.gpa, parked.constraint.fn_var);
+    }
+}
+
+/// Append the function type of each static-dispatch constraint `receiver`
+/// carries.
+fn appendReceiverConstraintSignatures(self: *Self, receiver: Var, signature_vars: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
+    const constraints = switch (self.types.resolveVar(receiver).desc.content) {
+        .flex => |flex| flex.constraints,
+        .rigid => |rigid| rigid.constraints,
+        .alias, .structure, .field_presence, .err => return,
+    };
+    for (self.types.sliceStaticDispatchConstraints(constraints)) |constraint| try signature_vars.append(self.gpa, constraint.fn_var);
+}
+
+/// The receivers whose method choice is still open: a dispatch-constrained
+/// receiver (`ambiguity_candidates`) still a flex or rigid variable with
+/// constraints, which no generalization has quantified. Takes in the
+/// receivers recorded since the last call and drops every one that has
+/// stopped being pending.
+fn pendingMethodReceivers(self: *Self) Allocator.Error![]const Var {
+    std.debug.assert(self.probe_depth == 0);
+    std.debug.assert(self.pending_method_receivers_taken <= self.ambiguity_candidates.items.len);
+    for (self.ambiguity_candidates.items[self.pending_method_receivers_taken..]) |candidate| {
+        try self.pending_method_receivers.append(self.gpa, candidate.var_);
+    }
+    self.pending_method_receivers_taken = self.ambiguity_candidates.items.len;
+    var kept: usize = 0;
+    for (self.pending_method_receivers.items) |receiver| {
+        const resolved = self.types.resolveVar(receiver);
+        if (resolved.desc.rank == .generalized) continue;
+        const pending = switch (resolved.desc.content) {
+            .flex => |flex| flex.constraints.len() != 0,
+            .rigid => |rigid| rigid.constraints.len() != 0,
+            .alias, .structure, .field_presence, .err => false,
+        };
+        if (!pending) continue;
+        self.pending_method_receivers.items[kept] = receiver;
+        kept += 1;
+    }
+    self.pending_method_receivers.shrinkRetainingCapacity(kept);
+    return self.pending_method_receivers.items;
 }
 
 /// Close each free payload variable of an alternative of `unions` that
 /// `excluded` does not name, and that is not a root alternative
 /// `constructed_root` never constructs, to the empty tag union, and return
-/// whether any closed.
+/// whether any closed. A candidate that only a pending method choice keeps
+/// from being free goes to `awaiting`: once that choice is made, it may be
+/// free after all.
 ///
 /// A constructor whose
 /// payload type is an unconstrained flex variable can only hold a value no one
@@ -42206,7 +42371,7 @@ fn closeFreeUncoveredPayloadVars(self: *Self, patterns: []const CIR.Pattern.Idx,
 /// parked generated-codec relation (a method choice decides it). A rigid
 /// variable is an enclosing annotation's, so it is never free. Closing a free
 /// variable decides this use's own instance of it.
-fn closeFreePayloadVars(self: *Self, unions: []const Var, excluded: []const exhaustive.ExcludedTag, constructed_root: ?exhaustive.ConstructedRoot, env: *Env, region: Region) Allocator.Error!bool {
+fn closeFreePayloadVars(self: *Self, unions: []const Var, excluded: []const exhaustive.ExcludedTag, constructed_root: ?exhaustive.ConstructedRoot, enclosing_lambdas: []const CIR.Expr.Idx, env: *Env, region: Region, awaiting: *std.ArrayListUnmanaged(Var)) Allocator.Error!bool {
     self.tested_payload_vars.clearRetainingCapacity();
     {
         var arena = base.SingleThreadArena.init(self.gpa);
@@ -42231,11 +42396,10 @@ fn closeFreePayloadVars(self: *Self, unions: []const Var, excluded: []const exha
     // reference relates to monomorphically.
     var signature_vars: std.ArrayListUnmanaged(Var) = .empty;
     defer signature_vars.deinit(self.gpa);
-    for (self.return_constraint_frames.items) |frame| {
-        const lambda = self.cir.store.exprView(frame.lambda).e_lambda.decode();
-        for (self.cir.store.slicePatterns(lambda.args)) |arg| try signature_vars.append(self.gpa, ModuleEnv.varFrom(arg));
-        try signature_vars.append(self.gpa, ModuleEnv.varFrom(frame.lambda));
-    }
+    for (self.return_constraint_frames.items) |frame| try self.appendLambdaSignature(frame.lambda, &signature_vars);
+    // A postponed site is judged once its lambdas have been checked, and
+    // their callers still choose what those signatures reach.
+    for (enclosing_lambdas) |lambda| try self.appendLambdaSignature(lambda, &signature_vars);
     // A platform requirement's value is the application's, so each use's
     // instance of its type is chosen there.
     for (self.nonlocal_value_lookups.items) |lookup| {
@@ -42250,35 +42414,14 @@ fn closeFreePayloadVars(self: *Self, unions: []const Var, excluded: []const exha
             }
         }
     }
-    // A pending method choice decides every variable its signature
-    // mentions: a static-dispatch constraint on a variable the tested types
-    // reach or deferred to a generalization boundary, and a generated-codec
-    // relation parked for finalization.
-    {
-        var tested_reach: collections.DenseMapUnmanaged(Var, void) = .empty;
-        defer tested_reach.deinit(self.gpa);
-        try self.collectReachedVars(unions, &tested_reach);
-        var reached = tested_reach.keyIterator();
-        while (reached.next()) |reached_var| {
-            const constraints = switch (self.types.resolveVar(reached_var.*).desc.content) {
-                .flex => |flex| flex.constraints,
-                .rigid => |rigid| rigid.constraints,
-                .alias, .structure, .field_presence, .err => continue,
-            };
-            for (self.types.sliceStaticDispatchConstraints(constraints)) |constraint| try signature_vars.append(self.gpa, constraint.fn_var);
-        }
-    }
-    for (env.deferred_static_dispatch_constraints.items()) |deferred| {
-        try signature_vars.append(self.gpa, deferred.var_);
-        for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |constraint| try signature_vars.append(self.gpa, constraint.fn_var);
-    }
-    for (self.final_codec_dispatch_constraints.items) |parked| {
-        try signature_vars.append(self.gpa, parked.dispatcher_var);
-        try signature_vars.append(self.gpa, parked.constraint.fn_var);
-    }
     var bound: collections.DenseMapUnmanaged(Var, void) = .empty;
     defer bound.deinit(self.gpa);
     try self.collectReachedVars(signature_vars.items, &bound);
+    signature_vars.clearRetainingCapacity();
+    try self.appendPendingMethodChoiceSignatures(unions, env, &signature_vars);
+    var decided: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer decided.deinit(self.gpa);
+    try self.collectReachedVars(signature_vars.items, &decided);
 
     var closed_any = false;
     for (self.tested_payload_vars.items) |payload_var| {
@@ -42290,6 +42433,10 @@ fn closeFreePayloadVars(self: *Self, unions: []const Var, excluded: []const exha
         };
         if (!unconstrained) continue;
         if (bound.contains(resolved.var_)) continue;
+        if (decided.contains(resolved.var_)) {
+            try awaiting.append(self.gpa, resolved.var_);
+            continue;
+        }
         const empty = try self.freshFromContent(.{ .structure = .empty_tag_union }, env, region);
         _ = try self.unify(resolved.var_, empty, env);
         closed_any = true;
@@ -42297,10 +42444,21 @@ fn closeFreePayloadVars(self: *Self, unions: []const Var, excluded: []const exha
     return closed_any;
 }
 
+/// Append the type of each of `lambda_expr`'s parameters and its own type.
+fn appendLambdaSignature(self: *Self, lambda_expr: CIR.Expr.Idx, signature_vars: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
+    const lambda = self.cir.store.exprView(lambda_expr).e_lambda.decode();
+    for (self.cir.store.slicePatterns(lambda.args)) |arg| try signature_vars.append(self.gpa, ModuleEnv.varFrom(arg));
+    try signature_vars.append(self.gpa, ModuleEnv.varFrom(lambda_expr));
+}
+
 fn pendingExhaustivenessMode(self: *const Self) ProblemStore.PendingStaticExhaustivenessMode {
     return self.exhaustiveness_context.pendingStaticMode();
 }
 
+/// Check a destructure's pattern against its value. Returns whether the site
+/// may need deciding when it runs: its pattern leaves values uncovered, or its
+/// judgment waits for a pending method choice and has recorded a provisional
+/// diagnostic until then.
 fn checkDestructureExhaustiveness(
     self: *Self,
     pattern_idx: CIR.Pattern.Idx,
@@ -42310,23 +42468,141 @@ fn checkDestructureExhaustiveness(
     region: Region,
 ) std.mem.Allocator.Error!bool {
     if (!try self.patternNeedsExhaustiveness(pattern_idx)) return false;
-    return try self.checkPatternExhaustiveness(pattern_idx, value_var, value_expr_idx, env, region);
+    return switch (try self.judgePatternExhaustiveness(pattern_idx, value_var, value_expr_idx, &.{}, env, region, .at_site)) {
+        .covered => false,
+        .uncovered, .waiting => true,
+    };
 }
 
-/// Check one pattern in an irrefutable binding position against its settled
+/// A `match` or destructure whose exhaustiveness judgment waits for the
+/// pending method choices that decide its scrutinee's rows (design.md
+/// "Exhaustiveness Waits For Pending Method Choices").
+const PostponedExhaustiveness = struct {
+    site: Site,
+    /// The rank the site was checked at. Every row its scrutinee reaches is
+    /// at this rank or an enclosing one, so a boundary at a deeper rank owns
+    /// none of them.
+    rank: Rank,
+    region: Region,
+    /// The lambdas the site is inside, in `postponed_exhaustiveness_lambdas`.
+    /// The callers of each choose what its signature reaches, so no judgment
+    /// of the site closes a payload variable found there.
+    lambdas: struct { start: usize, len: usize },
+
+    const Site = union(enum) {
+        match: CIR.Expr.Idx,
+        destructure: struct {
+            pattern: CIR.Pattern.Idx,
+            value_expr: CIR.Expr.Idx,
+            value_var: Var,
+        },
+    };
+};
+
+/// Where an exhaustiveness judgment runs, which decides what it does with a
+/// row its analysis would close while a pending method choice still decides
+/// that row.
+const ExhaustivenessJudgment = enum {
+    /// The construct's own check: the judgment is postponed, and a provisional
+    /// pending diagnostic stands for it until then.
+    at_site,
+    /// A check made once every definition's types have settled.
+    settled,
+    /// A postponed site judged at a generalization boundary: the boundary
+    /// decides a row it quantifies, and a row at an enclosing rank keeps the
+    /// site waiting for the boundary that owns it.
+    boundary,
+    /// A postponed site judged by the module's final pass, after every method
+    /// choice the module makes.
+    module_end,
+};
+
+const ExhaustivenessVerdict = enum {
+    /// Every value is covered, or a type error left nothing to analyze.
+    covered,
+    /// Some value is not covered, and a pending diagnostic records which.
+    uncovered,
+    /// The judgment waits for a pending method choice.
+    waiting,
+};
+
+/// Whether a pending method choice can still change an exhaustiveness
+/// analysis's `result` of `scrutinee`, in a way `judgment` must wait for: it
+/// decides a row the analysis would close, or, when the analysis leaves
+/// values uncovered, a payload variable that only that choice kept from
+/// closing (`awaiting_payloads`). Deciding either from the patterns alone
+/// would decide a type the method's signature decides (design.md
+/// "Exhaustiveness Waits For Pending Method Choices"). The rows such a choice
+/// decides go to `waiting_rows`; every other row is the patterns' to close.
+fn exhaustivenessAwaitsMethodChoice(
+    self: *Self,
+    result: exhaustive.CheckResult,
+    awaiting_payloads: []const Var,
+    scrutinee: Var,
+    judgment: ExhaustivenessJudgment,
+    env: *Env,
+    waiting_rows: *std.ArrayListUnmanaged(Var),
+) Allocator.Error!bool {
+    switch (judgment) {
+        .settled, .module_end => return false,
+        .at_site, .boundary => {},
+    }
+    var awaits = false;
+    if (!result.is_exhaustive) {
+        for (awaiting_payloads) |payload| if (self.methodChoiceKeepsWaiting(payload, judgment, env)) {
+            awaits = true;
+        };
+    }
+    if (result.ext_vars_to_close.len == 0) return awaits;
+    var signature_vars: std.ArrayListUnmanaged(Var) = .empty;
+    defer signature_vars.deinit(self.gpa);
+    try self.appendPendingMethodChoiceSignatures(&.{scrutinee}, env, &signature_vars);
+    if (signature_vars.items.len == 0) return awaits;
+    var decided: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer decided.deinit(self.gpa);
+    try self.collectReachedVars(signature_vars.items, &decided);
+    for (result.ext_vars_to_close) |row| {
+        const resolved = self.types.resolveVar(row);
+        if (!decided.contains(resolved.var_) or !self.methodChoiceKeepsWaiting(resolved.var_, judgment, env)) continue;
+        try waiting_rows.append(self.gpa, row);
+        awaits = true;
+    }
+    return awaits;
+}
+
+/// Whether a judgment waits for the pending method choice that decides
+/// `decided`. The site's own check always waits. A boundary decides what it
+/// quantifies, since a choice still pending there stays pending into the
+/// scheme as a `where` requirement; a variable at an enclosing rank waits for
+/// the boundary that owns it.
+fn methodChoiceKeepsWaiting(self: *Self, decided: Var, judgment: ExhaustivenessJudgment, env: *Env) bool {
+    return switch (judgment) {
+        .at_site => true,
+        .boundary => !env.var_pool.generalizesInnermostScope() or
+            @backingInt(self.types.resolveVar(decided).desc.rank) < @backingInt(env.rank()),
+        .settled, .module_end => false,
+    };
+}
+
+/// Judge one pattern in an irrefutable binding position against its
 /// scrutinee type. Only a destructure has a value expression: its tested free
 /// payload variables close, and the tags it constructs are known when it is a
 /// tag construction. Function parameters and iterator items have no such
-/// expression and must cover every inhabitant of their type.
-fn checkPatternExhaustiveness(
+/// expression, are judged once types have settled, and must cover every
+/// inhabitant of their type. `enclosing_lambdas` are a postponed
+/// destructure's own (`PostponedExhaustiveness`).
+fn judgePatternExhaustiveness(
     self: *Self,
     pattern_idx: CIR.Pattern.Idx,
     value_var: Var,
     value_expr_idx: ?CIR.Expr.Idx,
+    enclosing_lambdas: []const CIR.Expr.Idx,
     env: *Env,
     region: Region,
-) std.mem.Allocator.Error!bool {
-    if (!try self.patternNeedsExhaustiveness(pattern_idx)) return false;
+    judgment: ExhaustivenessJudgment,
+) std.mem.Allocator.Error!ExhaustivenessVerdict {
+    std.debug.assert((judgment == .settled) == (value_expr_idx == null));
+    const source: ProblemStore.ExhaustivenessSiteSource = .{ .destructure_pattern = pattern_idx };
 
     // Same reasoning as the match-expression analysis site: the analysis and
     // its union-closing see sub-patterns through the scrutinee row, so the
@@ -42343,6 +42619,8 @@ fn checkPatternExhaustiveness(
     // free payload variables of those alternatives and is analyzed once
     // more.
     var closed_free_payloads = value_expr_idx == null;
+    var awaiting_payloads: std.ArrayListUnmanaged(Var) = .empty;
+    defer awaiting_payloads.deinit(self.gpa);
     const result = while (true) {
         const attempt = exhaustive.checkDestructure(
             &self.exhaustiveness_arena,
@@ -42355,48 +42633,118 @@ fn checkPatternExhaustiveness(
             value_constructed_tags,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.TypeError => return false,
+            error.TypeError => {
+                // A type error the analysis meets is reported where it
+                // arose, so a postponed site withdraws its provisional
+                // diagnostic.
+                switch (judgment) {
+                    .at_site, .settled => {},
+                    .boundary, .module_end => self.problems.settlePendingStaticExhaustiveness(source, null),
+                }
+                return .covered;
+            },
         };
         if (attempt.is_exhaustive or closed_free_payloads) break attempt;
         closed_free_payloads = true;
-        if (!try self.closeFreeUncoveredPayloadVars(&.{pattern_idx}, value_constructed_tags, env, region)) break attempt;
+        if (!try self.closeFreeUncoveredPayloadVars(&.{pattern_idx}, value_constructed_tags, enclosing_lambdas, env, region, &awaiting_payloads)) break attempt;
     };
 
-    try self.closeExhaustiveVars(result, env, region, null);
-
-    if (!result.is_exhaustive) {
-        const value_snapshot = try self.snapshotVarForError(value_var);
-        const missing_patterns_start = self.problems.missing_patterns_backing.items.len;
-
-        for (result.missing_patterns) |pattern| {
-            const idx = try exhaustive.formatPattern(
-                &self.problems.extra_strings_backing,
-                &self.cir.common.idents,
-                &self.cir.common.strings,
-                pattern,
-                "_",
-            );
-            try self.problems.missing_patterns_backing.append(idx);
+    const empirical_region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(pattern_idx));
+    var waiting_rows: std.ArrayListUnmanaged(Var) = .empty;
+    defer waiting_rows.deinit(self.gpa);
+    const awaits_choice = try self.exhaustivenessAwaitsMethodChoice(result, awaiting_payloads.items, value_var, judgment, env, &waiting_rows);
+    try self.closeExhaustiveVars(result, waiting_rows.items, env, region, null);
+    if (awaits_choice) {
+        if (judgment == .at_site) {
+            try self.postponeExhaustiveness(.{ .destructure = .{ .pattern = pattern_idx, .value_expr = value_expr_idx.?, .value_var = value_var } }, env, region);
+            try self.problems.appendPendingStaticExhaustiveness(.destructure, self.pendingExhaustivenessMode(), source, empirical_region, try self.nonExhaustiveDestructureProblem(pattern_idx, value_var, result));
         }
-
-        const missing_patterns_range = problem.MissingPatternsRange{
-            .start = missing_patterns_start,
-            .count = self.problems.missing_patterns_backing.items.len - missing_patterns_start,
-        };
-
-        const empirical_region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(pattern_idx));
-        try self.problems.appendPendingStaticExhaustiveness(.destructure, self.pendingExhaustivenessMode(), .{ .destructure_pattern = pattern_idx }, empirical_region, .{
-            .non_exhaustive_destructure = .{
-                .pattern = pattern_idx,
-                .value_type = try self.problems.putExtraString(try self.snapshots.formatType(value_snapshot)),
-                .missing_patterns = missing_patterns_range,
-                .unlisted_missing = result.unlisted_missing,
-                .unlisted_tags_type = try self.unlistedTagsTypeDisplay(result.unlisted_tags_type),
-            },
-        });
-        return true;
+        return .waiting;
     }
-    return false;
+
+    const uncovered: ?problem.Problem = if (result.is_exhaustive) null else try self.nonExhaustiveDestructureProblem(pattern_idx, value_var, result);
+    switch (judgment) {
+        .at_site, .settled => if (uncovered) |pending_problem| {
+            try self.problems.appendPendingStaticExhaustiveness(.destructure, self.pendingExhaustivenessMode(), source, empirical_region, pending_problem);
+        },
+        .boundary, .module_end => self.problems.settlePendingStaticExhaustiveness(source, uncovered),
+    }
+    return if (uncovered == null) .covered else .uncovered;
+}
+
+/// The values of a destructure's scrutinee its pattern leaves uncovered.
+fn nonExhaustiveDestructureProblem(self: *Self, pattern_idx: CIR.Pattern.Idx, value_var: Var, result: exhaustive.CheckResult) Allocator.Error!problem.Problem {
+    const value_snapshot = try self.snapshotVarForError(value_var);
+    return .{ .non_exhaustive_destructure = .{
+        .pattern = pattern_idx,
+        .value_type = try self.problems.putExtraString(try self.snapshots.formatType(value_snapshot)),
+        .missing_patterns = try self.formatMissingPatterns(result.missing_patterns),
+        .unlisted_missing = result.unlisted_missing,
+        .unlisted_tags_type = try self.unlistedTagsTypeDisplay(result.unlisted_tags_type),
+    } };
+}
+
+/// Store the formatted missing patterns of an exhaustiveness analysis in the
+/// problem store.
+fn formatMissingPatterns(self: *Self, missing: []const exhaustive.Pattern) Allocator.Error!problem.MissingPatternsRange {
+    const missing_patterns_start = self.problems.missing_patterns_backing.items.len;
+    for (missing) |pattern| {
+        const idx = try exhaustive.formatPattern(
+            &self.problems.extra_strings_backing,
+            &self.cir.common.idents,
+            &self.cir.common.strings,
+            pattern,
+            "_",
+        );
+        try self.problems.missing_patterns_backing.append(idx);
+    }
+    return .{
+        .start = missing_patterns_start,
+        .count = self.problems.missing_patterns_backing.items.len - missing_patterns_start,
+    };
+}
+
+/// Record that a site checked at the current rank waits for a pending method
+/// choice.
+fn postponeExhaustiveness(self: *Self, site: PostponedExhaustiveness.Site, env: *Env, region: Region) Allocator.Error!void {
+    const start = self.postponed_exhaustiveness_lambdas.items.len;
+    for (self.return_constraint_frames.items) |frame| try self.postponed_exhaustiveness_lambdas.append(self.gpa, frame.lambda);
+    try self.postponed_exhaustiveness.append(self.gpa, .{
+        .site = site,
+        .rank = env.rank(),
+        .region = region,
+        .lambdas = .{ .start = start, .len = self.return_constraint_frames.items.len },
+    });
+}
+
+/// Judge every postponed exhaustiveness site this point owns
+/// (`postponed_exhaustiveness`). A generalization boundary judges the sites
+/// at its rank or deeper before it generalizes, after its pending method
+/// choices are made; a site whose rows a still-pending choice decides at an
+/// enclosing rank stays for that rank's boundary. The module's final pass
+/// judges every site that remains.
+fn judgePostponedExhaustiveness(self: *Self, judgment: ExhaustivenessJudgment, env: *Env) Allocator.Error!void {
+    std.debug.assert(judgment == .boundary or judgment == .module_end);
+    var index: usize = 0;
+    while (index < self.postponed_exhaustiveness.items.len) {
+        const postponed = self.postponed_exhaustiveness.items[index];
+        if (judgment == .boundary and @backingInt(postponed.rank) < @backingInt(env.rank())) {
+            index += 1;
+            continue;
+        }
+        const enclosing_lambdas = self.postponed_exhaustiveness_lambdas.items[postponed.lambdas.start..][0..postponed.lambdas.len];
+        const verdict = switch (postponed.site) {
+            .match => |match_expr| try self.judgeMatchExhaustiveness(match_expr, enclosing_lambdas, env, judgment),
+            .destructure => |destructure| try self.judgePatternExhaustiveness(destructure.pattern, destructure.value_var, destructure.value_expr, enclosing_lambdas, env, postponed.region, judgment),
+        };
+        switch (verdict) {
+            .waiting => index += 1,
+            // Judging a site can relate types, but never postpones another,
+            // so removing by index keeps the list's order.
+            .covered, .uncovered => _ = self.postponed_exhaustiveness.orderedRemove(index),
+        }
+    }
+    if (judgment == .module_end) std.debug.assert(self.postponed_exhaustiveness.items.len == 0);
 }
 
 /// The display name of the non-exhaustive nominal type whose unlisted tags
@@ -42444,7 +42792,7 @@ fn checkPatternExhaustivenessWithoutValue(
 
     const value_var = ModuleEnv.varFrom(pattern_idx);
     const region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(pattern_idx));
-    _ = try self.checkPatternExhaustiveness(pattern_idx, value_var, null, env, region);
+    _ = try self.judgePatternExhaustiveness(pattern_idx, value_var, null, &.{}, env, region, .settled);
 }
 
 // stmts //
@@ -47143,10 +47491,13 @@ fn pendingAccessJudgmentCounts(self: *const Self) PendingAccessJudgmentCounts {
 }
 
 /// The judgments every value generalization boundary runs before it
-/// generalizes: field kinds, then the tuple accesses whose results it owns.
+/// generalizes: field kinds, then the tuple accesses whose results it owns,
+/// then the exhaustiveness of the matches and destructures that waited for
+/// its method choices.
 fn judgePendingAccessesAtBoundary(self: *Self, env: *Env) std.mem.Allocator.Error!void {
     try self.judgeFieldKindsAtBoundary(env);
     try self.judgeTupleAccessesAtBoundary(env);
+    try self.judgePostponedExhaustiveness(.boundary, env);
 }
 
 fn judgeRecordUpdates(self: *Self, env: *Env) std.mem.Allocator.Error!void {
@@ -48791,6 +49142,12 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
             try self.checkAllConstraints(env);
         }
     }
+
+    // Every method choice a defaulted type decides has been made, so the
+    // matches and destructures that waited for one are judged against the
+    // settled types, and the rows they close are closed before any method on
+    // a plain tag union is decided below.
+    try self.judgePostponedExhaustiveness(.module_end, env);
 
     // Every definition has reached its boundary, so the methods called on the
     // plain records and tag unions still waiting are decided now, against
@@ -60342,7 +60699,7 @@ inline fn processDeferredDispatchEntryRelations(
 
                 const method_var = (try self.resolveDispatchTargetMethodVar(
                     deferred_constraint.var_,
-                    self.dispatch_derivation_by_child_fn_var.get(constraint.fn_var),
+                    self.dispatchLineageParent(constraint.fn_var),
                     constraint,
                     method_lookup,
                     cycle_method_expr_var,
@@ -71044,7 +71401,7 @@ pub fn createImportMapping(
                 const stmt_idx: CIR.Statement.Idx = @field(indices, spec.type_field);
 
                 // Every builtin index names a statement of the Builtin
-                // module (`validateBuiltinIndices`), never its node store's
+                // module (`builtinIndicesMatch`), never its node store's
                 // reserved node.
                 std.debug.assert(@backingInt(stmt_idx) != 0);
                 {

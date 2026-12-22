@@ -8595,7 +8595,8 @@ pub fn finishConstRoot(
     };
     module.const_templates.fillStoredConst(const_ref, stored);
     if (root.kind == .constant) {
-        module.exported_const_templates.fillStoredConst(const_ref, stored);
+        // A constant root's source is its top-level definition (checked above).
+        module.exported_const_templates.fillStoredConst(root.source.def, const_ref, stored);
     }
 }
 

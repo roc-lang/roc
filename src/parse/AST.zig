@@ -324,7 +324,7 @@ fn tokenizeReport(
 }
 
 /// Convert TokenizedRegion to base.Region for error reporting
-pub fn tokenizedRegionToRegion(self: *AST, tokenized_region: TokenizedRegion) base.Region {
+pub fn tokenizedRegionToRegion(self: *const AST, tokenized_region: TokenizedRegion) base.Region {
     const token_count: u32 = @intCast(self.tokens.tokens.len);
 
     // Ensure both start and end are within bounds
