@@ -2075,6 +2075,19 @@ pub fn addStmtRow(self: *Self, comptime T: type, row: T) Allocator.Error!lir_def
     return .fromPosition(@intCast(index));
 }
 
+/// Replace the out-of-line statement row `id` names, in place, so the
+/// statement naming it stays within its procedure's body chunk. Only a
+/// lowering that fixes a row's contents after its body is recorded uses it,
+/// before any pass reads the row (design.md "Loop Step Slots").
+pub fn replaceStmtRow(self: *Self, id: anytype, row: @TypeOf(id).Row) void {
+    const Id = @TypeOf(id);
+    comptime std.debug.assert(isStmtRowId(Id));
+    std.debug.assert(id != .none);
+    std.debug.assert(self.body_coordinator == null);
+    const column = comptime stmtRowColumn(Id.Row);
+    self.stmt_rows[column].getPtrImmediate(id.position()).* = row;
+}
+
 /// The out-of-line statement row `id` names, which must not be `none`.
 pub fn stmtRow(self: *const Self, id: anytype) @TypeOf(id).Row {
     const Id = @TypeOf(id);
@@ -2423,7 +2436,7 @@ pub fn noteStmtShapes(self: *Self, stmt: CFStmt) void {
             const row = self.stmtRow(dyn.data);
             if (row == .table_entry) self.shapes.static_literal = true;
             if (row == .call_erased) self.shapes.erased_call = true;
-            if (row == .closure) self.shapes.erased_pack = true;
+            if (row == .closure or row == .erased_slot) self.shapes.erased_pack = true;
         },
         .assign_call_erased => self.shapes.erased_call = true,
         .assign_packed_erased_fn => self.shapes.erased_pack = true,

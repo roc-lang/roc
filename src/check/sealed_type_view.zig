@@ -957,7 +957,7 @@ const ReachWalker = struct {
 /// Check `source` against the builtin module, publish it, and render every
 /// source type publication reached through the sealed type view, asserting
 /// that each child is a reached checked representative and each row is flat.
-const ViewTestError = @import("test/TestEnv.zig").TestEnvError || error{ CorruptArtifact, CorruptBuiltinArtifact, BuiltinArtifactVersionMismatch };
+const ViewTestError = @import("test/TestEnv.zig").TestEnvError || error{CorruptArtifact};
 
 fn expectViewRendersPublishedTypes(source: []const u8) ViewTestError!void {
     return expectViewRendersPublishedTypesAfterErrors(source, &.{});
@@ -980,7 +980,7 @@ fn expectViewRendersPublishedTypesAfterErrors(source: []const u8, expected_type_
     }
     try std.testing.expect(test_env.module_env.types.isSealed());
 
-    var builtin_artifact = try CheckedModuleArtifact.viewStaticBuiltin(compiled_builtins.builtin_artifact_bin, allocator, .{ .static_builtin = test_env.builtin_module.env });
+    var builtin_artifact = CheckedModuleArtifact.viewStaticBuiltin(compiled_builtins.builtin_artifact_bin, allocator, .{ .static_builtin = test_env.builtin_module.env });
     try builtin_artifact.attachSealedTypes(allocator, std.testing.io);
     defer builtin_artifact.deinitRetainingModuleEnv(allocator);
 
@@ -1003,7 +1003,9 @@ fn expectViewRendersPublishedTypesAfterErrors(source: []const u8, expected_type_
     defer module_index.deinit(allocator);
     const publication_keys = try checked_artifact.SealedTypeKeys.create(allocator, std.testing.io, module.moduleEnvConst());
     defer publication_keys.destroy();
-    var publication = try CheckedTypeStore.fromModule(allocator, module, &names, ModuleId{}, &imports, &.{}, &module_index, &.{}, &.{}, publication_keys);
+    var views = try checked_artifact.DependencyViewIndex.init(allocator, &imports, &.{}, &.{});
+    defer views.deinit(allocator);
+    var publication = try CheckedTypeStore.fromModule(allocator, module, &names, ModuleId{}, &imports, &.{}, &views, &module_index, &.{}, &.{}, publication_keys);
     defer publication.deinit(allocator);
 
     const view = publication.store.sealedView(module.moduleEnvConst());

@@ -15813,14 +15813,14 @@ const Builder = struct {
                 .draft => |fn_id| fn_id,
                 .final => return false,
             },
-            .callable_binding => return false,
+            .callable_binding, .callable_entry => return false,
         };
         const right_fn = switch (right) {
             .local => |local| switch (local) {
                 .draft => |fn_id| fn_id,
                 .final => return false,
             },
-            .callable_binding => return false,
+            .callable_binding, .callable_entry => return false,
         };
         const left_index = body_draft.template_spec_by_fn.get(left_fn) orelse return false;
         const right_index = body_draft.template_spec_by_fn.get(right_fn) orelse return false;
@@ -17663,14 +17663,35 @@ const DraftFnSlot = union(enum(u8)) {
     /// materializes it (`draftProcCalleeForSlot`). The slot names the
     /// binding, not a value, so one slot serves every call site.
     callable_binding: DraftCallableBindingCallee,
+    /// A `callable_binding` a generated body calls after relation freeze,
+    /// where no value can be restored: the entry definition that calls the
+    /// value (`callableBindingEntry`).
+    callable_entry: DraftCallableBindingEntry,
+};
+
+/// A computed callable's entry definition: a procedure of type `fn_node`
+/// whose body calls the binding's function value with its own arguments.
+const DraftCallableBindingEntry = struct {
+    def: DraftDefId,
+    fn_node: NodeId,
+};
+
+/// One entry definition a draft holds, and the call it is the entry of.
+const DraftPreparedCallableEntry = struct {
+    module: names.CheckedModuleDigest,
+    template: checked.CallableEvalTemplateId,
+    owner: DraftOwner,
+    entry: DraftCallableBindingEntry,
 };
 
 /// A computed callable's callee: the binding whose value a call restores,
-/// and the request node the value is restored at.
+/// the request node the value is restored at, and the evidence the call's
+/// edge supplies for the requirements the binding's entry wrapper takes.
 const DraftCallableBindingCallee = struct {
     module: names.CheckedModuleDigest,
     template: checked.CallableEvalTemplateId,
     fn_node: NodeId,
+    evidence: []const SpecEvidence,
     read: InstanceRead = .named,
 };
 
@@ -20629,6 +20650,7 @@ const BodyDraftStore = struct {
     /// generated representation then (design.md "Codec Representations").
     pending_codec_views: std.ArrayList(PendingCodecView),
     prepared_inspect_methods: std.ArrayList(DraftPreparedInspectMethod),
+    prepared_callable_entries: std.ArrayList(DraftPreparedCallableEntry),
     structural_eq_method_calls: std.ArrayList(DraftStructuralEqMethodCall),
     runtime_value_demands: std.ArrayList(DraftRuntimeValueDemand),
     runtime_demand_guard_frames: std.ArrayList(RuntimeDemandGuardFrame),
@@ -20637,6 +20659,9 @@ const BodyDraftStore = struct {
     impossibility_proofs: std.ArrayList(RuntimeImpossibilityProof),
     impossibility_proof_ids: std.ArrayList(RuntimeImpossibilityProofId),
     expr_impossibility_proofs: ImpossibilityProofColumn,
+    /// What `exprEvaluationIsUnobservable` settled for a constructor it
+    /// looked inside.
+    unobservable_exprs: collections.DenseMap(DraftExprId, bool),
     pat_impossibility_proofs: ImpossibilityProofColumn,
     stmt_impossibility_proofs: ImpossibilityProofColumn,
     nested_specs: std.ArrayList(DraftNestedSpec),
@@ -20827,6 +20852,7 @@ const BodyDraftStore = struct {
             .deferred_inspects = .empty,
             .pending_codec_views = .empty,
             .prepared_inspect_methods = .empty,
+            .prepared_callable_entries = .empty,
             .structural_eq_method_calls = .empty,
             .runtime_value_demands = .empty,
             .runtime_demand_guard_frames = .empty,
@@ -20835,6 +20861,7 @@ const BodyDraftStore = struct {
             .impossibility_proofs = .empty,
             .impossibility_proof_ids = .empty,
             .expr_impossibility_proofs = .{},
+            .unobservable_exprs = collections.DenseMap(DraftExprId, bool).init(allocator),
             .pat_impossibility_proofs = .{},
             .stmt_impossibility_proofs = .{},
             .nested_specs = .empty,
@@ -21031,6 +21058,7 @@ const BodyDraftStore = struct {
         self.stmt_impossibility_proofs.deinit(self.allocator);
         self.pat_impossibility_proofs.deinit(self.allocator);
         self.expr_impossibility_proofs.deinit(self.allocator);
+        self.unobservable_exprs.deinit();
         self.impossibility_proof_ids.deinit(self.allocator);
         self.impossibility_proofs.deinit(self.allocator);
         if (self.program_type_relocation) |*relocation| relocation.deinit();
@@ -21058,6 +21086,7 @@ const BodyDraftStore = struct {
         self.nested_spec_reuses.deinit(self.allocator);
         self.structural_eq_method_calls.deinit(self.allocator);
         self.prepared_inspect_methods.deinit(self.allocator);
+        self.prepared_callable_entries.deinit(self.allocator);
         self.deferred_inspects.deinit(self.allocator);
         self.pending_codec_views.deinit(self.allocator);
         self.deferred_structural_serializations.deinit(self.allocator);
@@ -21932,6 +21961,7 @@ const BodyDraftStore = struct {
         self.prepared_codec_calls.clearRetainingCapacity();
         self.prepared_codec_transitions.clearRetainingCapacity();
         self.prepared_inspect_methods.clearRetainingCapacity();
+        self.prepared_callable_entries.clearRetainingCapacity();
         self.structural_eq_method_calls.clearRetainingCapacity();
 
         self.active_callable_eval_bindings.clearRetainingCapacity();
@@ -21952,6 +21982,7 @@ const BodyDraftStore = struct {
         self.impossibility_proofs.clearRetainingCapacity();
         self.impossibility_proof_ids.clearRetainingCapacity();
         self.expr_impossibility_proofs.clearRetainingCapacity();
+        self.unobservable_exprs.clearRetainingCapacity();
         self.pat_impossibility_proofs.clearRetainingCapacity();
         self.stmt_impossibility_proofs.clearRetainingCapacity();
 
@@ -21983,6 +22014,7 @@ const BodyDraftStore = struct {
             self.prepared_codec_calls.items.len != 0 or
             self.prepared_codec_transitions.items.len != 0 or
             self.prepared_inspect_methods.items.len != 0 or
+            self.prepared_callable_entries.items.len != 0 or
             self.structural_eq_method_calls.items.len != 0 or
             self.runtime_value_demands.items.len != 0 or
             self.impossibility_proofs.items.len != 0 or
@@ -23689,7 +23721,7 @@ const FinalIdOffsets = struct {
                     .draft => |draft| self.fn_demand_shaped[@backingInt(draft)],
                     .final => false,
                 },
-                .callable_binding => false,
+                .callable_binding, .callable_entry => false,
             },
             .lifted, .declared_root, .value => false,
         };
@@ -23702,7 +23734,7 @@ const FinalIdOffsets = struct {
                     .draft => |draft| self.fnSlot(draft),
                     .final => |final| .{ .local = final },
                 },
-                .callable_binding => Common.invariant("a computed callable's slot reached procedure callee emission"),
+                .callable_binding, .callable_entry => Common.invariant("a computed callable's slot reached procedure callee emission"),
             } },
             .lifted => |lifted| .{ .lifted = lifted },
             .declared_root => Common.invariant("unresolved declared root reached Monotype emission"),
@@ -24261,6 +24293,9 @@ const InstantiatingNodeMap = struct {
     building_inline: [inline_building_cap]BuildingEntry = undefined,
     building_len: u32 = 0,
     building_overflow: std.ArrayListUnmanaged(BuildingEntry) = .empty,
+    /// Each overflow entry's position by key. A type nested deep in another
+    /// keeps every level building at once, so the overflow is not scanned.
+    overflow_index: collections.DenseMapUnmanaged(checked.CheckedTypeId, u32) = .empty,
 
     fn init(allocator: Allocator) InstantiatingNodeMap {
         return .{
@@ -24270,6 +24305,7 @@ const InstantiatingNodeMap = struct {
 
     fn deinit(self: *InstantiatingNodeMap) void {
         self.building_overflow.deinit(self.completed.allocator);
+        self.overflow_index.deinit(self.completed.allocator);
         self.completed.deinit();
     }
 
@@ -24282,6 +24318,7 @@ const InstantiatingNodeMap = struct {
     fn clearRetainingCapacity(self: *InstantiatingNodeMap) void {
         self.building_len = 0;
         self.building_overflow.clearRetainingCapacity();
+        self.overflow_index.clearRetainingCapacity();
         self.completed.clearRetainingCapacity();
     }
 
@@ -24300,19 +24337,20 @@ const InstantiatingNodeMap = struct {
         return self.building_inline[0..self.building_len];
     }
 
-    inline fn buildingSliceMut(self: *InstantiatingNodeMap) []BuildingEntry {
-        if (self.usingOverflow()) return self.building_overflow.items;
-        return self.building_inline[0..self.building_len];
+    /// The position of `key`'s building entry in `buildingSlice`.
+    fn buildingPosition(self: *const InstantiatingNodeMap, key: checked.CheckedTypeId) ?usize {
+        if (self.usingOverflow()) return if (self.overflow_index.get(key)) |position| position else null;
+        var i: usize = self.building_len;
+        while (i > 0) {
+            i -= 1;
+            if (self.building_inline[i].key == key) return i;
+        }
+        return null;
     }
 
     fn get(self: *const InstantiatingNodeMap, key: checked.CheckedTypeId) ?InstantiatingNode {
         if (self.building_len != 0) {
-            const slice = self.buildingSlice();
-            var i = slice.len;
-            while (i > 0) {
-                i -= 1;
-                if (slice[i].key == key) return .{ .building = slice[i].value };
-            }
+            if (self.buildingPosition(key)) |position| return .{ .building = self.buildingSlice()[position].value };
         }
         return .{ .node = self.completed.get(key) orelse return null };
     }
@@ -24322,27 +24360,29 @@ const InstantiatingNodeMap = struct {
     }
 
     fn putBuilding(self: *InstantiatingNodeMap, key: checked.CheckedTypeId, reserved: ?NodeId) Allocator.Error!void {
-        const slice = self.buildingSliceMut();
-        var i = slice.len;
-        while (i > 0) {
-            i -= 1;
-            if (slice[i].key == key) {
-                slice[i].value = reserved;
-                return;
+        const allocator = self.completed.allocator;
+        if (self.buildingPosition(key)) |position| {
+            if (self.usingOverflow()) {
+                self.building_overflow.items[position].value = reserved;
+            } else {
+                self.building_inline[position].value = reserved;
             }
-        }
-        if (self.usingOverflow()) {
-            try self.building_overflow.append(self.completed.allocator, .{ .key = key, .value = reserved });
-            self.building_len += 1;
             return;
         }
-        if (self.building_len < inline_building_cap) {
+        if (!self.usingOverflow() and self.building_len < inline_building_cap) {
             self.building_inline[self.building_len] = .{ .key = key, .value = reserved };
             self.building_len += 1;
             return;
         }
-        try self.building_overflow.ensureTotalCapacity(self.completed.allocator, inline_building_cap + 1);
-        self.building_overflow.appendSliceAssumeCapacity(self.building_inline[0..inline_building_cap]);
+        try self.building_overflow.ensureUnusedCapacity(allocator, inline_building_cap + 1);
+        if (!self.usingOverflow()) {
+            for (self.building_inline[0..inline_building_cap], 0..) |entry, position| {
+                try self.overflow_index.put(allocator, entry.key, @intCast(position));
+            }
+        }
+        const position: usize = if (self.usingOverflow()) self.building_overflow.items.len else inline_building_cap;
+        try self.overflow_index.put(allocator, key, @intCast(position));
+        if (!self.usingOverflow()) self.building_overflow.appendSliceAssumeCapacity(self.building_inline[0..inline_building_cap]);
         self.building_overflow.appendAssumeCapacity(.{ .key = key, .value = reserved });
         self.building_len += 1;
     }
@@ -24350,17 +24390,14 @@ const InstantiatingNodeMap = struct {
     fn removeBuilding(self: *InstantiatingNodeMap, key: checked.CheckedTypeId) bool {
         if (self.building_len == 0) return false;
         if (self.usingOverflow()) {
-            const items = self.building_overflow.items;
-            var i = items.len;
-            while (i > 0) {
-                i -= 1;
-                if (items[i].key == key) {
-                    _ = self.building_overflow.swapRemove(i);
-                    self.building_len -= 1;
-                    return true;
-                }
+            const removed = self.overflow_index.fetchRemove(key) orelse return false;
+            _ = self.building_overflow.swapRemove(removed.value);
+            if (removed.value < self.building_overflow.items.len) {
+                const moved = self.building_overflow.items[removed.value].key;
+                self.overflow_index.getPtr(moved).?.* = removed.value;
             }
-            return false;
+            self.building_len -= 1;
+            return true;
         }
         var i: usize = self.building_len;
         while (i > 0) {
@@ -24392,7 +24429,7 @@ const InstantiatingNodeMap = struct {
     /// Record a completed node that was never registered as `.building`.
     fn putCompletedOnly(self: *InstantiatingNodeMap, key: checked.CheckedTypeId, node: NodeId) Allocator.Error!void {
         if (std.debug.runtime_safety) {
-            for (self.buildingSlice()) |entry| std.debug.assert(entry.key != key);
+            std.debug.assert(self.buildingPosition(key) == null);
         }
         try self.completed.putPermanent(key, node);
     }
@@ -29021,7 +29058,7 @@ const BodyContext = struct {
         const callee = try self.methodTargetCalleeAtNode(lookup, request_node, null);
         try self.draft.prepared_inspect_methods.append(self.allocator, .{
             .value_node = node,
-            .callee = callee,
+            .callee = try self.preparedCallee(callee),
         });
         return true;
     }
@@ -51604,7 +51641,7 @@ const BodyContext = struct {
 
     fn requireLocalDraftSlot(self: *BodyContext, slot: DraftFnSlot) Allocator.Error!DraftFnTarget {
         return switch (slot) {
-            .callable_binding => Common.invariant("a computed callable's slot has no draft function"),
+            .callable_binding, .callable_entry => Common.invariant("a computed callable's slot has no draft function"),
             .local => |local| blk: {
                 switch (local) {
                     .draft => |draft_fn| {
@@ -51628,6 +51665,7 @@ const BodyContext = struct {
     ) Allocator.Error!NodeId {
         return switch (slot) {
             .callable_binding => |binding| binding.fn_node,
+            .callable_entry => |entry| entry.fn_node,
             .local => |local| switch (local) {
                 .draft => |draft_fn| try self.completedDraftCalleeWitness(
                     draft_fn,
@@ -55823,23 +55861,21 @@ const BodyContext = struct {
     ) Allocator.Error![]RecordFieldBind {
         const source_index_of_slot = try self.allocator.alloc(?usize, lowered.len);
         defer self.allocator.free(source_index_of_slot);
-        var in_source_order = true;
-        var previous: ?usize = null;
         var supplied: usize = 0;
         for (lowered, source_index_of_slot) |field, *source_index| {
-            const index = for (source_names, 0..) |name, position| {
+            source_index.* = for (source_names, 0..) |name, position| {
                 if (name == field.name) break position;
             } else null;
-            if (index != null) supplied += 1;
-            source_index.* = if (index != null and !(try self.exprEvaluationIsUnobservable(field.value))) index else null;
-            const ordered_index = source_index.* orelse continue;
-            if (previous) |prev| {
-                if (ordered_index < prev) in_source_order = false;
-            }
-            previous = ordered_index;
+            if (source_index.* != null) supplied += 1;
         }
         if (supplied != source_names.len) Common.invariant("record constructor did not lay out every supplied field");
-        if (in_source_order) return &.{};
+        // When the whole layout order follows the source, so does every part
+        // of it, whichever values are observable.
+        if (slotsFollowSource(source_index_of_slot)) return &.{};
+        for (lowered, source_index_of_slot) |field, *source_index| {
+            if (source_index.* != null and try self.exprEvaluationIsUnobservable(field.value)) source_index.* = null;
+        }
+        if (slotsFollowSource(source_index_of_slot)) return &.{};
 
         const by_source = try self.allocator.alloc(?RecordFieldBind, source_names.len);
         defer self.allocator.free(by_source);
@@ -55863,15 +55899,40 @@ const BodyContext = struct {
         return binds;
     }
 
+    /// Whether the slots that hold a source index hold them in ascending
+    /// order.
+    fn slotsFollowSource(source_index_of_slot: []const ?usize) bool {
+        var previous: usize = 0;
+        for (source_index_of_slot) |maybe_index| {
+            const index = maybe_index orelse continue;
+            if (index < previous) return false;
+            previous = index;
+        }
+        return true;
+    }
+
     /// Whether evaluating `root` can have no observable effect: it reads
     /// locals and builds values from literals and closures, and so cannot
     /// crash, call, print, or diverge. Moving such
     /// an evaluation before or after any other cannot be observed.
+    ///
+    /// Every record around a constructor asks about it again, so the answer
+    /// for each `root` is kept and nested constructors are looked inside
+    /// once. An answer that rests on a reservation another phase has yet to
+    /// fill is not kept. A kept `true` stays true: nothing it looked at is a
+    /// reservation or carries statements, so an in-place rewrite of one can
+    /// only make it a read of a local. A kept `false` may outlast such a
+    /// rewrite, which keeps an order nothing can observe.
     fn exprEvaluationIsUnobservable(self: *BodyContext, root: DraftExprId) Allocator.Error!bool {
         var work: std.ArrayList(DraftExprId) = .empty;
         defer work.deinit(self.allocator);
         try work.append(self.allocator, root);
         while (work.pop()) |expr_id| {
+            if (self.draft.unobservable_exprs.get(expr_id)) |unobservable| {
+                if (unobservable) continue;
+                try self.draft.unobservable_exprs.put(root, false);
+                return false;
+            }
             switch (self.draft.exprs.items[@backingInt(expr_id)].data) {
                 .local,
                 .unit,
@@ -55894,6 +55955,7 @@ const BodyContext = struct {
                 },
                 .pending_deferred,
                 .@"unreachable",
+                => return false,
                 .def_ref,
                 .static_data_candidate,
                 .comptime_value,
@@ -55928,9 +55990,13 @@ const BodyContext = struct {
                 .expect_err,
                 .expect,
                 .literal_rejected,
-                => return false,
+                => {
+                    try self.draft.unobservable_exprs.put(root, false);
+                    return false;
+                },
             }
         }
+        try self.draft.unobservable_exprs.put(root, true);
         return true;
     }
 
@@ -58914,7 +58980,7 @@ const BodyContext = struct {
                 break :blk templateSchemaIn(lookup.view, &template);
             },
             .local_proc => |local| self.scopeSchema(lookup.view, local.dispatch_scope),
-            .callable_binding => emptySchema(lookup.view),
+            .callable_binding => self.methodTargetSchema(lookup),
             .structural => unreachable, // methodLookupForEvidencePurpose keeps the target, whose structural kind was rejected above
         };
         const target = try self.builder.evidence_arena.allocator().create(SpecEvidenceTarget);
@@ -60345,17 +60411,21 @@ const BodyContext = struct {
         lookup: MethodLookup,
         binding: static_dispatch.CallableBindingTarget,
         request_fn_node: NodeId,
+        evidence_source: TargetEvidenceSource,
     ) Allocator.Error!DraftFnSlot {
         const source_fn_ty = lookup.target.callable_ty;
         var target_ctx = try self.substitutedMethodTargetContext(lookup);
         defer target_ctx.deinit();
         const target_root_node = try target_ctx.instNode(source_fn_ty);
         try self.relateEvidenceTargetRootToRequest(lookup.view, source_fn_ty, target_root_node, request_fn_node);
+        // The binding's type may keep a variable a requirement is on: the
+        // dispatch supplies it, as a read of the binding does.
+        const edge = try self.deriveTargetEdge(&target_ctx, self.methodTargetSchema(lookup), evidence_source);
         const read: InstanceRead = if (lookup.inspect_override) |override_ty|
             if (try lookup.view.types.rootHasIdentityVariables(override_ty)) .open_inspect_override else .named
         else
             .named;
-        return .{ .callable_binding = .{ .module = binding.module, .template = binding.template, .fn_node = request_fn_node, .read = read } };
+        return .{ .callable_binding = .{ .module = binding.module, .template = binding.template, .fn_node = request_fn_node, .evidence = edge.vector, .read = read } };
     }
 
     /// The procedure callee a call of `slot` names. A computed callable's
@@ -60367,11 +60437,95 @@ const BodyContext = struct {
                 self.builder.moduleForDigest(binding.module),
                 binding.template,
                 binding.fn_node,
-                &.{},
+                binding.evidence,
                 null,
                 binding.read,
             ) },
+            .callable_entry => |entry| .{ .value = try self.addExprWithTypeCell(
+                DraftTypeCell.fromGraphNode(entry.fn_node),
+                .{ .def_ref = .{ .draft = entry.def } },
+            ) },
         };
+    }
+
+    /// `slot` as a body generated after relation freeze calls it. Such a body
+    /// may call the slot any number of times and can restore no value, so a
+    /// computed callable's slot becomes its entry definition.
+    fn preparedCallee(self: *BodyContext, slot: DraftFnSlot) Allocator.Error!DraftFnSlot {
+        return switch (slot) {
+            .local, .callable_entry => slot,
+            .callable_binding => |binding| .{ .callable_entry = try self.callableBindingEntry(binding) },
+        };
+    }
+
+    /// The entry definition of the computed callable `binding` at its request
+    /// type. The definition is recorded before its body is lowered: the value
+    /// may build a generated body that calls the same binding.
+    fn callableBindingEntry(self: *BodyContext, binding: DraftCallableBindingCallee) Allocator.Error!DraftCallableBindingEntry {
+        for (self.draft.prepared_callable_entries.items) |prepared| {
+            if (prepared.template != binding.template) continue;
+            if (!moduleBytesEqual(prepared.module.bytes, binding.module.bytes)) continue;
+            if (!std.meta.eql(prepared.owner, self.draft.current_owner)) continue;
+            if (try self.sameEntryRequest(prepared.entry.fn_node, binding.fn_node)) return prepared.entry;
+        }
+        const entry: DraftCallableBindingEntry = .{
+            .def = try self.draft.reserveDef(self.draft.current_owner),
+            .fn_node = binding.fn_node,
+        };
+        try self.draft.prepared_callable_entries.append(self.allocator, .{
+            .module = binding.module,
+            .template = binding.template,
+            .owner = self.draft.current_owner,
+            .entry = entry,
+        });
+
+        // The definition is a procedure of its own, so a binding whose value
+        // is being computed around this one is not in its scope.
+        const enclosing = self.draft.active_callable_eval_bindings;
+        self.draft.active_callable_eval_bindings = .empty;
+        defer {
+            self.draft.active_callable_eval_bindings.deinit(self.allocator);
+            self.draft.active_callable_eval_bindings = enclosing;
+        }
+
+        const callee = switch (try self.draftProcCalleeForSlot(.{ .callable_binding = binding })) {
+            .value => |value| value,
+            .declared_root, .func, .lifted => Common.invariant("a computed callable's callee is not a function value"),
+        };
+        const function = try self.graph.functionNodes(binding.fn_node);
+        const params = try self.allocator.alloc(DraftTypedLocal, function.args.len);
+        defer self.allocator.free(params);
+        const args = try self.allocator.alloc(DraftExprId, function.args.len);
+        defer self.allocator.free(args);
+        for (function.args, params, args) |node, *param, *arg| {
+            const cell = DraftTypeCell.fromGraphNode(node);
+            param.* = .{ .local = try self.addLocalWithBinderCell(self.builder.symbols.fresh(), cell, null), .ty = cell };
+            arg.* = try self.addExprWithTypeCell(cell, .{ .local = param.local });
+        }
+        const ret_cell = DraftTypeCell.fromGraphNode(function.ret);
+        const body = try self.addExprWithTypeCell(ret_cell, .{ .call_value = .{
+            .callee = callee,
+            .args = try self.addExprSpan(args),
+        } });
+        self.draft.setDef(entry.def, .{
+            .symbol = self.builder.symbols.fresh(),
+            .fn_id = null,
+            .identity_seed = .{ .kind = "callable-binding-entry", .extra = callableBindingEntryIdentity(binding.module, binding.template) },
+            .decl_loc = self.exprLoc(body),
+            .args = try self.draft.addTypedLocalSpan(params),
+            .body = .{ .roc = body },
+            .ret = ret_cell,
+        });
+        return entry;
+    }
+
+    /// Whether two requests for one binding's entry are the same request: one
+    /// graph class, or two requests specialization keys on one type.
+    fn sameEntryRequest(self: *BodyContext, left: NodeId, right: NodeId) Allocator.Error!bool {
+        if (self.graph.sameClass(left, right)) return true;
+        const left_ty = (try self.specializationLookupTypeForNode(left)) orelse return false;
+        const right_ty = (try self.specializationLookupTypeForNode(right)) orelse return false;
+        return left_ty == right_ty or try self.typeStore().typeEql(self.nameStore(), left_ty, right_ty);
     }
 
     fn localMethodOwnerTemplate(
@@ -60879,7 +61033,7 @@ const BodyContext = struct {
             },
             .callable_binding => |binding| blk: {
                 if (alias_edge != null) Common.invariant("a method alias reached a computed callable target");
-                break :blk try self.callableBindingMethodCallee(lookup, binding, request_fn_node);
+                break :blk try self.callableBindingMethodCallee(lookup, binding, request_fn_node, evidence_source);
             },
             .structural => Common.invariant("structural method registry result has no callable procedure body"),
         };
@@ -61056,7 +61210,8 @@ const BodyContext = struct {
                 // A polymorphic binding's substitution is its entry
                 // wrapper's, which the target context seeds.
                 if (alias_edge != null) Common.invariant("a method alias reached a computed callable target");
-                break :blk try self.callableBindingMethodCallee(lookup, binding, request_fn_node);
+                const evidence_source: TargetEvidenceSource = if (self.dispatchTargetContract(plan)) |checked_contract| .{ .checked = checked_contract } else .derive;
+                break :blk try self.callableBindingMethodCallee(lookup, binding, request_fn_node, evidence_source);
             },
             .structural => Common.invariant("direct checked call targeted a structural derivation"),
         };
@@ -65436,7 +65591,7 @@ const BodyContext = struct {
             .shape_node = shape_node,
             .lookup = lookup,
             .callable_node = target_node,
-            .callee = callee,
+            .callee = try self.preparedCallee(callee),
         });
         return true;
     }
@@ -65575,7 +65730,7 @@ const BodyContext = struct {
             .shape_node = shape_node,
             .lookup = lookup,
             .callable_node = target_node,
-            .callee = callee,
+            .callee = try self.preparedCallee(callee),
         });
         return true;
     }
@@ -65604,7 +65759,7 @@ const BodyContext = struct {
             .shape_node = shape_node,
             .lookup = exact.lookup,
             .callable_node = exact.callable_node,
-            .callee = callee,
+            .callee = try self.preparedCallee(callee),
         });
     }
 
@@ -65944,7 +66099,7 @@ const BodyContext = struct {
             .shape_node = shape_node,
             .lookup = lookup,
             .callable_node = request_node,
-            .callee = callee,
+            .callee = try self.preparedCallee(callee),
         });
         return true;
     }
@@ -66027,7 +66182,7 @@ const BodyContext = struct {
             .shape_node = shape_node,
             .lookup = lookup,
             .callable_node = request_node,
-            .callee = callee,
+            .callee = try self.preparedCallee(callee),
         });
         return true;
     }
@@ -67573,7 +67728,7 @@ const BodyContext = struct {
         try self.draft.structural_eq_method_calls.append(self.allocator, .{
             .boundary = @intCast(boundary_index),
             .node = node,
-            .callee = callee,
+            .callee = try self.preparedCallee(callee),
         });
         added_method_call.* = true;
     }
@@ -75992,6 +76147,16 @@ fn literalRootIdentity(module: checked.ModuleId, expr_id: ExprSite) [32]u8 {
     hasher.update("roc.monotype.literal-root.v1");
     hasher.update(&module.bytes);
     hashU32(&hasher, expr_id.rawNode() orelse Common.invariant("a literal root's literal had no CIR node"));
+    return hasher.finalResult();
+}
+
+/// The computed callable an entry definition calls; its argument and return
+/// types join the definition's identity when the definition seals.
+fn callableBindingEntryIdentity(module: names.CheckedModuleDigest, template: checked.CallableEvalTemplateId) [32]u8 {
+    var hasher = TypeDigestHasher.init();
+    hasher.update("roc.monotype.callable-binding-entry.v1");
+    hasher.update(&module.bytes);
+    hashU32(&hasher, @backingInt(template));
     return hasher.finalResult();
 }
 

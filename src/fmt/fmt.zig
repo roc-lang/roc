@@ -2036,6 +2036,7 @@ const Formatter = struct {
             .lambda,
             .record_updater,
             .arrow_call,
+            .var_update_call,
             .bin_op,
             .unary_op,
             .if_then_else,
@@ -2062,13 +2063,12 @@ const Formatter = struct {
 
     /// The grouping parentheses of a pipe target.
     ///
-    /// The parser reads a `(` right after `|>` (or a legacy `->`) as grouping
-    /// that is not stored as a node: the grouped expression keeps its own
-    /// region, from the token after that `(` up to its matching `)`, and each
-    /// postfix written after the `)` wraps it in a node whose region starts
-    /// before the grouped expression: at the `(`, or at a legacy `->` for the
-    /// call it applies. So the grouped expression is the first node of the
-    /// target's postfix chain whose region starts after the `(`.
+    /// The parser reads a `(` right after `|>` as grouping that is not stored
+    /// as a node: the grouped expression keeps its own region, from the token
+    /// after that `(` up to its matching `)`, and each postfix written after
+    /// the `)` wraps it in a node whose region starts at the `(`. So the
+    /// grouped expression is the first node of the target's postfix chain
+    /// whose region starts after the `(`.
     fn pipeTargetGroup(fmt: *Formatter, pipe: AST.ArrowCall) ?PipeTargetGroup {
         const open = pipe.operator + 1;
         const open_tag = fmt.ast.tokens.tokenTag(open);
@@ -2156,6 +2156,7 @@ const Formatter = struct {
             .lambda,
             .record_updater,
             .arrow_call,
+            .var_update_call,
             .bin_op,
             .unary_op,
             .if_then_else,
@@ -2356,6 +2357,7 @@ const Formatter = struct {
                 .method_call,
                 .tuple_access,
                 .arrow_call,
+                .var_update_call,
                 .bin_op,
                 .suffix_single_question,
                 .unary_op,
@@ -2621,6 +2623,36 @@ const Formatter = struct {
                 },
                 else => return fmt.finishExpr(f),
             },
+            .var_update_call => |vu| switch (f.phase) {
+                0 => {
+                    f.phase = 1;
+                    if (fmt.postfixReceiverNeedsParens(vu.target)) {
+                        return call(parenthesizedFrame(null, vu.target, false));
+                    }
+                    return call(exprFrame(vu.target, .{}));
+                },
+                1 => {
+                    const target = result;
+                    const layout: PostfixLayout = if (target.ends_with_multiline_string_line)
+                        .continuation
+                    else if (multiline)
+                        .source
+                    else
+                        .compact;
+                    if (multiline) try fmt.formatPostfixBoundary(vu.operator(), layout, if (target.ends_with_multiline_string_line) .normal else format_behavior);
+                    try fmt.pushAll("->");
+                    if (multiline and try fmt.flushCommentsAfter(vu.operator())) {
+                        try fmt.pushIndent();
+                    }
+                    try fmt.pushTokenText(vu.method_token);
+                    // Only the argument list decides whether the call's
+                    // arguments are written on separate lines.
+                    const args_region = AST.TokenizedRegion{ .start = vu.method_token + 1, .end = vu.region.end };
+                    f.phase = 2;
+                    return call(try fmt.applyArgsFrame(args_region, fmt.ast.store.getCollectionLayout(f.ei), fmt.ast.store.exprSlice(vu.args)));
+                },
+                else => return fmt.finishExpr(f),
+            },
             .arrow_call => |ld| switch (f.phase) {
                 0 => {
                     f.phase = 1;
@@ -2722,6 +2754,7 @@ const Formatter = struct {
                         .method_call,
                         .tuple_access,
                         .arrow_call,
+                        .var_update_call,
                         .bin_op,
                         .suffix_single_question,
                         .unary_op,
@@ -3443,6 +3476,7 @@ const Formatter = struct {
                             .method_call,
                             .tuple_access,
                             .arrow_call,
+                            .var_update_call,
                             .bin_op,
                             .suffix_single_question,
                             .unary_op,
@@ -5323,6 +5357,7 @@ const Formatter = struct {
             .incomplete_access,
             .suffix_single_question,
             .arrow_call,
+            .var_update_call,
             .match,
             .block,
             .ellipsis,
@@ -5343,6 +5378,9 @@ const Formatter = struct {
             .ellipsis,
             .match,
             .record_updater,
+            // A pipe target ends before `->`, so a var update call starting
+            // one is written in parentheses.
+            .var_update_call,
             => true,
             .int,
             .frac,
@@ -5432,6 +5470,7 @@ const Formatter = struct {
                 .lambda,
                 .record_updater,
                 .arrow_call,
+                .var_update_call,
                 .bin_op,
                 .unary_op,
                 .if_then_else,
@@ -5513,6 +5552,7 @@ const Formatter = struct {
                 .lambda,
                 .record_updater,
                 .arrow_call,
+                .var_update_call,
                 .bin_op,
                 .unary_op,
                 .if_then_else,
@@ -5829,6 +5869,9 @@ const Formatter = struct {
                 (grouped and fmt.ast.store.getExpr(m.receiver) == .arrow_call and try fmt.exprChild(sink, m.receiver)) or
                 try child(fmt, sink, m.receiver) or
                 try fmt.itemsLayout(sink, AST.Expr.Idx, fmt.ast.store.exprSlice(m.args)),
+            .var_update_call => |v| fmt.ast.store.getCollectionLayout(expr_idx) == .expanded or
+                try child(fmt, sink, v.target) or
+                try fmt.itemsLayout(sink, AST.Expr.Idx, fmt.ast.store.exprSlice(v.args)),
             .nominal_apply => |na| fmt.ast.store.getCollectionLayout(expr_idx) == .expanded or
                 try child(fmt, sink, na.mapper) or
                 try fmt.itemsLayout(sink, AST.Expr.Idx, fmt.ast.store.exprSlice(na.args)),
@@ -6208,7 +6251,7 @@ fn groupedNode(ast: *const AST, node: u32) ?u32 {
             return if (items.len == 1) @backingInt(items[0]) else null;
         },
         .ty_parens => return @backingInt(ast.store.getTypeAnno(@fromBackingInt(node)).parens.anno),
-        .malformed, .root, .app_header, .module_header, .hosted_header, .package_header, .platform_header, .type_module_header, .default_app_header, .statement, .decl, .@"var", .expr, .crash, .dbg, .expect, .@"for", .for_bang, .@"while", .@"break", .@"return", .import, .file_import, .type_decl, .type_decl_nominal, .type_decl_opaque, .type_decl_where_alias, .type_anno, .exposed_item_lower, .exposed_item_upper, .exposed_item_upper_star, .ty_apply, .ty_var, .ty_underscore_var, .ty_ty, .ty_record, .ty_tuple, .ty_union, .ty_fn, .ty_underscore, .ty_record_field, .ty_record_field_defaulted, .where_mod_alias, .where_mod_method, .ty_header, .ident_patt, .var_ident_patt, .tag_patt, .int_patt, .frac_patt, .typed_int_patt, .typed_frac_patt, .string_patt, .single_quote_patt, .record_patt, .record_field_patt, .list_patt, .list_rest_patt, .tuple_patt, .underscore_patt, .alternatives_patt, .as_patt, .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .record, .record_field, .tag, .lambda, .apply, .record_update, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .arrow_method_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .record_builder, .nominal_record, .nominal_apply, .block, .for_expr, .for_bang_expr, .break_expr, .return_expr, .ellipsis, .branch, .collection_exposed, .collection_packages, .collection_where_clause, .targets_section, .target_entry, .symbol_map_entry, .target_file_string, .target_file_ident, .target_config, .target_config_entry, .target_config_value, .for_clause_type_alias, .requires_entry => return null,
+        .malformed, .root, .app_header, .module_header, .hosted_header, .package_header, .platform_header, .type_module_header, .default_app_header, .statement, .decl, .@"var", .expr, .crash, .dbg, .expect, .@"for", .for_bang, .@"while", .@"break", .@"return", .import, .file_import, .type_decl, .type_decl_nominal, .type_decl_opaque, .type_decl_where_alias, .type_anno, .exposed_item_lower, .exposed_item_upper, .exposed_item_upper_star, .ty_apply, .ty_var, .ty_underscore_var, .ty_ty, .ty_record, .ty_tuple, .ty_union, .ty_fn, .ty_underscore, .ty_record_field, .ty_record_field_defaulted, .where_mod_alias, .where_mod_method, .ty_header, .ident_patt, .var_ident_patt, .tag_patt, .int_patt, .frac_patt, .typed_int_patt, .typed_frac_patt, .string_patt, .single_quote_patt, .record_patt, .record_field_patt, .list_patt, .list_rest_patt, .tuple_patt, .underscore_patt, .alternatives_patt, .as_patt, .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .record, .record_field, .tag, .lambda, .apply, .record_update, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .arrow_method_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .record_builder, .nominal_record, .nominal_apply, .block, .for_expr, .for_bang_expr, .break_expr, .return_expr, .ellipsis, .branch, .collection_exposed, .collection_packages, .collection_where_clause, .targets_section, .target_entry, .symbol_map_entry, .target_file_string, .target_file_ident, .target_config, .target_config_entry, .target_config_value, .for_clause_type_alias, .requires_entry => return null,
     }
 }
 
@@ -6235,8 +6278,6 @@ fn nestedGroupings(ast: *const AST) u32 {
 /// printed without source positions does not record them:
 ///
 /// - carriage returns, which the tokenizer reads as trivia;
-/// - a legacy `->` call, which parses to the same pipe node as `|>`; the
-///   parentheses the migration adds are groupings;
 /// - an empty `exposing []` on an import and an empty `hosted {}` or
 ///   `requires {}` in a platform header, which the tree does not record;
 /// - layout, comments, separators and trailing commas.
@@ -6278,7 +6319,7 @@ fn normalizeDeliberateRewrites(gpa: std.mem.Allocator, ast: *AST) FormatAstError
                 }
                 nodes.set(@fromBackingInt(@as(u32, @intCast(i))), nodes.get(@fromBackingInt(operand)));
             },
-            .malformed, .root, .app_header, .module_header, .hosted_header, .package_header, .platform_header, .type_module_header, .default_app_header, .statement, .decl, .@"var", .expr, .crash, .dbg, .expect, .@"for", .for_bang, .@"while", .@"break", .import, .file_import, .type_decl, .type_decl_nominal, .type_decl_opaque, .type_decl_where_alias, .type_anno, .exposed_item_lower, .exposed_item_upper, .exposed_item_upper_star, .ty_apply, .ty_var, .ty_underscore_var, .ty_ty, .ty_record, .ty_tuple, .ty_union, .ty_fn, .ty_underscore, .ty_parens, .ty_record_field, .ty_record_field_defaulted, .where_mod_alias, .where_mod_method, .ty_header, .ident_patt, .var_ident_patt, .tag_patt, .int_patt, .frac_patt, .typed_int_patt, .typed_frac_patt, .string_patt, .single_quote_patt, .record_patt, .record_field_patt, .list_patt, .list_rest_patt, .tuple_patt, .underscore_patt, .alternatives_patt, .as_patt, .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .record_field, .tag, .lambda, .apply, .record_update, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .arrow_method_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .record_builder, .nominal_record, .nominal_apply, .block, .for_expr, .for_bang_expr, .break_expr, .ellipsis, .branch, .collection_exposed, .collection_packages, .collection_where_clause, .targets_section, .target_entry, .symbol_map_entry, .target_file_string, .target_file_ident, .target_config, .target_config_entry, .target_config_value, .for_clause_type_alias, .requires_entry => unreachable, // parsing marks only return statements and expressions
+            .malformed, .root, .app_header, .module_header, .hosted_header, .package_header, .platform_header, .type_module_header, .default_app_header, .statement, .decl, .@"var", .expr, .crash, .dbg, .expect, .@"for", .for_bang, .@"while", .@"break", .import, .file_import, .type_decl, .type_decl_nominal, .type_decl_opaque, .type_decl_where_alias, .type_anno, .exposed_item_lower, .exposed_item_upper, .exposed_item_upper_star, .ty_apply, .ty_var, .ty_underscore_var, .ty_ty, .ty_record, .ty_tuple, .ty_union, .ty_fn, .ty_underscore, .ty_parens, .ty_record_field, .ty_record_field_defaulted, .where_mod_alias, .where_mod_method, .ty_header, .ident_patt, .var_ident_patt, .tag_patt, .int_patt, .frac_patt, .typed_int_patt, .typed_frac_patt, .string_patt, .single_quote_patt, .record_patt, .record_field_patt, .list_patt, .list_rest_patt, .tuple_patt, .underscore_patt, .alternatives_patt, .as_patt, .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .record_field, .tag, .lambda, .apply, .record_update, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .arrow_method_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .record_builder, .nominal_record, .nominal_apply, .block, .for_expr, .for_bang_expr, .break_expr, .ellipsis, .branch, .collection_exposed, .collection_packages, .collection_where_clause, .targets_section, .target_entry, .symbol_map_entry, .target_file_string, .target_file_ident, .target_config, .target_config_entry, .target_config_value, .for_clause_type_alias, .requires_entry => unreachable, // parsing marks only return statements and expressions
         }
     }
 
@@ -6304,7 +6345,7 @@ fn normalizeDeliberateRewrites(gpa: std.mem.Allocator, ast: *AST) FormatAstError
         if (apply.args.span.len != 0) continue;
         switch (ast.store.getExpr(apply.@"fn")) {
             .apply, .method_call, .nominal_apply => continue,
-            .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .record_updater, .field_access, .tuple_access, .incomplete_access, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => nodes.set(@fromBackingInt(right), nodes.get(@fromBackingInt(@backingInt(apply.@"fn")))),
+            .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .record_updater, .field_access, .tuple_access, .incomplete_access, .arrow_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => nodes.set(@fromBackingInt(right), nodes.get(@fromBackingInt(@backingInt(apply.@"fn")))),
         }
     }
 
@@ -7195,24 +7236,10 @@ test "explicitly expanded function argument collections remain expanded" {
     );
 }
 
-test "issue 8851: arrow call with space before field access is idempotent" {
-    // Preserve the legacy grouping while migrating the arrow to a pipe.
-    const result = try moduleFmtsStable(std.testing.allocator, "a=0->b .c()", false);
-    defer std.testing.allocator.free(result);
-    try std.testing.expectEqualStrings("a = (0 |> b).c()\n", result);
-}
-
-test "issue 8851: arrow call with chained zero-arg applies is idempotent" {
-    // a = 0->b()().c() should format stably - must preserve ALL levels of function application
-    const result = try moduleFmtsStable(std.testing.allocator, "a = 0->b()().c()", false);
-    defer std.testing.allocator.free(result);
-    try std.testing.expectEqualStrings("a = (0 |> b()()).c()\n", result);
-}
-
-test "issue 8851: multiline arrow call with field access is idempotent" {
+test "issue 8851: multiline pipe with field access is idempotent" {
     // Multiline case from issue comment 1
     const result = try moduleFmtsStable(std.testing.allocator,
-        \\a=0->b
+        \\a=0|>b
         \\      .c()
     , false);
     defer std.testing.allocator.free(result);
@@ -7223,10 +7250,10 @@ test "issue 8851: multiline arrow call with field access is idempotent" {
     );
 }
 
-test "multiline arrow receiver in tuple is idempotent" {
+test "multiline pipe receiver in tuple is idempotent" {
     const result = try moduleFmtsStable(std.testing.allocator,
-        \\a=(0(0->X)
-        \\->X .a)
+        \\a=(0(0|>X)
+        \\|>X .a)
     , false);
     defer std.testing.allocator.free(result);
     try std.testing.expectEqualStrings(
@@ -7239,10 +7266,10 @@ test "multiline arrow receiver in tuple is idempotent" {
     );
 }
 
-test "multiline legacy arrow tuple access stays flat" {
+test "multiline pipe tuple access stays flat" {
     const result = try moduleFmtsStable(std.testing.allocator,
         \\x = value
-        \\    -> pair()
+        \\    |> pair()
         \\    .0
     , false);
     defer std.testing.allocator.free(result);
@@ -7257,7 +7284,7 @@ test "multiline legacy arrow tuple access stays flat" {
 
 test "multiline pipe result postfix preserves boundary comments" {
     const result = try moduleFmtsStable(std.testing.allocator,
-        \\x = value->pair() # keep with pipe
+        \\x = value |> pair() # keep with pipe
         \\    .first()
     , false);
     defer std.testing.allocator.free(result);
@@ -7368,61 +7395,6 @@ test "trailing comments count CRLF as one line ending" {
     const result = try moduleFmtsStable(std.testing.allocator, "a=0 # first\r\n# second\r\n", false);
     defer std.testing.allocator.free(result);
     try std.testing.expectEqualStrings("a = 0 # first\n# second\n", result);
-}
-
-test "issue 8851: tuple dispatch with chained zero-arg applies is idempotent" {
-    // ()->b()()() from issue comment 2
-    const result = try moduleFmtsStable(std.testing.allocator, "a=()->b()()()", false);
-    defer std.testing.allocator.free(result);
-    try std.testing.expectEqualStrings("a = () |> b()()()\n", result);
-}
-
-test "issue 8851: chained field access after arrow call is idempotent" {
-    // 0->b .c .d() - multiple field accesses, parentheses disambiguate
-    const result = try moduleFmtsStable(std.testing.allocator, "a=0->b .c .d()", false);
-    defer std.testing.allocator.free(result);
-    try std.testing.expectEqualStrings("a = (0 |> b).c.d()\n", result);
-}
-
-test "issue 8851: arrow call with uppercase tag (module-like) is idempotent" {
-    // 0->M .c - uppercase identifier parses as tag, not ident
-    // Dispatching to a tag is invalid, parentheses disambiguate the field access
-    const result = try moduleFmtsStable(std.testing.allocator, "a=0->M .c", false);
-    defer std.testing.allocator.free(result);
-    try std.testing.expectEqualStrings("a = (0 |> M).c\n", result);
-}
-
-test "formatter migrates expression arrows without changing type arrows" {
-    const result = try moduleFmtsStable(std.testing.allocator,
-        \\apply : a, (a -> b) -> b
-        \\apply = |value, fn| value->fn()
-    , false);
-    defer std.testing.allocator.free(result);
-    try std.testing.expectEqualStrings(
-        "apply : a, (a -> b) -> b\n" ++
-            "apply = |value, fn| value |> fn\n",
-        result,
-    );
-}
-
-test "formatter migrates legacy arrows with parenthesized lambda targets" {
-    const result = try moduleFmtsStable(std.testing.allocator, "a=(10->(|x|x+1),10->(|x|x+1)())", false);
-    defer std.testing.allocator.free(result);
-    try std.testing.expectEqualStrings("a = (10 |> (|x| x + 1), 10 |> (|x| x + 1))\n", result);
-}
-
-test "formatter keeps non-name-rooted legacy arrow targets grouped" {
-    const result = try moduleFmtsStable(std.testing.allocator,
-        \\a=x->({f: |v|v}.f)
-        \\b=x->((f,g))
-    , false);
-    defer std.testing.allocator.free(result);
-    try std.testing.expectEqualStrings(
-        "a = x |> ({ f: |v| v }.f)\n" ++
-            "\n" ++
-            "b = x |> ((f, g))\n",
-        result,
-    );
 }
 
 test "pipe accepts every surrounding whitespace combination and formatter inserts it" {
@@ -7619,12 +7591,6 @@ test "issue 11747: field-value grouping preserves ordinary and method calls" {
     }
 }
 
-test "formatter preserves an old arrow's postfix grouping during migration" {
-    const result = try moduleFmtsStable(std.testing.allocator, "a=foo->bar(baz).blah()", false);
-    defer std.testing.allocator.free(result);
-    try std.testing.expectEqualStrings("a = (foo |> bar(baz)).blah()\n", result);
-}
-
 test "pipe drops direct empty target argument lists" {
     const result = try moduleFmtsStable(std.testing.allocator, "a=(x|>foo(),x|>Ok(),x|>(|v|v)())", false);
     defer std.testing.allocator.free(result);
@@ -7656,21 +7622,12 @@ test "pipe keeps comments from removed empty argument lists" {
         \\a=x|>foo(
         \\ # keep me
         \\)
-        \\
-        \\b=x->foo(
-        \\ # keep old too
-        \\)
     , false);
     defer std.testing.allocator.free(result);
     try std.testing.expectEqualStrings(
         "a = x\n" ++
             "\t|>\n" ++
             "\t# keep me\n" ++
-            "\tfoo\n" ++
-            "\n" ++
-            "b = x\n" ++
-            "\t|>\n" ++
-            "\t# keep old too\n" ++
             "\tfoo\n",
         result,
     );
@@ -7742,18 +7699,15 @@ test "pipe targets ending in question marks stay unparenthesized" {
 test "issue 10510: empty call controls pipe question suffix precedence" {
     // Repro for https://github.com/roc-lang/roc/issues/10510
     const result = try moduleFmtsStable(std.testing.allocator,
-        \\from_arrow = a->f()?
         \\with_call = a |> f()?
         \\without_call = a |> f?
         \\parenthesized_result = (a |> f)?
-        \\chain = a->f()?->g()?->h()?
+        \\chain = a |> f()? |> g()? |> h()?
     , false);
     defer std.testing.allocator.free(result);
 
     try std.testing.expectEqualStrings(
-        "from_arrow = a |> f()?\n" ++
-            "\n" ++
-            "with_call = a |> f()?\n" ++
+        "with_call = a |> f()?\n" ++
             "\n" ++
             "without_call = a |> f?\n" ++
             "\n" ++
@@ -7773,15 +7727,15 @@ test "issue 10517: fallible pipe chain stays flat after formatting" {
         \\        .write(2)?
         \\        .write(3)?
         \\        .read()?
-        \\        -> expect_value(1)
+        \\        |> expect_value(1)
         \\        .write(4)?
         \\        .overwrite(5)
         \\        .read()?
-        \\        -> expect_value(3)
+        \\        |> expect_value(3)
         \\        .read()?
-        \\        -> expect_value(4)
+        \\        |> expect_value(4)
         \\        .read()?
-        \\        -> expect_value(5)
+        \\        |> expect_value(5)
         \\
         \\    Bool.True
         \\}
@@ -7825,12 +7779,12 @@ test "parenthesized pipe receivers drop direct empty target arguments" {
     try std.testing.expectEqualStrings("x = (foo |> bar).baz()\n", result);
 }
 
-test "issue 10478: multiline legacy arrow receiver stays flat" {
+test "issue 10478: multiline pipe receiver stays flat" {
     // Repro for https://github.com/roc-lang/roc/issues/10478
     const result = try moduleFmtsStable(std.testing.allocator,
         \\x = a
         \\    .b()
-        \\    ->C.d()
+        \\    |>C.d()
         \\    .e()
     , false);
     defer std.testing.allocator.free(result);
@@ -7878,7 +7832,7 @@ test "issue 9785: multiline string followed by tuple access formats to valid sou
 test "issue 10817: parenthesized multiline string pipe target stays expanded" {
     // https://github.com/roc-lang/roc/issues/10817
     const result = try moduleFmtsStable(std.testing.allocator,
-        \\a=()->(\\
+        \\a=()|>(\\
         \\)
     , false);
     defer std.testing.allocator.free(result);
@@ -8103,15 +8057,6 @@ test "issue 11176: grouped expression layout follows formatted children" {
     }
 }
 
-test "issue 11273: nominal record mapped from an arrow call is idempotent" {
-    // Repro for https://github.com/roc-lang/roc/issues/11273
-    // `->` takes only the ident as its target, so `{}->k` is the mapper of the
-    // nominal record. Preserve that grouping while migrating the arrow to a pipe.
-    const result = try moduleFmtsStable(std.testing.allocator, "a=({}->k.{})", false);
-    defer std.testing.allocator.free(result);
-    try std.testing.expectEqualStrings("a = (({} |> k).{})\n", result);
-}
-
 test "issue 11273: nominal record formatting preserves mapper ownership" {
     const Grouping = struct {
         fn unwrap(ast: *const AST, idx: AST.Expr.Idx) AST.Expr {
@@ -8132,13 +8077,6 @@ test "issue 11273: nominal record formatting preserves mapper ownership" {
         pipe_target: bool = false,
         expected: ?[]const u8 = null,
     }{
-        .{ .input = "a=({}->k.{})", .mapper_tag = .arrow_call },
-        .{ .input = "a={}->k.{}", .mapper_tag = .arrow_call },
-        .{ .input = "a={}\n->k.{}", .mapper_tag = .arrow_call, .expected = "a = (\n\t{}\n\t\t|> k\n).{}\n" },
-        .{ .input = "a=({}-> # target\nk.{})", .mapper_tag = .arrow_call },
-        .{ .input = "a={}-> # target\nk.{}", .mapper_tag = .arrow_call, .expected = "a = (\n\t{}\n\t\t|> # target\n\t\tk\n).{}\n" },
-        .{ .input = "a={}->k # mapper\n.{}", .mapper_tag = .arrow_call, .expected = "a = ({} |> k) # mapper\n.{}\n" },
-        .{ .input = "a=({}->k).{field:1}", .mapper_tag = .arrow_call },
         .{ .input = "a=x|>k.{}", .mapper_tag = .ident, .pipe_target = true },
         .{ .input = "a=x|>(a+b).{}", .mapper_tag = .bin_op, .pipe_target = true },
         .{ .input = "a=x|>(a+ # operand\nb).{}", .mapper_tag = .bin_op, .pipe_target = true },
@@ -8172,13 +8110,6 @@ test "issue 11273: nominal record formatting preserves mapper ownership" {
             try std.testing.expect(record == .nominal_record);
             const mapper = Grouping.unwrap(ast, record.nominal_record.mapper);
             try std.testing.expectEqual(case.mapper_tag, std.meta.activeTag(mapper));
-            if (mapper == .arrow_call) {
-                try std.testing.expectEqual(AST.PipeTargetKind.ordinary, mapper.arrow_call.target_kind);
-                try std.testing.expect(Grouping.unwrap(ast, mapper.arrow_call.left) == .record);
-                const target = Grouping.unwrap(ast, mapper.arrow_call.right);
-                try std.testing.expect(target == .ident);
-                try std.testing.expectEqualStrings("k", ast.resolve(target.ident.token));
-            }
             try std.testing.expect(ast.store.getExpr(record.nominal_record.backing) == .record);
         }
     }
@@ -10491,7 +10422,7 @@ test "issue 12145: fuzzed layouts are stable" {
             "\n" ++
             "\n" ++
             "v9]\n",
-        "f0 = {}->\n" ++
+        "f0 = {}|>\n" ++
             "f1(\n" ++
             "# c3\n" ++
             ")\n",
@@ -11050,11 +10981,6 @@ test "meaning oracle accepts a dropped redundant tag union extension" {
     try expectFormatsPreservingAst("parse : Str -> [Fail, Ok, ..]\nparse = |_| Ok\n", "parse : Str -> [Fail, Ok]\nparse = |_| Ok\n", .{});
 }
 
-test "meaning oracle accepts the legacy arrow migration" {
-    try expectFormatsPreservingAst("a=foo->bar(baz).blah()", "a = (foo |> bar(baz)).blah()\n", .{});
-    try expectFormatsPreservingAst("a=x->f()?", "a = x |> f()?\n", .{});
-}
-
 test "meaning oracle accepts a dropped empty pipe target argument list" {
     try expectFormatsPreservingAst("a=(x|>foo(),x|>Ok(),x|>(|v|v)())", "a = (x |> foo, x |> Ok, x |> (|v| v))\n", .{});
     try expectFormatsPreservingAst("x = (foo |> bar()).baz()", "x = (foo |> bar).baz()\n", .{});
@@ -11117,7 +11043,7 @@ fn expectMeaningChanged(expected: FormatPreservingAstError, input: []const u8, f
 }
 
 test "meaning oracle rejects a question suffix moved onto a pipe target (issue 10510)" {
-    try expectMeaningChanged(error.AstChanged, "x = a->f()?\n", "x = a |> f?\n", .{});
+    try expectMeaningChanged(error.AstChanged, "x = a |> f()?\n", "x = a |> f?\n", .{});
 }
 
 test "meaning oracle rejects an application whose callee lost its parentheses (issue 11747)" {
@@ -11168,16 +11094,6 @@ test "comments lose trailing tabs as well as spaces" {
     try expectFormatsPreservingAst("x = [\n\t1, # a \t\n]\n", "x = [\n\t1, # a\n]\n", .{});
 }
 
-test "legacy arrow to a record field migrates to a pipe to that field" {
-    // `->` reads `rec.f` as a field access, as `|>` does, so the migrated
-    // pipe calls the same field.
-    try expectFormatsPreservingAst("x = \"h\"->d.e()", "x = \"h\" |> d.e\n", .{});
-    try expectFormatsPreservingAst("x = \"h\"->d.e", "x = \"h\" |> d.e\n", .{});
-    try expectFormatsPreservingAst("x = \"h\"->d.e(1)", "x = \"h\" |> (d.e)(1)\n", .{});
-    try expectFormatsPreservingAst("x = a->d.e.f", "x = (a |> d.e).f\n", .{});
-    try expectFormatsPreservingAst("x = a->pf.Stdout.line!", "x = a |> pf.Stdout.line!\n", .{});
-}
-
 test "a declaration whose `=` starts the next line keeps the space after `=`" {
     try expectFormatsPreservingAst(
         "f = || {\n\ta\n\t\t= 1\n\tvar $b\n\t\t= 1\n\t(a, $b)\n}\n",
@@ -11189,6 +11105,52 @@ test "a declaration whose `=` starts the next line keeps the space after `=`" {
         "f = || {\n\ta # c1\n\t\t= # c2\n\t\t\t1\n\ta\n}\n",
         .{},
     );
+}
+
+test "var update calls format as written" {
+    try expectFormatsPreservingAst(
+        "f = |c| {\n\tvar $c = c\n\t$c->bump(1)\n\tn = $c->next()?\n\t$c->check() ? |_| Bad\n\tn\n}\n",
+        "f = |c| {\n\tvar $c = c\n\t$c->bump(1)\n\tn = $c->next()?\n\t$c->check() ? |_| Bad\n\tn\n}\n",
+        .{},
+    );
+}
+
+test "a comment between a var update call's arrow and its method is kept" {
+    const result = try moduleFmtsStable(std.testing.allocator,
+        \\f = |c| {
+        \\    var $c = c
+        \\    $c->
+        \\        # keep me
+        \\        bump(1)
+        \\    $c
+        \\}
+    , false);
+    defer std.testing.allocator.free(result);
+    try std.testing.expect(std.mem.find(u8, result, "# keep me") != null);
+}
+
+test "a var update call's value keeps the parentheses and return that make it a value" {
+    // Without its parentheses or `return`, a block's last line written as a
+    // var update call is a statement instead of a value.
+    try expectFormatsPreservingAst(
+        "f = |c| {\n\tvar $c = c\n\t($c->next())\n}\n",
+        "f = |c| {\n\tvar $c = c\n\t($c->next())\n}\n",
+        .{},
+    );
+    try expectFormatsPreservingAst(
+        "f = |c| {\n\tvar $c = c\n\treturn $c->next()\n}\n",
+        "f = |c| {\n\tvar $c = c\n\treturn $c->next()\n}\n",
+        .{},
+    );
+    try expectFormatsPreservingAst(
+        "f = |c| {\n\tvar $c = c\n\treturn $c->next()?\n}\n",
+        "f = |c| {\n\tvar $c = c\n\treturn $c->next()?\n}\n",
+        .{},
+    );
+    try expectFormatsPreservingAst("x = ($c->next())?\n", "x = ($c->next())?\n", .{});
+    try expectFormatsPreservingAst("x = ($c->next()).g()\n", "x = ($c->next()).g()\n", .{});
+    try expectFormatsPreservingAst("x = y |> ($c->next()).g()\n", "x = y |> ($c->next()).g()\n", .{});
+    try expectFormatsPreservingAst("x = y |> ($c->next())\n", "x = y |> ($c->next())\n", .{});
 }
 
 test "issue 14082: single-line type decl and where alias decide where line break from gap only" {

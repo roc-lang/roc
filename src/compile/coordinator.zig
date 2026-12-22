@@ -3294,7 +3294,7 @@ pub const Coordinator = struct {
             const platform_root = self.findRootModule(.platform).?;
             const platform = platform_root.mod.checkedArtifact().?;
             if (platform.evaluation_state == .prepared) {
-                if (platform.root_requests.compile_time_requests.items().len == 0) {
+                if (platform.root_requests.compile_time_schedule.items().len == 0) {
                     // No evaluator is needed to finish this parametric module.
                     // App checking and runtime roots still share one program.
                     var stores = std.ArrayList(PendingStore).empty;
@@ -4083,7 +4083,8 @@ pub const Coordinator = struct {
                 // The platform-alone pass completed every demanded value.
                 // A different strategy can still need its function form.
                 if (artifact.hasUnboundPlatformRequirements()) {
-                    for (artifact.root_requests.compile_time_requests.items()) |request| {
+                    for (artifact.root_requests.compile_time_schedule.items()) |request_order| {
+                        const request = artifact.root_requests.requests.items()[request_order];
                         const root = artifact.compile_time_roots.root(request.compile_time_root.get().?);
                         if (root.needsEvaluation(self.specialization_strategy) and root.boxy_value == null and
                             (root.payload == .pending or root.payload == .unevaluated))
@@ -4192,7 +4193,7 @@ pub const Coordinator = struct {
         // The program's entrypoint roots, with everything any runtime
         // consumer of them materializes, whatever the command.
         const entrypoint_requests = if (!explicit_runtime and program_root != null)
-            try lir.CheckedPipeline.selectPlatformEntrypointRoots(self.gpa, root.root_requests.runtime_requests.items())
+            try lir.CheckedPipeline.selectPlatformEntrypointRoots(self.gpa, root.root_requests.runtimeRequests())
         else
             &.{};
         defer if (!explicit_runtime and program_root != null) self.gpa.free(entrypoint_requests);
@@ -4335,7 +4336,8 @@ pub const Coordinator = struct {
     /// (`CheckedModuleArtifact.hasUnevaluatedRequests`).
     fn unevaluatedRequestCount(artifact: *const CheckedArtifact.CheckedModuleArtifact, strategy: base.SpecializationStrategy) usize {
         var count: usize = 0;
-        for (artifact.root_requests.compile_time_requests.items()) |request| {
+        for (artifact.root_requests.compile_time_schedule.items()) |request_order| {
+            const request = artifact.root_requests.requests.items()[request_order];
             const root = request.compile_time_root.get() orelse continue;
             if (artifact.compile_time_roots.root(root).needsEvaluation(strategy)) count += 1;
         }
@@ -4612,7 +4614,7 @@ pub const Coordinator = struct {
     /// modules waiting for the decision are released.
     fn decidePlatformPass(self: *Coordinator, platform: *const CheckedArtifact.CheckedModuleArtifact) Allocator.Error!void {
         const plan = &self.early_plan.?;
-        const possible = platform.evaluation_state == .prepared and platform.root_requests.compile_time_requests.items().len != 0;
+        const possible = platform.evaluation_state == .prepared and platform.root_requests.compile_time_schedule.items().len != 0;
         plan.platform_pass = if (possible) .possible else .impossible;
         defer plan.platform_waiters.clearRetainingCapacity();
         if (possible) return;
@@ -4843,7 +4845,8 @@ pub const Coordinator = struct {
     /// Whether any requested root of `artifact` is unevaluated under some
     /// specialization strategy, so a later compilation can reopen it.
     fn hasUnevaluatedRequestsUnderAnyStrategy(artifact: *const CheckedArtifact.CheckedModuleArtifact) bool {
-        for (artifact.root_requests.compile_time_requests.items()) |request| {
+        for (artifact.root_requests.compile_time_schedule.items()) |request_order| {
+            const request = artifact.root_requests.requests.items()[request_order];
             const root = request.compile_time_root.get() orelse continue;
             const payload = artifact.compile_time_roots.root(root).payload;
             if (payload == .unevaluated or payload == .pending) return true;
@@ -7913,6 +7916,25 @@ pub const Coordinator = struct {
         };
     }
 
+    /// Show `region` of `source` in `report`, as the module's own
+    /// diagnostics show their spans.
+    fn addSourceRegionToReport(
+        report: *Report,
+        source: *const base.CommonEnv,
+        region: base.Region,
+        filename: []const u8,
+    ) Allocator.Error!void {
+        const region_info = source.getRegionInfo(region) catch
+            coordinatorInvariant("an import's region lies outside its module's source", .{});
+        try report.document.addSourceRegion(
+            region_info,
+            .error_highlight,
+            filename,
+            source.source,
+            source.line_starts.items(),
+        );
+    }
+
     /// Normalize one parser-recorded local import into the discovered-import
     /// entry the coordinator registers, reporting an import that traverses
     /// above the package source root.
@@ -7928,6 +7950,7 @@ pub const Coordinator = struct {
         worker_alloc: Allocator,
         scratch: Allocator,
         task: ParseTask,
+        source: *const base.CommonEnv,
         local_import: module_discovery.LocalImport,
         discovered: *std.ArrayList(DiscoveredLocalImport),
         reports: *std.ArrayList(Report),
@@ -7946,6 +7969,12 @@ pub const Coordinator = struct {
                 .source,
             );
             try appendReportOwned(worker_alloc, reports, report);
+            try addSourceRegionToReport(
+                &reports.items[reports.items.len - 1],
+                source,
+                local_import.region,
+                task.path,
+            );
             try discovered.append(worker_alloc, .{
                 .import_name = owned_import_name,
                 .target = .rejected,
@@ -8120,19 +8149,19 @@ pub const Coordinator = struct {
             check.module_reports.deinit(worker_alloc, &stage.reports);
         }
 
-        if (record.diagnostics.len != 0) {
-            // A diagnostic's report reads the source and its line starts, from
-            // the common store the environment body begins with. Only that
-            // store is viewed here.
-            const serialized: *const ModuleEnv.Serialized = @ptrCast(@alignCast(bodies.env_body.ptr));
-            if (base.checks_cache_contents) collections.validateSerializedRelocations(base.CommonEnv.Serialized, &serialized.common, bodies.env_body.len) catch
+        // A diagnostic's or an import's report reads the source and its line
+        // starts, from the common store the environment body begins with.
+        // Only that store is viewed here.
+        const serialized: *const ModuleEnv.Serialized = @ptrCast(@alignCast(bodies.env_body.ptr));
+        if (base.checks_cache_contents and (record.diagnostics.len != 0 or record.local_imports.len != 0))
+            collections.validateSerializedRelocations(base.CommonEnv.Serialized, &serialized.common, bodies.env_body.len) catch
                 coordinatorInvariant("a canonicalized cache entry's common store fails validation", .{});
-            const common = serialized.common.deserializeInto(@intFromPtr(bodies.env_body.ptr), source);
-            for (0..record.diagnostics.len) |i| {
-                const resolved = record.diagnostic(i);
-                const rep = try AST.resolvedDiagnosticToReport(resolved, &common, worker_alloc, task.path);
-                try appendReportOwned(worker_alloc, &stage.reports, rep);
-            }
+        const common = serialized.common.deserializeInto(@intFromPtr(bodies.env_body.ptr), source);
+
+        for (0..record.diagnostics.len) |i| {
+            const resolved = record.diagnostic(i);
+            const rep = try AST.resolvedDiagnosticToReport(resolved, &common, worker_alloc, task.path);
+            try appendReportOwned(worker_alloc, &stage.reports, rep);
         }
 
         for (0..record.local_imports.len) |i| {
@@ -8141,10 +8170,12 @@ pub const Coordinator = struct {
                 worker_alloc,
                 task_allocs.scratch,
                 task,
+                &common,
                 .{
                     .import_name = local_import.import_name,
                     .base = local_import.base,
                     .parent_count = local_import.parent_count,
+                    .region = local_import.region,
                 },
                 &stage.local_imports,
                 &stage.reports,
@@ -8248,6 +8279,7 @@ pub const Coordinator = struct {
                 worker_alloc,
                 task_allocs.scratch,
                 task,
+                &env.common,
                 local_import,
                 &discovered_local_imports,
                 &reports,
@@ -8396,6 +8428,7 @@ pub const Coordinator = struct {
                 .import_name = local_import.import_name,
                 .base = local_import.base,
                 .parent_count = local_import.parent_count,
+                .region = local_import.region,
             });
         }
 
@@ -9247,7 +9280,7 @@ fn compileAppRootIdentityExpecting(
         if (template.forwarded_lookup != .none) forwarded_callable_count += 1;
     }
     return .{
-        .compile_time_request_count = root.root_requests.compile_time_requests.items().len,
+        .compile_time_request_count = root.root_requests.compile_time_schedule.items().len,
         .compile_time_debug_count = root.compile_time_debug.entries.items().len,
         .artifact_key = root.codeGenerationKey().bytes,
         .module_identity_hash = root.module_identity.stable_hash,
@@ -9538,7 +9571,7 @@ test "prepared checked imports finalize after frontend and release abandoned dia
         const artifact = helper_mod.checkedArtifact().?;
         try std.testing.expectEqual(.prepared, artifact.evaluation_state);
         try std.testing.expect(helper_mod.pending_evaluation != null);
-        try std.testing.expect(artifact.root_requests.compile_time_requests.items().len > 0);
+        try std.testing.expect(artifact.root_requests.compile_time_schedule.items().len > 0);
         try std.testing.expectEqual(@as(usize, 0), artifact.const_store.values.items().len);
         const imported = CheckedArtifact.importedView(artifact);
         try std.testing.expect(imported.exported_const_templates.templates.len > 0);
@@ -14449,7 +14482,7 @@ test "test discovery after edits never hides invalid literals or observations" {
     ;
     const Run = struct {
         const Result = struct { errors: bool, observed: bool };
-        fn run(gpa: Allocator, directory: []const u8, path: []const u8) error{ AbsolutePlatformPath, AccessDenied, BuiltinArtifactVersionMismatch, BuiltinLowLevelAnnotationMustBeFunction, Canceled, CorruptArtifact, CorruptBuiltinArtifact, CorruptEmbeddedBuiltins, EmptyCode, FileNotFound, FlushInstructionCacheFailed, HeaderParseFailed, Internal, InvalidPackageHeader, InvalidPlatformPath, IoError, LockedMemoryLimitExceeded, LowLevelOperationsNotFound, MmapFailed, MprotectFailed, NotAnAppHeader, OutOfMemory, RuntimeError, SourceTokenizationFailed, StaleEmbeddedBuiltins, StreamTooLong, SystemResources, ThreadQuotaExceeded, Unexpected, UnsupportedBuiltinAnnotationOnly, UnsupportedPackageSpec, UnsupportedPlatform, UnsupportedPlatformSpec, UnwindRegistrationFailed, VirtualAllocFailed, VirtualProtectFailed }!Result {
+        fn run(gpa: Allocator, directory: []const u8, path: []const u8) error{ AbsolutePlatformPath, AccessDenied, BuiltinLowLevelAnnotationMustBeFunction, Canceled, CorruptArtifact, EmptyCode, FileNotFound, FlushInstructionCacheFailed, HeaderParseFailed, Internal, InvalidPackageHeader, InvalidPlatformPath, IoError, LockedMemoryLimitExceeded, LowLevelOperationsNotFound, MmapFailed, MprotectFailed, NotAnAppHeader, OutOfMemory, RuntimeError, SourceTokenizationFailed, StreamTooLong, SystemResources, ThreadQuotaExceeded, Unexpected, UnsupportedBuiltinAnnotationOnly, UnsupportedPackageSpec, UnsupportedPlatform, UnsupportedPlatformSpec, UnwindRegistrationFailed, VirtualAllocFailed, VirtualProtectFailed }!Result {
             var capture = StderrCapture{ .allocator = gpa };
             defer capture.bytes.deinit(gpa);
             var context = CoreCtx.os(gpa, gpa, std.testing.io);
@@ -14524,7 +14557,7 @@ test "initializer evaluation after edits preserves errors observations and test 
     ;
     const Run = struct {
         const Result = struct { evaluated: u64, errors: bool, observed: bool };
-        fn run(gpa: Allocator, directory: []const u8, app_path: []const u8) error{ AbsolutePlatformPath, AccessDenied, BuiltinArtifactVersionMismatch, BuiltinLowLevelAnnotationMustBeFunction, Canceled, CorruptArtifact, CorruptBuiltinArtifact, CorruptEmbeddedBuiltins, EmptyCode, FileNotFound, FlushInstructionCacheFailed, HeaderParseFailed, Internal, InvalidPackageHeader, InvalidPlatformPath, IoError, LockedMemoryLimitExceeded, LowLevelOperationsNotFound, MmapFailed, MprotectFailed, NotAnAppHeader, OutOfMemory, RuntimeError, SourceTokenizationFailed, StaleEmbeddedBuiltins, StreamTooLong, SystemResources, TestExpectedEqual, TestUnexpectedResult, ThreadQuotaExceeded, Unexpected, UnsupportedBuiltinAnnotationOnly, UnsupportedPackageSpec, UnsupportedPlatform, UnsupportedPlatformSpec, UnwindRegistrationFailed, VirtualAllocFailed, VirtualProtectFailed }!Result {
+        fn run(gpa: Allocator, directory: []const u8, app_path: []const u8) error{ AbsolutePlatformPath, AccessDenied, BuiltinLowLevelAnnotationMustBeFunction, Canceled, CorruptArtifact, EmptyCode, FileNotFound, FlushInstructionCacheFailed, HeaderParseFailed, Internal, InvalidPackageHeader, InvalidPlatformPath, IoError, LockedMemoryLimitExceeded, LowLevelOperationsNotFound, MmapFailed, MprotectFailed, NotAnAppHeader, OutOfMemory, RuntimeError, SourceTokenizationFailed, StreamTooLong, SystemResources, TestExpectedEqual, TestUnexpectedResult, ThreadQuotaExceeded, Unexpected, UnsupportedBuiltinAnnotationOnly, UnsupportedPackageSpec, UnsupportedPlatform, UnsupportedPlatformSpec, UnwindRegistrationFailed, VirtualAllocFailed, VirtualProtectFailed }!Result {
             var capture = StderrCapture{ .allocator = gpa };
             defer capture.bytes.deinit(gpa);
             var context = CoreCtx.os(gpa, gpa, std.testing.io);

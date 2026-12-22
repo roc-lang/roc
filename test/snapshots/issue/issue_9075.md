@@ -8,7 +8,7 @@ type=snippet
 call : a, (a -> b) -> b
 call = |thing, f| { f(thing) }
 
-y = 5 -> call(|i| {i + 1})
+y = 5 |> call(|i| {i + 1})
 
 main = "${y}"
 ~~~
@@ -71,7 +71,7 @@ TYPE MISMATCH - issue_9075.md:6:11:6:12
 ~~~zig
 LowerIdent,OpColon,LowerIdent,Comma,OpenRound,LowerIdent,OpArrow,LowerIdent,CloseRound,OpArrow,LowerIdent,
 LowerIdent,OpAssign,OpBar,LowerIdent,Comma,LowerIdent,OpBar,OpenCurly,LowerIdent,NoSpaceOpenRound,LowerIdent,CloseRound,CloseCurly,
-LowerIdent,OpAssign,Int,OpArrow,LowerIdent,NoSpaceOpenRound,OpBar,LowerIdent,OpBar,OpenCurly,LowerIdent,OpPlus,Int,CloseCurly,CloseRound,
+LowerIdent,OpAssign,Int,OpPizza,LowerIdent,NoSpaceOpenRound,OpBar,LowerIdent,OpBar,OpenCurly,LowerIdent,OpPlus,Int,CloseCurly,CloseRound,
 LowerIdent,OpAssign,StringStart,StringPart,OpenStringInterpolation,LowerIdent,CloseStringInterpolation,StringPart,StringEnd,
 EndOfFile,
 ~~~

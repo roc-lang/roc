@@ -122,9 +122,10 @@ pub const MAGIC: u32 = 0x52494c52; // "RLIR" in little-endian bytes.
 ///      (`struct_field_ownership_slots`).
 /// v93: `RefExtra` marks representation-only list field reads
 ///      (`representation_list_field`).
-/// v94: the source-file table records where debug information says each file
+/// v94: a `for` loop's step slot is a dynamic operation (`erased_slot`).
+/// v95: the source-file table records where debug information says each file
 ///      is (`source_file_path_bytes`).
-pub const FORMAT_VERSION: u32 = 94;
+pub const FORMAT_VERSION: u32 = 95;
 const StaticDataImage = @import("lir_image_static_data.zig").Schema(@This());
 
 /// Public `ImageError` declaration.
