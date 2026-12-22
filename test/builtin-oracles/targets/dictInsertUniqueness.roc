@@ -5,6 +5,7 @@ import pf.Star
 
 import pf.Bench
 import DictProbe
+import OraclePolicy
 
 ## Filling a pre-sized, uniquely owned table allocates nothing; filling a
 ## table that a retained alias shares copies it once, leaves the alias
@@ -67,7 +68,7 @@ shared! = |shape, n| {
 	entry = entry_bytes!(extra_key, extra_value)
 	base = Dict.with_capacity(n + 1).insert(extra_key, extra_value)
 	shared = Star.measure!("shared", || fill(base, keys, values))
-	if shared.stats.requested_bytes > 1024 + 64 * entry * n {
+	if OraclePolicy.lss_violated(shared.stats.requested_bytes > 1024 + 64 * entry * n) {
 		crash "shared inserts (${shape.name}) copied too much: ${Str.inspect(shared.stats)} for ${n.to_str()} entries of ${entry.to_str()} bytes"
 	}
 	extra = (n.to_u16_wrap(), n.to_u8_wrap())
@@ -106,7 +107,7 @@ single_copy! = |shape, n| {
 	table = fill(Dict.with_capacity(n + 1), keys, values)
 	alias = table
 	copied = Star.measure!("single copy", || table.insert(extra_key, extra_value))
-	if copied.stats.allocs + copied.stats.reallocs > 2 {
+	if OraclePolicy.lss_violated(copied.stats.allocs + copied.stats.reallocs > 2) {
 		crash "one insert into a shared table (${shape.name}) copied more than once: ${Str.inspect(copied.stats)}"
 	}
 	if DictProbe.inspect(decoded(shape, alias), model(n)) != Valid {
