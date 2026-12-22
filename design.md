@@ -37041,9 +37041,14 @@ data:
   and the host prelink's generated objects claim BTI.
 - Zig has no branch-protection option, so the build compiles the support
   objects it links into Roc programs (builtins, runtimes, compiler-rt, the
-  shims) to bitcode and turns them into objects with a host tool that calls
-  `ZigLLVMEnableBranchTargetEnforcement` before LLVM's code generation.
-  Their hand-written assembly carries its own pads.
+  default platform, the shims) to bitcode and turns them into objects with
+  a host tool (`src/build/bti_object.zig`, `BtiObjects` in `build.zig`)
+  that calls `ZigLLVMEnableBranchTargetEnforcement` before LLVM's code
+  generation. A shim archive is rebuilt from its module's bitcode and the
+  files its modules link, with C and assembly sources compiled under
+  `-mbranch-protection=bti`; hand-written assembly claims the property
+  itself when `__ARM_FEATURE_BTI_DEFAULT` is defined, and pads any entry an
+  indirect branch can reach.
 
 ## Watch Mode For Check And Test
 

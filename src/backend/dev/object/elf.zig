@@ -1004,3 +1004,41 @@ test "elf object marks the stack non-executable with .note.GNU-stack" {
     try std.testing.expectEqual(@as(u64, 0), note.sh_flags);
     try std.testing.expectEqual(@as(u64, 0), note.sh_size);
 }
+
+test "an AArch64 elf object for a BTI target carries the GNU property note" {
+    var writer = try ElfWriter.init(std.testing.allocator, .aarch64, .none);
+    defer writer.deinit();
+    writer.branch_target_identification = true;
+
+    writer.setCode(&[_]u8{ 0x5f, 0x24, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6 });
+    _ = try writer.addSymbol(.{
+        .name = "test_func",
+        .section = .text,
+        .offset = 0,
+        .size = 8,
+        .is_global = true,
+        .is_function = true,
+    });
+
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(std.testing.allocator);
+    try writer.write(&output);
+
+    const ehdr = std.mem.bytesToValue(Elf64_Ehdr, output.items[0..@sizeOf(Elf64_Ehdr)]);
+    const shdr_size = @sizeOf(Elf64_Shdr);
+    const shstrtab_hdr = std.mem.bytesToValue(Elf64_Shdr, output.items[ehdr.e_shoff + @as(u64, ehdr.e_shstrndx) * shdr_size ..][0..shdr_size]);
+    const shstrtab = output.items[shstrtab_hdr.sh_offset..][0..shstrtab_hdr.sh_size];
+
+    var found: ?Elf64_Shdr = null;
+    var i: u64 = 0;
+    while (i < ehdr.e_shnum) : (i += 1) {
+        const shdr = std.mem.bytesToValue(Elf64_Shdr, output.items[ehdr.e_shoff + i * shdr_size ..][0..shdr_size]);
+        const name = std.mem.sliceTo(shstrtab[shdr.sh_name..], 0);
+        if (std.mem.eql(u8, name, gnu_property.section_name)) found = shdr;
+    }
+
+    const note = found orelse return error.MissingGnuPropertyNote;
+    try std.testing.expectEqual(@as(u32, gnu_property.SHT_NOTE), note.sh_type);
+    try std.testing.expectEqual(@as(u64, 8), note.sh_addralign);
+    try std.testing.expect(try gnu_property.claimsBti(output.items[note.sh_offset..][0..note.sh_size]));
+}

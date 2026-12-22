@@ -3904,6 +3904,39 @@ test "an AArch64 ELF object becomes an image with its explicit addends" {
     try std.testing.expectEqual(@as(u32, 16), local[1].offset);
 }
 
+test "an AArch64 image claims Branch Target Identification only when every object does" {
+    const allocator = std.testing.allocator;
+    const text = words(&.{ gnu_property_bti_c, ret_instruction });
+    const note: TestObject.TestSection = .{ .name = gnu_property.section_name, .type = gnu_property.SHT_NOTE, .flags = SHF_ALLOC, .bytes = &gnu_property.bti_note, .addralign = 8 };
+    const guarded = try TestObject.encodeAarch64(allocator, &.{
+        .{ .name = ".text", .flags = SHF_ALLOC | SHF_EXECINSTR, .bytes = &text },
+        note,
+    }, &.{.{ .name = "guarded", .section = 1, .value = 0, .size = 8, .global = true, .func = true }}, &.{});
+    defer allocator.free(guarded);
+    const unguarded = try TestObject.encodeAarch64(allocator, &.{
+        .{ .name = ".text", .flags = SHF_ALLOC | SHF_EXECINSTR, .bytes = &text },
+    }, &.{.{ .name = "unguarded", .section = 1, .value = 0, .size = 8, .global = true, .func = true }}, &.{});
+    defer allocator.free(unguarded);
+    const also_guarded = try TestObject.encodeAarch64(allocator, &.{
+        .{ .name = ".text", .flags = SHF_ALLOC | SHF_EXECINSTR, .bytes = &text },
+        note,
+    }, &.{.{ .name = "also_guarded", .section = 1, .value = 0, .size = 8, .global = true, .func = true }}, &.{});
+    defer allocator.free(also_guarded);
+
+    const both = try build(allocator, &.{ guarded, also_guarded }, .{ .keep_debug = false, .atoms = .whole });
+    defer allocator.free(both);
+    const both_view = try View.init(both);
+    try std.testing.expect(both_view.branchTargetIdentification());
+    // The note is a property of each object, never code or data in the image.
+    try std.testing.expect(std.mem.indexOf(u8, both_view.block(), "GNU") == null);
+
+    const mixed = try build(allocator, &.{ guarded, unguarded }, .{ .keep_debug = false, .atoms = .whole });
+    defer allocator.free(mixed);
+    try std.testing.expect(!(try View.init(mixed)).branchTargetIdentification());
+}
+
+const gnu_property_bti_c: u32 = 0xd503245f;
+
 test "an x86_64 Mach-O object becomes an image with its field addends" {
     const allocator = std.testing.allocator;
     // _entry: call _roc_alloc; lea rax, [rip + _table + 4]; mov dword ptr [rip + _counter + 8], 7; ret

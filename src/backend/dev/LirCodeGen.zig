@@ -15207,11 +15207,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 const proc_addr_slot = self.codegen.allocStackSlot(8);
                 {
                     const proc_addr = try self.allocTempGeneral();
-                    const proc = try self.compiledProcForId(proc_id);
-                    if (proc.code_start.get()) |code_start|
-                        try self.emitInternalCodeAddress(.{ .proc = proc.id }, code_start, proc_addr)
-                    else
-                        try self.emitPendingProcAddress(proc_id, proc_addr);
+                    try self.emitProcValueAddress(proc_id, proc_addr);
                     try self.emitStore(widths.word_width, frame_ptr, proc_addr_slot, proc_addr);
                     self.codegen.freeGeneral(proc_addr);
                 }
@@ -15299,11 +15295,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitLoad(widths.word_width, heap_ptr, frame_ptr, heap_ptr_slot);
 
             const proc_addr = try self.allocTempGeneral();
-            const proc = try self.compiledProcForId(proc_id);
-            if (proc.code_start.get()) |code_start|
-                try self.emitInternalCodeAddress(.{ .proc = proc.id }, code_start, proc_addr)
-            else
-                try self.emitPendingProcAddress(proc_id, proc_addr);
+            try self.emitProcValueAddress(proc_id, proc_addr);
             try self.emitStore(widths.word_width, heap_ptr, runtimeFieldOffset(builtins.erased_callable.Payload, .callable_fn_ptr), proc_addr);
             self.codegen.freeGeneral(proc_addr);
 
@@ -19274,18 +19266,23 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// Store the address of a procedure's code in `slot`.
         fn emitProcAddressToSlot(self: *Self, proc_id: lir.LIR.LirProcSpecId, slot: i32) Allocator.Error!void {
             const reg = try self.allocTempGeneral();
-            const spec = self.store.getProcSpec(proc_id);
-            if (spec.linked) {
-                try self.emitLinkedProcAddress(spec.identity, reg);
-            } else {
-                const proc = try self.compiledProcForId(proc_id);
-                if (proc.code_start.get()) |code_start|
-                    try self.emitInternalCodeAddress(.{ .proc = proc.id }, code_start, reg)
-                else
-                    try self.emitPendingProcAddress(proc_id, reg);
-            }
+            try self.emitProcValueAddress(proc_id, reg);
             try self.emitStore(widths.word_width, frame_ptr, slot, reg);
             self.codegen.freeGeneral(reg);
+        }
+
+        /// Load the address of a procedure that the program calls through a
+        /// pointer. Such a procedure has an indirect entry, which begins with
+        /// a landing pad where the target uses Branch Target Identification.
+        fn emitProcValueAddress(self: *Self, proc_id: lir.LIR.LirProcSpecId, reg: GeneralReg) Allocator.Error!void {
+            const spec = self.store.getProcSpec(proc_id);
+            std.debug.assert(procHasIndirectEntry(spec));
+            if (spec.linked) return try self.emitLinkedProcAddress(spec.identity, reg);
+            const proc = try self.compiledProcForId(proc_id);
+            if (proc.code_start.get()) |code_start|
+                try self.emitInternalCodeAddress(.{ .proc = proc.id }, code_start, reg)
+            else
+                try self.emitPendingProcAddress(proc_id, reg);
         }
 
         fn generateDyn(self: *Self, target_or_null: ?LocalId, op: LIR.DynOp) Allocator.Error!void {
@@ -22318,16 +22315,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 },
                                 .proc_ref => |proc_id| blk: {
                                     const reg = try self.allocTempGeneral();
-                                    const spec = self.store.getProcSpec(proc_id);
-                                    if (spec.linked) {
-                                        try self.emitLinkedProcAddress(spec.identity, reg);
-                                        break :blk .{ .general_reg = reg };
-                                    }
-                                    const proc = try self.compiledProcForId(proc_id);
-                                    if (proc.code_start.get()) |code_start|
-                                        try self.emitInternalCodeAddress(.{ .proc = proc.id }, code_start, reg)
-                                    else
-                                        try self.emitPendingProcAddress(proc_id, reg);
+                                    try self.emitProcValueAddress(proc_id, reg);
                                     break :blk .{ .general_reg = reg };
                                 },
                             };
