@@ -52144,7 +52144,7 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
         const saved_active_scheme_root = self.active_scheme_root;
         defer self.active_scheme_root = saved_active_scheme_root;
         if (!sharing.isMember(reference.user.get())) self.active_scheme_root = reference.owner.get();
-        const substitution = if (sharing.records[reference_index]) |record| self.cir.schemeUsePairs(record) else &.{};
+        const substitution: []const ModuleEnv.SchemeUsePair = if (sharing.records[reference_index]) |record| self.cir.schemeUsePairs(record) else &.{};
         try self.copyRelationsOutward(requirements.items, substitution, expr, region, env);
         try sharing.gainPairs(self.gpa, reference_index, self.scratch_evidence_pairs.items);
         self.scratch_evidence_pairs.clearRetainingCapacity();
