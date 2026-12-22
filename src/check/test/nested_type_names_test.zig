@@ -313,9 +313,11 @@ test "a function-local type's nested type is reached by its qualified name" {
         \\    }
         \\    y : T.I
         \\    y = T.I.Foo
-        \\    match y {
+        \\    is_foo : T.I -> Bool
+        \\    is_foo = |i| match i {
         \\        T.I.Foo => Bool.True
         \\    }
+        \\    is_foo(y)
         \\}
     );
 }
@@ -335,9 +337,11 @@ test "a function-local type's nested type is separate from a module-level type's
         \\    }
         \\    y : T.I
         \\    y = T.I.Foo
-        \\    match y {
+        \\    is_foo : T.I -> Bool
+        \\    is_foo = |i| match i {
         \\        T.I.Foo => Bool.True
         \\    }
+        \\    is_foo(y)
         \\}
     , .type_shadowed_warning);
     try expectNoErrors(
@@ -353,9 +357,11 @@ test "a function-local type's nested type is separate from a module-level type's
         \\    }
         \\    y : T.I
         \\    y = T.I.Foo
-        \\    match y {
+        \\    is_foo : T.I -> Bool
+        \\    is_foo = |i| match i {
         \\        T.I.Foo => Bool.True
         \\    }
+        \\    is_foo(y)
         \\}
         \\
         \\I := [Bar]
@@ -382,4 +388,25 @@ test "redeclaring a nested type is an error whether or not it is referenced ahea
         \\    I := [Bar]
         \\}
     , .type_redeclared);
+}
+
+test "a recursive type can name itself by its qualified name" {
+    try expectNoErrors(
+        \\Test := [].{
+        \\    L := [Nil, Cons(Test.L)]
+        \\
+        \\    l : L
+        \\    l = Test.L.Cons(L.Nil)
+        \\}
+    );
+    try expectNoErrors(
+        \\Test := [A]
+        \\
+        \\B := [].{
+        \\    L := [Nil, Cons(B.L)]
+        \\}
+        \\
+        \\l : B.L
+        \\l = B.L.Cons(B.L.Nil)
+    );
 }

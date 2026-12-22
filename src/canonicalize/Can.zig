@@ -2788,9 +2788,11 @@ fn registerTypeDecl(
         if (self.priorParserTypeDeclStatementForPath(ast_stmt_idx)) |existing_stmt_idx| {
             is_redeclaration = true;
             try self.pushTypeRedeclaredDiagnostic(existing_stmt_idx, region, qualified_name_idx);
-        } else if (parent_name == null) {
-            // Bind the name before the annotation, to support recursive references.
-            try self.introduceType(qualified_name_idx, stmt_idx, region);
+        } else {
+            // The annotation may refer to the type it defines, by plain or
+            // qualified name.
+            try self.recordParserTypeDeclState(ast_stmt_idx, .{ .prepared = stmt_idx });
+            if (parent_name == null) try self.introduceType(qualified_name_idx, stmt_idx, region);
         }
         break :blk stmt_idx;
     };
@@ -3079,16 +3081,6 @@ fn handleTypeBindingDecision(
             try self.pushTypeRedeclarationForBinding(existing, name_ident, region);
         },
     }
-}
-
-fn typeBindingInputFromBinding(binding: Scope.TypeBinding) Scope.TypeBindingInput {
-    return switch (binding) {
-        .local_nominal => |stmt| Scope.TypeBindingInput{ .local_nominal = stmt },
-        .local_alias => |stmt| Scope.TypeBindingInput{ .local_alias = stmt },
-        .local_where_alias => |stmt| Scope.TypeBindingInput{ .local_where_alias = stmt },
-        .associated_nominal => |stmt| Scope.TypeBindingInput{ .associated_nominal = stmt },
-        .external_nominal => |external| Scope.TypeBindingInput{ .external_nominal = external },
-    };
 }
 
 fn introduceTypeBindingWithoutDiagnostics(
