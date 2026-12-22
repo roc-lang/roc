@@ -34005,20 +34005,44 @@ const BodyContext = struct {
         checked_node: NodeId,
         produced_node: NodeId,
     ) Allocator.Error!bool {
+        return try self.compareProducedValue(checked_node, produced_node, false);
+    }
+
+    /// Whether a produced value can stand where its checked node is: every
+    /// part of it either has the checked part's own type or carries
+    /// representation evidence the checked part lacks.
+    fn producedValueFitsCheckedNode(
+        self: *BodyContext,
+        checked_node: NodeId,
+        produced_node: NodeId,
+    ) Allocator.Error!bool {
+        return try self.compareProducedValue(checked_node, produced_node, true);
+    }
+
+    fn compareProducedValue(
+        self: *BodyContext,
+        checked_node: NodeId,
+        produced_node: NodeId,
+        same: bool,
+    ) Allocator.Error!bool {
         var evidence = ProducedValueEvidence{
             .ctx = self,
             .visiting = std.AutoHashMap(ProducedValuePair, void).init(self.allocator),
+            .same = same,
         };
         defer evidence.visiting.deinit();
         return try ProducedValueEvidence.Eval.run(self.allocator, &evidence, .{ .request = checked_node, .produced = produced_node });
     }
 
     /// Whether a produced value carries representation evidence its checked
-    /// node lacks: every differing child of a matching container must carry
-    /// it, and at least one must differ. Evaluated on explicit stacks; a pair
-    /// already on the current path carries none.
+    /// node lacks. Every child of a matching container outside the checked
+    /// child's class must answer yes, and a pair of one type answers `same`.
+    /// Evaluated on explicit stacks; a pair already on the current path adds
+    /// no difference of its own.
     const ProducedValueEvidence = struct {
         ctx: *BodyContext,
+        /// The answer for a pair that differs in nothing.
+        same: bool,
         visiting: std.AutoHashMap(ProducedValuePair, void),
 
         const Eval = collections.AnyAll.Evaluation(ProducedValuePair, ProducedValueEvidence);
@@ -34027,13 +34051,13 @@ const BodyContext = struct {
             const graph = self.ctx.graph;
             const checked_root = graph.rootNode(pair.request);
             const produced_root = graph.rootNode(pair.produced);
-            if (checked_root == produced_root) return .{ .value = false };
+            if (checked_root == produced_root) return .{ .value = self.same };
             if (try graph.containsGeneratedPrivate(checked_root)) return .{ .value = true };
             if (try graph.containsGeneratedPrivate(produced_root)) return .{ .value = true };
             if (try self.ctx.resultCompletesRequest(checked_root, produced_root)) return .{ .value = true };
 
             const root_pair = ProducedValuePair{ .request = checked_root, .produced = produced_root };
-            if (self.visiting.contains(root_pair)) return .{ .value = false };
+            if (self.visiting.contains(root_pair)) return .{ .value = self.same };
 
             var children: usize = 0;
             const checked_content = (try graph.content(checked_root));
@@ -34108,9 +34132,15 @@ const BodyContext = struct {
                     },
                     .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .func, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => return .{ .value = false },
                 },
-                .redirect, .leaf, .unresolved, .primitive, .empty_tag_union, .empty_record, .erased, .zst, .hole => return .{ .value = false },
+                .primitive => |checked_primitive| return .{
+                    .value = self.same and produced_content == .primitive and produced_content.primitive == checked_primitive,
+                },
+                .empty_tag_union, .empty_record, .zst => return .{
+                    .value = self.same and std.meta.activeTag(produced_content) == std.meta.activeTag(checked_content),
+                },
+                .redirect, .leaf, .unresolved, .erased, .hole => return .{ .value = false },
             }
-            if (children == 0) return .{ .value = false };
+            if (children == 0) return .{ .value = self.same };
             try self.visiting.put(root_pair, {});
             return .{ .group = .all };
         }
@@ -54051,20 +54081,15 @@ const BodyContext = struct {
         if (try self.graph.containsGeneratedPrivate(slot_node)) {
             return .{ .slot = slot_node, .requires_witness = false };
         }
-        // The child now completes the slot, carries explicit representation
-        // evidence the slot lacks, or has the slot's own type in a class of
-        // its own, as a field a record update carries over from its base can;
-        // anything else is a compiler bug. The queries only confirm that, so
-        // they run in debug builds alone.
+        // The child now has the slot's own type in a class of its own (as a
+        // field a record update carries over from its base can), completes the
+        // slot, or carries explicit representation evidence the slot lacks;
+        // anything else is a compiler bug. The query only confirms that, so it
+        // runs in debug builds alone.
         if (@import("builtin").mode == .debug and
-            (try self.requestCompletionRelation(slot_node, child_node, null)) == .mismatch and
-            !(try self.producedValueHasExplicitRepresentationEvidence(slot_node, child_node)))
+            !(try self.producedValueFitsCheckedNode(slot_node, child_node)))
         {
-            var arena = std.heap.ArenaAllocator.init(self.allocator);
-            defer arena.deinit();
-            if (!(try self.sameSettledType(arena.allocator(), slot_node, child_node))) {
-                Common.invariant(missing_evidence_message);
-            }
+            Common.invariant(missing_evidence_message);
         }
         return .{ .slot = child_node, .requires_witness = true };
     }
