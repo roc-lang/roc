@@ -1957,6 +1957,16 @@ checker recovery. The recovery rules:
   post-check lowering instantiates.
 - An uninitialized `var` whose annotation contains an error binds nothing:
   its binders are erroneous and the declaration is a runtime error.
+- Once every rejection has retired what it owns, any code whose settled types
+  still reach an error is retired too, whichever relation made the error
+  (`retireCodeReachingErrors`): an expression whose own, call or dispatch type
+  reaches one is a runtime error that first evaluates the operands before its
+  first erroneous one, a `match` or `for` with a pattern whose type reaches one
+  is retired the same way, and a statement binding such a pattern binds
+  nothing. A type variable reaches the signatures its requirements state,
+  because lowering instantiates them with it. The sweep reports nothing: every
+  error it meets has a report. It runs only for a module whose type store has
+  held an error, so a module without errors does no work for it.
 - An expression statement whose expression's checked type contains an error
   is a runtime error; it introduces no `{}` relation for that expression.
   Likewise a reassignment whose value's checked type contains an error is a
@@ -19333,7 +19343,10 @@ Other solved-graph mutations:
   is invalid content: a row variable is one kind of row, and a variable that
   is only ever a row's tail (a rigid written as both `{ ..a }` and `[A, ..a]`)
   is never unified with either row's structure. Alias declarations, which no
-  value reaches, apply the same rule in `validateAliasRows`.
+  value reaches, apply the same rule in `validateAliasRows`. A requirement the
+  shared row variable states on such a tag row asks for a method of a type that
+  does not exist, so it is dropped with the row; the variable's requirements on
+  its record rows stay.
 - `omitRowLabels` (`setVarContent`)—policy: Row Union Normalization
   (above). Rewrites the row part holding an outer copy of a repeated label to
   omit it, after relating the occurrences through ordinary unification.
