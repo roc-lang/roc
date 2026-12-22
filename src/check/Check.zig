@@ -34990,7 +34990,9 @@ fn beginExprCheckFrame(
     // body is checked as if unannotated and nothing the body solves is
     // related to the annotation (design.md "Every Rejection Is Explicit
     // Recovery"); the frame retires the expression once it is checked, and
-    // only the retired expression takes the annotation's type.
+    // only the retired expression takes the annotation's type. An
+    // annotation-only or hosted declaration has no body to check apart from
+    // its annotation and no value to retire, so it keeps the annotation.
     var took_over = false;
     const materialized_annotation: ?CIR.Annotation.Idx = if (expr == .e_closure) null else if (expected.annotation) |annotation_idx| blk: {
         took_over = try self.takeOverRetainedAnnotation(annotation_idx, env);
@@ -35001,7 +35003,8 @@ fn beginExprCheckFrame(
         }
         try self.recordPredeclaredBodySlots(annotation_idx);
         frame.annotation = annotation_idx;
-        if (!self.cir.store.getAnnotation(annotation_idx).erroneous) break :blk annotation_idx;
+        if (!self.cir.store.getAnnotation(annotation_idx).erroneous or
+            expr == .e_anno_only or expr == .e_hosted_lambda) break :blk annotation_idx;
         frame.nested_expected = expected.withoutAnnotation();
         break :blk null;
     } else null;
