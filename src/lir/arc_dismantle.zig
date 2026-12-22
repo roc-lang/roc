@@ -5108,6 +5108,10 @@ pub fn compute(
                         // every position a row names is owned: each one must
                         // carry a unit the callee can hand back.
                         if ((restitutable & callee_sig.borrowed_params) != 0) continue;
+                        // Nor does it admit an arm whose outcomes disagree
+                        // on what they hand back.
+                        const refining_branches = store.getCFSwitchBranches(store.getCFStmtImmediate(refinement).switch_stmt.branches);
+                        if (arc_sig.defaultOutcomeConflict(solution.sigTable().outcomesOf(.{ .outcomes = outcomes }), refining_branches) != 0) continue;
                         try field_restitutions.append(gpa, .{
                             .call_arg = .{ .stmt = call_stmt_id, .position = position },
                             .projection = read.stmt,

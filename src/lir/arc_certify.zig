@@ -7384,6 +7384,22 @@ const Certifier = struct {
                 receipts_buffer[0..receipt_len],
             );
             const refinement = try arc_solve.findOutcomeRefinement(self.allocator, self.store, self.layouts, target, next, callee_sig.outcomes, .skipped);
+            if (refinement) |switch_stmt| {
+                // A unit only some outcomes of the default arm hand back is
+                // lost on the paths that do.
+                const branches = self.store.getCFSwitchBranches(self.store.getCFStmtImmediate(switch_stmt).switch_stmt.branches);
+                var conflict = arc_sig.defaultOutcomeConflict(outcomes, branches);
+                while (conflict != 0) : (conflict &= conflict - 1) {
+                    const position: usize = @ctz(conflict);
+                    if (!receipts[position].unitless) {
+                        return self.fail("outcomes reaching one switch arm disagree on returning argument position {d}", .{position});
+                    }
+                }
+            } else for (receipts, 0..) |receipt, position| {
+                if ((restitutable_mask & arc_sig.paramBit(position).?) != 0 and !receipt.unitless) {
+                    return self.fail("no switch refines the outcome that returns argument position {d}", .{position});
+                }
+            }
             const info = &self.values.items[target_value];
             info.call_outcomes = callee_sig.outcomes;
             info.call_restitution = receipts;
@@ -11716,6 +11732,75 @@ test "certify rejects an outcome-specialized return without an exact discriminan
         f.diag.message(),
         "outcome-specialized return lacked an exact current result discriminant witness",
     ) != null);
+}
+
+test "certify rejects an arm whose outcomes disagree on returning an argument" {
+    // The callee returns its string on outcomes 0 and 2 and consumes it on
+    // outcome 1. The caller names only outcome 0, so its default arm would
+    // lose the string whenever outcome 2 reaches it.
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    const result_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+        try f.layouts.ensureZstLayout(),
+        .str,
+        try f.layouts.ensureZstLayout(),
+    });
+
+    const text = try f.local(.str);
+    const select = try f.local(.i64);
+    const returned = try f.local(result_layout);
+    var arms: [3]LIR.CFStmtId = undefined;
+    for (&arms, [_]?LIR.LocalId{ null, text, null }, 0..) |*arm, payload, discriminant| {
+        arm.* = try f.store.addCFStmt(.{ .assign_tag = .{
+            .target = returned,
+            .variant_index = @intCast(discriminant),
+            .discriminant = @intCast(discriminant),
+            .payload = payload,
+            .next = try f.ret(returned),
+        } }, .test_fixture);
+    }
+    const callee_body = try f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = select,
+        .branches = try f.store.addCFSwitchBranches(&.{ .{ .value = 0, .body = arms[0] }, .{ .value = 1, .body = arms[1] } }),
+        .default_branch = arms[2],
+    } }, .test_fixture);
+    const callee = try f.addProc(&.{ text, select }, callee_body, result_layout);
+
+    const argument = try f.local(.str);
+    const caller_select = try f.local(.i64);
+    const result = try f.local(result_layout);
+    const discriminant = try f.local(.u8);
+    const output = try f.local(.i64);
+    const restored = try f.decrefStmt(result, result_layout, try f.assignI64(output, try f.ret(output)));
+    const restored_arm = try f.decrefStmt(argument, .str, restored);
+    const default_arm = try f.decrefStmt(result, result_layout, try f.assignI64(output, try f.ret(output)));
+    const refine = try f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = discriminant,
+        .branches = try f.store.addCFSwitchBranches(&.{.{ .value = 0, .body = restored_arm }}),
+        .default_branch = default_arm,
+    } }, .test_fixture);
+    const read_discriminant = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = discriminant,
+        .op = .discriminant(result),
+        .next = refine,
+    } }, .test_fixture);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = callee,
+        .args = try f.store.addLocalSpan(&.{ argument, caller_select }),
+        .next = read_discriminant,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{ argument, caller_select }, call, .i64);
+
+    const sigs = [_]arc_sig.RcSig{ .{ .outcomes = .{ .start = 0, .len = 3 } }, .{} };
+    const text_bit = arc_sig.paramBit(0).?;
+    const outcomes = [_]arc_sig.Outcome{
+        .{ .discriminant = 0, .restituted_params = text_bit },
+        .{ .discriminant = 1, .restituted_params = 0 },
+        .{ .discriminant = 2, .restituted_params = text_bit },
+    };
+    try testing.expectError(error.Certification, f.certifyWith(.{ .sigs = &sigs, .outcomes = &outcomes }));
+    try testing.expect(std.mem.find(u8, f.diag.message(), "disagree on returning argument position 0") != null);
 }
 
 // Outcome reachability is checked per procedure: a discriminant returned by an

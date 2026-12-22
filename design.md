@@ -31209,9 +31209,13 @@ position releases. ARC decides every named position without mutating the
 call-entry state, then applies all transfers, retains and registrations
 together. A call requires the convention when some restoring position is used
 after the call. It retains the unconditional base convention when no position
-requires it, when the call's result has no explicit refinement, or when a row
-names a borrowed position. Dismantle analysis records a field-place receipt
-only under the same refinement and owned-position conditions, so a recorded
+requires it, when the call's result has no explicit refinement, when a row
+names a borrowed position, or when outcomes that share the refinement's default
+arm disagree on a position that needs a receipt. Such an arm has one ownership
+state but receives the unit on only some of its paths, so it could neither keep
+nor release it; the debug certifier rejects that call, and one whose returned
+units no switch refines. Dismantle analysis records a field-place receipt
+only under the same refinement, agreement and owned-position conditions, so a recorded
 field or root receipt always selects the span. Fixed-point revisits replace or
 clear the whole call-position receipt set before recording a new atomic
 decision.
@@ -31223,14 +31227,17 @@ would ordinarily retain. It instead moves the local's unit into the alias when
 the alias is an argument of a checked direct call reached with only
 same-container aliases, non-RC field reads, and statements that do not mention
 the local in between, and that call's outcome switch restores the local's unit
-on every arm where the local is read again, and when the call's outcome rows
-name no restitutable position needing a receipt other than the alias's. The
+on every arm where the local is read again. The
 alias bind registers the local as the resource the refinement restores for that position, exactly
 as an ownership-complete field read registers its root, so the call's outcome
-admission sees the root receipt and selects the outcome convention. Admission
-is atomic over every restitutable position, and a moved unit cannot be taken
-back once the alias is bound; with one restitutable position every condition the
-admission checks is already proven at the alias bind. Without
+admission sees the root receipt and selects the outcome convention. A moved
+unit cannot be taken back once the alias is bound or the field is read, so both
+binds prove first that the call admits the convention and that the carrying
+position restores: no other argument names the moved unit's value or reads its
+place, and the position takes nothing out of a container. The call's other
+positions impose no condition, since each restores or releases a receipt of its
+own. Thus `List.set(strs, i, fresh) ?? strs` moves `strs` into an out-of-line
+`List.set` although the refcounted item needs a receipt too. Without
 this, the retained alias would be the call's only argument unit and the callee
 would find its input shared on every call, so an append in a loop would copy
 the list each iteration.

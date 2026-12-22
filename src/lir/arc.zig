@@ -5581,20 +5581,15 @@ const Inserter = struct {
         next: LIR.CFStmtId,
     ) ResourceError!AliasBindTransfer {
         var move_value = try self.canMoveAliasBindValue(owned, source, target, next);
-        if (!move_value and self.ownsUnit(owned, source) and self.localContainsRefcounted(source)) {
+        if (!move_value and self.localContainsRefcounted(source)) {
             // The source stays live, but the alias may be the argument of a
             // checked call whose outcome switch restores the source's unit on
             // every path that reads the source again. The alias then carries
             // the source's only unit into that call, as an ownership-complete
-            // field read carries its root's unit. The call must then admit
-            // its outcome convention, and admission is atomic over every
-            // restitutable position; when the alias's position is the only
-            // one that needs a receipt, everything admission checks is
-            // proven here already.
-            const unit = self.unitOf(source);
-            if (try self.carriedRootRestitution(target, unit, next, .sole_receipt)) |claim| {
-                try self.setOutcomeRestoration(claim, true);
-                move_value = true;
+            // field read carries its root's unit.
+            if (try self.carriedRootRestitution(target, self.unitOf(source), next)) |claim| {
+                move_value = self.ownsUnit(owned, source);
+                try self.setOutcomeRestoration(claim, move_value);
             }
         }
         const release_old_target = try self.takeRebindTarget(owned, target);
@@ -5735,7 +5730,7 @@ const Inserter = struct {
         } else try self.ownershipPlaceUsedInPath(next, unit);
         const has_unit = owned.contains(unit);
         const restitution = if (root_used)
-            try self.carriedRootRestitution(target, unit, next, .any_receipts)
+            try self.carriedRootRestitution(target, unit, next)
         else
             null;
         const move_root = has_unit and (!root_used or restitution != null);
@@ -5765,15 +5760,17 @@ const Inserter = struct {
     /// same-container aliases, non-RC field reads, and statements that do not
     /// mention the container may intervene. The call's explicit outcome switch
     /// must then guard every later use of the root with restitution.
-    /// With `.sole_receipt`, the claim also requires the carrier's position
-    /// to be the only one of the call that needs a receipt
-    /// (`outcomeReceiptMask`).
+    ///
+    /// The bind that moves the root's unit cannot take it back at the call, so
+    /// everything `callArgOwnership` requires of the carrier's position, and
+    /// of the call for its outcome convention, is proven here. The call's
+    /// other positions add no requirement: each restores or releases its own
+    /// receipt.
     fn carriedRootRestitution(
         self: *Inserter,
         carrier: LIR.LocalId,
         root: LIR.LocalId,
         next: LIR.CFStmtId,
-        receipts: enum { any_receipts, sole_receipt },
     ) ResourceError!?OutcomeRestitution {
         var aliases: AliasSet = .empty;
         try aliases.put(self.emission_allocator, root, {});
@@ -5817,11 +5814,22 @@ const Inserter = struct {
                     }
                 }
                 if (carrier_position) |position| {
+                    // An argument bound before the carrier can also name the
+                    // root's value, or read its place without a unit.
+                    const origin = self.outcomeArgumentOrigin(carrier);
+                    const place = self.ownershipPlaceLeader(root);
+                    for (0..GuardedList.borrowLen(args)) |other| {
+                        const arg = GuardedList.at(args, other);
+                        if (other == position or !self.localContainsRefcounted(arg)) continue;
+                        if (self.outcomeArgumentOrigin(arg) == origin or self.localInOwnershipPlace(arg, place)) return null;
+                    }
+                    if (self.operandTakeForEmission(cursor, position) != null) return null;
                     var sig = self.solution.sigOf(stmt.assign_call.proc);
                     sig.outcomes = self.solution.outcomeSpanForCall(self.store, self.current_source_proc, stmt.assign_call.proc);
                     const receipt_mask = self.outcomeReceiptMask(stmt.assign_call.args, sig);
-                    if (!self.outcomeArgumentsHaveDistinctPlaces(stmt.assign_call.args, sig, receipt_mask)) return null;
-                    if (receipts == .sole_receipt and receipt_mask != arc_sig.paramBit(position).?) return null;
+                    if (!self.outcomePositionsOwned(stmt.assign_call.args, sig, receipt_mask)) return null;
+                    if (try self.ownedOperandPlaceStaysRead(stmt.assign_call.args, position, sig)) return null;
+                    if (try self.admissibleOutcomeRefinement(stmt.assign_call.target, stmt.assign_call.next, sig, receipt_mask) == null) return null;
                     return try self.outcomeRestitutionGuard(
                         root,
                         .{ .unit = root },
@@ -6776,32 +6784,23 @@ const Inserter = struct {
         return true;
     }
 
-    /// `receipts` is `outcomeReceiptMask(span, sig)`.
-    fn outcomeArgumentsHaveDistinctPlaces(
-        self: *const Inserter,
-        span: LIR.LocalSpan,
+    /// The switch that refines a call's result by outcome, when the call can
+    /// carry its outcome convention through it. An arm that several outcomes
+    /// reach has one ownership state, so they must agree on every position
+    /// that needs a receipt: a unit only some of them hand back could be
+    /// neither kept nor released there. `receipts` is
+    /// `outcomeReceiptMask(span, sig)`.
+    fn admissibleOutcomeRefinement(
+        self: *Inserter,
+        target: LIR.LocalId,
+        next: LIR.CFStmtId,
         sig: arc_sig.RcSig,
         receipts: arc_sig.ParamMask,
-    ) bool {
-        const restitution = self.outcomeRestitutableMask(sig);
-        if (receipts == 0) return false;
-        const args = self.store.getLocalSpan(span);
-        var origins: [arc_sig.tracked_param_count]LIR.LocalId = undefined;
-        var origin_count: usize = 0;
-        for (0..@min(GuardedList.borrowLen(args), arc_sig.tracked_param_count)) |position| {
-            const bit = arc_sig.paramBit(position).?;
-            if ((restitution & bit) == 0) continue;
-            if (sig.paramMode(position) != .owned) return false;
-            if ((receipts & bit) == 0) continue;
-            const arg = GuardedList.at(args, position);
-            const origin = self.outcomeArgumentOrigin(arg);
-            for (origins[0..origin_count]) |existing| {
-                if (existing == origin) return false;
-            }
-            origins[origin_count] = origin;
-            origin_count += 1;
-        }
-        return true;
+    ) ResourceError!?LIR.CFStmtId {
+        const refinement = try arc_solve.findOutcomeRefinement(self.emission_allocator, self.store, self.layouts, target, next, sig.outcomes, .absent) orelse return null;
+        const branches = self.store.getCFSwitchBranches(self.store.getCFStmtImmediate(refinement).switch_stmt.branches);
+        const conflict = arc_sig.defaultOutcomeConflict(self.solution.sigTable().outcomesOf(sig), branches);
+        return if ((conflict & receipts) == 0) refinement else null;
     }
 
     fn restoredResourceEql(a: RestoredResource, b: RestoredResource) bool {
@@ -7575,7 +7574,7 @@ const Inserter = struct {
         const outcome_positions_owned = !outcome_sig.outcomes.isEmpty() and
             self.outcomePositionsOwned(span, outcome_sig, outcome_mask);
         const outcome_refinement = if (outcome_positions_owned)
-            try arc_solve.findOutcomeRefinement(self.emission_allocator, self.store, self.layouts, target, next, outcome_sig.outcomes, .absent)
+            try self.admissibleOutcomeRefinement(target, next, outcome_sig, outcome_mask)
         else
             null;
 
@@ -18652,6 +18651,233 @@ test "RC outcome restitution moves an argument alias's source unit through a mat
         try testing.expectEqual(!success_reads_input, outcome_call);
         try testing.expectEqual(base_proc_count + @intFromBool(!success_reads_input), f.store.procSpecCount());
         try testing.expectEqual(@as(usize, @intFromBool(success_reads_input)), f.countRc(input, .incref) + f.countRc(argument, .incref));
+    }
+}
+
+test "RC outcome restitution carries a live value's unit into a call that hands back another argument too" {
+    // `match set(list, index, item) { Ok(_) => ..., Err(_) => list }`, where
+    // the callee hands both refcounted arguments back on failure. The
+    // argument that carries the live list, an alias of it or the only
+    // refcounted field of a live record, takes the list's unit where it is
+    // bound, whatever the caller still does with the item.
+    const Carrier = enum { alias, field };
+    const Item = enum {
+        /// The item itself, never read again.
+        dying,
+        /// An alias of an item the failure arm reads again.
+        alias_read_on_failure,
+        /// An alias of an item the success arm reads again.
+        alias_read_on_success,
+        /// The item itself, read again by the success arm.
+        read_on_success,
+    };
+    for (std.enums.values(Carrier)) |carrier| for (std.enums.values(Item)) |item| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const outcome_layout = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), f.list_str });
+        const record_layout = try f.layouts.putStructFields(&.{
+            .{ .index = 0, .layout = f.list_str },
+            .{ .index = 1, .layout = .i64 },
+        });
+
+        const list_param = try f.local(f.list_str);
+        const index_param = try f.local(.u64);
+        const item_param = try f.local(.str);
+        const choose_param = try f.local(.i64);
+        const changed = try f.local(f.list_str);
+        const result = try f.local(outcome_layout);
+        const success_ret = try f.ret(result);
+        const success_tag = try f.assignTag(result, 1, changed, success_ret);
+        const mutate = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = changed,
+            .op = .list_set,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_set.rcEffect()),
+            .args = try f.span(&.{ list_param, index_param, item_param }),
+            .next = success_tag,
+        } }, .test_fixture);
+        const failure_ret = try f.ret(result);
+        const failure_tag = try f.assignTag(result, 0, null, failure_ret);
+        const callee_body = try f.switchStmt(choose_param, mutate, failure_tag, null);
+        const callee = try f.addProc(&.{ list_param, index_param, item_param, choose_param }, callee_body, outcome_layout);
+
+        const list = try f.local(f.list_str);
+        const record = try f.local(record_layout);
+        const root = if (carrier == .field) record else list;
+        const list_argument = try f.local(f.list_str);
+        const index = try f.local(.u64);
+        const fresh = try f.local(.str);
+        const aliased = item == .alias_read_on_failure or item == .alias_read_on_success;
+        const item_argument = if (aliased) try f.local(.str) else fresh;
+        const scalar = try f.local(.i64);
+        const caller_choose = try f.local(.i64);
+        const call_result = try f.local(outcome_layout);
+        const discriminant = try f.local(.u8);
+        const output = try f.local(.i64);
+
+        const caller_success_ret = try f.ret(output);
+        const caller_success_done = try f.assignI64(output, 1, caller_success_ret);
+        const caller_success = if (item == .read_on_success or item == .alias_read_on_success)
+            try f.expectStmt(fresh, caller_success_done)
+        else
+            caller_success_done;
+        const caller_failure_ret = try f.ret(output);
+        const caller_failure_done = try f.assignI64(output, 0, caller_failure_ret);
+        const caller_failure_item = if (item == .alias_read_on_failure) try f.expectStmt(fresh, caller_failure_done) else caller_failure_done;
+        const caller_failure = try f.expectStmt(root, caller_failure_item);
+        const refine = try f.switchStmt(discriminant, caller_success, caller_failure, null);
+        const read_discriminant = try f.assignDiscriminant(discriminant, call_result, refine);
+        const call = try f.store.addCFStmt(.{ .assign_call = .{
+            .target = call_result,
+            .proc = callee,
+            .args = try f.span(&.{ list_argument, index, item_argument, caller_choose }),
+            .next = read_discriminant,
+        } }, .test_fixture);
+        const bind_item = if (aliased) try f.assignRefLocal(item_argument, fresh, call) else call;
+        const bind_list = if (carrier == .field)
+            try f.assignRefField(list_argument, record, 0, bind_item)
+        else
+            try f.assignRefLocal(list_argument, list, bind_item);
+        const make_root = if (carrier == .field) try f.assignStruct(record, &.{ list, scalar }, bind_list) else bind_list;
+        const make_list = try f.assignList(list, &.{}, make_root);
+        const make_fresh = try f.assignFreshStr(fresh, make_list);
+        const caller = try f.addProc(&.{ index, scalar, caller_choose }, make_fresh, .i64);
+
+        const base_proc_count = f.store.procSpecCount();
+        _ = try insert(&f.store, &f.layouts, .{ .roots = &.{caller}, .specialize = false });
+
+        // The call targets the outcome variant and nothing retains the list.
+        try testing.expectEqual(base_proc_count + 1, f.store.procSpecCount());
+        for ([_]LIR.LocalId{ list, record, list_argument }) |local| try testing.expectEqual(@as(usize, 0), f.countRc(local, .incref));
+        // An item the success arm reads again needs a second unit, since
+        // success stores the first one in the changed list. The failure arm
+        // releases the unit it gets back.
+        const reads_item_on_success = item == .read_on_success or item == .alias_read_on_success;
+        try testing.expectEqual(@as(usize, @intFromBool(reads_item_on_success)), f.countRc(item_argument, .incref) + if (aliased) f.countRc(fresh, .incref) else 0);
+    };
+}
+
+test "RC outcome restitution retains a live value whose argument shares the call with another name for it" {
+    // `match f(list, list) { Ok(_) => ..., Err(_) => list }`: the callee gets
+    // two units of one list, so neither argument can carry the caller's only
+    // unit while the other still names the list.
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const outcome_layout = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), f.list_str });
+
+    const first_param = try f.local(f.list_str);
+    const second_param = try f.local(f.list_str);
+    const choose_param = try f.local(.i64);
+    const changed = try f.local(f.list_str);
+    const result = try f.local(outcome_layout);
+    const success_ret = try f.ret(result);
+    const success_tag = try f.assignTag(result, 1, changed, success_ret);
+    const read_second = try f.expectStmt(second_param, success_tag);
+    const mutate = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = changed,
+        .op = .list_reverse,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.RcEffect.runtimeUniqueness(1)),
+        .args = try f.span(&.{first_param}),
+        .next = read_second,
+    } }, .test_fixture);
+    const failure_ret = try f.ret(result);
+    const failure_tag = try f.assignTag(result, 0, null, failure_ret);
+    const callee_body = try f.switchStmt(choose_param, mutate, failure_tag, null);
+    const callee = try f.addProc(&.{ first_param, second_param, choose_param }, callee_body, outcome_layout);
+
+    const list = try f.local(f.list_str);
+    const first_argument = try f.local(f.list_str);
+    const second_argument = try f.local(f.list_str);
+    const caller_choose = try f.local(.i64);
+    const call_result = try f.local(outcome_layout);
+    const discriminant = try f.local(.u8);
+    const output = try f.local(.i64);
+    const caller_ret = try f.ret(output);
+    const caller_success = try f.assignI64(output, 1, caller_ret);
+    const caller_failure_done = try f.assignI64(output, 0, caller_ret);
+    const caller_failure = try f.expectStmt(list, caller_failure_done);
+    const refine = try f.switchStmt(discriminant, caller_success, caller_failure, null);
+    const read_discriminant = try f.assignDiscriminant(discriminant, call_result, refine);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = call_result,
+        .proc = callee,
+        .args = try f.span(&.{ first_argument, second_argument, caller_choose }),
+        .next = read_discriminant,
+    } }, .test_fixture);
+    const bind_second = try f.assignRefLocal(second_argument, list, call);
+    const bind_first = try f.assignRefLocal(first_argument, list, bind_second);
+    const caller_body = try f.assignList(list, &.{}, bind_first);
+    const caller = try f.addProc(&.{caller_choose}, caller_body, .i64);
+
+    // Certification rejects a caller that ends the list's only unit early.
+    _ = try insert(&f.store, &f.layouts, .{ .roots = &.{caller}, .specialize = false });
+    try testing.expect(f.countRc(first_argument, .incref) + f.countRc(second_argument, .incref) + f.countRc(list, .incref) >= 1);
+}
+
+test "RC outcome restitution refuses an arm whose outcomes disagree on returning the argument" {
+    // `match f(list) { Skip => list, _ => ... }`, where `_` covers one outcome
+    // that hands the list back and one that consumed it. The arm cannot tell
+    // which it got, so the outcome convention would leak the list whenever it
+    // came back. With both outcomes named, each arm knows.
+    for ([_]bool{ false, true }) |names_every_outcome| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const outcome_layout = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), f.list_i64, try f.layouts.ensureZstLayout() });
+
+        const param = try f.local(f.list_i64);
+        const is_next = try f.local(.i64);
+        const is_stop = try f.local(.i64);
+        const changed = try f.local(f.list_i64);
+        const result = try f.local(outcome_layout);
+        const ret = try f.ret(result);
+        const next_tag = try f.assignTag(result, 1, changed, ret);
+        const mutate = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = changed,
+            .op = .list_reverse,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.RcEffect.runtimeUniqueness(1)),
+            .args = try f.span(&.{param}),
+            .next = next_tag,
+        } }, .test_fixture);
+        const skip_ret = try f.ret(result);
+        const skip = try f.assignTag(result, 0, null, skip_ret);
+        const stop_ret = try f.ret(result);
+        const stop = try f.assignTag(result, 2, null, stop_ret);
+        const choose_failure = try f.switchStmt(is_stop, stop, skip, null);
+        const callee_body = try f.switchStmt(is_next, mutate, choose_failure, null);
+        const callee = try f.addProc(&.{ param, is_next, is_stop }, callee_body, outcome_layout);
+
+        const list = try f.local(f.list_i64);
+        const caller_next = try f.local(.i64);
+        const caller_stop = try f.local(.i64);
+        const call_result = try f.local(outcome_layout);
+        const discriminant = try f.local(.u8);
+        const output = try f.local(.i64);
+        const skip_arm_ret = try f.ret(output);
+        const skip_arm_done = try f.assignI64(output, 0, skip_arm_ret);
+        const skip_arm = try f.expectStmt(list, skip_arm_done);
+        const next_arm_ret = try f.ret(output);
+        const next_arm = try f.assignI64(output, 1, next_arm_ret);
+        const other_arm_ret = try f.ret(output);
+        const other_arm = try f.assignI64(output, 2, other_arm_ret);
+        const branches = [_]LIR.CFSwitchBranch{ .{ .value = 0, .body = skip_arm }, .{ .value = 1, .body = next_arm } };
+        const refine = try f.store.addCFStmt(.{ .switch_stmt = .{
+            .cond = discriminant,
+            .branches = try f.store.addCFSwitchBranches(branches[0..if (names_every_outcome) 2 else 1]),
+            .default_branch = other_arm,
+        } }, .test_fixture);
+        const read_discriminant = try f.assignDiscriminant(discriminant, call_result, refine);
+        const call = try f.store.addCFStmt(.{ .assign_call = .{
+            .target = call_result,
+            .proc = callee,
+            .args = try f.span(&.{ list, caller_next, caller_stop }),
+            .next = read_discriminant,
+        } }, .test_fixture);
+        const caller_body = try f.assignList(list, &.{}, call);
+        const caller = try f.addProc(&.{ caller_next, caller_stop }, caller_body, .i64);
+
+        const base_proc_count = f.store.procSpecCount();
+        _ = try insert(&f.store, &f.layouts, .{ .roots = &.{caller}, .specialize = false });
+        try testing.expectEqual(base_proc_count + @intFromBool(names_every_outcome), f.store.procSpecCount());
+        try testing.expectEqual(@as(usize, @intFromBool(!names_every_outcome)), f.countRc(list, .incref));
     }
 }
 
