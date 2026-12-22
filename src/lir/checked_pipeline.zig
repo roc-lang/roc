@@ -271,9 +271,9 @@ pub const TargetConfig = struct {
     zero_dict_seed: bool = false,
     /// Allow `List.map` and `List.update` to reuse a unique input list's
     /// allocation. Map additionally requires interchangeable input and output
-    /// element layouts. Optimized builds enable this; dev builds and
-    /// compile-time evaluation leave it off so the in-place branches are
-    /// dropped during lowering.
+    /// element layouts. Every `.boxy` build and optimized `.lss` builds enable
+    /// this; unoptimized `.lss` builds leave it off so the in-place branches
+    /// are dropped during lowering.
     list_in_place_map: bool = false,
     /// Record each platform entrypoint's host boundary digest in its root
     /// metadata. Only consumers that compare host interfaces across hot
@@ -2797,12 +2797,13 @@ fn collectLayoutRequests(
 /// Select ABI roots for native object/archive/shared-library outputs.
 pub fn selectPlatformExportRoots(
     allocator: Allocator,
-    requests: []const checked.RootRequest,
+    requests: checked.RootRequestSubset,
 ) Allocator.Error![]checked.RootRequest {
     var selected = std.ArrayList(checked.RootRequest).empty;
     errdefer selected.deinit(allocator);
 
-    for (requests) |request| {
+    var candidates = requests.iterator();
+    while (candidates.next()) |request| {
         if (request.kind != .provided_export) continue;
         try selected.append(allocator, request);
     }

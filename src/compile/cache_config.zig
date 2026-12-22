@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const CoreCtx = @import("ctx").CoreCtx;
 
 const Allocator = std.mem.Allocator;
@@ -450,7 +450,19 @@ pub const Constants = struct {
     /// sealed store keeps only the descriptors and pool entries its classes
     /// reach.
     /// 213: whole-file literal nodes name their file dependency.
-    pub const CACHE_VERSION = 214;
+    /// 215: an access with nothing after its dot is a runtime error that
+    /// evaluates its receiver.
+    /// 216: each module records the capture slots of its top-level expects'
+    /// final expressions.
+    /// 217: generated codec calls record their explicit dict key route.
+    /// 218: each expect statement records whether it is an `expect` or an
+    /// `expect!`.
+    /// 219: nominal declarations record whether their tag list ends with `..`.
+    /// 220: reassignment statements record the source form that produced them
+    /// (`=` or a var update call), and the var update call diagnostics.
+    /// 221: a type store marks the tail a non-exhaustive nominal type's value
+    /// gives a plain tag row it becomes, and a rank is 13 bits.
+    pub const CACHE_VERSION = 221;
 };
 
 /// Configuration for the Roc cache system.
@@ -662,7 +674,7 @@ pub fn getCacheDirName() []const u8 {
 /// caches and delete them, so the prefix also preserves concurrent-version use.
 /// The directory spelling does not change semantic compatibility or cache keys.
 pub fn getCompilerVersionDir(allocator: Allocator) Allocator.Error![]u8 {
-    return std.fmt.allocPrint(allocator, "compat-{s}", .{build_options.compiler_compatibility_id});
+    return std.fmt.allocPrint(allocator, "compat-{s}", .{compiler_identity.compiler_compatibility_id});
 }
 
 /// An environment variable's value, or null when it is unset or empty. An

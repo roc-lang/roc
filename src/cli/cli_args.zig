@@ -10,6 +10,7 @@ const testing = std.testing;
 const mem = std.mem;
 const install = @import("install.zig");
 const linker = @import("linker.zig");
+const docs_server = @import("docs_server.zig");
 const wasm_memory = @import("roc_target").wasm_memory;
 const RocTarget = @import("target.zig").RocTarget;
 const ResolutionConfig = @import("compile").package_resolution.Config;
@@ -160,7 +161,7 @@ pub const ReplaceDepArgs = struct {
 };
 
 /// The file a command reads when no path is given.
-const default_roc_file = "main.roc";
+pub const default_roc_file = "main.roc";
 
 /// Arguments for the default `roc` command
 pub const RunArgs = struct {
@@ -248,9 +249,35 @@ pub const BuildArgs = struct {
     synthetic_root_header_lines: u32 = 0, // internal: newline count of that header, for diagnostic line remapping
 };
 
+/// Which of a file's top-level expects `roc test` runs: the pure ones
+/// (`expect`), the effectful ones (`expect!`), or both.
+pub const PureSelection = enum {
+    only,
+    included,
+    excluded,
+
+    /// Whether pure `expect`s run.
+    pub fn runsPure(self: PureSelection) bool {
+        return self != .excluded;
+    }
+
+    /// Whether effectful `expect!`s run.
+    pub fn runsEffectful(self: PureSelection) bool {
+        return self != .only;
+    }
+};
+
+/// The values `--pure` accepts.
+const pure_choices = [_]Choice{
+    .{ .name = "included", .description = "run both `expect` and `expect!` (the default)" },
+    .{ .name = "only", .description = "run only `expect`" },
+    .{ .name = "excluded", .description = "run only `expect!`" },
+};
+
 /// Arguments for `roc test`
 pub const TestArgs = struct {
     path: []const u8 = default_roc_file, // the path to the file to be tested
+    pure: PureSelection = .included, // whether pure expects, effectful expects, or both run
     opt: OptLevel = default_dev_opt, // the optimization level (dev, interpreter, size, speed)
     specialization_strategy: ?SpecializationStrategy = null, // explicit --specialize override, if provided
     main: ?[]const u8 = null, // the path to a roc file with an app header to be used to resolve dependencies
@@ -264,6 +291,38 @@ pub const TestArgs = struct {
     resolve_limits: ResolveLimitArgs = .{}, // package download size limits
     root_source_url: ?[]const u8 = null, // internal: bundle URL provenance when the source was a URL or installed shorthand
     main_source_url: ?[]const u8 = null, // internal: bundle URL provenance when --main was a URL or installed shorthand
+    repl: ?ReplInput = null, // internal: the file is one program of a `roc repl` session
+};
+
+/// One program of a `roc repl` session, run through the `roc test` pipeline
+/// (design.md "Isolated Effects").
+pub const ReplInput = struct {
+    /// The directory the program's sibling imports and relative package
+    /// paths resolve from.
+    source_dir: []const u8,
+    /// The program's source, which is what the file at `TestArgs.path` holds.
+    source: []const u8,
+    /// Where in `source` the input's own top-level expect begins. Only
+    /// expects of the program's module from there on run.
+    input_offset: usize,
+    kind: Kind,
+    /// The name problems in the text of `source` from `shown_offset` on are
+    /// reported under, with lines counted from there.
+    shown_name: []const u8,
+    shown_offset: usize,
+    /// Set when a `pure` program is rejected only because its input performs
+    /// effects, in which case nothing is reported.
+    performs_effects: *bool,
+
+    pub const Kind = enum {
+        /// Check the program and run nothing.
+        definitions,
+        /// The input is in an `expect`.
+        pure,
+        /// The input is in an `expect!`, whose process shares the REPL's
+        /// terminal.
+        effectful,
+    };
 };
 
 /// Arguments for `roc fmt`
@@ -294,6 +353,7 @@ pub const DocsArgs = struct {
     no_cache: bool = false, // disable cache
     verbose: bool = false, // enable verbose output
     serve: bool = false, // start an HTTP server after generating docs
+    port: u16 = docs_server.default_port, // the loopback port the --serve server listens on
     search_config: ?[]const u8 = null, // optional tab-separated search categories, documents, and terms
     with_lang_ref: bool = false, // include the language reference articles from docs/langref
     builtins: bool = false, // document the builtin module embedded in this compiler instead of a file
@@ -337,6 +397,7 @@ pub const ExperimentalLspArgs = struct {
 
 /// Arguments for `roc repl`
 pub const ReplArgs = struct {
+    path: ?[]const u8 = null, // the root module the session loads; `main.roc` when there is one, otherwise none
     opt: OptLevel = default_dev_opt,
     specialization_strategy: ?SpecializationStrategy = null, // accepted so one command line serves every command; REPL evaluation ignores it
 };
@@ -982,6 +1043,7 @@ const commands = [_]Command{
         .flags = &(watch_child_flags ++ [_]Flag{
             .{ .name = "--opt", .form = .attached, .field = "opt", .value_name = "<opt>", .help = "Execution mode:" },
             specialize_flag,
+            .{ .name = "--pure", .form = .attached, .field = "pure", .value_name = "<only|included|excluded>", .help = "Which expects run: both `expect` and `expect!` (included, the default), only `expect` (only), or only `expect!` (excluded)" },
             .{ .name = "--main", .form = .attached, .field = "main", .value_name = "<main>", .help = "The .roc file of the main app/package module to resolve dependencies from" },
             .{ .name = "--verbose", .field = "verbose", .help = "Enable verbose output showing individual test results" },
             .{ .name = "--timings", .field = "timings", .help = "Show how long each compilation and test phase took" },
@@ -992,17 +1054,19 @@ const commands = [_]Command{
         .resolve = .limits_and_replace_deps,
         .min_column = 38,
         .positionals = &.{.{ .field = "path" }},
-        .derived = &.{ "root_source_url", "main_source_url" },
+        .derived = &.{ "root_source_url", "main_source_url", "repl" },
     },
     .{
         .name = "repl",
         .tag = .repl,
         .summary = "Launch the interactive Read Eval Print Loop (REPL)",
-        .usage = " [OPTIONS]",
+        .usage = " [OPTIONS] [ROC_FILE]",
+        .arguments = "  [ROC_FILE] The .roc file to load as the session's root module [default: " ++ default_roc_file ++ " if it exists]",
         .flags = &.{
             .{ .name = "--opt", .form = .attached, .field = "opt", .value_name = "<opt>", .help = "Execution mode:" },
             specialize_flag,
         },
+        .positionals = &.{.{ .field = "path" }},
     },
     .{
         .name = "fmt",
@@ -1085,6 +1149,7 @@ const commands = [_]Command{
             .{ .name = "--main", .form = .attached, .field = "main", .value_name = "<main>", .help = "The .roc file of the main app/package module to resolve dependencies from" },
             .{ .name = "--output", .form = .attached, .field = "output", .value_name = "<dir>", .help = "Output directory for generated documentation" },
             .{ .name = "--serve", .field = "serve", .help = "Start an HTTP server to view the documentation" },
+            .{ .name = "--port", .form = .attached, .field = "port", .value_name = "<N>", .int = .{ .min = 1, .max = std.math.maxInt(u16) }, .help = "Port for the --serve HTTP server to listen on" },
             .{ .name = "--search-config", .form = .attached, .field = "search_config", .value_name = "<file>", .help = "Add search categories, documents, and curated terms from a TSV file" },
             .{ .name = "--with-lang-ref", .field = "with_lang_ref", .help = "Include the language reference articles from docs/langref" },
             .{ .name = "--builtins", .field = "builtins", .help = "Document the builtins of this roc compiler instead of a .roc file" },
@@ -1477,6 +1542,9 @@ fn setFlagValue(comptime flag: Flag, field: anytype, written: []const u8, value:
     } else if (Field == ?SpecializationStrategy) {
         field.* = SpecializationStrategy.fromCliValue(value) orelse
             return invalidFlagValue(written, value, .{ .choices = &specialization_choices });
+    } else if (Field == PureSelection) {
+        field.* = std.meta.stringToEnum(PureSelection, value) orelse
+            return invalidFlagValue(written, value, .{ .choices = &pure_choices });
     } else {
         const rule = comptime flag.int orelse @compileError(flag.name ++ " takes an integer, so it must declare what the integer must be");
         const Int = if (@typeInfo(Field) == .optional) @typeInfo(Field).optional.child else Field;
@@ -2161,12 +2229,17 @@ test "roc repl" {
     {
         const result = try parse(gpa, testing.io, &[_][]const u8{"repl"});
         defer result.deinit(gpa);
-        try testing.expectEqual(.repl, std.meta.activeTag(result));
+        try testing.expectEqual(@as(?[]const u8, null), result.repl.path);
     }
     {
         const result = try parse(gpa, testing.io, &[_][]const u8{ "repl", "foo.roc" });
         defer result.deinit(gpa);
-        try testing.expectEqualStrings("foo.roc", result.problem.unexpected_argument.arg);
+        try testing.expectEqualStrings("foo.roc", result.repl.path.?);
+    }
+    {
+        const result = try parse(gpa, testing.io, &[_][]const u8{ "repl", "foo.roc", "bar.roc" });
+        defer result.deinit(gpa);
+        try testing.expectEqualStrings("bar.roc", result.problem.unexpected_argument.arg);
     }
     {
         const result = try parse(gpa, testing.io, &[_][]const u8{ "repl", "-h" });
@@ -2391,6 +2464,17 @@ test "roc docs" {
         const result = try parse(gpa, testing.io, &[_][]const u8{ "docs", "--with-lang-ref" });
         defer result.deinit(gpa);
         try testing.expectEqual(true, result.docs.with_lang_ref);
+    }
+    {
+        const result = try parse(gpa, testing.io, &[_][]const u8{ "docs", "--serve" });
+        defer result.deinit(gpa);
+        try testing.expectEqual(true, result.docs.serve);
+        try testing.expectEqual(@as(u16, 8080), result.docs.port);
+    }
+    {
+        const result = try parse(gpa, testing.io, &[_][]const u8{ "docs", "--serve", "--port=3000" });
+        defer result.deinit(gpa);
+        try testing.expectEqual(@as(u16, 3000), result.docs.port);
     }
     {
         const result = try parse(gpa, testing.io, &[_][]const u8{ "docs", "foo.roc" });
@@ -2935,6 +3019,8 @@ test "every flag sets the field its table entry names" {
                             try testing.expectEqual(flag.levels[flag.levels.len - 1], value);
                         } else if (Field == ?SpecializationStrategy) {
                             try testing.expectEqual(SpecializationStrategy.boxy, value.?);
+                        } else if (Field == PureSelection) {
+                            try testing.expectEqual(PureSelection.excluded, value);
                         } else if (Field == []const u8) {
                             try testing.expectEqualStrings("sample", value);
                         } else if (Field == ?[]const u8) {
@@ -2968,6 +3054,8 @@ fn flagSample(comptime cmd: Command, comptime flag: Flag, comptime written: []co
         @tagName(flag.levels[flag.levels.len - 1])
     else if (Field == ?SpecializationStrategy)
         "no"
+    else if (Field == PureSelection)
+        "excluded"
     else if (Field == []const u8 or Field == ?[]const u8)
         "sample"
     else if (flag.int != null)
@@ -3031,6 +3119,37 @@ test "roc test takes --main with an attached value, as its help says" {
     }
 }
 
+test "roc test --pure selects which expects run" {
+    const gpa = testing.allocator;
+    {
+        const result = try parse(gpa, testing.io, &.{ "test", "foo.roc" });
+        defer result.deinit(gpa);
+        try testing.expectEqual(PureSelection.included, result.test_cmd.pure);
+        try testing.expect(result.test_cmd.pure.runsPure());
+        try testing.expect(result.test_cmd.pure.runsEffectful());
+    }
+    {
+        const result = try parse(gpa, testing.io, &.{ "test", "--pure=only", "foo.roc" });
+        defer result.deinit(gpa);
+        try testing.expectEqual(PureSelection.only, result.test_cmd.pure);
+        try testing.expect(result.test_cmd.pure.runsPure());
+        try testing.expect(!result.test_cmd.pure.runsEffectful());
+    }
+    {
+        const result = try parse(gpa, testing.io, &.{ "test", "--pure=excluded", "foo.roc" });
+        defer result.deinit(gpa);
+        try testing.expectEqual(PureSelection.excluded, result.test_cmd.pure);
+        try testing.expect(!result.test_cmd.pure.runsPure());
+        try testing.expect(result.test_cmd.pure.runsEffectful());
+    }
+    {
+        const result = try parse(gpa, testing.io, &.{ "test", "--pure=sometimes", "foo.roc" });
+        defer result.deinit(gpa);
+        try testing.expectEqualStrings("--pure", result.problem.invalid_flag_value.flag);
+        try testing.expectEqualStrings("sometimes", result.problem.invalid_flag_value.value);
+    }
+}
+
 fn expectChoiceNames(names: []const []const u8, expected: ExpectedValue) error{TestExpectedEqual}!void {
     try testing.expectEqual(names.len, expected.choices.len);
     for (names, expected.choices) |name, choice| try testing.expectEqualStrings(name, choice.name);
@@ -3055,13 +3174,16 @@ test "numeric flag values report what they must be" {
         .{ .args = &.{ "bundle", "--compression", "0" }, .flag = "--compression", .stated = "The value must be an integer between 1 and 22." },
         .{ .args = &.{ "bundle", "--compression", "x" }, .flag = "--compression", .stated = "The value must be an integer between 1 and 22." },
         .{ .args = &.{ "bundle", "--compression", "99999999999" }, .flag = "--compression", .stated = "The value must be an integer between 1 and 22." },
-        .{ .args = &.{ "build", "--wasm-memory=x" }, .flag = "--wasm-memory", .stated = "The value must be a multiple of 65536 between 65536 and 4294967296 bytes." },
-        .{ .args = &.{ "build", "--wasm-memory=0" }, .flag = "--wasm-memory", .stated = "The value must be a multiple of 65536 between 65536 and 4294967296 bytes." },
+        .{ .args = &.{ "build", "--wasm-memory=x" }, .flag = "--wasm-memory", .stated = "The value must be a multiple of 65536 between 65536 and 4294901760 bytes." },
+        .{ .args = &.{ "build", "--wasm-memory=0" }, .flag = "--wasm-memory", .stated = "The value must be a multiple of 65536 between 65536 and 4294901760 bytes." },
         .{ .args = &.{ "build", "--wasm-stack-size=-1" }, .flag = "--wasm-stack-size", .stated = "The value must be a multiple of 16 between 16 and 4294967280 bytes." },
         .{ .args = &.{ "build", "--wasm-stack-size=0" }, .flag = "--wasm-stack-size", .stated = "The value must be a multiple of 16 between 16 and 4294967280 bytes." },
         .{ .args = &.{ "check", "--max-package-mb=x" }, .flag = "--max-package-mb", .stated = "The value must be a non-negative integer number of MB (0 for unlimited)." },
         .{ .args = &.{ "check", "--max-package-mb=-1" }, .flag = "--max-package-mb", .stated = "The value must be a non-negative integer number of MB (0 for unlimited)." },
         .{ .args = &.{ "check", "--max-transitive-mb=4294967296" }, .flag = "--max-transitive-mb", .stated = "The value must be a non-negative integer number of MB no larger than 4294967295 (0 for unlimited)." },
+        .{ .args = &.{ "docs", "--port=0" }, .flag = "--port", .stated = "The value must be an integer between 1 and 65535." },
+        .{ .args = &.{ "docs", "--port=65536" }, .flag = "--port", .stated = "The value must be an integer between 1 and 65535." },
+        .{ .args = &.{ "docs", "--port=http" }, .flag = "--port", .stated = "The value must be an integer between 1 and 65535." },
         .{ .args = &.{ "check", "--jobs=x" }, .flag = "--jobs", .stated = "The value must be a positive integer." },
         .{ .args = &.{ "check", "--jobs=0" }, .flag = "--jobs", .stated = "The value must be a positive integer." },
         .{ .args = &.{ "check", "--jobs=-1" }, .flag = "--jobs", .stated = "The value must be a positive integer." },
@@ -3090,6 +3212,7 @@ test "issue 13368: integer flags reject every value their stated requirement exc
         .{ .args = &.{ "build", "--wasm-memory=0" }, .flag = "--wasm-memory" },
         .{ .args = &.{ "build", "--wasm-memory=1" }, .flag = "--wasm-memory" },
         .{ .args = &.{ "build", "--wasm-memory=65537" }, .flag = "--wasm-memory" },
+        .{ .args = &.{ "build", "--wasm-memory=4294967296" }, .flag = "--wasm-memory" },
         .{ .args = &.{ "build", "--wasm-memory=4295032832" }, .flag = "--wasm-memory" },
         .{ .args = &.{ "build", "--wasm-stack-size=0" }, .flag = "--wasm-stack-size" },
         .{ .args = &.{ "build", "--wasm-stack-size=1" }, .flag = "--wasm-stack-size" },
@@ -3114,9 +3237,9 @@ test "issue 13368: integer flags reject every value their stated requirement exc
         try testing.expectEqual(@as(?u64, 16), result.build.wasm_stack_size);
     }
     {
-        const result = try parse(gpa, testing.io, &.{ "build", "--wasm-memory=4294967296", "--wasm-stack-size=4294967280" });
+        const result = try parse(gpa, testing.io, &.{ "build", "--wasm-memory=4294901760", "--wasm-stack-size=4294967280" });
         defer result.deinit(gpa);
-        try testing.expectEqual(@as(?u64, 4294967296), result.build.wasm_memory);
+        try testing.expectEqual(@as(?u64, 4294901760), result.build.wasm_memory);
         try testing.expectEqual(@as(?u64, 4294967280), result.build.wasm_stack_size);
     }
     {
@@ -3356,14 +3479,15 @@ test "golden help: roc test --help" {
         \\  [ROC_FILE] The .roc file to test [default: main.roc]
         \\
         \\Options:
-        \\      --opt=<opt>                     Execution mode: dev (native dev backend, fast compilation), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: dev]
-        \\      --specialize=<yes|no>           Select compile-time and runtime lowering: lambda-set specialization (yes, the --opt=speed default) or boxy (no); check defaults to no
-        \\      --main=<main>                   The .roc file of the main app/package module to resolve dependencies from
-        \\      --verbose                       Enable verbose output showing individual test results
-        \\      --timings                       Show how long each compilation and test phase took
-        \\      --no-cache                      Disable compilation caching, force re-run all tests
-        \\      --watch                         Re-run when source inputs change
-        \\  -j, --jobs=<N>                      Max worker threads for parallel compilation (default: auto-detect CPU count)
+        \\      --opt=<opt>                      Execution mode: dev (native dev backend, fast compilation), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: dev]
+        \\      --specialize=<yes|no>            Select compile-time and runtime lowering: lambda-set specialization (yes, the --opt=speed default) or boxy (no); check defaults to no
+        \\      --pure=<only|included|excluded>  Which expects run: both `expect` and `expect!` (included, the default), only `expect` (only), or only `expect!` (excluded)
+        \\      --main=<main>                    The .roc file of the main app/package module to resolve dependencies from
+        \\      --verbose                        Enable verbose output showing individual test results
+        \\      --timings                        Show how long each compilation and test phase took
+        \\      --no-cache                       Disable compilation caching, force re-run all tests
+        \\      --watch                          Re-run when source inputs change
+        \\  -j, --jobs=<N>                       Max worker threads for parallel compilation (default: auto-detect CPU count)
         \\      --replace-dep OLD NEW    Load NEW wherever a dependency declares exactly OLD, for this invocation only.
         \\                               Each is a complete package URL or a path to a root .roc file; repeatable.
         \\                               Run `roc deps` to see the declared sources
@@ -3371,7 +3495,7 @@ test "golden help: roc test --help" {
         \\      --max-transitive-mb=<N>  Combined size limit in MB for each direct dependency's transitive packages
         \\                               (defaults: packages 100, platforms 512; 0 for unlimited)
         \\                               Also caps each platform bundle during extraction
-        \\  -h, --help                          Print help
+        \\  -h, --help                           Print help
         \\
     );
 }
@@ -3380,7 +3504,10 @@ test "golden help: roc repl --help" {
     try expectHelp(&.{ "repl", "--help" },
         \\Launch the interactive Read Eval Print Loop (REPL)
         \\
-        \\Usage: roc repl [OPTIONS]
+        \\Usage: roc repl [OPTIONS] [ROC_FILE]
+        \\
+        \\Arguments:
+        \\  [ROC_FILE] The .roc file to load as the session's root module [default: main.roc if it exists]
         \\
         \\Options:
         \\      --opt=<opt>            Execution mode: dev (native dev backend, fast compilation), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: dev]
@@ -3486,6 +3613,7 @@ test "golden help: roc docs --help" {
         \\      --main=<main>           The .roc file of the main app/package module to resolve dependencies from
         \\      --output=<dir>          Output directory for generated documentation [default: generated-docs]
         \\      --serve                 Start an HTTP server to view the documentation
+        \\      --port=<N>              Port for the --serve HTTP server to listen on (1-65535) [default: 8080]
         \\      --search-config=<file>  Add search categories, documents, and curated terms from a TSV file
         \\      --with-lang-ref         Include the language reference articles from docs/langref
         \\      --builtins              Document the builtins of this roc compiler instead of a .roc file

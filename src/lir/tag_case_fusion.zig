@@ -144,6 +144,14 @@ const BranchRewriter = struct {
     /// without one (or whose payload holds nothing refcounted) makes the
     /// release a no-op, and the statement disappears.
     has_payload: bool,
+    /// Binders of the arm's copied statements, which the copy defines fresh.
+    copied_defs: *const body_clone.ReadCounts,
+
+    /// Every local but a copied statement's binder is the same local in the
+    /// copy.
+    pub fn preserveLocal(self: *BranchRewriter, local: LIR.LocalId) bool {
+        return self.copied_defs.get(local) == 0;
+    }
 
     pub fn cloneRet(_: *BranchRewriter, cloner: anytype, value: LIR.LocalId, origin: LIR.StmtOrigin) ResourceError!LIR.CFStmtId {
         return try cloner.store.addCFStmt(.{ .ret = .{ .value = try cloner.mapLocal(value) } }, origin);
@@ -295,6 +303,8 @@ pub const WorkStats = struct {
     definition_walks: usize = 0,
     definition_statement_visits: usize = 0,
     variant_lookups: usize = 0,
+    /// Statements the procedure graph counted entering or leaving.
+    graph_statement_visits: usize = 0,
     fusions: usize = 0,
 };
 
@@ -365,32 +375,78 @@ fn runProcWithStats(
 ) ResourceError!void {
     const body = rewritableProcBody(store, proc) orelse return;
     var indexed = false;
-    // An iteration's scratch is as large as the procedure and no fact survives
-    // its rewrite, so each iteration gives it back. Otherwise scratch grows with
+    var new_locals: NewLocals = .{ .allocator = allocator };
+    defer new_locals.deinit();
+    // Statements a round's rewrites replaced in place. Every statement a
+    // rewrite creates is reachable only through one of them.
+    var mutated = collections.DenseMap(LIR.CFStmtId, void).init(allocator);
+    defer mutated.deinit();
+    // A candidate's scratch is as large as the procedure and no fact survives
+    // its rewrite, so each rewrite gives it back. Otherwise scratch grows with
     // the procedure's size times its number of fusions. `join_params` keeps
-    // accumulating across iterations, and `analysis` keeps its pools for reuse,
+    // accumulating across rewrites, and `analysis` keeps its pools for reuse,
     // so both stay on the allocators their owners gave them.
     var iteration = collections.SingleThreadArena.init(allocator);
     defer iteration.deinit();
-    while (true) : (_ = iteration.reset(.retain_capacity)) {
-        const iteration_allocator = iteration.allocator();
-        var candidate = (try findCandidate(store, layouts, proc, stats, iteration_allocator, analysis)) orelse return;
-        defer candidate.deinit(iteration_allocator);
-        if (!indexed) {
-            try join_params.indexReachable(store, body);
-            indexed = true;
+    var graph: LazyProcGraph = .{ .store = store, .body = body, .stats = stats, .allocator = allocator };
+    defer graph.deinit();
+    var changes = std.ArrayList(ProcGraph.Change).empty;
+    defer changes.deinit(allocator);
+    var first_round = true;
+    while (true) {
+        var discovery = try Discovery.init(store, layouts, proc, body, if (first_round) null else &mutated, &graph, stats, allocator, analysis);
+        defer discovery.deinit();
+        mutated.clearRetainingCapacity();
+        var rewrote = false;
+        while (true) : (_ = iteration.reset(.retain_capacity)) {
+            const iteration_allocator = iteration.allocator();
+            var candidate = (try discovery.nextCandidate(iteration_allocator)) orelse break;
+            defer candidate.deinit(iteration_allocator);
+            if (!indexed) {
+                try join_params.indexReachable(store, body);
+                indexed = true;
+            }
+            const first_new_stmt = store.cfStmtCount();
+            changes.clearRetainingCapacity();
+            try changes.append(allocator, .{ .stmt = candidate.join_stmt, .old = store.getCFStmt(candidate.join_stmt) });
+            if (!candidate.shared_wrappers) {
+                for (candidate.wrappers.items) |wrapper| try changes.append(allocator, .{ .stmt = wrapper, .old = store.getCFStmt(wrapper) });
+                for (candidate.builds.items) |build| try changes.append(allocator, .{ .stmt = build.stmt, .old = store.getCFStmt(build.stmt) });
+            }
+            for (changes.items) |change| try mutated.put(change.stmt, {});
+            if (candidate.shared_wrappers) {
+                // Cloning changes binder and statement identities. The walk
+                // returns to the join and discovers its fusion plan from that
+                // committed graph, never reusing old facts.
+                try cloneSharedConsumer(store, join_params, &candidate, &new_locals, try graph.get(), iteration_allocator);
+            } else {
+                const fused_id = store.getCFStmtImmediate(candidate.join_stmt).join.id;
+                try applyCandidate(store, layouts, join_params, &candidate, &new_locals, try graph.get(), stats, iteration_allocator);
+                stats.fusions += 1;
+                try debugCheckJumpScopes(store, proc, fused_id, iteration_allocator);
+            }
+            try graph.update(changes.items, iteration_allocator);
+            rewrote = true;
+            try discovery.rewrote(&candidate, first_new_stmt);
         }
-        if (candidate.shared_wrappers) {
-            try cloneSharedConsumer(store, layouts, join_params, &candidate, iteration_allocator);
-            // Cloning changes binder and statement identities. Discover the
-            // fusion plan from that committed graph, never reuse old facts.
-            continue;
-        }
-        const fused_id = store.getCFStmtImmediate(candidate.join_stmt).join.id;
-        try applyCandidate(store, layouts, join_params, &candidate, stats, iteration_allocator);
-        stats.fusions += 1;
-        try debugCheckJumpScopes(store, proc, fused_id, iteration_allocator);
+        // A rewrite can change the verdict on a join the round had already
+        // decided: one whose statements reach the rewritten ones. The next
+        // round decides exactly those joins again.
+        if (!rewrote) break;
+        first_round = false;
     }
+    if (new_locals.locals.items.len == 0) return;
+    const old_frame = store.getLocalSpan(store.getProcSpecImmediate(proc).frame_locals);
+    var frame = try std.ArrayList(LIR.LocalId).initCapacity(allocator, old_frame.len + new_locals.locals.items.len);
+    defer frame.deinit(allocator);
+    for (0..old_frame.len) |index| frame.appendAssumeCapacity(GuardedList.at(old_frame, index));
+    frame.appendSliceAssumeCapacity(new_locals.locals.items);
+    std.mem.sort(LIR.LocalId, frame.items, {}, body_clone.localIdLessThan);
+    const unique_len = body_clone.uniqueSortedLocals(frame.items);
+    const frame_locals = try store.addLocalSpan(frame.items[0..unique_len]);
+    const updated = store.getProcSpecPtr(proc);
+    updated.frame_locals = frame_locals;
+    if (store.procNeedsStackProbe(layouts, updated.*)) updated.stack_probe = .required;
 }
 
 /// Debug-only invariant: after a fusion, every jump in the procedure still
@@ -475,238 +531,571 @@ fn debugCheckJumpScopes(store: *LirStore, proc: LIR.LirProcSpecId, fused_id: LIR
     }
 }
 
-fn findCandidate(
+/// Locals a procedure's rewrites create. They join its frame inventory once,
+/// when the procedure reaches its fixed point.
+const NewLocals = struct {
+    locals: std.ArrayList(LIR.LocalId) = .empty,
+    allocator: Allocator,
+
+    fn deinit(self: *NewLocals) void {
+        self.locals.deinit(self.allocator);
+    }
+
+    fn appendSlice(self: *NewLocals, locals: []const LIR.LocalId) ResourceError!void {
+        try self.locals.appendSlice(self.allocator, locals);
+    }
+
+    fn append(self: *NewLocals, local: LIR.LocalId) ResourceError!void {
+        try self.locals.append(self.allocator, local);
+    }
+};
+
+/// The procedure's reachable statements, each with its structural
+/// predecessors, and the operand reads they make. A rewrite reports the
+/// statements it changed in place with their old contents, and the graph
+/// follows it in time proportional to the statements that enter or leave the
+/// procedure. Structural successors form a DAG, so a statement leaves exactly
+/// when its last predecessor does.
+const ProcGraph = struct {
+    store: *const LirStore,
+    body: LIR.CFStmtId,
+    allocator: Allocator,
+    stats: *WorkStats,
+    /// Every reachable statement, mapped to its predecessors, one entry per
+    /// edge. The body has none.
+    preds: collections.DenseMap(LIR.CFStmtId, std.ArrayList(LIR.CFStmtId)),
+    /// Operand reads of every local by the reachable statements.
+    reads: body_clone.ReadCounts,
+    edges: std.ArrayList(Edge) = .empty,
+    successors: std.ArrayList(LIR.CFStmtId) = .empty,
+
+    const Edge = struct { from: LIR.CFStmtId, to: LIR.CFStmtId };
+
+    /// A statement a rewrite replaced in place, and what it held before.
+    const Change = struct { stmt: LIR.CFStmtId, old: LIR.CFStmt };
+
+    fn init(store: *const LirStore, body: LIR.CFStmtId, stats: *WorkStats, allocator: Allocator) ResourceError!ProcGraph {
+        var self: ProcGraph = .{
+            .store = store,
+            .body = body,
+            .allocator = allocator,
+            .stats = stats,
+            .preds = collections.DenseMap(LIR.CFStmtId, std.ArrayList(LIR.CFStmtId)).init(allocator),
+            .reads = .{ .counts = collections.DenseMap(LIR.LocalId, u32).init(allocator) },
+        };
+        errdefer self.deinit();
+        try self.preds.put(body, .empty);
+        try self.enter(body);
+        try self.linkPending();
+        return self;
+    }
+
+    fn deinit(self: *ProcGraph) void {
+        self.successors.deinit(self.allocator);
+        self.edges.deinit(self.allocator);
+        self.reads.deinit();
+        var lists = self.preds.valueIterator();
+        while (lists.next()) |list| list.deinit(self.allocator);
+        self.preds.deinit();
+    }
+
+    /// The structural predecessors of a reachable statement.
+    fn predecessors(self: *const ProcGraph, stmt: LIR.CFStmtId) []const LIR.CFStmtId {
+        return self.preds.getPtrConst(stmt).?.items;
+    }
+
+    /// Follow a rewrite that replaced each change's statement in place.
+    /// Every statement the rewrite created is reachable only through them.
+    fn update(self: *ProcGraph, changes: []const Change) ResourceError!void {
+        // New edges go in first, so a statement both the old and the new
+        // contents reach never leaves.
+        for (changes) |change| {
+            const stmt = self.store.getCFStmt(change.stmt);
+            try body_clone.addStmtReads(self.store, &self.reads, stmt);
+            body_clone.removeStmtReads(self.store, &self.reads, change.old);
+            self.successors.clearRetainingCapacity();
+            try body_clone.appendStmtSuccessors(self.store, &self.successors, stmt, self.allocator);
+            for (self.successors.items) |next| try self.edges.append(self.allocator, .{ .from = change.stmt, .to = next });
+        }
+        try self.linkPending();
+        for (changes) |change| {
+            self.successors.clearRetainingCapacity();
+            try body_clone.appendStmtSuccessors(self.store, &self.successors, change.old, self.allocator);
+            for (self.successors.items) |next| try self.edges.append(self.allocator, .{ .from = change.stmt, .to = next });
+        }
+        try self.unlinkPending();
+    }
+
+    /// Count a statement that just became reachable, and queue its edges.
+    fn enter(self: *ProcGraph, stmt_id: LIR.CFStmtId) ResourceError!void {
+        self.stats.graph_statement_visits += 1;
+        const stmt = self.store.getCFStmt(stmt_id);
+        try body_clone.addStmtReads(self.store, &self.reads, stmt);
+        self.successors.clearRetainingCapacity();
+        try body_clone.appendStmtSuccessors(self.store, &self.successors, stmt, self.allocator);
+        for (self.successors.items) |next| try self.edges.append(self.allocator, .{ .from = stmt_id, .to = next });
+    }
+
+    fn linkPending(self: *ProcGraph) ResourceError!void {
+        while (self.edges.pop()) |edge| {
+            const entry = try self.preds.getOrPut(edge.to);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            try entry.value_ptr.append(self.allocator, edge.from);
+            if (!entry.found_existing) try self.enter(edge.to);
+        }
+    }
+
+    fn unlinkPending(self: *ProcGraph) ResourceError!void {
+        while (self.edges.pop()) |edge| {
+            const list = self.preds.getPtr(edge.to).?;
+            const index = std.mem.findScalar(LIR.CFStmtId, list.items, edge.from).?;
+            _ = list.swapRemove(index);
+            if (list.items.len != 0 or edge.to == self.body) continue;
+            list.deinit(self.allocator);
+            _ = self.preds.remove(edge.to);
+            self.stats.graph_statement_visits += 1;
+            const stmt = self.store.getCFStmt(edge.to);
+            body_clone.removeStmtReads(self.store, &self.reads, stmt);
+            self.successors.clearRetainingCapacity();
+            try body_clone.appendStmtSuccessors(self.store, &self.successors, stmt, self.allocator);
+            for (self.successors.items) |next| try self.edges.append(self.allocator, .{ .from = edge.to, .to = next });
+        }
+    }
+
+    /// Debug-only invariant: the graph matches a fresh walk of the procedure.
+    fn debugCheck(self: *const ProcGraph, scratch: Allocator) ResourceError!void {
+        if (builtin.mode != .debug) return;
+        var stats: WorkStats = .{};
+        var fresh = try ProcGraph.init(self.store, self.body, &stats, scratch);
+        defer fresh.deinit();
+        std.debug.assert(fresh.preds.count() == self.preds.count());
+        var entries = fresh.preds.constIterator();
+        while (entries.next()) |entry| {
+            const mine = self.preds.getPtrConst(entry.key_ptr.*).?.items;
+            std.debug.assert(mine.len == entry.value_ptr.items.len);
+            for (entry.value_ptr.items) |pred| {
+                std.debug.assert(std.mem.count(LIR.CFStmtId, mine, &.{pred}) == std.mem.count(LIR.CFStmtId, entry.value_ptr.items, &.{pred}));
+            }
+        }
+        var counts = fresh.reads.counts.constIterator();
+        while (counts.next()) |entry| std.debug.assert(self.reads.get(entry.key_ptr.*) == entry.value_ptr.*);
+        var mine = self.reads.counts.constIterator();
+        while (mine.next()) |entry| std.debug.assert(fresh.reads.get(entry.key_ptr.*) == entry.value_ptr.*);
+    }
+};
+
+/// The procedure graph, built the first time a candidate needs it. Most
+/// procedures have none.
+const LazyProcGraph = struct {
+    store: *const LirStore,
+    body: LIR.CFStmtId,
+    stats: *WorkStats,
+    allocator: Allocator,
+    graph: ?ProcGraph = null,
+
+    fn deinit(self: *LazyProcGraph) void {
+        if (self.graph) |*graph| graph.deinit();
+    }
+
+    fn get(self: *LazyProcGraph) ResourceError!*ProcGraph {
+        if (self.graph == null) self.graph = try ProcGraph.init(self.store, self.body, self.stats, self.allocator);
+        return &self.graph.?;
+    }
+
+    /// Follow a rewrite, when the graph exists; otherwise it is built from
+    /// the rewritten procedure when first needed. `scratch` holds the debug
+    /// check, which is given back after the rewrite.
+    fn update(self: *LazyProcGraph, changes: []const ProcGraph.Change, scratch: Allocator) ResourceError!void {
+        const graph = if (self.graph) |*graph| graph else return;
+        try graph.update(changes);
+        try graph.debugCheck(scratch);
+    }
+};
+
+/// One round's search for fusion candidates. The round walks the procedure
+/// once. A rewrite replaces the rewritten join's statement and what it
+/// reaches, so the walk returns to that statement and continues into its new
+/// contents instead of starting over.
+const Discovery = struct {
     store: *LirStore,
     layouts: *const layout_mod.Store,
     proc: LIR.LirProcSpecId,
     stats: *WorkStats,
     allocator: Allocator,
     analysis: *body_clone.AnalysisScratch,
-) ResourceError!?Candidate {
-    const body = rewritableProcBody(store, proc) orelse return null;
-    stats.discovery_walks += 1;
-    // A join is fused only when literal tag writes to its parameter produce
-    // it, so a parameter no reachable statement writes a tag to is decided
-    // before its regions are inventoried.
-    var tag_targets = collections.DenseMap(LIR.LocalId, void).init(allocator);
-    defer tag_targets.deinit();
-    {
-        var targets_walk = try body_clone.ReachableStmts.initWithScratch(store, body, analysis);
-        defer targets_walk.deinit();
-        while (try targets_walk.next()) |stmt_id| {
-            const stmt = store.getCFStmtImmediate(stmt_id);
-            if (stmt.* == .assign_tag) try tag_targets.put(stmt.assign_tag.target, {});
-        }
-    }
+    /// Every local a statement in the procedure writes a tag to. A join is
+    /// fused only when literal tag writes to its parameter produce it, so a
+    /// parameter outside this set is decided before its regions are
+    /// inventoried. Statements a rewrite leaves unreachable may keep their
+    /// target here, which only sends that join on to the full inventory.
+    tag_targets: collections.DenseMap(LIR.LocalId, void),
+    /// After the first round, the joins whose verdict the previous round's
+    /// rewrites may have changed. Every other join this round meets was
+    /// decided by an earlier round, on the statements it still reaches.
+    /// Null in the first round, which decides every join.
+    stale: ?collections.DenseMap(LIR.CFStmtId, void),
+    /// Statements created from this round's start on, which the round
+    /// decides whatever `stale` holds.
+    first_new_stmt: usize,
+    walk: body_clone.ReachableStmts,
+    graph: *LazyProcGraph,
     // Every candidate join's inventory reuses one predecessor map and
     // successor buffer.
-    var predecessors = collections.DenseMap(LIR.CFStmtId, u32).init(allocator);
-    defer predecessors.deinit();
-    var successors = std.ArrayList(LIR.CFStmtId).empty;
-    defer successors.deinit(allocator);
-    var walk = try body_clone.ReachableStmts.initWithScratch(store, body, analysis);
-    defer walk.deinit();
-    while (try walk.next()) |join_stmt| {
-        stats.discovery_statement_visits += 1;
-        const node = store.getCFStmtImmediate(join_stmt);
-        if (node.* != .join) continue;
-        const join = node.join;
-        const params = store.getLocalSpan(join.params);
-        if (params.len != 1 or !store.stmtRowOrDefault(join.extra).maybe_uninitialized_params.isEmpty()) continue;
-        if (store.getLocalSpan(store.stmtRowOrDefault(join.extra).retained).len != 0) continue;
-        const param = GuardedList.at(params, 0);
-        const param_layout = layouts.getLayout(store.getLocal(param).layout_idx);
-        if (param_layout.tag != .tag_union) continue;
-        if (!tag_targets.contains(param)) continue;
+    predecessors: collections.DenseMap(LIR.CFStmtId, u32),
+    successors: std.ArrayList(LIR.CFStmtId),
 
-        var wrappers = std.ArrayList(LIR.CFStmtId).empty;
-        var keep_wrappers = false;
-        defer if (!keep_wrappers) wrappers.deinit(allocator);
-        var match_start = join.body;
-        while (store.getCFStmtImmediate(match_start).* == .join) {
-            try wrappers.append(allocator, match_start);
-            match_start = store.getCFStmtImmediate(match_start).join.remainder;
-        }
-
-        var matched_value = param;
-        var match_stmt = match_start;
-        var alias_sources = std.ArrayList(LIR.LocalId).empty;
-        defer alias_sources.deinit(allocator);
-        while (true) {
-            const alias_node = store.getCFStmtImmediate(match_stmt);
-            if (alias_node.* != .assign_ref or alias_node.assign_ref.op.kind != .local) break;
-            if (alias_node.assign_ref.op.source != matched_value) break;
-            try alias_sources.append(allocator, matched_value);
-            matched_value = alias_node.assign_ref.target;
-            match_stmt = alias_node.assign_ref.next;
-        }
-
-        const match_node = store.getCFStmtImmediate(match_stmt);
-        const switch_stmt = if (match_node.* == .assign_ref and match_node.assign_ref.op.kind == .discriminant) blk: {
-            const discriminant = match_node.assign_ref;
-            if (discriminant.op.source != matched_value) continue;
-            const switch_node = store.getCFStmtImmediate(discriminant.next);
-            if (switch_node.* != .switch_stmt or switch_node.switch_stmt.cond != discriminant.target) continue;
-            break :blk discriminant.next;
-        } else if (match_node.* == .switch_stmt and match_node.switch_stmt.cond == matched_value)
-            match_stmt
-        else
-            continue;
-        const switch_node = store.getCFStmt(switch_stmt);
-        if (switch_node.switch_stmt.continuation != null) continue;
-
-        var union_locals = std.ArrayList(LIR.LocalId).empty;
-        errdefer union_locals.deinit(allocator);
-        try union_locals.append(allocator, param);
-        for (alias_sources.items) |source| {
-            if (source != param) try union_locals.append(allocator, source);
-        }
-        if (matched_value != param) try union_locals.append(allocator, matched_value);
-
-        // The consumer may re-enter the match with a new value, jumping back
-        // to the union join from an arm or from later code. Such an edge is a
-        // producer the union join must still receive, and it lies inside the
-        // region the hoisted continuations would enclose, so fusion cannot
-        // keep every jump in scope; the join stays as lowered.
-        var body_facts = try RegionFacts.init(store, join.body, stats, allocator, analysis);
-        defer body_facts.deinit();
-        if (body_facts.jump_targets.contains(join.id)) {
-            union_locals.deinit(allocator);
-            continue;
-        }
-
-        const join_reads = &body_facts.reads;
-        const release_reads = &body_facts.releases;
-        var aliases_are_linear = true;
-        for (alias_sources.items) |source| {
-            if (join_reads.get(source) != 1 + release_reads.get(source)) {
-                aliases_are_linear = false;
-                break;
+    fn init(
+        store: *LirStore,
+        layouts: *const layout_mod.Store,
+        proc: LIR.LirProcSpecId,
+        body: LIR.CFStmtId,
+        mutated: ?*const collections.DenseMap(LIR.CFStmtId, void),
+        graph: *LazyProcGraph,
+        stats: *WorkStats,
+        allocator: Allocator,
+        analysis: *body_clone.AnalysisScratch,
+    ) ResourceError!Discovery {
+        stats.discovery_walks += 1;
+        var tag_targets = collections.DenseMap(LIR.LocalId, void).init(allocator);
+        errdefer tag_targets.deinit();
+        var stale: ?collections.DenseMap(LIR.CFStmtId, void) = null;
+        errdefer if (stale) |*joins| joins.deinit();
+        if (mutated) |rewritten| {
+            stale = collections.DenseMap(LIR.CFStmtId, void).init(allocator);
+            try scanRewrittenProc(store, body, rewritten, &tag_targets, &stale.?, allocator);
+        } else {
+            var targets_walk = try body_clone.ReachableStmts.initWithScratch(store, body, analysis);
+            defer targets_walk.deinit();
+            while (try targets_walk.next()) |stmt_id| {
+                const stmt = store.getCFStmtImmediate(stmt_id);
+                if (stmt.* == .assign_tag) try tag_targets.put(stmt.assign_tag.target, {});
             }
         }
-        if (!aliases_are_linear) {
-            union_locals.deinit(allocator);
-            continue;
-        }
-        if (match_node.* == .assign_ref and join_reads.get(match_node.assign_ref.target) != 1) {
-            union_locals.deinit(allocator);
-            continue;
-        }
-
-        var builds = std.ArrayList(BuildSite).empty;
-        errdefer builds.deinit(allocator);
-        var variants = Variants.init(allocator);
-        var keep_variants = false;
-        defer if (!keep_variants) variants.deinit();
-        var consistent_payloads = true;
-        var jump_count: usize = 0;
-        predecessors.clearRetainingCapacity();
-        successors.clearRetainingCapacity();
-        var remainder_walk = try body_clone.ReachableStmts.initWithScratch(store, join.remainder, analysis);
-        defer remainder_walk.deinit();
-        stats.inventory_walks += 1;
-        while (try remainder_walk.next()) |stmt_id| {
-            stats.inventory_statement_visits += 1;
-            successors.clearRetainingCapacity();
-            try body_clone.appendSuccessors(store, &successors, stmt_id, allocator);
-            for (successors.items) |next| try predecessors.put(next, (predecessors.get(next) orelse 0) + 1);
-            const stmt = store.getCFStmtImmediate(stmt_id);
-            if (stmt.* == .jump and stmt.jump.target == join.id) jump_count += 1;
-            if (stmt.* != .assign_tag) continue;
-            const assign = stmt.assign_tag;
-            if (assign.target != param) continue;
-            const edge_jump = producerEdgeJump(store, assign.next, param, assign.payload, join.id) orelse continue;
-            const build: BuildSite = .{
-                .stmt = stmt_id,
-                .edge_jump = edge_jump,
-                .variant_index = assign.variant_index,
-                .discriminant = assign.discriminant,
-                .payload = .of(assign.payload),
-            };
-            try builds.append(allocator, build);
-            if (!try variants.add(build, stats)) consistent_payloads = false;
-            // Every producer's payload must be checked, including duplicates
-            // of a variant whose consumer only needs to be analyzed once.
-            const payload_layout = variantPayloadLayout(store, layouts, param, build.variant_index);
-            if (payload_layout) |expected| {
-                if (build.payload.get()) |payload| {
-                    if (store.getLocal(payload).layout_idx != expected) consistent_payloads = false;
-                }
-            } else consistent_payloads = false;
-        }
-        if (builds.items.len == 0 or builds.items.len != jump_count) {
-            builds.deinit(allocator);
-            union_locals.deinit(allocator);
-            continue;
-        }
-        // A producer edge's statements may also be reached from elsewhere:
-        // lowering shares a jump between a constructor's continuation and the
-        // body of a join it declared for the same result. Redirecting the
-        // constructor's edge leaves that other path arriving at the union
-        // join with whatever it holds, so the join must stay for it.
-        var shared_edge = false;
-        {
-            for (builds.items) |build| {
-                var current = store.getCFStmtImmediate(build.stmt).assign_tag.next;
-                while (true) {
-                    if ((predecessors.get(current) orelse 0) != 1) shared_edge = true;
-                    if (current == build.edge_jump) break;
-                    current = edgeStmt(store, current).next;
-                }
-            }
-        }
-        if (!consistent_payloads) {
-            builds.deinit(allocator);
-            union_locals.deinit(allocator);
-            continue;
-        }
-        var branch_facts = RegionCache.init(allocator, analysis);
-        var keep_branch_facts = false;
-        defer if (!keep_branch_facts) branch_facts.deinit();
-        try variants.resolveTargets(store, switch_node.switch_stmt, stats);
-        if (!try branchesUseOnlyPayloads(store, layouts, matched_value, param, &variants, &branch_facts, stats)) {
-            builds.deinit(allocator);
-            union_locals.deinit(allocator);
-            continue;
-        }
-        const known_edges_cover = classifyJoinTagUses(store, layouts, &body_facts, matched_value, match_stmt, &variants, stats) orelse {
-            builds.deinit(allocator);
-            union_locals.deinit(allocator);
-            continue;
-        };
-        const complete = known_edges_cover and !shared_edge;
-        const shared_wrappers = try hasExternalWrapperEntry(store, body, join_stmt, join.body, wrappers.items, stats, allocator);
-        keep_wrappers = true;
-        keep_variants = true;
-        keep_branch_facts = true;
+        var walk = try body_clone.ReachableStmts.initWithScratch(store, body, analysis);
+        errdefer walk.deinit();
         return .{
+            .store = store,
+            .layouts = layouts,
             .proc = proc,
-            .join_stmt = join_stmt,
-            .param = param,
-            .matched_value = matched_value,
-            .builds = builds,
-            .variants = variants,
-            .branch_facts = branch_facts,
-            .union_locals = union_locals,
-            .wrappers = wrappers,
-            .shared_wrappers = shared_wrappers,
-            .match_start = match_start,
-            .complete = complete,
+            .stats = stats,
+            .allocator = allocator,
+            .analysis = analysis,
+            .tag_targets = tag_targets,
+            .stale = stale,
+            .first_new_stmt = store.cfStmtCount(),
+            .walk = walk,
+            .graph = graph,
+            .predecessors = collections.DenseMap(LIR.CFStmtId, u32).init(allocator),
+            .successors = .empty,
         };
     }
-    return null;
+
+    fn deinit(self: *Discovery) void {
+        self.successors.deinit(self.allocator);
+        self.predecessors.deinit();
+        self.walk.deinit();
+        if (self.stale) |*joins| joins.deinit();
+        self.tag_targets.deinit();
+    }
+
+    /// Continue the walk after `candidate`'s join was rewritten, creating
+    /// every statement from `first_new_stmt` on.
+    fn rewrote(self: *Discovery, candidate: *const Candidate, first_new_stmt: usize) ResourceError!void {
+        for (first_new_stmt..self.store.cfStmtCount()) |index| {
+            const stmt = self.store.getCFStmtImmediate(@fromBackingInt(@intCast(index)));
+            if (stmt.* == .assign_tag) try self.tag_targets.put(stmt.assign_tag.target, {});
+        }
+        if (self.stale) |*joins| {
+            // The join's statement and the wrappers it keeps now reach new
+            // statements; this round decides them again.
+            try joins.put(candidate.join_stmt, {});
+            for (candidate.wrappers.items) |wrapper| try joins.put(wrapper, {});
+        }
+        try self.walk.revisitLast(candidate.join_stmt);
+    }
+
+    /// Whether this round decides `join_stmt`.
+    fn decides(self: *const Discovery, join_stmt: LIR.CFStmtId) bool {
+        const stale = self.stale orelse return true;
+        return stale.contains(join_stmt) or @as(usize, @backingInt(join_stmt)) >= self.first_new_stmt;
+    }
+
+    /// The next join in the walk that fusion accepts, or null when the round
+    /// has decided every join.
+    fn nextCandidate(self: *Discovery, allocator: Allocator) ResourceError!?Candidate {
+        const store = self.store;
+        const layouts = self.layouts;
+        const proc = self.proc;
+        const stats = self.stats;
+        const analysis = self.analysis;
+        const tag_targets = &self.tag_targets;
+        const predecessors = &self.predecessors;
+        const successors = &self.successors;
+        const walk = &self.walk;
+        while (try walk.next()) |join_stmt| {
+            stats.discovery_statement_visits += 1;
+            const node = store.getCFStmtImmediate(join_stmt);
+            if (node.* != .join) continue;
+            if (!self.decides(join_stmt)) continue;
+            const join = node.join;
+            const params = store.getLocalSpan(join.params);
+            if (params.len != 1 or !store.stmtRowOrDefault(join.extra).maybe_uninitialized_params.isEmpty()) continue;
+            if (store.getLocalSpan(store.stmtRowOrDefault(join.extra).retained).len != 0) continue;
+            const param = GuardedList.at(params, 0);
+            const param_layout = layouts.getLayout(store.getLocal(param).layout_idx);
+            if (param_layout.tag != .tag_union) continue;
+            if (!tag_targets.contains(param)) continue;
+
+            var wrappers = std.ArrayList(LIR.CFStmtId).empty;
+            var keep_wrappers = false;
+            defer if (!keep_wrappers) wrappers.deinit(allocator);
+            var match_start = join.body;
+            while (store.getCFStmtImmediate(match_start).* == .join) {
+                try wrappers.append(allocator, match_start);
+                match_start = store.getCFStmtImmediate(match_start).join.remainder;
+            }
+
+            var matched_value = param;
+            var match_stmt = match_start;
+            var alias_sources = std.ArrayList(LIR.LocalId).empty;
+            defer alias_sources.deinit(allocator);
+            while (true) {
+                const alias_node = store.getCFStmtImmediate(match_stmt);
+                if (alias_node.* != .assign_ref or alias_node.assign_ref.op.kind != .local) break;
+                if (alias_node.assign_ref.op.source != matched_value) break;
+                try alias_sources.append(allocator, matched_value);
+                matched_value = alias_node.assign_ref.target;
+                match_stmt = alias_node.assign_ref.next;
+            }
+
+            const match_node = store.getCFStmtImmediate(match_stmt);
+            const switch_stmt = if (match_node.* == .assign_ref and match_node.assign_ref.op.kind == .discriminant) blk: {
+                const discriminant = match_node.assign_ref;
+                if (discriminant.op.source != matched_value) continue;
+                const switch_node = store.getCFStmtImmediate(discriminant.next);
+                if (switch_node.* != .switch_stmt or switch_node.switch_stmt.cond != discriminant.target) continue;
+                break :blk discriminant.next;
+            } else if (match_node.* == .switch_stmt and match_node.switch_stmt.cond == matched_value)
+                match_stmt
+            else
+                continue;
+            const switch_node = store.getCFStmt(switch_stmt);
+            if (switch_node.switch_stmt.continuation != null) continue;
+
+            var union_locals = std.ArrayList(LIR.LocalId).empty;
+            errdefer union_locals.deinit(allocator);
+            try union_locals.append(allocator, param);
+            for (alias_sources.items) |source| {
+                if (source != param) try union_locals.append(allocator, source);
+            }
+            if (matched_value != param) try union_locals.append(allocator, matched_value);
+
+            // The consumer may re-enter the match with a new value, jumping back
+            // to the union join from an arm or from later code. Such an edge is a
+            // producer the union join must still receive, and it lies inside the
+            // region the hoisted continuations would enclose, so fusion cannot
+            // keep every jump in scope; the join stays as lowered.
+            var body_facts = try RegionFacts.init(store, join.body, stats, allocator, analysis);
+            defer body_facts.deinit();
+            if (body_facts.jump_targets.contains(join.id)) {
+                union_locals.deinit(allocator);
+                continue;
+            }
+
+            const join_reads = &body_facts.reads;
+            const release_reads = &body_facts.releases;
+            var aliases_are_linear = true;
+            for (alias_sources.items) |source| {
+                if (join_reads.get(source) != 1 + release_reads.get(source)) {
+                    aliases_are_linear = false;
+                    break;
+                }
+            }
+            if (!aliases_are_linear) {
+                union_locals.deinit(allocator);
+                continue;
+            }
+            if (match_node.* == .assign_ref and join_reads.get(match_node.assign_ref.target) != 1) {
+                union_locals.deinit(allocator);
+                continue;
+            }
+
+            var builds = std.ArrayList(BuildSite).empty;
+            errdefer builds.deinit(allocator);
+            var variants = Variants.init(allocator);
+            var keep_variants = false;
+            defer if (!keep_variants) variants.deinit();
+            var consistent_payloads = true;
+            var jump_count: usize = 0;
+            // Edges that carry a constant read from static data. Whether a
+            // constant is built in place or read from static data is a
+            // representation choice compile-time evaluation makes, and it
+            // must not decide whether the literal edges beside it fuse: such
+            // an edge keeps the union join, still matching, and every literal
+            // edge is redirected around it. An edge carrying a value the
+            // procedure computes keeps the join as lowered.
+            var constant_edges: usize = 0;
+            predecessors.clearRetainingCapacity();
+            successors.clearRetainingCapacity();
+            var remainder_walk = try body_clone.ReachableStmts.initWithScratch(store, join.remainder, analysis);
+            defer remainder_walk.deinit();
+            stats.inventory_walks += 1;
+            while (try remainder_walk.next()) |stmt_id| {
+                stats.inventory_statement_visits += 1;
+                successors.clearRetainingCapacity();
+                try body_clone.appendSuccessors(store, successors, stmt_id, self.allocator);
+                for (successors.items) |next| try predecessors.put(next, (predecessors.get(next) orelse 0) + 1);
+                const stmt = store.getCFStmtImmediate(stmt_id);
+                if (stmt.* == .jump and stmt.jump.target == join.id) jump_count += 1;
+                if (constantEdge(store, stmt.*, param, join.id)) {
+                    constant_edges += 1;
+                    continue;
+                }
+                if (stmt.* != .assign_tag) continue;
+                const assign = stmt.assign_tag;
+                if (assign.target != param) continue;
+                const edge_jump = producerEdgeJump(store, assign.next, param, assign.payload, join.id) orelse continue;
+                const build: BuildSite = .{
+                    .stmt = stmt_id,
+                    .edge_jump = edge_jump,
+                    .variant_index = assign.variant_index,
+                    .discriminant = assign.discriminant,
+                    .payload = .of(assign.payload),
+                };
+                try builds.append(allocator, build);
+                if (!try variants.add(build, stats)) consistent_payloads = false;
+                // Every producer's payload must be checked, including duplicates
+                // of a variant whose consumer only needs to be analyzed once.
+                const payload_layout = variantPayloadLayout(store, layouts, param, build.variant_index);
+                if (payload_layout) |expected| {
+                    if (build.payload.get()) |payload| {
+                        if (store.getLocal(payload).layout_idx != expected) consistent_payloads = false;
+                    }
+                } else consistent_payloads = false;
+            }
+            if (builds.items.len == 0 or builds.items.len + constant_edges != jump_count) {
+                builds.deinit(allocator);
+                union_locals.deinit(allocator);
+                continue;
+            }
+            // A producer edge's statements may also be reached from elsewhere:
+            // lowering shares a jump between a constructor's continuation and the
+            // body of a join it declared for the same result. Redirecting the
+            // constructor's edge leaves that other path arriving at the union
+            // join with whatever it holds, so the join must stay for it.
+            var shared_edge = false;
+            {
+                for (builds.items) |build| {
+                    var current = store.getCFStmtImmediate(build.stmt).assign_tag.next;
+                    while (true) {
+                        if ((predecessors.get(current) orelse 0) != 1) shared_edge = true;
+                        if (current == build.edge_jump) break;
+                        current = edgeStmt(store, current).next;
+                    }
+                }
+            }
+            if (!consistent_payloads) {
+                builds.deinit(allocator);
+                union_locals.deinit(allocator);
+                continue;
+            }
+            var branch_facts = RegionCache.init(allocator, analysis);
+            var keep_branch_facts = false;
+            defer if (!keep_branch_facts) branch_facts.deinit();
+            try variants.resolveTargets(store, switch_node.switch_stmt, stats);
+            if (!try branchesUseOnlyPayloads(store, layouts, matched_value, param, &variants, &branch_facts, stats)) {
+                builds.deinit(allocator);
+                union_locals.deinit(allocator);
+                continue;
+            }
+            const known_edges_cover = classifyJoinTagUses(store, layouts, &body_facts, matched_value, match_stmt, &variants, stats) orelse {
+                builds.deinit(allocator);
+                union_locals.deinit(allocator);
+                continue;
+            };
+            const complete = known_edges_cover and !shared_edge and constant_edges == 0;
+            const shared_wrappers = wrappers.items.len != 0 and
+                try hasExternalWrapperEntry(store, try self.graph.get(), join_stmt, join.body, wrappers.items, stats, allocator);
+            keep_wrappers = true;
+            keep_variants = true;
+            keep_branch_facts = true;
+            return .{
+                .proc = proc,
+                .join_stmt = join_stmt,
+                .param = param,
+                .matched_value = matched_value,
+                .builds = builds,
+                .variants = variants,
+                .branch_facts = branch_facts,
+                .union_locals = union_locals,
+                .wrappers = wrappers,
+                .shared_wrappers = shared_wrappers,
+                .match_start = match_start,
+                .complete = complete,
+            };
+        }
+        return null;
+    }
+};
+
+/// Walk the procedure once after a round that rewrote the statements in
+/// `mutated`: record every local a statement writes a tag to, and every join
+/// from which a rewritten statement is reachable, whose verdict may have
+/// changed. Structural successors form a DAG, so a statement is finished
+/// only after every successor is.
+fn scanRewrittenProc(
+    store: *const LirStore,
+    body: LIR.CFStmtId,
+    mutated: *const collections.DenseMap(LIR.CFStmtId, void),
+    tag_targets: *collections.DenseMap(LIR.LocalId, void),
+    stale: *collections.DenseMap(LIR.CFStmtId, void),
+    allocator: Allocator,
+) ResourceError!void {
+    const Frame = struct { stmt: LIR.CFStmtId, finished: bool };
+    // Entered statements, each mapped once finished to whether it reaches a
+    // rewritten statement.
+    var reaches = collections.DenseMap(LIR.CFStmtId, bool).init(allocator);
+    defer reaches.deinit();
+    var stack = std.ArrayList(Frame).empty;
+    defer stack.deinit(allocator);
+    var successors = std.ArrayList(LIR.CFStmtId).empty;
+    defer successors.deinit(allocator);
+    try stack.append(allocator, .{ .stmt = body, .finished = false });
+    while (stack.pop()) |frame| {
+        if (!frame.finished) {
+            const entry = try reaches.getOrPut(frame.stmt);
+            if (entry.found_existing) continue;
+            entry.value_ptr.* = false;
+            const stmt = store.getCFStmtImmediate(frame.stmt);
+            if (stmt.* == .assign_tag) try tag_targets.put(stmt.assign_tag.target, {});
+            try stack.append(allocator, .{ .stmt = frame.stmt, .finished = true });
+            successors.clearRetainingCapacity();
+            try body_clone.appendSuccessors(store, &successors, frame.stmt, allocator);
+            for (successors.items) |next| try stack.append(allocator, .{ .stmt = next, .finished = false });
+            continue;
+        }
+        var hit = mutated.contains(frame.stmt);
+        successors.clearRetainingCapacity();
+        try body_clone.appendSuccessors(store, &successors, frame.stmt, allocator);
+        for (successors.items) |next| {
+            if (reaches.get(next).?) hit = true;
+        }
+        reaches.getPtr(frame.stmt).?.* = hit;
+        if (hit and store.getCFStmtImmediate(frame.stmt).* == .join) try stale.put(frame.stmt, {});
+    }
 }
 
+/// Whether a statement outside `owner` and its consumer enters one of the
+/// consumer's wrapper joins.
 fn hasExternalWrapperEntry(
     store: *LirStore,
-    proc_body: LIR.CFStmtId,
+    graph: *const ProcGraph,
     owner: LIR.CFStmtId,
     consumer: LIR.CFStmtId,
     wrappers: []const LIR.CFStmtId,
     stats: *WorkStats,
     allocator: Allocator,
 ) ResourceError!bool {
-    if (wrappers.len == 0) return false;
     var inside = collections.DenseMap(LIR.CFStmtId, void).init(allocator);
     defer inside.deinit();
     var consumer_walk = try body_clone.ReachableStmts.initWithAllocator(store, consumer, allocator);
@@ -716,24 +1105,26 @@ fn hasExternalWrapperEntry(
         stats.inventory_statement_visits += 1;
         try inside.put(stmt, {});
     }
-    var walk = try body_clone.ReachableStmts.initWithAllocator(store, proc_body, allocator);
-    defer walk.deinit();
-    var successors = std.ArrayList(LIR.CFStmtId).empty;
-    defer successors.deinit(allocator);
-    stats.inventory_walks += 1;
-    while (try walk.next()) |stmt| {
-        stats.inventory_statement_visits += 1;
-        if (stmt == owner or inside.contains(stmt)) continue;
-        successors.clearRetainingCapacity();
-        try body_clone.appendSuccessors(store, &successors, stmt, allocator);
-        for (successors.items) |next| {
-            for (wrappers) |wrapper| if (next == wrapper) return true;
+    for (wrappers) |wrapper| {
+        for (graph.predecessors(wrapper)) |pred| {
+            if (pred != owner and !inside.contains(pred)) return true;
         }
     }
     return false;
 }
 
 const ConsumerRewriter = struct {
+    /// Definitions in the consumer, by local.
+    defs: *const body_clone.ReadCounts,
+    outside: *const OutsideReads,
+    body_reads: *const body_clone.ReadCounts,
+
+    /// A local the consumer does not define, or one whose binder the copy
+    /// keeps, is the same local in the copy.
+    pub fn preserveLocal(self: *ConsumerRewriter, local: LIR.LocalId) bool {
+        return self.defs.get(local) == 0 or self.outside.keepsBinder(self.body_reads, local);
+    }
+
     pub fn cloneRet(_: *ConsumerRewriter, cloner: anytype, value: LIR.LocalId, origin: LIR.StmtOrigin) ResourceError!LIR.CFStmtId {
         return cloner.store.addCFStmt(.{ .ret = .{ .value = try cloner.mapLocal(value) } }, origin);
     }
@@ -741,36 +1132,42 @@ const ConsumerRewriter = struct {
 
 fn cloneSharedConsumer(
     store: *LirStore,
-    layouts: *const layout_mod.Store,
     join_params: *body_clone.JoinParamIndex,
     candidate: *const Candidate,
+    new_locals: *NewLocals,
+    graph: *const ProcGraph,
     allocator: Allocator,
 ) ResourceError!void {
     const body = store.getCFStmtImmediate(candidate.join_stmt).join.body;
     var defs = try body_clone.collectReachableDefinitionsWithAllocator(store, body, allocator);
     defer defs.deinit();
-    var outside = try OutsideReads.init(store, candidate.proc, join_params, allocator);
-    defer outside.deinit();
+    const outside: OutsideReads = .{ .proc_reads = &graph.reads, .join_params = join_params };
     var body_reads = try body_clone.countReachableReadsWithAllocator(store, body, allocator);
     defer body_reads.deinit();
-    var cloner = try body_clone.BodyCloner(ConsumerRewriter).initWithFreshDeclaredJoinsAndAllocator(store, .{}, body, join_params, allocator);
+    var cloner = try body_clone.BodyCloner(ConsumerRewriter).initWithFreshDeclaredJoinsAndAllocator(store, .{
+        .defs = &defs,
+        .outside = &outside,
+        .body_reads = &body_reads,
+    }, body, join_params, allocator);
     defer cloner.deinit();
-    const frame = store.getLocalSpan(store.getProcSpecImmediate(candidate.proc).frame_locals);
-    for (0..frame.len) |index| {
-        const local = GuardedList.at(frame, index);
-        if (defs.get(local) == 0 or outside.keepsBinder(&body_reads, local)) try cloner.local_map.put(local, local);
-    }
     const cloned = try cloner.cloneStmt(body);
-    var locals = std.ArrayList(LIR.LocalId).empty;
-    defer locals.deinit(allocator);
-    const old_frame = store.getLocalSpan(store.getProcSpecImmediate(candidate.proc).frame_locals);
-    for (0..old_frame.len) |index| try locals.append(allocator, GuardedList.at(old_frame, index));
-    try locals.appendSlice(allocator, cloner.new_locals.items);
-    const frame_locals = try store.addLocalSpan(locals.items);
+    try new_locals.appendSlice(cloner.new_locals.items);
     store.getCFStmtPtr(candidate.join_stmt).join.body = cloned;
-    const proc = store.getProcSpecPtr(candidate.proc);
-    proc.frame_locals = frame_locals;
-    if (store.procNeedsStackProbe(layouts, proc.*)) proc.stack_probe = .required;
+}
+
+/// Whether `stmt` starts an edge that carries a constant read from static
+/// data into `param` and jumps to `join_id`: the read writes `param`
+/// itself, or a local the edge then moves into `param`, as a read of a
+/// stored constant does.
+fn constantEdge(store: *const LirStore, stmt: LIR.CFStmt, param: LIR.LocalId, join_id: LIR.JoinPointId) bool {
+    if (stmt != .assign_literal or stmt.assign_literal.value != .static_data) return false;
+    const read = stmt.assign_literal;
+    if (read.target == param) return producerEdgeJump(store, read.next, param, null, join_id) != null;
+    const move = store.getCFStmtImmediate(read.next).*;
+    if (move != .set_local) return false;
+    const set = move.set_local;
+    if (set.target != param or set.value != read.target or set.mode != .initialize_join_param) return false;
+    return producerEdgeJump(store, set.next, param, read.target, join_id) != null;
 }
 
 /// Follow a producer edge from the statement after its constructor to the
@@ -1013,26 +1410,8 @@ const ArmCopyPlan = struct {
 /// A procedure's reads of each local and its join parameters, which decide
 /// the binders a copy of one of its regions keeps (`keepsBinder`).
 const OutsideReads = struct {
-    proc_reads: body_clone.ReadCounts,
-    params: collections.DenseMap(LIR.LocalId, void),
-
-    fn init(store: *LirStore, proc: LIR.LirProcSpecId, join_params: *body_clone.JoinParamIndex, allocator: Allocator) ResourceError!OutsideReads {
-        var proc_reads = try body_clone.countReachableReadsWithAllocator(store, rewritableProcBody(store, proc).?, allocator);
-        errdefer proc_reads.deinit();
-        var params = collections.DenseMap(LIR.LocalId, void).init(allocator);
-        errdefer params.deinit();
-        var spans = join_params.params.valueIterator();
-        while (spans.next()) |span| {
-            const locals = store.getLocalSpan(span.*);
-            for (0..locals.len) |index| try params.put(GuardedList.at(locals, index), {});
-        }
-        return .{ .proc_reads = proc_reads, .params = params };
-    }
-
-    fn deinit(self: *OutsideReads) void {
-        self.params.deinit();
-        self.proc_reads.deinit();
-    }
+    proc_reads: *const body_clone.ReadCounts,
+    join_params: *const body_clone.JoinParamIndex,
 
     /// Whether a copy of a region keeps `local` rather than renaming it,
     /// given the region's reads: a statement outside the region reads it
@@ -1044,7 +1423,7 @@ const OutsideReads = struct {
     /// writes. The copy then defines that local itself, as the original
     /// does, and exactly one of the two runs on any path into the join.
     fn keepsBinder(self: *const OutsideReads, region_reads: *const body_clone.ReadCounts, local: LIR.LocalId) bool {
-        if (self.params.contains(local)) return false;
+        if (self.join_params.isParam(local)) return false;
         return self.proc_reads.get(local) != region_reads.get(local);
     }
 };
@@ -1190,14 +1569,14 @@ fn applyCandidate(
     layouts: *const layout_mod.Store,
     join_params: *body_clone.JoinParamIndex,
     candidate: *const Candidate,
+    new_locals: *NewLocals,
+    graph: *const ProcGraph,
     stats: *WorkStats,
     allocator: Allocator,
 ) ResourceError!void {
     const join = store.getCFStmtImmediate(candidate.join_stmt).join;
     var dests = std.ArrayList(VariantDest).empty;
     defer dests.deinit(allocator);
-    var cloned_locals = std.ArrayList(LIR.LocalId).empty;
-    defer cloned_locals.deinit(allocator);
     // Different discriminants can select the same default arm; its copy plan
     // does not depend on the variant.
     var plans = collections.DenseMap(LIR.CFStmtId, ArmCopyPlan).init(allocator);
@@ -1210,8 +1589,7 @@ fn applyCandidate(
     var clone_scratch = body_clone.CloneScratch.init(allocator);
     defer clone_scratch.deinit();
     const rewrite: ArmRewrite = .{ .matched_value = candidate.matched_value, .union_locals = candidate.union_locals.items };
-    var outside = try OutsideReads.init(store, candidate.proc, join_params, allocator);
-    defer outside.deinit();
+    const outside: OutsideReads = .{ .proc_reads = &graph.reads, .join_params = join_params };
     for (candidate.variants.targets.items) |branch| {
         if (plans.contains(branch)) continue;
         var plan = try ArmCopyPlan.init(store, branch, rewrite, join_params, &outside, stats, allocator);
@@ -1221,6 +1599,7 @@ fn applyCandidate(
     for (candidate.variants.builds.items, candidate.variants.targets.items) |build, branch| {
         const payload_layout = variantPayloadLayout(store, layouts, candidate.param, build.variant_index) orelse unreachable; // branchesUseOnlyPayloads accepted this candidate only after resolving every variant's payload layout
         const payload_param = if (build.payload != .none) try store.addLocal(.{ .layout_idx = payload_layout }) else null;
+        if (payload_param) |payload| try new_locals.append(payload);
         const join_id = join_params.freshJoinPoint();
         const params = if (payload_param) |payload| try store.addLocalSpan(&.{payload}) else LIR.LocalSpan.empty();
 
@@ -1231,7 +1610,7 @@ fn applyCandidate(
             .body = join.remainder,
             .remainder = join.remainder,
         } }, fusionOrigin(store.stmtOrigin(candidate.join_stmt)));
-        try join_params.record(store.getCFStmtImmediate(join_stmt).join);
+        try join_params.record(store, store.getCFStmtImmediate(join_stmt).join);
 
         const plan = plans.getPtr(branch).?;
         var cloner = try body_clone.BodyCloner(BranchRewriter).initWithFreshDeclaredJoinsInScratch(store, .{
@@ -1242,18 +1621,14 @@ fn applyCandidate(
             .layouts = layouts,
             .union_locals = candidate.union_locals.items,
             .has_payload = payload_param != null,
+            .copied_defs = &plan.copied_defs,
         }, branch, join_params, &clone_scratch);
         defer cloner.deinit();
         // Statements the rewrite leaves unchanged are shared with the
         // original arm, and copied statements define fresh locals.
         for (plan.shared.items) |stmt_id| try cloner.stmt_map.put(stmt_id, stmt_id);
-        const frame = store.getLocalSpan(store.getProcSpecImmediate(candidate.proc).frame_locals);
-        for (0..frame.len) |index| {
-            const local = GuardedList.at(frame, index);
-            if (plan.copied_defs.get(local) == 0) try cloner.local_map.put(local, local);
-        }
         const body = try cloner.cloneStmt(branch);
-        try cloned_locals.appendSlice(allocator, cloner.new_locals.items);
+        try new_locals.appendSlice(cloner.new_locals.items);
         store.getCFStmtPtr(join_stmt).join.body = body;
         try dests.append(allocator, .{
             .payload_param = .of(payload_param),
@@ -1304,18 +1679,6 @@ fn applyCandidate(
         store.getCFStmtPtr(innermost).join.remainder = replacement;
         try store.replaceCFStmt(candidate.join_stmt, store.getCFStmt(candidate.wrappers.items[0]), store.stmtOrigin(candidate.wrappers.items[0]));
     }
-
-    const proc = store.getProcSpecPtr(candidate.proc);
-    var frame = std.ArrayList(LIR.LocalId).empty;
-    defer frame.deinit(allocator);
-    const old_frame = store.getLocalSpan(proc.frame_locals);
-    for (0..old_frame.len) |old_index| try frame.append(allocator, GuardedList.at(old_frame, old_index));
-    for (dests.items) |dest| if (dest.payload_param.get()) |payload| try frame.append(allocator, payload);
-    try frame.appendSlice(allocator, cloned_locals.items);
-    std.mem.sort(LIR.LocalId, frame.items, {}, body_clone.localIdLessThan);
-    const unique_len = body_clone.uniqueSortedLocals(frame.items);
-    proc.frame_locals = try store.addLocalSpan(frame.items[0..unique_len]);
-    if (store.procNeedsStackProbe(layouts, proc.*)) proc.stack_probe = .required;
 }
 
 /// A statement on a producer edge between the constructor and the edge's
@@ -1554,6 +1917,16 @@ test "tag case fusion procedure scratch is bounded and output survives scratch d
     }
 }
 
+/// The candidate a procedure's first round fuses first.
+fn testFirstCandidate(store: *LirStore, layouts: *const layout_mod.Store, proc: LIR.LirProcSpecId, stats: *WorkStats, analysis: *body_clone.AnalysisScratch) ResourceError!?Candidate {
+    const body = rewritableProcBody(store, proc).?;
+    var graph: LazyProcGraph = .{ .store = store, .body = body, .stats = stats, .allocator = std.testing.allocator };
+    defer graph.deinit();
+    var discovery = try Discovery.init(store, layouts, proc, body, null, &graph, stats, std.testing.allocator, analysis);
+    defer discovery.deinit();
+    return discovery.nextCandidate(std.testing.allocator);
+}
+
 fn testIndependentFusions(allocator: Allocator, candidate_count: usize, unrelated_count: usize, producer_count: usize) TestError!WorkStats {
     const testing = std.testing;
     var store = LirStore.init(allocator);
@@ -1610,9 +1983,9 @@ test "tag case fusion releases candidate on every allocation failure including i
     try std.testing.checkAllAllocationFailures(deterministic.allocator(), testFusionAllocationFailures, .{});
 }
 
-/// The scratch one procedure's fixed point holds when it finishes, for a body
-/// of `candidate_count` independent fusions under one switch.
-fn testFusionScratchCapacity(candidate_count: usize) TestError!usize {
+/// The scratch bytes one procedure's fixed point asks for, for a body of
+/// `candidate_count` independent fusions under one switch.
+fn testFusionScratchBytes(candidate_count: usize) TestError!usize {
     const testing = std.testing;
     var store = LirStore.init(testing.allocator);
     defer store.deinit();
@@ -1635,20 +2008,25 @@ fn testFusionScratchCapacity(candidate_count: usize) TestError!usize {
         .default_branch = ret,
     } }, .test_fixture);
     const proc = try graph.proc(root);
-    var scratch = collections.SingleThreadArena.init(testing.allocator);
+    // The arena's capacity moves in whole chunks, so the test counts the bytes
+    // the pass asks for. Whether a chunk grows in place depends on the page
+    // size, so the arena never grows one in place.
+    var deterministic = base.DeterministicAllocator.init(testing.allocator);
+    var scratch = collections.SingleThreadArena.init(deterministic.allocator());
     defer scratch.deinit();
-    var joins = body_clone.JoinParamIndex.init(scratch.allocator());
+    var requests = std.testing.FailingAllocator.init(scratch.allocator(), .{});
+    var joins = body_clone.JoinParamIndex.init(requests.allocator());
     defer joins.deinit();
     joins.next_join_point = body_clone.firstFreshJoinPoint(&store);
-    try runProc(&store, &layouts, proc, scratch.allocator(), &joins);
-    return scratch.queryCapacity();
+    try runProc(&store, &layouts, proc, requests.allocator(), &joins);
+    return requests.allocated_bytes;
 }
 
 test "tag case fusion scratch scales with the procedure and not with its fusion count" {
-    const small = try testFusionScratchCapacity(64);
-    const large = try testFusionScratchCapacity(1024);
-    // Sixteen times the body holds about sixteen times one iteration's scratch.
-    // Scratch every iteration kept would hold about 256 times as much.
+    const small = try testFusionScratchBytes(64);
+    const large = try testFusionScratchBytes(1024);
+    // Sixteen times the body asks for about sixteen times the scratch.
+    // Scratch every iteration kept would be about 256 times as much.
     try std.testing.expect(large < small * 32);
 }
 
@@ -1706,7 +2084,7 @@ test "tag case fusion does not recover opaque producers after descendant cloning
     var analysis = body_clone.AnalysisScratch.init(testing.allocator);
     defer analysis.deinit();
     var before: WorkStats = .{};
-    var first = (try findCandidate(&store, &layouts, proc, &before, testing.allocator, &analysis)).?;
+    var first = (try testFirstCandidate(&store, &layouts, proc, &before, &analysis)).?;
     defer first.deinit(testing.allocator);
     try testing.expectEqual(inner, first.join_stmt);
     const stats = try runWithStats(&store, &layouts);
@@ -1760,7 +2138,7 @@ test "tag case fusion retries an ancestor after a descendant removes an unproduc
     defer analysis.deinit();
     var before: WorkStats = .{};
     {
-        var first = (try findCandidate(&store, &layouts, proc, &before, testing.allocator, &analysis)).?;
+        var first = (try testFirstCandidate(&store, &layouts, proc, &before, &analysis)).?;
         defer first.deinit(testing.allocator);
         try testing.expectEqual(inner, first.join_stmt);
     }
@@ -2906,4 +3284,294 @@ test "tag case fusion keeps the join when a producer edge is shared with another
     }
     try testing.expectEqual(@as(u32, 1), union_joins);
     try testing.expectEqual(@as(u32, 0), tag_builds);
+}
+
+const RepeatedFusionCost = struct {
+    stats: WorkStats,
+    /// Entries `store.local_ids` gained while the pass ran.
+    local_id_growth: usize,
+};
+
+/// One procedure whose root switch holds `fusible_count` independent
+/// fusible candidates followed by `rejected_count` joins that loop back into
+/// themselves, so fusion rejects them.
+fn testRepeatedFusionCost(rejected_count: usize, fusible_count: usize) TestError!RepeatedFusionCost {
+    const testing = std.testing;
+    var store = LirStore.init(testing.allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(testing.allocator, .u64);
+    defer layouts.deinit();
+    var graph: TestGraph = .{ .store = &store };
+    defer graph.deinit();
+    const selector = try graph.local(.u64);
+    const result = try graph.local(.u64);
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+    var branches = std.ArrayList(LIR.CFSwitchBranch).empty;
+    defer branches.deinit(testing.allocator);
+    for (0..fusible_count) |_| {
+        const fusible = try graph.candidate(selector, .{ ret, ret }, 2);
+        try branches.append(testing.allocator, .{ .value = branches.items.len, .body = fusible });
+    }
+    for (0..rejected_count) |_| {
+        const reenter = try store.addCFStmt(.{ .jump = .{ .target = @fromBackingInt(@intCast(graph.next_join)) } }, .test_fixture);
+        const rejected = try graph.candidate(selector, .{ ret, reenter }, 2);
+        try branches.append(testing.allocator, .{ .value = branches.items.len, .body = rejected });
+    }
+    const root = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = selector,
+        .branches = try store.addCFSwitchBranches(branches.items),
+        .default_branch = ret,
+    } }, .test_fixture);
+    _ = try graph.proc(root);
+    const local_ids_before = store.local_ids.len();
+    const stats = try runWithStats(&store, &layouts);
+    try testing.expectEqual(fusible_count, stats.fusions);
+    return .{ .stats = stats, .local_id_growth = store.local_ids.len() - local_ids_before };
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13527
+// Each fusion must not re-store the procedure's whole `frame_locals` span:
+// with K independent fusions in a frame of about 2K locals, the local ids
+// the pass adds to the store grow linearly in K, not as K * frame size.
+test "tag case fusion local id storage grows linearly with the fusion count" {
+    const small = try testRepeatedFusionCost(0, 64);
+    const medium = try testRepeatedFusionCost(0, 128);
+    const large = try testRepeatedFusionCost(0, 256);
+    // Doubling the fusions at most about doubles the stored local ids.
+    try std.testing.expect(medium.local_id_growth - small.local_id_growth <= 2 * small.local_id_growth);
+    try std.testing.expect(large.local_id_growth - medium.local_id_growth <= 2 * (medium.local_id_growth - small.local_id_growth));
+    try std.testing.expect(large.local_id_growth <= 3 * medium.local_id_growth);
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13527
+// A join fusion rejects stays rejected while other, unrelated joins fuse, so
+// the inventory work the rejected joins add must not be repeated once per
+// fusion round.
+test "tag case fusion does not re-inventory rejected joins on every fusion round" {
+    const rejected_count = 32;
+    const one_round = try testRepeatedFusionCost(rejected_count, 1);
+    const one_round_base = try testRepeatedFusionCost(0, 1);
+    const many_rounds = try testRepeatedFusionCost(rejected_count, 64);
+    const many_rounds_base = try testRepeatedFusionCost(0, 64);
+    const rejected_cost_once = one_round.stats.inventory_statement_visits - one_round_base.stats.inventory_statement_visits;
+    const rejected_cost_many = many_rounds.stats.inventory_statement_visits - many_rounds_base.stats.inventory_statement_visits;
+    // Sixty-four fusion rounds at most double the rejected joins' inventory
+    // work; re-inventorying them every round multiplies it by about 64.
+    try std.testing.expect(rejected_cost_many <= 2 * rejected_cost_once);
+}
+
+/// Statements every walk of one fusion fixed point visits, as `stats`
+/// counts them.
+fn totalStatementVisits(stats: WorkStats) usize {
+    return stats.discovery_statement_visits + stats.inventory_statement_visits + stats.definition_statement_visits + stats.graph_statement_visits;
+}
+
+/// One procedure whose root switch holds `count` independent fusible
+/// candidates, each consumer inside a continuation join that its arms jump
+/// to, so every fusion hoists a wrapper.
+fn testWrappedFusionWork(count: usize) TestError!WorkStats {
+    const testing = std.testing;
+    var store = LirStore.init(testing.allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(testing.allocator, .u64);
+    defer layouts.deinit();
+    var graph: TestGraph = .{ .store = &store };
+    defer graph.deinit();
+    const selector = try graph.local(.u64);
+    const result = try graph.local(.u64);
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+    var branches = std.ArrayList(LIR.CFSwitchBranch).empty;
+    defer branches.deinit(testing.allocator);
+    for (0..count) |_| {
+        const param = try graph.local(.bool);
+        const cont_id = graph.freshJoin();
+        const leave = try store.addCFStmt(.{ .jump = .{ .target = cont_id } }, .test_fixture);
+        const id = graph.freshJoin();
+        var producers: [2]LIR.CFSwitchBranch = undefined;
+        for (&producers, 0..) |*producer, index| {
+            const jump = try store.addCFStmt(.{ .jump = .{ .target = id } }, .test_fixture);
+            producer.* = .{ .value = index, .body = try graph.tag(param, @intCast(index), jump) };
+        }
+        const choose = try store.addCFStmt(.{ .switch_stmt = .{
+            .cond = selector,
+            .branches = try store.addCFSwitchBranches(&producers),
+            .default_branch = producers[0].body,
+        } }, .test_fixture);
+        const wrapper = try store.addCFStmt(.{ .join = .{
+            .id = cont_id,
+            .params = .empty(),
+            .body = ret,
+            .remainder = try graph.consumer(param, .{ leave, leave }),
+        } }, .test_fixture);
+        const candidate = try store.addCFStmt(.{ .join = .{
+            .id = id,
+            .params = try store.addLocalSpan(&.{param}),
+            .body = wrapper,
+            .remainder = choose,
+        } }, .test_fixture);
+        try branches.append(testing.allocator, .{ .value = branches.items.len, .body = candidate });
+    }
+    const root = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = selector,
+        .branches = try store.addCFSwitchBranches(branches.items),
+        .default_branch = ret,
+    } }, .test_fixture);
+    _ = try graph.proc(root);
+    const stats = try runWithStats(&store, &layouts);
+    try testing.expectEqual(count, stats.fusions);
+    return stats;
+}
+
+test "tag case fusion work per fusion does not grow with the procedure" {
+    const small = totalStatementVisits(try testWrappedFusionWork(64));
+    const medium = totalStatementVisits(try testWrappedFusionWork(128));
+    const large = totalStatementVisits(try testWrappedFusionWork(256));
+    // Doubling the fusions, and with them the procedure, at most about
+    // doubles the work; a walk of the whole procedure for every fusion
+    // quadruples it.
+    try std.testing.expect(medium * 2 <= small * 5);
+    try std.testing.expect(large * 2 <= medium * 5);
+}
+
+/// How an edge beside a literal edge obtains the union it passes.
+const OpaqueEdge = enum {
+    /// Read from static data into the join's parameter.
+    constant,
+    /// Read from static data into a local the edge moves into the parameter.
+    moved_constant,
+    /// Received by the procedure.
+    computed,
+};
+
+/// What fusion leaves of a join: how often it is declared, how many edges
+/// still build the union, and how many jumps still enter it.
+const OpaqueEdgeShape = struct { union_joins: u32, tag_builds: u32, jumps_to_union_join: u32 };
+
+/// Fuse a join that one literal edge and one `opaque_edge` enter.
+fn fuseBesideOpaqueEdge(opaque_edge: OpaqueEdge) Allocator.Error!OpaqueEdgeShape {
+    const testing = std.testing;
+    var store = LirStore.init(testing.allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(testing.allocator, .u64);
+    defer layouts.deinit();
+
+    const tag_layout = try layouts.putTagUnion(&.{ .zst, .zst });
+    const param = try store.addLocal(.{ .layout_idx = tag_layout });
+    const disc = try store.addLocal(.{ .layout_idx = .u16 });
+    const selector = try store.addLocal(.{ .layout_idx = .bool });
+    const received = try store.addLocal(.{ .layout_idx = tag_layout });
+    const staged = try store.addLocal(.{ .layout_idx = tag_layout });
+    const zero = try store.addLocal(.{ .layout_idx = .u64 });
+    const one = try store.addLocal(.{ .layout_idx = .u64 });
+    const join_id: LIR.JoinPointId = @fromBackingInt(@intCast(body_clone.firstFreshJoinPoint(&store)));
+
+    const ret_zero = try store.addCFStmt(.{ .ret = .{ .value = zero } }, .test_fixture);
+    const branch_zero = try store.addCFStmt(.{ .assign_literal = .{
+        .target = zero,
+        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } },
+        .next = ret_zero,
+    } }, .test_fixture);
+    const ret_one = try store.addCFStmt(.{ .ret = .{ .value = one } }, .test_fixture);
+    const branch_one = try store.addCFStmt(.{ .assign_literal = .{
+        .target = one,
+        .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } },
+        .next = ret_one,
+    } }, .test_fixture);
+    const consume = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = disc,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = branch_zero }}),
+        .default_branch = branch_one,
+    } }, .test_fixture);
+    const read_disc = try store.addCFStmt(.{ .assign_ref = .{
+        .target = disc,
+        .op = .discriminant(param),
+        .next = consume,
+    } }, .test_fixture);
+
+    const jump_zero = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const build_zero = try store.addCFStmt(.{ .assign_tag = .{
+        .target = param,
+        .variant_index = 0,
+        .discriminant = 0,
+        .payload = null,
+        .next = jump_zero,
+    } }, .test_fixture);
+    const jump_opaque = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    // Fusion reads only that an edge reads static data, never which datum,
+    // and nothing here evaluates the read.
+    const datum: LIR.StaticDataLiteral = .{ .id = undefined };
+    const pass_received = switch (opaque_edge) {
+        .constant => try store.addCFStmt(.{ .assign_literal = .{
+            .target = param,
+            .value = .{ .static_data = datum },
+            .next = jump_opaque,
+        } }, .test_fixture),
+        .moved_constant => try store.addCFStmt(.{ .assign_literal = .{
+            .target = staged,
+            .value = .{ .static_data = datum },
+            .next = try store.addCFStmt(.{ .set_local = .{
+                .target = param,
+                .value = staged,
+                .mode = .initialize_join_param,
+                .next = jump_opaque,
+            } }, .test_fixture),
+        } }, .test_fixture),
+        .computed => try store.addCFStmt(.{ .assign_ref = .{
+            .target = param,
+            .op = .local(received),
+            .next = jump_opaque,
+        } }, .test_fixture),
+    };
+    const choose = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = selector,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = build_zero }}),
+        .default_branch = pass_received,
+    } }, .test_fixture);
+    const body = try store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try store.addLocalSpan(&.{param}),
+        .body = read_disc,
+        .remainder = choose,
+    } }, .test_fixture);
+    const proc = try store.addProcSpec(.{
+        .name = LIR.Symbol.fromRaw(1),
+        .identity = LIR.ProcIdentity.forTest(1),
+        .args = try store.addLocalSpan(&.{ selector, received }),
+        .body = .some(body),
+        .frame_locals = try store.addLocalSpan(&.{ param, disc, selector, received, staged, zero, one }),
+        .ret_layout = .u64,
+    }, .none);
+
+    try run(&store, &layouts);
+
+    var shape: OpaqueEdgeShape = .{ .union_joins = 0, .tag_builds = 0, .jumps_to_union_join = 0 };
+    var walk = try body_clone.ReachableStmts.init(&store, store.getProcSpecImmediate(proc).body.get().?);
+    defer walk.deinit();
+    while (try walk.next()) |stmt_id| {
+        const stmt = store.getCFStmt(stmt_id);
+        if (stmt == .join and stmt.join.id == join_id) shape.union_joins += 1;
+        if (stmt == .assign_tag and stmt.assign_tag.target == param) shape.tag_builds += 1;
+        if (stmt == .jump and stmt.jump.target == join_id) shape.jumps_to_union_join += 1;
+    }
+    return shape;
+}
+
+test "tag case fusion redirects a literal edge around a join that a constant edge also enters" {
+    // The join survives for the edge reading static data, still matching the
+    // union that edge passes, and the literal edge bypasses it.
+    try std.testing.expectEqual(
+        OpaqueEdgeShape{ .union_joins = 1, .tag_builds = 0, .jumps_to_union_join = 1 },
+        try fuseBesideOpaqueEdge(.constant),
+    );
+    try std.testing.expectEqual(
+        OpaqueEdgeShape{ .union_joins = 1, .tag_builds = 0, .jumps_to_union_join = 1 },
+        try fuseBesideOpaqueEdge(.moved_constant),
+    );
+}
+
+test "tag case fusion keeps a join that an edge carrying a computed union enters" {
+    try std.testing.expectEqual(
+        OpaqueEdgeShape{ .union_joins = 1, .tag_builds = 1, .jumps_to_union_join = 2 },
+        try fuseBesideOpaqueEdge(.computed),
+    );
 }
