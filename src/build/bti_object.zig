@@ -103,13 +103,13 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     if (args.len != 8) fail("usage: bti_object <cpu> <features> <none|aggressive> <pic|static> <sections|merged> <in.bc> <out.o>", .{});
-    const cpu = try arena.dupeZ(u8, args[1]);
-    const features = try arena.dupeZ(u8, args[2]);
+    const cpu = try arena.dupeSentinel(u8, args[1], 0);
+    const features = try arena.dupeSentinel(u8, args[2], 0);
     const codegen_level = choose(args[3], .{ .{ "none", codegen_level_none }, .{ "aggressive", codegen_level_aggressive } });
     const reloc = choose(args[4], .{ .{ "pic", reloc_pic }, .{ "static", reloc_static } });
     const sections = choose(args[5], .{ .{ "sections", true }, .{ "merged", false } });
-    const input = try arena.dupeZ(u8, args[6]);
-    const output = try arena.dupeZ(u8, args[7]);
+    const input = try arena.dupeSentinel(u8, args[6], 0);
+    const output = try arena.dupeSentinel(u8, args[7], 0);
 
     ZigLLVMInitializeAllTargets();
     var buffer: ?*anyopaque = null;

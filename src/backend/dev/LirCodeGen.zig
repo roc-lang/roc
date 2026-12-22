@@ -708,7 +708,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// instruction that transfers to the frame teardown, which is emitted
         /// after the body once the callee-saved set and frame size are known:
         /// on x86_64 one shared restore every site calls, on AArch64 one exit
-        /// per site that ends in a direct `B` to the callee.
+        /// per callee and stack delta that ends in a direct `B` to the callee.
         tail_exit_patches: std.ArrayList(TailExit),
 
         /// States of the control statements being generated (see `StmtState`).

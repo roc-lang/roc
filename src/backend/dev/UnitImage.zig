@@ -2185,9 +2185,9 @@ pub fn classifyAarch64Reloc(r_type: u32) BuildError!RelocKind {
 fn classifyElf(name: []const u8, section_type: u32, flags: u64, addralign: u64, options: BuildOptions) BuildError!SectionClass {
     const consumed = section_type == SHT_NULL or section_type == SHT_SYMTAB or section_type == SHT_STRTAB or section_type == SHT_RELA;
     // Call frame information is typed on x86_64 and named on AArch64; the
-    // address-significance table is not placed.
+    // address-significance table and AArch64 build attributes are not placed.
     if (section_type == SHT_X86_64_UNWIND or std.mem.eql(u8, name, ".eh_frame")) return .eh_frame;
-    const dropped = section_type == SHT_LLVM_ADDRSIG;
+    const dropped = section_type == SHT_LLVM_ADDRSIG or (section_type == SHT_AARCH64_ATTRIBUTES and flags & SHF_ALLOC == 0);
     if (consumed or dropped) return .skip;
     // Program properties are read by `parseElf`, not placed.
     if (section_type == gnu_property.SHT_NOTE and std.mem.eql(u8, name, gnu_property.section_name)) return .skip;
@@ -3047,6 +3047,9 @@ const SHT_RELA = 4;
 const SHT_NOBITS = 8;
 const SHT_X86_64_UNWIND = 0x70000001;
 const SHT_LLVM_ADDRSIG = 0x6fff4c03;
+/// AArch64 build attributes (`.ARM.attributes`): the object's feature
+/// claims, which LLVM writes alongside the GNU property note.
+const SHT_AARCH64_ATTRIBUTES = 0x70000003;
 const SHF_WRITE = 0x1;
 const SHF_ALLOC = 0x2;
 const SHF_EXECINSTR = 0x4;

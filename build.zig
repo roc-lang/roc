@@ -364,7 +364,7 @@ const BtiObjects = struct {
         // The bitcode holds the modules' own code and nothing they link.
         for (moduleGraph(b, obj.root_module)) |module| std.debug.assert(module.link_objects.items.len == 0);
         const compiled = self.compile(obj);
-        if (!obj.bundle_compiler_rt) return compiled;
+        if (!(obj.bundle_compiler_rt orelse false)) return compiled;
         const merge = b.addSystemCommand(&.{ b.graph.zig_exe, "ld.lld", "-r", "-o" });
         const merged = merge.addOutputFileArg(b.fmt("{s}.o", .{obj.name}));
         merge.addFileArg(compiled);
@@ -412,7 +412,7 @@ const BtiObjects = struct {
                 .win32_resource_file => unreachable,
             };
         }
-        if (lib.bundle_compiler_rt) {
+        if (lib.bundle_compiler_rt orelse false) {
             out.root_module.addObjectFile(self.compile(self.compilerRt(resolved, b.fmt("{s}_compiler_rt", .{lib.name}))));
         }
         return out.getEmittedBin();
@@ -424,13 +424,13 @@ const BtiObjects = struct {
     /// `Module.getGraph` this caches nothing, so imports added afterwards
     /// still reach the compilation.
     fn moduleGraph(b: *std.Build, root: *std.Build.Module) []const *std.Build.Module {
-        var modules: std.array_hash_map.Auto(*std.Build.Module, void) = .empty;
-        modules.put(b.allocator, root, {}) catch @panic("OOM");
+        var graph: std.array_hash_map.Auto(*std.Build.Module, void) = .empty;
+        graph.put(b.allocator, root, {}) catch @panic("OOM");
         var next: usize = 0;
-        while (next < modules.count()) : (next += 1) {
-            for (modules.keys()[next].import_table.values()) |imported| modules.put(b.allocator, imported, {}) catch @panic("OOM");
+        while (next < graph.count()) : (next += 1) {
+            for (graph.keys()[next].import_table.values()) |imported| graph.put(b.allocator, imported, {}) catch @panic("OOM");
         }
-        return modules.keys();
+        return graph.keys();
     }
 
     /// `obj`'s bitcode compiled with landing pads.
@@ -443,7 +443,7 @@ const BtiObjects = struct {
         run.addArgs(&.{
             roc_target.llvmCpuName(target),
             roc_target.llvmFeatureString(b.allocator, target) catch @panic("OOM"),
-            if (obj.root_module.optimize.? == .Debug) "none" else "aggressive",
+            if (obj.root_module.optimize.? == .debug) "none" else "aggressive",
             if (obj.root_module.pic orelse false) "pic" else "static",
             if (obj.link_function_sections) "sections" else "merged",
         });
@@ -459,7 +459,7 @@ const BtiObjects = struct {
             .root_module = b.createModule(.{
                 .root_source_file = std.Build.LazyPath.zig_lib.path(b, "compiler_rt.zig"),
                 .target = target,
-                .optimize = .ReleaseFast,
+                .optimize = .fast,
                 .strip = true,
                 .pic = true,
                 .no_builtin = true,
@@ -490,6 +490,8 @@ const BtiObjects = struct {
         tool.root_module.addLibraryPath(llvm_paths.lib);
         tool.root_module.addIncludePath(llvm_paths.include);
         addStaticLlvmOptionsToModule(b, tool.root_module, llvm_paths.include);
+        // LLVM's compression support calls zstd.
+        tool.root_module.linkLibrary(b.dependency("zstd", .{ .target = target, .optimize = .fast }).artifact("zstd"));
         self.tool = tool;
         return tool;
     }
