@@ -18543,7 +18543,6 @@ fn runTestPipeline(ctx: *CliCtx, args: cli_args.TestArgs, diagram_pass: ?*const 
         }
     }
     if (diagram_pass) |pass| return pass.attach(ctx.gpa, module_results.items);
-    if (args.repl == null and !use_live_optimized_output) try diagramFailedExpects(ctx, args, module_results.items);
     if (isolated_link) |link| runCliIsolatedTests(
         ctx,
         &build_env,
@@ -18559,6 +18558,9 @@ fn runTestPipeline(ctx: *CliCtx, args: cli_args.TestArgs, diagram_pass: ?*const 
         reporter.fail();
         return err;
     };
+    // The diagram pass compiles on this thread, so it starts once nothing of
+    // this run is left to compile.
+    if (args.repl == null and !use_live_optimized_output) try diagramFailedExpects(ctx, args, module_results.items);
     try coalesceInlineExpectResults(ctx.gpa, module_results.items, &total);
     total.modules_with_tests = test_plan.modules_with_tests;
     total.diagnostic_errors = diag.errors;
