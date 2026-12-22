@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import shutil
 import stat
 import sys
 import tempfile
@@ -125,7 +126,89 @@ class GateTests(unittest.TestCase):
             opt="speed", specialize=None, fuzz=False, bench=False, replay=None,
             time=None, fail_on=None, scale=None, sizes=None, crash_probes="fork",
         )
-        self.assertIn("--crash-probes fork --smoke control", runner.repro_command(Path("roc"), "control", smoke_args, self.root))
+        smoke_repro = runner.repro_command(Path("roc"), "control", smoke_args, self.root)
+        self.assertIn("--crash-probes fork --smoke control", smoke_repro)
+        self.assertNotIn("--roc-star", smoke_repro)
+
+    def test_repro_command_with_roc_star(self):
+        crash = self.root / "explore" / "failures" / "crash-1"
+        crash.parent.mkdir(parents=True)
+        crash.write_bytes(b"123")
+        local_platform = Path("../roc-fuzz/platform/main.roc")
+        fuzz_args = argparse.Namespace(
+            opt="dev", specialize="no", fuzz=True, bench=False, replay=None,
+            time=12, fail_on=None, scale=None, sizes=None, crash_probes=None,
+            roc_star=local_platform,
+        )
+        fuzz_repro = runner.repro_command(Path("roc"), "control", fuzz_args, self.root)
+        lines = fuzz_repro.splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith("Reproduce: "))
+        self.assertIn(f"--roc-star {local_platform}", lines[0])
+        self.assertTrue(lines[1].startswith("Replay artifact: "))
+        self.assertIn(f"--roc-star {local_platform}", lines[1])
+
+        smoke_args = argparse.Namespace(
+            opt="speed", specialize=None, fuzz=False, bench=False, replay=None,
+            time=None, fail_on=None, scale=None, sizes=None, crash_probes=None,
+            roc_star=local_platform,
+        )
+        smoke_repro = runner.repro_command(Path("roc"), "control", smoke_args, self.root)
+        self.assertIn(f"--roc-star {local_platform}", smoke_repro)
+
+        none_args = argparse.Namespace(
+            opt="speed", specialize=None, fuzz=False, bench=False, replay=None,
+            time=None, fail_on=None, scale=None, sizes=None, crash_probes=None,
+            roc_star=None,
+        )
+        self.assertNotIn("--roc-star", runner.repro_command(Path("roc"), "control", none_args, self.root))
+
+    def test_dependencies_with_roc_star_override(self):
+        platform_dir = self.root / "local-roc-star"
+        platform_dir.mkdir()
+        platform_main = platform_dir / "main.roc"
+        platform_main.write_text("platform {}")
+
+        empty_dir = self.root / "empty-dir"
+        empty_dir.mkdir()
+
+        vendor = self.root / "vendor"
+        vendor.mkdir()
+        cache = self.root / "cache"
+        rocsat_project, rocsat_ver, rocsat_digest, rocsat_sha = runner.PACKAGES[1]
+        rocstar_project, rocstar_ver, rocstar_digest, _ = runner.PACKAGES[0]
+        rocsat_archive_name = f"{rocsat_digest}.tar.zst"
+        rocsat_url = f"https://github.com/lukewilliamboswell/{rocsat_project}/releases/download/{rocsat_ver}/{rocsat_archive_name}"
+        rocstar_url = f"https://github.com/lukewilliamboswell/{rocstar_project}/releases/download/{rocstar_ver}/{rocstar_digest}.tar.zst"
+
+        real_rocsat = runner.ROOT / "vendor" / rocsat_archive_name
+        shutil.copyfile(real_rocsat, vendor / rocsat_archive_name)
+
+        with patch.object(runner, "ROOT", self.root), patch.object(runner, "CACHE", cache):
+            # Missing or incomplete roc-star path fails strictly
+            with self.assertRaises(FileNotFoundError):
+                runner.dependencies(roc_star=self.root / "missing.roc")
+            with self.assertRaises(FileNotFoundError):
+                runner.dependencies(roc_star=empty_dir)
+
+            # File path override skips roc-star vendor archive while unpacking/verifying rocsat
+            flags_file = runner.dependencies(roc_star=platform_main)
+            self.assertEqual(
+                flags_file,
+                [
+                    "--replace-dep", rocstar_url, str(platform_main.resolve(strict=True)),
+                    "--replace-dep", rocsat_url, str((cache / rocsat_sha / "main.roc").resolve(strict=True)),
+                ],
+            )
+
+            # Directory path resolves main.roc strictly
+            flags_dir = runner.dependencies(roc_star=platform_dir)
+            self.assertEqual(flags_dir, flags_file)
+
+            # rocsat is still SHA-256 verified from vendor even with --roc-star
+            (vendor / rocsat_archive_name).write_bytes(b"corrupt")
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                runner.dependencies(roc_star=platform_main)
 
 
 class PolicyStagingTests(unittest.TestCase):

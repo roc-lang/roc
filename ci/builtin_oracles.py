@@ -27,15 +27,28 @@ PACKAGES = (
 )
 
 
-def dependencies():
+def resolve_roc_star(roc_star: Path) -> Path:
+    resolved = roc_star.resolve(strict=True)
+    if resolved.is_dir():
+        resolved = (resolved / "main.roc").resolve(strict=True)
+    if not resolved.is_file():
+        raise ValueError(f"--roc-star is not a file: {resolved}")
+    return resolved
+
+
+def dependencies(roc_star: Path | None = None):
     """Verify published bytes even on a warm run. Publish extractions atomically."""
     CACHE.mkdir(parents=True, exist_ok=True)
+    resolved_roc_star = resolve_roc_star(roc_star) if roc_star is not None else None
     flags = []
     for project, version, digest, sha in PACKAGES:
         archive = ROOT / "vendor" / f"{digest}.tar.zst"
+        url = f"https://github.com/lukewilliamboswell/{project}/releases/download/{version}/{archive.name}"
+        if project == "roc-star" and resolved_roc_star is not None:
+            flags.extend(["--replace-dep", url, str(resolved_roc_star)])
+            continue
         if hashlib.sha256(archive.read_bytes()).hexdigest() != sha:
             raise ValueError(f"SHA-256 mismatch for {archive}")
-        url = f"https://github.com/lukewilliamboswell/{project}/releases/download/{version}/{archive.name}"
         directory = CACHE / sha
         if not directory.is_dir():
             with tempfile.TemporaryDirectory(dir=CACHE) as work:
@@ -315,6 +328,9 @@ def build_command(roc, flags, source, binary, args):
 
 def repro_command(roc, name, args, directory):
     cmd = ["python3", "ci/builtin_oracles.py", "--roc", str(roc)]
+    roc_star = getattr(args, "roc_star", None)
+    if roc_star is not None:
+        cmd.extend(["--roc-star", str(roc_star)])
     if args.opt != "speed":
         cmd.extend(["--opt", args.opt])
     if args.specialize is not None:
@@ -348,6 +364,8 @@ def repro_command(roc, name, args, directory):
         for failure in failures:
             if failure.is_file():
                 replay_cmd = ["python3", "ci/builtin_oracles.py", "--roc", str(roc)]
+                if roc_star is not None:
+                    replay_cmd.extend(["--roc-star", str(roc_star)])
                 if args.opt != "speed":
                     replay_cmd.extend(["--opt", args.opt])
                 if args.specialize is not None:
@@ -425,6 +443,8 @@ def run_target(roc, flags, name, source, seed, directory, args, staged_root=None
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--roc", type=Path, default=Path("zig-out/bin/roc"))
+    parser.add_argument("--roc-star", type=Path, default=None,
+                        help="path to local roc-star platform main.roc or directory (overrides vendored roc-star)")
     parser.add_argument("--out", type=Path, default=CACHE / "reports")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--smoke", action="store_true", help="check all examples, goals and original seeds")
@@ -471,15 +491,17 @@ def main():
     if args.bench:
         args.jobs = 1  # Concurrent targets would disturb each other's measurements.
     roc = args.roc.resolve(strict=True)
-    flags = dependencies()
+    roc_star = resolve_roc_star(args.roc_star) if args.roc_star is not None else None
+    flags = dependencies(roc_star)
     args.out.mkdir(exist_ok=True, parents=True)
     results = Path(tempfile.mkdtemp(dir=args.out))
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     version = subprocess.check_output([roc, "version"], text=True).strip()
     mode_name = "fuzz" if args.fuzz else "bench" if args.bench else "replay" if args.replay else "smoke"
     spec_text = args.specialize if args.specialize is not None else "default"
+    roc_star_text = str(roc_star) if roc_star is not None else "vendored"
     (results / "build.txt").write_text(
-        f"{revision}\n{roc}\n{version}\nmode={mode_name}\n--opt={args.opt}\n--specialize={spec_text}\n{PACKAGES}\n"
+        f"{revision}\n{roc}\n{version}\nmode={mode_name}\n--opt={args.opt}\n--specialize={spec_text}\nroc_star={roc_star_text}\n{PACKAGES}\n"
     )
     staged_root = None
     if needs_policy_staging(args.opt, args.specialize):
