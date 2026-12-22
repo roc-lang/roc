@@ -1962,6 +1962,11 @@ checker recovery. The recovery rules:
   Likewise a reassignment whose value's checked type contains an error is a
   runtime error and relates nothing to its `var`, so an uninitialized `var`
   typed only by such reassignments keeps no erroneous type.
+- A reassignment rejected by its own relation, or because its value's checked
+  type contains an error, binds none of the names it introduces: in
+  `(count, $x) = $x.f()`, `count` is erroneous, so every use of it is
+  retired with the statement (`poisonReassignIntroducedBindings`). A `var`
+  the pattern reassigns keeps its earlier binding and value.
 - A pattern rejected while it is checked binds nothing. Each name it
   introduces is erroneous, and its solved class is marked `.err`: no owner has
   related the pattern to a value, an annotation, or a use yet, so that class
@@ -4871,6 +4876,96 @@ The offending node becomes a malformed node, and a rejected reassignment emits
 no `s_reassign`. Later stages never see control flow or var writes that escape
 an `expect`.
 
+### Var Update Calls
+
+`$x->f(args)` calls the method `f` on the `var` binding `$x` and stores the
+result back in `$x`. It is a desugaring in `Can`; no later stage knows the
+syntax exists.
+
+- Written as a statement, it means `$x = $x.f(args)`.
+- Used as a value, it means `{ (returned, $x) = $x.f(args); returned }`. The
+  method returns a pair, and the updated value is always its second item.
+
+"Written as a statement" means the call, with an optional `?` or `? handler`
+after it, is an entire statement of a block or loop body. That includes a
+block's last line: a block that ends in a var update call has the value `{}`,
+just like a block that ends in a reassignment. A loop body written as a single
+var update call, without braces, is also a statement. Everywhere else, such as
+the right side of `=`, a function argument, a list item, or inside
+parentheses, the call is a value.
+
+A `?` written directly after the call belongs inside the desugaring: it
+applies to the method's result before that result is stored. So
+`$x->f(args)?` as a statement means `$x = $x.f(args)?`, and as a value it means
+`{ (returned, $x) = $x.f(args)?; returned }`. When the method returns `Err`,
+the `?` returns early before the reassignment, so `$x` keeps its value. The
+same holds for `$x->f(args) ? handler`. Parentheses end the call:
+`($x->f(args))?` applies `?` to the call's value.
+
+The arrow covers exactly one method call and an optional `?`. The parser
+rejects any postfix syntax after that (`.g()`, `.field`, `.0`, another
+argument list, a second `?`, or another `->`) with
+`expr_var_update_call_suffix`, which suggests naming the result first. The
+right side of `->` must be one lowercase method name directly followed by its
+argument list; anything else (`$x->len`, `$x->List.append(1)`,
+`$x->(f)(1)`) is `expr_var_update_call_expects_method`, which also points to
+`|>` for passing a value to a function. `->` has no other meaning in
+expression position. Each of these errors covers the whole malformed call, so
+one mistake produces one report.
+
+The left side must name a `var` binding:
+
+- A local binding that is not a `var` reports
+  `var_update_call_target_immutable`.
+- A field access (`$r.items->append(x)`) reports
+  `var_update_call_target_field`, which shows how to write the update with a
+  record update instead.
+- Any other expression, and any qualified name, reports
+  `var_update_call_target_not_binding`.
+- A name no scope binds is canonicalized as an ordinary lookup, so it reports
+  whatever that lookup reports; if the lookup succeeds without a local binding
+  (a top-level value), the call reports `var_update_call_target_immutable`.
+
+The rejected call becomes a malformed node. Its target, arguments, and `?`
+handler are still canonicalized and then dropped, so the names they use count
+as used and their own errors are reported.
+
+The desugared reassignment follows every rule for writing a `var`, through the
+same `checkVarWrite` that `$x = ...` uses: a write from inside a lambda to a
+var declared outside it reports `var_across_function_boundary`, and a write
+directly inside an `expect` to a var declared outside it reports
+`var_reassigned_in_expect` (see "Control Flow and Var Writes Inside
+`expect`"). A rejected statement leaves the same statement a rejected
+`$x = ...` leaves; a rejected value becomes a malformed expression.
+
+In CIR, the statement form is an `s_reassign` of the var's pattern to the
+method call, and the value form is an `e_block` holding an `s_reassign` of the
+tuple pattern `(#var_update_N, $x)` followed by a lookup of `#var_update_N`.
+When the value form is the whole right side of an unannotated `name = ...`,
+`Can` instead emits the `s_reassign` of `(name, $x)` that
+`(name, $x) = $x.f(args)` produces, with no block, temporary, or lookup. This
+is by far the most common place for the value form, and the block costs the
+checker real work for every call (in a ReleaseFast compiler, about 18,000
+instructions per call in `roc check`). With an annotation, the declaration
+keeps the block form so that the annotation applies to `name`.
+`s_reassign` records which source form produced it (`ReassignForm`:
+`assignment`, `var_update_statement`, or `var_update_expression`). Only error
+reporting reads it: when the method's result does not fit, the checker reports
+a Type Mismatch in a `var_update_call` context. The statement form says the
+method's result does not have the var's type, and when the result is a pair,
+suggests using the call as a value. The value form says the method must return
+a pair whose second item has the var's type, and suggests the statement
+form when the method returns the updated value alone. A statement whose method
+returns a pair is therefore an ordinary type error, not a warning.
+
+A statement written as a plain method call on a `var` that discards an updated
+copy of it reports the Discarded Var Update warning, which suggests the var
+update call (see "Discarded Var Update").
+
+The formatter prints the call as written. A diagrammed `expect` captures a
+value-form call's value at the method name, and the call's arguments as usual;
+it does not capture the target, which the call writes.
+
 ### Expect Failure Diagrams
 
 When a top-level `expect` fails, `roc test` prints the expect's source with
@@ -4955,8 +5050,10 @@ is captured and where its diagram column is anchored:
 - An identifier: its first character.
 - A call: the called name's last segment (`trim` in `Str.trim(x)`), which is
   also the anchor of a method call, a field access and a tuple access.
-- A `|>` or `->` pipeline step: the called name after the arrow, the same
-  place an ordinary call to it anchors.
+- A `|>` pipeline step: the called name after the arrow, the same place an
+  ordinary call to it anchors.
+- A var update call used as a value: its method name. Its arguments are
+  captured as a call's are; its target is not.
 - A binary or unary operator: the operator.
 - A list, tuple or record: its opening delimiter when it fits on one line,
   otherwise its closing delimiter, so a multi-line literal's value hangs
@@ -5570,13 +5667,82 @@ nothing else. Canonicalization records it as `s_nominal_decl.is_non_exhaustive`
 and canonicalizes the backing as the closed union of the listed tags; the
 checker copies it into `NominalDecl.Flags.non_exhaustive` when it registers
 the declaration, and the flag travels with the declaration everywhere a
-declaration goes (import copying, the checked-module cache, builtins). Types,
-unification, construction, layouts, derived behavior, and every post-check
-stage are exactly those of the same declaration without the `..`: the type has
-no row variable and is not open in the row sense. Only exhaustiveness analysis,
-the reports it produces, docs, and `roc bump` read the flag.
+declaration goes (import copying, the checked-module cache, builtins). The
+type has no row variable and is not open in the row sense. Construction,
+layouts, derived behavior, and every post-check stage are exactly those of the
+same declaration without the `..`. Unification, exhaustiveness analysis, the
+reports they produce, docs, and `roc bump` read the flag.
+
+The invariant the flag exists for: no program that is accepted against the
+declaration stops being accepted when the declaration gains a tag, except
+through a change that would break it for any type (a consumer defining a
+same-named tag with a different payload, for example, is rejected before the
+tag is added too). Every rule below follows from it.
 
 The rules:
+
+- A value of the type may become a plain tag union only through a row that
+  is still open. When unification relates the type to an anonymous tag
+  union (`Unifier.liftIntoNonExhaustive`, reached from
+  `unifyTagUnionWithNominal` when the declaration's flag is set), the
+  anonymous row's tail, through segments and aliases, must be a flex
+  variable or the declaration's own unlisted-tags tail (below;
+  `tagRowEndsOpen`). A row that ends any other way is refused, whatever its
+  tags: a row a match, a pattern, or inference closed has exactly the tags
+  its consumer handles, and a consumer that handles exactly today's tags
+  would reject tomorrow's. The refusal is
+  `RecordTailRefusal.closed_tags_non_exhaustive`, whose report names the
+  type, explains its `..`, and says the consumer needs a default branch.
+  Rows an annotation wrote are refused earlier, as for every nominal type.
+- An accepted row's tags must be tags the declaration lists, checked before
+  anything is related so a refused row keeps the tags it was written with,
+  and its payloads relate to the listed payloads. Its tail becomes the
+  listed tags it lacks followed by the declaration's _unlisted-tags tail_:
+  one variable per non-exhaustive declaration in each type store, holding an
+  empty tag union marked `Descriptor.Word.unlistedTagsTail` at the
+  outermost rank, which registering the declaration creates
+  (`Store.unlisted_tag_tails`, `Store.unlistedTagTail`). The mark is a bit
+  of the stored word alone, not one of `DescriptorFlags`, so decoding a
+  descriptor's flags costs nothing more. A whole-row write clears it, so
+  the store keeps it through a merge (`mergedUnlistedTagsTail`), and every
+  copy that carries a class's copied flags carries it too: instantiation,
+  import copying, frozen copies, and the structural hash and equality of
+  copied types (`Store.markUnlistedTagsTail`, `Store.isUnlistedTagsTail`). Unification does
+  this by relating the anonymous row to `[listed tags | unlisted-tags
+  tail]`, so the declaration's own backing is never touched. The tail stands
+  for every tag the declaration does not list yet. Unification relates it
+  only to a flex variable or to an unlisted-tags tail of the same
+  declaration (a copy of one, which no store entry names, relates to any),
+  never to the empty tag union, so no relation closes, extends, or commits
+  it. A row ending in it lifts into its own declaration again, which is how
+  a widened copy of a value and the value itself, which share a tail, both
+  become the type (`Check.liftKeptTailSources`), and into no other nominal
+  type (`tagRowLiftable`). Exhaustiveness treats it as a rigid tail, an
+  open alternative no match closes (`buildUnionFromTagUnion`, and an
+  inhabited row in `InhabitedGraph`), so a match on any row ending in it
+  needs a default branch. Every post-check stage reads it as the empty tag
+  union it is, so layouts are exactly those of the listed tags. Sealing
+  releases the store's table, since only checking reads it, and an imported
+  type's copy of such a tail is a copy no entry names.
+- This is not a solver-mutating rewrite: no probe decides it. Unification
+  reads the declaration's flag and relates the two types by the rule above,
+  as it relates any two types, and the result is order-independent: the
+  refusal depends only on the anonymous row's tags and tail, and the
+  relation to `[listed | tail]` is ordinary row unification.
+- Why the invariant holds: a program accepted before the tag was added
+  relates the type only to rows whose tags are listed tags and whose tails
+  are open or end in the declaration's own unlisted-tags tail, and listed
+  tags stay listed. Each such row's tail held the missing listed tags and
+  that tail before, and holds those plus the new tag after. The tail relates
+  only to flex variables and to itself, so nothing that accepted the first
+  form rejects the second: an open row on the other side extends, a closed
+  one was refused already, and another declaration's tail was refused
+  already. Every row ending in one declaration's tail lists all its tags, so
+  two such rows always agree. A match on the type or on any row ending in
+  its tail already has a default branch, which still covers the new tag.
+- Because the tail closing a lifted row is never a plain empty tag union,
+  the exact listed tags never leak through a row variable that a lift
+  shares with another row.
 
 - The flag applies to the `..` that ends the declaration's own top-level
   backing union, through parentheses (`Foo := ([A, ..])`), for transparent
@@ -5620,17 +5786,25 @@ The rules:
   (`unlisted_tags_type` on the match and destructure problems, carried through
   the deferred evaluation diagnostics).
 
-`roc bump` records the flag of a transparent declaration in the package API,
-so adding or removing its `..` is a major change; an opaque declaration's flag
-is invisible to consumers and not recorded. Adding a tag to a non-exhaustive
-declaration is major, as for any nominal type: unification is unchanged, so a
-consumer function whose match infers exactly the declared tags as a closed
-structural row (with no default branch) accepts values of the type until it
-gains a tag. Docs render the backing with its `..`.
+`roc bump` records the flag of a transparent declaration in the package API;
+an opaque declaration's flag is invisible to consumers and not recorded. A
+change to a transparent non-exhaustive declaration is minor when the new
+declaration is transparent with the same parameters and lists every tag the
+old one listed with the same payload (`PackageApi.keepsNonExhaustiveTags`):
+it may add tags, and it may drop its `..`, since by the invariant above no
+accepted consumer depends on the exact tags, and with the `..` gone a
+consumer's default branches only become redundant, which warns. Adding a
+`..` is major, since every consumer's match without a default branch stops
+being accepted, and so is every other change. Docs render the backing with
+its `..`.
 The rejected and accepted sides are pinned in
-`src/check/test/exhaustiveness_test.zig` (local, imported, opaque, block-local,
-nested, destructures, parameters, `for`, constructed scrutinees, and the
-unaffected exhaustive and structural cases),
+`src/check/test/non_exhaustive_nominal_rows_test.zig` (each route a value
+takes into a plain tag union: unannotated matches, `List.map` callbacks,
+record fields, tag payloads, aliases, closed annotations, lambda parameter
+patterns, returned values, constructions, and imported types and
+functions), `src/check/test/exhaustiveness_test.zig` (local, imported,
+opaque, block-local, nested, destructures, parameters, `for`, constructed
+scrutinees, and the unaffected exhaustive and structural cases),
 `src/canonicalize/test/type_decl_stmt_test.zig` (which forms keep the
 diagnostic), `src/bump/test/diff_test.zig`, the snapshots
 `test/snapshots/nominal_non_exhaustive.md`,
@@ -6672,8 +6846,8 @@ therefore propagates the enclosing scopes' ranks first
 (`Generalizer.adjustEscapes`): literal defaulting defaults only literals the
 boundary will quantify, and open-row decisions decide only rows it owns.
 
-A rank is 14 bits, so `Rank.deepest` is 16,383 and source can nest at most
-16,382 generalization scopes below the outermost rank. A scope the checker
+A rank is 13 bits, so `Rank.deepest` is 8,191 and source can nest at most
+8,190 generalization scopes below the outermost rank. A scope the checker
 would enter inside one at `Rank.deepest` gets no rank of its own
 (`VarPool.pushRank`): the module reports once that its definitions are nested
 too deeply to generalize, pointing at the definition or expression whose scope
@@ -7406,7 +7580,10 @@ ends in the empty tag union that opening minted
 (`DescriptorFlags.nominal_backing_structure`), and lifts like an uncommitted
 one: the declaration fixes its own row, not the anonymous one. Derivation closings
 (`closeTagRowsForDerivation`, derived codecs and `map`) decide a derived
-plan against the exact closed row and commit it.
+plan against the exact closed row and commit it. A row a non-exhaustive
+nominal type's value lifted ends in that declaration's unlisted-tags tail
+instead, which is neither uncommitted nor committed and lifts only into that
+declaration (Non-Exhaustive Nominal Tag Unions).
 
 The tail is an empty tag union, so it is closed for every purpose:
 exhaustiveness, widening, row joins, and rendering all read `[]`, and no
@@ -18840,7 +19017,8 @@ An expression statement written as a method call on a `var` binding
 origin is a method call, whose receiver is a lookup of a `var_assign` pattern)
 discards an updated copy of that binding when its value is not `{}` but could
 be assigned back to the binding. Such a statement is accepted with a
-`discarded_var_update` warning that suggests the reassignment, and its value
+`discarded_var_update` warning that suggests writing the call as a var update
+call (`$acc->append(e)`; see "Var Update Calls"), and its value
 is discarded at runtime. The statement does not relate its value to `{}` or to
 the binding; its own type is `{}`. Every other expression statement whose value
 is not `{}` is rejected as before.
@@ -18850,8 +19028,8 @@ probes, both rolled back: the statement's `{}` relation must fail, and relating
 the value to the binding's type (the relation `$acc = $acc.append(e)` would
 run) must succeed. Only the statement's own type and the problem store are
 written. Accepted and rejected sides are pinned in
-`src/check/test/issue_12128_test.zig`: the warning for a discarded `append` in
-and outside a loop; errors for a discarded value of another type on a `var`
+`src/check/test/issue_12128_test.zig`: the warning, and its suggestion, for a
+discarded `append` in and outside a loop; errors for a discarded value of another type on a `var`
 (`$items.len()`), the same call on an immutable binding, and an operator on a
 `var` (`$count + n`).
 
