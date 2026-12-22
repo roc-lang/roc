@@ -11,6 +11,7 @@ const test_env = @import("integration_env.zig");
 /// Missing import integration specs exported to the LSP harness.
 pub const specs = [_]integration_spec.Spec{
     .{ .name = "missing import: diagnosed at the import beside the module's other errors, until the file exists", .run = diagnosedAtTheImport },
+    .{ .name = "missing import: an open document that is not saved yet is not missing from its package", .run = unsavedDocumentIsNotMissing },
 };
 
 fn freePublishSets(allocator: std.mem.Allocator, publish_sets: []lsp.diagnostics.PublishDiagnostics) void {
@@ -44,12 +45,12 @@ fn diagnosedAtTheImport() integration_spec.SpecError!void {
     test_env.configureChecker(&checker, root);
     defer checker.deinit();
 
-    // The document is open with its text, and then the module it imports is
-    // created.
+    // The document is checked with its text open, and again after an edit once
+    // the module it imports exists.
     for ([_]bool{ false, true }) |exists| {
         if (exists) try tmp.dir.writeFile(test_env.io, .{ .sub_path = "Missing.roc", .data = "Missing := [].{\n    value = {}\n}\n" });
 
-        const publish_sets = try checker.check(user_uri, source, root, null);
+        const publish_sets = try checker.check(user_uri, if (exists) source ++ "\n" else source, root, null);
         defer freePublishSets(allocator, publish_sets);
 
         var missing: usize = 0;
@@ -68,4 +69,36 @@ fn diagnosedAtTheImport() integration_spec.SpecError!void {
         try std.testing.expectEqual(@as(usize, if (exists) 0 else 1), missing);
         try std.testing.expectEqual(@as(usize, 1), others);
     }
+}
+
+fn unsavedDocumentIsNotMissing() integration_spec.SpecError!void {
+    const allocator = test_env.allocator;
+    var tmp = test_env.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(test_env.io, ".", allocator);
+    defer allocator.free(root);
+
+    try tmp.dir.writeFile(test_env.io, .{ .sub_path = "main.roc", .data = "package [Sibling, Unsaved] {}\n" });
+    try tmp.dir.writeFile(test_env.io, .{ .sub_path = "Sibling.roc", .data = "import Unsaved\n\nSibling := [].{\n    value = Unsaved.value\n}\n" });
+    const unsaved_path = try std.fs.path.join(allocator, &.{ root, "Unsaved.roc" });
+    defer allocator.free(unsaved_path);
+    const unsaved_uri = try uri_util.pathToUri(allocator, unsaved_path);
+    defer allocator.free(unsaved_uri);
+
+    var checker = SyntaxChecker.init(allocator, test_env.io, .{}, null);
+    test_env.configureChecker(&checker, root);
+    defer checker.deinit();
+
+    const publish_sets = try checker.check(unsaved_uri, "Unsaved := [].{\n    number : U64\n    number = \"text\"\n\n    value = {}\n}\n", root, null);
+    defer freePublishSets(allocator, publish_sets);
+
+    var count: usize = 0;
+    for (publish_sets) |set| {
+        for (set.diagnostics) |diagnostic| {
+            count += 1;
+            try std.testing.expect(std.mem.find(u8, diagnostic.message, "was not found") == null);
+        }
+    }
+    // The document's own error is the only diagnostic, so it was checked.
+    try std.testing.expectEqual(@as(usize, 1), count);
 }
