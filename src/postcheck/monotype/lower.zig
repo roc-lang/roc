@@ -24291,7 +24291,7 @@ const InstantiatingNodeMap = struct {
     building_overflow: std.ArrayListUnmanaged(BuildingEntry) = .empty,
     /// Each overflow entry's position by key. A type nested deep in another
     /// keeps every level building at once, so the overflow is not scanned.
-    overflow_index: std.AutoHashMapUnmanaged(checked.CheckedTypeId, u32) = .empty,
+    overflow_index: collections.DenseMapUnmanaged(checked.CheckedTypeId, u32) = .empty,
 
     fn init(allocator: Allocator) InstantiatingNodeMap {
         return .{
@@ -24370,15 +24370,14 @@ const InstantiatingNodeMap = struct {
             self.building_len += 1;
             return;
         }
-        try self.overflow_index.ensureUnusedCapacity(allocator, inline_building_cap + 1);
         try self.building_overflow.ensureUnusedCapacity(allocator, inline_building_cap + 1);
         if (!self.usingOverflow()) {
             for (self.building_inline[0..inline_building_cap], 0..) |entry, position| {
-                self.overflow_index.putAssumeCapacityNoClobber(entry.key, @intCast(position));
+                try self.overflow_index.put(allocator, entry.key, @intCast(position));
             }
-            self.building_overflow.appendSliceAssumeCapacity(self.building_inline[0..inline_building_cap]);
         }
-        self.overflow_index.putAssumeCapacityNoClobber(key, @intCast(self.building_overflow.items.len));
+        try self.overflow_index.put(allocator, key, @intCast(self.building_overflow.items.len + if (self.usingOverflow()) 0 else inline_building_cap));
+        if (!self.usingOverflow()) self.building_overflow.appendSliceAssumeCapacity(self.building_inline[0..inline_building_cap]);
         self.building_overflow.appendAssumeCapacity(.{ .key = key, .value = reserved });
         self.building_len += 1;
     }
