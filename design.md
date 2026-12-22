@@ -1846,6 +1846,16 @@ checker recovery. The recovery rules:
   `main = || overflows(3, 2)`, where `overflows` calls a method on its first
   argument that `Dec` lacks, the call's callee and the literal become the
   runtime error and `main` remains a function that lowers.
+- Resolving a queued dispatch requirement is not a use made by the expression
+  whose checking drains the queue. Each requirement resolves with the
+  expression that owns it as the instantiation source
+  (`Check.enterDeferredEntryConstraint`): the dispatching expression for its
+  own dispatch and what derives from it, a loop's iterable for the loop's
+  dispatch and what derives from it, and otherwise the failure expression of
+  the queued entry carrying it, if it has one. In `match h { 1 => [1] }` over a
+  `List(I32 -> I64)`, the item equality that the pattern's `is_eq` leaves
+  behind fails at the pattern and retires the `match`, never the branch body
+  being checked when the queue drains.
 - A literal expression whose conversion checking seals as rejected when it
   finalizes literal resolutions (`finalizeLiteralDispatchResolutions`)
   becomes a runtime error there, as a rejected literal pattern retires its
