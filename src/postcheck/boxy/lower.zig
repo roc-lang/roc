@@ -4699,15 +4699,20 @@ pub const Program = struct {
     /// closed type.
     pub const ConstantInstanceKey = struct { module: [32]u8, constant: u32, ty: TypeId };
 
-    /// The `constant_instance` root of some module of the program holding
-    /// the value of the polymorphic constant `site` names at the closed type
-    /// `ty` (design.md "Polymorphic Constants"), for a read whose instance
-    /// no checked edge names: a frame deriving its literal arguments from
-    /// its types, or a dictionary entry. Every root of one constant at one
-    /// type holds one value, so any of them serves. A sealed root is one of
-    /// them: its type's variables no use fixes take their one sealed type
-    /// here, as they do in the reading frame (design.md "Literal
-    /// Arguments").
+    /// The `constant_instance` root holding the value of the polymorphic
+    /// constant `site` names at the closed type `ty` (design.md
+    /// "Polymorphic Constants"), for a read whose instance no checked edge
+    /// names: a frame deriving its literal arguments from its types, or a
+    /// dictionary entry. Every root of one constant at one type holds one
+    /// value, so any of them serves; the one chosen depends only on the
+    /// modules' checked identities, never on the order the program lists
+    /// them in: the constant's own module's first root at `ty`, otherwise
+    /// the first root at `ty` of the module with the least checked key. A
+    /// stored function value names the instance by its constant and type,
+    /// never by this root (`stored_fn.Tag.constant_instance`). A sealed root
+    /// is one of them: its type's variables no use fixes take their one
+    /// sealed type here, as they do in the reading frame (design.md
+    /// "Literal Arguments").
     pub fn constantInstance(self: *Program, site: checked.LiteralSite, ty: TypeId) Allocator.Error!?RootSlotKey {
         std.debug.assert(site.kind == .constant_instance);
         if (self.constant_instances == null) {
@@ -4719,12 +4724,24 @@ pub const Program = struct {
                     if (argument.site.kind != .constant_instance) continue;
                     const root_ty = try self.converter().convert(view.index, root.checked_type, .{ .module = view.index, .vars = &.{}, .bound = &.{} });
                     const entry = try instances.getOrPut(self.allocator, .{ .module = argument.site.module.bytes, .constant = argument.site.node, .ty = root_ty });
-                    if (!entry.found_existing) entry.value_ptr.* = .{ .module = view.index, .root = root.id };
+                    if (!entry.found_existing or self.precedesInstanceHolder(view.key.bytes, self.module(entry.value_ptr.module).key.bytes, argument.site.module.bytes))
+                        entry.value_ptr.* = .{ .module = view.index, .root = root.id };
                 }
             }
             self.constant_instances = instances;
         }
         return self.constant_instances.?.get(.{ .module = site.module.bytes, .constant = site.node, .ty = ty });
+    }
+
+    /// Whether module `candidate`'s instance roots of a constant declared in
+    /// module `constant_module` take precedence over module `held`'s
+    /// (`constantInstance`): the constant's own module first, then the
+    /// least checked key. Roots of one module keep their own order.
+    fn precedesInstanceHolder(_: *const Program, candidate: [32]u8, held: [32]u8, constant_module: [32]u8) bool {
+        if (std.mem.eql(u8, &candidate, &held)) return false;
+        if (std.mem.eql(u8, &held, &constant_module)) return false;
+        if (std.mem.eql(u8, &candidate, &constant_module)) return true;
+        return std.mem.order(u8, &candidate, &held) == .lt;
     }
 
     /// Whether this program evaluates compile-time root `root` of module
