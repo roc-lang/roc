@@ -679,9 +679,9 @@ places: std.ArrayList(Place) = .empty,
 inventory: std.ArrayList(LocalId) = .empty,
 view_states: std.ArrayList(ViewState) = .empty,
 view_work: std.ArrayList(LocalId) = .empty,
-/// Locals taking part in deferred string-match captures, which the emitter
-/// materializes outside the statements that LIR says access them.
-deferred: std.AutoHashMapUnmanaged(u32, void) = .empty,
+/// Locals the emitter accesses outside the statements that LIR says access
+/// them (`hasUnlistedAccess`).
+unlisted: std.AutoHashMapUnmanaged(u32, void) = .empty,
 /// Whole-value copies between locals, as (source, target).
 copies: std.ArrayList([2]LocalId) = .empty,
 /// The statement of each entry of `copies`.
@@ -768,7 +768,7 @@ pub fn deinit(self: *Self) void {
     self.inventory.deinit(self.allocator);
     self.view_states.deinit(self.allocator);
     self.view_work.deinit(self.allocator);
-    self.deferred.deinit(self.allocator);
+    self.unlisted.deinit(self.allocator);
     self.copies.deinit(self.allocator);
     self.part_candidates.deinit(self.allocator);
     self.carry_candidates.deinit(self.allocator);
@@ -821,12 +821,13 @@ pub fn storageOffset(self: *const Self, local: LocalId) u32 {
     };
 }
 
-/// Whether `local` takes part in a deferred string-match capture: the
-/// emitter writes its bytes, or reads them, outside the statements LIR says
-/// access it, so it neither shares nor lends storage and keeps its slot for
-/// the whole activation.
-pub fn isDeferredCapture(self: *const Self, local: LocalId) bool {
-    return self.deferred.contains(@backingInt(local));
+/// Whether the emitter writes `local`'s bytes, or reads them, outside the
+/// statements LIR says access it, so it neither shares nor lends storage and
+/// keeps its slot for the whole activation: `local` takes part in a deferred
+/// string-match capture, or accesses to a dynamic local read it
+/// (`LirStore.implicitReads`).
+pub fn hasUnlistedAccess(self: *const Self, local: LocalId) bool {
+    return self.unlisted.contains(@backingInt(local));
 }
 
 /// How `local`'s definition writes the bytes of its `storageRoot`, for
@@ -884,7 +885,7 @@ pub fn clear(self: *Self) void {
     self.inventory.clearRetainingCapacity();
     for (self.str_literal_defs.items) |def| self.str_literal_slots.items[@backingInt(def.local)] = 0;
     self.str_literal_defs.clearRetainingCapacity();
-    self.deferred.clearRetainingCapacity();
+    self.unlisted.clearRetainingCapacity();
     self.copies.clearRetainingCapacity();
     self.copy_stmts.clearRetainingCapacity();
     self.copy_nodes.clearRetainingCapacity();
@@ -1055,11 +1056,11 @@ pub fn plan(
         try lir.BodyClone.appendSuccessors(store, &self.work, id, self.allocator);
     }
     // A copy of a deferred capture defers too (the emitter's `copyLocal`).
-    var changed = self.deferred.count() != 0;
+    var changed = self.unlisted.count() != 0;
     while (changed) {
         changed = false;
         for (self.copies.items) |copy| {
-            if (self.deferred.contains(@backingInt(copy[0])) and !(try self.deferred.getOrPut(self.allocator, @backingInt(copy[1]))).found_existing) changed = true;
+            if (self.unlisted.contains(@backingInt(copy[0])) and !(try self.unlisted.getOrPut(self.allocator, @backingInt(copy[1]))).found_existing) changed = true;
         }
     }
 
@@ -1067,6 +1068,8 @@ pub fn plan(
     for ([_]@TypeOf(frame){ param_locals, frame }, 0..) |locals, list| {
         for (0..locals.len) |i| {
             const local = GuardedList.at(locals, i);
+            var implicit_reads = store.implicitReads(local);
+            while (implicit_reads.next()) |read| try self.unlisted.put(self.allocator, @backingInt(read), {});
             if (self.addressed.items[@backingInt(local)] or !ops.isCandidate(local)) continue;
             if (self.reps.items[@backingInt(local)] != .memory) continue;
             self.reps.items[@backingInt(local)] = .dominating;
@@ -1174,11 +1177,11 @@ fn notePartCandidate(self: *Self, stmt: CFStmtId, target: LocalId, part: LocalId
 }
 
 fn noteDeferredCaptures(self: *Self, store: *const LirStore, source: LocalId, steps: lir.LIR.StrMatchStepSpan) Allocator.Error!void {
-    try self.deferred.put(self.allocator, @backingInt(source), {});
+    try self.unlisted.put(self.allocator, @backingInt(source), {});
     const captures = store.getStrMatchSteps(steps);
     for (0..captures.len) |i| switch (GuardedList.at(captures, i).capture) {
         .discard => {},
-        .view => |view| try self.deferred.put(self.allocator, @backingInt(view), {}),
+        .view => |view| try self.unlisted.put(self.allocator, @backingInt(view), {}),
     };
 }
 
@@ -1226,9 +1229,8 @@ fn planMemory(self: *Self, store: *const LirStore, stack: *StackPlan, params: Lo
         // A layout can also have an SSA carrier (Bool is a tag union). An
         // addressed alias must materialize that value, not borrow its address.
         if (self.rep(view.source) != .memory) continue;
-        // The emitter writes a deferred capture's bytes when it first needs
-        // them, not at its definition.
-        if (self.isDeferredCapture(target) or self.isDeferredCapture(view.source)) continue;
+        // The emitter accesses these bytes where no statement lists it.
+        if (self.hasUnlistedAccess(target) or self.hasUnlistedAccess(view.source)) continue;
         const t = stack.localIndex(target).?;
         const s = stack.localIndex(view.source).?;
         if (stack.values.items[t].definitions != 1 or stack.values.items[t].mutable or
@@ -1321,7 +1323,7 @@ fn localLessThan(_: void, a: LocalId, b: LocalId) bool {
 /// not a parameter, that has exactly `returned_definitions` definitions, all
 /// of them returned.
 fn returnedMemory(self: *const Self, stack: *const StackPlan, local: LocalId, returned_definitions: usize) bool {
-    if (self.rep(local) != .memory or self.isDeferredCapture(local)) return false;
+    if (self.rep(local) != .memory or self.hasUnlistedAccess(local)) return false;
     if (self.view_states.items[@backingInt(local)] == .parameter) return false;
     const index = stack.localIndex(local) orelse return false;
     const value = stack.values.items[index];
@@ -1376,7 +1378,7 @@ fn definitionNode(self: *const Self, stack: *const StackPlan, local: LocalId) u3
 /// Whether `local` may share storage it does not own the definition of:
 /// a memory local defined once, never replaced, and not captured lazily.
 fn singleDefinitionMemory(self: *const Self, stack: *const StackPlan, local: LocalId) bool {
-    if (self.rep(local) != .memory or self.isDeferredCapture(local)) return false;
+    if (self.rep(local) != .memory or self.hasUnlistedAccess(local)) return false;
     if (self.view_states.items[@backingInt(local)] == .parameter) return false;
     const index = stack.localIndex(local) orelse return false;
     const value = stack.values.items[index];
@@ -1628,7 +1630,7 @@ fn resultBytesLiveIn(self: *const Self, stack: *const StackPlan, accesses: []con
 /// Whether `local` is a memory local whose bytes only its LIR statements
 /// access, written by definitions that never replace it.
 fn carryable(self: *const Self, stack: *const StackPlan, local: LocalId) bool {
-    if (self.rep(local) != .memory or self.isDeferredCapture(local)) return false;
+    if (self.rep(local) != .memory or self.hasUnlistedAccess(local)) return false;
     const index = stack.localIndex(local) orelse return false;
     return !stack.values.items[index].mutable;
 }

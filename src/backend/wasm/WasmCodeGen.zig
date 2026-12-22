@@ -3695,15 +3695,8 @@ fn planProcLocals(self: *Self, frame_locals: ProcLocalSpan, root: CFStmtId) Allo
     self.dyn_descriptors.clearRetainingCapacity();
     const locals = self.store.getLocalSpan(frame_locals);
     for (0..locals.len) |i| {
-        const local = GuardedList.at(locals, i);
-        const dyn = self.localDyn(local) orelse continue;
-        try self.dyn_descriptors.put(dyn.desc, {});
-        // A field read of an open row's record reads its field's position or
-        // its rest's descriptor (`LIR.ProductShape.positions`).
-        const product = self.store.getLocal(local).product;
-        if (product == .none) continue;
-        const positions = self.store.getLocalSpan(self.store.stmtRow(product).positions);
-        for (0..positions.len) |position_index| try self.dyn_descriptors.put(GuardedList.at(positions, position_index), {});
+        var reads = self.store.implicitReads(GuardedList.at(locals, i));
+        while (reads.next()) |read| try self.dyn_descriptors.put(read, {});
     }
     const indexes = &self.stack_plan_indexes;
     var plan = indexes.takePlan();

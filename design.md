@@ -3806,7 +3806,10 @@ before it live. Procedure arguments, which the prologue writes, and locals in
 deferred string-match captures, which the backend materializes outside the
 statements that access them, keep their activation lifetime. So does a
 dynamic local's slot, which holds an address the backend sets outside the
-statements that access the local.
+statements that access the local, and so do the locals an access to a dynamic
+local reads without naming them: its descriptor, and the field positions of an
+open row's record (`LirStore.implicitReads`). The value plan gives none of
+these shared storage either.
 
 The operands of a `str_from_parts` concatenation are copied into one array per
 procedure, sized for the procedure's largest concatenation, which the value

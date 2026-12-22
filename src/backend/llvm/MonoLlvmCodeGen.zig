@@ -5569,8 +5569,8 @@ pub const MonoLlvmCodeGen = struct {
             return codegen.layoutByteSize(codegen.localLayout(local)) != 0;
         }
 
-        pub fn isDeferredCapture(self: SlotOwners, local: LocalId) bool {
-            return self.codegen.value_plan.isDeferredCapture(local);
+        pub fn hasUnlistedAccess(self: SlotOwners, local: LocalId) bool {
+            return self.codegen.value_plan.hasUnlistedAccess(local);
         }
     };
 

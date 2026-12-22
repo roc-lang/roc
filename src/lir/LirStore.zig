@@ -1864,6 +1864,39 @@ pub fn localDyn(self: *const Self, id: LocalId) ?lir_defs.DynLocal {
     return self.storedLocal(id).toLocal().dyn;
 }
 
+/// The locals a statement accessing a dynamic local may read without naming
+/// them as operands (`implicitReads`).
+pub const ImplicitReads = struct {
+    desc: ?LocalId,
+    positions: StoreSpanBorrow(LocalId, "local_ids"),
+    index: usize = 0,
+
+    pub fn next(self: *ImplicitReads) ?LocalId {
+        if (self.desc) |desc| {
+            self.desc = null;
+            return desc;
+        }
+        if (self.index == self.positions.len) return null;
+        defer self.index += 1;
+        return GuardedList.at(self.positions, self.index);
+    }
+};
+
+/// The locals every statement that writes, copies, releases, or addresses
+/// into `id` may read besides its operands: a dynamic local's descriptor and
+/// the field positions of an open row's record
+/// (`LIR.ProductShape.positions`). A field position is read by a field read
+/// of the record. No statement's operand inventory lists them, so a backend
+/// that ends a local's storage at its last listed access keeps these for the
+/// whole procedure.
+pub fn implicitReads(self: *const Self, id: LocalId) ImplicitReads {
+    const local = self.storedLocal(id);
+    return .{
+        .desc = local.dyn_desc.get(),
+        .positions = self.getLocalSpan(if (local.product == .none) .empty() else self.stmtRow(local.product).positions),
+    };
+}
+
 /// How a field read of the dynamic product `source` addresses its field
 /// (`LIR.ProductShape.positions`).
 pub const DynFieldAccess = union(enum) {
