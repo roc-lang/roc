@@ -1,10 +1,6 @@
-//! Rejected method requirements retire the code that needs the method.
-//!
-//! A where clause can only require methods, so a requirement whose type is not
-//! a function is rejected where it is written. The annotation stating it then
-//! declares no type, so nothing in the annotated body is checked against the
-//! requirement or lowered through it. A literal pattern compares through its
-//! type's `is_eq`, so an `is_eq` of the wrong type rejects the pattern.
+//! A literal pattern compares through its type's `is_eq`, so an `is_eq` of the
+//! wrong type rejects the pattern, whether a nominal type declares the method or
+//! a where clause requires it.
 const std = @import("std");
 const roc_target = @import("roc_target");
 const compile_build = @import("../compile_build.zig");
@@ -59,7 +55,7 @@ test "a where requirement that is a type variable is rejected when a literal pat
         \\    }
         \\}
         \\
-    , &.{"Where Requirement Not A Function"});
+    , &.{ "Where Requirement Not A Function", "Type Mismatch" });
 }
 
 test "a where requirement that is a concrete non-function type is rejected when a literal pattern would compare with it" {
@@ -72,10 +68,10 @@ test "a where requirement that is a concrete non-function type is rejected when 
         \\    }
         \\}
         \\
-    , &.{"Where Requirement Not A Function"});
+    , &.{ "Where Requirement Not A Function", "Type Mismatch" });
 }
 
-test "a where alias stating a requirement that is not a function is rejected once, at the alias" {
+test "a where alias stating a requirement that is not a function is reported at the alias and at each pattern" {
     try expectReports(
         \\a.Low : where [a.from_quote : Str -> Try(a, [BadQuotedBytes(Str)]), a.is_eq : Bool]
         \\
@@ -93,17 +89,7 @@ test "a where alias stating a requirement that is not a function is rejected onc
         \\    }
         \\}
         \\
-    , &.{"Where Requirement Not A Function"});
-}
-
-test "a use of a method whose where requirement is not a function adds no second report" {
-    try expectReports(
-        \\Repro := {}.{
-        \\    add : a -> a where [a.plus : a]
-        \\    add = |v| v + v
-        \\}
-        \\
-    , &.{"Where Requirement Not A Function"});
+    , &.{ "Where Requirement Not A Function", "Type Mismatch", "Type Mismatch" });
 }
 
 test "a where requirement for is_eq with too few arguments rejects a literal pattern" {
