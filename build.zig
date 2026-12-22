@@ -7019,9 +7019,17 @@ fn shimNeedsPrivateCompilerRt(target: ResolvedTarget) bool {
 /// compiler-rt object: its broad set of weak definitions can participate in
 /// platform symbol resolution, and COFF rejects duplicate definitions of
 /// memcpy and the integer/float libcalls outright.
+///
+/// On 32-bit Arm a shim has no unwind tables: they name EHABI personality
+/// routines, which the platform would have to define. No exception can cross a
+/// shim there anyway: a run image's frames are not registered with an unwinder,
+/// and the interpreter's hosted-call trampoline has no unwind entry.
 fn addShimPrivateRuntime(b: *std.Build, shim_lib: *Step.Compile, target: ResolvedTarget) void {
     addShimPrivateImports(b, shim_lib, target);
     shim_lib.bundle_compiler_rt = false;
+    if (target.result.os.tag == .linux and target.result.cpu.arch.isArm()) {
+        shim_lib.root_module.unwind_tables = .none;
+    }
 }
 
 /// Import into `shim` (a shim archive or its unit tests, for `target`) the
@@ -7128,12 +7136,6 @@ fn addMachineCodeShimLib(
         .linkage = .static,
     });
     configureProgramObject(machine_code_shim_lib, target);
-    if (target.result.os.tag == .linux and target.result.cpu.arch.isArm()) {
-        // RocOps crash aborts in platform hosts; no foreign exceptions cross
-        // this boundary. Stack tracing is disabled by shim_io as well. Do not
-        // emit EHABI personality dependencies or substitute no-op personalities.
-        machine_code_shim_lib.root_module.unwind_tables = .none;
-    }
     addMachineCodeShimImports(b, roc_modules, machine_code_shim_lib, shim_host_abi_module, compiled_builtins_module, write_compiled_builtins);
     addShimPrivateRuntime(b, machine_code_shim_lib, target);
     // Linux IO uses direct syscalls. Do not pull Zig's libc-dependent IO
@@ -7980,10 +7982,10 @@ fn addMainExe(
             if (target.result.cpu.arch == cross_target.result.cpu.arch and
                 target.result.os.tag == cross_target.result.os.tag and
                 target.result.abi == cross_target.result.abi) continue;
-            // The interpreter shim ships for the 64-bit targets `roc` itself
-            // runs on. It computes type digests, so its target carries the CPU
-            // floor every Roc compiler target has.
-            if (cross_target.result.cpu.arch == .x86_64 or cross_target.result.cpu.arch == .aarch64) {
+            // The interpreter shim ships for the targets `roc` itself runs on:
+            // the 64-bit ones and 32-bit Arm. It computes type digests, so its
+            // target carries the CPU floor every Roc compiler target has.
+            if (cross_target.result.cpu.arch == .x86_64 or cross_target.result.cpu.arch == .aarch64 or cross_target.result.cpu.arch.isArm()) {
                 const cross_interpreter_shim = addInterpreterShimLib(b, roc_modules, withSha256Floor(b, cross_target, optimize), optimize, shim_host_abi_module, compiled_builtins_module, write_compiled_builtins);
                 const check_cross_interpreter = b.addRunArtifact(archive_checker);
                 check_cross_interpreter.addArg("interpreter");

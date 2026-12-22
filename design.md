@@ -39089,9 +39089,12 @@ handling, which walks frame pointers (see "Compile-Time Constants").
 
 The native objects Roc's own build compiles for programs are built with
 LLVM and asynchronous unwind tables: the builtins object, the Boxy runtime
-object, the machine-code shim and the interpreter shim. For 32-bit Arm they
-are built for the EABI hard-float environment (`musleabihf`, `gnueabihf`), as
-every LLVM compilation for a Roc target is (`RocTarget.llvmTargetQuery`).
+object, the machine-code shim and the interpreter shim. The two shims are the
+exception on 32-bit Arm: they have no unwind tables, because no exception can
+cross them there and a table would make the platform define the EHABI
+personality routines. For 32-bit Arm all four are built for the EABI
+hard-float environment (`musleabihf`, `gnueabihf`), as every LLVM compilation
+for a Roc target is (`RocTarget.llvmTargetQuery`).
 LLVM writes EHABI32 unwind steps only for an EABI environment; built for plain
 `musl` or `gnu`, every function's entry has none, so an unwinder that reaches
 one, such as an exception thrown from `roc_crashed` after `crash "text"`,
