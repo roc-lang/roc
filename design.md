@@ -21286,10 +21286,10 @@ releases it as an owned argument. The variant's procedure identity names the
 original's identity and the kind, and a closed layout by its layout content
 digest, so it is the same in every lowering. A variant's lambdas, and the
 adapters its body packs, are its original's (`Program.reuseOriginal`), since
-the variant's body is the original's body with one more argument. `List.iter`'s step thunk builds the
-next step by calling its local `make` in result position, so each step repacks
-the allocation of the step before it, and a `for` loop over a list allocates
-one step closure, not one per item. The builtin `Iter` and `Stream` adapters,
+the variant's body is the original's body with one more argument.
+`List.iter`'s step thunk builds the next step by calling its local `make` in
+result position, so each step repacks the allocation of the step before it,
+and a `for` loop over a list allocates one step closure, not one per item. The builtin `Iter` and `Stream` adapters,
 such as `Iter.map`, build their next step by calling themselves in result
 position, a call of a top-level procedure of their own module, so a loop over
 a uniquely owned chain of them allocates a constant number of step closures.
@@ -30052,9 +30052,9 @@ the unit of the argument's ownership place into it, and moves any remaining
 caller releases before the call. An ownership-complete projection moves its
 root's unit, which is also the unit that field takes through the projection
 spend; any other argument solved borrowed names, through its borrowed aliases,
-a local that binds owned in that emission. Normal callee-parameter mode dependencies are
-recorded for tail calls just as for every other direct call. The callee return
-mode must also match the caller return mode; emission selects a mandatory
+a local that binds owned in that emission. Normal callee-parameter mode
+dependencies are recorded for tail calls just as for every other direct call.
+The callee return mode must also match the caller return mode; emission selects a mandatory
 owned-return variant when forwarding a borrowed result would otherwise require
 a retain after the call. Calls that leave the SCC keep their ordinary lifetime
 and mode constraints because they cannot participate in unbounded recursive
