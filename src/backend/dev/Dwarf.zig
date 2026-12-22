@@ -11,6 +11,7 @@ const base = @import("base");
 const Allocator = std.mem.Allocator;
 
 const LineEntry = @import("LirCodeGen.zig").LineEntry;
+const PlacedFiles = @import("UnitImage.zig").PlacedFiles;
 
 /// One field inside a debug section that must be relocated to another object
 /// section plus an explicit addend.
@@ -73,8 +74,12 @@ const DW_FORM_udata = 0x0f;
 const DW_FORM_sec_offset = 0x17;
 const DW_LANG_Roc = 0x0049;
 
-/// Serializes the three DWARF sections. `source_files` supplies the file
-/// table (entries match `SourceLoc.file` indices), `line_entries` must be in
+/// Where the source files of a program are (`base.SourceFileEntry.path`), by
+/// the identity its units name each by.
+pub const SourcePaths = std.AutoHashMapUnmanaged([32]u8, []const u8);
+
+/// Serializes the three DWARF sections. `source_files` supplies the path of
+/// each file (entries match `SourceLoc.file` indices), `line_entries` must be in
 /// ascending code-offset order, and `code_size` is the total text size.
 pub fn build(
     gpa: Allocator,
@@ -140,6 +145,121 @@ fn appendInt(buf: *std.ArrayList(u8), gpa: Allocator, comptime T: type, value: T
     try buf.appendSlice(gpa, &bytes);
 }
 
+/// Where a line section's directory and file tables start: after the unit
+/// header `buildLineSection` writes.
+const file_tables_offset = 4 + 2 + 4 + 6 + 12;
+
+/// Append the include_directories and file_names tables of `paths`: a file
+/// entry per path, in order, and a directory entry per directory they name.
+/// Directory 0 is the compilation directory, which holds the files with none.
+fn appendFileTables(buf: *std.ArrayList(u8), gpa: Allocator, paths: []const []const u8) Allocator.Error!void {
+    var directories: std.StringArrayHashMapUnmanaged(void) = .empty;
+    defer directories.deinit(gpa);
+    for (paths) |path| {
+        const directory = std.fs.path.dirnamePosix(path) orelse continue;
+        if ((try directories.getOrPut(gpa, directory)).found_existing) continue;
+        try buf.appendSlice(gpa, directory);
+        try buf.append(gpa, 0);
+    }
+    try buf.append(gpa, 0); // include_directories terminator
+    for (paths) |path| {
+        const directory: u64 = if (std.fs.path.dirnamePosix(path)) |name| directories.getIndex(name).? + 1 else 0;
+        try buf.appendSlice(gpa, std.fs.path.basenamePosix(path));
+        try buf.append(gpa, 0);
+        try appendUleb(buf, gpa, directory);
+        try appendUleb(buf, gpa, 0); // mtime
+        try appendUleb(buf, gpa, 0); // length
+    }
+    try buf.append(gpa, 0); // file_names terminator
+}
+
+/// Place the files of `line` and `info`, one unit's sections as `build`
+/// writes them. A cached unit names each file by its identity, because the
+/// programs it goes in put the file in different places; a file `paths` has
+/// a place for is named by that instead (design.md "Source Files In Debug
+/// Information").
+pub fn placeFiles(gpa: Allocator, line: []const u8, info: []const u8, paths: *const SourcePaths) Allocator.Error!PlacedFiles {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var at: usize = file_tables_offset;
+    var directories: std.ArrayList([]const u8) = .empty;
+    while (takeString(line, &at)) |directory| try directories.append(arena, directory);
+    var files: std.ArrayList([]const u8) = .empty;
+    while (takeString(line, &at)) |name| {
+        const directory = takeUleb(line, &at);
+        _ = takeUleb(line, &at); // mtime
+        _ = takeUleb(line, &at); // length
+        try files.append(arena, if (directory == 0) name else placed: {
+            const holder = directories.items[@intCast(directory - 1)];
+            break :placed placeOf(holder, paths) orelse try std.fmt.allocPrint(arena, "{s}/{s}", .{ holder, name });
+        });
+    }
+
+    var new_line: std.ArrayList(u8) = .empty;
+    errdefer new_line.deinit(gpa);
+    try new_line.appendSlice(gpa, line[0..file_tables_offset]);
+    try appendFileTables(&new_line, gpa, files.items);
+    const line_moved: PlacedFiles.Moved = .{ .start = at, .by = @as(i64, @intCast(new_line.items.len)) - @as(i64, @intCast(at)) };
+    try new_line.appendSlice(gpa, line[at..]);
+    growLength(new_line.items[0..4], line_moved.by); // unit_length
+    growLength(new_line.items[6..10], line_moved.by); // header_length
+
+    // The compile unit is named by the first file's path (`build`).
+    var name_at: usize = info_producer_offset;
+    _ = takeString(info, &name_at); // producer
+    name_at += 2; // language
+    const name_start = name_at;
+    const name = takeString(info, &name_at).?;
+    const new_name = if (std.fs.path.dirnamePosix(name)) |holder| placeOf(holder, paths) orelse name else name;
+    var new_info: std.ArrayList(u8) = .empty;
+    errdefer new_info.deinit(gpa);
+    try new_info.appendSlice(gpa, info[0..name_start]);
+    try new_info.appendSlice(gpa, new_name);
+    const name_end = name_start + name.len;
+    const info_moved: PlacedFiles.Moved = .{ .start = name_end, .by = @as(i64, @intCast(new_name.len)) - @as(i64, @intCast(name.len)) };
+    try new_info.appendSlice(gpa, info[name_end..]);
+    growLength(new_info.items[0..4], info_moved.by); // unit_length
+
+    const owned_line = try new_line.toOwnedSlice(gpa);
+    errdefer gpa.free(owned_line);
+    return .{ .line = owned_line, .info = try new_info.toOwnedSlice(gpa), .line_moved = line_moved, .info_moved = info_moved };
+}
+
+/// The place `paths` has for the file whose identity names `directory`, if
+/// `directory` is one `base.SourceFileEntry.debugPath` makes.
+fn placeOf(directory: []const u8, paths: *const SourcePaths) ?[]const u8 {
+    const prefix = base.source_root.unplaced ++ "/";
+    if (!std.mem.startsWith(u8, directory, prefix)) return null;
+    var identity: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&identity, directory[prefix.len..]) catch unreachable; // `debugPath` writes 64 hex digits after the prefix
+    return paths.get(identity) orelse unreachable; // the link's paths cover every module of its units
+}
+
+/// The NUL-terminated string at `at.*`, which it moves past the terminator;
+/// null for the empty string that ends a table.
+fn takeString(bytes: []const u8, at: *usize) ?[]const u8 {
+    const string = std.mem.sliceTo(bytes[at.*..], 0);
+    at.* += string.len + 1;
+    return if (string.len == 0) null else string;
+}
+
+fn takeUleb(bytes: []const u8, at: *usize) u64 {
+    var value: u64 = 0;
+    var shift: u6 = 0;
+    while (true) : (shift += 7) {
+        const byte = bytes[at.*];
+        at.* += 1;
+        value |= @as(u64, byte & 0x7f) << shift;
+        if (byte & 0x80 == 0) return value;
+    }
+}
+
+fn growLength(field: *[4]u8, by: i64) void {
+    std.mem.writeInt(u32, field, @intCast(@as(i64, std.mem.readInt(u32, field, .little)) + by), .little);
+}
+
 fn buildLineSection(
     gpa: Allocator,
     source_files: []const []const u8,
@@ -163,15 +283,8 @@ fn buildLineSection(
     try buf.append(gpa, 14); // line_range
     try buf.append(gpa, 13); // opcode_base
     try buf.appendSlice(gpa, &[_]u8{ 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1 }); // standard_opcode_lengths
-    try buf.append(gpa, 0); // include_directories terminator
-    for (source_files) |file| {
-        try buf.appendSlice(gpa, file);
-        try buf.append(gpa, 0);
-        try appendUleb(&buf, gpa, 0); // directory index
-        try appendUleb(&buf, gpa, 0); // mtime
-        try appendUleb(&buf, gpa, 0); // length
-    }
-    try buf.append(gpa, 0); // file_names terminator
+    std.debug.assert(buf.items.len == file_tables_offset);
+    try appendFileTables(&buf, gpa, source_files);
     const header_len: u32 = @intCast(buf.items.len - header_start);
     std.mem.writeInt(u32, buf.items[header_length_at..][0..4], header_len, .little);
 
@@ -292,6 +405,10 @@ fn subprogramAbbrev(has_loc: bool, has_linkage_name: bool) u8 {
     return 2 + @as(u8, @intFromBool(!has_loc)) + 2 * @as(u8, @intFromBool(has_linkage_name));
 }
 
+/// Where an info section's compile unit states its producer: after the unit
+/// header and the entry's one-byte abbreviation code.
+const info_producer_offset = 4 + 2 + 4 + 1 + 1;
+
 fn buildInfoSection(
     gpa: Allocator,
     producer: []const u8,
@@ -316,6 +433,7 @@ fn buildInfoSection(
 
     // Compile unit DIE.
     try appendUleb(&buf, gpa, 1);
+    std.debug.assert(buf.items.len == info_producer_offset);
     try buf.appendSlice(gpa, producer);
     try buf.append(gpa, 0);
     try appendInt(&buf, gpa, u16, DW_LANG_Roc);
@@ -407,6 +525,70 @@ test "DWARF sections expose every linker-owned reference" {
         sections.debug_info.len - 4,
         std.mem.readInt(u32, sections.debug_info[0..4], .little),
     );
+}
+
+/// Each file of a line section `build` wrote, as directory index and name.
+fn expectFiles(line: []const u8, directories: []const []const u8, files: []const struct { u64, []const u8 }) error{ TestExpectedEqual, TestUnexpectedResult }!void {
+    var at: usize = file_tables_offset;
+    for (directories) |directory| try std.testing.expectEqualStrings(directory, takeString(line, &at) orelse return error.TestUnexpectedResult);
+    try std.testing.expect(takeString(line, &at) == null);
+    for (files) |file| {
+        try std.testing.expectEqualStrings(file[1], takeString(line, &at) orelse return error.TestUnexpectedResult);
+        try std.testing.expectEqual(file[0], takeUleb(line, &at));
+        _ = takeUleb(line, &at);
+        _ = takeUleb(line, &at);
+    }
+    try std.testing.expect(takeString(line, &at) == null);
+    // header_length ends where the line program starts.
+    try std.testing.expectEqual(at, 10 + std.mem.readInt(u32, line[6..10], .little));
+    try std.testing.expectEqual(line.len - 4, std.mem.readInt(u32, line[0..4], .little));
+}
+
+test "issue 13155: files that share a name are told apart by directory" {
+    const gpa = std.testing.allocator;
+    const files = [_][]const u8{ "main.roc", "platform/main.roc", "platform/Text.roc", "Text.roc" };
+    var sections = try build(gpa, "roc test", &files, &.{}, &.{}, 0);
+    defer sections.deinit(gpa);
+    try expectFiles(sections.debug_line, &.{"platform"}, &.{ .{ 0, "main.roc" }, .{ 1, "main.roc" }, .{ 1, "Text.roc" }, .{ 0, "Text.roc" } });
+}
+
+test "a link places the files of a cached unit and moves what follows them" {
+    const gpa = std.testing.allocator;
+    var paths: SourcePaths = .empty;
+    defer paths.deinit(gpa);
+    try paths.put(gpa, @splat(0x11), "main.roc");
+    try paths.put(gpa, @splat(0x22), "platform/Text.roc");
+    const unplaced = "<roc-module>/4444444444444444444444444444444444444444444444444444444444444444/Text.roc";
+    try paths.put(gpa, @splat(0x33), unplaced);
+    const files = [_][]const u8{
+        "<roc-module>/1111111111111111111111111111111111111111111111111111111111111111/main.roc",
+        "<roc-module>/2222222222222222222222222222222222222222222222222222222222222222/Text.roc",
+        "<roc-module>/3333333333333333333333333333333333333333333333333333333333333333/Text.roc",
+    };
+    const entries = [_]LineEntry{
+        .{ .offset = 0, .loc = .{ .file = .some(1), .line = 3, .column = 1 }, .region = base.Region.zero() },
+    };
+    const procs = [_]ProcEntry{
+        .{ .name = "roc_proc_0", .code_start = 0, .code_size = 32, .loc = .{ .file = .some(1), .line = 3, .column = 1 } },
+    };
+    var unit = try build(gpa, "roc test", &files, &entries, &procs, 32);
+    defer unit.deinit(gpa);
+    var placed = try placeFiles(gpa, unit.debug_line, unit.debug_info, &paths);
+    defer placed.deinit(gpa);
+
+    // The unit is what it would have been compiled in place, wherever its
+    // relocated fields went.
+    const in_place = [_][]const u8{ "main.roc", "platform/Text.roc", unplaced };
+    var expected = try build(gpa, "roc test", &in_place, &entries, &procs, 32);
+    defer expected.deinit(gpa);
+    try std.testing.expectEqualSlices(u8, expected.debug_line, placed.line);
+    try std.testing.expectEqualSlices(u8, expected.debug_info, placed.info);
+    for (unit.line_relocs, expected.line_relocs) |cached, want| {
+        try std.testing.expectEqual(@as(u64, want.section_offset), placed.line_moved.offset(cached.section_offset));
+    }
+    for (unit.info_relocs, expected.info_relocs) |cached, want| {
+        try std.testing.expectEqual(@as(u64, want.section_offset), placed.info_moved.offset(cached.section_offset));
+    }
 }
 
 test "DWARF subprograms without a source location omit their declaration" {

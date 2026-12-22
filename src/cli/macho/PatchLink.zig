@@ -1039,7 +1039,7 @@ const Task = struct {
         for (view.sitesOutsideEhFrame()[range.first..][0..range.count]) |site| {
             if (view.siteAtom(site)) |atom| if (!atoms_reached[atom]) continue;
             const region: UnitImage.Region = @fromBackingInt(site.region);
-            const offset: u64 = site.offset;
+            const offset = view.siteOffset(site);
             const kind: UnitImage.SiteKind = @fromBackingInt(site.kind);
             const out = context.regionOut(place, view, region);
             const field = out[@intCast(offset)..][0..@intCast(UnitImage.kindWidth(kind))];

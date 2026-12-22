@@ -553,6 +553,8 @@ pub const MonoLlvmCodeGen = struct {
     debug_producer: []const u8 = "roc",
     debug_compile_unit: LlvmBuilder.Metadata.Optional = .none,
     debug_enums_fwd_ref: LlvmBuilder.Metadata.Optional = .none,
+    /// The DIFile of each source file used so far.
+    debug_files: std.AutoHashMapUnmanaged(collections.OptionalU32, LlvmBuilder.Metadata) = .empty,
     debug_globals_fwd_ref: LlvmBuilder.Metadata.Optional = .none,
     current_subprogram: LlvmBuilder.Metadata.Optional = .none,
     current_debug_file: collections.OptionalU32 = .none,
@@ -799,6 +801,7 @@ pub const MonoLlvmCodeGen = struct {
         self.deferred_str_captures.deinit();
         self.deferred_str_capture_scratch.deinit(self.allocator);
         self.debug_types.deinit();
+        self.debug_files.deinit(self.allocator);
         self.debug_file_scopes.deinit();
         self.debug_inline_callsites.deinit();
         self.debug_inline_subprograms.deinit();
@@ -862,6 +865,7 @@ pub const MonoLlvmCodeGen = struct {
         self.runtime_error_func = null;
         self.debug_compile_unit = .none;
         self.debug_enums_fwd_ref = .none;
+        self.debug_files.clearRetainingCapacity();
         self.debug_globals_fwd_ref = .none;
         self.current_subprogram = .none;
         self.current_debug_file = .none;
@@ -1246,14 +1250,10 @@ pub const MonoLlvmCodeGen = struct {
     /// Creates the compile unit, registers it in `llvm.dbg.cu`, and sets the
     /// module flags DWARF emission requires.
     fn setupDebugInfo(self: *MonoLlvmCodeGen, builder: *LlvmBuilder, module_name: []const u8) Error!void {
-        const cu_file_name = if (self.store.sourceFileCount() > 0)
-            self.store.sourceFileName(0)
+        const cu_file = if (self.store.sourceFileCount() > 0)
+            try self.debugFileFor(builder, .some(0))
         else
-            module_name;
-        const cu_file = builder.debugFile(
-            builder.metadataString(cu_file_name) catch return error.OutOfMemory,
-            builder.metadataString(".") catch return error.OutOfMemory,
-        ) catch return error.OutOfMemory;
+            try debugFileAt(builder, module_name);
 
         self.debug_enums_fwd_ref = (builder.debugForwardReference() catch return error.OutOfMemory).toOptional();
         self.debug_globals_fwd_ref = (builder.debugForwardReference() catch return error.OutOfMemory).toOptional();
@@ -1400,15 +1400,27 @@ pub const MonoLlvmCodeGen = struct {
         count_var.setInitializer(builder.intConst(usize_ty, self.proc_registry.count()) catch return error.OutOfMemory, builder) catch return error.OutOfMemory;
     }
 
-    /// DIFile metadata for one source file table entry (interned by the
-    /// builder, so repeated calls are cheap).
+    /// DIFile metadata for one source file table entry, made once. The builder
+    /// makes two files of one name one file, so each is named by its path,
+    /// which no other file of the program has.
     fn debugFileFor(self: *MonoLlvmCodeGen, builder: *LlvmBuilder, file: collections.OptionalU32) Error!LlvmBuilder.Metadata {
-        const name = if (file.get()) |file_index|
-            self.store.sourceFileName(file_index)
-        else
-            "<roc-generated>";
+        const made = try self.debug_files.getOrPut(self.allocator, file);
+        if (made.found_existing) return made.value_ptr.*;
+        errdefer _ = self.debug_files.remove(file);
+        made.value_ptr.* = if (file.get()) |file_index| of_module: {
+            const entry = self.store.sourceFileEntry(file_index);
+            const path = try entry.debugPath(self.allocator);
+            defer self.allocator.free(path);
+            break :of_module try debugFileAt(builder, path);
+        } else try debugFileAt(builder, "<roc-generated>");
+        return made.value_ptr.*;
+    }
+
+    /// DIFile metadata for `path`. The compilation directory is ".", so
+    /// nothing says where the program was compiled.
+    fn debugFileAt(builder: *LlvmBuilder, path: []const u8) Error!LlvmBuilder.Metadata {
         return builder.debugFile(
-            builder.metadataString(name) catch return error.OutOfMemory,
+            builder.metadataString(path) catch return error.OutOfMemory,
             builder.metadataString(".") catch return error.OutOfMemory,
         ) catch return error.OutOfMemory;
     }
@@ -17184,8 +17196,8 @@ test "issue 13146: debug locations name the file of their statement" {
     var layouts = try layout.Store.init(gpa, .u64);
     defer layouts.deinit();
     try store.setSourceFiles(&.{
-        .{ .name = "main", .qualified_name = "main", .module_identity = @splat(0) },
-        .{ .name = "Platform", .qualified_name = "pf.Platform", .module_identity = @splat(1) },
+        .{ .name = "main", .qualified_name = "main", .module_identity = @splat(0), .path = "main.roc" },
+        .{ .name = "Platform", .qualified_name = "pf.Platform", .module_identity = @splat(1), .path = "platform/Platform.roc" },
     });
     // An inlined callee with no location of its own (a compiler-generated
     // wrapper), whose code carries its call site's location.
@@ -17245,12 +17257,12 @@ test "issue 13146: debug locations name the file of their statement" {
 
     // Statement lines (7, 41, 9, 6) and call-site lines (4, 5).
     const expected = [_]struct { line: u32, file: []const u8 }{
-        .{ .line = 7, .file = "main" },
-        .{ .line = 4, .file = "main" },
-        .{ .line = 41, .file = "Platform" },
-        .{ .line = 5, .file = "main" },
-        .{ .line = 9, .file = "Platform" },
-        .{ .line = 6, .file = "main" },
+        .{ .line = 7, .file = "main.roc" },
+        .{ .line = 4, .file = "main.roc" },
+        .{ .line = 41, .file = "platform/Platform.roc" },
+        .{ .line = 5, .file = "main.roc" },
+        .{ .line = 9, .file = "platform/Platform.roc" },
+        .{ .line = 6, .file = "main.roc" },
     };
     for (expected) |entry| {
         const file = printedDebugLocationFile(ir.written(), entry.line) orelse return error.TestUnexpectedResult;
@@ -17285,6 +17297,58 @@ fn printedMetadataDef(ir: []const u8, id: []const u8) ?[]const u8 {
     const needle = std.fmt.bufPrint(&needle_buf, "\n{s} = ", .{id}) catch return null;
     const def = ir[(std.mem.find(u8, ir, needle) orelse return null) + 1 ..];
     return def[0 .. std.mem.findScalar(u8, def, '\n') orelse def.len];
+}
+
+test "issue 13155: files that share a module name are separate debug files" {
+    const gpa = std.testing.allocator;
+    var store = lir.LirStore.init(gpa);
+    defer store.deinit();
+    var layouts = try layout.Store.init(gpa, .u64);
+    defer layouts.deinit();
+    // An app and its platform, whose root modules are both `main`, and two
+    // files no program placed.
+    try store.setSourceFiles(&.{
+        .{ .name = "main", .qualified_name = "app.main", .module_identity = @splat(1), .path = "main.roc" },
+        .{ .name = "main", .qualified_name = "pf.main", .module_identity = @splat(2), .path = "platform/main.roc" },
+        .{ .name = "main", .qualified_name = "main", .module_identity = @splat(3) },
+        .{ .name = "main", .qualified_name = "main", .module_identity = @splat(4) },
+    });
+    const arg = try store.addLocal(.{ .layout_idx = .i64 });
+    const args = try store.addLocalSpan(&.{arg});
+    var entrypoints: [4]MonoLlvmCodeGen.Entrypoint = undefined;
+    const names = [_][]const u8{ "roc_0", "roc_1", "roc_2", "roc_3" };
+    for (&entrypoints, names, 0..) |*entrypoint, name, file| {
+        const body = try store.addCFStmt(.{ .ret = .{ .value = arg } }, .test_fixture);
+        const proc = try store.addProcSpec(.{
+            .name = lir.LIR.Symbol.fromRaw(file),
+            .identity = lir.LIR.ProcIdentity.forTest(@intCast(file + 1)),
+            .args = args,
+            .frame_locals = args,
+            .body = .some(body),
+            .ret_layout = .i64,
+        }, .{ .file = .some(@intCast(file)), .line = 133, .column = 1 });
+        entrypoint.* = .{ .symbol_name = name, .proc = proc, .arg_layouts = &.{.i64}, .ret_layout = .i64 };
+    }
+
+    const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux });
+    var codegen = MonoLlvmCodeGen.initForLinkedObject(gpa, &store, target);
+    defer codegen.deinit();
+    codegen.layout_store = &layouts;
+    codegen.emit_debug_info = true;
+    var ir: std.Io.Writer.Allocating = .init(gpa);
+    defer ir.deinit();
+    try codegen.printEntrypointModule("issue_13155", &entrypoints, &ir.writer);
+
+    for ([_][]const u8{
+        "main.roc",
+        "platform/main.roc",
+        "<roc-module>/0303030303030303030303030303030303030303030303030303030303030303/main.roc",
+        "<roc-module>/0404040404040404040404040404040404040404040404040404040404040404/main.roc",
+    }) |path| {
+        const file = try std.fmt.allocPrint(gpa, "!DIFile(filename: \"{s}\", directory: \".\"", .{path});
+        defer gpa.free(file);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ir.written(), file));
+    }
 }
 
 test "issue 13125: generated functions that call procs have debug subprograms" {

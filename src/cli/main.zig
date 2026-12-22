@@ -11298,12 +11298,34 @@ fn buildBoxyLibraryObjects(
     };
 }
 
+/// A digest of `paths`: the units' keys leave out where the program's files
+/// are, which its composed object states.
+fn sourcePathsDigest(gpa: Allocator, paths: *const backend.dev.Dwarf.SourcePaths) Allocator.Error![32]u8 {
+    const identities = try gpa.alloc([32]u8, paths.count());
+    defer gpa.free(identities);
+    var keys = paths.keyIterator();
+    for (identities) |*identity| identity.* = keys.next().?.*;
+    std.mem.sort([32]u8, identities, {}, struct {
+        fn lessThan(_: void, a: [32]u8, b: [32]u8) bool {
+            return std.mem.lessThan(u8, &a, &b);
+        }
+    }.lessThan);
+    var hasher = base.Sha256.init(.{});
+    for (identities) |identity| {
+        const path = paths.get(identity).?;
+        hasher.update(&identity);
+        hasher.update(&std.mem.toBytes(std.mem.nativeToLittle(u64, path.len)));
+        hasher.update(path);
+    }
+    return hasher.finalResult();
+}
+
 /// Compose the program's pieces into the one object its link takes: every
 /// piece the root unit's entrypoints and host-visible constants reach
 /// (design.md "Unit Pieces And Whole-Program Dead Code"), materialized for
-/// the link. The composed object is a function of the units' keys, so the
-/// cache files it under them and a build whose units are all unchanged links
-/// the object it composed before.
+/// the link. The composed object is a function of the units' keys and of where
+/// the program's files are, so the cache files it under both and a build whose
+/// units and places are all unchanged links the object it composed before.
 fn composeBoxyProgramObject(
     ctx: *CliCtx,
     reporter: *progress.Reporter,
@@ -11314,6 +11336,7 @@ fn composeBoxyProgramObject(
     library: BoxyLibraryObjects,
     target: RocTarget,
     synthetic_default_platform: bool,
+    source_paths: *const backend.dev.Dwarf.SourcePaths,
     executor: ?base.post_check_task_executor.Executor,
 ) CliMainError![]const u8 {
     const program_key: ?[32]u8 = if (root_key) |key| key: {
@@ -11323,6 +11346,7 @@ fn composeBoxyProgramObject(
         for (library.keys) |unit_key| hasher.update(&unit_key);
         hasher.update(@tagName(target));
         hasher.update(&.{@intFromBool(synthetic_default_platform)});
+        hasher.update(&try sourcePathsDigest(ctx.gpa, source_paths));
         break :key hasher.finalResult();
     } else null;
     const program_scope = "boxy-program";
@@ -11363,6 +11387,7 @@ fn composeBoxyProgramObject(
         .enable_default_platform_runtime = synthetic_default_platform,
         .roots = &.{},
         .seeds = seeds,
+        .source_paths = source_paths,
     }) catch |err| {
         reporter.fail();
         std.log.err("Composing the program's object failed: {}", .{err});
@@ -12595,6 +12620,7 @@ const FastDevLink = struct {
         build_env: *BuildEnv,
         root_image: []align(backend.dev.UnitImage.alignment.toByteUnits()) const u8,
         library: BoxyLibraryObjects,
+        source_paths: *const backend.dev.Dwarf.SourcePaths,
         scratch_dir: []const u8,
     ) CliMainError!void {
         reporter.begin("Fast Dev Link");
@@ -12612,6 +12638,17 @@ const FastDevLink = struct {
             unit.* = .{ .view = backend.dev.UnitImage.View.init(image) catch base.invariant("roc build invariant violated: a unit image does not read", .{}) };
         }
         units[library.images.len] = .{ .view = backend.dev.UnitImage.View.init(root_image) catch base.invariant("roc build invariant violated: the root unit image does not read", .{}) };
+        const placed_files = try ctx.gpa.alloc(backend.dev.UnitImage.PlacedFiles, units.len);
+        var placed_count: usize = 0;
+        defer {
+            for (placed_files[0..placed_count]) |*placed| placed.deinit(ctx.gpa);
+            ctx.gpa.free(placed_files);
+        }
+        for (units, placed_files) |*unit, *placed| {
+            placed.* = try backend.dev.Dwarf.placeFiles(ctx.gpa, unit.view.debugLine(), unit.view.debugInfo(), source_paths);
+            placed_count += 1;
+            unit.view.placed_files = placed;
+        }
         const support_view = backend.dev.UnitImage.View.init(self.support) catch
             unreachable; // `start` read this image
 
@@ -12919,6 +12956,9 @@ fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResu
     else
         null;
     defer if (boxy_library) |library| library.deinit(ctx.gpa);
+    // The units name source files by module, as they outlive this program;
+    // the link says where the files are.
+    const source_paths: backend.dev.Dwarf.SourcePaths = if (boxy_interfaces != null) try boxy_digests.sourcePaths(ctx.arena) else .empty;
     const boxy_cache_manager: ?*CacheManager = if (args.no_cache) null else build_env.cache_manager;
     // A link that composes pieces files the root unit's under its pieces
     // key; a fast dev link reads only its image.
@@ -12933,7 +12973,7 @@ fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResu
         defer compile.boxy_object_cache.deinitEntry(ctx.gpa, entry);
         build_env.recordBoxyObjects(1, 0);
         if (fast_link) |fast| {
-            try fast.link(ctx, &reporter, &build_env, @alignCast(entry.image), library, build_scratch_dir);
+            try fast.link(ctx, &reporter, &build_env, @alignCast(entry.image), library, &source_paths, build_scratch_dir);
             return finishBuildCommand(ctx, args, &build_env, &reporter, final_output_path, diag, timer_start_ns);
         }
         var root_pieces = backend.dev.UnitPieces.decode(ctx.gpa, entry.pieces) catch |err| switch (err) {
@@ -12941,7 +12981,7 @@ fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResu
             error.MalformedPieces, error.UnsupportedPiecesVersion => base.invariant("the cached pieces of the root unit were admitted but do not decode: {s}", .{@errorName(err)}),
         };
         defer root_pieces.deinit();
-        const obj_path = try composeBoxyProgramObject(ctx, &reporter, &link_objects, boxy_cache_manager, boxy_root_key.?.bytes, &root_pieces, library, target, args.synthetic_default_platform, build_env.postCheckExecutor());
+        const obj_path = try composeBoxyProgramObject(ctx, &reporter, &link_objects, boxy_cache_manager, boxy_root_key.?.bytes, &root_pieces, library, target, args.synthetic_default_platform, &source_paths, build_env.postCheckExecutor());
         reporter.begin("Preparing Link Inputs");
         const root_hosted = try ctx.arena.alloc([]const u8, entry.hosted_symbols.len);
         for (entry.hosted_symbols, root_hosted) |symbol, *owned| owned.* = try ctx.arena.dupe(u8, symbol);
@@ -13033,7 +13073,7 @@ fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResu
         } else null;
         defer if (root_image) |image| ctx.gpa.free(image);
         if (fast_link) |fast| {
-            try fast.link(ctx, &reporter, &build_env, root_image.?, library, build_scratch_dir);
+            try fast.link(ctx, &reporter, &build_env, root_image.?, library, &source_paths, build_scratch_dir);
             if (!args.no_cache) {
                 const records = try compile.boxy_unit.exportRecords(ctx.gpa, &lowered, &boxy_interfaces.?);
                 defer ctx.gpa.free(records);
@@ -13050,7 +13090,7 @@ fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResu
             }
             return finishBuildCommand(ctx, args, &build_env, &reporter, final_output_path, diag, timer_start_ns);
         }
-        const obj_path = try composeBoxyProgramObject(ctx, &reporter, &link_objects, boxy_cache_manager, if (boxy_root_key) |key| key.bytes else null, &root_pieces, library, target, args.synthetic_default_platform, build_env.postCheckExecutor());
+        const obj_path = try composeBoxyProgramObject(ctx, &reporter, &link_objects, boxy_cache_manager, if (boxy_root_key) |key| key.bytes else null, &root_pieces, library, target, args.synthetic_default_platform, &source_paths, build_env.postCheckExecutor());
         const root_hosted_symbols = try hostedSymbolsFromLir(ctx.arena, &lowered.lir_result.store);
         const link_facts: LinkFacts = .{
             .hosted_symbols = try unionSymbols(ctx.arena, root_hosted_symbols, library.hosted_symbols),

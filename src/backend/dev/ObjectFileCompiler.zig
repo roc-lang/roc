@@ -96,6 +96,10 @@ pub const ComposeOptions = struct {
     /// into its own process looks procedures up by name.
     global_procs: bool = false,
     capture_code_locations: bool = false,
+    /// Where the program's source files are. Null for a composition that
+    /// outlives the program, whose files debug information then names by
+    /// identity.
+    source_paths: ?*const Dwarf.SourcePaths = null,
     /// Build the composition's unit image (`UnitImage`) in place of its
     /// relocatable object: the image `UnitImage.build` would read from the
     /// object, built from the object's contents with no object encoded.
@@ -1058,17 +1062,16 @@ fn buildDwarf(
     timing: ?*ObjectFileCompiler.Timing,
 ) CompilationError!Dwarf.Sections {
     const dwarf_started_ns = if (timing) |timings| timings.start() else 0;
-    const source_file_names = allocator.alloc([]const u8, lir_store.sourceFileCount()) catch {
-        return CompilationError.OutOfMemory;
-    };
-    defer allocator.free(source_file_names);
-    for (source_file_names, 0..) |*name, i| {
-        name.* = lir_store.sourceFileName(@intCast(i));
+    var paths_arena = std.heap.ArenaAllocator.init(allocator);
+    defer paths_arena.deinit();
+    const source_paths = paths_arena.allocator().alloc([]const u8, lir_store.sourceFileCount()) catch return CompilationError.OutOfMemory;
+    for (source_paths, 0..) |*path, i| {
+        path.* = lir_store.sourceFileEntry(@intCast(i)).debugPath(paths_arena.allocator()) catch return CompilationError.OutOfMemory;
     }
     const dwarf_sections = Dwarf.build(
         allocator,
         "roc dev",
-        source_file_names,
+        source_paths,
         codegen.getLineEntries(),
         dwarf_procs,
         code.len,
@@ -1653,7 +1656,12 @@ fn composeWithCodeGen(
     for (canonical.set.source_files, files) |identity, *file| {
         file.* = named: {
             for (inputs) |pieces| for (pieces.source_files) |source| {
-                if (std.mem.eql(u8, &source.identity, &identity)) break :named .{ .name = source.name, .qualified_name = source.qualified_name, .module_identity = identity };
+                if (std.mem.eql(u8, &source.identity, &identity)) break :named .{
+                    .name = source.name,
+                    .qualified_name = source.qualified_name,
+                    .module_identity = identity,
+                    .path = if (options.source_paths) |paths| paths.get(identity) orelse invariant("a composed source file has no path", .{}) else "",
+                };
             };
             invariant("a composed source file belongs to no unit", .{});
         };

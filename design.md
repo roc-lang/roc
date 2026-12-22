@@ -896,6 +896,55 @@ scope (`InlineScope.source_loc`) is the same location. Debug information names
 it as the subprogram's declaration (`DW_AT_decl_line`); the line table locates
 the body's statements at their own lines.
 
+### Source Files In Debug Information
+
+Debug information names each source file by a path that no other file of the
+program has and that says nothing about the machine that compiled it
+(`base.SourceFileEntry.path`), so one program built in two folders has the
+same debug information:
+
+- a file of the root package by its path from the root file's directory
+  (`main.roc`, `Views/Home.roc`);
+- a file of a package reached by a relative path by that path as the headers
+  spell it, followed from the root (`platform/main.roc`, `../util/Text.roc`),
+  so a debugger started in the root file's directory finds it;
+- a file of a downloaded package under `<roc-packages>/HASH/`, where `HASH` is
+  the content hash that names the package's directory in the package cache;
+- the builtin module as `<roc-builtin>/Builtin.roc`, and the files of a
+  platform the compiler supplies under `<roc-platform>/`;
+- a file whose place is known only as a path of this machine (a package given
+  by an absolute path or by `--replace-dep`) as
+  `<roc-module>/IDENTITY/NAME.roc`, by its module's content identity in hex.
+
+The names in angle brackets are not directories. A debugger's path map
+replaces one to find every file under it. Code of no file is in
+`<roc-generated>`. A package that a relative path places outside its named root
+is in the last form too: the path would name a file beside the user's. So is a
+package named through a symbolic link when resolution followed the link, which
+it does to match `--replace-dep` sources: the package's own `../` paths then
+start where the link leads, not where the headers' spelling says.
+`package_identity.sourceDirectories` places the packages, the coordinator
+records each module's path on its environment (`ModuleEnv.source_path`), and
+the path travels in the LIR store's source file table to both backends. It is
+workspace information like the qualified module name: no cache key or serialized
+environment holds it.
+
+Module names cannot serve instead, since an app and its platform are often
+both `main`, and neither can qualified module names, which hold URLs and
+absolute paths. One module checked once for several packages (the same bytes,
+importing the same modules) is one file by design and has one entry: the
+file in the root package if there is one, else one around it, else one under a
+named root (`Coordinator.settleSharedSourcePlaces`).
+
+A cached Boxy unit outlives the program it was compiled for, and the next
+program may put its files elsewhere. So a unit writes every file in the last
+form above, with the module's link name (`ModuleNames.stableName`) as the
+identity. The link that places the unit in a program gives the files their
+paths, and a file with no place its content identity, as a whole program does:
+a fast dev link rewrites the file table and compile unit name of each unit
+image (`Dwarf.placeFiles`), and a composed program object takes the paths as an
+input, which its cache key covers.
+
 ### Named Type Identity
 
 A Monotype named type, and a named type the constant store holds, consists of
@@ -36725,7 +36774,9 @@ compile-time evaluation loads the image itself into the compiler's process
 and reports failures in it without composing anything (Compile-Time
 Evaluation Strategy). The table stays out of the image so the link's placement and build id are a
 function of code alone. Cached source tables contain source module names
-and content-derived module identities, never workspace-qualified display names.
+and content-derived module identities, never workspace-qualified display names
+or paths; the link gives an image's debug information its files' paths ("Source
+Files In Debug Information").
 Compile-time failure locations and test units' expect sites bind those
 identities to the current compilation's source environments before reporting.
 
@@ -36869,8 +36920,9 @@ holding the bytes written so far, and the finished buffer goes to the file
 in one sequential write. Windows writes a file filled through a mapped view
 back to disk several times more slowly than one written in one pass, and
 starting the program waits for that write-back. Output bytes are a function of the host's
-content, the images' content and nothing else: not of cache state, worker
-count, checkout path or the compiler's build mode.
+content, the images' content, where the program's source files are relative to
+each other and nothing else: not of cache state, worker count, checkout path or
+the compiler's build mode.
 
 A Mach-O link places the app's code in a read-execute `__ROC_TEXT` segment
 and its data in a read-write `__ROC_DATA` segment after the host's mapped
