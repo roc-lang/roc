@@ -11396,12 +11396,6 @@ pub const Builder = struct {
                 .record_destructure => {
                     const destruct_ids = self.bodies().patternDataOf(item.pattern, .record_destructure);
                     const ty = try self.structuralType(item.ty);
-                    const record = switch (self.program.store.get(ty)) {
-                        .record => |record| record,
-                        .empty_record => if (destruct_ids.len == 0) continue else invariant("a record pattern names a field of the empty record"),
-                        .primitive, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => invariant("a record pattern's type is not a record"),
-                    };
-                    const fields = self.program.store.fieldSpan(record.fields);
                     // The rest is read first: a copy of it reads the record
                     // whole, so the named fields' reads stay their last.
                     for (destruct_ids) |destruct_id| {
@@ -11417,6 +11411,20 @@ pub const Builder = struct {
                         try self.emitRecordRest(rest_value, item.value, item.ty, rest_ty);
                         try pending.append(self.allocator, .{ .pattern = rest, .value = rest_value, .ty = rest_ty });
                     }
+                    const record = switch (self.program.store.get(ty)) {
+                        .record => |record| record,
+                        // The empty record has no field to name: a rest,
+                        // bound above, is the only destruct it can have.
+                        .empty_record => {
+                            for (destruct_ids) |destruct_id| switch (self.bodies().recordDestruct(destruct_id).kind) {
+                                .required, .sub_pattern => invariant("a record pattern names a field of the empty record"),
+                                .rest => {},
+                            };
+                            continue;
+                        },
+                        .primitive, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => invariant("a record pattern's type is not a record"),
+                    };
+                    const fields = self.program.store.fieldSpan(record.fields);
                     for (destruct_ids) |destruct_id| {
                         const destruct = self.bodies().recordDestruct(destruct_id);
                         const name = try self.program.store.internName(self.view.nameStore().recordFieldLabelText(destruct.label));
