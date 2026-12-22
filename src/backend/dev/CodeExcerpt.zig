@@ -536,7 +536,7 @@ pub fn combineUnit(allocator: Allocator, set: *const Set, distinct_data: *Distin
 pub const DistinctData = struct {
     /// Owns the collected names.
     arena: Allocator,
-    names: std.AutoArrayHashMapUnmanaged(lir.Program.DistinctConstantId, []const u8) = .empty,
+    names: collections.DenseMapUnmanaged(lir.Program.DistinctConstantId, []const u8) = .empty,
 
     /// Collect the `distinct` constants `names` gave content names.
     pub fn collect(self: *DistinctData, names: *const ContentNames) Allocator.Error!void {
@@ -551,7 +551,11 @@ pub const DistinctData = struct {
     /// The collected names, owned by `arena`.
     pub fn toOwnedSlice(self: *const DistinctData) Allocator.Error![]const DistinctDatum {
         const data = try self.arena.alloc(DistinctDatum, self.names.count());
-        for (self.names.keys(), self.names.values(), data) |id, name, *datum| datum.* = .{ .id = id, .name = name };
+        var names = self.names.constIterator();
+        for (data) |*datum| {
+            const entry = names.next() orelse unreachable; // `data` has the map's count
+            datum.* = .{ .id = entry.key_ptr.*, .name = entry.value_ptr.* };
+        }
         return data;
     }
 };

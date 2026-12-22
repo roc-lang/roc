@@ -1141,7 +1141,7 @@ fn isFunctionValueWorker(key: lower.WorkerKey) bool {
 /// The unit image's symbol of each type table and capture-record descriptor
 /// it holds, by identity (`StaticDescs.distinctId`). One it does not hold is
 /// absent: nothing the unit emits reaches it.
-pub const ImageSymbols = std.AutoHashMapUnmanaged(LirProgram.DistinctConstantId, u32);
+pub const ImageSymbols = collections.DenseMapUnmanaged(LirProgram.DistinctConstantId, u32);
 
 /// Record what reading a function value of the unit needs: the callable
 /// workers the backend emitted, and the immutable inputs of the type tables
@@ -2734,8 +2734,8 @@ fn captureSerializationScratchCase(allocator: Allocator) (Allocator.Error || err
     // The unit's image holds both.
     var symbols: ImageSymbols = .empty;
     defer symbols.deinit(setup);
-    try symbols.put(setup, "roc__d5_1", 2);
-    try symbols.put(setup, "roc__d6_1", 3);
+    try symbols.put(setup, @fromBackingInt(5), 2);
+    try symbols.put(setup, @fromBackingInt(6), 3);
 
     // Failure injection covers serialization, after producer setup completes.
     program.allocator = allocator;

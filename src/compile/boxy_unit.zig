@@ -955,10 +955,9 @@ fn functionMetadata(gpa: Allocator, functions: *lir.CheckedPipeline.BoxyStoredFu
     for (view.symbols(), 0..) |symbol, index| symbols.putAssumeCapacity(view.name(symbol.name), @intCast(index));
     var data: Metadata.ImageSymbols = .empty;
     defer data.deinit(gpa);
-    try data.ensureTotalCapacity(gpa, @intCast(pieces.distinct_data.len));
     for (pieces.distinct_data) |datum| {
         const symbol = symbols.get(datum.name) orelse unreachable; // a library unit's image keeps every procedure, with all the data the pieces' code and host-visible constants reach
-        data.putAssumeCapacity(datum.id, symbol);
+        try data.put(gpa, datum.id, symbol);
     }
     for (pieces.set.excerpts) |excerpt| switch (excerpt.kind) {
         .proc => |identity| {
