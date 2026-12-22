@@ -8,7 +8,7 @@
 
 const std = @import("std");
 const base = @import("base");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const check = @import("check");
 const eval = @import("eval");
 const lir = @import("lir");
@@ -114,7 +114,7 @@ fn lowerBothPaths(gpa: std.mem.Allocator, arena: std.mem.Allocator, tmp_dir: std
         1,
         roc_target.RocTarget.detectNative(),
         builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         CoreCtx.os(gpa, gpa, io),
         .lss,
@@ -142,7 +142,7 @@ fn lowerBothPaths(gpa: std.mem.Allocator, arena: std.mem.Allocator, tmp_dir: std
     const root = coord.executableRootCheckedArtifact();
     const imports = try coord.collectImportedArtifactViews(arena, root);
     const relations = try coord.collectRelationArtifactViews(arena, root);
-    const lir_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root.root_requests.runtime_requests.items());
+    const lir_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root.root_requests.runtimeRequests());
     defer gpa.free(lir_roots);
     var restored = try lir.CheckedPipeline.lowerCheckedModulesToLir(
         gpa,

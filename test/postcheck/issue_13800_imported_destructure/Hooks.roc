@@ -1,0 +1,3 @@
+Hooks := [].{
+    pair = ("a", Clicked)
+}
