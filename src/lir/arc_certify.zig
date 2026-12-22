@@ -3536,8 +3536,13 @@ const Certifier = struct {
         return null;
     }
 
-    /// Anchors of a borrow at the shallowest live carriers: a live value
-    /// anchors itself, then complete lender chains, then the holder.
+    /// Anchors of a borrow at the shallowest live carriers: a value holding a
+    /// live unit and a live projection the summary carries each anchor
+    /// themselves, then complete lender chains, then the holder. A carried
+    /// projection is an anchor because a later take can move the unit it reads
+    /// out of its container and into it, which ends the container's life but
+    /// not its own: a tag union's payload view holds the fields that remain
+    /// once one of them is taken.
     fn collectBorrowSummaryCarrierAnchorsSeen(self: *Certifier, state: *const State, root: ValueId, seen: *std.bit_set.DynamicBitSetUnmanaged, anchors: *std.ArrayList(ValueId)) Allocator.Error!bool {
         var frames = std.ArrayList(AnchorFrame).empty;
         defer self.releaseAnchorFrames(&frames, seen);
@@ -3584,6 +3589,10 @@ const Certifier = struct {
         if (seen.isSet(value_index)) return false;
         const info = self.values.items[value];
         if (info.always_live) {
+            try appendUniqueValueId(anchors, self.allocator, value);
+            return true;
+        }
+        if (info.payload_source != no_value and self.repr_scratch.contains(value) and try self.valueIsLiveSeen(state, value, seen)) {
             try appendUniqueValueId(anchors, self.allocator, value);
             return true;
         }

@@ -23833,6 +23833,66 @@ test "RC field death: a borrowed view of a nested record read after its dead slo
     try f.run();
 }
 
+test "RC field take: a list borrowed from a tag union's payload through two tags across a join before a sibling is taken" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const union_layout = try f.layouts.putTagUnion(&.{ .zst, f.pair_list });
+    const tagged_list = try f.layouts.putTagUnion(&.{ .zst, f.list_i64 });
+    const twice_tagged_list = try f.layouts.putTagUnion(&.{ .zst, tagged_list });
+    const a = try f.local(f.list_i64);
+    const b = try f.local(f.list_i64);
+    const made_pair = try f.local(f.pair_list);
+    const made = try f.local(union_layout);
+    const build = try f.assignTag(made, 1, made_pair, try f.ret(made));
+    const make_pair = try f.assignStruct(made_pair, &.{ a, b }, build);
+    const b_assign = try f.assignList(b, &.{}, make_pair);
+    const make = try f.addProc(&.{}, try f.assignList(a, &.{}, b_assign), union_layout);
+
+    const n = try f.local(.i64);
+    const value = try f.local(union_layout);
+    const d = try f.local(.u32);
+    const payload = try f.local(f.pair_list);
+    const list = try f.local(f.list_i64);
+    const tagged = try f.local(tagged_list);
+    const twice_tagged = try f.local(twice_tagged_list);
+    const carried = try f.local(twice_tagged_list);
+    const sibling = try f.local(f.list_i64);
+    const appended = try f.local(f.list_i64);
+    const other = try f.local(.i64);
+    const join_id = f.freshJoinPointId();
+
+    const use_carried = try f.expectStmt(carried, try f.ret(n));
+    const append = try f.assignLowLevel(appended, &.{ sibling, n }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), use_carried);
+    const body = try f.assignRefField(sibling, payload, 1, append);
+    const enter = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const bind = try f.setLocal(carried, twice_tagged, .initialize_join_param, enter);
+    const tag_again = try f.assignTag(twice_tagged, 1, tagged, bind);
+    const tag_list = try f.assignTag(tagged, 1, list, tag_again);
+    const read_list = try f.assignRefField(list, payload, 0, tag_list);
+    const join = try f.store.addCFStmt(.{ .join = .{ .id = join_id, .params = try f.span(&.{carried}), .body = body, .remainder = read_list } }, .test_fixture);
+    const read_payload = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = payload,
+        .op = .tagPayloadStruct(value, 1, 1),
+        .next = join,
+    } }, .test_fixture);
+    const other_arm = try f.assignI64(other, 0, try f.ret(other));
+    const dispatch = try f.switchStmt(d, read_payload, other_arm, null);
+    const read_d = try f.assignDiscriminant(d, value, dispatch);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = value,
+        .proc = make,
+        .args = try f.span(&.{}),
+        .next = read_d,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{}, try f.assignI64(n, 7, call), .i64);
+    try f.run();
+
+    // The append spends the payload's stored list while the other list stays
+    // lent to the join parameter.
+    try testing.expectEqual(@as(usize, 0), f.countRc(sibling, .incref));
+    try testing.expectEqual(@as(usize, 0), f.countRc(list, .incref));
+}
+
 test "RC field death: a tag union field read for its discriminant and its payload on one arm" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
