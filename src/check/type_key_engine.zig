@@ -24,7 +24,8 @@
 //!   order. A reference advances the count of defined variables by all of
 //!   the child's, shared ones included, so the count follows the size of the
 //!   tree a type denotes rather than of its graph; a count that reaches
-//!   `renumber_count` is renumbered from the distinct variables alone.
+//!   `renumber_count` is renumbered from the distinct variables alone. That
+//!   costs one visit per distinct variable, for each billions of repeats.
 //!
 //! Every choice depends only on the type itself, so two types equal up to
 //! renaming produce identical bytes, and a reference's key stands for exactly
