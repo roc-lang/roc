@@ -2112,6 +2112,10 @@ checker recovery. The recovery rules:
   `apply : p -> Str where [p.to_str : p -> Str]` a use `apply(crash "boom")`
   that leaves `p` undetermined is the crash while `apply(5.U8)` elsewhere
   still runs `apply`'s body.
+  The use is the innermost expression that instantiated the scheme, never an
+  expression enclosing it, even one whose value is discarded: in
+  `_ = if c apply(crash "boom") else ""` only the `apply` call is the crash, so
+  the statement completes when `c` is false.
 - Rejecting a static-dispatch constraint never writes `.err` into the
   receiver's solved class. A concrete receiver's class is shared with every
   expression and definition that mentions its type, so the rejection marks the

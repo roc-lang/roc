@@ -847,13 +847,6 @@ checking_constant_rhs: bool = false,
 /// (`platformRequiredValue`): its frame does not generalize, even as a bare
 /// alias, so the definition has one type throughout the application.
 weak_required_alias_rhs: ?CIR.Expr.Idx = null,
-/// The outer RHS expression of the currently checked `_ = ...` discard binding,
-/// if any. Nested instantiations inside that RHS use this as their error target:
-/// the whole discarded expression is the useful source region, rather than an
-/// internal lookup that happened to instantiate the constrained scheme. The
-/// ambiguity judgment derives liveness independently from its caller-pinnable
-/// sets; this lexical context affects diagnostic attribution only.
-discarded_binding_rhs_expr: ?CIR.Expr.Idx = null,
 /// Tracks whether static exhaustiveness diagnostics are compile-time candidates.
 exhaustiveness_context: ExhaustivenessContext.Context = .{},
 /// Tracks all local lookup exprs so erroneous bindings can be poisoned explicitly
@@ -2150,7 +2143,6 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .checking_binding_rhs_pattern = .lexical,
     .checking_constant_rhs = .lexical,
     .weak_required_alias_rhs = .lexical,
-    .discarded_binding_rhs_expr = .lexical,
     .exhaustiveness_context = .lexical,
     .value_lookup_tracking = .settled,
     .nonlocal_value_lookups = .settled,
@@ -3120,7 +3112,6 @@ const DeferredLinkContext = struct {
     group_index: collections.OptionalU32,
     active_scheme_root: collections.OptionalId(Var),
     instantiation_source_expr: collections.OptionalId(CIR.Expr.Idx),
-    discarded_binding_rhs_expr: collections.OptionalId(CIR.Expr.Idx),
     checking_executable_root: bool,
     delayed_dependency_depth: u32,
     instantiation_is_immediate_callee: bool,
@@ -3595,7 +3586,7 @@ fn registerInstantiatedSchemeRequirement(
     try self.recordSchemeRequirementCandidate(
         requirement.receiver_var,
         requirement.constraint,
-        .{ .scheme_copy = self.discarded_binding_rhs_expr orelse self.instantiation_source_expr },
+        .{ .scheme_copy = self.instantiation_source_expr },
         requirement.structural_origin,
         requirement.deferred_generated_codec,
     );
@@ -3721,7 +3712,6 @@ const PendingPredeclaredSchemeUse = struct {
     use_var: Var,
     source_expr: CIR.Expr.Idx,
     owner_root: collections.OptionalId(Var),
-    discarded_binding_rhs_expr: collections.OptionalId(CIR.Expr.Idx),
     checking_executable_root: bool,
     delayed_dependency_depth: u32,
     instantiation_is_immediate_callee: bool,
@@ -3731,7 +3721,7 @@ const PendingPredeclaredSchemeUse = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(PendingPredeclaredSchemeUse) == 36);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(PendingPredeclaredSchemeUse) == 32);
 }
 
 /// A dispatch use of an annotated method whose body has not generated its
@@ -9437,7 +9427,7 @@ fn adoptUnifyScratch(self: *Self, env: *Env, actual: Var, owner: DeferredDispatc
     // literal constraints retain their own creation-time provenance. The
     // group whose checking ran this unification owns each obligation's
     // boundary-time resolution.
-    const failure_expr = self.discarded_binding_rhs_expr orelse self.instantiation_source_expr;
+    const failure_expr = self.instantiation_source_expr;
     for (self.unify_scratch.deferred_constraints.items()) |deferred_constraint| {
         const expr_idx = failure_expr orelse {
             try self.enqueueDeferredDispatchConstraint(env, deferred_constraint, owner);
@@ -14453,7 +14443,7 @@ fn instantiateVarHelpFromScheme(
         .records_scheme_use = evidence.recordsSchemeUse(),
         .target_fn_var = if (target) |site| site.constraint_fn_var else null,
         .registers_use = registers_use,
-        .instantiation_expr = self.discarded_binding_rhs_expr orelse self.instantiation_source_expr,
+        .instantiation_expr = self.instantiation_source_expr,
         .group_index = self.currentGroupIndex(),
         .copy_origins = copy_origins,
         .deferred = if (self.scratch_deferred_callables.items.len != 0) &self.scratch_deferred_placeholders else null,
@@ -14505,7 +14495,6 @@ fn instantiateVarHelpFromScheme(
                         .group_index = .of(var_context.group_index),
                         .active_scheme_root = .of(self.active_scheme_root),
                         .instantiation_source_expr = .of(self.instantiation_source_expr),
-                        .discarded_binding_rhs_expr = .of(self.discarded_binding_rhs_expr),
                         .checking_executable_root = self.checking_executable_root,
                         .delayed_dependency_depth = self.delayed_dependency_depth,
                         .instantiation_is_immediate_callee = self.instantiation_is_immediate_callee,
@@ -14529,7 +14518,7 @@ fn instantiateVarHelpFromScheme(
         const requirement = self.instantiated_requirements_stack.items[requirement_idx];
         try self.registerInstantiatedSchemeRequirement(
             requirement,
-            self.discarded_binding_rhs_expr orelse self.instantiation_source_expr,
+            self.instantiation_source_expr,
             requirement_parent,
             self.instantiatedReceiverPosition(&row_tail_copies, requirement.receiver_var),
             env,
@@ -26661,7 +26650,6 @@ fn instantiatePendingPredeclaredSchemeUse(
         .use_var = use_var,
         .source_expr = source_expr,
         .owner_root = .of(self.active_scheme_root),
-        .discarded_binding_rhs_expr = .of(self.discarded_binding_rhs_expr),
         .checking_executable_root = self.checking_executable_root,
         .delayed_dependency_depth = self.delayed_dependency_depth,
         .instantiation_is_immediate_callee = self.instantiation_is_immediate_callee,
@@ -26676,14 +26664,12 @@ fn replayPredeclaredSchemeUse(
     env: *Env,
 ) Allocator.Error!void {
     const previous_active_scheme_root = self.active_scheme_root;
-    const previous_discarded_binding_rhs_expr = self.discarded_binding_rhs_expr;
     const previous_instantiation_source_expr = self.instantiation_source_expr;
     const previous_checking_executable_root = self.checking_executable_root;
     const previous_delayed_dependency_depth = self.delayed_dependency_depth;
     const previous_instantiation_is_immediate_callee = self.instantiation_is_immediate_callee;
     defer {
         self.active_scheme_root = previous_active_scheme_root;
-        self.discarded_binding_rhs_expr = previous_discarded_binding_rhs_expr;
         self.instantiation_source_expr = previous_instantiation_source_expr;
         self.checking_executable_root = previous_checking_executable_root;
         self.delayed_dependency_depth = previous_delayed_dependency_depth;
@@ -26691,7 +26677,6 @@ fn replayPredeclaredSchemeUse(
     }
 
     self.active_scheme_root = pending.owner_root.get();
-    self.discarded_binding_rhs_expr = pending.discarded_binding_rhs_expr.get();
     self.instantiation_source_expr = pending.source_expr;
     self.checking_executable_root = pending.checking_executable_root;
     self.delayed_dependency_depth = pending.delayed_dependency_depth;
@@ -34609,7 +34594,6 @@ const ExprCheckFrame = struct {
     binding_pattern: ?CIR.Pattern.Idx,
     previous_instantiation_source: ?CIR.Expr.Idx,
     previous_instantiation_is_immediate_callee: bool,
-    previous_discarded_binding_rhs_expr: ?CIR.Expr.Idx,
     previous_active_scheme_root: ?Var,
     suppress_group_member_generalize: bool,
     should_generalize: bool,
@@ -34638,7 +34622,6 @@ const ExprCheckFrame = struct {
             env.var_pool.popRank();
         }
         checker.active_scheme_root = self.previous_active_scheme_root;
-        checker.discarded_binding_rhs_expr = self.previous_discarded_binding_rhs_expr;
         checker.instantiation_is_immediate_callee = self.previous_instantiation_is_immediate_callee;
         checker.instantiation_source_expr = self.previous_instantiation_source;
         checker.checking_binding_rhs_pattern = null;
@@ -34857,13 +34840,12 @@ fn beginExprCheckFrame(
     const expr_var_raw = ModuleEnv.varFrom(expr_idx);
     const previous_instantiation_source = self.instantiation_source_expr;
     const previous_instantiation_is_immediate_callee = self.instantiation_is_immediate_callee;
-    const previous_discarded_binding_rhs_expr = self.discarded_binding_rhs_expr;
     const previous_active_scheme_root = self.active_scheme_root;
 
     // Each field is written in place, and the expected type is copied
     // straight from `expected`: a struct literal assigned to `frame.*` would
     // copy the expected type through a temporary.
-    comptime std.debug.assert(std.meta.fieldNames(ExprCheckFrame).len == 24);
+    comptime std.debug.assert(std.meta.fieldNames(ExprCheckFrame).len == 23);
     frame.expr_idx = expr_idx;
     frame.expr = expr;
     frame.expr_region = expr_region;
@@ -34878,7 +34860,6 @@ fn beginExprCheckFrame(
     frame.binding_pattern = null;
     frame.previous_instantiation_source = previous_instantiation_source;
     frame.previous_instantiation_is_immediate_callee = previous_instantiation_is_immediate_callee;
-    frame.previous_discarded_binding_rhs_expr = previous_discarded_binding_rhs_expr;
     frame.previous_active_scheme_root = previous_active_scheme_root;
     frame.suppress_group_member_generalize = false;
     frame.should_generalize = false;
@@ -34920,11 +34901,6 @@ fn beginExprCheckFrame(
     self.checking_constant_rhs = false;
     if (frame.is_binding_rhs) {
         frame.binding_pattern = binding_rhs_pattern;
-        if (binding_rhs_pattern) |pattern_idx| {
-            if (self.cir.store.nodes.fieldItem(.tag, ModuleEnv.nodeIdxFrom(pattern_idx)) == .pattern_underscore) {
-                self.discarded_binding_rhs_expr = expr_idx;
-            }
-        }
     }
 
     // A recursive group member's top-level RHS lives in the group's shared
@@ -58125,13 +58101,11 @@ fn registerLinkedCopies(self: *Self, use_idx: u32, new_copies: []const LinkedCop
     self.scratch_use_owned = self.link_scratch_owned;
     const outer_active_scheme_root = self.active_scheme_root;
     const outer_instantiation_source_expr = self.instantiation_source_expr;
-    const outer_discarded_binding_rhs_expr = self.discarded_binding_rhs_expr;
     const outer_checking_executable_root = self.checking_executable_root;
     const outer_delayed_dependency_depth = self.delayed_dependency_depth;
     const outer_instantiation_is_immediate_callee = self.instantiation_is_immediate_callee;
     self.active_scheme_root = link.active_scheme_root.get();
     self.instantiation_source_expr = link.instantiation_source_expr.get();
-    self.discarded_binding_rhs_expr = link.discarded_binding_rhs_expr.get();
     self.checking_executable_root = link.checking_executable_root;
     self.delayed_dependency_depth = link.delayed_dependency_depth;
     self.instantiation_is_immediate_callee = link.instantiation_is_immediate_callee;
@@ -58142,7 +58116,6 @@ fn registerLinkedCopies(self: *Self, use_idx: u32, new_copies: []const LinkedCop
         self.scratch_use_owned = outer_owned;
         self.active_scheme_root = outer_active_scheme_root;
         self.instantiation_source_expr = outer_instantiation_source_expr;
-        self.discarded_binding_rhs_expr = outer_discarded_binding_rhs_expr;
         self.checking_executable_root = outer_checking_executable_root;
         self.delayed_dependency_depth = outer_delayed_dependency_depth;
         self.instantiation_is_immediate_callee = outer_instantiation_is_immediate_callee;
@@ -60475,14 +60448,11 @@ inline fn processDeferredDispatchEntryRelations(
     // (`enterDeferredEntryConstraint`), which is not a callee being checked.
     const instantiation_source_before = self.instantiation_source_expr;
     const instantiation_is_immediate_callee_before = self.instantiation_is_immediate_callee;
-    const discarded_binding_rhs_before = self.discarded_binding_rhs_expr;
     self.instantiation_source_expr = null;
     self.instantiation_is_immediate_callee = false;
-    self.discarded_binding_rhs_expr = null;
     defer {
         self.instantiation_is_immediate_callee = instantiation_is_immediate_callee_before;
         self.instantiation_source_expr = instantiation_source_before;
-        self.discarded_binding_rhs_expr = discarded_binding_rhs_before;
     }
     const retained_top = self.scratch_deferred_static_dispatch_constraints.top();
     const scheme_owned_codecs_top = self.scratch_scheme_owned_codec_fns.items.len;
