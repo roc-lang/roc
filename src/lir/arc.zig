@@ -845,7 +845,7 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
     step_started = timingNow(timing);
     defer _ = timingLap(timing, step_started, .certify);
 
-    if (builtin.mode == .debug or @import("base").dev_diagnostics.isSet(.verify_arc)) {
+    if (certifiesOutput()) {
         const all_sigs = try store.allocator.alloc(arc_sig.RcSig, store.procSpecCount());
         defer store.allocator.free(all_sigs);
         for (all_sigs, 0..) |*sig, proc_index| {
@@ -2614,6 +2614,19 @@ const ArcPlans = struct {
     positions: std.ArrayList(u32) = .empty,
 };
 
+/// Whether ARC checks its own output with the borrow certifier.
+inline fn certifiesOutput() bool {
+    return builtin.mode == .debug or @import("base").dev_diagnostics.isSet(.verify_arc);
+}
+
+/// Whether anything reads the residual shells ARC records on a copy. Only
+/// checks do: the borrow certifier and the interpreter's debug walk of a
+/// value. No backend reads them, so a compiler that runs neither check records
+/// none.
+inline fn residualShellsAreRead() bool {
+    return builtin.is_test or certifiesOutput();
+}
+
 const Inserter = struct {
     store: *LirStore,
     layouts: *const layout_mod.Store,
@@ -3617,6 +3630,57 @@ const Inserter = struct {
         }
     }
 
+    /// Record on `step` which stored units a struct or tag union copy's bytes
+    /// no longer hold, because the path gave them away before the copy.
+    fn planResidualShell(self: *Inserter, step: *ArcPlanStep, owned: *const OwnedSet, assign: @FieldType(LIR.CFStmt, "assign_ref")) ResourceError!void {
+        const any_views = self.dismantles.views.count() != 0;
+        // A representation alias carries its source's bytes, so
+        // an alias of it records the shell of that source.
+        const shell_source = if (assign.op.kind == .local) self.solution.representationSourceOf(assign.op.source) else assign.op.source;
+        if (any_views and assign.op.kind == .field and self.viewForEmission(assign.target) != null and self.isBindingBorrowed(assign.target)) {
+            // A view copies its container's representation,
+            // including slots already given away on this path.
+            step.residual_shell_absent_mask = try self.viewShellAbsentMask(owned, assign.target);
+            step.residual_shell_view = .some(assign.target);
+        } else if (any_views and assign.op.kind == .local and self.viewForEmission(shell_source) != null and self.isBindingBorrowed(shell_source) and
+            self.store.getLocal(shell_source).layout_idx == self.store.getLocal(assign.target).layout_idx)
+        {
+            step.residual_shell_absent_mask = try self.viewShellAbsentMask(owned, shell_source);
+            step.residual_shell_view = .some(shell_source);
+        } else if (assign.op.kind == .local and
+            self.store.getLocal(shell_source).layout_idx == self.store.getLocal(assign.target).layout_idx and
+            self.layouts.getLayout(self.store.getLocal(shell_source).layout_idx).tag == .struct_ and
+            self.localContainsRefcounted(shell_source))
+        {
+            const source_unit = self.unitOf(shell_source);
+            if (self.dismantleFor(source_unit)) |container| {
+                if (owned.contains(source_unit)) {
+                    step.residual_shell_absent_mask = container.full_mask & ~owned.residualMask(source_unit);
+                } else {
+                    // A dismantlable unit that is no longer in
+                    // the path state leaves only its inline
+                    // representation. Every committed RC field
+                    // is absent from that shell.
+                    step.residual_shell_absent_mask = container.full_mask;
+                }
+            } else if (!owned.contains(source_unit) and !self.isBindingBorrowed(source_unit)) {
+                // Complete-root transfer or whole release leaves
+                // a representation-only struct even when no
+                // partial-field container domain was needed.
+                step.residual_shell_all_rc_fields_absent = true;
+            } else if (self.isBindingBorrowed(shell_source)) {
+                // A borrowed struct lives only as long as the
+                // ownership place it borrows from. Once that
+                // place's unit has left the path state, the
+                // borrow keeps only its inline representation.
+                const place_unit = self.unitOf(self.ownershipPlaceLeader(shell_source));
+                if (!owned.contains(place_unit) and !self.isBindingBorrowed(place_unit)) {
+                    step.residual_shell_all_rc_fields_absent = true;
+                }
+            }
+        }
+    }
+
     fn processSolveSegment(self: *Inserter, tasks: *std.ArrayList(SolveTask), segment: *SolveSegment) ResourceError!void {
         if (!self.beginArcPlanUpdate(segment)) return;
         if (segment.branch) try self.releaseUnreadAtBranchEntry(segment) else try self.releaseDeadFieldsAtEntry(segment);
@@ -3637,52 +3701,7 @@ const Inserter = struct {
             switch (stmt) {
                 .assign_ref => |assign| {
                     const step = try self.nextArcPlanStep(segment.plan_index, segment.cursor);
-                    const any_views = self.dismantles.views.count() != 0;
-                    // A representation alias carries its source's bytes, so
-                    // an alias of it records the shell of that source.
-                    const shell_source = if (assign.op.kind == .local) self.solution.representationSourceOf(assign.op.source) else assign.op.source;
-                    if (any_views and assign.op.kind == .field and self.viewForEmission(assign.target) != null and self.isBindingBorrowed(assign.target)) {
-                        // A view copies its container's representation,
-                        // including slots already given away on this path.
-                        step.residual_shell_absent_mask = try self.viewShellAbsentMask(&segment.owned, assign.target);
-                        step.residual_shell_view = .some(assign.target);
-                    } else if (any_views and assign.op.kind == .local and self.viewForEmission(shell_source) != null and self.isBindingBorrowed(shell_source) and
-                        self.store.getLocal(shell_source).layout_idx == self.store.getLocal(assign.target).layout_idx)
-                    {
-                        step.residual_shell_absent_mask = try self.viewShellAbsentMask(&segment.owned, shell_source);
-                        step.residual_shell_view = .some(shell_source);
-                    } else if (assign.op.kind == .local and
-                        self.store.getLocal(shell_source).layout_idx == self.store.getLocal(assign.target).layout_idx and
-                        self.layouts.getLayout(self.store.getLocal(shell_source).layout_idx).tag == .struct_ and
-                        self.localContainsRefcounted(shell_source))
-                    {
-                        const source_unit = self.unitOf(shell_source);
-                        if (self.dismantleFor(source_unit)) |container| {
-                            if (segment.owned.contains(source_unit)) {
-                                step.residual_shell_absent_mask = container.full_mask & ~segment.owned.residualMask(source_unit);
-                            } else {
-                                // A dismantlable unit that is no longer in
-                                // the path state leaves only its inline
-                                // representation. Every committed RC field
-                                // is absent from that shell.
-                                step.residual_shell_absent_mask = container.full_mask;
-                            }
-                        } else if (!segment.owned.contains(source_unit) and !self.isBindingBorrowed(source_unit)) {
-                            // Complete-root transfer or whole release leaves
-                            // a representation-only struct even when no
-                            // partial-field container domain was needed.
-                            step.residual_shell_all_rc_fields_absent = true;
-                        } else if (self.isBindingBorrowed(shell_source)) {
-                            // A borrowed struct lives only as long as the
-                            // ownership place it borrows from. Once that
-                            // place's unit has left the path state, the
-                            // borrow keeps only its inline representation.
-                            const place_unit = self.unitOf(self.ownershipPlaceLeader(shell_source));
-                            if (!segment.owned.contains(place_unit) and !self.isBindingBorrowed(place_unit)) {
-                                step.residual_shell_all_rc_fields_absent = true;
-                            }
-                        }
-                    }
+                    if (residualShellsAreRead()) try self.planResidualShell(step, &segment.owned, assign);
                     var transfer = AliasBindTransfer{ .retain_target = true, .release_old_target = false };
                     const complete_take_root = self.dismantles.completeTakeRoot(segment.cursor);
                     var complete_moved_root = false;
@@ -8826,7 +8845,7 @@ const Inserter = struct {
                 tail = try self.releaseResidualSlots(local, temp, field.layout, first, container, residual_mask, cause, tail);
                 var absent = std.ArrayList(u32).empty;
                 defer absent.deinit(self.emission_allocator);
-                try self.appendAbsentSlots(container, residual_mask, field.layout, first, first, &absent);
+                if (residualShellsAreRead()) try self.appendAbsentSlots(container, residual_mask, field.layout, first, first, &absent);
                 tail = try self.store.addCFStmt(.{ .assign_ref = .{
                     .target = temp,
                     .op = read_op,
