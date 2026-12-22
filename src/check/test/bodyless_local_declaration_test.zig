@@ -2,7 +2,6 @@
 //! annotation-only declaration names no value, and a derived method of a type
 //! declared there names a dispatch.
 
-const std = @import("std");
 const TestEnv = @import("./TestEnv.zig");
 
 const unused = "Declaration Has No Value";

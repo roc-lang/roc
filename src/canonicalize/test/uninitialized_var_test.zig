@@ -69,7 +69,7 @@ test "write occurrences retain each destructured target and exclude fresh binder
 
 /// Canonicalize `source` as an expression and expect a `read_uninitialized_var`
 /// diagnostic at each entry of `reads`, in order, and nothing else.
-fn expectUninitializedReads(source: []const u8, reads: []const []const u8) !void {
+fn expectUninitializedReads(source: []const u8, reads: []const []const u8) (std.mem.Allocator.Error || error{ TestUnexpectedResult, TestExpectedEqual })!void {
     var test_env = try TestEnv.init(source);
     defer test_env.deinit();
     _ = try test_env.canonicalizeExpr() orelse return error.TestUnexpectedResult;
@@ -137,4 +137,14 @@ test "a closure captures only the vars assigned before it was created" {
     const captures = store.sliceCaptures(closure.captures);
     try testing.expectEqual(@as(usize, 1), captures.len);
     try testing.expectEqualStrings("$y", test_env.getIdent(store.getCapture(captures[0]).name));
+}
+
+test "a function assigned to the uninitialized var it refers to reads that var" {
+    try expectUninitializedReads(
+        \\{
+        \\    var $fact
+        \\    $fact = |n| if n == 0 1 else n * $fact(n - 1)
+        \\    $fact(5)
+        \\}
+    , &.{"$fact(n - 1)"});
 }

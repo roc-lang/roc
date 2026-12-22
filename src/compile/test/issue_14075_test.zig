@@ -31,7 +31,7 @@ test "issue 14075: a closure capturing a local annotation-only declaration lower
     });
 }
 
-fn expectLowers(app: []const u8, expected_report_title: ?[]const u8) !void {
+fn expectLowers(app: []const u8, expected_report_title: ?[]const u8) harness.LowerToLirHarnessError!void {
     for ([_]harness.LirLoweringOptions{
         .{ .specialization_strategy = .boxy },
         .{ .specialization_strategy = .lss },
@@ -117,4 +117,26 @@ test "a closure capturing an uninitialized var lowers" {
         \\    Ok({})
         \\}
     , "Reading Uninitialized Var");
+}
+
+test "a function assigned to the uninitialized var it refers to lowers" {
+    try expectLowers(
+        \\main! = |_args| {
+        \\    var $fact
+        \\    $fact = |n| if n == 0.U64 1.U64 else n * $fact(n - 1)
+        \\    _ = $fact(5)
+        \\    Ok({})
+        \\}
+    , "Reading Uninitialized Var");
+}
+
+test "a function-typed var declared without a value lowers in a body with no other function value" {
+    try expectLowers(
+        \\main! = |_args| {
+        \\    var $f
+        \\    $f = |n| n + 1.U64
+        \\    _ = $f(5)
+        \\    Ok({})
+        \\}
+    , null);
 }

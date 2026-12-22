@@ -27421,8 +27421,9 @@ against the program's expressions.
 ### First-Order Functions
 
 Most functions of a program never touch a function value: no function type
-occurs in their arguments, capture slots or result, or in the type of any
-expression of their bodies, and no `fn_ref` anywhere names them. Solving
+occurs in their arguments, capture slots or result, in the type of any
+expression of their bodies, or in that of any `var` their bodies declare
+without a value, and no `fn_ref` anywhere names them. Solving
 such a function's body cannot change any type. Every type it relates is
 callable-free, and a callable-free type whose tag rows no row join can
 change is one shared clone wherever it occurs (Row Joins), so each relation
