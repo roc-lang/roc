@@ -318,9 +318,33 @@ Model :: {}.{
 			if (allocations > 8 * work + 32 or bytes > 2048 + 1024 * work + 192 * reserved) OverBudget else Correct
 		}
 
+	OwnershipJudge : U64, U64, U64, U64, Bool, Bool, Bool, U64, U64 -> Ownership
+
+	strict_ownership : OwnershipJudge
+	strict_ownership = |expected, after, copies, limit, _, _, _, _, _| ownership(expected, after, copies, limit)
+
+	relaxed_ownership : OwnershipJudge
+	relaxed_ownership = |expected, after, _, limit, shared, present, removing, before, arg_cost|
+		if shared and (!present or removing) {
+			min_expected = if (removing) before - arg_cost else before
+			if (after < min_expected) OverReleased else if (after > min_expected + 2) Leaked else Exact
+		} else {
+			ownership(expected, after, 0, limit)
+		}
+
 	run! : Input, (U8 -> item), (U8 -> item), (item -> U8), (item -> U8), (U8 -> U8), (Str, (() -> Set(item)) => Cost(item)), (() => U64), (Str => {}) => {}
 		where [item.is_eq : item, item -> Bool, item.to_hash : item, Hasher -> Hasher]
-	run! = |input, make, fresh, raw, token, canonical, measure!, live!, mark!| {
+	run! = |input, make, fresh, raw, token, canonical, measure!, live!, mark!|
+		run_checked!(|bad, msg| if (bad) crash msg else {}, strict_ownership, input, make, fresh, raw, token, canonical, measure!, live!, mark!)
+
+	run_relaxed! : Input, (U8 -> item), (U8 -> item), (item -> U8), (item -> U8), (U8 -> U8), (Str, (() -> Set(item)) => Cost(item)), (() => U64), (Str => {}) => {}
+		where [item.is_eq : item, item -> Bool, item.to_hash : item, Hasher -> Hasher]
+	run_relaxed! = |input, make, fresh, raw, token, canonical, measure!, live!, mark!|
+		run_checked!(|_, _| {}, relaxed_ownership, input, make, fresh, raw, token, canonical, measure!, live!, mark!)
+
+	run_checked! : (Bool, Str -> {}), OwnershipJudge, Input, (U8 -> item), (U8 -> item), (item -> U8), (item -> U8), (U8 -> U8), (Str, (() -> Set(item)) => Cost(item)), (() => U64), (Str => {}) => {}
+		where [item.is_eq : item, item -> Bool, item.to_hash : item, Hasher -> Hasher]
+	run_checked! = |require_budget, judge_ownership, input, make, fresh, raw, token, canonical, measure!, live!, mark!| {
 		initial = Set.with_capacity(input.capacity)
 		if initial.capacity() < input.capacity or !initial.is_empty() {
 			crash "Set.with_capacity violated request"
@@ -328,9 +352,7 @@ Model :: {}.{
 		values = input.initial.map(make)
 		first = measure!("initialize", || values.fold(initial, Set.insert))
 		n = values.len()
-		if resource(n, input.capacity, first.allocs, first.bytes, Bool.False) != Correct {
-			crash "initial Set exceeded its allocation or byte budget"
-		}
+		require_budget(resource(n, input.capacity, first.allocs, first.bytes, Bool.False) != Correct, "initial Set exceeded its allocation or byte budget")
 		start = if (input.shared) first.value else Set.empty()
 		start_capacity = start.capacity()
 		var $set = first.value
@@ -359,9 +381,7 @@ Model :: {}.{
 				Remove(k) => !contains(before_model, k)
 				_ => Bool.False
 			}
-			if resource(work, before_capacity, observed.allocs, observed.bytes, no_change) != Correct {
-				crash "Set.${label(op)}: ${observed.allocs.to_str()} allocations, ${observed.bytes.to_str()} bytes for ${work.to_str()} work items"
-			}
+			require_budget(resource(work, before_capacity, observed.allocs, observed.bytes, no_change) != Correct, "Set.${label(op)}: ${observed.allocs.to_str()} allocations, ${observed.bytes.to_str()} bytes for ${work.to_str()} work items")
 			$set = observed.value
 			$model = reference(before_model, op)
 			cap = check_capacity(op, input.shared, before_capacity, $set.capacity(), $model.len())
@@ -370,9 +390,7 @@ Model :: {}.{
 			}
 			match op {
 				Clear => {
-					if observed.allocs > 0 or observed.bytes > 0 {
-						crash "Set.clear allocated: ${observed.allocs.to_str()} allocations, ${observed.bytes.to_str()} bytes"
-					}
+					require_budget(observed.allocs > 0 or observed.bytes > 0, "Set.clear allocated: ${observed.allocs.to_str()} allocations, ${observed.bytes.to_str()} bytes")
 					confused = if (input.shared) before_capacity else 0
 					if before_capacity > 0 and check_capacity(op, input.shared, before_capacity, confused, 0) != LostCapacity {
 						crash "a clear that confused shared and unique sets went undetected"
@@ -382,7 +400,7 @@ Model :: {}.{
 			}
 			verify!($set, $model, make, token, canonical, input.stop, mark!)
 			mark!(label(op))
-			replay!(before_model, op, make, fresh, raw, token, canonical, input.stop, measure!, live!, mark!)
+			replay!(judge_ownership, before_model, op, make, fresh, raw, token, canonical, input.stop, measure!, live!, mark!)
 			if input.shared {
 				verify!(previous, before_model, make, token, canonical, input.stop, mark!)
 				if previous.capacity() != before_capacity {
@@ -494,13 +512,13 @@ Model :: {}.{
 	## Replay one operation on independently built storage, once on a unique
 	## set and once on a set whose previous version stays alive. Each replay
 	## drops its result and must return the live count to its baseline.
-	replay! : List(U8), Op, (U8 -> item), (U8 -> item), (item -> U8), (item -> U8), (U8 -> U8), U64, (Str, (() -> Set(item)) => Cost(item)), (() => U64), (Str => {}) => {}
+	replay! : OwnershipJudge, List(U8), Op, (U8 -> item), (U8 -> item), (item -> U8), (item -> U8), (U8 -> U8), U64, (Str, (() -> Set(item)) => Cost(item)), (() => U64), (Str => {}) => {}
 		where [item.is_eq : item, item -> Bool, item.to_hash : item, Hasher -> Hasher]
-	replay! = |model, op, make, fresh, raw, token, canonical, stop, measure!, live!, mark!| {
+	replay! = |judge_ownership, model, op, make, fresh, raw, token, canonical, stop, measure!, live!, mark!| {
 		for shared in [Bool.False, Bool.True] {
 			base = live!()
 			match op {
-				Insert(k) | Remove(k) => replay_point!(model, op, k, shared, make, fresh, token, canonical, stop, measure!, live!, mark!)
+				Insert(k) | Remove(k) => replay_point!(judge_ownership, model, op, k, shared, make, fresh, token, canonical, stop, measure!, live!, mark!)
 				_ => replay_bulk!(model, op, shared, make, fresh, raw, token, canonical, stop, measure!, mark!)
 			}
 			left = live!()
@@ -515,9 +533,9 @@ Model :: {}.{
 	## borrowed argument is released at once, a removed member is released
 	## by a unique set, and a unique set with room allocates nothing. A set
 	## whose previous version is alive copies its storage at most once.
-	replay_point! : List(U8), Op, U8, Bool, (U8 -> item), (U8 -> item), (item -> U8), (U8 -> U8), U64, (Str, (() -> Set(item)) => Cost(item)), (() => U64), (Str => {}) => {}
+	replay_point! : OwnershipJudge, List(U8), Op, U8, Bool, (U8 -> item), (U8 -> item), (item -> U8), (U8 -> U8), U64, (Str, (() -> Set(item)) => Cost(item)), (() => U64), (Str => {}) => {}
 		where [item.is_eq : item, item -> Bool, item.to_hash : item, Hasher -> Hasher]
-	replay_point! = |model, op, k, shared, make, fresh, token, canonical, stop, measure!, live!, mark!| {
+	replay_point! = |judge_ownership, model, op, k, shared, make, fresh, token, canonical, stop, measure!, live!, mark!| {
 		present = contains(model, k)
 		removing = match op {
 			Remove(_) => Bool.True
@@ -552,7 +570,7 @@ Model :: {}.{
 			} else {
 				{ expected: before, limit: 0 }
 			}
-		verdict = ownership(expected, after, copies, limit)
+		verdict = judge_ownership(expected, after, copies, limit, shared, present, removing, before, arg_cost)
 		if verdict != Exact {
 			crash "Set.${label(op)} ownership (shared: ${Str.inspect(shared)}, present: ${Str.inspect(present)}): ${Str.inspect(verdict)}, ${after.to_str()} live against ${expected.to_str()}, ${copies.to_str()} allocations"
 		}
