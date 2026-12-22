@@ -114,7 +114,7 @@ fn expectSinkUseHighlights(
     main_source_text: []const u8,
     title: []const u8,
     call: TestEnv.SourceSpan,
-) !void {
+) TestEnv.TestEnvError!void {
     var lib = try TestEnv.init("Lib", sinkLib(format_methods));
     defer lib.deinit();
     try lib.assertNoErrors();
