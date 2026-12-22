@@ -1,7 +1,10 @@
+//! Rejected method requirements retire the code that needs the method.
+//!
 //! A where clause can only require methods, so a requirement whose type is not
 //! a function is rejected where it is written. The annotation stating it then
 //! declares no type, so nothing in the annotated body is checked against the
-//! requirement or lowered through it.
+//! requirement or lowered through it. A literal pattern compares through its
+//! type's `is_eq`, so an `is_eq` of the wrong type rejects the pattern.
 const std = @import("std");
 const roc_target = @import("roc_target");
 const compile_build = @import("../compile_build.zig");
@@ -101,4 +104,55 @@ test "a use of a method whose where requirement is not a function adds no second
         \\}
         \\
     , &.{"Where Requirement Not A Function"});
+}
+
+test "a where requirement for is_eq with too few arguments rejects a literal pattern" {
+    try expectReports(
+        \\Repro := {}.{
+        \\    rank : a -> U64 where [a.from_quote : Str -> Try(a, [BadQuotedBytes(Str)]), a.is_eq : a -> Bool]
+        \\    rank = |value| match value {
+        \\        "low" => 1
+        \\        _ => 2
+        \\    }
+        \\}
+        \\
+    , &.{"Type Mismatch"});
+}
+
+test "a nominal type whose is_eq returns a non-Bool rejects a numeral pattern" {
+    try expectReports(
+        \\Repro := { t : I64 }.{
+        \\    from_numeral : Numeral -> Try(Repro, [InvalidNumeral(Str)])
+        \\    from_numeral = |_| Ok({ t: 1 })
+        \\
+        \\    is_eq : Repro, Repro -> Str
+        \\    is_eq = |_, _| "no"
+        \\
+        \\    rank : Repro -> U64
+        \\    rank = |value| match value {
+        \\        3 => 1
+        \\        _ => 2
+        \\    }
+        \\}
+        \\
+    , &.{"Type Mismatch"});
+}
+
+test "a nominal type whose is_eq takes another type rejects a string pattern" {
+    try expectReports(
+        \\Repro := { t : Str }.{
+        \\    from_quote : Str -> Try(Repro, [BadQuotedBytes(Str)])
+        \\    from_quote = |t| Ok({ t })
+        \\
+        \\    is_eq : Repro, Str -> Bool
+        \\    is_eq = |_, _| True
+        \\
+        \\    rank : Repro -> U64
+        \\    rank = |value| match value {
+        \\        "low" => 1
+        \\        _ => 2
+        \\    }
+        \\}
+        \\
+    , &.{"Type Mismatch"});
 }
