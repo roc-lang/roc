@@ -10787,14 +10787,14 @@ fn blockHasUninitializedVar(self: *Self, stmts: Statement.Span) bool {
 const DefiniteInitAnalyzer = struct {
     can: *Self,
     allocator: Allocator,
+    /// How many `closure` jobs are in progress. Within one, every component
+    /// answers that control continues, so unreachable code is visited too, and
+    /// no reassignment initializes a variable.
+    open_closures: u32 = 0,
 
     const VarState = struct {
         pattern: Pattern.Idx,
         initialized: bool,
-        /// The analysis is inside a closure that captured the variable before
-        /// it was initialized. The closure holds the value the variable had
-        /// when the closure was created, so nothing initializes it there.
-        captured: bool = false,
     };
 
     const InitState = struct {
@@ -10830,7 +10830,6 @@ const DefiniteInitAnalyzer = struct {
 
         fn markInitialized(self: *@This(), pattern: Pattern.Idx) void {
             if (self.indexOf(pattern)) |idx| {
-                if (self.vars.items[idx].captured) return;
                 self.vars.items[idx].initialized = true;
             }
         }
@@ -10924,12 +10923,10 @@ const DefiniteInitAnalyzer = struct {
             index: usize = 0,
             stage: enum { next, cond, body, else_ } = .next,
         },
-        /// A closure that captures an uninitialized variable: every lookup of
-        /// it in the body reads the value it had when the closure was created.
-        closure: struct {
-            closure: Expr.Idx,
-            body_state: ?*InitState = null,
-        },
+        /// A closure that captures an uninitialized variable. Creating the
+        /// closure reads the variable, whichever lookups its body reaches, so
+        /// every lookup of it anywhere in the body is reported.
+        closure: struct { closure: Expr.Idx, entered: bool = false },
         match: struct {
             match: Expr.Match,
             normal: std.ArrayList(InitState) = .empty,
@@ -10962,7 +10959,7 @@ const DefiniteInitAnalyzer = struct {
                 .done => |continues| {
                     var finished = frames.pop().?;
                     self.releaseFrame(&finished);
-                    const answer = switch (finished.post) {
+                    const answer = if (self.open_closures != 0) true else switch (finished.post) {
                         .none => continues,
                         .force_false => false,
                         .reassign => |pattern| blk: {
@@ -10980,7 +10977,7 @@ const DefiniteInitAnalyzer = struct {
 
     fn releaseFrame(self: *@This(), frame: *Frame) void {
         switch (frame.job) {
-            inline .loop, .closure => |*job| if (job.body_state) |box| self.destroyState(box),
+            .loop => |*loop| if (loop.body_state) |box| self.destroyState(box),
             .short_circuit => |*sc| {
                 if (sc.skipped) |box| self.destroyState(box);
                 if (sc.rhs_state) |box| self.destroyState(box);
@@ -10989,7 +10986,7 @@ const DefiniteInitAnalyzer = struct {
                 if (if_.branch_state) |box| self.destroyState(box);
                 self.deinitStates(&if_.normal);
             },
-            .expr, .stmt, .forward, .seq, .record, .block => {},
+            .expr, .stmt, .forward, .seq, .record, .block, .closure => {},
         }
         frame.job = .forward;
     }
@@ -11085,15 +11082,13 @@ const DefiniteInitAnalyzer = struct {
                 return .{ .done = true };
             },
             .closure => |*closure| {
-                const body_state = closure.body_state orelse {
-                    const body_state = try self.cloneState(state);
-                    closure.body_state = body_state;
-                    for (body_state.vars.items) |*entry| entry.captured = !entry.initialized;
+                if (!closure.entered) {
+                    closure.entered = true;
+                    self.open_closures += 1;
                     const lambda = self.can.env.store.exprView(closure.closure).e_closure.decode().lambda_idx;
-                    return exprStep(body_state, self.can.env.store.exprView(lambda).e_lambda.get(.body));
-                };
-                self.destroyState(body_state);
-                closure.body_state = null;
+                    return exprStep(state, self.can.env.store.exprView(lambda).e_lambda.get(.body));
+                }
+                self.open_closures -= 1;
                 self.dropUninitializedCaptures(state, closure.closure);
                 return .{ .done = true };
             },

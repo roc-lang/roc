@@ -140,3 +140,22 @@ test "a function-typed var declared without a value lowers in a body with no oth
         \\}
     , null);
 }
+
+test "a closure reading a captured uninitialized var only in unreachable code lowers" {
+    try expectLowers(
+        \\main! = |_args| {
+        \\    var $x : Str
+        \\    f = |b| {
+        \\        g = |y, z| Str.concat(y, z("q"))
+        \\        g({ return b }, |q| Str.concat(q, $x))
+        \\    }
+        \\    var $y : Bool
+        \\    h = |b| { return b } and $y
+        \\    $x = "abc"
+        \\    $y = Bool.False
+        \\    _ = f("one")
+        \\    _ = h(Bool.True)
+        \\    Ok({})
+        \\}
+    , "Reading Uninitialized Var");
+}

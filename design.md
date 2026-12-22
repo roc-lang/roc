@@ -4619,9 +4619,10 @@ Lowering reads a binder's reassignability directly from its CIR pattern tag.
 Canonicalization reports a read of a `var` that some path to it has not
 assigned, and replaces that read with a runtime error
 (`DefiniteInitAnalyzer`). A closure reads the variables it captures when it is
-created, so creating one that captures an unassigned `var` is such a read: each
-lookup of the `var` in the closure's body is reported and replaced, and the
-`var` leaves the closure's capture list.
+created, so creating one that captures an unassigned `var` is such a read,
+whichever lookups its body reaches: every lookup of the `var` in the closure's
+body, unreachable ones included, is reported and replaced, and the `var` leaves
+the capture list of the closure and of every closure nested in it.
 
 Canonicalization also outputs two exact module-global value-definition lists.
 The selected-name list contains one definition for each source-visible value
