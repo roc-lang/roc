@@ -676,6 +676,7 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
         }
         try solution.adoptHeldBindings(store.allocator, held.items);
     }
+    solution.viewBorrowedCaptures(store);
     step_started = timingLap(timing, step_started, .signatures);
     const base_proc_count = store.procSpecCount();
     const sources = try store.allocator.alloc(SourceCache, base_proc_count);
@@ -10623,7 +10624,10 @@ test "ARC takes an erased frame's captures only for what consumes them or the al
         };
         const expected: LIR.LowLevel = if (use == .read) .erased_capture_load_borrowed else .erased_capture_take;
         try testing.expectEqual(expected, emitted.?);
-        for ([_]LIR.LocalId{ capture, owner, record, field }) |local| try testing.expectEqual(@as(usize, 0), f.countRc(local, .incref));
+        for ([_]LIR.LocalId{ capture, owner, record, field }) |local| {
+            if (f.countRc(local, .incref) != 0) std.debug.print("DEBUG {s}: local {d} of {any}\n", .{ @tagName(use), @backingInt(local), .{ capture, owner, record, field } });
+            try testing.expectEqual(@as(usize, 0), f.countRc(local, .incref));
+        }
     }
 }
 
@@ -23053,6 +23057,66 @@ test "ARC erased argument products take fields and preserve prefix and scalar re
             std.debug.print("erased argument product certification failed: {any}\n", .{diag});
             return err;
         };
+    }
+}
+
+test "ARC views a dynamic capture record and the values it only reads in place" {
+    for ([_]bool{ false, true }) |consume| {
+        var d = try DynFixture.init();
+        defer d.deinit();
+        const capture = try d.f.local(.opaque_ptr);
+        const owner = try d.f.local(try d.f.layouts.insertErasedCallable());
+        const table = try d.desc();
+        const record_desc = try d.desc();
+        const word_desc = try d.desc();
+        const field_desc = try d.desc();
+        const record = try d.value(record_desc, .frame);
+        const read = try d.value(field_desc, .frame);
+        const taken = try d.value(field_desc, .frame);
+        const result = try d.value(field_desc, .result);
+        const len = try d.f.local(.u64);
+        d.f.store.getLocalPtr(record).product = try d.f.store.addStmtRow(LIR.ProductShape, .{
+            .layouts = try d.f.store.addU32Span(&.{ @backingInt(layout_mod.Idx.opaque_ptr), @backingInt(d.dynamic), @backingInt(d.dynamic) }),
+            .slots = try d.f.store.addU32Span(&.{ 0, 0, 1, 2 }),
+            .descriptors = try d.f.span(&.{ word_desc, field_desc, field_desc }),
+        });
+
+        var body = try d.f.ret(if (consume) result else len);
+        if (consume) {
+            body = try d.f.assignLowLevel(result, &.{taken}, LIR.LowLevel.RcEffect.runtimeUniqueness(1), body);
+            body = try d.f.assignRefField(taken, record, 2, body);
+        }
+        body = try d.f.assignLowLevel(len, &.{read}, .{}, body);
+        body = try d.f.assignRefField(read, record, 1, body);
+        const load: LIR.LowLevel = .erased_capture_load;
+        body = try d.f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = record,
+            .op = load,
+            .rc_effect = try d.f.store.addRcEffect(load.rcEffect()),
+            .args = try d.f.span(&.{ capture, owner }),
+            .next = body,
+        } }, .test_fixture);
+        for ([_]LIR.LocalId{ record_desc, word_desc, field_desc }, 0..) |desc, index| {
+            body = try d.op(desc, .{ .table_entry = .{ .table = table, .index = @intCast(index) } }, body);
+        }
+        const plan = try d.f.store.internErasedCallArgsPlan(&d.f.layouts, &.{.opaque_ptr});
+        const proc = try d.proc(&.{ table, capture, owner }, body, if (consume) d.dynamic else .u64, if (consume) result else null);
+        const spec = d.f.store.getProcSpecPtr(proc);
+        spec.abi = .erased_callable;
+        spec.erased_capture_arg = .of(capture);
+        spec.erased_reuse_arg = .of(owner);
+        spec.erased_call_args = .of(plan);
+
+        try d.run(&.{proc});
+
+        // A record that owns its values holds them in the frame, where one
+        // moves out and the other is read in place.
+        const expected: LIR.DynStorage = if (consume) .frame else .view;
+        try testing.expectEqual(expected, d.f.store.localDyn(record).?.storage);
+        try testing.expectEqual(LIR.DynStorage.view, d.f.store.localDyn(read).?.storage);
+        try testing.expectEqual(LIR.DynStorage.frame, d.f.store.localDyn(taken).?.storage);
+        for ([_]LIR.LocalId{ owner, record, read, taken }) |local| try testing.expectEqual(@as(usize, 0), d.f.countRc(local, .incref));
+        try d.expectDynamicRcShape();
     }
 }
 

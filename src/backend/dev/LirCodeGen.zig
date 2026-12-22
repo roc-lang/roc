@@ -18799,29 +18799,32 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.patchJumpsHere(done.items);
         }
 
-        /// The load of a dynamic capture record into its frame storage, the
-        /// one low-level operation other than a list operation over an item
-        /// descriptor whose result is dynamic.
+        /// The load of a dynamic capture record, the one low-level operation
+        /// other than a list operation over an item descriptor whose result
+        /// is dynamic: a take fills the record's frame storage, and a
+        /// borrowed record is the capture's bytes.
         fn generateDynCaptureLoad(self: *Self, assign: anytype) Allocator.Error!void {
             const args = self.store.getLocalSpan(assign.args);
-            const dst = try self.dynTarget(assign.target);
-            const take = switch (assign.op) {
-                .erased_capture_take => true,
-                .erased_capture_load_borrowed => false,
-                else => base.invariant("LIR/codegen invariant violated: low-level {s} has a dynamic result and no element descriptor", .{@tagName(assign.op)}),
-            };
             try self.spillAllVectorLocals();
-            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-            defer builder.deinit();
-            try self.addWordArg(&builder, self.localDyn(assign.target).?.desc);
-            try addTargetArg(&builder, dst);
-            try self.addWordArg(&builder, GuardedList.at(args, 0));
-            if (take) {
-                try self.addWordArg(&builder, GuardedList.at(args, 1));
-                try builder.addImmArg(@intFromBool(self.hotReloadEnabled()));
-                try self.callBoxyRuntime(&builder, "roc_desc_capture_take");
-            } else {
-                try self.callBoxyRuntime(&builder, "roc_desc_copy");
+            switch (assign.op) {
+                .erased_capture_take => {
+                    const dst = try self.dynTarget(assign.target);
+                    var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                    defer builder.deinit();
+                    try self.addWordArg(&builder, self.localDyn(assign.target).?.desc);
+                    try addTargetArg(&builder, dst);
+                    try self.addWordArg(&builder, GuardedList.at(args, 0));
+                    try self.addWordArg(&builder, GuardedList.at(args, 1));
+                    try builder.addImmArg(@intFromBool(self.hotReloadEnabled()));
+                    try self.callBoxyRuntime(&builder, "roc_desc_capture_take");
+                },
+                .erased_capture_load_borrowed => {
+                    const address = try self.allocTempGeneral();
+                    defer self.codegen.freeGeneral(address);
+                    try self.emitLoad(widths.word_width, address, frame_ptr, try self.localSlot(GuardedList.at(args, 0)));
+                    try self.bindComponentAddressIn(assign.target, address);
+                },
+                else => base.invariant("LIR/codegen invariant violated: low-level {s} has a dynamic result and no element descriptor", .{@tagName(assign.op)}),
             }
         }
 

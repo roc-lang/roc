@@ -2723,7 +2723,7 @@ pub const Interpreter = struct {
                     }
                     const arg_locals = self.store.getLocalSpan(assign.args);
                     if (self.store.getLocal(assign.target).dyn != null) {
-                        try self.execDynCaptureLoad(frame, assign);
+                        try self.execDynCaptureLoad(frame, current, assign);
                         current = assign.next;
                         continue;
                     }
@@ -8236,20 +8236,21 @@ pub const Interpreter = struct {
         return true;
     }
 
-    /// The load of a dynamic capture record into its frame storage, the one
-    /// low-level operation other than a list operation over an item
-    /// descriptor whose result is dynamic.
-    fn execDynCaptureLoad(self: *LirInterpreter, frame: *Frame, assign: anytype) Error!void {
+    /// The load of a dynamic capture record, the one low-level operation
+    /// other than a list operation over an item descriptor whose result is
+    /// dynamic: a take fills the record's frame storage, and a borrowed
+    /// record is the capture's bytes.
+    fn execDynCaptureLoad(self: *LirInterpreter, frame: *Frame, stmt_id: CFStmtId, assign: anytype) Error!void {
         const args = self.store.getLocalSpan(assign.args);
         const record = readAddress(try self.getLocalChecked(frame, GuardedList.at(args, 0)));
         switch (assign.op) {
             .erased_capture_take => if (!self.takeUniqueCapture(try self.getLocalChecked(frame, GuardedList.at(args, 1)), .taken_desc)) {
                 boxy.walk.captureIncref(record, 1, &self.roc_ops);
             },
-            .erased_capture_load, .erased_capture_load_borrowed => {},
+            .erased_capture_load_borrowed => {},
             else => return self.invariantFailedError("LIR/interpreter invariant violated: low-level {s} has a dynamic result and no element descriptor", .{@tagName(assign.op)}),
         }
-        try self.writeDynLocal(frame, assign.target, record);
+        try self.setComponentTarget(frame, stmt_id, assign.target, record);
     }
 
     fn evalErasedCaptureLoad(self: *LirInterpreter, capture_ptr: Value, ret_layout: layout_mod.Idx) Error!Value {

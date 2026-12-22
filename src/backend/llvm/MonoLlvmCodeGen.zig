@@ -6654,8 +6654,8 @@ pub const MonoLlvmCodeGen = struct {
             .box_unbox_borrowed => try self.emitBoxUnbox(target, GuardedList.at(arg_locals, 0)),
             .box_prepare_update => try self.emitBoxPrepareUpdate(target, GuardedList.at(arg_locals, 0), unique_args),
             .erased_capture_load => unreachable, // ARC normalizes a consuming capture load into the borrowed load plus explicit RC statements
-            .erased_capture_load_borrowed => if (self.localDyn(target)) |dyn|
-                try self.emitDescCopy(dyn.desc, try self.targetAddress(target), try self.wordValue(GuardedList.at(arg_locals, 0)))
+            .erased_capture_load_borrowed => if (self.localDyn(target) != null)
+                try self.bindComponentAddress(target, try self.wordValue(GuardedList.at(arg_locals, 0)))
             else
                 try self.emitErasedCaptureLoad(target, GuardedList.at(arg_locals, 0)),
             .erased_capture_take => if (self.localDyn(target)) |dyn| {

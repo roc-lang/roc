@@ -9708,22 +9708,26 @@ fn emitDescCopy(self: *Self, desc: ProcLocalId, dst: DynTarget, src: ProcLocalId
     try self.emitBoxyRuntimeCall(.copy);
 }
 
-/// The load of a dynamic capture record into its frame storage, the one
-/// low-level operation other than a list operation over an item descriptor
-/// whose result is dynamic.
+/// The load of a dynamic capture record, the one low-level operation other
+/// than a list operation over an item descriptor whose result is dynamic: a
+/// take fills the record's frame storage, and a borrowed record is the
+/// capture's bytes.
 fn generateDynCaptureLoad(self: *Self, assign: anytype) Allocator.Error!void {
     const args = self.store.getLocalSpan(assign.args);
-    const target = try self.dynTarget(assign.target);
-    try self.emitProcLocal(self.localDyn(assign.target).?.desc);
-    try self.emitTargetAddress(target);
-    try self.emitProcLocal(GuardedList.at(args, 0));
     switch (assign.op) {
         .erased_capture_take => {
+            const target = try self.dynTarget(assign.target);
+            try self.emitProcLocal(self.localDyn(assign.target).?.desc);
+            try self.emitTargetAddress(target);
+            try self.emitProcLocal(GuardedList.at(args, 0));
             try self.emitProcLocal(GuardedList.at(args, 1));
             try self.emitI32Const(0);
             try self.emitBoxyRuntimeCall(.capture_take);
         },
-        .erased_capture_load_borrowed => try self.emitBoxyRuntimeCall(.copy),
+        .erased_capture_load_borrowed => {
+            try self.emitProcLocal(GuardedList.at(args, 0));
+            try self.bindComponentAddress(assign.target);
+        },
         else => wasmInvariantFmt("WASM/codegen invariant violated: low-level {s} has a dynamic result and no element descriptor", .{@tagName(assign.op)}),
     }
 }

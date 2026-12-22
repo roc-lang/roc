@@ -314,12 +314,15 @@ pub const Solution = struct {
     /// Every statement reachable from each proc, in the structural
     /// depth-first order of `collectProcStatements`.
     proc_statements: FrozenProcRows(LIR.CFStmtId) = .{},
+    /// Every erased frame's capture record.
+    capture_records: std.ArrayList(CaptureRecord) = .empty,
     /// Store-shaped settlement inputs built by the first uniqueness
     /// settlement and reused by every later one on this solution. Null when
     /// the solve does not prove uniqueness.
     uniqueness_structure: ?*UniquenessStructure = null,
 
     pub fn deinit(self: *Solution) void {
+        self.capture_records.deinit(self.allocator);
         self.borrowed.deinit(self.allocator);
         self.borrowed_call_result.deinit(self.allocator);
         self.representation_alias.deinit(self.allocator);
@@ -625,6 +628,38 @@ pub const Solution = struct {
             self.leader[index] = index;
         }
         try self.reresolveLeftGroups(allocator, left_groups.items);
+    }
+
+    /// Binds each dynamic capture record that borrows its owner, and each
+    /// dynamic captured value that borrows its record, as a view of the bytes
+    /// it borrows rather than a copy of them in the frame. A borrow keeps its
+    /// record's bytes in place: the record is bound once, in the callable's
+    /// allocation, whose owner outlives the borrow, or in the frame.
+    ///
+    /// An erased worker's signature is pinned, so it has no variant that
+    /// could own one of these locals. Runs once `adoptHeldBindings` has
+    /// settled which bindings hold a unit of their own.
+    pub fn viewBorrowedCaptures(self: *const Solution, store: *LirStore) void {
+        for (self.capture_records.items) |capture| {
+            if (store.localDyn(capture.record) == null) continue;
+            if (!self.isPinnedProc(capture.proc)) solveInvariant("ARC solved an erased worker without pinning its signature");
+            if (self.borrowsLender(capture.record)) store.getLocalPtr(capture.record).dyn_storage = .view;
+            for (self.procStatements(capture.proc)) |stmt| switch (store.getCFStmt(stmt)) {
+                .assign_ref => |assign| {
+                    if (assign.op.kind != .field or assign.op.source != capture.record) continue;
+                    if (store.localDyn(assign.target) == null or !self.borrowsLender(assign.target)) continue;
+                    store.getLocalPtr(assign.target).dyn_storage = .view;
+                },
+                .init_uninitialized, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
+            };
+        }
+    }
+
+    /// Whether `local`, bound by one statement, holds no unit of its own
+    /// anywhere: another local's unit keeps its value alive.
+    fn borrowsLender(self: *const Solution, local: LIR.LocalId) bool {
+        const index = @backingInt(local);
+        return self.borrowed.isSet(index) and self.leader[index] != index and !self.multiple_definitions.isSet(index);
     }
 
     /// Owns parameter positions of a solved signature after the solve:
@@ -965,6 +1000,10 @@ const LenderBorrow = struct {
     proc: u32,
 };
 
+/// One erased frame's capture record, the reuse argument owning the
+/// allocation it is loaded from, and the procedure loading it.
+const CaptureRecord = struct { record: LIR.LocalId, owner: LIR.LocalId, proc: LIR.LirProcSpecId };
+
 const BindingFact = union(enum) {
     fresh: LIR.LocalId,
     multi: LIR.LocalId,
@@ -1155,11 +1194,10 @@ const Solver = struct {
     /// procedure it was lifted from, so the dead-lender transfer can ask
     /// what its lender does afterwards.
     lender_borrows: std.ArrayList(LenderBorrow),
-    /// Every erased frame's capture record and the reuse argument owning the
-    /// allocation it is loaded from. The record borrows its owner while
-    /// nothing consumes it or a value read through it, and is otherwise
+    /// Every erased frame's capture record. The record borrows its owner
+    /// while nothing consumes it or a value read through it, and is otherwise
     /// acquired as an owned container of its own (`erased_capture_take`).
-    capture_records: std.ArrayList(OwnershipFlow),
+    capture_records: std.ArrayList(CaptureRecord),
     visibility_facts: std.ArrayList(VisibilityFact),
     unique_facts: std.ArrayList(UniqueFact),
     address_taken: std.bit_set.DynamicBitSetUnmanaged,
@@ -1686,8 +1724,10 @@ pub fn solveWithOptions(
             .ret_conditions = initial_ret_conditions,
             .pinned = solver.pinned,
             .stability_pinned = solver.stability_pinned,
+            .capture_records = solver.capture_records,
         };
     };
+    solver.capture_records = .empty;
     solver.sigs = &.{};
     solver.pinned = .{};
     solver.stability_pinned = .{};
@@ -4054,7 +4094,7 @@ fn mergedBorrowTargets(solver: *const Solver) SolveError!std.bit_set.DynamicBitS
         const target = solver.domain.indexOf(fact.aggregate_unit.target) orelse continue;
         targets.set(target);
     }
-    for (solver.capture_records.items) |record| targets.set(solver.domain.indexOf(record.target) orelse continue);
+    for (solver.capture_records.items) |record| targets.set(solver.domain.indexOf(record.record) orelse continue);
     var join_params = solver.join_param.iterator(.{});
     while (join_params.next()) |index| targets.set(index);
     return targets;
@@ -4134,8 +4174,8 @@ fn demandConsumedMergedBorrows(
         try demanded.append(allocator, @intCast(index));
     }
     for (solver.capture_records.items) |record| {
-        const target = solver.domain.indexOf(record.target) orelse continue;
-        const owner = solver.domain.indexOf(record.source) orelse continue;
+        const target = solver.domain.indexOf(record.record) orelse continue;
+        const owner = solver.domain.indexOf(record.owner) orelse continue;
         if (solver.demand[target] or !solver.demand[owner]) continue;
         solver.demand[target] = true;
         try demanded.append(allocator, target);
@@ -4886,7 +4926,11 @@ fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) 
                 }
             }
             if (assign.op == .erased_capture_load) {
-                try solver.capture_records.append(allocator, .{ .target = assign.target, .source = GuardedList.at(args, assign.op.deadLenderArg().?) });
+                try solver.capture_records.append(allocator, .{
+                    .record = assign.target,
+                    .owner = GuardedList.at(args, assign.op.deadLenderArg().?),
+                    .proc = @fromBackingInt(@intCast(proc_index)),
+                });
                 try liftVisibilitySeed(solver, assign.target);
             } else {
                 for (0..@min(GuardedList.borrowLen(args), 64)) |address| {
