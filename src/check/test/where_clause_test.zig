@@ -659,7 +659,7 @@ test "where clause - inferred from method call without annotation" {
 
 /// Every expression checking replaced with a runtime error is `source`, and at
 /// least one is.
-fn expectOnlyRuntimeError(test_env: *const TestEnv, source: []const u8) !void {
+fn expectOnlyRuntimeError(test_env: *const TestEnv, source: []const u8) error{ TestExpectedEqual, TestUnexpectedResult }!void {
     const store = &test_env.checker.cir.store;
     var found = false;
     var raw_node_idx: u32 = 0;
