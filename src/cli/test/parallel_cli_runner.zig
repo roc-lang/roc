@@ -869,6 +869,7 @@ const CustomCase = enum {
     glue_keyword_names,
     glue_unit_image_cache,
     glue_non_glue_spec_errors,
+    glue_spec_with_errors,
     glue_c_tests,
     glue_type_name_plan_tests,
     glue_rust_tests,
@@ -1193,6 +1194,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .glue_keyword_names,
         .glue_unit_image_cache,
         .glue_non_glue_spec_errors,
+        .glue_spec_with_errors,
         .glue_c_tests,
         .glue_type_name_plan_tests,
         .glue_rust_tests,
@@ -3537,6 +3539,7 @@ const glue_cases = [_]CliCase{
     .{ .id = 0, .suite = .glue, .name = "glue regression: fields and tags named after host-language keywords compile in every generator", .body = .{ .custom = .glue_keyword_names } },
     .{ .id = 0, .suite = .glue, .name = "glue spec runs from cached unit images and rebuilds only what an edit changes", .body = .{ .custom = .glue_unit_image_cache } },
     .{ .id = 0, .suite = .glue, .name = "glue reports an app on another platform as not a glue spec", .body = .{ .custom = .glue_non_glue_spec_errors } },
+    .{ .id = 0, .suite = .glue, .name = "glue refuses a spec with errors and writes nothing", .body = .{ .custom = .glue_spec_with_errors } },
     .{ .id = 0, .suite = .glue, .name = "CGlue.roc expect tests pass", .body = .{ .custom = .glue_c_tests } },
     .{ .id = 0, .suite = .glue, .name = "TypeNamePlan.roc expect tests pass", .body = .{ .custom = .glue_type_name_plan_tests } },
     .{ .id = 0, .suite = .glue, .name = "RustGlue.roc expect tests pass", .body = .{ .custom = .glue_rust_tests } },
@@ -8531,6 +8534,7 @@ fn runCustomCase(
         .glue_keyword_names => customGlueKeywordNames(io, allocator, &env, &timer, timeout_ms),
         .glue_unit_image_cache => customGlueUnitImageCache(io, allocator, &env, &timer, timeout_ms),
         .glue_non_glue_spec_errors => customGlueNonGlueSpecErrors(io, allocator, &env, &timer, timeout_ms),
+        .glue_spec_with_errors => customGlueSpecWithErrors(io, allocator, &env, &timer, timeout_ms),
         .glue_c_tests => customGlueCTests(io, allocator, &env, &timer, timeout_ms),
         .glue_type_name_plan_tests => customGlueTypeNamePlanTests(io, allocator, &env, &timer, timeout_ms),
         .glue_rust_tests => customGlueRustTests(io, allocator, &env, &timer, timeout_ms),
@@ -24155,6 +24159,41 @@ fn customGlueNonGlueSpecErrors(io: std.Io, allocator: Allocator, env: *const Cas
             .contains = &.{.{ .stream = .stderr, .text = "is not a glue spec: its platform does not provide `roc_make_glue`." }},
             .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "unreachable" }, .{ .stream = .stderr, .text = "invariant violated" } },
         })) |failure| return failure;
+    }
+    return null;
+}
+
+fn customGlueSpecWithErrors(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    const output_dir = createWorkSubdir(io, allocator, env, "glue-out") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create glue output dir: {}", .{err});
+    const Spec = struct { path: []const u8, report: []const u8 };
+    for ([_]Spec{
+        .{ .path = "test/glue-spec-errors/missing_import.roc", .report = "module not found" },
+        .{ .path = "test/glue-spec-errors/type_mismatch.roc", .report = "type mismatch" },
+    }) |spec| {
+        // The default runs the spec from cached unit images; the others
+        // compile it to a plugin object.
+        for ([_][]const []const u8{
+            &.{ "glue", spec.path, output_dir, "test/fx/platform/main.roc" },
+            &.{ "glue", "--no-cache", spec.path, output_dir, "test/fx/platform/main.roc" },
+            &.{ "glue", "--opt=speed", spec.path, output_dir, "test/fx/platform/main.roc" },
+        }) |args| {
+            if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+                .args = args,
+                .exit = .{ .code = 1 },
+                .contains = &.{.{ .stream = .stderr, .text = spec.report }},
+                .occurrences = &.{.{ .stream = .stderr, .text = spec.report, .count = 1 }},
+                .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } },
+            })) |failure| return failure;
+            var dir = std.Io.Dir.cwd().openDir(io, output_dir, .{ .iterate = true }) catch |err|
+                return customInfraFailure(allocator, timer, "failed to open the glue output dir: {}", .{err});
+            defer dir.close(io);
+            var entries = dir.iterate();
+            const written = entries.next(io) catch |err|
+                return customInfraFailure(allocator, timer, "failed to list the glue output dir: {}", .{err});
+            if (written) |entry|
+                return customFailure(allocator, timer, "glue wrote {s} for a spec with errors", .{entry.name});
+        }
     }
     return null;
 }
