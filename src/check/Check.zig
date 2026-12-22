@@ -9932,6 +9932,7 @@ fn contextShowsValueAsStr(context: problem.Context) bool {
         .try_operator_value,
         .early_return,
         .statement_value,
+        .var_update_call,
         .nominal_constructor,
         .fn_args_bound_var,
         .platform_requirement,
@@ -10050,8 +10051,8 @@ fn checkForInfiniteType(
     const err_var = self.occurs_scratch.err_var.?;
     const data: problem.VarWithSnapshot = .{
         .var_ = var_,
-        .region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(idx)),
-        .snapshot = try self.snapshotVarForError(err_var),
+        .region = self.bindingRootRegion(Idx, idx),
+        .snapshot = try self.snapshotSettledVarForError(err_var),
         .def_name = self.bindingRootName(Idx, idx),
     };
     _ = try self.problems.appendProblem(switch (occurs_result) {
@@ -11164,7 +11165,7 @@ fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_ro
         const data: problem.VarWithSnapshot = .{
             .var_ = source_var,
             .region = self.getRegionAt(source_var),
-            .snapshot = try self.snapshotVarForError(err_var),
+            .snapshot = try self.snapshotSettledVarForError(err_var),
             .def_name = null,
         };
         _ = try self.problems.appendProblem(switch (occurs_result) {
@@ -12122,6 +12123,17 @@ fn expressionErrorAlreadyEncloses(self: *const Self, region: Region, reported: [
         if (outer.start.offset <= region.start.offset and region.end.offset <= outer.end.offset) return true;
     }
     return false;
+}
+
+/// The region a report about a binding root's type points at: the binding's
+/// pattern for a top-level def, as for a local binding, so the report names
+/// the binding without quoting its whole definition.
+fn bindingRootRegion(self: *const Self, comptime Idx: anytype, idx: Idx) Region {
+    if (comptime Idx == CIR.Def.Idx) {
+        const def = self.cir.store.getDef(idx);
+        return self.cir.store.getPatternRegion(def.pattern);
+    }
+    return self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(idx));
 }
 
 /// The display name for a binding root being occurs-checked, when it has one.
@@ -13964,6 +13976,7 @@ fn groundTypeHash(self: *Self, var_: Var) std.mem.Allocator.Error!?u64 {
         }
         visit.value_ptr.* = @intCast(seen.count() - 1);
         std.hash.autoHash(&hasher, @as(u16, @bitCast(resolved.desc.flags.copied())));
+        std.hash.autoHash(&hasher, self.types.isUnlistedTagsTail(resolved.var_));
         std.hash.autoHash(&hasher, std.meta.activeTag(resolved.desc.content));
         switch (resolved.desc.content) {
             .flex, .rigid, .field_presence, .err => return null,
@@ -14043,6 +14056,7 @@ fn groundTypesIdentical(self: *Self, left: Var, right: Var) std.mem.Allocator.Er
         const r = self.types.resolveVar(pair.right);
         if ((try seen.getOrPut(self.gpa, .{ .left = l.var_, .right = r.var_ })).found_existing) continue;
         if (l.desc.flags.copied() != r.desc.flags.copied()) return false;
+        if (self.types.isUnlistedTagsTail(l.var_) != self.types.isUnlistedTagsTail(r.var_)) return false;
         switch (l.desc.content) {
             .flex, .rigid, .field_presence, .err => return false,
             .alias => |la| {
@@ -20274,6 +20288,21 @@ fn poisonPatternBindings(self: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!
     try self.collectPatternBindings(pattern, &bindings);
     for (bindings.items) |binding| {
         try self.markErroneousValuePattern(binding.pattern_idx);
+    }
+}
+
+/// Poison the names a rejected reassignment binds for the first time, such as
+/// `count` in `(count, $x) = $x.f()`. The rejected statement is retired, so
+/// those names are bound nowhere and every use of them must be retired too. A
+/// `var` the pattern reassigns keeps its earlier binding and value.
+fn poisonReassignIntroducedBindings(self: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!void {
+    var bindings = std.ArrayList(PatternBinding).empty;
+    defer bindings.deinit(self.gpa);
+    try self.collectPatternBindings(pattern, &bindings);
+    for (bindings.items) |binding| {
+        if (self.cir.store.patternKind(binding.pattern_idx) != .var_assign) {
+            try self.markErroneousValuePattern(binding.pattern_idx);
+        }
     }
 }
 
@@ -28425,7 +28454,9 @@ fn tagRowCanLift(self: *const Self, row: Var) bool {
                     if (resolved.desc.flags.annotation_tag_union) return false;
                     current = tag_union.ext;
                 },
-                .empty_tag_union => return resolved.desc.flags.uncommitted_tag_tail or resolved.desc.flags.nominal_backing_structure,
+                // A row ending in an unlisted-tags tail lifts into that
+                // tail's declaration, which the lift itself checks.
+                .empty_tag_union => return resolved.desc.flags.uncommitted_tag_tail or resolved.desc.flags.nominal_backing_structure or self.types.isUnlistedTagsTail(resolved.var_),
                 .record, .empty_record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => return false,
             },
             .flex => return !resolved.desc.flags.bounded_row_ext,
@@ -37862,6 +37893,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             if (self.call_operand_type_error_exprs.items[nodeSlot(reassign.expr)]) {
                 try self.markErroneousValueExpr(reassign.expr);
                 try self.erroneous_statements.put(self.gpa, stmt_idx, .some(reassign.expr));
+                try self.poisonReassignIntroducedBindings(reassign.pattern_idx);
                 try self.markErroneous(stmt_var);
                 return .done;
             }
@@ -37874,13 +37906,14 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
                 reassign_pattern_var,
                 reassign_expr_var,
                 env,
-                .none,
+                self.reassignContext(reassign.pattern_idx, reassign.form),
                 .construction,
             );
 
             if (reassign_pattern_result.isProblem()) {
                 try self.markErroneousValueExpr(reassign.expr);
                 try self.erroneous_statements.put(self.gpa, stmt_idx, .some(reassign.expr));
+                try self.poisonReassignIntroducedBindings(reassign.pattern_idx);
             }
 
             _ = try self.unify(stmt_var, reassign_expr_var, env);
@@ -37949,10 +37982,11 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             // rejection owns the diagnostic and retires the expression and
             // the statement without poisoning that class.
             const empty_rec = try self.freshFromContent(.{ .structure = .empty_record }, env, stmt_region);
-            if (try self.discardedVarUpdate(expr.expr, empty_rec)) |var_ident| {
+            if (try self.discardedVarUpdate(expr.expr, empty_rec)) |update| {
                 _ = try self.problems.appendProblem(.{ .discarded_var_update = .{
                     .expr_region = self.cir.store.getExprRegion(expr.expr),
-                    .var_ident = var_ident,
+                    .method_name_region = update.method_name_region,
+                    .var_ident = update.var_ident,
                 } });
                 _ = try self.unify(stmt_var, empty_rec, env);
                 return .done;
@@ -38068,17 +38102,45 @@ const ForLoopCheck = struct {
     phase: enum { start, iterable, body } = .start,
 };
 
+/// The context a mismatch in a reassignment to `pattern_idx` is reported in,
+/// which follows the syntax the reassignment was written in.
+fn reassignContext(self: *const Self, pattern_idx: CIR.Pattern.Idx, form: CIR.Statement.ReassignForm) problem.Context {
+    const store = &self.cir.store;
+    return switch (form) {
+        .assignment => .none,
+        .var_update_statement => blk: {
+            const var_pattern = store.patternAs(pattern_idx, .var_assign) orelse unreachable; // a var update statement reassigns its `var` pattern itself
+            break :blk .{ .var_update_call = .{ .form = .statement, .var_ident = var_pattern.ident } };
+        },
+        .var_update_expression => blk: {
+            // A var update call used as a value reassigns the pair
+            // `(returned, $x)`.
+            const pair = store.patternAs(pattern_idx, .tuple) orelse unreachable; // a var update expression's pattern is its result pair
+            const updated = store.slicePatterns(pair.patterns)[1];
+            const var_pattern = store.patternAs(updated, .var_assign) orelse unreachable; // the pair's second element is the updated `var`
+            break :blk .{ .var_update_call = .{ .form = .expression, .var_ident = var_pattern.ident } };
+        },
+    };
+}
+
+/// A discarded updated copy of a `var`: the binding and the method that
+/// produced the copy.
+const DiscardedUpdate = struct {
+    var_ident: Ident.Idx,
+    method_name_region: base.Region,
+};
+
 /// design.md "Discarded Var Update": a statement written as a method call on
 /// a `var` binding, whose value is not `{}` but could be assigned back to that
 /// binding, discards an updated copy of it. The statement is accepted with a
-/// warning, and its value is discarded. Returns the binding's name when the
-/// rule applies.
-fn discardedVarUpdate(self: *Self, expr_idx: CIR.Expr.Idx, empty_rec: Var) std.mem.Allocator.Error!?Ident.Idx {
+/// warning, and its value is discarded. Returns the binding and the method
+/// call's source when the rule applies.
+fn discardedVarUpdate(self: *Self, expr_idx: CIR.Expr.Idx, empty_rec: Var) std.mem.Allocator.Error!?DiscardedUpdate {
     const expr = self.cir.store.getExpr(expr_idx);
-    const receiver = if (expr == .e_method_call)
-        expr.e_method_call.receiver
+    const receiver, const method_name_region = if (expr == .e_method_call)
+        .{ expr.e_method_call.receiver, expr.e_method_call.method_name_region }
     else if (expr == .e_dispatch_call and expr.e_dispatch_call.surface_origin == .method_call)
-        expr.e_dispatch_call.receiver
+        .{ expr.e_dispatch_call.receiver, expr.e_dispatch_call.method_name_region }
     else
         return null;
     const receiver_expr = self.cir.store.exprAs(receiver, .e_lookup_local) orelse return null;
@@ -38088,7 +38150,7 @@ fn discardedVarUpdate(self: *Self, expr_idx: CIR.Expr.Idx, empty_rec: Var) std.m
     const expr_var = ModuleEnv.varFrom(expr_idx);
     if (try self.probeCanUseAs(empty_rec, expr_var)) return null;
     if (!try self.probeCanUseAs(ModuleEnv.varFrom(binding), expr_var)) return null;
-    return binding_pattern.ident;
+    return .{ .var_ident = binding_pattern.ident, .method_name_region = method_name_region };
 }
 
 /// Whether `actual_var` could be used where `expected_var` is expected, decided
@@ -53037,6 +53099,16 @@ fn snapshotPreDefaultType(self: *Self, var_: Var, stating_record: ?usize) Alloca
     return try self.snapshots.snapshotVarForErrorWithFlexViews(self.types, &self.type_writer, var_, &views);
 }
 
+/// Snapshot `var_` for a report made once the module's types are settled,
+/// after every default has been committed. No diagnostic names a default
+/// (design.md "Diagnostics About Defaulted Types"), so each class a
+/// defaulting decision chose shows as the program wrote it, as in
+/// `snapshotPreDefaultType`.
+fn snapshotSettledVarForError(self: *Self, var_: Var) Allocator.Error!snapshot_mod.SnapshotContentIdx {
+    try self.linkAllDeferredUses();
+    return self.snapshotPreDefaultType(var_, null);
+}
+
 const PreDefaultGroup = struct {
     name: ?Ident.Idx,
     constraints: std.ArrayListUnmanaged(StaticDispatchConstraint),
@@ -57544,7 +57616,9 @@ fn freezeTypeGraphRoots(self: *Self, roots: []const Var, functions: FreezeFuncti
         // keeps exactly the flags an instantiated copy keeps; it is frozen
         // below.
         const flags = self.types.resolveVar(original).desc.flags.copied();
-        try self.types.dangerousSetVarDesc(self.scratch_freeze_map.get(original).?, .{ .content = content, .rank = .outermost, .flags = flags });
+        const copy = self.scratch_freeze_map.get(original).?;
+        try self.types.dangerousSetVarDesc(copy, .{ .content = content, .rank = .outermost, .flags = flags });
+        if (self.types.isUnlistedTagsTail(original)) try self.types.markUnlistedTagsTail(copy);
     }
     for (self.scratch_freeze_order.items) |original| {
         try self.types.freezeClass(self.scratch_freeze_map.get(original).?);

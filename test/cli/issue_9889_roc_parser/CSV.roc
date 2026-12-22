@@ -67,7 +67,7 @@ CSV :: { records : List(List(String.Utf8)) }.{
 											"\"${val}\""
 										},
 									)
-									->Str.join_with(", ")
+									|> Str.join_with(", ")
 							problem_str = "${problem}\nWhile parsing record no. ${index_str}: `${record_str}`"
 
 							Break(Err(ParsingFailure(problem_str)))
@@ -84,7 +84,7 @@ CSV :: { records : List(List(String.Utf8)) }.{
 										vals.append(val)
 									},
 								)
-								->Continue()
+								|> Continue()
 						}
 					}
 				},
@@ -134,7 +134,7 @@ CSV :: { records : List(List(String.Utf8)) }.{
 							}
 
 							Err(ParsingFailure(reason)) => {
-								field_str = raw_str->String.str_from_utf8()
+								field_str = raw_str |> String.str_from_utf8()
 
 								Err(ParsingFailure("Field `${field_str}` could not be parsed. ${reason}"))
 							}
@@ -144,7 +144,7 @@ CSV :: { records : List(List(String.Utf8)) }.{
 								fields_str = 
 									fields_list
 										.map(String.str_from_utf8)
-										->Str.join_with(", ")
+										|> Str.join_with(", ")
 
 								Err(ParsingFailure("The field parser was unable to read the whole field: `${reason_str}` while parsing the first field of leftover ${fields_str})"))
 							}
