@@ -13029,6 +13029,20 @@ producer, and a list the producer appends to is copied on every loop
 iteration. The
 substituted checked wrappers of `.wrappers` mode produce exactly this shape at
 every call site (a `Try` built on each arm and matched at once by the caller).
+An edge that carries a constant read from static data does not stop the
+literal edges beside it from fusing. Whether a constant is built in place or
+read from static data is a representation choice compile-time evaluation
+makes (a hoisted `Err(Full)` whose type is closed is read from static data;
+"Value-Form Expressions Stay In Their Bodies"), and it must not decide
+whether a loop copies a list. A constant edge reads the constant into the
+join's parameter, or into a local it then moves into the parameter, as a
+read of a top-level constant does. The union join stays, still matching, for
+the constant edges, and every literal edge is redirected around it. So in
+`appended = if full Err(Full) else Ok($list.append(x))` followed by
+`match appended { Ok(grown) => grown, Err(Full) => $list }`, the `Ok` edge
+reaches its arm directly and `$list` is dead across the append on that path.
+An edge carrying a union the procedure computes, such as a call's result,
+keeps the join as lowered.
 A producer edge may release
 values it has finished with between building the tag and jumping; those
 releases are carried onto the redirected edge. An arm may release the union
@@ -13154,6 +13168,25 @@ known to be bound once, which can only reject an edge. Because a rewrite can
 make an edge the round already rejected threadable, rounds repeat until one
 rewrites nothing. The lexical-scope check searches back from the edge through
 structural predecessors and stops at the exit's declaration.
+
+Known-switch folding finishes the phase, after threading, for a tag that
+reaches its match without any edge: `x = Ok(list.append(item))` followed by `x
+?? list` builds the tag in straight-line code and switches on it. A switch
+whose condition is the discriminant of a tag bound exactly once, read through
+pure local aliases each bound exactly once, becomes the arm that discriminant
+selects, and the other arms become unreachable. A local bound once holds its
+one definition's value wherever it is read, so the rewrite is exact. Without
+it, the arm that keeps the old list reads it, the list is live across the
+append, and a loop copies it every iteration. A selected arm that other
+statements also reach is taken only when it is a bare jump, so no join
+declaration becomes reachable twice. Folding walks nothing of its own:
+threading's final round, which rewrites nothing, leaves an analysis exact for
+the body as it stands, and that walk also records each local's tag, alias, or
+discriminant definition and every switch. Folding creates no tag, so that
+analysis stays exact for every switch it folds. The phase admits a procedure
+with a switch and either a join parameter or a tag build; fusion itself runs
+only where a join has parameters. The dominator tree the lexical-scope check
+reads is built only in a round that has an edge to thread.
 
 The clone propagates constructor values through ordinary bindings and solves
 loop fixed points over their leaves. As a result, `.none` mode does not rebuild
@@ -29963,7 +29996,9 @@ rules, when:
   read of the aggregate, the dead-lender rule that slices follow: the borrow
   would keep the lender alive past its own last use, where an owned
   aggregate takes the lender's unit, which a call can then hand to an owned
-  variant;
+  variant. The aggregate is then the lender of what borrows its unit, so one
+  round of the solve asks the same question down the whole chain of nested
+  aggregates;
 - no lender qualifies, so it resolves owned anyway.
 
 A demand can flip a parameter to owned and so make another procedure's
@@ -30660,6 +30695,13 @@ exists, hash-consed within the procedure, and shared by every alias of the
 summary representative. Release builds compile the certifier away entirely,
 so only debug compiler builds pay, and any certifier slowness is fixed inside
 the certifier, never by weakening what it checks.
+
+A value found live stays proven until a change that can end a value's life:
+spending a unit, claiming fields, or replacing a holder. Each such change
+gives the state a new liveness id, forks share their source's id until one of
+them makes such a change, and a proof is recorded under the id it was made
+for. Checking a chain of borrows, each made from the one before, is therefore
+linear in the chain.
 
 A join's summaries cover only the relevant locals its own body region names.
 The region is every statement the body reaches without entering a nested

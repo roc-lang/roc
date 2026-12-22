@@ -14039,9 +14039,12 @@ pub const MonoLlvmCodeGen = struct {
         // hot iteration. Copying into a per-function scratch slot at the call
         // site keeps those stores next to the (usually cold) call, and the
         // helpers only read through the pointer. This holds for a value of
-        // any size, such as an iterator's whole step result.
+        // any size, such as an iterator's whole step result. The copy takes
+        // the value's data bytes alone: a tag union a call returned through
+        // its result pointer leaves the padding after its discriminant
+        // unwritten, and a helper reads nothing past the discriminant.
         const rc_ptr = try self.rcArgScratch(slot_v.size);
-        try self.copyBytes(rc_ptr, slot_v.ptr, slot_v.size, slot_v.alignment);
+        try self.copyBytes(rc_ptr, slot_v.ptr, self.layoutDataSize(slot_v.layout_idx), slot_v.alignment);
 
         const builder = self.builder orelse return error.CompilationFailed;
         const count_value = if (helper_key.op == .incref)
