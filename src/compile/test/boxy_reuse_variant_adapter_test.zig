@@ -2,7 +2,6 @@
 //! a function value the body adapts to its destination's type has one adapter
 //! worker for all of them (design.md "Destination-Passing Results and
 //! Allocation Reuse").
-const std = @import("std");
 const harness = @import("lower_to_lir_harness.zig");
 
 // `wrap` returns `narrow` at a wider result row, so its body packs an adapter
