@@ -351,9 +351,10 @@ pub const StaticDispatchRelationMerge = struct {
 };
 
 /// Two row parts that each store their own entry for one tag a match pattern
-/// asked for (design.md "Pattern-Only Tags"). The unifier rebuilt the row
-/// `root` resolves to holding a copy of the marked tag `name`, and `part`
-/// keeps its own entry outside that row's extension chain.
+/// asked for (design.md "Pattern-Only Tags"). The row `root` resolves to
+/// lists the marked tag `name`, because the unifier rebuilt it holding a copy
+/// or because it is a frozen row related to `part`'s, and `part` keeps its
+/// own entry outside that row's extension chain.
 pub const PatternOnlyTagCopy = struct {
     part: Var,
     root: Var,
@@ -4784,6 +4785,9 @@ pub const Store = struct {
         if (a_frozen and b_frozen) return;
         const own_parts = other_word.kind == frozen_word.kind or
             (kindIsFunction(other_word.kind) and kindIsFunction(frozen_word.kind));
+        if (own_parts and other_word.kind == .tag_union) {
+            try self.journalPatternOnlyTagsOf(other.storage_var, (if (b_frozen) b else a).meta.checked_var);
+        }
         if (own_parts and kindIsFunction(frozen_word.kind)) {
             // The two agree on the function's effect, which the frozen type
             // has decided.
@@ -4828,15 +4832,44 @@ pub const Store = struct {
                     for (self.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
                         if (!self.partJoinedFrozen(presence.typeVar())) return false;
                     }
-                    return self.partJoinedFrozen(record.ext);
+                    return self.rowTailJoinedFrozen(record.ext);
                 },
                 .tag_union => |tag_union| {
                     for (self.getTagsSlice(tag_union.tags).items(.args)) |args| {
                         if (!self.allPartsJoinedFrozen(self.sliceVars(args))) return false;
                     }
-                    return self.partJoinedFrozen(tag_union.ext);
+                    return self.rowTailJoinedFrozen(tag_union.ext);
                 },
             },
+        }
+    }
+
+    /// `partsJoinedFrozen` for the tail of a row. A row that lists some of a
+    /// frozen row's entries is related to it by making its tail a new row of
+    /// the others, so that row is no frozen class, but it holds only what the
+    /// frozen row does when each of its own parts joined.
+    fn rowTailJoinedFrozen(self: *const Self, tail: Var) bool {
+        if (self.partJoinedFrozen(tail)) return true;
+        const root = self.findStorageRoot(tail);
+        const word = self.descs.getWord(root.desc_idx);
+        return switch (word.kind) {
+            .record, .tag_union => word.flags() == types.DescriptorFlags{} and self.partsJoinedFrozen(root),
+            .flex, .rigid, .alias, .field_presence, .err, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => false,
+        };
+    }
+
+    /// Journal each pattern-only tag the row `row` lists as one the row
+    /// `related` lists too (`pattern_only_tag_copies`), for two equal rows
+    /// that stay apart.
+    fn journalPatternOnlyTagsOf(self: *Self, row: Var, related: Var) Allocator.Error!void {
+        var part = self.resolveVar(row);
+        while (part.desc.content == .structure and part.desc.content.structure == .tag_union) {
+            const tag_union = part.desc.content.structure.tag_union;
+            const tags = self.getTagsSlice(tag_union.tags);
+            for (tags.items(.name), tags.items(.pattern_only)) |name, pattern_only| {
+                if (pattern_only) try self.pattern_only_tag_copies.append(self.gpa, .{ .part = part.var_, .root = related, .name = name });
+            }
+            part = self.resolveVar(tag_union.ext);
         }
     }
 
