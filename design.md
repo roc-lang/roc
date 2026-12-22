@@ -25639,7 +25639,10 @@ is the same mismatch, reported at the second requirement, whether it writes
 both or a where alias brings one in. Its variable then has no possible type,
 so it is poisoned once declared and the annotation is erroneous: the
 definition's body is the runtime error and every use of it is retired, as for
-any erroneous annotation (Every Rejection Is Explicit Recovery). A requirement a
+any erroneous annotation (Every Rejection Is Explicit Recovery). A where
+alias declaration holding such a conflict, or any requirement no type can
+meet, declares nothing, so every annotation applying it is erroneous the same
+way. A requirement a
 use copies out of a definition's type fails at that use, not inside the
 definition: its report shows the code in the definition that introduced it,
 and, when its type shares a variable with a requirement this boundary related
