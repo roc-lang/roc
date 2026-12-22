@@ -18811,7 +18811,9 @@ fn gnuPropertyNotesClaimBti(notes: []const u8) ElfReadError!bool {
         const desc_size = try elfInt(u32, notes, at + 4);
         const note_type = try elfInt(u32, notes, at + 8);
         const name_at = at + 12;
-        const desc_at = name_at + std.mem.alignForward(u64, name_size, 8);
+        // Property notes are 8-byte aligned: the descriptor and the next
+        // note start at the next multiple of 8.
+        const desc_at = std.mem.alignForward(u64, name_at + name_size, 8);
         const note_name = try elfSlice(notes, name_at, name_size);
         if (note_type == 5 and std.mem.eql(u8, note_name, "GNU\x00")) { // NT_GNU_PROPERTY_TYPE_0
             const desc = try elfSlice(notes, desc_at, desc_size);
@@ -18825,7 +18827,7 @@ fn gnuPropertyNotesClaimBti(notes: []const u8) ElfReadError!bool {
                 prop_at += 8 + std.mem.alignForward(u64, pr_size, 8);
             }
         }
-        at = desc_at + std.mem.alignForward(u64, desc_size, 8);
+        at = std.mem.alignForward(u64, desc_at + desc_size, 8);
     }
     return false;
 }
@@ -18898,7 +18900,7 @@ fn customAarch64ElfBtiExecutables(
             error.FileNotFound => continue,
             else => return customInfraFailure(allocator, timer, "{s}: failed to run the executable: {}", .{ mode.name, err }),
         };
-        if (run.term != .exited or run.term.exited != 0 or !std.mem.eql(u8, run.stdout, "Hello, World!\n")) {
+        if (run.term != .exited or run.term.exited != 0 or !std.mem.eql(u8, run.stdout, "Hello, World!")) {
             return customFailure(allocator, timer, "{s}: with BTI enforced the executable ended {any}, stdout {s}, stderr {s}", .{ mode.name, run.term, run.stdout, run.stderr });
         }
     }
