@@ -4903,10 +4903,13 @@ failed. `roc test` first runs every expect as it is written. When some fail,
 it compiles their modules a second time with every top-level expect recording
 its values, runs only the expects that failed, and gives the first run's
 failures the diagrams the second drew (`ExpectDiagramPass`). A pure expect
-computes the same values every time it runs. The second compilation reads
-every other module's checked output from the first one's cache entries, and
-running the same failing test again finds the recording modules in the cache
-too, with their outcomes ("Test outcome files").
+computes the same values every time it runs. The second compilation starts
+from the modules with failures and compiles only them and what they import
+(`BuildEnv.diagramStarts`): a module that imports one of them is not needed,
+and would have to be compiled again if it were, because its cache key names
+its imports. The imports come from the first run's cache entries, and running
+the same failing test again finds the recording modules in the cache too, with
+their outcomes ("Test outcome files").
 
 Two kinds of expect record their values the first time they run:
 

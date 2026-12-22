@@ -2303,14 +2303,27 @@ const BoxyObjects = struct {
 pub const ExpectDiagramDemand = union(enum) {
     effectful,
     every,
-    /// The modules at these paths, which the caller keeps for the build.
-    modules: *const std.StringHashMapUnmanaged(void),
+    /// These modules, which the caller keeps for the build. The build starts
+    /// from them: it compiles them and what they import, and no module that
+    /// only imports them.
+    modules: *const Modules,
+
+    /// Modules by path.
+    pub const Modules = std.StringArrayHashMapUnmanaged(Module);
+
+    /// A module an earlier build of the same root compiled.
+    pub const Module = struct {
+        /// The package it belongs to, as the build names it.
+        package: []const u8,
+        /// Its name in that package.
+        name: []const u8,
+    };
 
     fn ofModule(self: ExpectDiagramDemand, path: []const u8) ModuleEnv.ExpectDiagrams {
         return switch (self) {
             .effectful => .effectful,
             .every => .every,
-            .modules => |paths| if (paths.contains(path)) .every else .effectful,
+            .modules => |modules| if (modules.contains(path)) .every else .effectful,
         };
     }
 };

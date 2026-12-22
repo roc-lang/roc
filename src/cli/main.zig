@@ -14577,8 +14577,8 @@ fn expectFailureDiagram(
 const ExpectDiagramPass = struct {
     /// The first run's results, which take the diagrams.
     results: []CliModuleTestResult,
-    /// The path of each module with a failed expect.
-    paths: std.StringHashMapUnmanaged(void) = .empty,
+    /// Each module with a failed expect.
+    modules: compile.coordinator.ExpectDiagramDemand.Modules = .empty,
     /// Where each module's failures were reported, ascending, by module path.
     failures: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
 
@@ -14587,19 +14587,24 @@ const ExpectDiagramPass = struct {
         return result.result == .failed and !result.inline_expect and result.diagram == null and result.detail_origin != .none;
     }
 
-    fn init(allocator: Allocator, results: []CliModuleTestResult) Allocator.Error!ExpectDiagramPass {
+    /// The failures of a run that compiled `compiled`, whose names the pass
+    /// borrows.
+    fn init(allocator: Allocator, results: []CliModuleTestResult, compiled: []const BuildEnv.CompiledModuleInfo) Allocator.Error!ExpectDiagramPass {
         var self = ExpectDiagramPass{ .results = results };
         errdefer self.deinit(allocator);
         for (results) |module_result| {
             for (module_result.results) |result| {
                 if (!wants(result)) continue;
-                try self.paths.put(allocator, module_result.path, {});
                 const entry = try self.failures.getOrPutValue(allocator, module_result.path, .empty);
                 try entry.value_ptr.append(allocator, result.region.start.offset);
             }
         }
         var failures = self.failures.valueIterator();
         while (failures.next()) |offsets| std.mem.sort(u32, offsets.items, {}, std.sort.asc(u32));
+        for (compiled) |module| {
+            if (!self.failures.contains(module.path)) continue;
+            try self.modules.put(allocator, module.path, .{ .package = module.package_name, .name = module.name });
+        }
         return self;
     }
 
@@ -14607,7 +14612,7 @@ const ExpectDiagramPass = struct {
         var failures = self.failures.valueIterator();
         while (failures.next()) |offsets| offsets.deinit(allocator);
         self.failures.deinit(allocator);
-        self.paths.deinit(allocator);
+        self.modules.deinit(allocator);
     }
 
     /// Whether a failure was reported inside the expect at `region` of the
@@ -14658,10 +14663,10 @@ const ExpectDiagramPass = struct {
 /// The first run compiled the same sources, so the second fails only when a
 /// source changed in between. The failures are then reported without diagrams,
 /// as an expect with nothing to diagram is.
-fn diagramFailedExpects(ctx: *CliCtx, args: cli_args.TestArgs, results: []CliModuleTestResult) Allocator.Error!void {
-    var pass = try ExpectDiagramPass.init(ctx.gpa, results);
+fn diagramFailedExpects(ctx: *CliCtx, args: cli_args.TestArgs, results: []CliModuleTestResult, compiled: []const BuildEnv.CompiledModuleInfo) Allocator.Error!void {
+    var pass = try ExpectDiagramPass.init(ctx.gpa, results, compiled);
     defer pass.deinit(ctx.gpa);
-    if (pass.paths.count() == 0) return;
+    if (pass.modules.count() == 0) return;
     var rerun_args = args;
     rerun_args.pure = .only;
     rerun_args.timings = false;
@@ -18150,7 +18155,7 @@ fn runTestPipeline(ctx: *CliCtx, args: cli_args.TestArgs, diagram_pass: ?*const 
     // diagram pass compiles the failures again. An optimized run prints each
     // result as it finishes, so its expects record their values up front.
     build_env.setExpectDiagramDemand(if (diagram_pass) |pass|
-        .{ .modules = &pass.paths }
+        .{ .modules = &pass.modules }
     else if (args.repl != null)
         .effectful
     else switch (cliTestExecutionMode(args.opt)) {
@@ -18560,7 +18565,7 @@ fn runTestPipeline(ctx: *CliCtx, args: cli_args.TestArgs, diagram_pass: ?*const 
     };
     // The diagram pass compiles on this thread, so it starts once nothing of
     // this run is left to compile.
-    if (args.repl == null and !use_live_optimized_output) try diagramFailedExpects(ctx, args, module_results.items);
+    if (args.repl == null and !use_live_optimized_output) try diagramFailedExpects(ctx, args, module_results.items, modules);
     try coalesceInlineExpectResults(ctx.gpa, module_results.items, &total);
     total.modules_with_tests = test_plan.modules_with_tests;
     total.diagnostic_errors = diag.errors;
