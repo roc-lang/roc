@@ -5839,6 +5839,12 @@ test "glue platform schema lock rejects field rename addition and type mutation"
             defer gpa.free(destination);
             try source_dir.copyFile(entry.name, tmp.dir, destination, io, .{});
         }
+        // These modules hold a glue spec's helper functions, which read the
+        // marshalled records' fields. No marshalled record reaches one, so
+        // each is empty here and the mutated platform still checks.
+        inline for (.{ "ArgShape", "GlueInput", "TypeNamePlan", "TypeTable" }) |helper| {
+            try tmp.dir.writeFile(io, .{ .sub_path = "platform/" ++ helper ++ ".roc", .data = helper ++ " := [].{}\n" });
+        }
         const mutation_path = try std.fs.path.join(gpa, &.{ "platform", mutation.path });
         defer gpa.free(mutation_path);
         try tmp.dir.writeFile(io, .{ .sub_path = mutation_path, .data = mutation.source });
