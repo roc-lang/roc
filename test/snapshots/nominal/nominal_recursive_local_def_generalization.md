@@ -14,18 +14,18 @@ RBTree(k) := [
 		delRBTree = |inner| {
 			match inner {
 				RBTree.Node(Empty) => Empty
-				RBTree.Node(RBTree.Node(x)) => RBTree.Node(x)->delRBTree()
+				RBTree.Node(RBTree.Node(x)) => RBTree.Node(x) |> delRBTree()
 				Empty => Empty
 			}
 		}
 		delCurr : RBTree(k) -> RBTree(k)
 		delCurr = |t| {
 			match t {
-				RBTree.Node(inner) => inner->delRBTree()
+				RBTree.Node(inner) => inner |> delRBTree()
 				_ => t
 			}
 		}
-		tree->delCurr()
+		tree |> delCurr()
 	}
 }
 ~~~
@@ -44,18 +44,18 @@ LowerIdent,OpColon,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpArrow,Upp
 LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,OpenCurly,
 KwMatch,LowerIdent,OpenCurly,
 UpperIdent,NoSpaceDotUpperIdent,NoSpaceOpenRound,UpperIdent,CloseRound,OpFatArrow,UpperIdent,
-UpperIdent,NoSpaceDotUpperIdent,NoSpaceOpenRound,UpperIdent,NoSpaceDotUpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,CloseRound,OpFatArrow,UpperIdent,NoSpaceDotUpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpArrow,LowerIdent,NoSpaceOpenRound,CloseRound,
+UpperIdent,NoSpaceDotUpperIdent,NoSpaceOpenRound,UpperIdent,NoSpaceDotUpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,CloseRound,OpFatArrow,UpperIdent,NoSpaceDotUpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpPizza,LowerIdent,NoSpaceOpenRound,CloseRound,
 UpperIdent,OpFatArrow,UpperIdent,
 CloseCurly,
 CloseCurly,
 LowerIdent,OpColon,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpArrow,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,
 LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,OpenCurly,
 KwMatch,LowerIdent,OpenCurly,
-UpperIdent,NoSpaceDotUpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpFatArrow,LowerIdent,OpArrow,LowerIdent,NoSpaceOpenRound,CloseRound,
+UpperIdent,NoSpaceDotUpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpFatArrow,LowerIdent,OpPizza,LowerIdent,NoSpaceOpenRound,CloseRound,
 Underscore,OpFatArrow,LowerIdent,
 CloseCurly,
 CloseCurly,
-LowerIdent,OpArrow,LowerIdent,NoSpaceOpenRound,CloseRound,
+LowerIdent,OpPizza,LowerIdent,NoSpaceOpenRound,CloseRound,
 CloseCurly,
 CloseCurly,
 EndOfFile,

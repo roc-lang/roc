@@ -1416,7 +1416,7 @@ const core_tests = [_]TestCase{
         \\add : I64, I64 -> I64
         \\add = |left, right| left + right
         \\
-        \\main = (1->add(2), 1|>add(2), 1->add_one(), 1|>add_one, 1 |> add_one(), 1 |> (|value| value + 1), 1 |> (|value| value + 1)(), 2 |> Ok, 2 |> Ok())
+        \\main = (1 |> add(2), 1|>add(2), 1 |> add_one(), 1|>add_one, 1 |> add_one(), 1 |> (|value| value + 1), 1 |> (|value| value + 1)(), 2 |> Ok, 2 |> Ok())
         ,
         .expected = .{ .inspect_str = "(3, 3, 2, 2, 2, 2.0, 2.0, Ok(2.0), Ok(2.0))" },
     },
