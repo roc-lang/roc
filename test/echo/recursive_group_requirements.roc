@@ -14,7 +14,7 @@ encode_pair = |a, b| {
 }
 
 # `relay` takes no value of its own to encode: its literals are what `encode_v` gets.
-encode_v = |n, v| if n == 0 Json.to_str({ v }) else relay(n - 1)
+encode_v = |n, v| if n == 0 Json.to_str({ v: v }) else relay(n - 1)
 relay = |n| encode_v(n, 41)
 
 # The requirements of the last function reach the first through all the others.
@@ -25,11 +25,27 @@ ring_c = |n| if n == 100 ring_b(0) else ring_a(n, 12)
 # An annotated member is instantiated, and its own body shares.
 annotated : U64 -> Str
 annotated = |n| annotated_show(n, 7)
-annotated_show = |n, v| if n == 0 Json.to_str({ v }) else annotated(n - 1)
+annotated_show = |n, v| if n == 0 Json.to_str({ v: v }) else annotated(n - 1)
+
+# An annotated member used at another type shares the types its annotation does not mention.
+encode_at : a, U64 -> Str where [a.Json.Encodable([])]
+encode_at = |x, n| encode_both_at(x, 7, n)
+encode_both_at = |x, y, n| if n == 0 Json.to_str({ x, y }) else encode_at("s", n - 1)
+
+# A method call checked before the method's own group.
+call_early = |n| {
+	early = Early.Early
+	early.encode(n)
+}
+Early := [Early].{
+	encode : Early, U64 -> Str
+	encode = |_early, n| encode_early(n, 8)
+}
+encode_early = |n, v| if n == 0 Json.to_str({ v: v }) else Early.Early.encode(n - 1)
 
 # Through local names and local functions.
 encode_local = |n, v| {
-	go = |k| if k == 0 Json.to_str({ v }) else local_relay(k - 1)
+	go = |k| if k == 0 Json.to_str({ v: v }) else local_relay(k - 1)
 	go(n)
 }
 local_relay = |n| {
@@ -41,7 +57,7 @@ local_relay = |n| {
 }
 
 # A mention is no use.
-mention_encode = |n, v| if n == 0 Json.to_str({ v }) else mention(n - 1)
+mention_encode = |n, v| if n == 0 Json.to_str({ v: v }) else mention(n - 1)
 mention = |n| {
 	_ = mention_encode
 	_g = mention_encode
@@ -52,7 +68,7 @@ mention = |n| {
 Hop := [Hop].{
 	hop = |_hop, n| encode_hop(n, 5)
 }
-encode_hop = |n, v| if n == 0 Json.to_str({ v }) else Hop.Hop.hop(n - 1)
+encode_hop = |n, v| if n == 0 Json.to_str({ v: v }) else Hop.Hop.hop(n - 1)
 
 # A local function that shares its enclosing function's types.
 self_nested = |n, v| if n == 0 v.to_str() else {
@@ -96,6 +112,10 @@ main! = |_| {
 	echo!("${ring_a(2.U64, 3.U8)}\n")
 	echo!("${annotated(1)}\n")
 	echo!("${annotated_show(0, 3.U8)}\n")
+	echo!("${encode_at(3.U8, 0)}\n")
+	echo!("${encode_at(3.U8, 1)}\n")
+	echo!("${encode_both_at(3.U8, 4.U8, 1)}\n")
+	echo!("${call_early(1)}\n")
 	echo!("${local_relay(1.U64)}\n")
 	echo!("${encode_local(1.U64, 3.U8)}\n")
 	echo!("${encode_local(0.U64, 3.U8)}\n")

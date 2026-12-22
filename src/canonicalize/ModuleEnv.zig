@@ -5369,6 +5369,23 @@ pub fn recordSchemeUse(
     });
 }
 
+/// The substitution of the scheme use at `record_index`.
+pub fn schemeUsePairs(self: *const Self, record_index: u32) []const SchemeUsePair {
+    const record = self.scheme_uses.items()[record_index];
+    return self.scheme_use_pairs.items()[record.pairs_start..][0..record.pairs_len];
+}
+
+/// Give the scheme use at `record_index` the substitution `pairs`.
+pub fn replaceSchemeUsePairs(self: *Self, record_index: u32, pairs: []const SchemeUsePair) std.mem.Allocator.Error!void {
+    const pairs_start: u32 = @intCast(self.scheme_use_pairs.items().len);
+    for (pairs) |pair| {
+        _ = try self.scheme_use_pairs.append(self.gpa, pair);
+    }
+    const record = &self.scheme_uses.items()[record_index];
+    record.pairs_start = pairs_start;
+    record.pairs_len = @intCast(pairs.len);
+}
+
 /// Record one successfully checked generated codec derivation and its exact
 /// internal method callables.
 pub fn recordGeneratedCodecDerivation(

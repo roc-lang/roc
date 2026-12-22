@@ -12433,20 +12433,24 @@ const recursive_group_requirements_stdout =
     \\[1,"x"]
     \\["y",2]
     \\{"v":41.0}
-    \\{"v":41.0}
+    \\{"v":41}
     \\{"v":3}
     \\[12.0,"end"]
     \\[12.0,"end"]
-    \\[12.0,"end"]
+    \\[12,"end"]
     \\{"v":7.0}
     \\{"v":3}
+    \\{"x":3,"y":7.0}
+    \\{"x":"s","y":7.0}
+    \\{"x":"s","y":7}
+    \\{"v":8.0}
     \\{"v":3.0}
-    \\{"v":3.0}
+    \\{"v":3}
     \\{"v":3}
     \\mentioned 0
     \\{"v":1}
     \\mentioned 3
-    \\{"v":5.0}
+    \\{"v":5}
     \\{"v":3}
     \\4
     \\41.0
@@ -12462,9 +12466,9 @@ const recursive_group_requirements_stdout =
 /// `test/echo/recursive_group_import.roc`'s output.
 const recursive_group_import_stdout =
     \\42.0
-    \\42.0
+    \\42
     \\{"a":7.0,"b":"x"}
-    \\{"a":7.0,"b":"x"}
+    \\{"a":7,"b":"x"}
     \\{"a":2,"b":"z"}
     \\
 ;

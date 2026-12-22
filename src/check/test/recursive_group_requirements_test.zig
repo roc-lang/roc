@@ -52,7 +52,7 @@ test "a recursive reference whose argument never returns determines nothing and 
 
 test "a definition that only mentions a recursive codec requires nothing of it" {
     var test_env = try TestEnv.init("Test",
-        \\to_json = |n, a| if n == 0.U64 Json.to_str({ a }) else relay(n - 1)
+        \\to_json = |n, a| if n == 0.U64 Json.to_str({ a: a }) else relay(n - 1)
         \\relay = |n| {
         \\    _ = to_json
         \\    n.to_str()

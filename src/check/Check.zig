@@ -1573,8 +1573,11 @@ captured_scheme_owners: std.AutoHashMapUnmanaged(Var, void) = .empty,
 /// The top-level definition each scheme root belongs to, for the roots
 /// `DefActivity` activates.
 scheme_owner_defs: std.AutoHashMapUnmanaged(Var, CIR.Def.Idx) = .empty,
-/// Every reference that shares its target's own variables because the target
-/// has not generalized. Each open group frame owns a suffix
+/// The local function each scheme root of an annotated local function belongs
+/// to. An unannotated one's scheme root is its binding pattern's variable.
+scheme_owner_local_procedures: std.AutoHashMapUnmanaged(Var, CIR.Pattern.Idx) = .empty,
+/// Every reference to a definition whose requirements were not final when the
+/// reference was checked. Each open group frame owns a suffix
 /// (`GroupFrame.in_flight_references_top`), which its generalization boundary
 /// reads (`shareInFlightRequirements`).
 in_flight_references: std.ArrayListUnmanaged(InFlightReference) = .empty,
@@ -1583,9 +1586,9 @@ in_flight_references: std.ArrayListUnmanaged(InFlightReference) = .empty,
 /// reference too.
 in_flight_group_members: collections.DenseMapUnmanaged(CIR.Def.Idx, void) = .empty,
 /// Local names bound to a bare in-flight reference (`g = f`), with the
-/// definition each one names. Binding the name uses nothing; each lookup of
-/// the name is a reference to that definition.
-in_flight_aliases: collections.DenseMapUnmanaged(CIR.Pattern.Idx, CIR.Def.Idx) = .empty,
+/// reference each one names. Binding the name uses nothing; each lookup of the
+/// name is a reference to that definition.
+in_flight_aliases: collections.DenseMapUnmanaged(CIR.Pattern.Idx, InFlightAlias) = .empty,
 /// Whether this module declares a method in a function body. Only such a
 /// method can be a local procedure, so no dispatch selects one otherwise.
 module_declares_local_methods: ?bool = null,
@@ -2366,6 +2369,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scheme_owner_parents = .keyed,
     .captured_scheme_owners = .keyed,
     .scheme_owner_defs = .keyed,
+    .scheme_owner_local_procedures = .keyed,
     .in_flight_references = .frame_partitioned,
     .in_flight_group_members = .frame_partitioned,
     .in_flight_aliases = .frame_partitioned,
@@ -3751,15 +3755,39 @@ const GroupFrame = struct {
     /// `in_flight_references` length on entry: entries at or above this index
     /// were recorded while this frame, or one nested in it, was innermost.
     in_flight_references_top: usize = 0,
+    /// `scheme_uses` length on entry: the records of those references are at or
+    /// above this index.
+    scheme_uses_top: usize = 0,
 };
 
-/// One reference to a definition that has not generalized. The reference shares
-/// the definition's own variables, so what the definition requires of them its
-/// `user` requires too.
+/// One reference to a definition whose group's boundary had not run, so what
+/// the definition requires was not final. The reference's scheme-use record
+/// says which of the definition's variables it instantiates; the others are the
+/// definition's own.
 const InFlightReference = struct {
-    user: CIR.Def.Idx,
+    /// The definition the reference is in, or null for one no definition's
+    /// scheme encloses.
+    user: collections.OptionalId(CIR.Def.Idx),
     target: CIR.Def.Idx,
+    /// The scheme root the reference was made under.
+    owner: collections.OptionalId(Var),
+    /// Where a requirement the reference leaves undetermined is reported.
     expr: collections.OptionalId(CIR.Expr.Idx),
+    use: Use,
+
+    /// What identifies the reference's scheme-use record.
+    const Use = union(enum) {
+        /// The expression that names the definition.
+        value: CIR.Expr.Idx,
+        /// The callable of the relation that dispatches to it.
+        dispatch: Var,
+    };
+};
+
+/// The definition a local name stands for, and the expression that named it.
+const InFlightAlias = struct {
+    target: CIR.Def.Idx,
+    expr: CIR.Expr.Idx,
 };
 
 const PendingPredeclaredSchemeUse = struct {
@@ -3786,6 +3814,7 @@ comptime {
 const WaitingPredeclaredDispatchUse = struct {
     /// The annotated method the use dispatched to, and its annotation.
     target_def: CIR.Def.Idx,
+    owner: collections.OptionalId(Var),
     annotation: CIR.Annotation.Idx,
     node_idx: u32,
     constraint_fn_var: Var,
@@ -4019,7 +4048,8 @@ const LocalProcedureCandidate = struct {
     /// The binding's lambda or closure expression.
     expr: CIR.Expr.Idx,
     /// The lambda refers to a type variable or a type declaration of an
-    /// enclosing function, so it cannot become a procedure of its own.
+    /// enclosing function, or needs a requirement only that function's scheme
+    /// states, so it cannot become a procedure of its own.
     contextual: bool = false,
     /// Allocated only when a lookup relies on this candidate's promotion.
     dependency: ?HoistPromotionDependencyId = null,
@@ -22843,6 +22873,18 @@ fn defInOnStackGroup(self: *const Self, def_idx: CIR.Def.Idx) bool {
     return self.activeGroupFrameIndex(group_index) != null;
 }
 
+/// Whether `def_idx`'s binding group has finished checking.
+fn defGroupIsChecked(self: *const Self, def_idx: CIR.Def.Idx) bool {
+    const group_index = self.defGroupIndex(def_idx) orelse return false;
+    return self.group_states.items[group_index] == .checked;
+}
+
+/// Whether a boundary still to run can give `def_idx` a requirement: that of
+/// its own group, or one its finished group shares variables with.
+fn defIsInFlight(self: *const Self, def_idx: CIR.Def.Idx) bool {
+    return self.defInOnStackGroup(def_idx) or self.in_flight_group_members.contains(def_idx);
+}
+
 /// What a call of an in-flight member of the recursive group being checked
 /// contributes, read from the member's function type as it stands.
 const InFlightRecursiveCallEffect = struct {
@@ -24912,6 +24954,14 @@ fn recordPredeclaredBodySlots(self: *Self, annotation_idx: CIR.Annotation.Idx) A
             write += 1;
             continue;
         }
+        if (self.defIsInFlight(waiting.target_def)) {
+            try self.recordInFlightReference(
+                waiting.owner.get(),
+                waiting.target_def,
+                if (waiting.node_idx == 0) null else @fromBackingInt(waiting.node_idx),
+                .{ .dispatch = waiting.constraint_fn_var },
+            );
+        }
         self.scratch_evidence_pairs.clearRetainingCapacity();
         try self.appendPredeclaredUsePairs(annotation_idx, waiting.fresh.slice(self.predeclared_use_fresh_vars.items));
         try self.writePredeclaredSchemeUse(
@@ -25363,9 +25413,12 @@ fn rejectPredeclaredUse(self: *Self, annotation_idx: CIR.Annotation.Idx, site: P
 /// Record a dispatch edge to an annotated method that selected the method's
 /// predeclared scheme. Call immediately after the instantiation. If the
 /// method's body has not generated its annotation yet, the edge waits for it.
+/// `owner` is the scheme the edge belongs to, or null for a generated codec's
+/// call, which belongs to the derivation and to no definition.
 fn recordPredeclaredDispatchUse(
     self: *Self,
     target_def: CIR.Def.Idx,
+    owner: ?Var,
     node_idx: u32,
     constraint_fn_var: Var,
     scheme_root: Var,
@@ -25383,10 +25436,14 @@ fn recordPredeclaredDispatchUse(
     };
     const target_slots = self.predeclaredSlotsPtr(annotation_idx);
     if (target_slots.body != null or target_slots.body_took_over) {
+        if (self.defIsInFlight(target_def)) {
+            try self.recordInFlightReference(owner, target_def, if (node_idx == 0) null else @fromBackingInt(node_idx), .{ .dispatch = constraint_fn_var });
+        }
         return self.recordInFlightPredeclaredSchemeUse(annotation_idx, target_def, .dispatch_target, node_idx, @backingInt(constraint_fn_var), scheme_root, policy, site, env);
     }
     try self.waiting_predeclared_dispatch_uses.append(self.gpa, .{
         .target_def = target_def,
+        .owner = .of(owner),
         .annotation = annotation_idx,
         .node_idx = node_idx,
         .constraint_fn_var = constraint_fn_var,
@@ -25996,6 +26053,7 @@ fn beginGroup(self: *Self, state: *GroupActivity, env: *Env) std.mem.Allocator.E
         .waiting_dispatch_uses_top = self.waiting_predeclared_dispatch_uses.items.len,
         .try_row_fixpoint = state.try_row_fixpoint,
         .in_flight_references_top = self.in_flight_references.items.len,
+        .scheme_uses_top = self.cir.scheme_uses.items().len,
     });
     // An unannotated function member is reached monomorphically through its
     // pattern var and, while in flight, its RHS var.
@@ -35738,6 +35796,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                 switch (processing_def.status) {
                     .not_processed => {
                         if (mb_predeclared_scheme) |scheme_var| {
+                            try self.recordInFlightLookup(.{ .target = processing_def.def_idx, .expr = expr_idx }, expr_idx, frame.binding_pattern);
                             try self.instantiatePendingPredeclaredSchemeUse(
                                 processing_def.def_idx,
                                 scheme_var,
@@ -35784,7 +35843,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                                 @backingInt(expr_idx),
                                 ModuleEnv.varFrom(processing_def.def_idx),
                             );
-                            try self.recordInFlightLookup(processing_def.def_idx, expr_idx, frame.binding_pattern);
+                            try self.recordInFlightLookup(.{ .target = processing_def.def_idx, .expr = expr_idx }, expr_idx, frame.binding_pattern);
                             break :blk;
                         }
                     },
@@ -35799,6 +35858,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                             // requirements cover the implementation cycle. The
                             // edge is recorded against the def's own scheme,
                             // which is the scheme its template publishes.
+                            try self.recordInFlightLookup(.{ .target = processing_def.def_idx, .expr = expr_idx }, expr_idx, frame.binding_pattern);
                             const instantiated = try self.instantiateBindingVar(scheme_var, env, .use_last_var, .none);
                             try self.recordInFlightPredeclaredSchemeUse(
                                 referenced_def.annotation.?,
@@ -35852,7 +35912,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                             @backingInt(expr_idx),
                             ModuleEnv.varFrom(processing_def.def_idx),
                         );
-                        try self.recordInFlightLookup(processing_def.def_idx, expr_idx, frame.binding_pattern);
+                        try self.recordInFlightLookup(.{ .target = processing_def.def_idx, .expr = expr_idx }, expr_idx, frame.binding_pattern);
                         break :blk;
                     },
                     .processed => {
@@ -35863,6 +35923,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                                 // shared generalization boundary yet. Preserve
                                 // the annotation's polymorphic-recursion rule
                                 // until that boundary publishes the body scheme.
+                                try self.recordInFlightLookup(.{ .target = processing_def.def_idx, .expr = expr_idx }, expr_idx, frame.binding_pattern);
                                 const instantiated = try self.instantiateBindingVar(scheme_var, env, .use_last_var, .none);
                                 try self.recordInFlightPredeclaredSchemeUse(
                                     referenced_def.annotation.?,
@@ -35888,15 +35949,13 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                                 break :blk;
                             }
                         }
-                        if (self.defInOnStackGroup(processing_def.def_idx) or
-                            self.in_flight_group_members.contains(processing_def.def_idx))
-                        {
-                            try self.recordInFlightLookup(processing_def.def_idx, expr_idx, frame.binding_pattern);
+                        if (self.defIsInFlight(processing_def.def_idx)) {
+                            try self.recordInFlightLookup(.{ .target = processing_def.def_idx, .expr = expr_idx }, expr_idx, frame.binding_pattern);
                         }
                     },
                 }
-            } else if (self.in_flight_aliases.get(lookup.pattern_idx)) |target| {
-                try self.recordInFlightLookup(target, expr_idx, frame.binding_pattern);
+            } else if (self.in_flight_aliases.get(lookup.pattern_idx)) |alias| {
+                try self.recordInFlightLookup(alias, expr_idx, frame.binding_pattern);
             }
 
             // Record value availability before recursive type-checking paths
@@ -37527,6 +37586,13 @@ fn startStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *S
                 .decl_fn_frame = decl_is_fn and !decl_predeclared,
             } };
             const decl = &statement.kind.decl;
+
+            if (decl_predeclared and is_local_procedure_candidate) {
+                try self.scheme_owner_local_procedures.put(self.gpa, ModuleEnv.varFrom(decl_stmt.expr), decl_stmt.pattern);
+                if (self.cir.store.exprAs(decl_stmt.expr, .e_closure)) |closure| {
+                    try self.scheme_owner_local_procedures.put(self.gpa, ModuleEnv.varFrom(closure.lambda_idx), decl_stmt.pattern);
+                }
+            }
 
             if (decl_predeclared) {
                 // The annotation is the local function's own: generated here
@@ -51733,21 +51799,32 @@ fn copyRelationToEnclosingScope(
     try self.collectReachableVars(requirement.receiver_var, &relation_vars);
     try self.collectReachableVars(requirement.constraint.fn_var, &relation_vars);
     if (!self.refinableVarsEscapeRank(&relation_vars, env.rank())) return;
-    try self.copyRelationsOutward(&.{requirement}, requirement.failure_expr.get(), self.getRegionAt(requirement.receiver_var), env);
+    try self.copyRelationsOutward(&.{requirement}, &.{}, requirement.failure_expr.get(), self.getRegionAt(requirement.receiver_var), env);
+    self.scratch_evidence_pairs.clearRetainingCapacity();
 }
 
 /// Copy relations of the scheme the boundary at the current rank publishes as
 /// one use of that scheme would, into the scope enclosing the boundary:
 /// variables quantified here are fresh, one copy for all the relations, and
 /// the enclosing scope's stay shared. A copy no type satisfies fails at `expr`.
+/// `substitution` holds the variables the use has instantiated already. The
+/// rest of the use's substitution is left in `scratch_evidence_pairs`.
 fn copyRelationsOutward(
     self: *Self,
     requirements: []const SchemeDispatchRequirement,
+    substitution: []const ModuleEnv.SchemeUsePair,
     expr: ?CIR.Expr.Idx,
     region: Region,
     env: *Env,
 ) Allocator.Error!void {
     self.var_map.clearRetainingCapacity();
+    var substituted: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer substituted.deinit(self.gpa);
+    for (substitution) |pair| {
+        const root = self.types.resolveVar(@fromBackingInt(pair.old_var)).var_;
+        if ((try substituted.getOrPut(self.gpa, root)).found_existing) continue;
+        try self.var_map.put(root, @fromBackingInt(pair.fresh_var));
+    }
     var instantiator = self.baseInstantiator(@fromBackingInt(@backingInt(env.rank()) - 1), .fresh_flex);
     instantiator.polarity_var_behavior = .close;
     const copies_start = self.instantiated_requirements_stack.items.len;
@@ -51758,7 +51835,7 @@ fn copyRelationsOutward(
         try self.instantiated_requirements_stack.append(self.gpa, copy);
     }
     const context: InstantiatedVarContext = .{
-        .records_scheme_use = false,
+        .records_scheme_use = true,
         .target_fn_var = null,
         .registers_use = false,
         .instantiation_expr = expr,
@@ -51766,11 +51843,14 @@ fn copyRelationsOutward(
         .copy_origins = .none,
         .deferred = null,
     };
+    self.scratch_evidence_pairs.clearRetainingCapacity();
     try self.setCopiedVarsRegion(instantiator.var_map, region);
     var copied = instantiator.var_map.iterator();
     while (copied.next()) |entry| {
+        if (substituted.contains(entry.key_ptr.*)) continue;
         try self.registerInstantiatedVar(entry.key_ptr.*, entry.value_ptr.*, instantiator.var_map, context, .{ .known = .value }, env);
     }
+    try self.appendSchemeRequirementEvidencePairs(self.instantiated_requirements_stack.items[copies_start..]);
     const saved_source = self.instantiation_source_expr;
     defer self.instantiation_source_expr = saved_source;
     self.instantiation_source_expr = expr;
@@ -51791,43 +51871,55 @@ fn enclosingSchemeDef(self: *const Self, scheme_root: ?Var) ?CIR.Def.Idx {
     }
 }
 
-fn recordInFlightReference(self: *Self, user_scheme: ?Var, target: CIR.Def.Idx, expr: ?CIR.Expr.Idx) Allocator.Error!void {
-    const user = self.enclosingSchemeDef(user_scheme) orelse return;
-    try self.in_flight_references.append(self.gpa, .{ .user = user, .target = target, .expr = .of(expr) });
+fn recordInFlightReference(
+    self: *Self,
+    owner: ?Var,
+    target: CIR.Def.Idx,
+    expr: ?CIR.Expr.Idx,
+    use: InFlightReference.Use,
+) Allocator.Error!void {
+    try self.in_flight_references.append(self.gpa, .{
+        .user = .of(self.enclosingSchemeDef(owner)),
+        .target = target,
+        .owner = .of(owner),
+        .expr = .of(expr),
+        .use = use,
+    });
 }
 
-/// Record a lookup that names the in-flight definition `target`, directly or
-/// through a local alias. A lookup that is the whole right-hand side of a local
-/// binding uses the definition only where the binding's name is looked up, and
-/// one bound to `_` never does.
+/// Record a lookup of an in-flight definition, by its own name or through a
+/// local alias. A lookup that is the whole right-hand side of a local binding
+/// uses the definition only where the binding's name is looked up, and one
+/// bound to `_` never does.
 fn recordInFlightLookup(
     self: *Self,
-    target: CIR.Def.Idx,
+    named: InFlightAlias,
     expr_idx: CIR.Expr.Idx,
     binding_pattern: ?CIR.Pattern.Idx,
 ) Allocator.Error!void {
     if (binding_pattern) |pattern| {
         if (!self.patternIsTopLevel(pattern)) switch (self.cir.store.patternKind(pattern)) {
-            .assign => return self.in_flight_aliases.put(self.gpa, pattern, target),
+            .assign => return self.in_flight_aliases.put(self.gpa, pattern, named),
             .underscore => return,
             else => {},
         };
     }
-    try self.recordInFlightReference(self.active_scheme_root, target, expr_idx);
+    try self.recordInFlightReference(self.active_scheme_root, named.target, expr_idx, .{ .value = named.expr });
 }
 
 /// Drop the in-flight references a finished group's frame owned, unless one of
-/// them leads to a group still open. The enclosing frame owns them then: the
-/// finished definitions share variables with that group, and its boundary
-/// generalizes them.
+/// them leads to a group still open, directly or through another finished group
+/// that does. The enclosing frame owns them then: the finished definitions
+/// share variables with that group, and its boundary generalizes them.
 fn releaseInFlightReferences(self: *Self, top: usize) Allocator.Error!void {
     const references = self.in_flight_references.items[top..];
     const leads_out = for (references) |reference| {
-        if (self.defInOnStackGroup(reference.target)) break true;
+        if (self.defIsInFlight(reference.target)) break true;
     } else false;
     if (leads_out) {
         for (references) |reference| {
-            if (!self.defInOnStackGroup(reference.user)) try self.in_flight_group_members.put(self.gpa, reference.user, {});
+            const user = reference.user.get() orelse continue;
+            if (!self.defInOnStackGroup(user)) try self.in_flight_group_members.put(self.gpa, user, {});
         }
         return;
     }
@@ -51850,6 +51942,16 @@ const SharedRequirement = struct {
             /// The variables a use of a scheme whose type reaches one can
             /// still refine.
             inputs: VarRange,
+            /// `sharedRequirementShape`, once something compares it.
+            shape: ?[32]u8 = null,
+            /// How it was made, for a relation no scheme held: another one at
+            /// the types a reference gives it.
+            derivation: ?struct {
+                requirement: u32,
+                reference: u32,
+                /// How many quantified variables it has.
+                identity_count: u32,
+            } = null,
         },
         /// The relation of a quantified variable's own constraints, which a
         /// scheme whose type reaches the variable holds through it.
@@ -51875,12 +51977,97 @@ const SharedRequirement = struct {
     };
 };
 
+/// The working state of one `shareInFlightRequirements`.
+const RequirementSharing = struct {
+    /// The definitions that generalize at this boundary.
+    members: std.AutoArrayHashMapUnmanaged(CIR.Def.Idx, void) = .empty,
+    references: []const InFlightReference,
+    /// Each reference's scheme-use record, if checking wrote one.
+    records: []?u32 = &.{},
+    /// Whether each reference instantiates a variable of its target at
+    /// something else.
+    changes_types: []bool = &.{},
+    /// Each reference's image of the variables its record pairs, by root.
+    images: std.AutoHashMapUnmanaged(Substituted, Var) = .empty,
+    /// The references to each member, as chains through `next_to_target`.
+    first_to_target: []u32 = &.{},
+    next_to_target: []u32 = &.{},
+
+    shared: std.ArrayListUnmanaged(SharedRequirement) = .empty,
+    relation_vars: std.ArrayListUnmanaged(Var) = .empty,
+    /// One row per requirement, one column per member: what the member's type
+    /// says of the requirement, and whether the member needs it.
+    standings: std.ArrayListUnmanaged(SharedRequirement.Standing) = .empty,
+    needed: std.ArrayListUnmanaged(bool) = .empty,
+    /// The cells of `needed` whose references have not been followed.
+    pending: std.ArrayListUnmanaged(Need) = .empty,
+
+    /// The pairs each reference's record gains.
+    gained_pairs: std.AutoArrayHashMapUnmanaged(u32, std.ArrayListUnmanaged(ModuleEnv.SchemeUsePair)) = .empty,
+    /// The requirements each reference decides for itself.
+    own_copies: std.AutoArrayHashMapUnmanaged(u32, std.ArrayListUnmanaged(SchemeDispatchRequirement)) = .empty,
+    /// The explicit relations whose own definition leaves them undetermined.
+    undetermined: std.ArrayListUnmanaged(SchemeDispatchRequirement) = .empty,
+    /// The references whose types no requirement they share admits.
+    rejected: std.AutoArrayHashMapUnmanaged(u32, void) = .empty,
+
+    const Substituted = struct { reference: u32, root: Var };
+    const Need = struct { requirement: u32, member: u32 };
+    const no_reference = std.math.maxInt(u32);
+
+    fn deinit(self: *RequirementSharing, gpa: Allocator) void {
+        self.members.deinit(gpa);
+        gpa.free(self.records);
+        gpa.free(self.changes_types);
+        self.images.deinit(gpa);
+        gpa.free(self.first_to_target);
+        gpa.free(self.next_to_target);
+        self.shared.deinit(gpa);
+        self.relation_vars.deinit(gpa);
+        self.standings.deinit(gpa);
+        self.needed.deinit(gpa);
+        self.pending.deinit(gpa);
+        for (self.gained_pairs.values()) |*pairs| pairs.deinit(gpa);
+        self.gained_pairs.deinit(gpa);
+        for (self.own_copies.values()) |*requirements| requirements.deinit(gpa);
+        self.own_copies.deinit(gpa);
+        self.undetermined.deinit(gpa);
+        self.rejected.deinit(gpa);
+    }
+
+    fn isMember(self: *const RequirementSharing, def_idx: ?CIR.Def.Idx) bool {
+        return self.members.contains(def_idx orelse return false);
+    }
+
+    fn cell(self: *const RequirementSharing, requirement: usize, member: usize) usize {
+        return requirement * self.members.count() + member;
+    }
+
+    fn need(self: *RequirementSharing, gpa: Allocator, requirement: usize, member: usize) Allocator.Error!void {
+        const needed = &self.needed.items[self.cell(requirement, member)];
+        if (needed.*) return;
+        needed.* = true;
+        try self.pending.append(gpa, .{ .requirement = @intCast(requirement), .member = @intCast(member) });
+    }
+
+    fn leaveToReference(self: *RequirementSharing, gpa: Allocator, reference: u32, requirement: SchemeDispatchRequirement) Allocator.Error!void {
+        const slot = try self.own_copies.getOrPutValue(gpa, reference, .empty);
+        try slot.value_ptr.append(gpa, requirement);
+    }
+
+    fn gainPairs(self: *RequirementSharing, gpa: Allocator, reference: u32, pairs: []const ModuleEnv.SchemeUsePair) Allocator.Error!void {
+        const slot = try self.gained_pairs.getOrPutValue(gpa, reference, .empty);
+        try slot.value_ptr.appendSlice(gpa, pairs);
+    }
+};
+
 /// Give every definition that generalizes at this boundary the requirements of
 /// the definitions it refers to (design.md "Requirements Of A Recursive
-/// Group"). A reference made before its target generalized shares the target's
-/// variables, so the target's requirements are the user's as well. One attached
-/// to a variable the user's type reaches is part of the user's scheme already.
-/// The others are recorded here:
+/// Group"). A reference made before its target's boundary shares every
+/// variable of the target that its own substitution leaves alone, so what the
+/// target requires of those the user requires too. A requirement attached to a
+/// variable the user's type reaches is part of the user's scheme already. The
+/// others are recorded here:
 ///
 /// - An explicit relation whose variables the user's type reaches joins the
 ///   user's scheme.
@@ -51888,154 +52075,417 @@ const SharedRequirement = struct {
 ///   each use of the user can decide them, and the user's scheme then
 ///   quantifies them (design.md "Scheme Relations Through Unrooted Variables").
 /// - Otherwise nothing can ever decide them, and the reference that leaves them
-///   undetermined is checked as a use of a finished definition is, which
-///   reports it.
+///   undetermined, or the relation's own expression, is checked as a use of a
+///   finished definition is, which reports it.
+///
+/// A reference that instantiates some of the requirement's variables at other
+/// types needs the relation at those types, which its record then pairs with
+/// the target's. A reference from code that does not generalize here shares
+/// nothing: it is checked as a use of a finished definition is.
 ///
 /// `group_defs` are the boundary's own definitions. Definitions of finished
 /// groups that refer back to them generalize here too.
 fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: *Env) Allocator.Error!void {
     if (self.group_stack.items.len == 0) return;
-    const references = self.in_flight_references.items[self.group_stack.items[self.group_stack.items.len - 1].in_flight_references_top..];
+    const frame = self.group_stack.items[self.group_stack.items.len - 1];
+    const references = self.in_flight_references.items[frame.in_flight_references_top..];
     // A definition that refers only to itself shares nothing with another.
     for (references) |reference| {
-        if (reference.user != reference.target) break;
+        if (reference.user.get() != reference.target) break;
     } else return;
 
-    var members: std.AutoArrayHashMapUnmanaged(CIR.Def.Idx, void) = .empty;
-    defer members.deinit(self.gpa);
-    for (group_defs) |def_idx| try members.put(self.gpa, def_idx, {});
+    var sharing: RequirementSharing = .{ .references = references };
+    defer sharing.deinit(self.gpa);
+    for (group_defs) |def_idx| {
+        if (self.defRhsGeneralizes(def_idx)) try sharing.members.put(self.gpa, def_idx, {});
+    }
     var grew = true;
     while (grew) {
         grew = false;
         for (references) |reference| {
-            if (!members.contains(reference.target)) continue;
-            if (!(try members.getOrPut(self.gpa, reference.user)).found_existing) grew = true;
+            const user = reference.user.get() orelse continue;
+            if (!sharing.members.contains(reference.target) or sharing.members.contains(user)) continue;
+            // An open definition generalizes at a boundary of its own.
+            if (self.defInOnStackGroup(user) or !self.defRhsGeneralizes(user)) continue;
+            try sharing.members.put(self.gpa, user, {});
+            grew = true;
         }
     }
-    if (members.count() < 2) return;
+    if (sharing.members.count() < 2) return;
 
-    var shared: std.ArrayListUnmanaged(SharedRequirement) = .empty;
-    defer shared.deinit(self.gpa);
-    var relation_vars: std.ArrayListUnmanaged(Var) = .empty;
-    defer relation_vars.deinit(self.gpa);
-    try self.collectSharedRequirements(members.keys(), &shared, &relation_vars);
-    if (shared.items.len == 0) return;
+    try self.collectSharedRequirements(&sharing);
+    if (sharing.shared.items.len == 0) return;
+    try self.collectReferenceSubstitutions(&sharing, frame.scheme_uses_top);
 
-    // The references to each member, as chains through `next_to_target`.
-    const no_reference = std.math.maxInt(u32);
-    const first_to_target = try self.gpa.alloc(u32, members.count());
-    defer self.gpa.free(first_to_target);
-    @memset(first_to_target, no_reference);
-    const next_to_target = try self.gpa.alloc(u32, references.len);
-    defer self.gpa.free(next_to_target);
-    for (references, next_to_target, 0..) |reference, *next, reference_index| {
-        const target_index = members.getIndex(reference.target) orelse continue;
-        next.* = first_to_target[target_index];
-        first_to_target[target_index] = @intCast(reference_index);
-    }
-
-    // One row per requirement, one column per member.
-    const standings = try self.gpa.alloc(SharedRequirement.Standing, shared.items.len * members.count());
-    defer self.gpa.free(standings);
-    for (members.keys(), 0..) |member, member_index| {
-        try self.judgeSharedRequirements(member, member_index, shared.items, relation_vars.items, standings);
-    }
-
-    // A member needs a requirement its type does not reach when its references
-    // lead to a member whose type does, through members that each leave the
-    // requirement to their uses.
-    var needs = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, members.count());
-    defer needs.deinit(self.gpa);
-    var pending: std.ArrayListUnmanaged(usize) = .empty;
-    defer pending.deinit(self.gpa);
-    var checked_references: std.AutoArrayHashMapUnmanaged(u32, std.ArrayListUnmanaged(SchemeDispatchRequirement)) = .empty;
-    defer {
-        for (checked_references.values()) |*list| list.deinit(self.gpa);
-        checked_references.deinit(self.gpa);
-    }
-    for (shared.items, 0..) |entry, requirement_index| {
-        const row = standings[requirement_index * members.count() ..][0..members.count()];
-        const all_held = for (row) |standing| {
-            if (standing != .held) break false;
-        } else true;
-        if (!all_held) {
-            needs.unsetAll();
-            pending.clearRetainingCapacity();
-            for (row, 0..) |standing, member_index| {
-                if (standing == .held) try pending.append(self.gpa, member_index);
-            }
-            while (pending.pop()) |target_index| {
-                var reference_index = first_to_target[target_index];
-                while (reference_index != no_reference) : (reference_index = next_to_target[reference_index]) {
-                    const user_index = members.getIndex(references[reference_index].user) orelse
-                        unreachable; // the members include every user of a member
-                    switch (row[user_index]) {
-                        .held, .vacuous => {},
-                        .decided_per_use => if (!needs.isSet(user_index)) {
-                            needs.set(user_index);
-                            try pending.append(self.gpa, user_index);
-                        },
-                        .undetermined => {
-                            const slot = try checked_references.getOrPutValue(self.gpa, reference_index, .empty);
-                            try slot.value_ptr.append(self.gpa, entry.requirement);
-                        },
-                    }
-                }
-            }
+    while (sharing.pending.pop()) |needed| {
+        var reference = sharing.first_to_target[needed.member];
+        while (reference != RequirementSharing.no_reference) : (reference = sharing.next_to_target[reference]) {
+            try self.shareAcrossReference(&sharing, needed.requirement, reference);
         }
-        for (members.keys(), row, 0..) |member, standing, member_index| {
-            switch (standing) {
-                .held => if (entry.kind == .explicit) try self.addSharedRequirement(member, entry.requirement),
-                .decided_per_use => if (needs.isSet(member_index)) try self.addSharedRequirement(member, entry.requirement),
-                .undetermined => self.removeSharedRequirement(member, entry),
+    }
+
+    for (sharing.shared.items, 0..) |shared, requirement| {
+        for (sharing.members.keys(), 0..) |member, member_index| {
+            const cell = sharing.cell(requirement, member_index);
+            switch (sharing.standings.items[cell]) {
+                // The member's type carries an attached relation.
+                .held => if (sharing.needed.items[cell] and shared.kind == .explicit) try self.addSharedRequirement(member, shared.requirement),
+                .decided_per_use => if (sharing.needed.items[cell]) try self.addSharedRequirement(member, shared.requirement),
+                .undetermined => self.removeSharedRequirement(member, shared),
                 .vacuous => {},
             }
         }
     }
 
-    for (checked_references.keys(), checked_references.values()) |reference_index, requirements| {
-        const failure_expr = references[reference_index].expr.get() orelse requirements.items[0].failure_expr.get();
-        const region = if (failure_expr) |expr_idx| self.cir.store.getExprRegion(expr_idx) else self.getRegionAt(requirements.items[0].receiver_var);
-        try self.copyRelationsOutward(requirements.items, failure_expr, region, env);
+    for (sharing.own_copies.keys(), sharing.own_copies.values()) |reference_index, requirements| {
+        const reference = references[reference_index];
+        const expr = reference.expr.get() orelse requirements.items[0].failure_expr.get();
+        const region = if (expr) |expr_idx| self.cir.store.getExprRegion(expr_idx) else self.getRegionAt(requirements.items[0].receiver_var);
+        const saved_active_scheme_root = self.active_scheme_root;
+        defer self.active_scheme_root = saved_active_scheme_root;
+        if (!sharing.isMember(reference.user.get())) self.active_scheme_root = reference.owner.get();
+        const substitution = if (sharing.records[reference_index]) |record| self.cir.schemeUsePairs(record) else &.{};
+        try self.copyRelationsOutward(requirements.items, substitution, expr, region, env);
+        try sharing.gainPairs(self.gpa, reference_index, self.scratch_evidence_pairs.items);
+        self.scratch_evidence_pairs.clearRetainingCapacity();
+    }
+    for (sharing.undetermined.items) |requirement| {
+        try self.copyRelationsOutward(&.{requirement}, &.{}, requirement.failure_expr.get(), self.getRegionAt(requirement.receiver_var), env);
+        self.scratch_evidence_pairs.clearRetainingCapacity();
+    }
+    for (sharing.rejected.keys()) |reference_index| try self.rejectInFlightReference(references[reference_index]);
+    for (sharing.gained_pairs.keys(), sharing.gained_pairs.values()) |reference_index, *gained| {
+        try self.extendReferenceUse(references[reference_index], sharing.records[reference_index], gained);
     }
 }
 
-/// The scheme root of a definition that has generalized, or null for one that
-/// stays weak and so shares one instance of its variables with every use.
-fn generalizedDefRoot(self: *Self, def_idx: CIR.Def.Idx) ?Var {
-    const def_var = ModuleEnv.varFrom(def_idx);
-    if (self.types.resolveVar(def_var).desc.rank == .generalized or self.isBindingSchemeVar(def_var)) return def_var;
-    const expr_var = ModuleEnv.varFrom(self.cir.store.getDef(def_idx).expr);
-    if (self.types.resolveVar(expr_var).desc.rank == .generalized or self.isBindingSchemeVar(expr_var)) return expr_var;
-    return null;
+/// Carry a requirement of a reference's target to the definition the reference
+/// is in.
+fn shareAcrossReference(
+    self: *Self,
+    sharing: *RequirementSharing,
+    requirement: u32,
+    reference_index: u32,
+) Allocator.Error!void {
+    const reference = sharing.references[reference_index];
+    const shared = sharing.shared.items[requirement];
+    // The use instantiated the relation itself.
+    const key = switch (shared.kind) {
+        .explicit => shared.requirement.constraint.fn_var,
+        .attached => shared.requirement.receiver_var,
+    };
+    if (sharing.images.contains(.{ .reference = reference_index, .root = self.types.resolveVar(key).var_ })) return;
+    // The target's scheme has parameters its annotation does not state, so the
+    // reference has a record even when it pairs nothing.
+    try sharing.gainPairs(self.gpa, reference_index, &.{});
+
+    const user = if (reference.user.get()) |user| sharing.members.getIndex(user) else null;
+    const user_index = user orelse {
+        try self.noteSharedRequirementForLocalProcedures(reference, shared);
+        return sharing.leaveToReference(self.gpa, reference_index, shared.requirement);
+    };
+
+    const needed: SharedImage = if (sharing.changes_types[reference_index])
+        try self.sharedRequirementImage(sharing, requirement, reference_index)
+    else
+        .itself;
+    const user_requirement: u32 = switch (needed) {
+        .itself => requirement,
+        .relation => |relation| relation,
+        .decided => return sharing.leaveToReference(self.gpa, reference_index, shared.requirement),
+        .rejected => return sharing.rejected.put(self.gpa, reference_index, {}),
+        .grows => return,
+    };
+    switch (sharing.standings.items[sharing.cell(user_requirement, user_index)]) {
+        .held, .decided_per_use => {
+            if (needed == .relation) {
+                const relation = sharing.shared.items[user_requirement].requirement;
+                std.debug.assert(self.scratch_evidence_pairs.items.len == 0);
+                try self.appendSchemeRequirementEvidencePairs(&.{.{
+                    .scheme_receiver_var = shared.requirement.receiver_var,
+                    .receiver_var = relation.receiver_var,
+                    .scheme_fn_var = shared.requirement.constraint.fn_var,
+                    .scheme_value = shared.requirement.constraint.openRowValue(),
+                    .constraint = relation.constraint,
+                    .deferred_generated_codec = relation.deferred_generated_codec,
+                    .carried_by_receiver = false,
+                    .structural_origin = relation.structural_origin,
+                }});
+                try sharing.gainPairs(self.gpa, reference_index, self.scratch_evidence_pairs.items);
+                self.scratch_evidence_pairs.clearRetainingCapacity();
+            }
+            try self.noteSharedRequirementForLocalProcedures(reference, sharing.shared.items[user_requirement]);
+            try sharing.need(self.gpa, user_requirement, user_index);
+        },
+        .undetermined => try sharing.leaveToReference(self.gpa, reference_index, shared.requirement),
+        .vacuous => {},
+    }
 }
 
-/// Collect the explicit relations of `members`' schemes, then one relation for
-/// each quantified variable with constraints that their types reach.
-fn collectSharedRequirements(
+/// A local function whose scheme does not state a requirement that a reference
+/// in its body has depends on the definition around it, whose scheme does, so
+/// it cannot become a procedure of its own (design.md "Requirements Of A
+/// Recursive Group"). Its scheme states only what its type carries.
+fn noteSharedRequirementForLocalProcedures(self: *Self, reference: InFlightReference, shared: SharedRequirement) Allocator.Error!void {
+    var current = reference.owner.get();
+    while (current) |owner| {
+        if (self.scheme_owner_defs.contains(owner)) return;
+        const pattern = self.scheme_owner_local_procedures.get(owner) orelse @as(CIR.Pattern.Idx, @fromBackingInt(@backingInt(owner)));
+        if (self.local_procedure_candidates.getPtr(pattern)) |candidate| {
+            const stated = switch (shared.kind) {
+                .explicit => false,
+                .attached => stated: {
+                    var interface = self.reach_marks.acquire();
+                    defer self.reach_marks.release(&interface);
+                    try self.collectReachableVars(owner, &interface);
+                    break :stated interface.contains(shared.requirement.receiver_var);
+                },
+            };
+            if (!stated) candidate.contextual = true;
+        }
+        const parent = self.scheme_owner_parents.get(owner) orelse return;
+        current = parent.get();
+    }
+}
+
+/// What a reference that instantiates some of its target's variables needs in
+/// place of one of the target's shared requirements.
+const SharedImage = union(enum) {
+    /// The reference changes none of the requirement's variables.
+    itself,
+    /// The relation at the reference's types, as an index of
+    /// `RequirementSharing.shared`.
+    relation: u32,
+    /// The reference's types leave nothing for a use of its user to decide.
+    decided,
+    /// The requirement is a method of a variable the reference shares, whose
+    /// one type the reference would change.
+    rejected,
+    /// The reference passes ever new types to its own recursion, which is
+    /// rejected once the module's types settle (design.md "Polymorphic
+    /// Recursion").
+    grows,
+};
+
+fn sharedRequirementImage(
     self: *Self,
-    members: []const CIR.Def.Idx,
-    shared: *std.ArrayListUnmanaged(SharedRequirement),
-    relation_vars: *std.ArrayListUnmanaged(Var),
-) Allocator.Error!void {
-    var seen: collections.DenseMapUnmanaged(Var, void) = .empty;
-    defer seen.deinit(self.gpa);
-    for (members) |member| {
-        const root = self.generalizedDefRoot(member) orelse continue;
-        const scheme_idx = self.typeSchemeIndexForRoot(root) orelse continue;
-        for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
-            if (!requirement.deferred_generated_codec) continue;
-            if ((try seen.getOrPut(self.gpa, self.types.resolveVar(requirement.constraint.fn_var).var_)).found_existing) continue;
-            try shared.append(self.gpa, try self.sharedExplicitRequirement(requirement, relation_vars));
+    sharing: *RequirementSharing,
+    requirement: u32,
+    reference_index: u32,
+) Allocator.Error!SharedImage {
+    const shared = sharing.shared.items[requirement];
+    var relation = self.reach_sets.acquire();
+    defer self.reach_sets.release(&relation);
+    try self.collectReachableVars(shared.requirement.receiver_var, &relation);
+    try self.collectReachableVars(shared.requirement.constraint.fn_var, &relation);
+
+    var images = self.reach_sets.acquire();
+    defer self.reach_sets.release(&images);
+    self.var_map.clearRetainingCapacity();
+    var changed = false;
+    var vars = relation.constKeyIterator();
+    while (vars.next()) |var_| {
+        const desc = self.types.resolveVar(var_).desc;
+        if (desc.rank != .generalized or !canonical_type_keys.isIdentityVariable(desc)) continue;
+        const image = sharing.images.get(.{ .reference = reference_index, .root = var_ }) orelse var_;
+        if (image != var_) changed = true;
+        try self.var_map.put(var_, image);
+        try self.collectReachableVars(image, &images);
+    }
+    if (!changed) return .itself;
+    switch (shared.kind) {
+        .explicit => {},
+        .attached => return .rejected,
+    }
+    if (self.generalizedIdentityCount(&images) == 0) return .decided;
+
+    var instantiator = self.baseInstantiator(.generalized, .fresh_flex);
+    instantiator.polarity_var_behavior = .close;
+    const copy = (try self.copySchemeDispatchRequirement(shared.requirement, &instantiator, false)) orelse
+        unreachable; // skip_shared_receiver_copies is false, so the requirement is copied
+    const reference = sharing.references[reference_index];
+    const expr = reference.expr.get() orelse shared.requirement.failure_expr.get();
+    try self.setCopiedVarsRegion(instantiator.var_map, if (expr) |expr_idx| self.cir.store.getExprRegion(expr_idx) else self.getRegionAt(shared.requirement.receiver_var));
+    const copied: SchemeDispatchRequirement = .{
+        .receiver_var = copy.receiver_var,
+        .constraint = copy.constraint,
+        .deferred_generated_codec = true,
+        .pristine_codec_is_scheme_only = true,
+        .failure_expr = .of(expr),
+        .structural_origin = copy.structural_origin,
+    };
+
+    const shape = try self.sharedRequirementShape(copied);
+    for (sharing.shared.items, 0..) |*existing, index| {
+        const known = switch (existing.kind) {
+            .explicit => |*explicit| explicit,
+            .attached => continue,
+        };
+        if (!existing.requirement.constraint.fn_name.eql(copied.constraint.fn_name)) continue;
+        if (known.shape == null) known.shape = try self.sharedRequirementShape(existing.requirement);
+        if (std.mem.eql(u8, &known.shape.?, &shape)) return .{ .relation = @intCast(index) };
+    }
+
+    // A recursion passes each of its type variables through unchanged or
+    // replaces it with a type that has none, so a relation carried around it
+    // again has fewer.
+    const identity_count = self.generalizedIdentityCount(&images);
+    var ancestor = requirement;
+    while (sharing.shared.items[ancestor].kind.explicit.derivation) |derivation| {
+        if (derivation.reference == reference_index and derivation.identity_count <= identity_count) return .grows;
+        ancestor = derivation.requirement;
+    }
+
+    try self.scheme_deferred_codec_constraint_fns.put(self.gpa, self.types.resolveVar(copied.constraint.fn_var).var_, {});
+    var derived = try self.sharedExplicitRequirement(copied, &sharing.relation_vars);
+    derived.kind.explicit.shape = shape;
+    derived.kind.explicit.derivation = .{ .requirement = requirement, .reference = reference_index, .identity_count = identity_count };
+    const index: u32 = @intCast(sharing.shared.items.len);
+    try sharing.shared.append(self.gpa, derived);
+    try self.judgeSharedRequirements(sharing, index);
+    return .{ .relation = index };
+}
+
+fn generalizedIdentityCount(self: *const Self, vars: *const collections.EpochBitSet(Var, .insertion)) u32 {
+    var count: u32 = 0;
+    var iter = vars.constKeyIterator();
+    while (iter.next()) |var_| {
+        const desc = self.types.resolveVar(var_).desc;
+        if (desc.rank == .generalized and canonical_type_keys.isIdentityVariable(desc)) count += 1;
+    }
+    return count;
+}
+
+/// A key two explicit relations of one method share exactly when they are the
+/// same relation of the same variables.
+fn sharedRequirementShape(self: *Self, requirement: SchemeDispatchRequirement) Allocator.Error![32]u8 {
+    var relation = self.reach_sets.acquire();
+    defer self.reach_sets.release(&relation);
+    try self.collectReachableVars(requirement.constraint.fn_var, &relation);
+    var identities = collections.DenseMap(Var, void).init(self.gpa);
+    defer identities.deinit();
+    var vars = relation.constKeyIterator();
+    while (vars.next()) |var_| {
+        if (canonical_type_keys.isIdentityVariable(self.types.resolveVar(var_).desc)) try identities.put(var_, {});
+    }
+    return (try self.canonical_key_writer.fromVarWithAnchoredIdentities(requirement.constraint.fn_var, &identities)).bytes;
+}
+
+/// Find the record of every reference to a member and the types it gives the
+/// member's variables. A local name's lookups are all one reference.
+fn collectReferenceSubstitutions(self: *Self, sharing: *RequirementSharing, scheme_uses_top: usize) Allocator.Error!void {
+    const references = sharing.references;
+    sharing.records = try self.gpa.alloc(?u32, references.len);
+    @memset(sharing.records, null);
+    sharing.changes_types = try self.gpa.alloc(bool, references.len);
+    @memset(sharing.changes_types, false);
+    sharing.first_to_target = try self.gpa.alloc(u32, sharing.members.count());
+    @memset(sharing.first_to_target, RequirementSharing.no_reference);
+    sharing.next_to_target = try self.gpa.alloc(u32, references.len);
+
+    var by_use: std.AutoHashMapUnmanaged(InFlightReference.Use, u32) = .empty;
+    defer by_use.deinit(self.gpa);
+    for (references, sharing.next_to_target, 0..) |reference, *next, reference_index| {
+        next.* = RequirementSharing.no_reference;
+        const target_index = sharing.members.getIndex(reference.target) orelse continue;
+        const use = try by_use.getOrPut(self.gpa, reference.use);
+        if (use.found_existing) continue;
+        use.value_ptr.* = @intCast(reference_index);
+        next.* = sharing.first_to_target[target_index];
+        sharing.first_to_target[target_index] = @intCast(reference_index);
+    }
+
+    for (self.cir.scheme_uses.items()[scheme_uses_top..], scheme_uses_top..) |record, record_index| {
+        const use: InFlightReference.Use = switch (@as(ModuleEnv.SchemeUseRecord.Slot, @fromBackingInt(record.slot_kind))) {
+            .value_use, .shared_value_use => .{ .value = @fromBackingInt(record.node_idx) },
+            .dispatch_target, .recursive_dispatch_target => .{ .dispatch = @fromBackingInt(record.slot_data) },
+            .nested_function_use, .recursive_reference, .platform_requirement, .recursive_value_reference, .where_method_use => continue,
+        };
+        const reference_index = by_use.get(use) orelse continue;
+        if (sharing.records[reference_index] != null) continue;
+        sharing.records[reference_index] = @intCast(record_index);
+        for (self.cir.schemeUsePairs(@intCast(record_index))) |pair| {
+            const root = self.types.resolveVar(@fromBackingInt(pair.old_var)).var_;
+            const image = try sharing.images.getOrPut(self.gpa, .{ .reference = reference_index, .root = root });
+            if (image.found_existing) continue;
+            image.value_ptr.* = self.types.resolveVar(@fromBackingInt(pair.fresh_var)).var_;
+            if (image.value_ptr.* != root) sharing.changes_types[reference_index] = true;
         }
     }
+}
+
+/// Add the pairs a boundary gave a reference to its scheme-use record.
+fn extendReferenceUse(
+    self: *Self,
+    reference: InFlightReference,
+    record: ?u32,
+    gained: *std.ArrayListUnmanaged(ModuleEnv.SchemeUsePair),
+) Allocator.Error!void {
+    if (record) |record_index| {
+        if (gained.items.len == 0) return;
+        try gained.insertSlice(self.gpa, 0, self.cir.schemeUsePairs(record_index));
+        try self.canonicalizeSchemeUsePairs(gained);
+        return self.cir.replaceSchemeUsePairs(record_index, gained.items);
+    }
+    try self.canonicalizeSchemeUsePairs(gained);
+    const scheme_root = ModuleEnv.varFrom(self.cir.store.getDef(reference.target).expr);
+    switch (reference.use) {
+        .value => |expr_idx| try self.cir.recordSchemeUse(@backingInt(expr_idx), .value_use, 0, scheme_root, gained.items),
+        .dispatch => |fn_var| try self.cir.recordSchemeUse(
+            if (reference.expr.get()) |expr_idx| @backingInt(expr_idx) else 0,
+            .dispatch_target,
+            @backingInt(fn_var),
+            scheme_root,
+            gained.items,
+        ),
+    }
+}
+
+/// Report a reference whose types change the one type a method of a variable
+/// it shares with its target has, and retire the reference.
+fn rejectInFlightReference(self: *Self, reference: InFlightReference) Allocator.Error!void {
+    const use_var = if (reference.expr.get()) |expr_idx| ModuleEnv.varFrom(expr_idx) else switch (reference.use) {
+        .value => |expr_idx| ModuleEnv.varFrom(expr_idx),
+        .dispatch => |fn_var| fn_var,
+    };
+    const def = self.cir.store.getDef(reference.target);
+    _ = try self.appendTypeMismatch(ModuleEnv.varFrom(def.expr), use_var, .{ .predeclared_use = .{
+        .region = self.getRegionAt(use_var),
+        .def_name = self.getPatternIdent(def.pattern),
+    } });
+    if (reference.expr.get()) |expr_idx| {
+        try self.markErroneousValueExpr(expr_idx);
+    } else {
+        try self.markErroneous(use_var);
+    }
+}
+
+/// Collect the explicit relations of the members' schemes, then one relation
+/// for each quantified variable with constraints that their types reach, and
+/// what each member's type says of them. The members that hold one need it.
+fn collectSharedRequirements(self: *Self, sharing: *RequirementSharing) Allocator.Error!void {
+    const members = sharing.members.keys();
+    var holders: std.ArrayListUnmanaged(RequirementSharing.Need) = .empty;
+    defer holders.deinit(self.gpa);
+    var seen: collections.DenseMapUnmanaged(Var, u32) = .empty;
+    defer seen.deinit(self.gpa);
+    for (members, 0..) |member, member_index| {
+        const scheme_idx = self.defTypeSchemeIndex(member) orelse continue;
+        for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
+            if (!requirement.deferred_generated_codec) continue;
+            const slot = try seen.getOrPut(self.gpa, self.types.resolveVar(requirement.constraint.fn_var).var_);
+            if (!slot.found_existing) {
+                slot.value_ptr.* = @intCast(sharing.shared.items.len);
+                try sharing.shared.append(self.gpa, try self.sharedExplicitRequirement(requirement, &sharing.relation_vars));
+            }
+            try holders.append(self.gpa, .{ .requirement = slot.value_ptr.*, .member = @intCast(member_index) });
+        }
+    }
+    const explicit_count = sharing.shared.items.len;
 
     var reached = self.reach_sets.acquire();
     defer self.reach_sets.release(&reached);
-    for (members) |member| {
-        const root = self.generalizedDefRoot(member) orelse continue;
-        try self.collectReachableVars(root, &reached);
-    }
+    for (members) |member| try self.collectReachableVars(ModuleEnv.varFrom(self.cir.store.getDef(member).expr), &reached);
     var iter = reached.constKeyIterator();
     while (iter.next()) |var_| {
         const resolved = self.types.resolveVar(var_);
@@ -52052,7 +52502,7 @@ fn collectSharedRequirements(
             break;
         }
         if (relation.receiver != .open_row_value) relation.extra = .ofNumeral(.none);
-        try shared.append(self.gpa, .{
+        try sharing.shared.append(self.gpa, .{
             .requirement = .{
                 .receiver_var = resolved.var_,
                 .constraint = relation,
@@ -52065,45 +52515,56 @@ fn collectSharedRequirements(
             .kind = .{ .attached = .{ .defaults = self.specializationDefaultTargetForConstraints(constraints) != null } },
         });
     }
+    if (sharing.shared.items.len == 0) return;
+    try self.judgeSharedRequirements(sharing, 0);
+
+    for (holders.items) |holder| {
+        if (sharing.standings.items[sharing.cell(holder.requirement, holder.member)] == .undetermined) {
+            try sharing.undetermined.append(self.gpa, sharing.shared.items[holder.requirement].requirement);
+        } else {
+            try sharing.need(self.gpa, holder.requirement, holder.member);
+        }
+    }
+    for (explicit_count..sharing.shared.items.len) |requirement| {
+        for (0..members.len) |member| {
+            if (sharing.standings.items[sharing.cell(requirement, member)] == .held) try sharing.need(self.gpa, requirement, member);
+        }
+    }
 }
 
-/// Fill `member_index`'s column of `standings`.
-fn judgeSharedRequirements(
-    self: *Self,
-    member: CIR.Def.Idx,
-    member_index: usize,
-    shared: []const SharedRequirement,
-    relation_vars: []const Var,
-    standings: []SharedRequirement.Standing,
-) Allocator.Error!void {
-    const member_count = standings.len / shared.len;
-    const root = self.generalizedDefRoot(member) orelse {
-        for (0..shared.len) |index| standings[index * member_count + member_index] = .vacuous;
-        return;
-    };
-    var interface = self.reach_marks.acquire();
-    defer self.reach_marks.release(&interface);
-    try self.collectReachableVars(root, &interface);
-    for (shared, 0..) |entry, index| {
-        standings[index * member_count + member_index] = switch (entry.kind) {
-            .explicit => |explicit| explicit: {
-                for (explicit.undecided.slice(relation_vars)) |var_| {
-                    if (!interface.contains(var_)) break :explicit .undetermined;
-                }
-                for (explicit.inputs.slice(relation_vars)) |var_| {
-                    if (interface.contains(var_)) break :explicit .held;
-                }
-                break :explicit .decided_per_use;
-            },
-            .attached => |attached| if (interface.contains(entry.requirement.receiver_var))
-                .held
-            else if (attached.defaults)
-                .decided_per_use
-            else if (self.varHasBodyRequiredContract(entry.requirement.receiver_var))
-                .undetermined
-            else
-                .vacuous,
-        };
+/// Fill the rows of `standings` and `needed` for the requirements from
+/// `first` on.
+fn judgeSharedRequirements(self: *Self, sharing: *RequirementSharing, first: usize) Allocator.Error!void {
+    const member_count = sharing.members.count();
+    std.debug.assert(sharing.standings.items.len == first * member_count);
+    const shared = sharing.shared.items;
+    try sharing.standings.resize(self.gpa, shared.len * member_count);
+    try sharing.needed.appendNTimes(self.gpa, false, (shared.len - first) * member_count);
+    for (sharing.members.keys(), 0..) |member, member_index| {
+        var interface = self.reach_marks.acquire();
+        defer self.reach_marks.release(&interface);
+        try self.collectReachableVars(ModuleEnv.varFrom(self.cir.store.getDef(member).expr), &interface);
+        for (shared[first..], first..) |entry, index| {
+            sharing.standings.items[sharing.cell(index, member_index)] = switch (entry.kind) {
+                .explicit => |explicit| explicit: {
+                    for (explicit.undecided.slice(sharing.relation_vars.items)) |var_| {
+                        if (!interface.contains(var_)) break :explicit .undetermined;
+                    }
+                    for (explicit.inputs.slice(sharing.relation_vars.items)) |var_| {
+                        if (interface.contains(var_)) break :explicit .held;
+                    }
+                    break :explicit .decided_per_use;
+                },
+                .attached => |attached| if (interface.contains(entry.requirement.receiver_var))
+                    .held
+                else if (attached.defaults)
+                    .decided_per_use
+                else if (self.varHasBodyRequiredContract(entry.requirement.receiver_var))
+                    .undetermined
+                else
+                    .vacuous,
+            };
+        }
     }
 }
 
@@ -52171,29 +52632,45 @@ fn sharedExplicitRequirement(
     } } };
 }
 
+/// The variables a definition's scheme can be indexed under.
+fn defSchemeVars(self: *const Self, def_idx: CIR.Def.Idx) [5]?Var {
+    const def = self.cir.store.getDef(def_idx);
+    return .{
+        ModuleEnv.varFrom(def.expr),
+        // A closure's boundary is its lambda's when it is checked alone.
+        if (self.cir.store.exprAs(def.expr, .e_closure)) |closure| ModuleEnv.varFrom(closure.lambda_idx) else null,
+        ModuleEnv.varFrom(def.pattern),
+        ModuleEnv.varFrom(def_idx),
+        self.predeclaredSchemeVar(def_idx),
+    };
+}
+
+fn defTypeSchemeIndex(self: *Self, def_idx: CIR.Def.Idx) ?usize {
+    for (self.defSchemeVars(def_idx)) |scheme_var| {
+        if (self.typeSchemeIndexForRoot(scheme_var orelse continue)) |scheme_idx| return scheme_idx;
+    }
+    return null;
+}
+
 fn addSharedRequirement(self: *Self, member: CIR.Def.Idx, requirement: SchemeDispatchRequirement) Allocator.Error!void {
-    const root = self.generalizedDefRoot(member) orelse
-        unreachable; // a weak definition's every standing is `.vacuous`
-    const def = self.cir.store.getDef(member);
-    const aliases = [_]?Var{ ModuleEnv.varFrom(def.expr), ModuleEnv.varFrom(def.pattern), ModuleEnv.varFrom(member), self.predeclaredSchemeVar(member) };
-    const scheme_root = for (aliases) |alias| {
-        if (self.type_scheme_by_var.contains(alias orelse continue)) break alias.?;
-    } else root;
-    const scheme_idx = try self.ensureTypeScheme(scheme_root, .generalized);
+    const scheme_idx = self.defTypeSchemeIndex(member) orelse
+        try self.ensureTypeScheme(ModuleEnv.varFrom(self.cir.store.getDef(member).expr), .generalized);
+    const scheme_root = self.type_schemes.items[scheme_idx].root_var;
     if (!self.typeSchemeHasRequirement(scheme_idx, requirement.receiver_var, requirement.constraint)) {
         try self.type_schemes.items[scheme_idx].dispatch_requirements.append(self.gpa, requirement);
     }
     // A binding whose scheme holds a requirement is a scheme even when its
     // type has no variable of its own.
     try self.markBindingSchemeVar(scheme_root);
-    for (aliases) |alias| if (alias) |alias_var| try self.bindTypeSchemeVar(scheme_root, alias_var);
+    for (self.defSchemeVars(member)) |scheme_var| {
+        if (scheme_var) |alias_var| try self.bindTypeSchemeVar(scheme_root, alias_var);
+    }
 }
 
 /// Take `shared` from the scheme of a definition that can never decide it: an
 /// explicit relation itself, or every relation on an undetermined variable.
 fn removeSharedRequirement(self: *Self, member: CIR.Def.Idx, shared: SharedRequirement) void {
-    const root = self.generalizedDefRoot(member) orelse return;
-    const scheme_idx = self.typeSchemeIndexForRoot(root) orelse return;
+    const scheme_idx = self.defTypeSchemeIndex(member) orelse return;
     const fn_root = self.types.resolveVar(shared.requirement.constraint.fn_var).var_;
     const receiver_root = self.types.resolveVar(shared.requirement.receiver_var).var_;
     const requirements = &self.type_schemes.items[scheme_idx].dispatch_requirements;
@@ -57622,6 +58099,7 @@ fn instantiateDispatchTargetMethodVar(
     if (predeclared_annotation != null) {
         try self.recordPredeclaredDispatchUse(
             method_lookup.binding.def_idx,
+            self.dispatchRelationOwner(constraint.fn_var),
             evidence.dispatch_target.node_idx,
             constraint.fn_var,
             method_type_var,
@@ -59965,14 +60443,18 @@ fn resolveDispatchTargetMethodVar(
         std.debug.assert(existing.parent_constraint_fn_var == collections.OptionalId(Var).of(parent_constraint_fn_var));
         return existing.method_var;
     }
-    // A target that has not generalized is shared, not instantiated, exactly
-    // as a lookup that names it shares it.
+    // A target whose requirements are not final is referred to as a lookup
+    // that names it would be. `recordPredeclaredDispatchUse` records a use of
+    // an annotated one.
     if (predeclared_scheme_for_method == null and method_lookup.is_this_module) {
         const target_def = method_lookup.binding.def_idx;
-        if (cycle_method_expr_var != null or self.defInOnStackGroup(target_def) or
-            self.in_flight_group_members.contains(target_def))
-        {
-            try self.recordInFlightReference(self.dispatchRelationOwner(constraint.fn_var), target_def, failure_expr orelse constraintIntroExpr(constraint));
+        if (cycle_method_expr_var != null or self.defIsInFlight(target_def)) {
+            try self.recordInFlightReference(
+                self.dispatchRelationOwner(constraint.fn_var),
+                target_def,
+                failure_expr orelse constraintIntroExpr(constraint),
+                .{ .dispatch = constraint.fn_var },
+            );
         }
     }
 
@@ -67957,7 +68439,9 @@ fn instantiateGeneratedCodecMethodTarget(
     region: Region,
 ) Allocator.Error!Var {
     const method_type_var: Var = ModuleEnv.varFrom(method_lookup.binding.type_node_idx);
-    const predeclared_scheme = if (method_lookup.is_this_module)
+    // A method whose group has finished is used through its own scheme, which
+    // states requirements its annotation does not.
+    const predeclared_scheme = if (method_lookup.is_this_module and !self.defGroupIsChecked(method_lookup.binding.def_idx))
         self.predeclaredSchemeVar(method_lookup.binding.def_idx)
     else
         null;
@@ -68005,6 +68489,7 @@ fn instantiateGeneratedCodecMethodTarget(
     if (predeclared_scheme != null) {
         try self.recordPredeclaredDispatchUse(
             method_lookup.binding.def_idx,
+            null,
             0,
             evidence_var,
             method_type_var,

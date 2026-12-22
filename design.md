@@ -7734,12 +7734,14 @@ recorded separately: evidence already finds them through the type.
 ### Requirements Of A Recursive Group
 
 A reference to a definition that has not generalized shares the definition's
-own type variables (the ML binding-group rule, above). What the definition
-requires of those variables, the referring definition requires too, whatever
-its own type says. In
+own type variables (the ML binding-group rule, above). A reference to an
+annotated one instantiates its annotation instead, and shares every variable
+the annotation does not mention, as uses share an annotation's `_`. What the
+definition requires of the shared variables, the referring definition requires
+too, whatever its own type says. In
 
 ```roc
-show = |n, v| if n == 0 Json.to_str({ v }) else count(n - 1)
+show = |n, v| if n == 0 Json.to_str({ v: v }) else count(n - 1)
 
 count = |n| show(n, 41)
 ```
@@ -7751,8 +7753,8 @@ yet a call of `count` runs `show` at some `a` and must supply both.
 
 The boundary that generalizes the definitions decides this
 (`Check.shareInFlightRequirements`). The checker records each reference made
-to a definition that has not generalized, whether the reference is written as
-a name or selected by a static dispatch: which definition refers, which it
+to a definition whose boundary has not run, whether the reference is written
+as a name or selected by a static dispatch: which definition refers, which it
 refers to, and where (`Check.in_flight_references`). A group nested in another
 group's traversal can refer back to it, so the finished group's references
 pass to the enclosing group, whose boundary generalizes both. For each
@@ -7773,6 +7775,42 @@ from its holders back to their users and gives each user one answer:
   as a use of a finished definition is, and reports what such a use reports.
 - **Vacuous.** The requirement dispatches only on a value of the undetermined
   type, and no such value exists. Nothing is recorded.
+
+A reference to an annotated member can use it at other types than the group's
+own. In
+
+```roc
+encode : a, U64 -> Str where [a.Json.Encodable([])]
+encode = |x, n| encode_both(x, 7, n)
+
+encode_both = |x, y, n| if n == 0 Json.to_str({ x, y }) else encode("s", n - 1)
+```
+
+`encode` requires the codec of `{ x : a, y : b }`, where `b` is the type of its
+`7`. The use in `encode_both` replaces `a` with `Str` and shares `b`, so
+`encode_both` requires the codec of `{ x : Str, y : b }` as well, and the use's
+record pairs the two relations. That requirement then follows the references as
+any other does. Two that are the same relation of the same variables are one.
+A recursion passes each type variable through unchanged or replaces it with a
+type that has none (Polymorphic Recursion), so a relation carried around it
+again has fewer variables, and the propagation ends; one that would not get
+smaller belongs to a recursion that rule rejects, and is carried no further. A
+requirement attached to a shared variable `b` is a method of `b`, which has one
+type wherever the group uses `b`; a use whose types would change that type is a
+Type Mismatch, as an unsatisfiable predeclared use is.
+
+A reference from outside the group shares nothing. A static dispatch can select
+an annotated method before the method's group is checked, from a definition the
+group does not refer to, and a generated codec's call belongs to no definition.
+The boundary gives such a use its own copy of every requirement its record does
+not pair yet, as a use of the finished definition would have.
+
+A local function that contains such a reference needs the requirement too, and
+its boundary ran before the group's. When its own type carries the requirement
+its scheme states it. Otherwise the function depends on the type context of
+the definition around it, as one that names an enclosing type variable does, so
+it is never a promoted local procedure (`Check.LocalProcedureCandidate`), and
+its evidence comes from the enclosing scheme.
 
 A definition whose references are only mentions takes no requirement from
 them: `_ = show` binds nothing, and a local `g = show` refers to `show` only
@@ -9545,7 +9583,9 @@ promotion while it already walks the body: each `s_decl` of a lambda or
 closure is a candidate, every local lookup, rigid-variable use (a
 type-rooted call or associated lookup through a type variable alias such as
 `Outer : a` among them, wherever the alias is declared), and reference to a
-local type declaration records the candidate depths it crosses, and the
+local type declaration records the candidate depths it crosses, the enclosing
+group's boundary records each candidate that needs a requirement only the
+enclosing definition states (Requirements Of A Recursive Group), and the
 greatest fixpoint over references between candidates removes every candidate
 that reaches a contextual one. A reference to a local type declaration makes
 the candidates it crosses contextual, from the shallowest of the variables,
