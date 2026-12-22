@@ -3167,10 +3167,10 @@ test "naming constants that all point at one another visits each a fixed number 
     }
     var content = try ContentNames.initItems(testing.allocator, items);
     defer content.deinit();
-    var distinct = std.StringHashMap(void).init(testing.allocator);
-    defer distinct.deinit();
-    for (names) |name| try distinct.put(content.of(name), {});
-    try testing.expectEqual(@as(usize, count), distinct.count());
+    var content_names = std.StringHashMap(void).init(testing.allocator);
+    defer content_names.deinit();
+    for (names) |name| try content_names.put(content.of(name), {});
+    try testing.expectEqual(@as(usize, count), content_names.count());
 }
 
 test "combined sets keep the program-local constants of each set apart" {
