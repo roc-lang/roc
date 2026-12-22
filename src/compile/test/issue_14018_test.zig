@@ -159,70 +159,9 @@ fn appendAfterDependencies(
     try order.append(allocator, artifact);
 }
 
-/// Check and evaluate the app at `app_path`, then lower every module's Boxy
-/// unit after the units it depends on.
-fn lowerEveryUnit(allocator: std.mem.Allocator, io: std.Io, app_path: []const u8) !void {
-    const boxy = @import("postcheck").Boxy;
-    var builtin_modules = try eval.BuiltinModules.init(allocator, io);
-    defer builtin_modules.deinit();
-    var coord = try Coordinator.init(
-        allocator,
-        .single_threaded,
-        1,
-        roc_target.RocTarget.detectNative(),
-        &builtin_modules,
-        compiler_identity.compatibilityId(),
-        null,
-        CoreCtx.os(allocator, allocator, io),
-        .boxy,
-    );
-    defer coord.deinit();
-    coord.enable_hosted_transform = true;
-    var arena = base.SingleThreadArena.init(allocator);
-    defer arena.deinit();
-    try coord.start();
-    try coord.discoverAppFromPath(arena.allocator(), .{ .entry_path = app_path });
-    try coord.coordinatorLoop();
-    try std.testing.expect(!coord.hasUserErrors());
-    try coord.finishCheckedProgram(.executable_artifacts);
-    try std.testing.expect(!coord.hasUserErrors());
-
-    const app = coord.appRootCheckedArtifact();
-    var placed: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
-    defer placed.deinit(allocator);
-    var order: std.ArrayList(*const Artifact) = .empty;
-    defer order.deinit(allocator);
-    try appendAfterDependencies(allocator, &coord, app, &placed, &order);
-
-    const views = try allocator.alloc(check.CheckedArtifact.ImportedModuleView, order.items.len);
-    defer allocator.free(views);
-    for (order.items, views) |artifact, *view| view.* = check.CheckedArtifact.importedView(artifact);
-    var names = try lir.CheckedPipeline.BoxyModuleNames.fromViews(allocator, views);
-    defer names.deinit(allocator);
-    var interfaces = lir.CheckedPipeline.BoxyExportInterfaces.init(allocator, io);
-    defer interfaces.deinit();
-    for (order.items) |artifact| {
-        var unit = try boxy.run(allocator, .{
-            .modules = .{ .root = check.CheckedArtifact.loweringView(artifact), .imports = try coord.collectImportedArtifactViews(arena.allocator(), artifact) },
-            .roots = .{ .requests = &.{} },
-            .target_usize = base.target.TargetUsize.native,
-            .unit = .{ .module = .{
-                .imports = &interfaces,
-                .root = false,
-                .names = &names,
-                .hosted_bindings = try coord.libraryHostedBindings(artifact, arena.allocator()),
-            } },
-        });
-        defer unit.lir_result.deinit();
-        defer unit.runtime_schemas.deinit();
-        defer static_data_exports.deinitStaticData(allocator, unit.static_data);
-        defer if (unit.retained) |retained| retained.deinit();
-        try interfaces.putUnit(&unit.lir_result);
-    }
-}
-
 test "issue 14018: a stored constant's recipe restores polymorphic instances through its own module's roots" {
     if (is_freestanding) return error.SkipZigTest;
+    const boxy = @import("postcheck").Boxy;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     // Which module's instance root comes first follows the modules' checked
@@ -242,6 +181,64 @@ test "issue 14018: a stored constant's recipe restores polymorphic instances thr
         }
         const app_path = try tmp_dir.dir.realPathFileAlloc(io, "main.roc", allocator);
         defer allocator.free(app_path);
-        try lowerEveryUnit(allocator, io, app_path);
+
+        // Check and evaluate the app, then lower every module's Boxy unit
+        // after the units it depends on.
+        var builtin_modules = try eval.BuiltinModules.init(allocator, io);
+        defer builtin_modules.deinit();
+        var coord = try Coordinator.init(
+            allocator,
+            .single_threaded,
+            1,
+            roc_target.RocTarget.detectNative(),
+            &builtin_modules,
+            compiler_identity.compatibilityId(),
+            null,
+            CoreCtx.os(allocator, allocator, io),
+            .boxy,
+        );
+        defer coord.deinit();
+        coord.enable_hosted_transform = true;
+        var arena = base.SingleThreadArena.init(allocator);
+        defer arena.deinit();
+        try coord.start();
+        try coord.discoverAppFromPath(arena.allocator(), .{ .entry_path = app_path });
+        try coord.coordinatorLoop();
+        try std.testing.expect(!coord.hasUserErrors());
+        try coord.finishCheckedProgram(.executable_artifacts);
+        try std.testing.expect(!coord.hasUserErrors());
+
+        const app = coord.appRootCheckedArtifact();
+        var placed: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
+        defer placed.deinit(allocator);
+        var order: std.ArrayList(*const Artifact) = .empty;
+        defer order.deinit(allocator);
+        try appendAfterDependencies(allocator, &coord, app, &placed, &order);
+
+        const views = try allocator.alloc(check.CheckedArtifact.ImportedModuleView, order.items.len);
+        defer allocator.free(views);
+        for (order.items, views) |artifact, *view| view.* = check.CheckedArtifact.importedView(artifact);
+        var names = try lir.CheckedPipeline.BoxyModuleNames.fromViews(allocator, views);
+        defer names.deinit(allocator);
+        var interfaces = lir.CheckedPipeline.BoxyExportInterfaces.init(allocator, io);
+        defer interfaces.deinit();
+        for (order.items) |artifact| {
+            var unit = try boxy.run(allocator, .{
+                .modules = .{ .root = check.CheckedArtifact.loweringView(artifact), .imports = try coord.collectImportedArtifactViews(arena.allocator(), artifact) },
+                .roots = .{ .requests = &.{} },
+                .target_usize = base.target.TargetUsize.native,
+                .unit = .{ .module = .{
+                    .imports = &interfaces,
+                    .root = false,
+                    .names = &names,
+                    .hosted_bindings = try coord.libraryHostedBindings(artifact, arena.allocator()),
+                } },
+            });
+            defer unit.lir_result.deinit();
+            defer unit.runtime_schemas.deinit();
+            defer static_data_exports.deinitStaticData(allocator, unit.static_data);
+            defer if (unit.retained) |retained| retained.deinit();
+            try interfaces.putUnit(&unit.lir_result);
+        }
     }
 }
