@@ -20512,10 +20512,10 @@ identifies dependencies that affect meaning; it is not a payload-integrity check
 A cached object's header records its total byte length. Loading compares it
 with the loaded slice's length, without another file-size syscall or hashing
 serialized export records. Complete entries are trusted compiler-produced data.
-In a compile-time program that stores function values, each table ends with a
-producer identity and table ordinal, by which the stored function writer reads a
-function value's table inputs across cached units (design.md "Stored
-Function Values").
+In a compile-time program that stores function values, each of the program's
+own tables ends with its ordinal, by which the stored function writer reads a
+function value's table inputs; a loaded unit's tables are identified by address
+("Function Values Of Loaded Units").
 
 #### Dynamic Values In LIR
 
@@ -21563,8 +21563,8 @@ A linked CTFE root program uses module-unit identities to call its imports,
 but produces no module interface: nothing links against that program. Its
 `compile_time` flag excludes both definition-worker seeding and exported
 table-needs serialization; only its requested roots and their dependencies
-are lowered. Ordinary object producers and compiler-only function-metadata
-producers keep `compile_time = false` and emit their complete module interface.
+are lowered. Object producers keep `compile_time = false` and emit their
+complete module interface.
 
 A module test below an owning app uses the selected platform header without
 checking the platform body. Its hosted library units still implement the same
@@ -21573,7 +21573,7 @@ dispatch slot, and the target module's checked declarations identify its worker.
 The unit's object key covers its own resolved slots, not the command that
 requested it or how the loader will bind its external symbols. A hosted unit
 publishes its exports before an importing unit can lower a call against them.
-Function-storage metadata does not turn a producer into a CTFE root program.
+Recording function metadata does not turn a producer into a CTFE root program.
 
 #### Caching Under `.boxy`
 
@@ -21792,8 +21792,7 @@ under the running compiler and serves the unit from the table when one
 equals the unit's key, before it looks in the cache. Every other key misses
 the table and takes the ordinary cache path unchanged: a `v1` CPU-level host
 (its target name differs), another target, another opt, a test unit with
-expect sites, the compiler-only function-value variant (`functionUnitKey`),
-and a link in which another module shares the Builtin's stable name, which
+expect sites, and a link in which another module shares the Builtin's stable name, which
 names the Builtin by content.
 
 The entry is built by a Debug host tool (src/build/builtin_unit.zig): the
@@ -22321,21 +22320,28 @@ The analysis is created on first demand and freed with the lowering; it writes
 no cache files, changes no checked identities, and retains no second type
 representation.
 
-#### Cached Function-Value Evaluation Units
+#### Function Values Of Loaded Units
 
-An evaluation that stores function-containing constants may demand imported
-compiler-only units. These remain per-module content-addressed cache entries, under
-a distinct variant of the ordinary object key. Ordinary runtime units emit no
-function-storage metadata or producer trailers. A module unit is demanded by the
-code references of the evaluation and the transitive references of those units;
-merely being visible to the evaluator does not demand such a unit.
+A compile-time program that stores function values runs against the same
+module objects as every other compile-time program and the program's link: no
+module is lowered or compiled again for it. A native library unit records,
+beside its image, what reading a function value made of its code and data
+needs (`StoredFn.encodeMetadata`, `boxy_unit.Image.function_metadata`). The
+unit's code and data are the same whether or not anything reads that record,
+and the record is a function of the unit alone, so it adds nothing to the
+unit's key. A test unit, a root unit and a unit no image is built for record
+none, since no evaluation loads them.
 
-A compiler-only unit records the callable workers its code emits, their capture
-shapes and worker recipes, their exact native image symbol indices, the
-immutable inputs of its explicitly filled type tables, and the number of
-words preceding each worker table's producer trailer. Descriptor inputs retain
-their nominal override scopes: each override is an explicit callable with its
-capture edges, not a method to resolve again from a type.
+The metadata lists the callable workers the unit's code emits, their capture
+shapes and worker recipes, and, for each type table and capture-record
+descriptor of the unit that a function value can capture, its immutable
+inputs. Each worker, table and descriptor is named by its symbol in the unit's
+image. Descriptor inputs retain their nominal override scopes: each override
+is an explicit callable with its capture edges, not a method to resolve again
+from a type. A table belongs in the list when its worker's kind can be a
+function value (`isFunctionValueWorker`), and a node the image does not hold,
+because nothing the unit emits reaches it, is left out: no address can name it.
+
 Lowering's explicit callable-worker inventory is intersected with the backend's
 emitted procedure inventory: dead workers have no symbol, and direct-call
 ownership variants introduced by ARC have no function-value capture recipe.
@@ -22356,28 +22362,28 @@ from runtime layout, lower source bodies to rediscover metadata, or execute code
 to reconstruct an already stored constant. Captured dictionaries and recursive
 captures follow the same immutable constant-graph rules as uncached evaluation.
 
-Each table used to store function values ends with its producing unit's content
-key and its explicit table ordinal; a root program uses its local domain. This
-trailer exists only for function-storing evaluation, never ordinary runtime code.
-The unit metadata records the input capture graph at each ordinal: descriptors
-with scopes, callables with their worker recipes and captures, and tables with
-their inputs. It records neither derived table words nor lowered worker bodies.
-A returned function's table can belong to its caller rather than the unit that
-emitted its worker, so these identities remain separate. A reader uses the table's
-producer to interpret its inputs and the callable's producer to interpret its
-capture shape and recipe. No process-local type or worker id crosses that boundary.
-Compilation-local addresses bind loaded callable code to the producer's explicit
-procedure identity. Completed captures and tables are emitted as immutable data,
-never reconstructed by runtime allocation instructions.
+The evaluator identifies a function value's code, type table and
+capture-record descriptor by the addresses the value holds
+(`BoxyLinkedImages.origins`). A table's words begin with its inputs, so tables
+with different inputs are different data at different addresses, and an address
+names exactly one unit's table. The addresses of an image are indexed when a
+program storing function values first selects the image; a program storing none
+reads no metadata. A table or descriptor in no loaded unit is the evaluating
+program's own, which ends with its ordinal among that program's
+(`StaticDescs.data_ordinals`); only a program storing function values emits
+those ordinals.
 
-A dynamic function capture-record descriptor carries its own producer key and
-ordinal after its descriptor header, identifying its item descriptors with
-their scopes. Its producer can differ from both the callable's and its table's.
-The argument-descriptor recipe records capture-record purpose explicitly; a
-matching shape or leading-word count cannot confer that purpose. Only function-
-storing evaluation emits these records and trailers, and ordinary argument
-buffers emit none even in those units. Stored values keep only the capture graph
-reachable from their table inputs and capture-record item descriptors.
+A returned function's table can belong to its caller rather than the unit that
+emitted its worker, and the producer of its capture-record descriptor can
+differ from both, so each is identified by its own address. A reader uses the
+table's producer to interpret its inputs and the callable's producer to
+interpret its capture shape and recipe. No process-local type or worker id
+crosses that boundary. Completed captures and tables are emitted as immutable
+data, never reconstructed by runtime allocation instructions. The
+argument-descriptor recipe records capture-record purpose explicitly; a
+matching shape or leading-word count cannot confer that purpose. Stored values
+keep only the capture graph reachable from their table inputs and
+capture-record item descriptors.
 
 #### Stored Function Values
 
@@ -22411,8 +22417,8 @@ pieces by their family's derivation, a compile-time slot by its root. The
 positions table locates each template in the modules the recipe was stored
 with; it is no part of what the recipe names (`ConstStore.recipeBody`), so a
 stored function value's digest changes only when the value does, not when an
-edit elsewhere in a module moves its templates. A needs list and a function
-unit's metadata, which are read against modules built apart from them, name a
+edit elsewhere in a module moves its templates. A needs list and a unit's
+function metadata, which are read against modules built apart from them, name a
 template by its worker's identity alone, which the reader resolves through the
 worker's export record. That includes a template whose worker the unit names
 but does not emit: a lambda's encoding names its owner's template and its outer
