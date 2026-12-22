@@ -1,6 +1,6 @@
 # META
 ~~~ini
-description=List.clear removes every element while preserving the current capacity
+description=List.clear removes every element, leaving a shared list's other reference intact
 type=repl
 ~~~
 # SOURCE

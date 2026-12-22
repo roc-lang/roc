@@ -390,6 +390,14 @@ const Extractor = struct {
         var seen_paths = std.StringHashMapUnmanaged(void).empty;
         defer seen_paths.deinit(self.gpa);
 
+        // The type declarations that ask the compiler to derive a method.
+        var deriving_decls = collections.DenseMapUnmanaged(can.CIR.Statement.Idx, void).empty;
+        defer deriving_decls.deinit(self.gpa);
+        for (module_env.store.sliceDefs(module_env.all_defs)) |def_idx| {
+            const expr = module_env.store.getExpr(module_env.store.getDef(def_idx).expr);
+            if (expr == .e_derived_method) try deriving_decls.put(self.gpa, expr.e_derived_method.owner, {});
+        }
+
         // Type declaration statements (nominal and alias, including nested
         // associated types—their names are already dotted).
         const stmts_slice = module_env.store.sliceStatements(module_env.all_statements);
@@ -421,7 +429,12 @@ const Extractor = struct {
             const root = (try view.rootForKey(key)) orelse
                 return self.fail(.unpublished_public_type, "exposed type declaration has no published checked root");
 
-            const kind = try self.itemKindForTypeDecl(&view, names, root);
+            const non_exhaustive = stmt == .s_nominal_decl and stmt.s_nominal_decl.is_non_exhaustive;
+            var kind = try self.itemKindForTypeDecl(&view, names, root, non_exhaustive);
+            switch (kind) {
+                .nominal => |*nominal| nominal.derives_methods = deriving_decls.contains(stmt_idx),
+                .value, .alias => {},
+            }
             try self.api.addItem(module_index, .{ .path = path, .kind = kind });
         }
 
@@ -455,11 +468,13 @@ const Extractor = struct {
 
     /// Build the item kind for an exposed type declaration from its published
     /// checked root, which must be an alias or nominal payload.
+    /// `non_exhaustive` is whether the declaration's tag list ends with `..`.
     fn itemKindForTypeDecl(
         self: *Extractor,
         view: *const CheckedTypeStoreView,
         names: *const check.CanonicalNames.CanonicalNameStore,
         root: CheckedTypeId,
+        non_exhaustive: bool,
     ) ExtractError!PackageApi.Item.Kind {
         var memo = ConvertMemo.empty;
         defer memo.deinit(self.gpa);
@@ -467,8 +482,9 @@ const Extractor = struct {
         const payload = view.payload(root);
         if (payload == .alias) {
             const alias = payload.alias;
+            const formals = try self.convertFormals(view, names, alias.args, &memo);
             return .{ .alias = .{
-                .arity = @intCast(alias.args.len),
+                .formals = formals,
                 .target = try self.convertType(view, names, alias.backing, &memo),
             } };
         }
@@ -481,9 +497,18 @@ const Extractor = struct {
         else
             view.nominalBackingTemplateForPayload(nominal) orelse
                 return self.fail(.unpublished_public_type, "transparent exposed nominal type has no published declaration backing");
+        // A transparent backing names its declaration's formals; an opaque
+        // type has no published backing, so its own arguments stand in.
+        const formal_args = if (nominal.is_opaque)
+            nominal.args
+        else
+            (view.nominalDeclarationForPayload(nominal) orelse
+                return self.fail(.unpublished_public_type, "transparent exposed nominal type has no published declaration")).declaredFormalArgs(view);
+        const formals = try self.convertFormals(view, names, formal_args, &memo);
         return .{ .nominal = .{
-            .arity = @intCast(nominal.args.len),
+            .formals = formals,
             .is_opaque = nominal.is_opaque,
+            .non_exhaustive = non_exhaustive and !nominal.is_opaque,
             .backing = if (backing) |backing_ty|
                 try self.convertType(view, names, backing_ty, &memo)
             else
@@ -492,6 +517,20 @@ const Extractor = struct {
     }
 
     const ConvertMemo = collections.DenseMapUnmanaged(CheckedTypeId, PackageApi.TypeId);
+
+    /// Convert a declaration's type parameters, in header order, through the
+    /// item's memo, so its body refers to the same variables.
+    fn convertFormals(
+        self: *Extractor,
+        view: *const CheckedTypeStoreView,
+        names: *const check.CanonicalNames.CanonicalNameStore,
+        args: []const CheckedTypeId,
+        memo: *ConvertMemo,
+    ) ExtractError![]const PackageApi.TypeId {
+        const formals = try self.api.allocator().alloc(PackageApi.TypeId, args.len);
+        for (args, formals) |arg, *formal| formal.* = try self.convertType(view, names, arg, memo);
+        return formals;
+    }
 
     /// Convert a checked type into the PackageApi arena. The memo is
     /// per-item: variable nodes must not be shared across items, because
