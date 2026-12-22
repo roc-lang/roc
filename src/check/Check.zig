@@ -10575,8 +10575,10 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
     // A row variable is a record row or a tag-union row, never both. Unifying
     // a variable with structure of one kind and then the other is already a
     // mismatch, but a variable that ends two rows as their open tail is never
-    // unified with either row's structure: a rigid written as both `{ ..a }`
-    // and `[A, ..a]` reaches here with no diagnostic. Each record row's open
+    // unified with either row's structure. An annotation that writes one
+    // variable after both kinds of `..` is reported where it writes the
+    // second (`requireAnnotatedRowExtKind`); this walk compares the settled
+    // rows themselves, whatever ends them. Each record row's open
     // tail maps to the first record row ending at it, and each tag row ending
     // at an open tail waits until every record row has been seen.
     var record_row_tails: collections.DenseMapUnmanaged(Var, Var) = .empty;

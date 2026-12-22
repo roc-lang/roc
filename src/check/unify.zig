@@ -1640,7 +1640,8 @@ const Unifier = struct {
     /// copies, which are flexes, are checked against what they meet, and the
     /// rigid only refuses to join a class that must be a tag row when it is
     /// not also one (an annotation that ends both rows with it, which
-    /// checking rejects in `validateSettledValueRows`).
+    /// checking reports where it writes the second, in
+    /// `Check.requireAnnotatedRowExtKind`).
     fn checkRecordRowKind(self: *Self, required: ResolvedVarWord, other: ResolvedVarWord) Error!void {
         if (other.word.requiresRecordRow()) return;
         var current = other;
