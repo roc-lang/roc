@@ -4,6 +4,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const platform = @import("platform.zig");
+const isolated = @import("isolated.zig");
 
 /// Information about shared memory file descriptor or handle
 pub const FdInfo = struct {
@@ -15,6 +16,8 @@ pub const FdInfo = struct {
     /// the only way to ask is `getauxval`, which a child that links no libc
     /// and starts without Zig's startup code cannot answer.
     page_size: usize,
+    /// Present when the parent started this process to run isolated effects.
+    isolated: ?isolated.Assignment = null,
 
     pub fn deinit(self: *FdInfo, allocator: std.mem.Allocator) void {
         allocator.free(self.fd_str);
@@ -158,7 +161,9 @@ fn readFdInfoFromFile(allocator: std.mem.Allocator, io: std.Io) CoordinationErro
     };
     defer allocator.free(content);
 
-    // Parse the content: first line is fd, second line is size, third is page size
+    // Parse the content: first line is fd, second line is size, third is page
+    // size. An isolated-effects process has two more: the control block's
+    // offset and this process's slot.
     var lines = std.mem.tokenizeScalar(u8, content, '\n');
     const fd_line = lines.next() orelse {
         std.log.err("Invalid fd file format: missing fd line", .{});
@@ -190,9 +195,29 @@ fn readFdInfoFromFile(allocator: std.mem.Allocator, io: std.Io) CoordinationErro
         return error.FdInfoReadFailed;
     };
 
+    const assignment: ?isolated.Assignment = if (lines.next()) |control_line| assignment: {
+        const slot_line = lines.next() orelse {
+            std.log.err("Invalid fd file format: missing isolated slot line", .{});
+            allocator.free(fd_str);
+            return error.FdInfoReadFailed;
+        };
+        const control_offset = std.fmt.parseInt(usize, std.mem.trim(u8, control_line, " \r\t"), 10) catch {
+            std.log.err("Failed to parse isolated control offset from '{s}'", .{control_line});
+            allocator.free(fd_str);
+            return error.FdInfoReadFailed;
+        };
+        const slot = std.fmt.parseInt(u32, std.mem.trim(u8, slot_line, " \r\t"), 10) catch {
+            std.log.err("Failed to parse isolated slot from '{s}'", .{slot_line});
+            allocator.free(fd_str);
+            return error.FdInfoReadFailed;
+        };
+        break :assignment .{ .control_offset = control_offset, .slot = slot };
+    } else null;
+
     return FdInfo{
         .fd_str = fd_str,
         .size = size,
         .page_size = page_size,
+        .isolated = assignment,
     };
 }

@@ -104,7 +104,7 @@ const BracketMatches = struct {
                     if (any_open.pop()) |open| any[open] = matched(open, index);
                     if (curly_open.pop()) |open| same_kind[open] = matched(open, index);
                 },
-                .EndOfFile, .Float, .StringStart, .StringEnd, .MultilineStringStart, .StringPart, .MalformedStringPart, .SingleQuote, .MalformedSingleQuote, .Int, .MalformedNumberBadSuffix, .MalformedNumberUnicodeSuffix, .MalformedNumberNoDigits, .MalformedNumberNoExponentDigits, .MalformedNumberMisplacedSeparator, .MalformedInvalidUnicodeEscapeSequence, .MalformedInvalidEscapeSequence, .UpperIdent, .LowerIdent, .MalformedUnicodeIdent, .Underscore, .DotInt, .NoSpaceDotInt, .DotLowerIdent, .NoSpaceDotLowerIdent, .DotQuestionLowerIdent, .NoSpaceDotQuestionLowerIdent, .DotUpperIdent, .NoSpaceDotUpperIdent, .MalformedDotUnicodeIdent, .MalformedNoSpaceDotUnicodeIdent, .MalformedDotQuestionUnicodeIdent, .MalformedNoSpaceDotQuestionUnicodeIdent, .NamedUnderscore, .MalformedNamedUnderscoreUnicode, .OpaqueName, .MalformedOpaqueNameUnicode, .MalformedOpaqueNameWithoutName, .OpenStringInterpolation, .CloseStringInterpolation, .OpPlus, .OpStar, .OpPizza, .OpAssign, .OpBinaryMinus, .OpUnaryMinus, .OpNotEquals, .OpBang, .OpAnd, .OpAmpersand, .OpQuestion, .OpDoubleQuestion, .OpOr, .OpBar, .OpDoubleSlash, .OpSlash, .OpPercent, .OpCaret, .OpGreaterThanOrEq, .OpGreaterThan, .OpLessThanOrEq, .OpBackArrow, .OpLessThan, .OpDoubleDotLessThan, .OpDoubleDotEquals, .OpEquals, .OpColonEqual, .OpDoubleColon, .NoSpaceOpQuestion, .Comma, .Dot, .DoubleDot, .TripleDot, .DotStar, .OpColon, .OpArrow, .OpFatArrow, .OpBackslash, .KwApp, .KwAs, .KwCrash, .KwDbg, .KwElse, .KwExpect, .KwExposes, .KwExposing, .KwFor, .KwForBang, .KwGenerates, .KwHas, .KwHosted, .KwIf, .KwImplements, .KwImport, .KwImports, .KwIn, .KwInterface, .KwMatch, .KwModule, .KwPackage, .KwPackages, .KwPlatform, .KwProvides, .KwRequires, .KwReturn, .KwTargets, .KwVar, .KwWhere, .KwWhile, .KwWith, .KwBreak, .MalformedUnknownToken => {},
+                .EndOfFile, .Float, .StringStart, .StringEnd, .MultilineStringStart, .StringPart, .MalformedStringPart, .SingleQuote, .MalformedSingleQuote, .Int, .MalformedNumberBadSuffix, .MalformedNumberUnicodeSuffix, .MalformedNumberNoDigits, .MalformedNumberNoExponentDigits, .MalformedNumberMisplacedSeparator, .MalformedInvalidUnicodeEscapeSequence, .MalformedInvalidEscapeSequence, .UpperIdent, .LowerIdent, .MalformedUnicodeIdent, .Underscore, .DotInt, .NoSpaceDotInt, .DotLowerIdent, .NoSpaceDotLowerIdent, .DotQuestionLowerIdent, .NoSpaceDotQuestionLowerIdent, .DotUpperIdent, .NoSpaceDotUpperIdent, .MalformedDotUnicodeIdent, .MalformedNoSpaceDotUnicodeIdent, .MalformedDotQuestionUnicodeIdent, .MalformedNoSpaceDotQuestionUnicodeIdent, .NamedUnderscore, .MalformedNamedUnderscoreUnicode, .OpaqueName, .MalformedOpaqueNameUnicode, .MalformedOpaqueNameWithoutName, .OpenStringInterpolation, .CloseStringInterpolation, .OpPlus, .OpStar, .OpPizza, .OpAssign, .OpBinaryMinus, .OpUnaryMinus, .OpNotEquals, .OpBang, .OpAnd, .OpAmpersand, .OpQuestion, .OpDoubleQuestion, .OpOr, .OpBar, .OpDoubleSlash, .OpSlash, .OpPercent, .OpCaret, .OpGreaterThanOrEq, .OpGreaterThan, .OpLessThanOrEq, .OpBackArrow, .OpLessThan, .OpDoubleDotLessThan, .OpDoubleDotEquals, .OpEquals, .OpColonEqual, .OpDoubleColon, .NoSpaceOpQuestion, .Comma, .Dot, .DoubleDot, .TripleDot, .DotStar, .OpColon, .OpArrow, .OpFatArrow, .OpBackslash, .KwApp, .KwAs, .KwCrash, .KwDbg, .KwElse, .KwExpect, .KwExpectBang, .KwExposes, .KwExposing, .KwFor, .KwForBang, .KwGenerates, .KwHas, .KwHosted, .KwIf, .KwImplements, .KwImport, .KwImports, .KwIn, .KwInterface, .KwMatch, .KwModule, .KwPackage, .KwPackages, .KwPlatform, .KwProvides, .KwRequires, .KwReturn, .KwTargets, .KwVar, .KwWhere, .KwWhile, .KwWith, .KwBreak, .MalformedUnknownToken => {},
             }
         }
         return .{ .any = any, .same_kind = same_kind };
@@ -217,6 +217,56 @@ inline fn directCollectionLayout(self: *const Parser) AST.CollectionLayout {
 pub fn peek(self: *Parser) Token.Tag {
     std.debug.assert(self.pos < self.tok_buf.tokens.len);
     return self.tok_buf.tokens.items(.tag)[self.pos];
+}
+
+/// Whether the next token continues the expression before it with postfix
+/// syntax: an access, a call, a `?`, or a var update call.
+fn peekIsPostfixSuffix(self: *Parser) bool {
+    const tok = self.peek();
+    const tok_int = @backingInt(tok);
+    if (tok_int >= @backingInt(Token.Tag.DotInt) and
+        tok_int <= @backingInt(Token.Tag.MalformedNoSpaceDotQuestionUnicodeIdent)) return true;
+    return tok == .NoSpaceOpenRound or tok == .NoSpaceOpQuestion or tok == .Dot or
+        tok == .DotStar or tok == .OpArrow;
+}
+
+/// Steps past a chain of postfix syntax (`.name`, `.0`, argument lists,
+/// `?`, `-> name`), stopping at the first token that cannot continue it.
+fn skipPostfixChain(self: *Parser) void {
+    while (self.peekIsPostfixSuffix()) {
+        const tok = self.peek();
+        if (tok == .NoSpaceOpenRound) {
+            self.skipBalancedRound();
+        } else if (tok == .OpArrow) {
+            self.advance();
+            if (self.peek() == .LowerIdent) self.advance();
+        } else {
+            self.advance();
+        }
+    }
+}
+
+/// Steps past a parenthesized group, starting at its `(`, through its
+/// matching `)`. An unclosed group ends before the first closing bracket that
+/// closes something opened before the group, or at the end of the file, so
+/// recovery never reaches past the construct that encloses the group.
+fn skipBalancedRound(self: *Parser) void {
+    var depth: usize = 0;
+    while (true) {
+        const tok = self.peek();
+        if (tok == .EndOfFile) return;
+        const opens = tok == .OpenRound or tok == .NoSpaceOpenRound or tok == .OpenSquare or
+            tok == .OpenCurly or tok == .OpenStringInterpolation;
+        const closes = tok == .CloseRound or tok == .CloseSquare or tok == .CloseCurly or
+            tok == .CloseStringInterpolation;
+        if (opens) depth += 1;
+        if (closes) {
+            if (depth == 1 and tok != .CloseRound) return;
+            depth -= 1;
+        }
+        self.advance();
+        if (depth == 0) return;
+    }
 }
 
 /// Peek at the next token
@@ -343,7 +393,6 @@ const ExprParentKind = enum(u16) {
     expr_unary = 0xd291,
     expr_binary_rhs = 0x4b3c,
     expr_collection_item = 0x8375,
-    expr_arrow_inner = 0x2edb,
     expr_pipe_rhs = 0x6c71,
     expr_pipe_rhs_requires_method = 0xa4c8,
     expr_pipe_rhs_method_call = 0x31ef,
@@ -2167,7 +2216,7 @@ fn parseTargetConfigEntryTokens(self: *Parser) std.mem.Allocator.Error!AST.Targe
             return try self.pushMalformed(AST.TargetConfigEntry.Idx, .expected_targets_field_colon, start);
         };
 
-        if (std.mem.eql(u8, self.tokenText(name), "inputs")) {
+        if (std.mem.eql(u8, self.tokenText(name), "inputs") or std.mem.eql(u8, self.tokenText(name), "isolated_inputs")) {
             const files_start = self.pos;
             const files_span = self.parseTargetFileList() catch |err| switch (err) {
                 error.ExpectedNotFound => {
@@ -2197,6 +2246,54 @@ fn parseTargetConfigTokens(self: *Parser) std.mem.Allocator.Error!AST.TargetConf
     const entries_top = self.store.scratchTop(AST.TargetConfigEntry);
     while (self.peek() != .CloseCurly and self.peek() != .EndOfFile) {
         try self.store.addScratch(AST.TargetConfigEntry, try self.parseTargetConfigEntryTokens());
+        if (!self.consumeComma()) {
+            break;
+        }
+    }
+    if (self.peek() != .CloseCurly) {
+        self.store.clearScratchFrom(AST.TargetConfigEntry, entries_top);
+        return try self.pushMalformed(AST.TargetConfig.Idx, .expected_targets_close_curly, start);
+    }
+    self.advance();
+    const entries_span = try self.store.spanFrom(AST.TargetConfigEntry, entries_top);
+
+    return try self.store.addTargetConfig(.{
+        .entries = entries_span,
+        .region = .{ .start = start, .end = self.pos },
+    });
+}
+
+/// Parses one `"libhost.a": "libhost_isolated.a"` entry of a targets
+/// section's `isolated` record. Its name is the key's string content token.
+fn parseTargetSubstitutionEntryTokens(self: *Parser) std.mem.Allocator.Error!AST.TargetConfigEntry.Idx {
+    const start = self.pos;
+    if (self.peek() != .StringStart or self.peekAt(start + 1) != .StringPart or self.peekAt(start + 2) != .StringEnd) {
+        return try self.pushMalformed(AST.TargetConfigEntry.Idx, .expected_targets_field_name, start);
+    }
+    const name = start + 1;
+    self.pos = start + 3;
+    self.expect(.OpColon) catch {
+        return try self.pushMalformed(AST.TargetConfigEntry.Idx, .expected_targets_field_colon, start);
+    };
+    const value = try self.parseTargetConfigValueTokens();
+    return try self.store.addTargetConfigEntry(.{
+        .name = name,
+        .value = value,
+        .region = .{ .start = start, .end = self.pos },
+    });
+}
+
+/// Parses a targets section's `isolated` record: the input files an
+/// isolated-effects link replaces, each mapped to its replacement.
+fn parseTargetSubstitutionsTokens(self: *Parser) std.mem.Allocator.Error!AST.TargetConfig.Idx {
+    const start = self.pos;
+    self.expect(.OpenCurly) catch {
+        return try self.pushMalformed(AST.TargetConfig.Idx, .expected_targets_open_curly, start);
+    };
+
+    const entries_top = self.store.scratchTop(AST.TargetConfigEntry);
+    while (self.peek() != .CloseCurly and self.peek() != .EndOfFile) {
+        try self.store.addScratch(AST.TargetConfigEntry, try self.parseTargetSubstitutionEntryTokens());
         if (!self.consumeComma()) {
             break;
         }
@@ -2256,8 +2353,12 @@ fn parseTargetsSectionTokens(self: *Parser) std.mem.Allocator.Error!AST.TargetsS
                 self.advance();
             }
         } else if (self.peek() == .OpenCurly) {
-            // <target>: { inputs: [...], output: Exe }
-            const config = try self.parseTargetConfigTokens();
+            // <target>: { inputs: [...], output: Exe }, or the section's
+            // isolated: { "libhost.a": "libhost_isolated.a" }
+            const config = if (std.mem.eql(u8, self.tokenText(field_name_tok), AST.TargetsSection.isolated_entry_name))
+                try self.parseTargetSubstitutionsTokens()
+            else
+                try self.parseTargetConfigTokens();
             try self.store.addScratch(AST.TargetEntry, try self.store.addTargetEntry(.{
                 .target = field_name_tok,
                 .config = config,
@@ -2750,7 +2851,7 @@ const ExprCollectionResult = union(enum) {
     apply: ExprAfterApplyArgsState,
     method_apply: ExprAfterMethodArgsState,
     nominal_apply: ExprAfterNominalApplyArgsState,
-    arrow_apply: ExprArrowAppAfterArgsState,
+    var_update_apply: ExprAfterVarUpdateArgsState,
 };
 
 const ExprCollectionState = struct {
@@ -2788,13 +2889,6 @@ const ExprAfterBinaryRhsState = struct {
     operator: Token.Idx,
 };
 
-const ExprArrowAfterInnerState = struct {
-    start: Token.Idx,
-    min_bp: u8,
-    left: AST.Expr.Idx,
-    operator: Token.Idx,
-};
-
 const ExprPipeAfterRhsState = struct {
     start: Token.Idx,
     min_bp: u8,
@@ -2806,20 +2900,11 @@ const ExprPipeInnerState = struct {
     start: Token.Idx,
 };
 
-const ExprArrowAppState = struct {
+const ExprAfterVarUpdateArgsState = struct {
     start: Token.Idx,
     min_bp: u8,
-    left: AST.Expr.Idx,
-    operator: Token.Idx,
-    rhs: AST.Expr.Idx,
-};
-
-const ExprArrowAppAfterArgsState = struct {
-    start: Token.Idx,
-    min_bp: u8,
-    left: AST.Expr.Idx,
-    operator: Token.Idx,
-    function: AST.Expr.Idx,
+    target: AST.Expr.Idx,
+    method_token: Token.Idx,
 };
 
 const ExprStringState = struct {
@@ -2959,7 +3044,6 @@ const OpenSyntaxStack = struct {
     statement_kinds: std.ArrayList(StatementParentKind) = .empty,
     associated_kinds: std.ArrayList(AssociatedParentKind) = .empty,
     expr_after_unary: std.ArrayList(ExprAfterUnaryState) = .empty,
-    expr_arrow_after_inner: std.ArrayList(ExprArrowAfterInnerState) = .empty,
     expr_pipe_after_rhs: std.ArrayList(ExprPipeAfterRhsState) = .empty,
     expr_pipe_inner: std.ArrayList(ExprPipeInnerState) = .empty,
     expr_string: std.ArrayList(ExprStringState) = .empty,
@@ -3418,6 +3502,7 @@ fn isParenthesizedLiteral(self: *Parser, expr: AST.Expr.Idx) bool {
         .single_quote => |single_quote| single_quote.type_suffix == null,
         .apply,
         .arrow_call,
+        .var_update_call,
         .bin_op,
         .block,
         .@"break",
@@ -3445,6 +3530,7 @@ fn isParenthesizedLiteral(self: *Parser, expr: AST.Expr.Idx) bool {
         .tag,
         .tuple,
         .tuple_access,
+        .incomplete_access,
         .typed_frac,
         .typed_int,
         .typed_multiline_string,
@@ -3573,7 +3659,6 @@ fn runExprStatementKernel(
         prefix,
         suffix,
         complete,
-        arrow_app_next,
         collection_next,
         string_next,
         record_fields_next,
@@ -3617,7 +3702,6 @@ fn runExprStatementKernel(
     var expr_finish_state: ExprFinishState = undefined;
     const expr_collections = &expr_scratch.collections;
     const expr_binary_rhs_stack = &expr_scratch.binary_rhs;
-    var expr_arrow_app_state: ExprArrowAppState = undefined;
     var expr_string_state: ExprStringState = undefined;
     var expr_record_state: ExprRecordState = undefined;
     const expr_lambda_body_stack = &expr_scratch.lambda_body;
@@ -4327,10 +4411,9 @@ fn runExprStatementKernel(
                     continue :expr_kernel .prefix;
                 }
 
-                // Like the legacy arrow, parentheses around a pipe target are
-                // grouping syntax rather than a one-element tuple. Once the
-                // grouped target closes, postfix calls and access still belong
-                // to the pipe RHS.
+                // Parentheses around a pipe target are grouping syntax rather
+                // than a one-element tuple. Once the grouped target closes,
+                // postfix calls and access still belong to the pipe RHS.
                 const inner_start = self.pos;
                 self.advance();
                 try open_syntax.pushExpr(open_allocator, .expr_pipe_inner, ExprPipeInnerState, .{
@@ -4380,84 +4463,78 @@ fn runExprStatementKernel(
                 expr_finish_state = .{ .start = expr_finish_state.start, .min_bp = expr_finish_state.min_bp, .expr = expr_idx };
                 continue :expr_kernel .suffix;
             } else if (tok_int < @backingInt(Token.Tag.OpArrow)) {
-                if (tok == .Dot or tok == .DotStar) {
+                if (tok == .Dot) {
+                    // The access names nothing yet. Its receiver is a
+                    // complete expression, so the node keeps it.
+                    open_syntax.notePipeNonMethodPostfix();
+                    const dot = self.pos;
+                    self.advance();
+                    try self.pushDiagnostic(.expr_dot_suffix_not_allowed, .{ .start = dot, .end = self.pos });
+                    expr_finish_state.expr = try self.store.addExpr(.{ .incomplete_access = .{
+                        .expr = expr_finish_state.expr,
+                        .region = .{ .start = expr_finish_state.start, .end = self.pos },
+                    } });
+                    continue :expr_kernel .suffix;
+                }
+                if (tok == .DotStar) {
                     const expr = try self.pushMalformed(AST.Expr.Idx, .expr_dot_suffix_not_allowed, self.pos);
                     expr_finish_state = .{ .start = expr_finish_state.start, .min_bp = expr_finish_state.min_bp, .expr = expr };
                     continue :expr_kernel .suffix;
                 }
                 // Not an expression suffix.
-            } else if (tok_int <= @backingInt(Token.Tag.OpFatArrow)) {
-                // Unlike `->`, `|>` parses postfix access/call syntax as part
-                // of its RHS. An arrow after that RHS starts outside the pipe.
+            } else if (tok == .OpArrow) {
+                // A pipe RHS ends before `->`, so the arrow's left side is
+                // the whole pipe.
                 if (open_syntax.peekExprIsPipeRhs()) {
                     last_expr = expr_finish_state.expr;
                     continue :expr_kernel .complete;
                 }
+                // In a match guard, `->` is a misspelled branch arrow, which
+                // the branch reports.
                 if (expr_match_guard_depth != 0) {
                     last_expr = expr_finish_state.expr;
                     continue :expr_kernel .complete;
                 }
-                const op_pos = self.pos;
+                // `$x->method(args)`: the right side is exactly one method
+                // name followed directly by its arguments.
                 self.advance();
-                const first_token_tag = self.peek();
-                if (first_token_tag == .LowerIdent or first_token_tag == .UpperIdent) {
-                    const ident_start = self.pos;
-                    const qual_result = try self.readQualificationChain(.expression_value_boundary);
-                    self.pos = qual_result.final_token + 1;
-                    const is_tag = if (qual_result.qualifiers.span.len == 0)
-                        first_token_tag == .UpperIdent
-                    else
-                        qual_result.is_upper;
-                    // A value followed directly by a field, as in `rec.f`,
-                    // is a field access, as it is after `|>`: no module or
-                    // package qualifier names a value.
-                    const is_field_access = first_token_tag == .LowerIdent and
-                        qual_result.qualifiers.span.len == 1 and !qual_result.is_upper;
-                    const rhs = if (is_tag)
-                        try self.store.addExpr(.{ .tag = .{
-                            .region = .{ .start = ident_start, .end = self.pos },
-                            .token = qual_result.final_token,
-                            .qualifiers = qual_result.qualifiers,
-                        } })
-                    else if (is_field_access)
-                        try self.store.addOrExtendFieldAccess(
-                            try self.store.addExpr(.{ .ident = .{
-                                .region = .{ .start = ident_start, .end = ident_start + 1 },
-                                .token = ident_start,
-                                .qualifiers = .{ .span = base.DataSpan.empty() },
-                            } }),
-                            .{ .field_token = qual_result.final_token, .mode = .required },
-                            .{ .start = ident_start, .end = self.pos },
-                        )
-                    else
-                        try self.store.addExpr(.{ .ident = .{
-                            .region = .{ .start = ident_start, .end = self.pos },
-                            .token = qual_result.final_token,
-                            .qualifiers = qual_result.qualifiers,
-                        } });
-                    expr_arrow_app_state = .{
-                        .start = expr_finish_state.start,
-                        .min_bp = expr_finish_state.min_bp,
-                        .left = expr_finish_state.expr,
-                        .operator = op_pos,
-                        .rhs = rhs,
-                    };
-                    continue :expr_kernel .arrow_app_next;
-                } else if (first_token_tag == .OpenRound or first_token_tag == .NoSpaceOpenRound) {
+                if (self.peek() == .LowerIdent and self.peekNext() == .NoSpaceOpenRound) {
+                    const method_token = self.pos;
                     self.advance();
-                    try open_syntax.pushExpr(open_allocator, .expr_arrow_inner, ExprArrowAfterInnerState, .{
+                    self.advance();
+                    try expr_collections.enter(open_allocator, .{
                         .start = expr_finish_state.start,
-                        .min_bp = expr_finish_state.min_bp,
-                        .left = expr_finish_state.expr,
-                        .operator = op_pos,
+                        .min_bp = null,
+                        .scratch_top = self.store.scratchTop(AST.Expr),
+                        .end_token = .CloseRound,
+                        .result = .{ .var_update_apply = .{
+                            .start = expr_finish_state.start,
+                            .min_bp = expr_finish_state.min_bp,
+                            .target = expr_finish_state.expr,
+                            .method_token = method_token,
+                        } },
+                        .close_error = .expected_expr_apply_close_round,
                     });
-                    expr_state = .{ .start = self.pos, .min_bp = 0 };
-                    continue :expr_kernel .prefix;
-                } else {
-                    const expr = try self.pushMalformed(AST.Expr.Idx, .expr_arrow_expects_ident, self.pos);
-                    expr_finish_state = .{ .start = expr_finish_state.start, .min_bp = expr_finish_state.min_bp, .expr = expr };
-                    continue :expr_kernel .suffix;
+                    continue :expr_kernel .collection_next;
                 }
+                // Step past the whole right side, so one diagnostic covers
+                // it rather than each of its pieces.
+                const error_pos = self.pos;
+                const right_tok = self.peek();
+                if (right_tok == .OpenRound or right_tok == .NoSpaceOpenRound) {
+                    self.skipBalancedRound();
+                } else if (right_tok != .EndOfFile) {
+                    self.advance();
+                }
+                self.skipPostfixChain();
+                const expr = try self.addMalformedNode(
+                    AST.Expr.Idx,
+                    .expr_var_update_call_expects_method,
+                    .{ .start = error_pos, .end = error_pos + 1 },
+                    .{ .start = expr_finish_state.start, .end = self.pos },
+                );
+                expr_finish_state = .{ .start = expr_finish_state.start, .min_bp = expr_finish_state.min_bp, .expr = expr };
+                continue :expr_kernel .suffix;
             }
 
             last_expr = expr_finish_state.expr;
@@ -4504,24 +4581,6 @@ fn runExprStatementKernel(
                         } });
                         expr_finish_state = .{ .start = state.start, .min_bp = state.min_bp, .expr = expr };
                         continue :expr_kernel .suffix;
-                    },
-                    .expr_arrow_inner => {
-                        const state = open_syntax.popExprPayload(.expr_arrow_inner, ExprArrowAfterInnerState);
-                        last_expr = null;
-                        if (self.peek() != .CloseRound) {
-                            const expr = try self.pushMalformed(AST.Expr.Idx, .expected_expr_apply_close_round, self.pos);
-                            expr_finish_state = .{ .start = state.start, .min_bp = state.min_bp, .expr = expr };
-                            continue :expr_kernel .suffix;
-                        }
-                        self.advance();
-                        expr_arrow_app_state = .{
-                            .start = state.start,
-                            .min_bp = state.min_bp,
-                            .left = state.left,
-                            .operator = state.operator,
-                            .rhs = completed,
-                        };
-                        continue :expr_kernel .arrow_app_next;
                     },
                     .expr_pipe_rhs => {
                         const state = open_syntax.popExprPayload(.expr_pipe_rhs, ExprPipeAfterRhsState);
@@ -4863,6 +4922,7 @@ fn runExprStatementKernel(
                         const start = open_syntax.popExprPayload(.statement_expect_body, Token.Idx);
                         last_expr = null;
                         last_statement = try self.addStatement(.{ .expect = .{
+                            .kind = if (self.peekAt(start) == .KwExpectBang) .effectful else .pure,
                             .body = completed,
                             .region = .{ .start = start, .end = self.pos },
                         } });
@@ -4946,35 +5006,6 @@ fn runExprStatementKernel(
             }
             base.invariant("parser invariant violated: expression completed with no open parent under a {s} root", .{@tagName(root)});
         },
-        .arrow_app_next => {
-            if (self.peek() == .NoSpaceOpenRound) {
-                self.advance();
-                try expr_collections.enter(open_allocator, .{
-                    .start = expr_arrow_app_state.operator,
-                    .min_bp = null,
-                    .scratch_top = self.store.scratchTop(AST.Expr),
-                    .end_token = .CloseRound,
-                    .result = .{ .arrow_apply = .{
-                        .start = expr_arrow_app_state.start,
-                        .min_bp = expr_arrow_app_state.min_bp,
-                        .left = expr_arrow_app_state.left,
-                        .operator = expr_arrow_app_state.operator,
-                        .function = expr_arrow_app_state.rhs,
-                    } },
-                    .close_error = .expected_expr_apply_close_round,
-                });
-                continue :expr_kernel .collection_next;
-            } else {
-                const expr = try self.store.addExpr(.{ .arrow_call = .{
-                    .region = .{ .start = expr_arrow_app_state.start, .end = self.pos },
-                    .operator = expr_arrow_app_state.operator,
-                    .left = expr_arrow_app_state.left,
-                    .right = expr_arrow_app_state.rhs,
-                } });
-                expr_finish_state = .{ .start = expr_arrow_app_state.start, .min_bp = expr_arrow_app_state.min_bp, .expr = expr };
-                continue :expr_kernel .suffix;
-            }
-        },
         .collection_next => {
             if (self.peek() == .CloseRound or self.peek() == .CloseSquare) {
                 const active_collection = expr_collections.active();
@@ -5037,21 +5068,37 @@ fn runExprStatementKernel(
                             expr_finish_state = .{ .start = nominal_state.start, .min_bp = nominal_state.min_bp, .expr = expr };
                             continue :expr_kernel .suffix;
                         },
-                        .arrow_apply => |arrow_state| {
-                            const rhs = try self.store.addExpr(.{ .apply = .{
+                        .var_update_apply => |update_state| {
+                            var expr = try self.store.addExpr(.{ .var_update_call = .{
+                                .target = update_state.target,
+                                .method_token = update_state.method_token,
                                 .args = span,
-                                .@"fn" = arrow_state.function,
-                                .region = .{ .start = arrow_state.operator, .end = self.pos },
+                                .region = .{ .start = update_state.start, .end = self.pos },
                             } });
-                            self.store.setCollectionLayout(rhs, layout);
-                            expr_arrow_app_state = .{
-                                .start = arrow_state.start,
-                                .min_bp = arrow_state.min_bp,
-                                .left = arrow_state.left,
-                                .operator = arrow_state.operator,
-                                .rhs = rhs,
-                            };
-                            continue :expr_kernel .arrow_app_next;
+                            self.store.setCollectionLayout(expr, layout);
+                            if (self.peek() == .NoSpaceOpQuestion) {
+                                self.advance();
+                                expr = try self.store.addExpr(.{ .suffix_single_question = .{
+                                    .expr = expr,
+                                    .operator = update_state.start,
+                                    .region = .{ .start = update_state.start, .end = self.pos },
+                                } });
+                            }
+                            // The call covers one method call and an optional
+                            // `?`; postfix syntax after that is rejected rather
+                            // than applied to the call's result.
+                            if (self.peekIsPostfixSuffix()) {
+                                const suffix_start = self.pos;
+                                self.skipPostfixChain();
+                                expr = try self.addMalformedNode(
+                                    AST.Expr.Idx,
+                                    .expr_var_update_call_suffix,
+                                    .{ .start = suffix_start, .end = self.pos },
+                                    .{ .start = update_state.start, .end = self.pos },
+                                );
+                            }
+                            expr_finish_state = .{ .start = update_state.start, .min_bp = update_state.min_bp, .expr = expr };
+                            continue :expr_kernel .suffix;
                         },
                     }
                 }
@@ -6549,7 +6596,7 @@ fn runExprStatementKernel(
                     }
                     continue :expr_kernel .statement_complete;
                 }
-                if (tok == .KwExpect) {
+                if (tok == .KwExpect or tok == .KwExpectBang) {
                     const start = self.pos;
                     self.advance();
                     try open_syntax.pushExpr(open_allocator, .statement_expect_body, Token.Idx, start);
@@ -7230,6 +7277,20 @@ fn runExprStatementKernel(
                     if (self.peek() == .LowerIdent or self.peek() == .NamedUnderscore) {
                         rest_name = self.pos;
                         self.advance();
+                    } else {
+                        const tok = self.peek();
+                        if (tok != .Comma and tok != .CloseSquare and tok != .EndOfFile) {
+                            self.advance();
+                        }
+                        const diag_region: AST.TokenizedRegion = .{ .start = rest_start, .end = self.pos };
+                        try self.pushDiagnostic(.pattern_unexpected_token, diag_region);
+                        const malformed_pattern = try self.store.addMalformed(AST.Pattern.Idx, .pattern_unexpected_token, diag_region);
+                        try self.store.addScratch(AST.Pattern, malformed_pattern);
+                        if (self.peek() == .Comma) {
+                            self.advance();
+                            continue :expr_kernel .pattern_list_next;
+                        }
+                        continue :expr_kernel .pattern_list_finish;
                     }
                 } else if (self.peek() == .LowerIdent or self.peek() == .NamedUnderscore) {
                     rest_name = self.pos;

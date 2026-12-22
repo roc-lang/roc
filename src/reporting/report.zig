@@ -256,7 +256,30 @@ pub const Report = struct {
     /// a definition the file lacks). Renderers name it in place of a position.
     /// Owned by `owned_strings`.
     file: ?[]const u8,
+    /// The 1-based position in `file` the report is about, for a report that
+    /// shows the source there itself instead of through a source region.
+    file_position: ?FilePosition = null,
+    /// Whether the report says that a top-level `expect` performs effects.
+    /// Set where the report is created. `roc repl` holds each input in an
+    /// `expect` and runs the input in an `expect!` instead when this is all
+    /// that checking found wrong with it.
+    expect_performs_effects: bool = false,
+    /// Set when the report says that an `expect!` cannot run because its
+    /// platform has no isolated-effects host. Set where the report is
+    /// created; `roc repl` says the same of the input it held in that
+    /// `expect!`.
+    lacks_isolated_effects_host: ?IsolatedEffectsHostLack = null,
     allocator: Allocator,
+
+    /// What `lacks_isolated_effects_host` records.
+    pub const IsolatedEffectsHostLack = struct {
+        /// The platform's root file. Owned by `owned_strings`.
+        platform_path: []const u8,
+        /// Where in its module's source the `expect!` begins.
+        expect_offset: u32,
+    };
+
+    pub const FilePosition = struct { line: u32, column: u32 };
 
     pub fn init(allocator: Allocator, title: []const u8, headline: []const u8, severity: Severity, cause: Cause) Allocator.Error!Report {
         assertValidTitleAndDescription(title, headline);
@@ -310,6 +333,13 @@ pub const Report = struct {
     /// source region already names its file there, so it never has one.
     pub fn setFile(self: *Report, path: []const u8) Allocator.Error!void {
         self.file = try self.addOwnedString(path);
+    }
+
+    /// Mark the report as being about one position in `path`, whose source
+    /// the report's own content shows.
+    pub fn setFilePosition(self: *Report, path: []const u8, position: FilePosition) Allocator.Error!void {
+        try self.setFile(path);
+        self.file_position = position;
     }
 
     /// Render the report to the specified writer and target format.

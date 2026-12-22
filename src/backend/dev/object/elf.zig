@@ -410,7 +410,7 @@ pub const ElfWriter = struct {
         const SHIDX_DEBUG_INFO = 10;
         const SHIDX_BSS = 13;
         const SHIDX_EH_FRAME = 14;
-        const NUM_SECTIONS = 16;
+        const NUM_SECTIONS = 17;
 
         // Add section names to shstrtab
         const shname_text = try self.addString(&self.shstrtab, ".text");
@@ -432,6 +432,7 @@ pub const ElfWriter = struct {
         const shname_bss = try self.addString(&self.shstrtab, ".bss");
         const shname_eh_frame = try self.addString(&self.shstrtab, ".eh_frame");
         const shname_rela_eh_frame = try self.addString(&self.shstrtab, ".rela.eh_frame");
+        const shname_gnu_stack = try self.addString(&self.shstrtab, ".note.GNU-stack");
 
         const debug_target_sections = [_]u16{ SHIDX_TEXT, SHIDX_DEBUG_LINE, SHIDX_DEBUG_ABBREV };
         const WRITER_SYMBOL_OFFSET: u32 = 1 + debug_target_sections.len;
@@ -694,6 +695,11 @@ pub const ElfWriter = struct {
 
         // 15: .rela.eh_frame
         appendShdr(output, .{ .sh_name = shname_rela_eh_frame, .sh_type = ELF.SHT_RELA, .sh_flags = ELF.SHF_INFO_LINK, .sh_offset = rela_eh_frame_offset, .sh_size = rela_eh_frame_size, .sh_link = SHIDX_SYMTAB, .sh_info = SHIDX_EH_FRAME, .sh_addralign = 8, .sh_entsize = @sizeOf(Elf64_Rela) });
+
+        // 16: .note.GNU-stack, empty and without SHF_EXECINSTR: the object
+        // needs no executable stack. A linker that finds an object without
+        // this section gives the linked program an executable stack.
+        appendShdr(output, .{ .sh_name = shname_gnu_stack, .sh_type = ELF.SHT_PROGBITS, .sh_offset = shdr_offset, .sh_size = 0, .sh_addralign = 1 });
         std.debug.assert(output.items.len == object_size);
     }
 
@@ -710,7 +716,7 @@ pub const ElfWriter = struct {
             }
         }.of;
         const skipped: UnitImage.Section = .{ .class = .skip, .bytes = &.{}, .size = 0, .addralign = 1 };
-        const sections = try arena.alloc(UnitImage.Section, 16);
+        const sections = try arena.alloc(UnitImage.Section, 17);
         sections[0] = skipped;
         sections[1] = .{ .class = .text, .bytes = self.text, .size = self.text.len, .addralign = 16 };
         sections[2] = .{ .class = if (pointer_bearing) .data else .rodata, .bytes = &.{}, .pieced = self.rodata, .size = self.rodata.len, .addralign = 16 };
@@ -723,6 +729,7 @@ pub const ElfWriter = struct {
         sections[13] = .{ .class = .bss, .bytes = &.{}, .size = self.zero_fill_size, .addralign = 16 };
         sections[14] = .{ .class = .eh_frame, .bytes = self.eh_frame.bytes, .size = self.eh_frame.bytes.len, .addralign = 8 };
         sections[15] = skipped;
+        sections[16] = skipped;
 
         // The null symbol, the section symbols DWARF relocations name, then
         // the writer's symbols in order.
@@ -934,4 +941,43 @@ test "DWARF relocations preserve target section and field width" {
     try std.testing.expectEqual(@as(i64, 32), text.r_addend);
     try std.testing.expectEqual(@as(u64, 40), line.r_offset);
     try std.testing.expectEqual((@as(u64, 2) << 32) | ELF.R_X86_64_32, line.r_info);
+}
+
+// Relocatable objects carry an empty, non-executable `.note.GNU-stack`
+// section so that GNU `ld` does not give the linked program an executable stack.
+test "elf object marks the stack non-executable with .note.GNU-stack" {
+    var writer = try ElfWriter.init(std.testing.allocator, .x86_64, .none);
+    defer writer.deinit();
+
+    writer.setCode(&[_]u8{0xC3});
+    _ = try writer.addSymbol(.{
+        .name = "test_func",
+        .section = .text,
+        .offset = 0,
+        .size = 1,
+        .is_global = true,
+        .is_function = true,
+    });
+
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(std.testing.allocator);
+    try writer.write(&output);
+
+    const ehdr = std.mem.bytesToValue(Elf64_Ehdr, output.items[0..@sizeOf(Elf64_Ehdr)]);
+    const shdr_size = @sizeOf(Elf64_Shdr);
+    const shstrtab_hdr = std.mem.bytesToValue(Elf64_Shdr, output.items[ehdr.e_shoff + @as(u64, ehdr.e_shstrndx) * shdr_size ..][0..shdr_size]);
+    const shstrtab = output.items[shstrtab_hdr.sh_offset..][0..shstrtab_hdr.sh_size];
+
+    var found: ?Elf64_Shdr = null;
+    var i: u64 = 0;
+    while (i < ehdr.e_shnum) : (i += 1) {
+        const shdr = std.mem.bytesToValue(Elf64_Shdr, output.items[ehdr.e_shoff + i * shdr_size ..][0..shdr_size]);
+        const name = std.mem.sliceTo(shstrtab[shdr.sh_name..], 0);
+        if (std.mem.eql(u8, name, ".note.GNU-stack")) found = shdr;
+    }
+
+    const note = found orelse return error.MissingNoteGnuStack;
+    try std.testing.expectEqual(ELF.SHT_PROGBITS, note.sh_type);
+    try std.testing.expectEqual(@as(u64, 0), note.sh_flags);
+    try std.testing.expectEqual(@as(u64, 0), note.sh_size);
 }

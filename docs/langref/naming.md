@@ -40,6 +40,15 @@ To tell the compiler that a name is intentionally unused, begin it with an under
 total = |price, _quantity| price * 2 # No warning
 ```
 
+In a [record pattern](pattern-matching#destructuring), a shorthand field like
+`quantity` in `{ price, quantity }` is both the field's name and the name of its
+value, and a field's name can't begin with an underscore. So instead, you write the
+field out with `:` and give its value the underscore name:
+
+```roc
+total = |{ price, quantity: _quantity }| price * 2 # No warning
+```
+
 The reverse is also true: if a name begins with `_` but is used after all, the compiler
 warns that the underscore is misleading and suggests removing it.
 
@@ -114,7 +123,8 @@ for item in items {
 ### `var` keyword
 
 Variables are declared by writing `var` before their first assignment. After that,
-the variable can be [reassigned](statements#reassignment) with an ordinary `=`, without writing `var` again.
+the variable can be [reassigned](statements#reassignment) with an ordinary `=` (or a
+[var update call](statements#var-update-calls)), without writing `var` again.
 
 Variables may only be declared inside a function body or block, not at the top level of a module:
 
