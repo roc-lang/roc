@@ -1605,14 +1605,19 @@ fn installOwnedBindingOverrides(
     }
     // A recursive tail argument can borrow across frame replacement only
     // from a borrowed entry parameter of this exact emission. Otherwise
-    // its solved carrier must materialize a unit for the mandatory owned
-    // callee variant. Re-evaluate the recorded anchor against `emit_sig`
+    // the local whose unit it moves must hold one for the mandatory owned
+    // callee variant. An ownership-complete projection moves its root's
+    // unit, which the takes committed through it spend, so it never holds
+    // one of its own. Re-evaluate the recorded anchor against `emit_sig`
     // so an owned variant recursively calls the matching owned variant.
     for (solution.tailCallsOf(source_proc)) |*tail_call| {
-        for (0..arc_sig.tracked_param_count) |position| {
-            const carrier = tail_call.carrier(position) orelse continue;
+        const args = store.getLocalSpan(store.getCFStmtImmediate(tail_call.stmt).assign_call.args);
+        for (0..@min(GuardedList.borrowLen(args), arc_sig.tracked_param_count)) |position| {
+            const argument = GuardedList.at(args, position);
+            if (!solution.isBorrowed(argument)) continue;
             if (tail_call.argumentOutlivesScc(position, emit_sig)) continue;
-            try owned_binding_override.set(carrier);
+            if (dismantles.projectionUnitOf(argument) != null) continue;
+            try owned_binding_override.set(solution.unitLocalOf(argument));
         }
     }
     // Dismantling also records scalar and prefix reads, which carry no
@@ -3113,8 +3118,42 @@ const Inserter = struct {
             else
                 .empty();
         }
-        try self.appendAbsentSlots(container, ~absent_mask, target_layout, first, first, &absent);
+        if (shell_view == null and container.layout_idx != target_layout) {
+            try self.appendAbsentProjectionSlots(container, absent_mask, target_layout, &absent);
+        } else {
+            try self.appendAbsentSlots(container, ~absent_mask, target_layout, first, first, &absent);
+        }
         return try self.store.addU32Span(absent.items);
+    }
+
+    /// Append the refcounted slots of `projection_layout`, an
+    /// ownership-complete projection of `container` that is no view of it,
+    /// whose stored units are among the container's `absent_mask` pieces. The
+    /// projection holds exactly the refcounted slots its container holds, so
+    /// the two layouts list the same slots in the same order, unless the
+    /// projection reads through a tag union: the container then holds that
+    /// union's one slot, which stands for every slot of its payload.
+    fn appendAbsentProjectionSlots(
+        self: *Inserter,
+        container: arc_dismantle.Container,
+        absent_mask: u64,
+        projection_layout: layout_mod.Idx,
+        absent: *std.ArrayList(u32),
+    ) ResourceError!void {
+        var held = std.ArrayList(layout_mod.Store.RcSlot).empty;
+        defer held.deinit(self.emission_allocator);
+        var projected = std.ArrayList(layout_mod.Store.RcSlot).empty;
+        defer projected.deinit(self.emission_allocator);
+        try self.layouts.appendRcSlots(self.emission_allocator, container.layout_idx, 0, &held);
+        try self.layouts.appendRcSlots(self.emission_allocator, projection_layout, 0, &projected);
+        if (held.items.len != 1 and held.items.len != projected.items.len) {
+            arcInvariant("ARC complete projection does not hold its container's refcounted slots");
+        }
+        for (projected.items, 0..) |slot, index| {
+            const source = held.items[if (held.items.len == 1) 0 else index];
+            const piece = container.pieceOf(source.slot) orelse arcInvariant("ARC container pieces missed a refcounted slot");
+            if ((absent_mask & (@as(u64, 1) << piece)) != 0) try absent.append(self.emission_allocator, slot.slot);
+        }
     }
 
     const ViewShellShape = struct {
@@ -12579,6 +12618,65 @@ test "RC tag union view read after its slot was taken names that slot absent" {
     const shell = (try residualShellOf(&f, view)).?;
     defer testing.allocator.free(shell);
     try testing.expectEqualSlices(u32, &.{0}, shell);
+}
+
+test "RC alias of a dead tag union field's payload names every payload slot absent" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    // record = { 0: [Node { 0: List, 1: List }], 1: U64 }. The payload is
+    // read only for a list's length, which its inline bytes hold, so the
+    // record's union dies before the alias of the payload is defined. The
+    // record's one slot for the union stands for both payload slots.
+    const node_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = f.list_i64 },
+    });
+    const union_layout = try f.layouts.putTagUnion(&.{node_layout});
+    const record_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = union_layout },
+        .{ .index = 1, .layout = .u64 },
+    });
+    const first = try f.local(f.list_i64);
+    const second = try f.local(f.list_i64);
+    const node = try f.local(node_layout);
+    const tag = try f.local(union_layout);
+    const count = try f.local(.u64);
+    const record = try f.local(record_layout);
+    const union_view = try f.local(union_layout);
+    const payload = try f.local(node_layout);
+    const payload_alias = try f.local(node_layout);
+    const list = try f.local(f.list_i64);
+    const len = try f.local(.u64);
+    const scalar = try f.local(.u64);
+
+    const read_scalar = try f.assignRefField(scalar, record, 1, try f.ret(scalar));
+    const read_len = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = len,
+        .op = .list_len,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_len.rcEffect()),
+        .args = try f.span(&.{list}),
+        .next = read_scalar,
+    } }, .test_fixture);
+    const read_list = try f.assignRefField(list, payload_alias, 0, read_len);
+    const alias = try f.assignRefLocal(payload_alias, payload, read_list);
+    const read_payload = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = payload,
+        .op = .tagPayloadStruct(union_view, 0, 0),
+        .next = alias,
+    } }, .test_fixture);
+    const read_union = try f.assignRefField(union_view, record, 0, read_payload);
+    const make_record = try f.assignStruct(record, &.{ tag, count }, read_union);
+    const make_count = try f.assignI64(count, 1, make_record);
+    const make_tag = try f.assignTag(tag, 0, node, make_count);
+    const make_node = try f.assignStruct(node, &.{ first, second }, make_tag);
+    const make_second = try f.store.addCFStmt(.{ .assign_list = .{ .target = second, .elems = .empty(), .next = make_node } }, .test_fixture);
+    const body = try f.store.addCFStmt(.{ .assign_list = .{ .target = first, .elems = .empty(), .next = make_second } }, .test_fixture);
+    _ = try f.addProc(&.{}, body, .u64);
+    try f.run();
+
+    const shell = (try residualShellOf(&f, payload_alias)).?;
+    defer testing.allocator.free(shell);
+    try testing.expectEqualSlices(u32, &.{ 0, 1 }, shell);
 }
 
 test "RC specialization: fields taken from one dying record select the owned variant together" {
@@ -22286,7 +22384,70 @@ test "RC borrow survives the lender moving into an aggregate" {
     try testing.expect(f.countRc(payload, .incref) >= 1);
 }
 
-test "RC recursive tail carrier stops at an owned alias" {
+test "RC interprocedural: a recursive tail argument moves its payload view's union" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const union_layout = try f.layouts.putTagUnion(&.{f.pair_list});
+
+    // walk(tag) reads tag's payload through one view. One arm takes a field
+    // out of it, and the other lends the whole payload to visit, which
+    // calls walk on a fresh tag in tail position.
+    const tag = try f.local(union_layout);
+    const walk_cond = try f.local(.i64);
+    const view = try f.local(f.pair_list);
+    const taken = try f.local(f.list_i64);
+    const consumed = try f.local(.i64);
+    const passed = try f.local(f.pair_list);
+    const walk_result = try f.local(.i64);
+    const walk = try f.addProcPendingBody(&.{ tag, walk_cond }, .i64);
+    f.store.getProcSpecPtr(walk).stable_signature = true;
+
+    const data = try f.local(f.pair_list);
+    const visit_cond = try f.local(.i64);
+    const base_result = try f.local(.i64);
+    const fresh_first = try f.local(f.list_i64);
+    const fresh_second = try f.local(f.list_i64);
+    const fresh = try f.local(f.pair_list);
+    const rebuilt = try f.local(union_layout);
+    const visit_result = try f.local(.i64);
+    const visit = try f.addProcPendingBody(&.{ data, visit_cond }, .i64);
+
+    const visit_base = try f.expectStmt(data, try f.assignI64(base_result, 0, try f.ret(base_result)));
+    const call_walk = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = visit_result,
+        .proc = walk,
+        .args = try f.span(&.{ rebuilt, visit_cond }),
+        .next = try f.ret(visit_result),
+    } }, .test_fixture);
+    const make_rebuilt = try f.assignTag(rebuilt, 0, fresh, call_walk);
+    const make_fresh = try f.assignStruct(fresh, &.{ fresh_first, fresh_second }, make_rebuilt);
+    const make_second = try f.store.addCFStmt(.{ .assign_list = .{ .target = fresh_second, .elems = .empty(), .next = make_fresh } }, .test_fixture);
+    const rebuild = try f.store.addCFStmt(.{ .assign_list = .{ .target = fresh_first, .elems = .empty(), .next = make_second } }, .test_fixture);
+    f.store.setProcSpecBody(visit, try f.switchStmt(visit_cond, visit_base, rebuild, null));
+
+    const take_arm = try f.assignRefField(taken, view, 0, try f.assignCall(consumed, &.{taken}, try f.ret(consumed)));
+    const call_visit = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = walk_result,
+        .proc = visit,
+        .args = try f.span(&.{ passed, walk_cond }),
+        .next = try f.ret(walk_result),
+    } }, .test_fixture);
+    const pass_arm = try f.assignRefLocal(passed, view, call_visit);
+    const walk_switch = try f.switchStmt(walk_cond, take_arm, pass_arm, null);
+    f.store.setProcSpecBody(walk, try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = view,
+        .op = .tagPayloadStruct(tag, 0, 0),
+        .next = walk_switch,
+    } }, .test_fixture));
+    try f.run();
+
+    // Each arm spends the union's own unit, so no arm retains anything.
+    try f.expectRc(view, 0, 0, 0);
+    try testing.expectEqual(@as(usize, 0), f.countRc(passed, .incref));
+    try testing.expectEqual(@as(usize, 0), f.countRc(taken, .incref));
+}
+
+test "RC recursive tail argument moves the unit of an owned alias" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
     const param = try f.local(.str);
@@ -22316,7 +22477,8 @@ test "RC recursive tail carrier stops at an owned alias" {
     defer solution.deinit();
     try testing.expect(!solution.isBorrowed(owned_alias));
     try testing.expect(solution.isBorrowed(borrowed_alias));
-    try testing.expectEqual(owned_alias, solution.tailCallAt(proc, tail).?.carrier(0).?);
+    try testing.expect(solution.tailCallAt(proc, tail).?.anchorParam(0) == null);
+    try testing.expectEqual(owned_alias, solution.unitLocalOf(borrowed_alias));
     try f.run();
 }
 

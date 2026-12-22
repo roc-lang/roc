@@ -2745,8 +2745,8 @@ pub const Program = struct {
     }
 
     /// The worker a reuse variant (`reuseVariant`) varies, or `id` itself:
-    /// the lambdas of a variant's body are the lambdas of the procedure it
-    /// varies, whose scope and tables are the variant's.
+    /// the lambdas and adapters of a variant's body are those of the
+    /// procedure it varies, whose scope and tables are the variant's.
     pub fn reuseOriginal(self: *Program, id: WorkerId) WorkerId {
         var original = self.worker(id).key;
         switch (original) {
@@ -4179,8 +4179,10 @@ pub const Program = struct {
         return view.view.method_registry.lookup(.{ .owner = view_owner, .method = method });
     }
 
-    /// The worker of an adapter function value (see `WorkerKey.adapter`).
-    pub fn adapterWorker(self: *Program, outer: WorkerId, from: TypeId, to: TypeId) Allocator.Error!WorkerId {
+    /// The worker of an adapter function value (see `WorkerKey.adapter`) the
+    /// body of `outer_creator` packs.
+    pub fn adapterWorker(self: *Program, outer_creator: WorkerId, from: TypeId, to: TypeId) Allocator.Error!WorkerId {
+        const outer = self.reuseOriginal(outer_creator);
         const key: WorkerKey = .{ .adapter = .{ .outer = outer, .from = from, .to = to } };
         if (self.worker_ids.get(key)) |existing| return existing;
 
