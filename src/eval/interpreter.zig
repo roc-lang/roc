@@ -330,6 +330,10 @@ pub const Interpreter = struct {
         rc_helper,
         /// A dynamic capture record whose first word is its own descriptor.
         desc,
+        /// A dynamic capture record whose references a take moved out. It has
+        /// nothing to drop, and its leading words still describe the storage
+        /// a later repack reuses.
+        desc_taken,
     };
 
     pub const ErasedCallableInterpreterContext = extern struct {
@@ -3661,7 +3665,7 @@ pub const Interpreter = struct {
         defer if (context.owner) |owner| owner.leave();
         const ptr = capture.? + context.capture_value_offset;
         switch (@as(ErasedCallableCaptureDrop, @fromBackingInt(@intCast(context.drop_kind)))) {
-            .none => {},
+            .none, .desc_taken => {},
             .desc => boxy.walk.captureIncref(ptr, amount, &context.interpreter.roc_ops),
             .rc_helper => context.interpreter.performRcHelperRequired(
                 .{ .op = .incref, .layout_idx = @fromBackingInt(@intCast(context.drop_layout_plus_one - 1)) },
@@ -3678,7 +3682,7 @@ pub const Interpreter = struct {
         capture: ?[*]u8,
     ) Error!void {
         const drop_kind: ErasedCallableCaptureDrop = @fromBackingInt(@intCast(context.drop_kind));
-        if (drop_kind == .none) return;
+        if (drop_kind == .none or drop_kind == .desc_taken) return;
         if (drop_kind == .desc) {
             const capture_ptr = capture orelse unreachable; // interpreterErasedCallableOnDrop derived context from this capture, which rejects null
             boxy.walk.captureDrop(capture_ptr + context.capture_value_offset, &self.roc_ops);
@@ -3696,7 +3700,7 @@ pub const Interpreter = struct {
         const capture_ptr = capture orelse unreachable; // interpreterErasedCallableOnDrop derived context from this capture, which rejects null
         const capture_value_ptr = capture_ptr + context.capture_value_offset;
         switch (drop_kind) {
-            .none, .desc => unreachable, // these drop kinds returned above
+            .none, .desc, .desc_taken => unreachable, // these drop kinds returned above
             .rc_helper => self.performRcHelperRequired(
                 .{ .op = .decref, .layout_idx = capture_layout },
                 .{ .ptr = capture_value_ptr },
@@ -8646,7 +8650,11 @@ pub const Interpreter = struct {
         } else {
             std.debug.assert(payload.callable_fn_ptr == &interpreterErasedCallableTrampoline);
             const context = erasedCallableInterpreterContextFromPayload(ptr);
-            context.drop_kind = @backingInt(ErasedCallableCaptureDrop.none);
+            const taken: ErasedCallableCaptureDrop = switch (@as(ErasedCallableCaptureDrop, @fromBackingInt(@intCast(context.drop_kind)))) {
+                .none, .rc_helper => .none,
+                .desc, .desc_taken => .desc_taken,
+            };
+            context.drop_kind = @backingInt(taken);
         }
         return true;
     }
@@ -9018,7 +9026,8 @@ pub const Interpreter = struct {
                 // A transferred allocation is repacked in place when it is
                 // one of this interpreter's closures with a descriptor-
                 // described capture, unique, and large enough; its old
-                // capture is released first. Any other transfer is released.
+                // capture is released first unless its body took it. Any
+                // other transfer is released.
                 const data_ptr: [*]u8 = if (reuse) |old| repack: {
                     const payload = builtins.erased_callable.payloadPtr(old);
                     // A loop step slot (design.md "Loop Step Slots") holding
@@ -9040,10 +9049,12 @@ pub const Interpreter = struct {
                         const context = erasedCallableInterpreterContextFromPayload(old);
                         const old_record = erasedCallableInterpreterCaptureValuePtr(old);
                         const capacity = @as(*align(1) const usize, @ptrCast(old_record + @sizeOf(usize))).*;
-                        if (context.interpreter == self and context.drop_kind == @backingInt(ErasedCallableCaptureDrop.desc) and
+                        const drop_kind: ErasedCallableCaptureDrop = @fromBackingInt(@intCast(context.drop_kind));
+                        if (context.interpreter == self and (drop_kind == .desc or drop_kind == .desc_taken) and
                             record_desc.size <= capacity and (c.reuse_unique or builtins.erased_callable.isUnique(old)))
                         {
-                            boxy.walk.captureDrop(old_record, &self.roc_ops);
+                            if (drop_kind == .desc) boxy.walk.captureDrop(old_record, &self.roc_ops);
+                            context.drop_kind = @backingInt(ErasedCallableCaptureDrop.desc);
                             context.proc_id = @backingInt(c.proc);
                             @memcpy(old_record[0..record_desc.size], record[0..record_desc.size]);
                             @as(*align(1) usize, @ptrCast(old_record + @sizeOf(usize))).* = capacity;
