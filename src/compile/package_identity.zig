@@ -156,6 +156,8 @@ pub fn buildPackageKeys(
 
 /// What a user's file says that the staged copy the CLI compiles does not.
 pub const StagedRoot = struct {
+    /// The MD5 of the user's file, exactly as read.
+    source_md5: base.source_utils.Md5,
     /// The header's dependencies whose paths staging rewrote.
     dependencies: []const Dependency,
 

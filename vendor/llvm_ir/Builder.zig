@@ -8961,6 +8961,8 @@ pub const Metadata = packed struct(u32) {
     pub const File = struct {
         filename: Metadata.String.Optional,
         directory: Metadata.String.Optional,
+        /// The MD5 of the file's bytes, in lowercase hex.
+        md5: Metadata.String.Optional,
     };
 
     pub const CompileUnit = struct {
@@ -10881,8 +10883,8 @@ pub fn print(self: *Builder, w: *Writer) (Writer.Error || Allocator.Error)!void 
                     try metadata_formatter.specialized(.@"!", .DIFile, .{
                         .filename = extra.filename,
                         .directory = extra.directory,
-                        .checksumkind = null,
-                        .checksum = null,
+                        .checksumkind = @as(?enum { CSK_MD5 }, if (extra.md5 == .none) null else .CSK_MD5),
+                        .checksum = extra.md5,
                         .source = null,
                     }, w);
                 },
@@ -12474,14 +12476,16 @@ pub fn addNamedMetadata(self: *Builder, name: String, operands: []const Metadata
     self.addNamedMetadataAssumeCapacity(name, operands);
 }
 
-/// Creates a debug info file metadata entry.
+/// Creates a debug info file metadata entry. `md5` is the MD5 of the file's
+/// bytes in lowercase hex.
 pub fn debugFile(
     self: *Builder,
     filename: ?Metadata.String,
     directory: ?Metadata.String,
+    md5: ?Metadata.String,
 ) Allocator.Error!Metadata {
     try self.ensureUnusedMetadataCapacity(1, Metadata.File, 0);
-    return self.debugFileAssumeCapacity(filename, directory);
+    return self.debugFileAssumeCapacity(filename, directory, md5);
 }
 
 /// Creates a debug info compile unit metadata entry.
@@ -12800,11 +12804,13 @@ fn debugFileAssumeCapacity(
     self: *Builder,
     filename: ?Metadata.String,
     directory: ?Metadata.String,
+    md5: ?Metadata.String,
 ) Metadata {
     assert(!self.strip);
     return self.metadataSimpleAssumeCapacity(.file, Metadata.File{
         .filename = .wrap(filename),
         .directory = .wrap(directory),
+        .md5 = .wrap(md5),
     });
 }
 
@@ -14218,6 +14224,8 @@ pub fn toBitcode(self: *Builder, allocator: Allocator, producer: Producer) bitco
                         try metadata_block.writeAbbrevAdapted(MetadataBlock.File{
                             .filename = extra.filename,
                             .directory = extra.directory,
+                            .has_md5 = extra.md5 != .none,
+                            .md5 = extra.md5,
                         }, metadata_adapter);
                     },
                     .compile_unit,

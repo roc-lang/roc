@@ -1653,12 +1653,14 @@ pub const ModuleBlock = struct {
                 .{ .literal = 0 }, // is distinct
                 MetadataAbbrev, // filename
                 MetadataAbbrev, // directory
-                .{ .literal = 0 }, // checksum
-                .{ .literal = 0 }, // checksum
+                .{ .fixed = 1 }, // checksum kind (1 is CSK_MD5)
+                MetadataAbbrev, // checksum
             };
 
             filename: Builder.Metadata.String.Optional,
             directory: Builder.Metadata.String.Optional,
+            has_md5: bool,
+            md5: Builder.Metadata.String.Optional,
         };
 
         pub const CompileUnit = struct {

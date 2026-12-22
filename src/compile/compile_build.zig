@@ -255,6 +255,9 @@ pub const BuildEnv = struct {
     cwd: []const u8,
     /// Whether to retain exact source byte states for watch-mode refreshes.
     track_watch_inputs: bool = false,
+    /// Take the MD5 of every source file as it is read, for debug information
+    /// to state (`Coordinator.sourceChecksums`).
+    checksum_sources: bool = false,
     /// Set by an embedder that abandons builds whose result it no longer
     /// needs (the LSP, when a newer edit arrives). Compilation reads it
     /// between units of work and fails with `error.Canceled` once it is set;
@@ -1010,12 +1013,14 @@ pub const BuildEnv = struct {
                 .staged_path = staged_path,
                 .user_path = user_path,
                 .source_map = self.syntheticRootSourceMap(),
+                .source_md5 = if (self.staged_root) |staged| staged.source_md5 else null,
             };
         }
         // Enable hosted transform for platform modules - converts e_anno_only to e_hosted_lambda
         // This is required for roc build so that hosted functions can be called at runtime
         coord.enable_hosted_transform = true;
         coord.setWatchInputTracking(self.track_watch_inputs);
+        coord.checksum_sources = self.checksum_sources;
         coord.cancel_request = self.cancel_request;
         coord.runtime_lowering = self.runtime_lowering;
         coord.debug_observer = self.debug_observer;
@@ -1811,6 +1816,7 @@ pub const BuildEnv = struct {
         errdefer allocator.destroy(env);
         env.* = try ModuleEnv.initWithSourceDigest(allocator, source_read.source, source_read.digest);
         errdefer env.deinit();
+        env.source_md5 = source_read.md5;
         try env.initCIRFields(base.module_path.getModuleName(path));
         try env.common.calcLineStarts(allocator);
         const ast = try parse.file(allocator, &env.common);
@@ -1835,6 +1841,8 @@ pub const BuildEnv = struct {
         /// the text again.
         digest: base.SourceDigest,
         file_state: ?watch_inputs.State,
+        /// The MD5 of the file's bytes as read, when the build takes it.
+        md5: ?base.source_utils.Md5,
     };
 
     /// Read a source file with the allocator the coordinator's workers use for
@@ -1850,7 +1858,7 @@ pub const BuildEnv = struct {
             error.OutOfMemory => return error.OutOfMemory,
         };
         // Normalize line endings (CRLF -> LF) for consistent cross-platform behavior.
-        const digested = base.source_utils.normalizeAndDigest(allocator, data, self.track_watch_inputs) catch |err| {
+        const digested = base.source_utils.normalizeAndDigest(allocator, data, .{ .source = self.track_watch_inputs, .md5 = self.checksum_sources }) catch |err| {
             allocator.free(data);
             return err;
         };
@@ -1859,6 +1867,7 @@ pub const BuildEnv = struct {
             .source = digested.source,
             .digest = digested.digest,
             .file_state = if (digested.file_digest) |file_digest| watch_inputs.fileState(file_digest) else null,
+            .md5 = digested.file_md5,
         };
     }
 

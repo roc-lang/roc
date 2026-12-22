@@ -528,6 +528,10 @@ pub const MonoLlvmCodeGen = struct {
     /// one subprogram per proc, and per-statement line locations from the
     /// LIR store's source-location tables.
     emit_debug_info: bool = false,
+    /// The MD5 of the source of every file in the LIR store's source file
+    /// table, by module identity, for debug info to state in DWARF 5 line
+    /// tables. Null writes DWARF 4, which has no place for a checksum.
+    source_checksums: ?*const SourceChecksums = null,
     /// Emit local variable declarations for source-level debugger inspection.
     emit_local_debug_info: bool = false,
     /// Build-only default-platform Linux executables link a small runtime
@@ -599,6 +603,9 @@ pub const MonoLlvmCodeGen = struct {
         local_index,
         lir_symbol,
     };
+
+    /// Source file checksums by module identity.
+    pub const SourceChecksums = std.AutoHashMapUnmanaged([32]u8, [std.crypto.hash.Md5.digest_length]u8);
 
     /// Who runs the module.
     pub const ProgramKind = enum {
@@ -1253,7 +1260,7 @@ pub const MonoLlvmCodeGen = struct {
         const cu_file = if (self.store.sourceFileCount() > 0)
             try self.debugFileFor(builder, .some(0))
         else
-            try debugFileAt(builder, module_name);
+            try self.debugFileAt(builder, module_name, null);
 
         self.debug_enums_fwd_ref = (builder.debugForwardReference() catch return error.OutOfMemory).toOptional();
         self.debug_globals_fwd_ref = (builder.debugForwardReference() catch return error.OutOfMemory).toOptional();
@@ -1285,7 +1292,7 @@ pub const MonoLlvmCodeGen = struct {
         const dwarf_version = builder.metadataTuple(&.{
             behavior_max,
             (builder.metadataString("Dwarf Version") catch return error.OutOfMemory).toMetadata(),
-            builder.metadataConstant(builder.intConst(.i32, 4) catch return error.OutOfMemory) catch return error.OutOfMemory,
+            builder.metadataConstant(builder.intConst(.i32, @as(u32, if (self.source_checksums != null) 5 else 4)) catch return error.OutOfMemory) catch return error.OutOfMemory,
         }) catch return error.OutOfMemory;
         builder.addNamedMetadata(
             builder.string("llvm.module.flags") catch return error.OutOfMemory,
@@ -1411,17 +1418,29 @@ pub const MonoLlvmCodeGen = struct {
             const entry = self.store.sourceFileEntry(file_index);
             const path = try entry.debugPath(self.allocator);
             defer self.allocator.free(path);
-            break :of_module try debugFileAt(builder, path);
-        } else try debugFileAt(builder, "<roc-generated>");
+            break :of_module try self.debugFileAt(builder, path, entry.module_identity);
+        } else try self.debugFileAt(builder, "<roc-generated>", null);
         return made.value_ptr.*;
     }
 
+    const md5_of_nothing = std.mem.toBytes(std.mem.nativeToBig(u128, 0xd41d8cd98f00b204e9800998ecf8427e));
+
     /// DIFile metadata for `path`. The compilation directory is ".", so
     /// nothing says where the program was compiled.
-    fn debugFileAt(builder: *LlvmBuilder, path: []const u8) Error!LlvmBuilder.Metadata {
+    fn debugFileAt(self: *MonoLlvmCodeGen, builder: *LlvmBuilder, path: []const u8, module: ?[32]u8) Error!LlvmBuilder.Metadata {
+        const md5 = if (self.source_checksums) |checksums| md5: {
+            // A line table states a checksum for every file or for none, so
+            // a file that is no module states the checksum of no source.
+            const digest = if (module) |identity|
+                checksums.get(identity) orelse invariant("LLVM/codegen invariant violated: a source file has no checksum", .{})
+            else
+                md5_of_nothing;
+            break :md5 builder.metadataString(&std.fmt.bytesToHex(digest, .lower)) catch return error.OutOfMemory;
+        } else null;
         return builder.debugFile(
             builder.metadataString(path) catch return error.OutOfMemory,
             builder.metadataString(".") catch return error.OutOfMemory,
+            md5,
         ) catch return error.OutOfMemory;
     }
 
@@ -17348,6 +17367,55 @@ test "issue 13155: files that share a module name are separate debug files" {
         const file = try std.fmt.allocPrint(gpa, "!DIFile(filename: \"{s}\", directory: \".\"", .{path});
         defer gpa.free(file);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ir.written(), file));
+    }
+}
+
+test "debug files state the checksum of their source" {
+    const gpa = std.testing.allocator;
+    var store = lir.LirStore.init(gpa);
+    defer store.deinit();
+    var layouts = try layout.Store.init(gpa, .u64);
+    defer layouts.deinit();
+    try store.setSourceFiles(&.{
+        .{ .name = "main", .qualified_name = "app.main", .module_identity = @splat(1), .path = "main.roc" },
+    });
+    const arg = try store.addLocal(.{ .layout_idx = .i64 });
+    const args = try store.addLocalSpan(&.{arg});
+    var entrypoints: [2]MonoLlvmCodeGen.Entrypoint = undefined;
+    const locs = [_]SourceLoc{ .{ .file = .some(0), .line = 3, .column = 1 }, .none };
+    for (&entrypoints, [_][]const u8{ "roc_located", "roc_generated" }, locs, 0..) |*entrypoint, name, loc, index| {
+        const proc = try store.addProcSpec(.{
+            .name = lir.LIR.Symbol.fromRaw(index),
+            .identity = lir.LIR.ProcIdentity.forTest(@intCast(index + 1)),
+            .args = args,
+            .frame_locals = args,
+            .body = .some(try store.addCFStmt(.{ .ret = .{ .value = arg } }, .test_fixture)),
+            .ret_layout = .i64,
+        }, loc);
+        entrypoint.* = .{ .symbol_name = name, .proc = proc, .arg_layouts = &.{.i64}, .ret_layout = .i64 };
+    }
+    var checksums: MonoLlvmCodeGen.SourceChecksums = .empty;
+    defer checksums.deinit(gpa);
+    try checksums.put(gpa, @splat(1), @splat(0xab));
+
+    const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux });
+    var codegen = MonoLlvmCodeGen.initForLinkedObject(gpa, &store, target);
+    defer codegen.deinit();
+    codegen.layout_store = &layouts;
+    codegen.emit_debug_info = true;
+    codegen.source_checksums = &checksums;
+    var ir: std.Io.Writer.Allocating = .init(gpa);
+    defer ir.deinit();
+    try codegen.printEntrypointModule("debug_checksums", &entrypoints, &ir.writer);
+
+    // The generated file states the MD5 of no bytes, as a DWARF 5 line table
+    // gives every file a checksum or none.
+    for ([_][]const u8{
+        "!DIFile(filename: \"main.roc\", directory: \".\", checksumkind: CSK_MD5, checksum: \"abababababababababababababababab\"",
+        "!DIFile(filename: \"<roc-generated>\", directory: \".\", checksumkind: CSK_MD5, checksum: \"d41d8cd98f00b204e9800998ecf8427e\"",
+        "!\"Dwarf Version\", i32 5}",
+    }) |expected| {
+        try std.testing.expect(std.mem.find(u8, ir.written(), expected) != null);
     }
 }
 

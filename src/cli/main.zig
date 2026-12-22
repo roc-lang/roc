@@ -10239,6 +10239,14 @@ test "LLVM builds and dev objects use the UTF-8 validation kernel each target's 
     }
 }
 
+/// Whether `target`'s LLVM debug info is DWARF 5, whose line tables have a
+/// place for checksums. macOS executables take their debug info through
+/// `DwarfSplice`, which moves each function's addresses by itself and so
+/// reads only the version 4 range lists, and wasm tools read version 4.
+fn debugInfoStatesChecksums(target: RocTarget) bool {
+    return target.toOsTag() != .macos and target.toCpuArch() != .wasm32;
+}
+
 fn compileLlvmAppObject(
     ctx: *CliCtx,
     args: cli_args.BuildArgs,
@@ -10251,6 +10259,9 @@ fn compileLlvmAppObject(
     // Whether the program is for a wasm platform that reserves low memory,
     // so generated code and the linked builtins check the stack bounds.
     stack_checks: bool,
+    // The checksums debug info states, null for a target whose debug info is
+    // DWARF 4 (`debugInfoStatesChecksums`) or a build without any.
+    source_checksums: ?*const llvm_codegen.MonoLlvmCodeGen.SourceChecksums,
     // When present, the caller has an active "LLVM IR Generation" phase covering
     // LIR-to-bitcode lowering; this transitions it to a distinct
     // "LLVM Optimize + Emit" phase at the point LLVM takes over the bitcode.
@@ -10272,6 +10283,7 @@ fn compileLlvmAppObject(
         codegen.layout_store = &lowered.lir_result.layouts;
         codegen.emit_debug_info = emit_debug_info;
         codegen.emit_local_debug_info = emit_debug_info;
+        codegen.source_checksums = source_checksums;
         codegen.enable_default_platform_runtime = enable_default_platform_runtime;
         codegen.enable_default_platform_hosted_calls = enable_default_platform_hosted_calls;
         codegen.enable_default_platform_diagnostics = enable_default_platform_hosted_calls and emit_debug_info;
@@ -10521,6 +10533,7 @@ fn rocBuildWasmLlvm(
         false,
         false,
         stack_checks,
+        null,
         reporter,
     );
     defer if (!args.keep_temp) std.Io.Dir.cwd().deleteTree(ctx.io.std_io, app_object.artifact_dir) catch {};
@@ -10707,6 +10720,9 @@ fn initBuildCommandEnv(ctx: *CliCtx, args: cli_args.BuildArgs) InitCliBuildEnvEr
         }
     }
     if (args.staged_root) |staged_root| build_env.setStagedRoot(staged_root);
+    // Whether the target's debug information has a place for them is known
+    // only once its platform is.
+    build_env.checksum_sources = args.debug and (args.opt == .speed or args.opt == .size);
     return build_env;
 }
 
@@ -11775,6 +11791,10 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
         const hosted_symbols = try hostedSymbolsFromLir(ctx.arena, &lowered.lir_result.store);
         const enable_default_platform_runtime = args.synthetic_default_platform and EmbeddedTargetObjects.forTarget(target).default_platform != null;
 
+        const source_checksums: ?llvm_codegen.MonoLlvmCodeGen.SourceChecksums = if (args.debug and debugInfoStatesChecksums(target))
+            try build_env.coordinator.?.sourceChecksums(ctx.arena)
+        else
+            null;
         const app_object = try compileLlvmAppObject(
             ctx,
             args,
@@ -11785,6 +11805,7 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
             enable_default_platform_runtime,
             args.synthetic_default_platform,
             false,
+            if (source_checksums) |*checksums| checksums else null,
             &reporter,
         );
 

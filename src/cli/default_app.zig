@@ -159,9 +159,9 @@ pub fn stage(
             .synthetic_source = try std.mem.concat(gpa, u8, &.{ headerless_wiring, original_source }),
             .header_len = headerless_wiring.len,
             .header_lines = countNewlines(headerless_wiring),
-            .user_file = .{ .dependencies = &.{} },
+            .user_file = .{ .source_md5 = base.source_utils.md5Of(source), .dependencies = &.{} },
         },
-        .app => |app| try stagePlatformlessApp(gpa, source_dir, owned_source, ast, app),
+        .app => |app| try stagePlatformlessApp(gpa, source_dir, owned_source, base.source_utils.md5Of(source), ast, app),
         .module, .package, .platform, .hosted, .malformed => unreachable, // rootAppKind classifies these headers as non_app, handled above
     };
     source_transferred = true;
@@ -254,6 +254,7 @@ fn stagePlatformlessApp(
     gpa: Allocator,
     source_dir: []const u8,
     original_source: []const u8,
+    source_md5: base.source_utils.Md5,
     ast: *const parse.AST,
     app: @FieldType(parse.AST.Header, "app"),
 ) Error!Staged {
@@ -329,7 +330,7 @@ fn stagePlatformlessApp(
         .synthetic_source = synthetic_source,
         .header_len = header_len,
         .header_lines = 0,
-        .user_file = .{ .dependencies = try dependencies.toOwnedSlice(gpa) },
+        .user_file = .{ .source_md5 = source_md5, .dependencies = try dependencies.toOwnedSlice(gpa) },
     };
 }
 

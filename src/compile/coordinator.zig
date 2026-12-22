@@ -2495,6 +2495,9 @@ pub const Coordinator = struct {
     enable_hosted_transform: bool,
     /// Whether to retain exact source byte states for watch-mode refreshes.
     track_watch_inputs: bool,
+    /// Take the MD5 of every source file as it is read
+    /// (`ModuleEnv.source_md5`).
+    checksum_sources: bool = false,
     /// Set by an embedder that abandons builds whose result it no longer
     /// needs (the LSP, when a newer edit arrives). The coordinator reads it
     /// between units of work and returns `error.Canceled` once it is set.
@@ -3324,6 +3327,7 @@ pub const Coordinator = struct {
     const SourcePlace = struct {
         rank: enum { root_package, relative, named_root, unplaced },
         path: []const u8,
+        md5: ?base.source_utils.Md5,
 
         fn of(pkg: *const PackageState, env: *const ModuleEnv) SourcePlace {
             return .{
@@ -3337,12 +3341,19 @@ pub const Coordinator = struct {
                 // A package with no `source_dir` places only a staged root.
                 .root_package,
                 .path = env.source_path,
+                .md5 = env.source_md5,
             };
         }
 
         fn before(self: SourcePlace, other: SourcePlace) bool {
             if (self.rank != other.rank) return @backingInt(self.rank) < @backingInt(other.rank);
-            return std.mem.lessThan(u8, self.path, other.path);
+            switch (std.mem.order(u8, self.path, other.path)) {
+                .lt => return true,
+                .gt => return false,
+                .eq => {},
+            }
+            const md5 = self.md5 orelse return false;
+            return std.mem.lessThan(u8, &md5, &other.md5.?);
         }
     };
 
@@ -3364,8 +3375,33 @@ pub const Coordinator = struct {
         var assigning = self.packages.valueIterator();
         while (assigning.next()) |pkg| for (pkg.*.modules.items) |*mod| {
             const artifact = mod.checkedArtifact() orelse continue;
-            artifact.moduleEnv().source_path = settled.get(artifact.module_identity.stable_hash).?.path;
+            const place = settled.get(artifact.module_identity.stable_hash).?;
+            const env = artifact.moduleEnv();
+            env.source_path = place.path;
+            env.source_md5 = place.md5;
         };
+    }
+
+    /// The MD5 of every source file a lowered program lists, by module
+    /// identity, for debug information to state: of the user's files as this
+    /// build read them, and of the builtin module as the compiler holds it.
+    /// The program session lowers over every checked module of the build
+    /// (`evaluatePreparedModules`), so its files are all of them and not only
+    /// those `collectImportedArtifactViews` finds visible from the root.
+    /// Requires a build that set `checksum_sources`. The caller owns the
+    /// result.
+    pub fn sourceChecksums(self: *Coordinator, allocator: Allocator) Allocator.Error!std.AutoHashMapUnmanaged([32]u8, base.source_utils.Md5) {
+        var checksums: std.AutoHashMapUnmanaged([32]u8, base.source_utils.Md5) = .empty;
+        errdefer checksums.deinit(allocator);
+        const builtin_artifact = &self.builtin_modules.checked_artifact;
+        try checksums.put(allocator, builtin_artifact.module_identity.stable_hash, base.source_utils.md5Of(builtin_artifact.moduleEnvConst().common.source));
+        var packages = self.packages.valueIterator();
+        while (packages.next()) |pkg| for (pkg.*.modules.items) |*mod| {
+            const artifact = mod.checkedArtifact() orelse continue;
+            const md5 = artifact.moduleEnvConst().source_md5 orelse coordinatorInvariant("module {s} was read without taking its checksum", .{mod.name});
+            try checksums.put(allocator, artifact.module_identity.stable_hash, md5);
+        };
+        return checksums;
     }
 
     /// Evaluate the checked program and its compile-time demands.
@@ -5128,6 +5164,8 @@ pub const Coordinator = struct {
         user_path: []const u8,
         /// How the staged copy's lines map to the user's file.
         source_map: base.StagedSourceMap,
+        /// The MD5 of the user's file, required when the build takes them.
+        source_md5: ?base.source_utils.Md5 = null,
     };
 
     /// The path a crash report names for a module at `path`.
@@ -5908,6 +5946,7 @@ pub const Coordinator = struct {
         // package-qualified name comes from the module being installed.
         cached_env.qualified_module_name = mod.qualified_name;
         cached_env.source_path = mod.source_path;
+        cached_env.source_md5 = current_env.source_md5;
         cached_env.staged_source_map = current_env.staged_source_map;
 
         const artifact_serialized: *const check.CheckedArtifact.CheckedModuleArtifact.Serialized = @ptrCast(@alignCast(artifact_buffer.ptr));
@@ -6691,8 +6730,8 @@ pub const Coordinator = struct {
             // The bare `display_module_name_idx` is unchanged, and it keeps
             // any directory segments the logical module name carries.
             env.qualified_module_name = mod.qualified_name;
-            // Neither is where debug information says the file is, which for
-            // a staged entry is the user's file.
+            // Neither is where debug information says the file is and what it
+            // held, which for a staged entry is about the user's file.
             const staged = if (self.staged_entry) |*staged| if (std.mem.eql(u8, mod.path, staged.staged_path)) staged else null else null;
             if (mod.source_path.len == 0) {
                 const pkg = self.packages.get(package_name) orelse coordinatorInvariant("canonicalized module names missing package {s}", .{package_name});
@@ -6706,6 +6745,9 @@ pub const Coordinator = struct {
                     try pkg.sourcePath(self.gpa, mod.path);
             }
             env.source_path = mod.source_path;
+            if (staged) |entry| if (self.checksum_sources) {
+                env.source_md5 = entry.source_md5 orelse coordinatorInvariant("a staged entry has no checksum of the user's file", .{});
+            };
             // Like the display name, how a staged entry's lines map back to
             // the user's file is workspace information, never part of an entry.
             env.staged_source_map = self.stagedSourceMap(mod.path);
@@ -8008,6 +8050,7 @@ pub const Coordinator = struct {
             return err;
         };
         env.loaded_entry = cache_data.intoLoadedEntry();
+        env.source_md5 = source_read.md5;
         entry_owned = false;
         var env_owned = true;
         defer if (env_owned) {
@@ -8129,6 +8172,7 @@ pub const Coordinator = struct {
             .source = @constCast(discovered.module_env.common.source),
             .digest = discovered.module_env.source_digest,
             .file_state = discovered.source_file_state,
+            .md5 = discovered.module_env.source_md5,
         } else try self.readModuleSourceForParse(task.path, task_allocs.module);
         const src = source_read.source;
 
@@ -8168,6 +8212,7 @@ pub const Coordinator = struct {
             try parseModuleSource(task, task_allocs, src, source_read.digest, display_module_name);
         const env = parsed.env;
         const parse_ast = parsed.ast;
+        env.source_md5 = source_read.md5;
         errdefer destroyModuleEnvAndSource(env);
         errdefer parse_ast.deinit();
 
@@ -8610,6 +8655,8 @@ pub const Coordinator = struct {
         /// The digest of `source`, taken by whoever read the bytes.
         digest: base.SourceDigest,
         file_state: ?watch_inputs.State,
+        /// The MD5 of the file's bytes as read, when the build takes it.
+        md5: ?base.source_utils.Md5,
     };
 
     /// Read a module's source using the Io abstraction, normalize its line
@@ -8619,7 +8666,7 @@ pub const Coordinator = struct {
     /// them.
     fn readModuleSourceForParse(self: *Coordinator, path: []const u8, module_alloc: Allocator) (Allocator.Error || error{ AccessDenied, FileNotFound, IoError, StreamTooLong })!SourceRead {
         const data = try self.roc_ctx.readFile(path, module_alloc);
-        const digested = base.source_utils.normalizeAndDigest(module_alloc, data, self.track_watch_inputs) catch |err| {
+        const digested = base.source_utils.normalizeAndDigest(module_alloc, data, .{ .source = self.track_watch_inputs, .md5 = self.checksum_sources }) catch |err| {
             module_alloc.free(data);
             return err;
         };
@@ -8628,6 +8675,7 @@ pub const Coordinator = struct {
             .source = digested.source,
             .digest = digested.digest,
             .file_state = if (digested.file_digest) |file_digest| watch_inputs.fileState(file_digest) else null,
+            .md5 = digested.file_md5,
         };
     }
 

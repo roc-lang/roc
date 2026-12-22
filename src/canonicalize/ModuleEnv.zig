@@ -1289,6 +1289,11 @@ qualified_module_name: []const u8,
 /// serialized, and recorded by the coordinator on every environment it
 /// installs. Empty for environments built outside the coordinator.
 source_path: []const u8 = "",
+/// The MD5 of the user's file as this build read it from disk, before line
+/// endings were normalized, for debug information to state. Workspace
+/// information: two files that differ in line endings share every cache
+/// entry, so none holds it. Null unless the build asked for it.
+source_md5: ?base.source_utils.Md5 = null,
 /// How this module's source lines up with the user's file when the CLI
 /// compiles it from a staged copy (a default app), so post-check source
 /// locations name the user's lines. Workspace information like
@@ -4521,6 +4526,7 @@ pub const Serialized = extern struct {
         .owner_only_fields = &.{
             "qualified_module_name", // Workspace information, recorded by the coordinator.
             "source_path", // Workspace information, recorded by the coordinator.
+            "source_md5", // Workspace information, taken when the file is read.
             "staged_source_map", // Workspace information, recorded by the coordinator.
             "loaded_entry", // The process-local mapping or buffer a loaded environment lives in.
         },

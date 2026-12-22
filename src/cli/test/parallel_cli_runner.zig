@@ -765,6 +765,7 @@ const CustomCase = enum {
     issue_13155_source_files_elf,
     issue_13155_source_files_coff,
     issue_13155_staged_app,
+    issue_13155_rebuilds,
     bidi_source_security,
     fmt_reformats_file,
     fmt_does_not_change_file,
@@ -968,6 +969,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         => .{ .target = .x64mingw },
         .issue_13155_source_files_elf,
         .issue_13155_staged_app,
+        .issue_13155_rebuilds,
         => .{ .target = .x64musl },
         .issue_12569_wasm_callables,
         .default_platform_build_wasm32,
@@ -5043,6 +5045,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 13155: ELF debug info tells source files apart by package", .body = .{ .custom = .issue_13155_source_files_elf } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13155: Windows debug info tells source files apart by package", .body = .{ .custom = .issue_13155_source_files_coff } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13155: debug info of an app without a platform is about the user's files", .body = .{ .custom = .issue_13155_staged_app } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13155: debug info follows edits through a warm cache, replacements and links", .body = .{ .custom = .issue_13155_rebuilds } },
     .{ .id = 0, .suite = .subcommands, .name = "default platform stack overflow prints debug backtrace on x64musl", .body = .{ .custom = .default_platform_stack_overflow_x64musl } },
     .{ .id = 0, .suite = .subcommands, .name = "default platform stack overflow prints debug backtrace on arm64musl", .body = .{ .custom = .default_platform_stack_overflow_arm64musl } },
     .{ .id = 0, .suite = .subcommands, .name = "default platform stack overflow prints debug backtrace on x64mac", .body = .{ .custom = .default_platform_stack_overflow_x64mac } },
@@ -8348,6 +8351,7 @@ fn runCustomCase(
         .issue_13155_source_files_elf => customIssue13155SourceFiles(io, allocator, &env, &timer, timeout_ms, .elf),
         .issue_13155_source_files_coff => customIssue13155SourceFiles(io, allocator, &env, &timer, timeout_ms, .coff),
         .issue_13155_staged_app => customIssue13155StagedApp(io, allocator, &env, &timer, timeout_ms),
+        .issue_13155_rebuilds => customIssue13155Rebuilds(io, allocator, &env, &timer, timeout_ms),
         .default_platform_stack_overflow_x64musl => customDefaultPlatformDebugBacktrace(io, allocator, &env, &timer, timeout_ms, .x64musl, .stack_overflow),
         .default_platform_stack_overflow_arm64musl => customDefaultPlatformDebugBacktrace(io, allocator, &env, &timer, timeout_ms, .arm64musl, .stack_overflow),
         .default_platform_stack_overflow_x64mac => customDefaultPlatformDebugBacktrace(io, allocator, &env, &timer, timeout_ms, .x64mac, .stack_overflow),
@@ -11375,8 +11379,8 @@ const issue_13155_staged_util_source =
     "}\r\n";
 
 /// An app without a platform, built in two folders by both backends: debug
-/// information names the user's files where they are, and nothing in it is
-/// about the staged copy.
+/// information names the user's files where they are and states the checksums
+/// of the bytes on disk, and nothing in it is about the staged copy.
 fn customIssue13155StagedApp(
     io: std.Io,
     allocator: Allocator,
@@ -11384,10 +11388,10 @@ fn customIssue13155StagedApp(
     timer: *harness.Timer,
     timeout_ms: u64,
 ) ?TestResult {
-    const Mode = struct { name: []const u8, args: []const []const u8 };
+    const Mode = struct { name: []const u8, args: []const []const u8, version: u16 };
     const modes = [_]Mode{
-        .{ .name = "dev", .args = &.{"--opt=dev"} },
-        .{ .name = "speed", .args = &.{ "--opt=speed", "--debug" } },
+        .{ .name = "dev", .args = &.{"--opt=dev"}, .version = 4 },
+        .{ .name = "speed", .args = &.{ "--opt=speed", "--debug" }, .version = 5 },
     };
     for (modes) |mode| {
         var first_line_section: ?[]const u8 = null;
@@ -11418,17 +11422,22 @@ fn customIssue13155StagedApp(
 
             const tables = debug_lines.rocTables(allocator, exe) catch |err|
                 return customFailure(allocator, timer, "{s} {s}: the line tables do not read: {}", .{ mode.name, copy, err });
-            for ([_]struct { path: []const u8, line: u64 }{
-                .{ .path = "app.roc", .line = 6 },
-                .{ .path = "pkg/Util.roc", .line = 3 },
+            for ([_]struct { path: []const u8, source: []const u8, line: u64 }{
+                .{ .path = "app.roc", .source = issue_13155_staged_app_source, .line = 6 },
+                .{ .path = "pkg/Util.roc", .source = issue_13155_staged_util_source, .line = 3 },
             }) |expected| {
+                var md5: [16]u8 = undefined;
+                std.crypto.hash.Md5.hash(expected.source, &md5, .{});
                 var has_line = false;
                 for (tables) |table| {
+                    if (table.version != mode.version) return customFailure(allocator, timer, "{s} {s}: line table version {d}", .{ mode.name, copy, table.version });
                     for (table.files) |file| {
                         if (std.mem.startsWith(u8, file.path, "<roc-module>"))
                             return customFailure(allocator, timer, "{s} {s}: {s} was not placed in the program", .{ mode.name, copy, file.path });
                         if (!std.mem.eql(u8, file.path, expected.path)) continue;
                         if (file.lines.contains(expected.line)) has_line = true;
+                        const want: ?[16]u8 = if (mode.version == 5) md5 else null;
+                        if (!std.meta.eql(want, file.md5)) return customFailure(allocator, timer, "{s} {s}: {s} states another checksum than its file's", .{ mode.name, copy, file.path });
                     }
                 }
                 if (!has_line) return customFailure(allocator, timer, "{s} {s}: no code is at {s}:{d}", .{ mode.name, copy, expected.path, expected.line });
@@ -11438,6 +11447,112 @@ fn customIssue13155StagedApp(
             if (first_line_section) |first| {
                 if (!std.mem.eql(u8, first, line_section)) return customFailure(allocator, timer, "{s}: one program built in two folders has different line tables", .{mode.name});
             } else first_line_section = line_section;
+        }
+    }
+    return null;
+}
+
+/// One app rebuilt with one cache while its packages change: debug information
+/// is about the files of this build, whatever the cache holds of others, and a
+/// package whose place is not known from the headers alone has none.
+fn customIssue13155Rebuilds(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    const original = "Util := [].{\n    go : U64 -> U64\n    go = |n| n * 7\n}\n";
+    const edited = "# An edit that moves the code.\n" ++ original;
+    const crlf = "# An edit that moves the code.\r\nUtil := [].{\r\n    go : U64 -> U64\r\n    go = |n| n * 7\r\n}\r\n";
+    // Beside where the link leads, so not the file its spelling names.
+    const linked_util = "# Beside the link's target.\n\n" ++ original;
+    const replacement = "Old := [].{\n    go : U64 -> U64\n    go = |n| n + 40\n}\n";
+    const Step = struct { name: []const u8, util: []const u8, util_placed: bool, line: u64 };
+    const steps = [_]Step{
+        .{ .name = "first", .util = original, .util_placed = true, .line = 3 },
+        .{ .name = "edited", .util = edited, .util_placed = true, .line = 4 },
+        .{ .name = "line-endings", .util = crlf, .util_placed = true, .line = 4 },
+        .{ .name = "linked", .util = linked_util, .util_placed = false, .line = 5 },
+    };
+    // The test directory may itself be reached through a link.
+    const dir = std.Io.Dir.cwd().realPathFileAlloc(io, env.dirs.work_dir, allocator) catch |err|
+        return customInfraFailure(allocator, timer, "failed to resolve work dir: {}", .{err});
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "", "app.roc", "app [main!] { j: \"./json/main.roc\", o: \"./old/main.roc\" }\n\nimport j.Jsn\nimport o.Old\n\nmain! = |args| {\n    echo!(U64.to_str(Jsn.go(Old.go(List.len(args)))))\n    Ok({})\n}\n" },
+        .{ "json", "main.roc", "package [Jsn] { u: \"../util/main.roc\" }\n" },
+        .{ "json", "Jsn.roc", "import u.Util\n\nJsn := [].{\n    go : U64 -> U64\n    go = |n| Util.go(n) * 3\n}\n" },
+        .{ "util", "main.roc", "package [Util] {}\n" },
+        .{ "vendor/util", "main.roc", "package [Util] {}\n" },
+        .{ "vendor/util", "Util.roc", linked_util },
+        .{ "old", "main.roc", "package [Old] {}\n" },
+        .{ "old", "Old.roc", "Old := [].{\n    go : U64 -> U64\n    go = |n| n + 1\n}\n" },
+        .{ "new", "main.roc", "package [Old] {}\n" },
+        .{ "new", "Old.roc", replacement },
+    }) |file| {
+        const holder = std.fs.path.join(allocator, &.{ dir, file[0] }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate directory: {}", .{err});
+        std.Io.Dir.cwd().createDirPath(io, holder) catch |err|
+            return customInfraFailure(allocator, timer, "failed to create directory: {}", .{err});
+        if (writeCaseFile(io, allocator, timer, holder, file[1], file[2])) |failure| return failure;
+    }
+    var root = std.Io.Dir.openDirAbsolute(io, dir, .{}) catch |err|
+        return customInfraFailure(allocator, timer, "failed to open work dir: {}", .{err});
+    defer root.close(io);
+
+    const roc_abs = if (std.fs.path.isAbsolute(roc_binary_path))
+        roc_binary_path
+    else
+        std.fs.path.join(allocator, &.{ project_root_path, roc_binary_path }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate roc path: {}", .{err});
+    for (steps) |step| {
+        if (step.util_placed) {
+            root.writeFile(io, .{ .sub_path = "util/Util.roc", .data = step.util }) catch |err|
+                return customInfraFailure(allocator, timer, "failed to write Util.roc: {}", .{err});
+        } else {
+            root.rename("json", root, "vendor/json", io) catch |err|
+                return customInfraFailure(allocator, timer, "failed to move json: {}", .{err});
+            root.symLink(io, "vendor/json", "json", .{ .is_directory = true }) catch |err| {
+                // Windows lets only some users make links; the resolver's
+                // tests cover them there.
+                if (builtin.os.tag == .windows) return null;
+                return customInfraFailure(allocator, timer, "failed to link json: {}", .{err});
+            };
+        }
+        for ([_]struct { args: []const []const u8, version: u16 }{
+            .{ .args = &.{"--opt=dev"}, .version = 4 },
+            .{ .args = &.{ "--opt=speed", "--debug" }, .version = 5 },
+        }) |mode| {
+            const argv = std.mem.concat(allocator, []const u8, &.{
+                &.{ roc_abs, "build", "--target=x64musl", "--output=probe.exe", "--replace-dep", "./old/main.roc", "./new/main.roc" },
+                mode.args,
+                &.{"app.roc"},
+            }) catch |err| return customInfraFailure(allocator, timer, "failed to allocate build command: {}", .{err});
+            if (runRawAndCheck(io, allocator, env, timer, timeout_ms, argv, dir, .{ .args = &.{} })) |failure| return failure;
+            const exe = root.readFileAlloc(io, "probe.exe", allocator, .limited(64 * 1024 * 1024)) catch |err|
+                return customInfraFailure(allocator, timer, "failed to read linked executable: {}", .{err});
+            const tables = debug_lines.rocTables(allocator, exe) catch |err|
+                return customFailure(allocator, timer, "{s}: the line tables do not read: {}", .{ step.name, err });
+            for ([_]struct { name: []const u8, path: ?[]const u8, source: []const u8, line: u64 }{
+                .{ .name = "/Util.roc", .path = if (step.util_placed) "util/Util.roc" else null, .source = step.util, .line = step.line },
+                .{ .name = "/Old.roc", .path = null, .source = replacement, .line = 3 },
+            }) |expected| {
+                var md5: [16]u8 = undefined;
+                std.crypto.hash.Md5.hash(expected.source, &md5, .{});
+                var has_line = false;
+                for (tables) |table| {
+                    if (table.version != mode.version) return customFailure(allocator, timer, "{s}: line table version {d}", .{ step.name, table.version });
+                    for (table.files) |file| {
+                        if (!std.mem.endsWith(u8, file.path, expected.name)) continue;
+                        const in_place = if (expected.path) |path| std.mem.eql(u8, file.path, path) else std.mem.startsWith(u8, file.path, "<roc-module>/");
+                        if (!in_place) return customFailure(allocator, timer, "{s}: a file is named {s}", .{ step.name, file.path });
+                        if (file.lines.contains(expected.line)) has_line = true;
+                        const want: ?[16]u8 = if (mode.version == 5) md5 else null;
+                        if (!std.meta.eql(want, file.md5)) return customFailure(allocator, timer, "{s}: {s} states another checksum than its file's", .{ step.name, file.path });
+                    }
+                }
+                if (!has_line) return customFailure(allocator, timer, "{s}: no code is at line {d} of {s}", .{ step.name, expected.line, expected.name });
+            }
         }
     }
     return null;
@@ -11460,11 +11575,11 @@ fn customIssue13155SourceFiles(
         .elf => .{ "x64musl", "x86_64-linux-musl" },
         .coff => .{ "x64mingw", "x86_64-windows-gnu" },
     };
-    const Mode = struct { name: []const u8, args: []const []const u8 };
+    const Mode = struct { name: []const u8, args: []const []const u8, version: u16 };
     const modes = [_]Mode{
-        .{ .name = "dev-boxy", .args = &.{ "--opt=dev", "--specialize=no" } },
-        .{ .name = "dev", .args = &.{ "--opt=dev", "--specialize=yes" } },
-        .{ .name = "speed", .args = &.{ "--opt=speed", "--debug" } },
+        .{ .name = "dev-boxy", .args = &.{ "--opt=dev", "--specialize=no" }, .version = 4 },
+        .{ .name = "dev", .args = &.{ "--opt=dev", "--specialize=yes" }, .version = 4 },
+        .{ .name = "speed", .args = &.{ "--opt=speed", "--debug" }, .version = 5 },
     };
     // The first two are one program in two folders. The third's platform is
     // in another place, and it reuses the units the others' builds cached.
@@ -11527,17 +11642,22 @@ fn customIssue13155SourceFiles(
                 return customInfraFailure(allocator, timer, "failed to allocate path: {}", .{err});
             const platform_text = std.fmt.allocPrint(allocator, "{s}/Text.roc", .{copy.platform}) catch |err|
                 return customInfraFailure(allocator, timer, "failed to allocate path: {}", .{err});
+            const app_source = std.mem.replaceOwned(u8, allocator, issue_13155_app_source, "PLATFORM", copy.platform) catch |err|
+                return customInfraFailure(allocator, timer, "failed to allocate app source: {}", .{err});
             const tables = debug_lines.rocTables(allocator, exe) catch |err|
                 return customFailure(allocator, timer, "{s} {s}: the line tables do not read: {}", .{ mode.name, copy.dir, err });
-            for ([_]struct { path: []const u8, line: u64 }{
-                .{ .path = "main.roc", .line = 16 },
-                .{ .path = platform_main, .line = 16 },
-                .{ .path = app_text, .line = 5 },
-                .{ .path = platform_text, .line = 5 },
-                .{ .path = "Same.roc", .line = 3 },
+            for ([_]struct { path: []const u8, source: []const u8, line: u64 }{
+                .{ .path = "main.roc", .source = app_source, .line = 16 },
+                .{ .path = platform_main, .source = issue_13155_platform_source, .line = 16 },
+                .{ .path = app_text, .source = issue_13155_app_text_source, .line = 5 },
+                .{ .path = platform_text, .source = issue_13155_platform_text_source, .line = 5 },
+                .{ .path = "Same.roc", .source = issue_13155_same_source, .line = 3 },
             }) |expected| {
+                var md5: [16]u8 = undefined;
+                std.crypto.hash.Md5.hash(expected.source, &md5, .{});
                 var has_line = false;
                 for (tables) |table| {
+                    if (table.version != mode.version) return customFailure(allocator, timer, "{s} {s}: line table version {d}", .{ mode.name, copy.dir, table.version });
                     for (table.files) |file| {
                         if (std.mem.startsWith(u8, file.path, "<roc-module>"))
                             return customFailure(allocator, timer, "{s} {s}: {s} was not placed in the program", .{ mode.name, copy.dir, file.path });
@@ -11545,6 +11665,8 @@ fn customIssue13155SourceFiles(
                             return customFailure(allocator, timer, "{s} {s}: one module is also the file {s}", .{ mode.name, copy.dir, file.path });
                         if (!std.mem.eql(u8, file.path, expected.path)) continue;
                         if (file.lines.contains(expected.line)) has_line = true;
+                        const want: ?[16]u8 = if (mode.version == 5) md5 else null;
+                        if (!std.meta.eql(want, file.md5)) return customFailure(allocator, timer, "{s} {s}: {s} states another checksum than its source's", .{ mode.name, copy.dir, file.path });
                     }
                 }
                 if (!has_line) return customFailure(allocator, timer, "{s} {s}: no code is at {s}:{d}", .{ mode.name, copy.dir, expected.path, expected.line });

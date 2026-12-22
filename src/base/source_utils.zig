@@ -54,6 +54,25 @@ pub fn normalizeLineEndingsRealloc(allocator: std.mem.Allocator, source: []u8) s
     return new_buffer;
 }
 
+/// An MD5 digest, the checksum DWARF has a place for.
+pub const Md5 = [std.crypto.hash.Md5.digest_length]u8;
+
+/// The MD5 of `bytes`.
+pub fn md5Of(bytes: []const u8) Md5 {
+    var digest: Md5 = undefined;
+    std.crypto.hash.Md5.hash(bytes, &digest, .{});
+    return digest;
+}
+
+/// The digests to take of a file's bytes exactly as read.
+pub const FileDigests = struct {
+    /// Watch mode compares this against the file on disk.
+    source: bool = false,
+    /// Debug information states this, and debuggers compare it against the
+    /// file on disk.
+    md5: bool = false,
+};
+
 /// A module's source as the compiler consumes it, with its digest.
 pub const DigestedSource = struct {
     /// The file's bytes with line endings normalized.
@@ -61,25 +80,27 @@ pub const DigestedSource = struct {
     /// Digest of `source`.
     digest: SourceDigest,
     /// Digest of the file's bytes exactly as read, when it was requested.
-    /// Watch mode compares this against the file on disk.
     file_digest: ?SourceDigest,
+    /// MD5 of the file's bytes exactly as read, when it was requested.
+    file_md5: ?Md5,
 };
 
 /// Normalize the line endings of `data` exactly like
 /// `normalizeLineEndingsRealloc`, including its ownership rules, and digest
 /// the result.
 ///
-/// With `want_file_digest`, the bytes as read are digested too. A file with no
+/// With `want.source`, the bytes as read are digested too. A file with no
 /// CRLF is byte-identical before and after normalization, so both digests are
 /// one hash of its bytes; only a file that normalization rewrote is hashed in
 /// each form.
 pub fn normalizeAndDigest(
     allocator: std.mem.Allocator,
     data: []u8,
-    want_file_digest: bool,
+    want: FileDigests,
 ) std.mem.Allocator.Error!DigestedSource {
     const file_len = data.len;
-    const file_digest: ?SourceDigest = if (want_file_digest) SourceDigest.of(data) else null;
+    const file_digest: ?SourceDigest = if (want.source) SourceDigest.of(data) else null;
+    const file_md5: ?Md5 = if (want.md5) md5Of(data) else null;
     const source = try normalizeLineEndingsRealloc(allocator, data);
     // Normalization only removes bytes, so an unchanged length means the
     // bytes are unchanged.
@@ -87,7 +108,7 @@ pub fn normalizeAndDigest(
         file_digest.?
     else
         SourceDigest.of(source);
-    return .{ .source = source, .digest = digest, .file_digest = file_digest };
+    return .{ .source = source, .digest = digest, .file_digest = file_digest, .file_md5 = file_md5 };
 }
 
 /// Normalizes line endings by allocating a new buffer if needed.
@@ -200,19 +221,21 @@ test "normalizeLineEndingsRealloc - proper memory management" {
 test "normalizeAndDigest digests the normalized bytes, and the bytes as read on request" {
     const allocator = std.testing.allocator;
 
-    const lf_only = try normalizeAndDigest(allocator, try allocator.dupe(u8, "a = 1\nb = 2\n"), false);
+    const lf_only = try normalizeAndDigest(allocator, try allocator.dupe(u8, "a = 1\nb = 2\n"), .{});
     defer allocator.free(lf_only.source);
     try std.testing.expect(lf_only.digest.eql(SourceDigest.of("a = 1\nb = 2\n")));
     try std.testing.expect(lf_only.file_digest == null);
+    try std.testing.expect(lf_only.file_md5 == null);
 
-    const lf_both = try normalizeAndDigest(allocator, try allocator.dupe(u8, "a = 1\nb = 2\n"), true);
+    const lf_both = try normalizeAndDigest(allocator, try allocator.dupe(u8, "a = 1\nb = 2\n"), .{ .source = true });
     defer allocator.free(lf_both.source);
     try std.testing.expect(lf_both.digest.eql(SourceDigest.of("a = 1\nb = 2\n")));
     try std.testing.expect(lf_both.file_digest.?.eql(lf_both.digest));
 
-    const crlf_both = try normalizeAndDigest(allocator, try allocator.dupe(u8, "a = 1\r\nb = 2\r\n"), true);
+    const crlf_both = try normalizeAndDigest(allocator, try allocator.dupe(u8, "a = 1\r\nb = 2\r\n"), .{ .source = true, .md5 = true });
     defer allocator.free(crlf_both.source);
     try std.testing.expectEqualStrings("a = 1\nb = 2\n", crlf_both.source);
     try std.testing.expect(crlf_both.digest.eql(SourceDigest.of("a = 1\nb = 2\n")));
     try std.testing.expect(crlf_both.file_digest.?.eql(SourceDigest.of("a = 1\r\nb = 2\r\n")));
+    try std.testing.expectEqual(md5Of("a = 1\r\nb = 2\r\n"), crlf_both.file_md5.?);
 }

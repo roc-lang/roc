@@ -945,6 +945,21 @@ a fast dev link rewrites the file table and compile unit name of each unit
 image (`Dwarf.placeFiles`), and a composed program object takes the paths as an
 input, which its cache key covers.
 
+With `--debug`, LLVM output for ELF and COFF targets is DWARF 5 and states the
+MD5 of each file. The bytes are those on disk, since debuggers compare it
+against the file they find: line endings are as the user has them, and a staged
+entry's checksum is the user's file's. The digest is taken where the file is
+read, which every build does before it probes a cache. Like the path, it is
+workspace information that no cache entry holds, since cache keys name source
+with LF line endings. The builtin module's is of the source the compiler
+embeds. A program can list any checked module of its build, not only those its
+roots reach, so `Coordinator.sourceChecksums` covers them all. DWARF 5 requires
+a checksum for every file of a line table or for none, so `<roc-generated>`
+states the MD5 of no bytes. macOS and wasm output is DWARF 4, which has no
+place for a checksum: `DwarfSplice` reads version 4 range lists. So is the dev
+backend's, whose cached units could not state one for the modules they import:
+a unit's key covers its imports' interfaces, not their source.
+
 ### Named Type Identity
 
 A Monotype named type, and a named type the constant store holds, consists of
