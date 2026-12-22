@@ -313,7 +313,9 @@ test "a function-local type's nested type is reached by its qualified name" {
         \\    }
         \\    y : T.I
         \\    y = T.I.Foo
-        \\    y == T.I.Foo
+        \\    match y {
+        \\        T.I.Foo => Bool.True
+        \\    }
         \\}
     );
 }
@@ -333,7 +335,9 @@ test "a function-local type's nested type is separate from a module-level type's
         \\    }
         \\    y : T.I
         \\    y = T.I.Foo
-        \\    y == T.I.Foo
+        \\    match y {
+        \\        T.I.Foo => Bool.True
+        \\    }
         \\}
     , .type_shadowed_warning);
     try expectNoErrors(
@@ -349,7 +353,9 @@ test "a function-local type's nested type is separate from a module-level type's
         \\    }
         \\    y : T.I
         \\    y = T.I.Foo
-        \\    y == T.I.Foo
+        \\    match y {
+        \\        T.I.Foo => Bool.True
+        \\    }
         \\}
         \\
         \\I := [Bar]

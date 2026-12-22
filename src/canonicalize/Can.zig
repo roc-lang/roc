@@ -9388,6 +9388,15 @@ fn canonicalizeQualifiedIdentExpr(
     }
     const qualified_ident = try self.joinedQualifiedIdent(qualifier_tokens, ident);
 
+    // The qualifier's type path identifies the member, which unrelated types
+    // of the same name may also declare.
+    const owner_path = try self.qualifierTypePath(qualifier_tokens);
+    if (owner_path) |path| {
+        if (try self.lookupOrCreateAssocValuePattern(path, ident, qualified_ident, region)) |pattern_idx| {
+            return .{ .expr = try self.canonicalizedAssociatedLookup(path, qualified_ident, pattern_idx, region) };
+        }
+    }
+
     switch (self.scopeLookup(.ident, qualified_ident)) {
         .found => |found_pattern_idx| {
             if (self.isDefiningBoundVar(found_pattern_idx)) {
@@ -9401,11 +9410,7 @@ fn canonicalizeQualifiedIdentExpr(
         .not_found => {},
     }
 
-    const owner_path = try self.qualifierTypePath(qualifier_tokens);
     if (owner_path) |path| {
-        if (try self.lookupOrCreateAssocValuePattern(path, ident, qualified_ident, region)) |pattern_idx| {
-            return .{ .expr = try self.canonicalizedAssociatedLookup(path, qualified_ident, pattern_idx, region) };
-        }
         if (self.typeStatementForPath(path)) |type_stmt_idx| {
             if (self.env.store.statementKind(type_stmt_idx) == .s_alias_decl) {
                 const type_ident = try self.joinedQualifierIdent(qualifier_tokens);
