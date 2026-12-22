@@ -3290,10 +3290,10 @@ pub const Builder = struct {
     }
 
     /// Read an erased worker's capture bytes at `capture_ptr` into `target`,
-    /// at the start of its entry chain or its body. The worker's reuse argument names the
-    /// allocation those bytes live in whenever the caller transferred it, so
-    /// ARC reads the captures out of it as `Box.unbox` reads a payload out of
-    /// its box.
+    /// at the start of its entry chain or its body. The worker's reuse
+    /// argument names the allocation those bytes live in whenever the caller
+    /// transferred it, so ARC reads the captures out of it as `Box.unbox`
+    /// reads a payload out of its box.
     pub fn emitCaptureLoad(self: *Builder, target: LocalId, capture_ptr: LocalId, chain: Chain) Allocator.Error!void {
         const owner = self.reuse_arg orelse invariant("an erased worker read its captures before its reuse argument");
         try self.emitInto(chain, .{ .assign_low_level = .{
@@ -7042,7 +7042,7 @@ pub const Builder = struct {
     }
 
     /// The value the recursive value slot `slot` (of type `slot_ty`) holds,
-    /// read in the entry chain.
+    /// read in `chain`.
     fn readRecursiveSlot(self: *Builder, slot: LocalId, slot_ty: TypeId, chain: Chain) Allocator.Error!LocalId {
         const tuple_ty = switch (self.program.store.get(slot_ty)) {
             .box => |payload| payload,
@@ -7142,23 +7142,18 @@ pub const Builder = struct {
         if (self.program.worker(closure.callee).direct) invariant("a function value was built of a local procedure only direct calls reach");
         // A procedure whose calls pass its table captures none.
         const inputs = closure.inputs;
+        // A dynamic capture record is built in the dynamic frame region,
+        // which the entry chain precedes.
+        if (!try self.allClosed(closure.capture_types)) {
+            return try self.packDynamicClosure(closure.callee, closure.values, closure.capture_types, inputs);
+        }
         // A value built from entry locals only is built once, in the entry
         // chain, for every reference; one reading a value the body computes
         // is built where it is referenced.
-        const at_entry = for (closure.values) |value| {
-            if (!self.entry_locals.contains(value)) break false;
-        } else true;
-        const all_closed = try self.allClosed(closure.capture_types);
-        if (!at_entry) {
-            return if (all_closed)
-                try self.packClosure(closure.callee, closure.values, closure.capture_types, inputs)
-            else
-                try self.packDynamicClosure(closure.callee, closure.values, closure.capture_types, inputs);
+        for (closure.values) |value| {
+            if (!self.entry_locals.contains(value)) return try self.packClosure(closure.callee, closure.values, closure.capture_types, inputs);
         }
-        const value = if (all_closed)
-            try self.emitIntoEntry(packClosure, .{ closure.callee, closure.values, closure.capture_types, inputs })
-        else
-            try self.emitIntoEntry(packDynamicClosure, .{ closure.callee, closure.values, closure.capture_types, inputs });
+        const value = try self.emitIntoEntry(packClosure, .{ closure.callee, closure.values, closure.capture_types, inputs });
         if (declaration == null) try self.binders.put(self.allocator, local.binder, value);
         return value;
     }
