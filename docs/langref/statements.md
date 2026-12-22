@@ -252,25 +252,6 @@ expect double(21) == 42
 ```
 
 Top-level `expect`s are run by the `roc test` command, which reports how many passed and failed.
-When one fails, the report shows the failing expression, along with the definition of referenced
-top-level (non-function) values. Ideally, the actual values would be shown, that is a planned feature.
-For now you can achieve that with a helper function:
-
-```roc
-check = |received, expected| {
-    equal = received == expected
-
-    if !equal {
-        dbg { expected, received }
-    }
-    
-    equal
-}
-
-double = |n| n * 3 # intentionally incorrect to see output on failure
-
-expect check(double(21), 42)
-```
 
 `roc test` runs the top-level `expect`s in the given module and in every module it imports (including
 modules in packages that are imported through a filesystem path, but not packages downloaded
@@ -285,6 +266,63 @@ applies even when the error is only reached indirectly, for example inside a fun
 calls, or inside a method that `==` or a [parser](parsers) calls. An `expect` that calls a function
 containing an error, but never reaches the part with the error, runs as usual. The error itself is
 reported once. See [Code With Errors](compile-time#code-with-errors).
+
+### Expect Failure Diagrams {#expect-failure-diagrams}
+
+When a top-level `expect` fails, `roc test` prints the expect's source with a value drawn
+under each part of the expression that produced one, so you can see which part came out wrong.
+Given these definitions:
+
+```roc
+nums = [3, 1, 2]
+count = 2
+bump = |xs| xs.map(|x| x + 1)
+find = |xs, n| if xs.contains(n) Ok(n) else Err(NotFound)
+```
+
+`expect bump(nums).len() == 4` fails with:
+
+```text
+expect bump(nums).len() == 4
+       |    |     |     |
+       |    |     3     False
+       |    [3, 1, 2]
+       [4, 2, 3]
+```
+
+Only the expression whose value decides the expect is diagrammed: the expect's body, or, when
+the body is a block, the block's final expression (recursively). When that expression is an
+`if` or `match`, its condition and every branch's final expression are diagrammed too.
+
+Code that didn't run has no value to show, so it's marked `(not evaluated)` instead. That
+happens to the right side of an `and` or `or` that short-circuited, and to the branches of an
+`if` or `match` that weren't taken; only the branch that ran has values:
+
+```text
+expect find(nums, 7).is_ok() and nums.len() > 5
+       |    |        |       |   ~~~~~~~~~~~~~~
+       |    |        False   |   (not evaluated)
+       |    [3, 1, 2]        False
+       Err(NotFound)
+```
+
+When a [`?`](operators#-unwrap-if-ok-early-return-if-err) returns an `Err`, the diagram stops
+there, marking the `?` and the rest of the expression:
+
+```text
+expect find(nums, 3)? + find(nums, 9)? + count == 3
+       |    |           |    |       ^ ~~~~~~~~~~~~
+       |    [3, 1, 2]   |    |       (returned Err here; rest not evaluated)
+       Ok(3)            |    [3, 1, 2]
+                        Err(NotFound)
+```
+
+Number, string and character literals, bare tags, and functions aren't drawn, because the
+source already shows what they are. A value is shown on one line, and one too wide for the
+output is cut short with `…`.
+
+Only top-level `expect`s are diagrammed. An [inline `expect`](#inline-expect) reports that it
+failed, but doesn't draw a diagram.
 
 ### `expect!` {#effectful-expect}
 
@@ -308,7 +346,8 @@ expect! {
 
 Other than being allowed to run effects, an `expect!` is a test like any other top-level `expect`.
 It has to evaluate to a [`Bool`](../Bool), [`?`](operators#-unwrap-if-ok-early-return-if-err)
-makes it fail when its expression is an `Err`, and a failure shows the values involved.
+makes it fail when its expression is an `Err`, and a failure draws the same
+[expect failure diagram](#expect-failure-diagrams) as an `expect`.
 
 Only `roc test` runs an `expect!`. `roc check`, `roc build`, and `roc run` check that it compiles,
 and then leave it out of the program. Nothing in it ever runs at compile time.
@@ -365,6 +404,22 @@ If an inline `expect`'s condition evaluates to `False`, the failure is reported,
 the program continues running as if the `expect` had not been there. (Unlike
 [`crash`](#crash), a failed `expect` does not stop the program.) Exactly how the failure is
 reported is up to the platform.
+
+When an inline `expect` fails during [compile-time evaluation](compile-time), the report points
+at the definition whose evaluation failed the `expect`. If the `expect` is in a function that
+definition called, the report then shows the `expect` that failed:
+
+```roc
+checked_width = |w| {
+    expect w < 100
+
+    w
+}
+
+too_wide = checked_width(200)
+```
+
+Here the report points at `too_wide = checked_width(200)` first, and then at `expect w < 100`.
 
 Inline `expect`s are for catching bugs during development, so they are omitted from optimized
 builds (such as the default for `roc build`). As such, programs should never depend on
