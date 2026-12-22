@@ -67653,6 +67653,17 @@ const ParseFormatMethodVar = struct {
     dispatcher_name: Ident.Idx,
 };
 
+/// What a derived codec finds when it looks up one of its format's methods
+/// (`formatMethodForEncoding`).
+const FormatMethodLookup = union(enum) {
+    method: ParseFormatMethodVar,
+    missing,
+    /// The method's own type is an error that was reported where the method
+    /// is declared, so a codec that needs the method is rejected without
+    /// another report.
+    erroneous,
+};
+
 const BuiltinEncodeSpecDecl = enum {
     bool,
     str,
@@ -67810,13 +67821,13 @@ fn encodeFormatMethodName(self: *Self, decl: BuiltinEncodeSpecDecl) Allocator.Er
 /// chain, and that nominal type's declaration owns the methods, so the lookup
 /// follows aliases while the instantiation keeps the alias the format was
 /// written through.
-fn parseFormatMethodVarForEncoding(
+fn formatMethodForEncoding(
     self: *Self,
     encoding_var: Var,
     method_name: Ident.Idx,
     env: *Env,
     region: Region,
-) Allocator.Error!?ParseFormatMethodVar {
+) Allocator.Error!FormatMethodLookup {
     const resolved = self.types.resolveThroughAliases(encoding_var);
     return switch (resolved.desc.content) {
         .structure => |structure| switch (structure) {
@@ -67832,11 +67843,13 @@ fn parseFormatMethodVarForEncoding(
                     nominal.sourceDeclOptional(),
                     self.cir,
                     method_name,
-                ) orelse break :blk null;
-                break :blk .{
-                    .var_ = try self.instantiateGeneratedFormatMethodTarget(method_lookup, encoding_var, env, region),
+                ) orelse break :blk .missing;
+                const method_var = try self.instantiateGeneratedFormatMethodTarget(method_lookup, encoding_var, env, region);
+                if (try self.varReachesError(method_var)) break :blk .erroneous;
+                break :blk .{ .method = .{
+                    .var_ = method_var,
                     .dispatcher_name = nominal.ident.ident_idx,
-                };
+                } };
             },
             .record,
             .tuple,
@@ -67846,11 +67859,11 @@ fn parseFormatMethodVarForEncoding(
             .empty_record,
             .tag_union,
             .empty_tag_union,
-            => null,
+            => .missing,
         },
         .alias => unreachable, // resolveThroughAliases follows alias backings until the content is not an alias
-        .err => null,
-        .flex, .rigid, .field_presence => null,
+        .err => .missing,
+        .flex, .rigid, .field_presence => .missing,
     };
 }
 
@@ -67957,8 +67970,10 @@ fn beginParseFormatMethod(
     };
     const dispatchers_start = self.instantiation_dispatchers.items.len;
     const deferred_start = env.deferred_static_dispatch_constraints.items().len;
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) };
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) },
+        .erroneous => return .{ .done = .reported_error },
     };
     // Settle the format's declared error before relating it to the contract,
     // including methods which call generated tag-payload parsers.
@@ -68032,8 +68047,10 @@ fn validateEncodeFormatMethod(
     region: Region,
 ) Allocator.Error!DerivedParseValidation {
     const method_name = try self.encodeFormatMethodName(spec_decl);
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return try self.reportDerivedParseMissingMethod(encoding_var, method_name, constraint, env);
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return try self.reportDerivedParseMissingMethod(encoding_var, method_name, constraint, env),
+        .erroneous => return .reported_error,
     };
     const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, err_var), env, region);
     const expected_fn = switch (spec_decl) {
@@ -68096,8 +68113,10 @@ fn validateEncodeKeyStartMethod(
     const env = inputs.env;
     const region = inputs.region;
     const method_name = try self.protocolMethodName("encode_key_start");
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, inputs.constraint, env, inputs.failure_expr);
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, inputs.constraint, env, inputs.failure_expr),
+        .erroneous => return .reported_error,
     };
     const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, inputs.err_var), env, region);
     const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ encoding_var, state_var }, expected_ret), env, region);
@@ -68144,8 +68163,10 @@ fn beginParseDictProtocolMethod(
     };
     const dispatchers_start = self.instantiation_dispatchers.items.len;
     const deferred_start = env.deferred_static_dispatch_constraints.items().len;
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) };
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) },
+        .erroneous => return .{ .done = .reported_error },
     };
     const parent_result = self.tryArgsFromVar(expected_ret).?;
     const child_err_var = try self.fresh(env, region);
@@ -68190,8 +68211,10 @@ fn beginParseKeyMethod(
     const method_name = try @constCast(self.cir).insertIdent(base.Ident.for_text(method_text));
     const dispatchers_start = self.instantiation_dispatchers.items.len;
     const deferred_start = env.deferred_static_dispatch_constraints.items().len;
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) };
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) },
+        .erroneous => return .{ .done = .reported_error },
     };
     const child_err_var = try self.fresh(env, region);
     const expected_ret = try self.freshParseResultTryVar(key_var, state_var, child_err_var, env, region);
@@ -68231,8 +68254,10 @@ fn validateEncodeKeyMethod(
 ) Allocator.Error!DerivedParseValidation {
     const method_text = try self.dictKeyMethodText(key_var, "encode") orelse return .ok;
     const method_name = try @constCast(self.cir).insertIdent(base.Ident.for_text(method_text));
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return try self.reportDerivedParseMissingMethod(encoding_var, method_name, constraint, env);
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return try self.reportDerivedParseMissingMethod(encoding_var, method_name, constraint, env),
+        .erroneous => return .reported_error,
     };
     const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, err_var), env, region);
     const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ encoding_var, key_var, state_var }, expected_ret), env, region);
@@ -68378,8 +68403,10 @@ fn beginParseErrorMethod(
     if (self.hasReusableGeneratedCodecCall(method_name, inputs.walk)) return .{ .done = .ok };
     const dispatchers_start = self.instantiation_dispatchers.items.len;
     const deferred_start = env.deferred_static_dispatch_constraints.items().len;
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, inputs.constraint, env, inputs.failure_expr) };
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, inputs.constraint, env, inputs.failure_expr) },
+        .erroneous => return .{ .done = .reported_error },
     };
     const argument_var = switch (kind) {
         .missing_field => try self.freshStr(env, region),
@@ -68422,8 +68449,10 @@ fn beginSkipRecordFieldMethod(self: *Self, inputs: DerivedCodecInputs) Allocator
     if (self.hasReusableGeneratedCodecCall(method_name, inputs.walk)) return .{ .done = .ok };
     const dispatchers_start = self.instantiation_dispatchers.items.len;
     const deferred_start = env.deferred_static_dispatch_constraints.items().len;
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) };
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) },
+        .erroneous => return .{ .done = .reported_error },
     };
     const child_err_var = try self.fresh(env, region);
     const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, child_err_var), env, region);
@@ -68462,8 +68491,10 @@ fn validateRenameFieldMethod(
 ) Allocator.Error!DerivedParseValidation {
     const method_name = try self.protocolMethodName("rename_field");
     if (self.hasReusableGeneratedCodecCall(method_name, walk)) return .ok;
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr);
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr),
+        .erroneous => return .reported_error,
     };
     const str_var = try self.freshStr(env, region);
     const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ encoding_var, str_var }, str_var), env, region);
