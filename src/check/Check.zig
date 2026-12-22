@@ -11314,7 +11314,7 @@ fn retireCodeReachingErrors(self: *Self) Allocator.Error!void {
         self.closed_walk_seen.beginTraversal();
         defer self.closed_walk_seen.endTraversal();
         for (tags[CIR.Node.first_idx..], CIR.Node.first_idx..) |tag, node_slot| {
-            if (tag == .expr_runtime_error) continue;
+            if (tag == .malformed) continue;
             _ = try self.visitRejectedCycleNodeRoots(tag, node_slot, &reach);
         }
     }
@@ -11325,7 +11325,7 @@ fn retireCodeReachingErrors(self: *Self) Allocator.Error!void {
     var reaching = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, @intCast(self.cir.store.nodes.len()));
     defer reaching.deinit(self.gpa);
     for (tags[CIR.Node.first_idx..], CIR.Node.first_idx..) |tag, node_slot| {
-        if (tag == .expr_runtime_error) continue;
+        if (tag == .malformed) continue;
         reach.reached = false;
         _ = try self.visitRejectedCycleNodeRoots(tag, node_slot, &reach);
         if (reach.reached) reaching.set(node_slot);
