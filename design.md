@@ -21401,12 +21401,11 @@ packing overwrites, and ARC decides whether they own what they hold ("Constraint
 Statement Form"). When the body needs a unit of any of them the load takes
 the record, so a collection captured by a closure that dies at its call
 reaches the body unshared, whatever its type, and an update of it is made in
-place. When it needs none, the values borrow from the reuse argument, and a
-packing that would repack the allocation while such a value is still to be
-read retains it before the packing statement, and the runtime then packs
-afresh. The retain must precede the packing because the packing decides by
-the allocation's count whether to repack in place; a retain after it would
-let the packing release the captures that later reads still borrow.
+place. A body that repacks the allocation or hands it on takes the record too,
+so no value still to be read holds the allocation shared where the packing
+decides, by its count, whether to repack it in place. Otherwise the values
+borrow from the reuse argument, so a closure that only reads its captures
+counts no references however often it is called.
 
 Before its body loads a dynamic capture record, the entry chain loads the
 record's leading words: its descriptor, which sizes the frame storage, and the
@@ -29895,9 +29894,14 @@ generates constraints per statement:
   (`LowLevel.deadLenderArg`). An erased procedure reads its captured values
   from the capture pointer once, before anything else in its body, and names its reuse argument as
   the load's owner: the allocation holding the capture bytes whenever the
-  caller transferred it. When a worker needs ownership of a closed-layout,
-  refcounted record, ARC's `erased_capture_take` acquires the captures
-  independently of the allocation's lifetime. The load of a dynamic capture
+  caller transferred it. A refcounted record borrows that owner, at no
+  refcount cost, while nothing consumes the record or a value read through
+  it (the merged-borrow rule under Borrows Beyond One Lender). Such a
+  consumption demands the record, and so does one of the reuse argument: a
+  frame that repacks its allocation or hands it on must not have reads of a
+  borrowed record holding it shared. A demanded record is an owned container,
+  which ARC's `erased_capture_take` acquires independently of the
+  allocation's lifetime. The load of a dynamic capture
   record is the same operation: its result is a dynamic local in frame
   storage carrying the record's product shape, so a take of it moves each
   captured value to its last use as a closed record's does, and the backend
@@ -29985,8 +29989,8 @@ branches.
   immortal values). Every binding derived from a multi-anchor borrow
   inherits the whole anchor set.
 
-Borrowing a single-unit aggregate or a join parameter (a *merged borrow*) is
-an option, never an obligation, and the solver takes it only where it costs
+Borrowing a single-unit aggregate, a join parameter, or an erased frame's
+capture record (a *merged borrow*) is an option, never an obligation, and the solver takes it only where it costs
 nothing. Owning one moves its sources' units into it, so a consumer can take
 the unit that a borrow would have to retain. A merged borrow is therefore
 demanded, and owned with a demand on each source exactly as before these
@@ -30022,6 +30026,10 @@ rules, when:
   variant. The aggregate is then the lender of what borrows its unit, so one
   round of the solve asks the same question down the whole chain of nested
   aggregates;
+- it is a capture record and the frame consumes the reuse argument that lends
+  to it, repacking that allocation or handing it on: reads of a borrowed
+  record would hold the allocation shared there. A capture record's demand
+  takes no unit from its lender (`erased_capture_take`);
 - no lender qualifies, so it resolves owned anyway.
 
 A demand can flip a parameter to owned and so make another procedure's

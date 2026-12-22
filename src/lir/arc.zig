@@ -3795,7 +3795,7 @@ const Inserter = struct {
                     // the remaining owner can only be dropped or repacked.
                     const take_capture = assign.op == .erased_capture_load and self.localContainsRefcounted(assign.target) and
                         !self.isBindingBorrowed(assign.target) and self.store.getProcSpecImmediate(self.current_source_proc).erased_capture_arg != .none;
-                    if (!take_capture) if (assign.op.deadLenderArg()) |lender_position| {
+                    if (!take_capture and !use_borrowed) if (assign.op.deadLenderArg()) |lender_position| {
                         const args = self.store.getLocalSpan(assign.args);
                         const lender = GuardedList.at(args, lender_position);
                         use_borrowed = !self.options.consume_dead_boxes or
@@ -10559,6 +10559,73 @@ const ArcTest = struct {
         };
     }
 };
+
+test "ARC takes an erased frame's captures only for what consumes them or the allocation holding them" {
+    const Use = enum { read, consume_field, repack_owner };
+    for ([_]Use{ .read, .consume_field, .repack_owner }) |use| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const erased_callable = try f.layouts.insertErasedCallable();
+        const capture = try f.local(.opaque_ptr);
+        const owner = try f.local(erased_callable);
+        const record = try f.local(f.pair_str);
+        const field = try f.local(.str);
+        const len = try f.local(.u64);
+        const word = try f.local(.i64);
+        const repacked = try f.local(erased_callable);
+        const callback = try f.addBodylessProc(.u64);
+
+        const result, const ret_layout: layout_mod.Idx = switch (use) {
+            .read => .{ len, .u64 },
+            .consume_field => .{ field, .str },
+            .repack_owner => .{ repacked, erased_callable },
+        };
+        var body = try f.ret(result);
+        if (use != .consume_field) body = try f.assignLowLevel(len, &.{field}, .{}, body);
+        body = try f.assignRefField(field, record, 0, body);
+        if (use == .repack_owner) body = try f.assignI64(word, 1, try f.store.addCFStmt(.{ .assign_packed_erased_fn = .{
+            .target = repacked,
+            .data = try f.store.addStmtRow(LIR.PackedErasedFnData, .{
+                .proc = callback,
+                .capture = .some(word),
+                .capture_layout = .some(.i64),
+                .on_drop = .none,
+                .reuse = .some(owner),
+            }),
+            .next = body,
+        } }, .test_fixture));
+        const load: LIR.LowLevel = .erased_capture_load;
+        body = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = record,
+            .op = load,
+            .rc_effect = try f.store.addRcEffect(load.rcEffect()),
+            .args = try f.span(&.{ capture, owner }),
+            .next = body,
+        } }, .test_fixture);
+        const plan = try f.store.internErasedCallArgsPlan(&f.layouts, &.{});
+        const proc = try f.addProc(&.{ capture, owner }, body, ret_layout);
+        const spec = f.store.getProcSpecPtr(proc);
+        spec.abi = .erased_callable;
+        spec.erased_capture_arg = .of(capture);
+        spec.erased_reuse_arg = .of(owner);
+        spec.erased_call_args = .of(plan);
+
+        try f.run();
+
+        var emitted: ?LIR.LowLevel = null;
+        var walk = try body_clone.ReachableStmts.initWithAllocator(&f.store, f.store.getProcSpec(proc).body.get().?, testing.allocator);
+        defer walk.deinit();
+        while (try walk.next()) |stmt_id| switch (f.store.getCFStmt(stmt_id)) {
+            .assign_low_level => |assign| if (assign.target == record) {
+                emitted = assign.op;
+            },
+            .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
+        };
+        const expected: LIR.LowLevel = if (use == .read) .erased_capture_load_borrowed else .erased_capture_take;
+        try testing.expectEqual(expected, emitted.?);
+        for ([_]LIR.LocalId{ capture, owner, record, field }) |local| try testing.expectEqual(@as(usize, 0), f.countRc(local, .incref));
+    }
+}
 
 test "ARC preserves erased callable repack reuse" {
     var f = try ArcTest.init(testing.allocator);

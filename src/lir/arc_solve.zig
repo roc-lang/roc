@@ -1155,6 +1155,11 @@ const Solver = struct {
     /// procedure it was lifted from, so the dead-lender transfer can ask
     /// what its lender does afterwards.
     lender_borrows: std.ArrayList(LenderBorrow),
+    /// Every erased frame's capture record and the reuse argument owning the
+    /// allocation it is loaded from. The record borrows its owner while
+    /// nothing consumes it or a value read through it, and is otherwise
+    /// acquired as an owned container of its own (`erased_capture_take`).
+    capture_records: std.ArrayList(OwnershipFlow),
     visibility_facts: std.ArrayList(VisibilityFact),
     unique_facts: std.ArrayList(UniqueFact),
     address_taken: std.bit_set.DynamicBitSetUnmanaged,
@@ -1257,6 +1262,7 @@ pub fn solveWithOptions(
         .param_uses = .empty,
         .binding_facts = .empty,
         .lender_borrows = .empty,
+        .capture_records = .empty,
         .visibility_facts = .empty,
         .unique_facts = .empty,
         .address_taken = .{},
@@ -1289,6 +1295,7 @@ pub fn solveWithOptions(
         solver.param_uses.deinit(allocator);
         solver.binding_facts.deinit(allocator);
         solver.lender_borrows.deinit(allocator);
+        solver.capture_records.deinit(allocator);
         solver.visibility_facts.deinit(allocator);
         solver.unique_facts.deinit(allocator);
         solver.address_taken.deinit(allocator);
@@ -4036,9 +4043,9 @@ fn propagateDemands(solver: *Solver, graph: *const ParamModeGraph, demanded: *st
     }
 }
 
-/// The single-unit aggregates and join parameters: the bindings that borrow
-/// only because borrowing is optional for them, and that own their value
-/// at no extra cost when it is consumed.
+/// The single-unit aggregates, capture records and join parameters: the
+/// bindings that borrow only because borrowing is optional for them, and that
+/// own their value when it is consumed.
 fn mergedBorrowTargets(solver: *const Solver) SolveError!std.bit_set.DynamicBitSetUnmanaged {
     var targets = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(solver.allocator, solver.demand.len);
     errdefer targets.deinit(solver.allocator);
@@ -4047,6 +4054,7 @@ fn mergedBorrowTargets(solver: *const Solver) SolveError!std.bit_set.DynamicBitS
         const target = solver.domain.indexOf(fact.aggregate_unit.target) orelse continue;
         targets.set(target);
     }
+    for (solver.capture_records.items) |record| targets.set(solver.domain.indexOf(record.target) orelse continue);
     var join_params = solver.join_param.iterator(.{});
     while (join_params.next()) |index| targets.set(index);
     return targets;
@@ -4074,8 +4082,8 @@ fn appendDefSources(solver: *const Solver, index: u32, sources: *std.ArrayList(u
     }
 }
 
-/// A merged borrow (a single-unit aggregate or a join parameter) borrows
-/// only while nothing consumes it or a value read through it. A consumed
+/// A merged borrow (a single-unit aggregate, a capture record or a join
+/// parameter) borrows only while nothing consumes it or a value read through it. A consumed
 /// borrow is retained where it is consumed and its lenders are released at
 /// their own deaths; owning the merged borrow instead moves its sources'
 /// units into it, so the consumer (or a complete read of the aggregate's
@@ -4099,7 +4107,10 @@ fn appendDefSources(solver: *const Solver, index: u32, sources: *std.ArrayList(u
 ///   a borrowed position of a worker another module may call that dismantle
 ///   analysis may still commit owned (`openWorkerParams`): that convention is
 ///   selected after this solve, and an owned position takes the unit the
-///   merged borrow can hold.
+///   merged borrow can hold;
+/// - for a capture record, a consumption of the allocation it is loaded from:
+///   the frame repacks or hands on its reuse argument, which reads of a
+///   borrowed record would hold shared.
 ///
 /// A demand can flip a parameter to owned, which can make another proc's
 /// return owned in turn, so the caller settles the demands to a fixpoint.
@@ -4121,6 +4132,13 @@ fn demandConsumedMergedBorrows(
         if (solver.demand[index] or binding.borrowed.isSet(index)) continue;
         solver.demand[index] = true;
         try demanded.append(allocator, @intCast(index));
+    }
+    for (solver.capture_records.items) |record| {
+        const target = solver.domain.indexOf(record.target) orelse continue;
+        const owner = solver.domain.indexOf(record.source) orelse continue;
+        if (solver.demand[target] or !solver.demand[owner]) continue;
+        solver.demand[target] = true;
+        try demanded.append(allocator, target);
     }
     for (0..solver.store.procSpecCount()) |proc_index| {
         if (solver.sigs[proc_index].ret_mode == .borrowed) continue;
@@ -4868,6 +4886,7 @@ fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) 
                 }
             }
             if (assign.op == .erased_capture_load) {
+                try solver.capture_records.append(allocator, .{ .target = assign.target, .source = GuardedList.at(args, assign.op.deadLenderArg().?) });
                 try liftVisibilitySeed(solver, assign.target);
             } else {
                 for (0..@min(GuardedList.borrowLen(args), 64)) |address| {
