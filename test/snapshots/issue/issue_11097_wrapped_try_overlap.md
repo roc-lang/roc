@@ -196,9 +196,7 @@ NO CHANGE
 						(e-empty_record))))))
 	(d-let
 		(p-assign (ident "use"))
-		(e-call (constraint-fn-var 316)
-			(e-lookup-local
-				(p-assign (ident "run")))
+		(e-runtime-error (tag "erroneous_value_expr")
 			(e-lambda
 				(args
 					(p-underscore))

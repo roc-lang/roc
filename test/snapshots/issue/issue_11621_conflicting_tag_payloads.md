@@ -318,16 +318,7 @@ use = |n| apply(describe, n)
 							(e-num (value "1"))))))))
 	(d-let
 		(p-assign (ident "use"))
-		(e-lambda
-			(args
-				(p-assign (ident "n")))
-			(e-call (constraint-fn-var 366)
-				(e-lookup-local
-					(p-assign (ident "apply")))
-				(e-lookup-local
-					(p-assign (ident "describe")))
-				(e-lookup-local
-					(p-assign (ident "n")))))))
+		(e-runtime-error (tag "erroneous_value_expr"))))
 ~~~
 # TYPES
 ~~~clojure

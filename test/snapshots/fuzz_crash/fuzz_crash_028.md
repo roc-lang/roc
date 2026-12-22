@@ -2972,8 +2972,7 @@ EndOfFile,
 								(e-lookup-local
 									(p-assign (ident "#interp_0")))
 								(e-literal (string ""))))))
-				(s-let
-					(p-assign (ident "t"))
+				(s-runtime-error (tag "erroneous_value_expr")
 					(e-runtime-error (tag "erroneous_value_expr")
 						(e-runtime-error (tag "erroneous_value_expr"))))
 				(s-for
@@ -2984,8 +2983,7 @@ EndOfFile,
 							(e-runtime-error (tag "erroneous_value_expr")
 								(e-runtime-error (tag "erroneous_value_expr"))))
 						(e-empty_record)))
-				(s-let
-					(p-assign (ident "rd"))
+				(s-runtime-error (tag "erroneous_value_expr")
 					(e-runtime-error (tag "erroneous_value_expr")
 						(e-num (value "123"))
 						(e-string
@@ -2997,8 +2995,7 @@ EndOfFile,
 								(e-lookup-local
 									(p-assign (ident "world")))))
 						(e-runtime-error (tag "ident_not_in_scope"))))
-				(s-let
-					(p-assign (ident "tuple"))
+				(s-runtime-error (tag "erroneous_value_expr")
 					(e-runtime-error (tag "erroneous_value_expr")
 						(e-num (value "123"))
 						(e-string
@@ -3010,8 +3007,7 @@ EndOfFile,
 								(e-lookup-local
 									(p-assign (ident "world")))))
 						(e-runtime-error (tag "erroneous_value_expr"))))
-				(s-let
-					(p-assign (ident "mle"))
+				(s-runtime-error (tag "erroneous_value_expr")
 					(e-runtime-error (tag "erroneous_value_expr")
 						(e-num (value "123"))
 						(e-string

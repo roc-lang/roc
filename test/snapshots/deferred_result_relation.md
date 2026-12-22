@@ -1214,64 +1214,10 @@ not_polymorphic = |x| {
 				(ty-lookup (name "U64") (builtin)))))
 	(d-let
 		(p-assign (ident "widened_later"))
-		(e-lambda
-			(args
-				(p-assign (ident "x")))
-			(e-block
-				(s-let
-					(p-assign (ident "inner"))
-					(e-closure
-						(captures
-							(capture (ident "x")))
-						(e-lambda
-							(args
-								(p-underscore))
-							(e-runtime-error (tag "erroneous_value_use")))))
-				(e-match
-					(match
-						(cond
-							(e-runtime-error (tag "erroneous_value_use")))
-						(branches
-							(branch
-								(patterns
-									(pattern (degenerate false)
-										(p-applied-tag)))
-								(value
-									(e-call (constraint-fn-var 829)
-										(e-lookup-local
-											(p-assign (ident "inner")))
-										(e-empty_record))))
-							(branch
-								(patterns
-									(pattern (degenerate false)
-										(p-applied-tag)))
-								(value
-									(e-tag (name "B"))))
-							(branch
-								(patterns
-									(pattern (degenerate false)
-										(p-applied-tag)))
-								(value
-									(e-tag (name "C"))))))))))
+		(e-runtime-error (tag "erroneous_value_expr")))
 	(d-let
 		(p-assign (ident "not_polymorphic"))
-		(e-lambda
-			(args
-				(p-assign (ident "x")))
-			(e-block
-				(s-let
-					(p-assign (ident "inner"))
-					(e-closure
-						(captures
-							(capture (ident "x")))
-						(e-lambda
-							(args
-								(p-underscore))
-							(e-runtime-error (tag "erroneous_value_expr")))))
-				(e-call (constraint-fn-var 862)
-					(e-lookup-local
-						(p-assign (ident "inner")))
-					(e-empty_record)))))
+		(e-runtime-error (tag "erroneous_value_expr")))
 	(s-nominal-decl
 		(ty-header (name "Stepper"))
 		(ty-record

@@ -11402,8 +11402,10 @@ fn poisonRejectedStatementBinders(self: *Self, statement: CIR.Statement.Idx) All
         .s_decl => try self.poisonPatternBindings(view.s_decl.get(.pattern)),
         .s_var => try self.poisonPatternBindings(view.s_var.get(.pattern_idx)),
         .s_for => try self.poisonPatternBindings(view.s_for.get(.patt)),
-        .s_var_uninitialized,
-        .s_reassign,
+        .s_var_uninitialized => try self.poisonPatternBindings(view.s_var_uninitialized.get(.pattern_idx)),
+        // A destructuring reassignment can introduce names beside the
+        // variables it reassigns.
+        .s_reassign => try self.poisonPatternBindings(view.s_reassign.get(.pattern_idx)),
         .s_dbg,
         .s_expr,
         .s_expect,
@@ -69697,6 +69699,8 @@ fn stepDerivedParseNominal(
     const dispatchers_start = self.instantiation_dispatchers.items.len;
     const deferred_start = env.deferred_static_dispatch_constraints.items().len;
     const method_var = try self.instantiateGeneratedCodecMethodTarget(method_lookup, nominal_var, expected_fn, env, region);
+    // An error in the method's own type was reported where it is declared.
+    if (try self.varReachesError(method_var)) return .{ .done = .reported_error };
     const result = try self.unifyInContext(method_var, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(nominal_var),
@@ -70052,6 +70056,8 @@ fn validateGeneratedNominalMethodCall(
     ) orelse return try self.reportDerivedParseMissingMethod(dispatcher_var, method_name, constraint, env);
     const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(arg_vars, ret_var), env, region);
     const method_var = try self.instantiateGeneratedCodecMethodTarget(method_lookup, dispatcher_var, expected_fn, env, region);
+    // An error in the method's own type was reported where it is declared.
+    if (try self.varReachesError(method_var)) return .reported_error;
     const result = try self.unifyInContext(method_var, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(dispatcher_var),
@@ -70401,6 +70407,8 @@ fn stepDerivedEncodeNominal(
     const expected_runtime_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ nominal_var, state_var }, expected_ret), env, region);
     const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{encoding_var}, expected_runtime_fn), env, region);
     const method_var = try self.instantiateGeneratedCodecMethodTarget(method_lookup, nominal_var, expected_fn, env, region);
+    // An error in the method's own type was reported where it is declared.
+    if (try self.varReachesError(method_var)) return .{ .done = .reported_error };
     const result = try self.unifyInContext(method_var, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(nominal_var),

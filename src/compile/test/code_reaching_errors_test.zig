@@ -159,3 +159,61 @@ test "a parser is not derived for a format whose method annotation names an unde
         \\
     , &.{"Undeclared Type"});
 }
+
+test "names a destructuring reassignment introduces bind nothing when its pattern reaches an error" {
+    try expectReports(
+        \\make : {} -> (Str, List(Nope))
+        \\make = |_| ("a", [])
+        \\
+        \\main! = |_args| {
+        \\    var $items = []
+        \\    (word, $items) = make({})
+        \\    echo!(word)
+        \\    Ok({})
+        \\}
+        \\
+    , &.{"Undeclared Type"});
+}
+
+test "a parser is not derived over a field whose own parser_for names an undeclared type" {
+    try expectReports(
+        \\Format := [Other].{
+        \\    parse_record_start : Format, U64 -> Try([Counted({ len : U64, rest : U64 }), Uncounted(U64)], [FormatError])
+        \\    parse_record_start = |_, n| Ok(Uncounted(n))
+        \\
+        \\    parse_record_field : Format, Encoding.FieldName.FieldNames(_shape), U64 -> Try([Done(U64)], [FormatError])
+        \\    parse_record_field = |_, _, n| Ok(Done(n))
+        \\
+        \\    parse_record_after_field : Format, U64 -> Try([Continue(U64), Done(U64)], [FormatError])
+        \\    parse_record_after_field = |_, n| Ok(Done(n))
+        \\
+        \\    rename_field : Format, Str -> Str
+        \\    rename_field = |_, s| s
+        \\
+        \\    invalid_value : Format, U64 -> [FormatError]
+        \\    invalid_value = |_, _| FormatError
+        \\
+        \\    missing_field : Format, Str -> [FormatError]
+        \\    missing_field = |_, _| FormatError
+        \\
+        \\    skip_record_field : Format, U64 -> Try(U64, [FormatError])
+        \\    skip_record_field = |_, n| Ok(n)
+        \\}
+        \\
+        \\parser_with : format, shape -> (U64 -> Try({ value : shape, rest : U64 }, [FormatError])) where [shape.parser_for : format -> (U64 -> Try({ value : shape, rest : U64 }, [FormatError]))]
+        \\parser_with = |format, _| {
+        \\    Shape : shape
+        \\    Shape.parser_for(format)
+        \\}
+        \\
+        \\Thing := [T].{
+        \\    parser_for : Format -> (U64 -> Try({ value : Thing, rest : U64 }, Nope))
+        \\    parser_for = |_| |n| Ok({ value: Thing.T, rest: n })
+        \\}
+        \\
+        \\stored = parser_with(Format.Other, { a: Thing.T })
+        \\
+        \\main! = |_args| Ok({})
+        \\
+    , &.{"Undeclared Type"});
+}
