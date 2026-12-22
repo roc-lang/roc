@@ -253,7 +253,7 @@ NO CHANGE
 					(e-record
 						(fields
 							(field (name "count")
-								(e-dispatch-call (method "plus") (constraint-fn-var 308)
+								(e-dispatch-call (method "plus") (constraint-fn-var 304)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "count"))))
@@ -277,7 +277,7 @@ NO CHANGE
 			(e-record
 				(fields
 					(field (name "count")
-						(e-dispatch-call (method "plus") (constraint-fn-var 319)
+						(e-dispatch-call (method "plus") (constraint-fn-var 315)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "count"))))
@@ -314,12 +314,7 @@ NO CHANGE
 					(p-var-assign (ident "$counter"))
 					(e-lookup-local
 						(p-assign (ident "counter"))))
-				(s-let
-					(p-assign (ident "count"))
-					(e-block
-						(s-runtime-error (tag "erroneous_value_expr"))
-						(e-lookup-local
-							(p-assign (ident "#var_update_0")))))
+				(s-runtime-error (tag "erroneous_value_expr"))
 				(e-lookup-local
 					(p-assign (ident "count")))))
 		(annotation

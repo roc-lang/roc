@@ -1,6 +1,6 @@
 # META
 ~~~ini
-description=Var update calls: the statement form reassigns the method's result, the expression form destructures a pair, a `?` after the call applies inside the desugaring, and a call written as a block's last line is a statement
+description=Var update calls: the statement form reassigns the method's result, the expression form destructures a pair, a `?` after the call applies inside the desugaring, and a call written as a block's last line is a statement; an unannotated `name = $x->f()` destructures the pair straight into `name`
 type=snippet
 ~~~
 # SOURCE
@@ -35,7 +35,9 @@ draw = |seed| {
 	first = $seed->u8()
 	second = $seed->checked_u8()?
 	third = $seed->checked_u8() ? |_| Exhausted
-	Ok(first + second + third)
+	fourth : U8
+	fourth = $seed->u8()
+	Ok(first + second + third + fourth + $seed->u8())
 }
 ~~~
 # EXPECTED
@@ -291,9 +293,9 @@ NO CHANGE
 								(p-assign (ident "state")))))))
 			(e-tuple
 				(elems
-					(e-dispatch-call (method "to_u8_wrap") (constraint-fn-var 484)
+					(e-dispatch-call (method "to_u8_wrap") (constraint-fn-var 472)
 						(receiver
-							(e-dispatch-call (method "rem_by") (constraint-fn-var 483)
+							(e-dispatch-call (method "rem_by") (constraint-fn-var 471)
 								(receiver
 									(e-lookup-local
 										(p-assign (ident "state"))))
@@ -303,7 +305,7 @@ NO CHANGE
 					(e-record
 						(fields
 							(field (name "state")
-								(e-dispatch-call (method "plus") (constraint-fn-var 485)
+								(e-dispatch-call (method "plus") (constraint-fn-var 473)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "state"))))
@@ -323,7 +325,7 @@ NO CHANGE
 			(e-if
 				(if-branches
 					(if-branch
-						(e-dispatch-call (method "is_gt") (constraint-fn-var 498)
+						(e-dispatch-call (method "is_gt") (constraint-fn-var 486)
 							(receiver
 								(e-field-access
 									(receiver
@@ -339,7 +341,7 @@ NO CHANGE
 				(if-else
 					(e-tag (name "Ok")
 						(args
-							(e-dispatch-call (method "u8") (constraint-fn-var 504)
+							(e-dispatch-call (method "u8") (constraint-fn-var 492)
 								(receiver
 									(e-lookup-local
 										(p-assign (ident "seed"))))
@@ -366,7 +368,7 @@ NO CHANGE
 			(e-if
 				(if-branches
 					(if-branch
-						(e-dispatch-call (method "is_gt") (constraint-fn-var 513)
+						(e-dispatch-call (method "is_gt") (constraint-fn-var 501)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "state"))))
@@ -381,7 +383,7 @@ NO CHANGE
 							(e-record
 								(fields
 									(field (name "state")
-										(e-dispatch-call (method "plus") (constraint-fn-var 488)
+										(e-dispatch-call (method "plus") (constraint-fn-var 476)
 											(receiver
 												(e-lookup-local
 													(p-assign (ident "state"))))
@@ -412,7 +414,7 @@ NO CHANGE
 					(e-block
 						(s-reassign (form "var-update-statement")
 							(p-var-assign (ident "$kept"))
-							(e-dispatch-call (method "append") (constraint-fn-var 556)
+							(e-dispatch-call (method "append") (constraint-fn-var 544)
 								(receiver
 									(e-lookup-local
 										(p-var-assign (ident "$kept"))))
@@ -424,9 +426,9 @@ NO CHANGE
 					(e-if
 						(if-branches
 							(if-branch
-								(e-dispatch-call (method "is_gt") (constraint-fn-var 498)
+								(e-dispatch-call (method "is_gt") (constraint-fn-var 486)
 									(receiver
-										(e-call (constraint-fn-var 569)
+										(e-call (constraint-fn-var 557)
 											(e-lookup-external
 												(builtin))
 											(e-lookup-local
@@ -436,7 +438,7 @@ NO CHANGE
 								(e-block
 									(s-reassign (form "var-update-statement")
 										(p-var-assign (ident "$kept"))
-										(e-dispatch-call (method "drop_first") (constraint-fn-var 571)
+										(e-dispatch-call (method "drop_first") (constraint-fn-var 559)
 											(receiver
 												(e-lookup-local
 													(p-var-assign (ident "$kept"))))
@@ -468,7 +470,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-dispatch-call (method "skip") (constraint-fn-var 581)
+								(e-dispatch-call (method "skip") (constraint-fn-var 569)
 									(receiver
 										(e-lookup-local
 											(p-var-assign (ident "$seed"))))
@@ -496,111 +498,96 @@ NO CHANGE
 													(args
 														(e-lookup-local
 															(p-assign (ident "#err")))))))))))))
-				(s-let
-					(p-assign (ident "first"))
-					(e-block
-						(s-reassign (form "var-update-expression")
-							(p-tuple
-								(patterns
-									(p-assign (ident "#var_update_0"))
-									(p-var-assign (ident "$seed"))))
-							(e-dispatch-call (method "u8") (constraint-fn-var 593)
-								(receiver
-									(e-lookup-local
-										(p-var-assign (ident "$seed"))))
-								(args)))
-						(e-lookup-local
-							(p-assign (ident "#var_update_0")))))
-				(s-let
-					(p-assign (ident "second"))
-					(e-block
-						(s-reassign (form "var-update-expression")
-							(p-tuple
-								(patterns
-									(p-assign (ident "#var_update_1"))
-									(p-var-assign (ident "$seed"))))
-							(e-match
-								(match
-									(cond
-										(e-dispatch-call (method "checked_u8") (constraint-fn-var 594)
-											(receiver
-												(e-lookup-local
-													(p-var-assign (ident "$seed"))))
-											(args)))
-									(branches
-										(branch
-											(patterns
-												(pattern (degenerate false)
-													(p-nominal-external (builtin)
-														(p-applied-tag))))
-											(value
-												(e-lookup-local
-													(p-assign (ident "#ok")))))
-										(branch
-											(patterns
-												(pattern (degenerate false)
-													(p-nominal-external (builtin)
-														(p-applied-tag))))
-											(value
-												(e-return
-													(e-nominal-external
-														(builtin)
-														(e-tag (name "Err")
-															(args
-																(e-lookup-local
-																	(p-assign (ident "#err")))))))))))))
-						(e-lookup-local
-							(p-assign (ident "#var_update_1")))))
-				(s-let
-					(p-assign (ident "third"))
-					(e-block
-						(s-reassign (form "var-update-expression")
-							(p-tuple
-								(patterns
-									(p-assign (ident "#var_update_2"))
-									(p-var-assign (ident "$seed"))))
-							(e-match
-								(match
-									(cond
-										(e-dispatch-call (method "checked_u8") (constraint-fn-var 606)
-											(receiver
-												(e-lookup-local
-													(p-var-assign (ident "$seed"))))
-											(args)))
-									(branches
-										(branch
-											(patterns
-												(pattern (degenerate false)
-													(p-nominal-external (builtin)
-														(p-applied-tag))))
-											(value
-												(e-lookup-local
-													(p-assign (ident "#ok")))))
-										(branch
-											(patterns
-												(pattern (degenerate false)
-													(p-nominal-external (builtin)
-														(p-applied-tag))))
-											(value
-												(e-return
-													(e-nominal-external
-														(builtin)
-														(e-tag (name "Err")
-															(args
-																(e-call (constraint-fn-var 619)
-																	(e-lambda
-																		(args
-																			(p-underscore))
-																		(e-tag (name "Exhausted")))
-																	(e-lookup-local
-																		(p-assign (ident "#err"))))))))))))))
-						(e-lookup-local
-							(p-assign (ident "#var_update_2")))))
+				(s-reassign (form "var-update-expression")
+					(p-tuple
+						(patterns
+							(p-assign (ident "first"))
+							(p-var-assign (ident "$seed"))))
+					(e-dispatch-call (method "u8") (constraint-fn-var 581)
+						(receiver
+							(e-lookup-local
+								(p-var-assign (ident "$seed"))))
+						(args)))
+				(s-reassign (form "var-update-expression")
+					(p-tuple
+						(patterns
+							(p-assign (ident "second"))
+							(p-var-assign (ident "$seed"))))
+					(e-match
+						(match
+							(cond
+								(e-dispatch-call (method "checked_u8") (constraint-fn-var 582)
+									(receiver
+										(e-lookup-local
+											(p-var-assign (ident "$seed"))))
+									(args)))
+							(branches
+								(branch
+									(patterns
+										(pattern (degenerate false)
+											(p-nominal-external (builtin)
+												(p-applied-tag))))
+									(value
+										(e-lookup-local
+											(p-assign (ident "#ok")))))
+								(branch
+									(patterns
+										(pattern (degenerate false)
+											(p-nominal-external (builtin)
+												(p-applied-tag))))
+									(value
+										(e-return
+											(e-nominal-external
+												(builtin)
+												(e-tag (name "Err")
+													(args
+														(e-lookup-local
+															(p-assign (ident "#err")))))))))))))
+				(s-reassign (form "var-update-expression")
+					(p-tuple
+						(patterns
+							(p-assign (ident "third"))
+							(p-var-assign (ident "$seed"))))
+					(e-match
+						(match
+							(cond
+								(e-dispatch-call (method "checked_u8") (constraint-fn-var 594)
+									(receiver
+										(e-lookup-local
+											(p-var-assign (ident "$seed"))))
+									(args)))
+							(branches
+								(branch
+									(patterns
+										(pattern (degenerate false)
+											(p-nominal-external (builtin)
+												(p-applied-tag))))
+									(value
+										(e-lookup-local
+											(p-assign (ident "#ok")))))
+								(branch
+									(patterns
+										(pattern (degenerate false)
+											(p-nominal-external (builtin)
+												(p-applied-tag))))
+									(value
+										(e-return
+											(e-nominal-external
+												(builtin)
+												(e-tag (name "Err")
+													(args
+														(e-call (constraint-fn-var 607)
+															(e-lambda
+																(args
+																	(p-underscore))
+																(e-tag (name "Exhausted")))
+															(e-lookup-local
+																(p-assign (ident "#err"))))))))))))))
 				(e-tag (name "Ok")
 					(args
-						(e-dispatch-call (method "plus") (constraint-fn-var 621)
+						(e-dispatch-call (method "plus") (constraint-fn-var 609)
 							(receiver
-								(e-dispatch-call (method "plus") (constraint-fn-var 621)
+								(e-dispatch-call (method "plus") (constraint-fn-var 609)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "first"))))
