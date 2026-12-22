@@ -2350,8 +2350,9 @@ const Unifier = struct {
                         // An unlisted-tags tail stands for tags a declaration
                         // may gain, which a closed row has no room for, and
                         // two declarations' tails stand for different tags.
-                        if (vars.a.desc.flags.unlisted_tags_tail != vars.b.desc.flags.unlisted_tags_tail) return error.TypeMismatch;
-                        if (vars.a.desc.flags.unlisted_tags_tail) {
+                        const a_unlisted = self.types_store.isUnlistedTagsTail(vars.a.var_);
+                        if (a_unlisted != self.types_store.isUnlistedTagsTail(vars.b.var_)) return error.TypeMismatch;
+                        if (a_unlisted) {
                             const a_decl = self.types_store.unlistedTagTailDecl(vars.a.var_);
                             const b_decl = self.types_store.unlistedTagTailDecl(vars.b.var_);
                             if (a_decl != null and b_decl != null and a_decl != b_decl) return error.TypeMismatch;
@@ -3107,7 +3108,7 @@ const Unifier = struct {
                 .alias => |alias| current = self.types_store.getAliasBackingVar(alias),
                 .structure => |flat_type| switch (flat_type) {
                     .tag_union => |tag_union| current = tag_union.ext,
-                    .empty_tag_union => return resolved.desc.flags.unlisted_tags_tail and self.types_store.unlistedTagTailDecl(resolved.var_) == decl_idx,
+                    .empty_tag_union => return self.types_store.isUnlistedTagsTail(resolved.var_) and self.types_store.unlistedTagTailDecl(resolved.var_) == decl_idx,
                     .record, .empty_record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => return false,
                 },
                 .flex => return true,
@@ -3855,7 +3856,7 @@ const Unifier = struct {
                     // declaration's backing, which fixes only its own row;
                     // one an annotation or a commitment closed does not.
                     .empty_tag_union => {
-                        if (resolved.desc.flags.unlisted_tags_tail) {
+                        if (self.types_store.isUnlistedTagsTail(resolved.var_)) {
                             const decl = unlisted_decl orelse return false;
                             return self.types_store.unlistedTagTailDecl(resolved.var_) == decl;
                         }

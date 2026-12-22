@@ -5602,9 +5602,15 @@ The rules:
   and its payloads relate to the listed payloads. Its tail becomes the
   listed tags it lacks followed by the declaration's _unlisted-tags tail_:
   one variable per non-exhaustive declaration in each type store, holding an
-  empty tag union marked `DescriptorFlags.unlisted_tags_tail` at the
+  empty tag union marked `Descriptor.Word.unlistedTagsTail` at the
   outermost rank, which registering the declaration creates
-  (`Store.unlisted_tag_tails`, `Store.unlistedTagTail`). Unification does
+  (`Store.unlisted_tag_tails`, `Store.unlistedTagTail`). The mark is a bit
+  of the stored word alone, not one of `DescriptorFlags`, so decoding a
+  descriptor's flags costs nothing more. A whole-row write clears it, so
+  the store keeps it through a merge (`mergedUnlistedTagsTail`), and every
+  copy that carries a class's copied flags carries it too: instantiation,
+  import copying, frozen copies, and the structural hash and equality of
+  copied types (`Store.markUnlistedTagsTail`, `Store.isUnlistedTagsTail`). Unification does
   this by relating the anonymous row to `[listed tags | unlisted-tags
   tail]`, so the declaration's own backing is never touched. The tail stands
   for every tag the declaration does not list yet. Unification relates it

@@ -397,7 +397,7 @@ fn request(ctx: *CopyContext, source_var: Var) std.mem.Allocator.Error!bool {
         .uncommitted_tag_tail = resolved.desc.flags.uncommitted_tag_tail,
         .requires_tag_row = resolved.desc.flags.requires_tag_row,
         .requires_record_row = resolved.desc.flags.requires_record_row,
-        .unlisted_tags_tail = resolved.desc.flags.unlisted_tags_tail,
+        .unlisted_tags_tail = ctx.source_store.isUnlistedTagsTail(source_var),
     };
 
     // NOTE: a copied var whose content is a flex carrying a literal-conversion
@@ -569,9 +569,9 @@ fn finishFrame(ctx: *CopyContext, fill: Fill, content: Content) std.mem.Allocato
             .uncommitted_tag_tail = fill.uncommitted_tag_tail,
             .requires_tag_row = fill.requires_tag_row,
             .requires_record_row = fill.requires_record_row,
-            .unlisted_tags_tail = fill.unlisted_tags_tail,
         },
     });
+    if (fill.unlisted_tags_tail) try ctx.dest_store.markUnlistedTagsTail(fill.placeholder);
     try ctx.scratch.values.append(ctx.allocator, fill.placeholder);
 }
 

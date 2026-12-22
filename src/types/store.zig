@@ -547,7 +547,7 @@ pub const Store = struct {
     /// The unlisted-tags tail of each non-exhaustive nominal declaration
     /// registered here (design.md "Non-Exhaustive Nominal Tag Unions"): one
     /// variable per declaration, holding the empty tag union marked
-    /// `DescriptorFlags.unlisted_tags_tail` at the outermost rank, which
+    /// `Desc.Word.unlistedTagsTail` at the outermost rank, which
     /// every row a value of the declaration's type lifts ends in. Being the
     /// same class for one declaration and different classes for two is what
     /// lets a row lift into the declaration it already ended in and into no
@@ -1058,7 +1058,10 @@ pub const Store = struct {
                 .alias, .nominal_type => row.payload[0],
                 .flex, .rigid, .field_presence, .err, .record, .tuple, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .tag_union, .empty_tag_union => 0,
             };
-            if (!std.meta.eql(row, self.descAt(desc_idx).encode(identity, self))) {
+            // The unlisted-tags tail mark is the stored word's alone.
+            var encoded = self.descAt(desc_idx).encode(identity, self);
+            encoded.word.setUnlistedTagsTail(row.word.unlistedTagsTail());
+            if (!std.meta.eql(row, encoded)) {
                 base.invariant("sealing left descriptor {d}'s stored row unlike its descriptor's encoding", .{index});
             }
             switch (row.word.kind) {
@@ -2062,6 +2065,9 @@ pub const Store = struct {
         // A whole row replaces the word, so it must not replace one a
         // generalization pass has marked.
         std.debug.assert(!self.descs.getWord(idx).marked());
+        // The unlisted-tags tail mark lives in the stored word alone, so a
+        // whole row that keeps the class an empty tag union must carry it.
+        std.debug.assert(!self.descs.getWord(idx).unlistedTagsTail() or row.word.kind != .empty_tag_union or row.word.unlistedTagsTail());
         try self.journalDescWrite(family, idx);
         if (self.descs.getWord(idx).kind != row.word.kind) self.class_watch.noteWrite(idx);
         if ((self.settled_descs.contains(idx) or self.function_free_descs.contains(idx)) and
@@ -3976,8 +3982,8 @@ pub const Store = struct {
         const tail = try self.register(.{
             .content = .{ .structure = .empty_tag_union },
             .rank = Rank.outermost,
-            .flags = .{ .unlisted_tags_tail = true },
         });
+        try self.markUnlistedTagsTail(tail);
         try self.unlisted_tag_tails.append(self.gpa, .{ .decl = decl_idx, .tail = tail });
     }
 
@@ -3988,6 +3994,22 @@ pub const Store = struct {
             if (entry.decl == decl_idx) return entry.tail;
         }
         base.invariant("a non-exhaustive nominal declaration was registered without its unlisted-tags tail", .{});
+    }
+
+    /// Mark the empty tag union `var_` resolves to as an unlisted-tags tail
+    /// (`Desc.Word.unlistedTagsTail`): a declaration's own, or an imported
+    /// copy of one.
+    pub fn markUnlistedTagsTail(self: *Self, var_: Var) Allocator.Error!void {
+        const resolved = self.resolveVarWord(var_);
+        var word = resolved.word;
+        word.setUnlistedTagsTail(true);
+        try self.setDescWord(.plain, resolved.desc_idx, word);
+    }
+
+    /// Whether `var_` resolves to an unlisted-tags tail
+    /// (`Desc.Word.unlistedTagsTail`).
+    pub fn isUnlistedTagsTail(self: *const Self, var_: Var) bool {
+        return self.resolveVarWord(var_).word.unlistedTagsTail();
     }
 
     /// The declaration whose unlisted-tags tail `var_` is, if it is one
@@ -4507,7 +4529,9 @@ pub const Store = struct {
 
         var merged_desc = new_desc;
         merged_desc.flags = mergedFlags(new_desc.flags, types.ContentKind.of(new_desc.content), a_word, b_word);
-        return self.unionRows(family, a_data, a_word, b_data, b_word, try self.encodeDesc(merged_desc));
+        var merged_row = try self.encodeDesc(merged_desc);
+        merged_row.word.setUnlistedTagsTail(mergedUnlistedTagsTail(merged_row.word.kind, a_word, b_word));
+        return self.unionRows(family, a_data, a_word, b_data, b_word, merged_row);
     }
 
     /// One of the two classes a merge relates.
@@ -4568,6 +4592,7 @@ pub const Store = struct {
         std.debug.assert(!content.word.marked());
         var merged_row = content;
         merged_row.word.setFlags(mergedFlags(.{}, content.word.kind, a_word, b_word));
+        merged_row.word.setUnlistedTagsTail(mergedUnlistedTagsTail(content.word.kind, a_word, b_word));
         merged_row.word.rank = rank;
         return self.unionRows(family, a_data, a_word, b_data, b_word, merged_row);
     }
@@ -4588,6 +4613,13 @@ pub const Store = struct {
         if (!DescStore.sameContent(desc.encode(identity, self), row)) {
             base.invariant("a stored descriptor row is not the encoding of its content", .{});
         }
+    }
+
+    /// Whether the class two classes merge into is an unlisted-tags tail: an
+    /// unlisted-tags tail relates only to a flex or to another such tail, so
+    /// the class stays one.
+    fn mergedUnlistedTagsTail(merged_kind: types.ContentKind, a_word: Desc.Word, b_word: Desc.Word) bool {
+        return merged_kind == .empty_tag_union and (a_word.unlistedTagsTail() or b_word.unlistedTagsTail());
     }
 
     /// The flags of the class two classes merge into, given the flags the
@@ -4645,11 +4677,6 @@ pub const Store = struct {
         flags.uncommitted_tag_tail = merged_kind == .empty_tag_union and
             (a_flags.uncommitted_tag_tail or b_flags.uncommitted_tag_tail) and
             !committedEmptyTagUnion(a_word) and !committedEmptyTagUnion(b_word);
-        // An unlisted-tags tail relates only to a flex or to another such
-        // tail, so the class stays one.
-        flags.unlisted_tags_tail = merged_kind == .empty_tag_union and
-            (a_flags.unlisted_tags_tail or b_flags.unlisted_tags_tail);
-        std.debug.assert(!flags.unlisted_tags_tail or (!flags.uncommitted_tag_tail and !flags.annotation_tag_union));
         // A defaulting decision about one side is a decision about the merged
         // class: the default it committed is the type both sides now share.
         flags.default_decided = a_flags.default_decided or
@@ -4670,7 +4697,9 @@ pub const Store = struct {
         if ((kindIsLeaf(merged_row.word.kind) and
             (!kindIsLeaf(a_word.kind) or !kindIsLeaf(b_word.kind))) or
             !sameCopiedFlags(merged_row.word.flags(), a_word.flags()) or
-            !sameCopiedFlags(merged_row.word.flags(), b_word.flags()))
+            !sameCopiedFlags(merged_row.word.flags(), b_word.flags()) or
+            merged_row.word.unlistedTagsTail() != a_word.unlistedTagsTail() or
+            merged_row.word.unlistedTagsTail() != b_word.unlistedTagsTail())
         {
             self.ground_epoch +%= 1;
         }

@@ -1253,7 +1253,7 @@ fn buildUnionFromTagUnion(
                         // Closed union - stop here, unless it ends in the
                         // tags a non-exhaustive declaration does not list
                         // yet, which, like a rigid, no match closes.
-                        is_open = ext_resolved.desc.flags.unlisted_tags_tail;
+                        is_open = type_store.isUnlistedTagsTail(ext_resolved.var_);
                         break;
                     },
                     .record,
@@ -1630,7 +1630,7 @@ const InhabitedGraph = struct {
                     .structure => |flat| if (flat == .tag_union) {
                         item.tags = flat.tag_union.tags;
                         next = .{ .root = flat.tag_union.ext, .role = .union_row };
-                    } else if (flat == .empty_tag_union and resolved_row.desc.flags.unlisted_tags_tail) {
+                    } else if (flat == .empty_tag_union and self.store.isUnlistedTagsTail(resolved_row.var_)) {
                         // The tags a non-exhaustive declaration may gain may
                         // have values.
                         item.open = true;
@@ -1726,7 +1726,7 @@ const InhabitedGraph = struct {
             .structure => |flat| switch (flat) {
                 // The tags a non-exhaustive declaration does not list yet may
                 // have values.
-                .empty_tag_union => if (!resolved_root.desc.flags.unlisted_tags_tail) try self.markFalse(index),
+                .empty_tag_union => if (!self.store.isUnlistedTagsTail(resolved_root.var_)) try self.markFalse(index),
                 .empty_record, .fn_pure, .fn_effectful, .fn_unbound => {},
                 .tuple => |tuple| for (self.store.sliceVars(tuple.elems)) |elem| {
                     try self.typeEdge(index, elem);
