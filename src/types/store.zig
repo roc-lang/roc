@@ -4788,7 +4788,7 @@ pub const Store = struct {
             // The two agree on the function's effect, which the frozen type
             // has decided.
             const func = self.resolveVar(other.storage_var).desc.content.unwrapFunc() orelse unreachable; // `other`'s kind is a function's
-            const decided: Func = .{ .args = func.args, .ret = func.ret };
+            const decided: types.Func = .{ .args = func.args, .ret = func.ret };
             return self.setDesc(family, other.desc_idx, .{
                 .content = .{ .structure = switch (frozen_word.kind) {
                     .fn_pure => .{ .fn_pure = decided },
