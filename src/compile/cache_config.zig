@@ -458,7 +458,7 @@ pub const Constants = struct {
     /// 218: each expect statement records whether it is an `expect` or an
     /// `expect!`.
     /// 219: nominal declarations record whether their tag list ends with `..`.
-    pub const CACHE_VERSION = 219;
+    pub const CACHE_VERSION = 220;
 };
 
 /// Configuration for the Roc cache system.
