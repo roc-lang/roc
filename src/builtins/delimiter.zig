@@ -265,10 +265,19 @@ fn findByteLast(source: []const u8, byte: u8) ?usize {
 
 const Word = usize;
 const word_size = @sizeOf(Word);
-const low_bits: Word = std.math.maxInt(Word) / 255 * 0x7f;
+const ones: Word = std.math.maxInt(Word) / 255;
+const high_bits: Word = ones * 0x80;
+const low_bits: Word = ones * 0x7f;
 
-/// A word with the high bit set in each byte where `word` has a zero byte,
-/// and no other bits set.
+/// The high bit of each byte where `word` has a zero byte, possibly with
+/// stray high bits in bytes above the lowest zero byte: the lowest set bit
+/// is exact.
+inline fn lowestZeroByte(word: Word) Word {
+    return (word -% ones) & ~word & high_bits;
+}
+
+/// The high bit of each byte where `word` has a zero byte, and no other
+/// bits.
 inline fn zeroBytes(word: Word) Word {
     return ~(((word & low_bits) +% low_bits) | word | low_bits);
 }
@@ -279,11 +288,20 @@ inline fn wordAt(source: []const u8, i: usize) Word {
 
 /// `findByte` reading a machine word at a time.
 fn findByteByWords(source: []const u8, start: usize, byte: u8) ?usize {
-    const pattern = std.math.maxInt(Word) / 255 * @as(Word, byte);
+    const pattern = ones * byte;
     var i = start;
-    while (i + word_size <= source.len) : (i += word_size) {
-        const zeros = zeroBytes(wordAt(source, i) ^ pattern);
+    // Two words per iteration share one branch.
+    while (i + 2 * word_size <= source.len) : (i += 2 * word_size) {
+        const low = lowestZeroByte(wordAt(source, i) ^ pattern);
+        const high = lowestZeroByte(wordAt(source, i + word_size) ^ pattern);
+        if ((low | high) != 0) {
+            return if (low != 0) i + @ctz(low) / 8 else i + word_size + @ctz(high) / 8;
+        }
+    }
+    if (i + word_size <= source.len) {
+        const zeros = lowestZeroByte(wordAt(source, i) ^ pattern);
         if (zeros != 0) return i + @ctz(zeros) / 8;
+        i += word_size;
     }
     while (i < source.len) : (i += 1) {
         if (source[i] == byte) return i;
@@ -293,11 +311,20 @@ fn findByteByWords(source: []const u8, start: usize, byte: u8) ?usize {
 
 /// `findByteLast` reading a machine word at a time.
 fn findByteLastByWords(source: []const u8, byte: u8) ?usize {
-    const pattern = std.math.maxInt(Word) / 255 * @as(Word, byte);
+    const pattern = ones * byte;
     var end = source.len;
-    while (end >= word_size) : (end -= word_size) {
+    // Two words per iteration share one branch.
+    while (end >= 2 * word_size) : (end -= 2 * word_size) {
+        const high = zeroBytes(wordAt(source, end - word_size) ^ pattern);
+        const low = zeroBytes(wordAt(source, end - 2 * word_size) ^ pattern);
+        if ((high | low) != 0) {
+            return if (high != 0) end - 1 - @clz(high) / 8 else end - word_size - 1 - @clz(low) / 8;
+        }
+    }
+    if (end >= word_size) {
         const zeros = zeroBytes(wordAt(source, end - word_size) ^ pattern);
         if (zeros != 0) return end - 1 - @clz(zeros) / 8;
+        end -= word_size;
     }
     while (end > 0) {
         end -= 1;
