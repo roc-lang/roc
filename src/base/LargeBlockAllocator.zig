@@ -5,9 +5,16 @@
 //! it to the kernel on free. Compiler data structures grow by doubling and are
 //! freed in bulk, so that policy turns each growth step into a fresh mapping,
 //! a fault per page while copying into it, and an unmap: the kernel work
-//! dominates the copy. This wrapper keeps freed large blocks in power-of-two
-//! size classes and hands them back on the next request of the same class, so
-//! a block that has already been faulted in is reused instead of remapped.
+//! dominates the copy. This wrapper keeps freed large blocks in size classes
+//! and hands them back on the next request of the same class, so a block that
+//! has already been faulted in is reused instead of remapped. Classes step by
+//! a quarter of each power of two, so rounding a request up to its class adds
+//! less than a quarter to it, beyond whole pages.
+//!
+//! Kept blocks are bounded in total. Past the bound, the block freed longest
+//! ago is unmapped first: a pass that has ended leaves blocks in classes that
+//! later passes may never request, while the sizes being freed now are the
+//! sizes being requested now.
 //!
 //! Blocks of two megabytes or more ask the kernel for transparent huge pages,
 //! which cuts the fault count of a fresh block by a factor of 512 where the
@@ -29,41 +36,30 @@ const SmallBlockAllocator = @import("SmallBlockAllocator.zig");
 /// classes and maps every larger request directly, so ownership starts just
 /// above its largest class.
 pub const large_threshold: usize = SmallBlockAllocator.max_small_len + 1;
-/// A size class: the base-2 logarithm of a length, rounded up. Its type holds
-/// every such logarithm of a `usize` on the target, including the word width.
-const Class = std.math.Log2IntCeil(usize);
-const min_class_log2: Class = std.math.log2_int_ceil(usize, large_threshold);
-/// Largest cached class; bigger blocks are mapped and unmapped directly.
-const max_class_log2: Class = 30; // 1 GiB
-const class_count = max_class_log2 - min_class_log2 + 1;
+/// Classes per power of two.
+const steps_per_log2 = 4;
+/// The power of two just below the smallest large request.
+const min_log2: usize = std.math.log2_int(usize, large_threshold - 1);
+/// Blocks above twice this power of two, 1 GiB, are mapped and unmapped
+/// directly, at their exact length.
+const max_log2: usize = 29;
+const class_count = (max_log2 - min_log2 + 1) * steps_per_log2;
 /// Default bound on the bytes of freed blocks kept for reuse, across every
 /// class together. Kept blocks stay resident, so this is memory the process
-/// holds without using it; a block freed past the bound is unmapped instead.
-/// One total bound keeps that idle memory small however many classes the
-/// compiler's allocation pattern touches. Most of the remap and fault work the
-/// cache saves comes from its first few dozen megabytes: checking a large
-/// program with this bound does about half the kernel work of an empty cache,
-/// and a bound sixteen times larger saves only a sixth more.
-pub const default_max_cached_bytes: usize = 64 * 1024 * 1024;
+/// holds without using it. The bound is a measured engineering constant that
+/// balances the peak memory of building real programs against the kernel work
+/// of mapping blocks again.
+pub const default_max_cached_bytes: usize = 16 * 1024 * 1024;
 const huge_page_threshold: usize = 2 * 1024 * 1024;
 
+/// The header at the start of each kept block. It links the block into its
+/// class, most recently freed first, and into the age order of all kept blocks.
 const FreeBlock = struct {
-    next: ?*FreeBlock,
-};
-
-const ClassCache = struct {
-    mutex: std.atomic.Mutex = .unlocked,
-    head: ?*FreeBlock = null,
-
-    /// Critical sections here are a few instructions, so spinning is cheaper
-    /// than a blocking lock, and it keeps the allocator free of `std.Io`.
-    fn lock(self: *ClassCache) void {
-        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
-    }
-
-    fn unlock(self: *ClassCache) void {
-        self.mutex.unlock();
-    }
+    class: usize,
+    class_next: ?*FreeBlock,
+    class_prev: ?*FreeBlock,
+    newer: ?*FreeBlock,
+    older: ?*FreeBlock,
 };
 
 /// A wrapper that sends small and over-aligned requests to `backing`.
@@ -71,11 +67,16 @@ pub fn LargeBlockAllocator(comptime backing: Allocator) type {
     return struct {
         const Self = @This();
 
-        classes: [class_count]ClassCache = @splat(.{}),
+        /// Guards every field below but `max_cached_bytes`.
+        mutex: std.atomic.Mutex = .unlocked,
         /// Bound on `cached_bytes`.
         max_cached_bytes: usize = default_max_cached_bytes,
-        /// Bytes of freed blocks currently kept in `classes`.
-        cached_bytes: std.atomic.Value(usize) = .init(0),
+        /// The most recently freed kept block of each class.
+        classes: [class_count]?*FreeBlock = @splat(null),
+        newest: ?*FreeBlock = null,
+        oldest: ?*FreeBlock = null,
+        /// Bytes of the kept blocks.
+        cached_bytes: usize = 0,
 
         /// The `Allocator` interface backed by this wrapper.
         pub fn allocator(self: *Self) Allocator {
@@ -89,21 +90,70 @@ pub fn LargeBlockAllocator(comptime backing: Allocator) type {
             .free = free,
         };
 
+        /// Critical sections here are a few instructions, so spinning is cheaper
+        /// than a blocking lock, and it keeps the allocator free of `std.Io`.
+        fn lock(self: *Self) void {
+            while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+        }
+
+        /// Stop keeping `block`, under the lock.
+        fn unlink(self: *Self, block: *FreeBlock) void {
+            if (block.class_prev) |prev| prev.class_next = block.class_next else self.classes[block.class] = block.class_next;
+            if (block.class_next) |next| next.class_prev = block.class_prev;
+            if (block.newer) |newer| newer.older = block.older else self.newest = block.older;
+            if (block.older) |older| older.newer = block.newer else self.oldest = block.newer;
+            self.cached_bytes -= classCapacity(block.class);
+        }
+
+        /// A kept block of `class`, now the caller's.
+        fn take(self: *Self, class: usize) ?[*]u8 {
+            self.lock();
+            defer self.mutex.unlock();
+            const block = self.classes[class] orelse return null;
+            self.unlink(block);
+            return @ptrCast(block);
+        }
+
+        /// Keep the freed block at `ptr`, unmapping the oldest kept blocks
+        /// that no longer fit under the bound.
+        fn keep(self: *Self, ptr: [*]u8, class: usize) void {
+            const capacity = classCapacity(class);
+            if (capacity > self.max_cached_bytes) return unmapBlock(ptr, capacity);
+            const block: *FreeBlock = @ptrCast(@alignCast(ptr));
+            // The blocks to unmap, linked by `class_next`, so that the kernel
+            // work happens outside the lock.
+            var evicted: ?*FreeBlock = null;
+            self.lock();
+            while (self.cached_bytes + capacity > self.max_cached_bytes) {
+                const oldest = self.oldest.?; // the bound holds `capacity`, so bytes past it belong to kept blocks
+                self.unlink(oldest);
+                oldest.class_next = evicted;
+                evicted = oldest;
+            }
+            block.* = .{
+                .class = class,
+                .class_next = self.classes[class],
+                .class_prev = null,
+                .newer = null,
+                .older = self.newest,
+            };
+            if (block.class_next) |next| next.class_prev = block;
+            if (block.older) |older| older.newer = block else self.oldest = block;
+            self.classes[class] = block;
+            self.newest = block;
+            self.cached_bytes += capacity;
+            self.mutex.unlock();
+            while (evicted) |stale| {
+                evicted = stale.class_next;
+                unmapBlock(@ptrCast(stale), classCapacity(stale.class));
+            }
+        }
+
         fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, ret_addr: usize) ?[*]u8 {
             const self: *Self = @ptrCast(@alignCast(ctx));
             if (!isLarge(len, alignment)) return backing.rawAlloc(len, alignment, ret_addr);
-            const class = classOf(len);
-            if (class > max_class_log2) return mapBlock(len);
-            const cache = &self.classes[class - min_class_log2];
-            cache.lock();
-            if (cache.head) |block| {
-                cache.head = block.next;
-                cache.unlock();
-                _ = self.cached_bytes.fetchSub(classCapacity(class), .monotonic);
-                return @ptrCast(block);
-            }
-            cache.unlock();
-            return mapBlock(classCapacity(class));
+            const class = classOf(len) orelse return mapBlock(len);
+            return self.take(class) orelse mapBlock(classCapacity(class));
         }
 
         /// Growth and shrinkage stay in place while the class, and therefore the
@@ -113,10 +163,7 @@ pub fn LargeBlockAllocator(comptime backing: Allocator) type {
             const new_large = isLarge(new_len, alignment);
             if (!old_large and !new_large) return backing.rawResize(memory, alignment, new_len, ret_addr);
             if (!old_large or !new_large) return false;
-            const old_class = classOf(memory.len);
-            if (old_class > max_class_log2) {
-                return new_len <= memory.len and classOf(new_len) > max_class_log2;
-            }
+            const old_class = classOf(memory.len) orelse return new_len <= memory.len and classOf(new_len) == null;
             return classOf(new_len) == old_class;
         }
 
@@ -127,23 +174,14 @@ pub fn LargeBlockAllocator(comptime backing: Allocator) type {
             if (!old_large and !new_large) return backing.rawRemap(memory, alignment, new_len, ret_addr);
             if (!old_large or !new_large) return null;
             if (resize(ctx, memory, alignment, new_len, ret_addr)) return memory.ptr;
-            const old_class = classOf(memory.len);
-            const new_class = classOf(new_len);
-            if (new_class > max_class_log2 or old_class > max_class_log2) return null;
-            // Growing into a class with a cached block copies into already-faulted
+            const old_class = classOf(memory.len) orelse return null;
+            const new_class = classOf(new_len) orelse return null;
+            // Growing into a class with a kept block copies into already-faulted
             // pages; otherwise the kernel moves the mapping without copying.
-            const cache = &self.classes[new_class - min_class_log2];
-            cache.lock();
-            const cached = cache.head;
-            if (cached) |block| {
-                cache.head = block.next;
-            }
-            cache.unlock();
-            if (cached != null) _ = self.cached_bytes.fetchSub(classCapacity(new_class), .monotonic);
-            if (cached) |block| {
-                const dst: [*]u8 = @ptrCast(block);
-                @memcpy(dst[0..@min(memory.len, new_len)], memory.ptr[0..@min(memory.len, new_len)]);
-                free(ctx, memory, alignment, ret_addr);
+            if (self.take(new_class)) |dst| {
+                const copied = @min(memory.len, new_len);
+                @memcpy(dst[0..copied], memory.ptr[0..copied]);
+                self.keep(memory.ptr, old_class);
                 return dst;
             }
             const old_aligned: []align(std.heap.page_size_min) u8 = @alignCast(memory.ptr[0..classCapacity(old_class)]);
@@ -157,34 +195,33 @@ pub fn LargeBlockAllocator(comptime backing: Allocator) type {
         fn free(ctx: *anyopaque, memory: []u8, alignment: Alignment, ret_addr: usize) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             if (!isLarge(memory.len, alignment)) return backing.rawFree(memory, alignment, ret_addr);
-            const class = classOf(memory.len);
-            if (class > max_class_log2) return unmapBlock(memory.ptr, memory.len);
-            const cache = &self.classes[class - min_class_log2];
-            // Count the block before keeping it, so concurrent frees never keep
-            // more than the bound between them.
-            const capacity = classCapacity(class);
-            if (self.cached_bytes.fetchAdd(capacity, .monotonic) + capacity > self.max_cached_bytes) {
-                _ = self.cached_bytes.fetchSub(capacity, .monotonic);
-                return unmapBlock(memory.ptr, capacity);
-            }
-            cache.lock();
-            const block: *FreeBlock = @ptrCast(@alignCast(memory.ptr));
-            block.* = .{ .next = cache.head };
-            cache.head = block;
-            cache.unlock();
+            const class = classOf(memory.len) orelse return unmapBlock(memory.ptr, memory.len);
+            self.keep(memory.ptr, class);
         }
     };
 }
 
-fn classOf(len: usize) Class {
+/// The class of a large request, or null above the largest class.
+fn classOf(len: usize) ?usize {
     std.debug.assert(len >= large_threshold);
-    return std.math.log2_int_ceil(usize, len);
+    const log2: usize = std.math.log2_int(usize, len - 1);
+    if (log2 > max_log2) return null;
+    const floor = powerOfTwo(log2);
+    const step = floor / steps_per_log2;
+    // Every capacity is a whole number of pages, so on a target whose pages
+    // are larger than a step, the smallest powers of two use fewer classes.
+    const capacity = std.mem.alignForward(usize, len, @max(step, std.heap.pageSize()));
+    return (log2 - min_log2) * steps_per_log2 + (capacity - floor) / step - 1;
 }
 
-/// Only cached classes have a capacity; larger requests keep their exact length.
-fn classCapacity(class: Class) usize {
-    std.debug.assert(class <= max_class_log2);
-    const shift: std.math.Log2Int(usize) = @intCast(class);
+fn classCapacity(class: usize) usize {
+    std.debug.assert(class < class_count);
+    const floor = powerOfTwo(min_log2 + class / steps_per_log2);
+    return floor + (class % steps_per_log2 + 1) * (floor / steps_per_log2);
+}
+
+fn powerOfTwo(log2: usize) usize {
+    const shift: std.math.Log2Int(usize) = @intCast(log2);
     return @as(usize, 1) << shift;
 }
 
@@ -213,7 +250,7 @@ test "large blocks are recycled through their size class" {
     first[0] = 7;
     const first_ptr = first.ptr;
     a.free(first);
-    const second = try a.alloc(u8, large_threshold + 4096);
+    const second = try a.alloc(u8, large_threshold);
     defer a.free(second);
     try std.testing.expectEqual(first_ptr, second.ptr);
     const third = try a.alloc(u8, large_threshold * 3);
@@ -224,7 +261,7 @@ test "large blocks are recycled through their size class" {
 test "resize stays in place within a class and refuses class changes" {
     var wrapper: LargeBlockAllocator(std.testing.allocator) = .{};
     const a = wrapper.allocator();
-    const class_capacity = classCapacity(min_class_log2);
+    const class_capacity = classCapacity(classOf(large_threshold).?);
     var block = try a.alloc(u8, large_threshold);
     defer a.free(block);
     try std.testing.expect(a.resize(block, class_capacity));
@@ -256,21 +293,47 @@ test "small requests pass through to the backing allocator" {
     a.free(back);
 }
 
-test "freed blocks are kept only up to the total bound" {
+test "a class holds its requests, wastes under a step beyond whole pages, and has whole pages" {
+    var len: usize = large_threshold;
+    while (len < 64 * 1024 * 1024) : (len += len / 7) {
+        const capacity = classCapacity(classOf(len).?);
+        try std.testing.expect(capacity >= len);
+        try std.testing.expect(capacity - len < @max(len / steps_per_log2, std.heap.pageSize()));
+        try std.testing.expect(std.mem.isAligned(capacity, std.heap.pageSize()));
+        try std.testing.expectEqual(classOf(len), classOf(capacity));
+    }
+    const largest = classCapacity(class_count - 1);
+    try std.testing.expectEqual(@as(?usize, class_count - 1), classOf(largest));
+    try std.testing.expectEqual(@as(?usize, null), classOf(largest + 1));
+}
+
+test "past the total bound the block freed longest ago is unmapped" {
     var wrapper: LargeBlockAllocator(std.testing.allocator) = .{};
-    const one_block = classCapacity(min_class_log2);
-    wrapper.max_cached_bytes = one_block;
+    const small_class = classCapacity(classOf(large_threshold).?);
+    const other_len = small_class * 2;
+    const other_class = classCapacity(classOf(other_len).?);
+    wrapper.max_cached_bytes = small_class + other_class;
     const a = wrapper.allocator();
-    const first = try a.alloc(u8, large_threshold);
-    const second = try a.alloc(u8, large_threshold);
-    const first_ptr = first.ptr;
-    a.free(first);
-    try std.testing.expectEqual(one_block, wrapper.cached_bytes.load(.monotonic));
-    // The bound is full, so this block is unmapped rather than kept.
-    a.free(second);
-    try std.testing.expectEqual(one_block, wrapper.cached_bytes.load(.monotonic));
-    const reused = try a.alloc(u8, large_threshold);
-    defer a.free(reused);
-    try std.testing.expectEqual(first_ptr, reused.ptr);
-    try std.testing.expectEqual(@as(usize, 0), wrapper.cached_bytes.load(.monotonic));
+    const oldest = try a.alloc(u8, large_threshold);
+    const other = try a.alloc(u8, other_len);
+    const newest = try a.alloc(u8, large_threshold);
+    const over_bound = try a.alloc(u8, wrapper.max_cached_bytes + 1);
+    const other_ptr = other.ptr;
+    const newest_ptr = newest.ptr;
+    a.free(oldest);
+    a.free(other);
+    try std.testing.expectEqual(small_class + other_class, wrapper.cached_bytes);
+    a.free(newest);
+    try std.testing.expectEqual(small_class + other_class, wrapper.cached_bytes);
+    // A block larger than the bound is unmapped and displaces nothing.
+    a.free(over_bound);
+    try std.testing.expectEqual(small_class + other_class, wrapper.cached_bytes);
+    const reused_other = try a.alloc(u8, other_len);
+    defer a.free(reused_other);
+    const reused_newest = try a.alloc(u8, large_threshold);
+    defer a.free(reused_newest);
+    try std.testing.expectEqual(other_ptr, reused_other.ptr);
+    try std.testing.expectEqual(newest_ptr, reused_newest.ptr);
+    try std.testing.expectEqual(@as(usize, 0), wrapper.cached_bytes);
+    try std.testing.expect(wrapper.oldest == null and wrapper.newest == null);
 }

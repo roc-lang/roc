@@ -391,8 +391,13 @@ policy remain measurement decisions, not guarantees of a speedup.
 
 `base.defaultGpa()` is the compiler's general-purpose allocator. It is two
 layers. `base.LargeBlockAllocator` owns requests above 32 KiB: it keeps them
-in power-of-two classes and recycles freed blocks through a bounded cache, so
-a list that grows by doubling reuses pages that are already faulted in.
+in classes that step by a quarter of each power of two and recycles freed
+blocks through a bounded cache, so a growing list reuses pages that are already
+faulted in. Kept blocks are idle resident memory, so the bound is small, and
+past it the block freed longest ago is unmapped first: the sizes being freed
+now are the ones about to be requested again, while a finished pass's sizes may
+never be. The bound is a measured engineering constant, not a correctness
+property.
 Smaller requests go to `base.SmallBlockAllocator` on musl, the default ABI of
 every Linux build of the compiler, and on targets without libc; with any other libc they
 go to libc's malloc, so ASan, Valgrind and `LD_PRELOAD` allocators keep
