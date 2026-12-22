@@ -11367,7 +11367,9 @@ fn retireCodeReachingErrors(self: *Self) Allocator.Error!void {
         if (!isExprNodeTag(tag)) continue;
         const expr_idx: CIR.Expr.Idx = @fromBackingInt(@as(u32, @intCast(node_slot)));
         const kind = self.cir.store.exprKind(expr_idx);
-        if (kind == .e_runtime_error) continue;
+        // A declaration the host or nothing implements has no body to
+        // retire, and what else is wrong with it is still reported.
+        if (kind == .e_runtime_error or kind == .e_anno_only or kind == .e_hosted_lambda) continue;
         if (self.cir.store.exprAs(expr_idx, .e_block)) |block| {
             for (self.cir.store.sliceStatements(block.stmts)) |statement| {
                 if (self.cir.expectSlotDeclUnit(statement) != null) continue;

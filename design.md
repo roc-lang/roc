@@ -1964,9 +1964,11 @@ checker recovery. The recovery rules:
   first erroneous one, a `match` or `for` with a pattern whose type reaches one
   is retired the same way, and a statement binding such a pattern binds
   nothing. A type variable reaches the signatures its requirements state,
-  because lowering instantiates them with it. The sweep reports nothing: every
-  error it meets has a report. It runs only for a module whose type store has
-  held an error, so a module without errors does no work for it.
+  because lowering instantiates them with it. A declaration without a body
+  (annotation-only or hosted) has no code to retire and stays as it is. The
+  sweep reports nothing: every error it meets has a report. It runs only for a
+  module whose type store has held an error, so a module without errors does no
+  work for it.
 - An expression statement whose expression's checked type contains an error
   is a runtime error; it introduces no `{}` relation for that expression.
   Likewise a reassignment whose value's checked type contains an error is a
