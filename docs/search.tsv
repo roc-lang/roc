@@ -71,7 +71,11 @@ term	guides	Result.try	langref/operators/#-unwrap-if-ok-early-return-if-err	?
 term	api	zip	List/#map2	List.map2(x, y, |a, b| (a, b))
 term	api	join_map_ok	Try/#join_map	Try.join_map
 term	api	bind	Try/#join_map	Try.join_map
+term	api	flatMap	List/#join_map	List.join_map
+term	api	flatMap	Iter/#join_map	Iter.join_map
 term	api	flatMap	Try/#join_map	Try.join_map
+term	api	flat_map	List/#join_map	List.join_map
+term	api	flat_map	Iter/#join_map	Iter.join_map
 term	api	flat_map	Try/#join_map	Try.join_map
 term	api	andThen	Try/#join_map	Try.join_map
 term	api	and_then	Try/#join_map	Try.join_map
