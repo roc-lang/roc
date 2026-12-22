@@ -21390,22 +21390,29 @@ Every `.boxy` erased worker (a lambda, an adapter, a method entry, a literal
 or root thunk) takes the erased ABI's reuse argument as its last parameter,
 named by `LirProcSpec.erased_reuse_arg`, and consumes it exactly once
 (Destination-Passing Results and Allocation Reuse): the first dynamic
-closure the body packs repacks it when the worker's own closure is dynamic,
-a packing of the worker's own closed capture layout repacks it when that
-closure is closed, and otherwise ARC releases it. A worker loads its capture
-record into its own frame once, by an `erased_capture_load` whose owner is
-that argument: a closed record in the entry chain, and a dynamic one at the
-start of the body, once `frame_alloc` has placed the storage its descriptor
-sizes. The captured values are then the fields of that copy, whose bytes no
-packing overwrites, and ARC decides whether they own what they hold ("Constraints Per
-Statement Form"). When the body needs a unit of any of them the load takes
-the record, so a collection captured by a closure that dies at its call
-reaches the body unshared, whatever its type, and an update of it is made in
-place. A body that repacks the allocation or hands it on takes the record too,
-so no value still to be read holds the allocation shared where the packing
-decides, by its count, whether to repack it in place. Otherwise the values
-borrow from the reuse argument, so a closure that only reads its captures
-counts no references however often it is called.
+closure the body packs repacks it when the worker's own closure is dynamic, a
+packing of the worker's own closed capture layout repacks it when that closure
+is closed, and otherwise ARC releases it. A worker loads its capture record
+once, by an `erased_capture_load` whose owner is that argument: a closed record
+in the entry chain, and a dynamic one at the start of the body, once
+`frame_alloc` has placed the storage its descriptor sizes. The captured values
+are the fields of that record, and ARC decides whether they own what they hold
+("Constraints Per Statement Form"). When the body needs a unit of any of them
+the load takes the record into the worker's frame, where no packing overwrites
+it, so a collection captured by a closure that dies at its call reaches the
+body unshared, whatever its type, and an update of it is made in place. A body
+that repacks the allocation or hands it on takes the record too, so no value
+still to be read holds the allocation shared where the packing decides, by its
+count, whether to repack it in place. Otherwise the values borrow from the
+reuse argument, so a closure that only reads its captures counts no references
+however often it is called.
+
+A dynamic record or value that only borrows needs no copy either. Once
+ownership is solved, ARC binds a dynamic capture record that borrows its owner
+as a `view` of the bytes in the callable's allocation, and each dynamic
+captured value that borrows from its record as a view of the record's bytes
+(`Solution.viewBorrowedCaptures`). The borrow keeps those bytes in place, and
+`frame_alloc`, which backends size after ARC, reserves nothing for a view.
 
 Before its body loads a dynamic capture record, the entry chain loads the
 record's leading words: its descriptor, which sizes the frame storage, and the
@@ -29892,20 +29899,20 @@ generates constraints per statement:
   recursive payload ownership.
   `erased_capture_load` is the same dead-lender read
   (`LowLevel.deadLenderArg`). An erased procedure reads its captured values
-  from the capture pointer once, before anything else in its body, and names its reuse argument as
-  the load's owner: the allocation holding the capture bytes whenever the
-  caller transferred it. A refcounted record borrows that owner, at no
-  refcount cost, while nothing consumes the record or a value read through
-  it (the merged-borrow rule under Borrows Beyond One Lender). Such a
+  from the capture pointer once, before anything else in its body, and names
+  its reuse argument as the load's owner: the allocation holding the capture
+  bytes whenever the caller transferred it. A refcounted record borrows that
+  owner, at no refcount cost, while nothing consumes the record or a value read
+  through it (the merged-borrow rule under Borrows Beyond One Lender). Such a
   consumption demands the record, and so does one of the reuse argument: a
   frame that repacks its allocation or hands it on must not have reads of a
   borrowed record holding it shared. A demanded record is an owned container,
-  which ARC's `erased_capture_take` acquires independently of the
-  allocation's lifetime. The load of a dynamic capture
-  record is the same operation: its result is a dynamic local in frame
-  storage carrying the record's product shape, so a take of it moves each
-  captured value to its last use as a closed record's does, and the backend
-  acquires it through the record's descriptor (`roc_desc_capture_take`).
+  which ARC's `erased_capture_take` acquires independently of the allocation's
+  lifetime. The load of a dynamic capture record is the same operation: its
+  result is a dynamic local carrying the record's product shape. A take of it
+  fills the local's frame storage through the record's descriptor
+  (`roc_desc_capture_take`) and moves each captured value to its last use as a
+  closed record's does; a borrowed one becomes a view of the capture's bytes.
   Loading just the leading words of a dynamic capture record, its descriptor
   and type table, does not acquire the record: the words own nothing.
   If the transfer is a unique heap allocation, its child units move directly
