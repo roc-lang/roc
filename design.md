@@ -14305,7 +14305,14 @@ siblings fixed: in `apply(ask, { plan: |a| ... })` with
 `apply : a, { plan : a -> b } -> b`, the record is checked knowing `a` is the
 type of `ask`, so a method call on the callback's parameter resolves while its
 arguments are checked and a record literal among them may omit defaulted
-fields. The flow is one-directional. An argument learns nothing from a sibling
+fields. The dispatch requirements an argument's relation determines settle
+before the next argument is checked, so a later argument is also checked
+with the types a method gave its formal slot: in `wrap(Table.Table, [{ name:
+"Ada" }])` with the unannotated `wrap = |t, rows| t.insert(rows)`, relating
+`Table.Table` resolves `insert`, so the list is checked against
+`List(Owner)` and its record may omit `Owner`'s defaulted fields, exactly as
+in the direct call `Table.Table.insert([{ name: "Ada" }])`. The flow is
+one-directional. An argument learns nothing from a sibling
 to its right until both relations have run, exactly as a deferred dispatch
 does.
 
@@ -18163,11 +18170,20 @@ field-kind axis (see Field Kinds above):
 Kind unification treats `optional` as layout-incompatible with the two inline
 kinds and treats a default identity as construction-only information:
 
-- In an ordinary value relation, `required ~ defaulted → required`. A shared
+- In an ordinary value relation, `required ~ defaulted` is accepted, and the
+  supplied side stays `required`. A shared
   field is already supplied, so there is no omission site at which that default
   could be selected. Keeping the identity would taint an ordinary
   `{ a: value }` with whichever defaulted type it encountered first, making a
-  later use against an otherwise layout-identical defaulted type fail. A direct
+  later use against an otherwise layout-identical defaulted type fail. The
+  relation merges neither kind into the other: the defaulted kind is a class
+  of the nominal declaration's backing, which every opening of the backing
+  shares, so merging it to `required` would take the default from every
+  later construction of the nominal in the module. For the same reason an
+  exact-width relation of a committed value, whose field kind is still a
+  variable, gives that variable `required` and leaves the defaulted kind
+  unmerged. A defaulted kind's class therefore never changes once decided.
+  Pinned by `src/check/test/issue_14027_test.zig`. A direct
   required `.field` access uses an explicit access-demand relation instead: it
   accepts either inline kind while preserving an existing defaulted
   declaration. The default identity otherwise survives exactly on the
