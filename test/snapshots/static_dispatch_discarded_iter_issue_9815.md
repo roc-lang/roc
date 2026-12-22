@@ -12,14 +12,14 @@ run = || {
 }
 ~~~
 # EXPECTED
-MISSING METHOD - static_dispatch_discarded_iter_issue_9815.md:3:9:3:58
+MISSING METHOD - static_dispatch_discarded_iter_issue_9815.md:3:9:3:21
 # PROBLEMS
 ~~~clojure
 (reports
 	(report
 		(severity runtime_error)
 		(title "Missing Method")
-		(region (start 3 9) (end 3 58))
+		(region (start 3 9) (end 3 21))
 		(headline
 			(reflow "This")
 			(reflow " ")
@@ -40,7 +40,7 @@ MISSING METHOD - static_dispatch_discarded_iter_issue_9815.md:3:9:3:58
 			(reflow " ")
 			(reflow "method."))
 		(document
-			(source-region (file "static_dispatch_discarded_iter_issue_9815.md") (start 3 9) (end 3 58) (annotation error) (line-text "    _ = Iter.collect(Iter.custom(0.U64, Err(Unknown), f))"))
+			(source-region (file "static_dispatch_discarded_iter_issue_9815.md") (start 3 9) (end 3 21) (annotation error) (line-text "    _ = Iter.collect(Iter.custom(0.U64, Err(Unknown), f))"))
 			(line-break)
 			(reflow "Using the value somewhere that requires a specific type, or annotating it, will give it one."))))
 ~~~
@@ -115,7 +115,17 @@ run = || {
 									(e-tag (name "NoMore")))))))
 				(s-let
 					(p-underscore)
-					(e-runtime-error (tag "erroneous_value_expr")))
+					(e-call (constraint-fn-var 280)
+						(e-runtime-error (tag "erroneous_value_expr"))
+						(e-call (constraint-fn-var 279)
+							(e-lookup-external
+								(builtin))
+							(e-typed-int (value "0") (type "U64"))
+							(e-tag (name "Err")
+								(args
+									(e-tag (name "Unknown"))))
+							(e-lookup-local
+								(p-assign (ident "f"))))))
 				(e-tag (name "Ok")
 					(args
 						(e-empty_record)))))))
