@@ -1048,7 +1048,7 @@ pub fn bindsDestructuredSchemeAlias(env: *const ModuleEnv, pattern: PatternId, e
 }
 
 /// Whether `pattern = expr` takes a looked-up value apart.
-fn destructuresLookup(env: *const ModuleEnv, pattern: PatternId, expr: ExprId) bool {
+pub fn destructuresLookup(env: *const ModuleEnv, pattern: PatternId, expr: ExprId) bool {
     const rhs_kind = env.store.exprKind(expr);
     const is_lookup = rhs_kind == .e_lookup_local or rhs_kind == .e_lookup_external or
         rhs_kind == .e_lookup_required or rhs_kind == .e_lookup_associated_resolved;

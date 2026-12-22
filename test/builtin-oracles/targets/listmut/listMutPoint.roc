@@ -4,6 +4,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import ListMut
+import OraclePolicy
 
 ## Point writes and reads: `List.set`, `replace`, `update` and `swap`, which
 ## write in place when the list is unique, and `get`, `subscript`,
@@ -90,7 +91,7 @@ step! = |{ shape, op }, values, carried, kind| {
 				expected = written(values, i, v)
 				old = ListMut.at_or_crash(values, i)
 				contract = { calls: write_calls(info), released: (kind.weight)(old), discarded: 0, out_block: result.capacity() > 0, lingering: 0 }
-				ListMut.require(ListMut.footprint(info, contract, stats), "set", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "set", stats)
 				ListMut.check_content(result, expected, kind, "set")
 				ListMut.footprint_mutants!(info, contract, stats)
 				Star.mark!("set ok")
@@ -109,7 +110,7 @@ step! = |{ shape, op }, values, carried, kind| {
 				if value.is_ok() {
 					crash "set accepted an index past the end"
 				}
-				ListMut.require(ListMut.footprint(info, ListMut.rejected(values, kind, (kind.weight)(v)), stats), "set out of bounds", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, ListMut.rejected(values, kind, (kind.weight)(v)), stats), "set out of bounds", stats)
 				Star.mark!("set out of bounds")
 				{ values, list: ListMut.build(values, kind, 0) }
 			}
@@ -124,7 +125,7 @@ step! = |{ shape, op }, values, carried, kind| {
 				old = ListMut.at_or_crash(values, i)
 				# The displaced element moves to `prev`: nothing is released.
 				contract = { calls: write_calls(info), released: 0, discarded: 0, out_block: result.capacity() > 0, lingering: 0 }
-				ListMut.require(ListMut.footprint(info, contract, stats), "replace", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "replace", stats)
 				ListMut.check_content(result, expected, kind, "replace")
 				if !item_ok(prev, old, kind) {
 					crash "replace returned the wrong previous element"
@@ -141,7 +142,7 @@ step! = |{ shape, op }, values, carried, kind| {
 				if value.is_ok() {
 					crash "replace accepted an index past the end"
 				}
-				ListMut.require(ListMut.footprint(info, ListMut.rejected(values, kind, (kind.weight)(v)), stats), "replace out of bounds", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, ListMut.rejected(values, kind, (kind.weight)(v)), stats), "replace out of bounds", stats)
 				Star.mark!("replace out of bounds")
 				{ values, list: ListMut.build(values, kind, 0) }
 			}
@@ -154,14 +155,18 @@ step! = |{ shape, op }, values, carried, kind| {
 			# nothing inside it.
 			witness = (kind.make)(if (i < n) ListMut.at_or_crash(values, i) else v)
 			transform = |item| if (i < n and item == witness) fresh else crash "update applied its function to the wrong element"
-			{ value, stats } = Star.measure!("update", || list.update(i, transform))
+			{ value, stats: measured } = Star.measure!("update", || list.update(i, transform))
+			# Boxy creates and consumes the capturing transform inside
+			# the measurement, in addition to the measurement closure.
+			callback = OraclePolicy.when_boxy(1.U64, 0)
+			stats = { ..measured, allocs: measured.allocs - callback, deallocs: measured.deallocs - callback }
 			ListMut.check_content([witness], [if (i < n) ListMut.at_or_crash(values, i) else v], kind, "update witness")
 			if i < n {
 				result = value ?? crash "update rejected an index inside the list"
 				expected = written(values, i, v)
 				old = ListMut.at_or_crash(values, i)
 				contract = { calls: write_calls(info), released: (kind.weight)(old), discarded: 0, out_block: result.capacity() > 0, lingering: 0 }
-				ListMut.require(ListMut.footprint(info, contract, stats), "update", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "update", stats)
 				ListMut.check_content(result, expected, kind, "update")
 				Star.mark!("update ok")
 				{ values: expected, list: result }
@@ -169,7 +174,7 @@ step! = |{ shape, op }, values, carried, kind| {
 				if value.is_ok() {
 					crash "update accepted an index past the end"
 				}
-				ListMut.require(ListMut.footprint(info, ListMut.rejected(values, kind, (kind.weight)(v)), stats), "update out of bounds", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, ListMut.rejected(values, kind, (kind.weight)(v)), stats), "update out of bounds", stats)
 				Star.mark!("update out of bounds")
 				{ values, list: ListMut.build(values, kind, 0) }
 			}
@@ -182,7 +187,7 @@ step! = |{ shape, op }, values, carried, kind| {
 				result = value ?? crash "swap rejected indices inside the list"
 				expected = swapped(values, i, j)
 				contract = { calls: write_calls(info), released: 0, discarded: 0, out_block: result.capacity() > 0, lingering: 0 }
-				ListMut.require(ListMut.footprint(info, contract, stats), "swap", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "swap", stats)
 				ListMut.check_content(result, expected, kind, "swap")
 				Star.mark!(if (i == j) "swap same index" else "swap ok")
 				if ListMut.differ(kind, ListMut.at_or_crash(values, i), ListMut.at_or_crash(values, j)) {
@@ -197,7 +202,7 @@ step! = |{ shape, op }, values, carried, kind| {
 				if value.is_ok() {
 					crash "swap accepted an index past the end"
 				}
-				ListMut.require(ListMut.footprint(info, ListMut.rejected(values, kind, 0), stats), "swap out of bounds", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, ListMut.rejected(values, kind, 0), stats), "swap out of bounds", stats)
 				Star.mark!("swap out of bounds")
 				{ values, list: ListMut.build(values, kind, 0) }
 			}
@@ -222,7 +227,7 @@ step! = |{ shape, op }, values, carried, kind| {
 				between = swapped(values, i, j)
 				expected = written(between, k, v)
 				contract = { calls: write_calls(info), released: (kind.weight)(ListMut.at_or_crash(between, k)), discarded: 0, out_block: result.capacity() > 0, lingering: 0 }
-				ListMut.require(ListMut.footprint(info, contract, stats), "swap then set", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "swap then set", stats)
 				ListMut.check_content(result, expected, kind, "swap then set")
 				Star.mark!(if (i == j) "swap same index then set" else "swap then set")
 				{ values: expected, list: result }
@@ -232,14 +237,14 @@ step! = |{ shape, op }, values, carried, kind| {
 				}
 				swap_calls = if (i < n and j < n) write_calls(info) else 0
 				temp_freed = if (info.storage == Aliased) stats.allocs else 0
-				ListMut.require(ListMut.footprint(info, { ..ListMut.rejected(values, kind, (kind.weight)(v) + temp_freed), calls: swap_calls }, stats), "swap then set out of bounds", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, { ..ListMut.rejected(values, kind, (kind.weight)(v) + temp_freed), calls: swap_calls }, stats), "swap then set out of bounds", stats)
 				{ values, list: ListMut.build(values, kind, 0) }
 			}
 		}
 		Get(pos) => {
 			i = ListMut.resolve(pos, n)
 			{ value, stats } = Star.measure!("get", || list.get(i))
-			ListMut.require(ListMut.footprint(info, ListMut.read(info), stats), "get", stats)
+			ListMut.require(ListMut.footprint_for_policy(info, ListMut.read(info), stats), "get", stats)
 			match value {
 				Ok(item) => {
 					if i >= n or !item_ok(item, ListMut.at_or_crash(values, i), kind) {
@@ -260,7 +265,7 @@ step! = |{ shape, op }, values, carried, kind| {
 		Subscript(pos) => {
 			i = ListMut.resolve(pos, n)
 			{ value, stats } = Star.measure!("subscript", || list.subscript(i))
-			ListMut.require(ListMut.footprint(info, ListMut.read(info), stats), "subscript", stats)
+			ListMut.require(ListMut.footprint_for_policy(info, ListMut.read(info), stats), "subscript", stats)
 			match value {
 				Ok(item) => {
 					if i >= n or !item_ok(item, ListMut.at_or_crash(values, i), kind) {
@@ -279,7 +284,7 @@ step! = |{ shape, op }, values, carried, kind| {
 		GetWrap(pos) => {
 			i = ListMut.resolve(pos, n)
 			{ value, stats } = Star.measure!("get_wrap", || list.get_wrap(i))
-			ListMut.require(ListMut.footprint(info, ListMut.read(info), stats), "get_wrap", stats)
+			ListMut.require(ListMut.footprint_for_policy(info, ListMut.read(info), stats), "get_wrap", stats)
 			match value {
 				Ok(item) => {
 					if n == 0 or !item_ok(item, ListMut.at_or_crash(values, i % n), kind) {
@@ -306,7 +311,7 @@ step! = |{ shape, op }, values, carried, kind| {
 		}
 		First => {
 			{ value, stats } = Star.measure!("first", || list.first())
-			ListMut.require(ListMut.footprint(info, ListMut.read(info), stats), "first", stats)
+			ListMut.require(ListMut.footprint_for_policy(info, ListMut.read(info), stats), "first", stats)
 			match value {
 				Ok(item) => {
 					if n == 0 or !item_ok(item, ListMut.at_or_crash(values, 0), kind) {
@@ -325,7 +330,7 @@ step! = |{ shape, op }, values, carried, kind| {
 		}
 		Last => {
 			{ value, stats } = Star.measure!("last", || list.last())
-			ListMut.require(ListMut.footprint(info, ListMut.read(info), stats), "last", stats)
+			ListMut.require(ListMut.footprint_for_policy(info, ListMut.read(info), stats), "last", stats)
 			match value {
 				Ok(item) => {
 					if n == 0 or !item_ok(item, ListMut.at_or_crash(values, n - 1), kind) {
@@ -352,7 +357,7 @@ step! = |{ shape, op }, values, carried, kind| {
 
 test! : Case => Fuzz.Outcome
 test! = |case| {
-	if case.values.len() > 24 or case.steps.len() > 24 {
+	if case.values.len() > 24 or case.steps.len() > 24 or case.steps.any(|s| !ListMut.valid_shape(s.shape)) {
 		return Fuzz.reject
 	}
 	Star.expect_no_leaks!(|| ListMut.run!(case.values, case.steps, step!, ListMut.plain_kind))
