@@ -679,9 +679,12 @@ places: std.ArrayList(Place) = .empty,
 inventory: std.ArrayList(LocalId) = .empty,
 view_states: std.ArrayList(ViewState) = .empty,
 view_work: std.ArrayList(LocalId) = .empty,
-/// Locals the emitter accesses outside the statements that LIR says access
-/// them (`isAccessedOutsideStatements`).
-outside_accesses: std.AutoHashMapUnmanaged(u32, void) = .empty,
+/// Locals taking part in deferred string-match captures, which the emitter
+/// materializes outside the statements that LIR says access them.
+deferred: std.AutoHashMapUnmanaged(u32, void) = .empty,
+/// The metadata of the procedure's dynamic locals, which the emitter reads
+/// at every access of those locals.
+dyn_metadata: lir.DynMetadata = .empty,
 /// Whole-value copies between locals, as (source, target).
 copies: std.ArrayList([2]LocalId) = .empty,
 /// The statement of each entry of `copies`.
@@ -768,7 +771,8 @@ pub fn deinit(self: *Self) void {
     self.inventory.deinit(self.allocator);
     self.view_states.deinit(self.allocator);
     self.view_work.deinit(self.allocator);
-    self.outside_accesses.deinit(self.allocator);
+    self.deferred.deinit(self.allocator);
+    self.dyn_metadata.deinit(self.allocator);
     self.copies.deinit(self.allocator);
     self.part_candidates.deinit(self.allocator);
     self.carry_candidates.deinit(self.allocator);
@@ -825,10 +829,10 @@ pub fn storageOffset(self: *const Self, local: LocalId) u32 {
 /// statements LIR says access it, so it neither shares nor lends storage and
 /// keeps its slot for the whole activation: it takes part in a deferred
 /// string-match capture, which the emitter materializes lazily, or it is
-/// metadata of a dynamic local (`LirStore.forEachDynMetadata`), which every
-/// access of that local reads.
+/// metadata of a dynamic local (`lir.DynMetadata`), which every access of
+/// that local reads.
 pub fn isAccessedOutsideStatements(self: *const Self, local: LocalId) bool {
-    return self.outside_accesses.contains(@backingInt(local));
+    return self.deferred.contains(@backingInt(local)) or self.dyn_metadata.contains(local);
 }
 
 /// How `local`'s definition writes the bytes of its `storageRoot`, for
@@ -886,7 +890,8 @@ pub fn clear(self: *Self) void {
     self.inventory.clearRetainingCapacity();
     for (self.str_literal_defs.items) |def| self.str_literal_slots.items[@backingInt(def.local)] = 0;
     self.str_literal_defs.clearRetainingCapacity();
-    self.outside_accesses.clearRetainingCapacity();
+    self.deferred.clearRetainingCapacity();
+    self.dyn_metadata.clearRetainingCapacity();
     self.copies.clearRetainingCapacity();
     self.copy_stmts.clearRetainingCapacity();
     self.copy_nodes.clearRetainingCapacity();
@@ -1057,23 +1062,24 @@ pub fn plan(
         try lir.BodyClone.appendSuccessors(store, &self.work, id, self.allocator);
     }
     // A copy of a deferred capture defers too (the emitter's `copyLocal`).
-    var changed = self.outside_accesses.count() != 0;
+    var changed = self.deferred.count() != 0;
     while (changed) {
         changed = false;
         for (self.copies.items) |copy| {
-            if (self.outside_accesses.contains(@backingInt(copy[0])) and !(try self.outside_accesses.getOrPut(self.allocator, @backingInt(copy[1]))).found_existing) changed = true;
+            if (self.deferred.contains(@backingInt(copy[0])) and !(try self.deferred.getOrPut(self.allocator, @backingInt(copy[1]))).found_existing) changed = true;
         }
     }
-
-    // After the copies: a copy of a dynamic local's metadata is a local of
-    // its own, which only its statements access.
-    for (self.inventory.items) |local| try store.forEachDynMetadata(local, self, noteDynMetadata);
 
     var param_count: usize = 0;
     for ([_]@TypeOf(frame){ param_locals, frame }, 0..) |locals, list| {
         for (0..locals.len) |i| {
             const local = GuardedList.at(locals, i);
-            if (self.addressed.items[@backingInt(local)] or !ops.isCandidate(local)) continue;
+            if (!ops.isCandidate(local)) {
+                // A dynamic local's layout has no scalar carrier.
+                try self.dyn_metadata.note(self.allocator, store, local);
+                continue;
+            }
+            if (self.addressed.items[@backingInt(local)]) continue;
             if (self.reps.items[@backingInt(local)] != .memory) continue;
             self.reps.items[@backingInt(local)] = .dominating;
             try self.ssa_locals.append(self.allocator, local);
@@ -1085,10 +1091,6 @@ pub fn plan(
     } else false;
     if (self.ssa_locals.items.len == 0 and !has_memory_candidates and self.str_literal_defs.items.len == 0) return;
     try self.classify(store, params, param_count, root, ops);
-}
-
-fn noteDynMetadata(self: *Self, local: LocalId) Allocator.Error!void {
-    try self.outside_accesses.put(self.allocator, @backingInt(local), {});
 }
 
 fn noteCopy(self: *Self, stmt: CFStmtId, source: LocalId, target: LocalId) Allocator.Error!void {
@@ -1184,11 +1186,11 @@ fn notePartCandidate(self: *Self, stmt: CFStmtId, target: LocalId, part: LocalId
 }
 
 fn noteDeferredCaptures(self: *Self, store: *const LirStore, source: LocalId, steps: lir.LIR.StrMatchStepSpan) Allocator.Error!void {
-    try self.outside_accesses.put(self.allocator, @backingInt(source), {});
+    try self.deferred.put(self.allocator, @backingInt(source), {});
     const captures = store.getStrMatchSteps(steps);
     for (0..captures.len) |i| switch (GuardedList.at(captures, i).capture) {
         .discard => {},
-        .view => |view| try self.outside_accesses.put(self.allocator, @backingInt(view), {}),
+        .view => |view| try self.deferred.put(self.allocator, @backingInt(view), {}),
     };
 }
 

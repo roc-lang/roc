@@ -410,10 +410,9 @@ backing_aliases: collections.DenseMap(ProcLocalId, void),
 /// storage: those views' runtime accesses are outside the static local plan.
 pinned_backing: collections.DenseMap(ProcLocalId, void),
 backing_frame_bytes: u32 = 0,
-/// The locals the proc reads through its dynamic locals
-/// (`LirStore.forEachDynMetadata`), which the plan leaves out
+/// The metadata of the proc's dynamic locals, which the plan leaves out
 /// (`planProcLocals`).
-dyn_metadata: collections.DenseMap(ProcLocalId, void),
+dyn_metadata: lir.DynMetadata = .empty,
 /// The fragment whose body is being emitted, or null in the root function.
 active_fragment: ?u32 = null,
 /// The control-flow depth the active fragment was entered at. A branch to a
@@ -545,7 +544,6 @@ pub fn init(
         .backing_offsets = collections.DenseMap(ProcLocalId, u32).init(allocator),
         .backing_aliases = collections.DenseMap(ProcLocalId, void).init(allocator),
         .pinned_backing = collections.DenseMap(ProcLocalId, void).init(allocator),
-        .dyn_metadata = collections.DenseMap(ProcLocalId, void).init(allocator),
     };
 }
 
@@ -675,7 +673,7 @@ pub fn deinit(self: *Self) void {
     self.backing_offsets.deinit();
     self.backing_aliases.deinit();
     self.pinned_backing.deinit();
-    self.dyn_metadata.deinit();
+    self.dyn_metadata.deinit(self.allocator);
 }
 
 fn beginFunction(self: *Self, local_idx: LocalFunctionIndex) Allocator.Error!void {
@@ -3685,10 +3683,6 @@ const WasmPlanExtra = struct {
     }
 };
 
-fn noteDynMetadata(metadata: *collections.DenseMap(ProcLocalId, void), local: ProcLocalId) Allocator.Error!void {
-    try metadata.put(local, {});
-}
-
 /// Plan the proc's locals with the shared LIR stack planner, so that LIR
 /// locals whose lifetimes never overlap share one wasm local (or one frame
 /// slot in split mode). A procedure that reads every field of a wide record
@@ -3699,9 +3693,7 @@ fn noteDynMetadata(metadata: *collections.DenseMap(ProcLocalId, void), local: Pr
 fn planProcLocals(self: *Self, frame_locals: ProcLocalSpan, root: CFStmtId) Allocator.Error!void {
     self.dyn_metadata.clearRetainingCapacity();
     const locals = self.store.getLocalSpan(frame_locals);
-    for (0..locals.len) |i| {
-        try self.store.forEachDynMetadata(GuardedList.at(locals, i), &self.dyn_metadata, noteDynMetadata);
-    }
+    for (0..locals.len) |i| try self.dyn_metadata.note(self.allocator, self.store, GuardedList.at(locals, i));
     const indexes = &self.stack_plan_indexes;
     var plan = indexes.takePlan();
     defer indexes.keepPlan(&plan);

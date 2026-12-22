@@ -19111,26 +19111,23 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// `frame_alloc`, on entry, or by the statement defining a view) and
         /// read by every later statement that writes, copies, or releases its
         /// bytes; those statements also read its metadata
-        /// (`LirStore.forEachDynMetadata`), which no local operand inventory
-        /// lists.
+        /// (`lir.DynMetadata`), which no local operand inventory lists.
         fn pinDynamicLocalSlots(self: *Self, plan: *StackPlan) Allocator.Error!void {
-            const Pin = struct {
-                owner: *Self,
-                plan: *StackPlan,
-
-                fn note(ctx: @This(), pinned: LocalId) Allocator.Error!void {
-                    if (ctx.plan.localIndex(pinned)) |index| ctx.plan.values.items[index].mutable = true;
-                    try ctx.owner.ensureStableLocationForLocal(pinned);
-                }
-            };
-            const pin = Pin{ .owner = self, .plan = plan };
+            var metadata: lir.DynMetadata = .empty;
+            defer metadata.deinit(self.allocator);
             const locals = self.store.getLocalSpan(self.current_proc_frame_locals);
             for (0..locals.len) |i| {
                 const local = GuardedList.at(locals, i);
                 if (self.localDyn(local) == null) continue;
-                try pin.note(local);
-                try self.store.forEachDynMetadata(local, pin, Pin.note);
+                try self.pinSlot(plan, local);
+                try metadata.note(self.allocator, self.store, local);
             }
+            for (metadata.locals.keys()) |local| try self.pinSlot(plan, local);
+        }
+
+        fn pinSlot(self: *Self, plan: *StackPlan, local: LocalId) Allocator.Error!void {
+            if (plan.localIndex(local)) |index| plan.values.items[index].mutable = true;
+            try self.ensureStableLocationForLocal(local);
         }
 
         /// Reserve the procedure's dynamic frame region below the fixed frame
