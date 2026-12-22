@@ -3553,8 +3553,8 @@ Builtin :: [].{
 			# the next inner iterator yields `Skip`, so every step does constant
 			# work even when many inner iterators in a row are empty.
 			make = |outer, current|
-				iter_from_step(
-					match outer.len_if_known {
+				Iter.{
+					len_if_known: match outer.len_if_known {
 						Ok(outer_len) =>
 							if outer_len == 0 {
 								match current {
@@ -3566,22 +3566,24 @@ Builtin :: [].{
 							}
 						Err(Unknown) => Err(Unknown)
 					},
-					||
-						match current {
-							Ok(inner) =>
-								match Iter.next(inner) {
-									One({ item, rest }) => One({ item, rest: make(outer, Ok(rest)) })
-									Skip({ rest }) => Skip({ rest: make(outer, Ok(rest)) })
-									Done => Skip({ rest: make(outer, Err(NoInner)) })
-								}
-							Err(NoInner) =>
-								match Iter.next(outer) {
-									Done => Done
-									Skip({ rest }) => Skip({ rest: make(rest, Err(NoInner)) })
-									One({ item, rest }) => Skip({ rest: make(rest, Ok(transform(item))) })
-								}
-						},
-				)
+					step: {
+						||
+							match current {
+								Ok(inner) =>
+									match Iter.next(inner) {
+										One({ item, rest }) => One({ item, rest: make(outer, Ok(rest)) })
+										Skip({ rest }) => Skip({ rest: make(outer, Ok(rest)) })
+										Done => Skip({ rest: make(outer, Err(NoInner)) })
+									}
+								Err(NoInner) =>
+									match Iter.next(outer) {
+										Done => Done
+										Skip({ rest }) => Skip({ rest: make(rest, Err(NoInner)) })
+										One({ item, rest }) => Skip({ rest: make(rest, Ok(transform(item))) })
+									}
+							}
+					},
+				}
 
 			make(iterator, Err(NoInner))
 		}
