@@ -4,6 +4,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import IterModel
+import OraclePolicy
 
 ## Differential checker for lazy `Iter` pipelines. A generated case picks a
 ## source (an owned or shared list, a custom producer with an exact or unknown
@@ -124,7 +125,7 @@ work = |case| source_codes(case).len() + IterModel.layers(case).fold(1, |n, laye
 over_budget : Case, Star.Stats -> Bool
 over_budget = |case, stats| {
 	w = work(case)
-	stats.allocs + stats.reallocs > 20 * w + 64 or stats.requested_bytes > 2048 * w + 4096
+	OraclePolicy.lss_violated(stats.allocs + stats.reallocs > 20 * w + 64 or stats.requested_bytes > 2048 * w + 4096)
 }
 
 expect_budget! : Str, Case, Star.Stats => {}

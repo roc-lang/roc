@@ -7277,6 +7277,20 @@ fn runExprStatementKernel(
                     if (self.peek() == .LowerIdent or self.peek() == .NamedUnderscore) {
                         rest_name = self.pos;
                         self.advance();
+                    } else {
+                        const tok = self.peek();
+                        if (tok != .Comma and tok != .CloseSquare and tok != .EndOfFile) {
+                            self.advance();
+                        }
+                        const diag_region: AST.TokenizedRegion = .{ .start = rest_start, .end = self.pos };
+                        try self.pushDiagnostic(.pattern_unexpected_token, diag_region);
+                        const malformed_pattern = try self.store.addMalformed(AST.Pattern.Idx, .pattern_unexpected_token, diag_region);
+                        try self.store.addScratch(AST.Pattern, malformed_pattern);
+                        if (self.peek() == .Comma) {
+                            self.advance();
+                            continue :expr_kernel .pattern_list_next;
+                        }
+                        continue :expr_kernel .pattern_list_finish;
                     }
                 } else if (self.peek() == .LowerIdent or self.peek() == .NamedUnderscore) {
                     rest_name = self.pos;

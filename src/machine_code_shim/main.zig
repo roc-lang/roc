@@ -8,7 +8,7 @@
 const std = @import("std");
 const invariant = @import("base").invariant;
 const builtin = @import("builtin");
-const stack_probe = @import("stack_probe.zig");
+const stack_probe = @import("shim_stack_probe");
 const backend = @import("backend");
 const instruction_cache = backend.dev.instruction_cache;
 const builtins = @import("builtins");
@@ -105,10 +105,10 @@ const RuntimeState = struct {
 /// Effects").
 const IsolatedRun = struct {
     slot: *isolated.Slot,
-    event_capacity: u32,
+    layout: isolated.Layout,
 
     fn record(self: IsolatedRun, kind: isolated.EventKind, bytes: [*]const u8, len: usize) void {
-        self.slot.record(self.event_capacity, kind, bytes[0..len]);
+        self.slot.record(self.layout.event_capacity, kind, bytes[0..len]);
     }
 };
 
@@ -215,7 +215,7 @@ fn openIsolatedRuntimeState(
     if (assignment.slot >= control.slot_count) return error.InvalidDevRunImage;
     const run: IsolatedRun = .{
         .slot = isolated.slotAt(control, assignment.slot),
-        .event_capacity = control.event_capacity,
+        .layout = control.layout(),
     };
 
     // The recorders are bound while the image loads, so they must be in
@@ -273,6 +273,13 @@ fn isolatedDbg(bytes: [*]const u8, len: usize) callconv(.c) void {
 
 fn isolatedExpectFailed(bytes: [*]const u8, len: usize) callconv(.c) void {
     isolated_recorder.?.record(.expect_failed, bytes, len);
+}
+
+/// An `expect` statement ran. The compiler command reports each site by how
+/// often its condition held, exactly as it does for an in-process test.
+fn isolatedExpectObserved(site: u32, passed: u8) callconv(.c) void {
+    const run = isolated_recorder.?;
+    run.slot.observeExpect(run.layout, site, passed != 0);
 }
 
 /// Where a crash in the isolated entrypoint resumes: inside
@@ -841,6 +848,7 @@ fn resolveRuntimeSymbol(name: []const u8) ?usize {
         if (std.mem.eql(u8, name, shim_symbols.roc_dbg)) return @intFromPtr(&isolatedDbg);
         if (std.mem.eql(u8, name, shim_symbols.roc_expect_failed)) return @intFromPtr(&isolatedExpectFailed);
         if (std.mem.eql(u8, name, shim_symbols.roc_crashed)) return @intFromPtr(&isolatedCrashed);
+        if (std.mem.eql(u8, name, builtins.in_process_host.roc_expect_observed)) return @intFromPtr(&isolatedExpectObserved);
     }
     if (std.mem.eql(u8, name, shim_symbols.roc_expect_failed)) return @intFromPtr(&shim_host_abi.recordExpectFailed);
     inline for (shim_symbols.runtime_set) |runtime_name| {

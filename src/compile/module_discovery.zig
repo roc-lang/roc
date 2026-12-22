@@ -8,6 +8,7 @@ const parse = @import("parse");
 
 const Allocator = std.mem.Allocator;
 const AST = parse.AST;
+const Region = @import("base").Region;
 
 /// A parser-produced local source target awaiting importer-relative
 /// normalization.
@@ -15,6 +16,8 @@ pub const LocalImport = struct {
     import_name: []const u8,
     base: AST.DeclIndex.Import.LocalBase,
     parent_count: u16,
+    /// Source span of the import, for reports about it.
+    region: Region,
 };
 
 /// A package's public module name and package-root-relative source target.
@@ -279,12 +282,12 @@ pub fn extractImportsFromDeclIndex(
     // Modules listed in a `package [...]` header are auto-imported.
     for (parse_ast.decl_index.package_header_modules.items) |package_module| {
         if (parse_ast.decl_index.hasExplicitUnqualifiedImport(package_module.module_name)) continue;
-        try appendModuleName(gpa, &result, parse_ast.env.getIdent(package_module.module_name), .importer, 0, false);
+        try appendModuleName(gpa, &result, parse_ast.env.getIdent(package_module.module_name), .importer, 0, tokenRegion(parse_ast, package_module.region), false);
     }
 
     for (parse_ast.decl_index.imports.items) |import| {
         if (import.origin != .local) continue;
-        try appendModuleName(gpa, &result, parse_ast.env.getIdent(import.module_name), import.base, import.parent_count, true);
+        try appendModuleName(gpa, &result, parse_ast.env.getIdent(import.module_name), import.base, import.parent_count, tokenRegion(parse_ast, import.region), true);
     }
 
     const file = parse_ast.store.getFile();
@@ -298,7 +301,7 @@ pub fn extractImportsFromDeclIndex(
                 // edge. The name in the hosted section can be an alias, not
                 // the name of a second sibling file.
                 if (parse_ast.decl_index.scopeDeclsNamed(file.scope, .import_alias, module_ident).count() != 0) continue;
-                try appendModuleName(gpa, &result, parse_ast.env.getIdent(module_ident), .importer, 0, false);
+                try appendModuleName(gpa, &result, parse_ast.env.getIdent(module_ident), .importer, 0, parse_ast.tokens.resolve(module_token), false);
             }
         },
         .app, .module, .package, .hosted, .type_module, .default_app, .malformed => {},
@@ -313,6 +316,7 @@ fn appendModuleName(
     module_name: []const u8,
     base: AST.DeclIndex.Import.LocalBase,
     parent_count: u16,
+    region: Region,
     allow_builtin_source_import: bool,
 ) Allocator.Error!void {
     if (!allow_builtin_source_import and std.mem.eql(u8, module_name, "Builtin")) return;
@@ -327,7 +331,12 @@ fn appendModuleName(
         .import_name = try gpa.dupe(u8, module_name),
         .base = base,
         .parent_count = parent_count,
+        .region = region,
     });
+}
+
+fn tokenRegion(parse_ast: *const AST, region: AST.DeclIndex.TokenRegion) Region {
+    return parse_ast.tokenizedRegionToRegion(.{ .start = region.start, .end = region.end });
 }
 
 /// Extract qualified/external imports from parser-recorded import inventory.
@@ -673,13 +682,13 @@ test "local import normalization is package-root relative and rejects escape" {
         parsed: LocalImport,
         expected: ?[]const u8,
     }{
-        .{ .parsed = .{ .import_name = "Hello", .base = .importer, .parent_count = 0 }, .expected = "Pages/Admin/Hello" },
-        .{ .parsed = .{ .import_name = "./Hello", .base = .importer, .parent_count = 0 }, .expected = "Pages/Admin/Hello" },
-        .{ .parsed = .{ .import_name = "../../Tools/Foo", .base = .parent, .parent_count = 2 }, .expected = "Tools/Foo" },
-        .{ .parsed = .{ .import_name = "/Tools/Foo", .base = .package_root, .parent_count = 0 }, .expected = "Tools/Foo" },
-        .{ .parsed = .{ .import_name = "/lowerDir/Tools/Foo", .base = .package_root, .parent_count = 0 }, .expected = "lowerDir/Tools/Foo" },
-        .{ .parsed = .{ .import_name = "../../../Escape", .base = .parent, .parent_count = 3 }, .expected = null },
-        .{ .parsed = .{ .import_name = "../../../../Escape", .base = .parent, .parent_count = 4 }, .expected = null },
+        .{ .parsed = .{ .import_name = "Hello", .base = .importer, .parent_count = 0, .region = .zero() }, .expected = "Pages/Admin/Hello" },
+        .{ .parsed = .{ .import_name = "./Hello", .base = .importer, .parent_count = 0, .region = .zero() }, .expected = "Pages/Admin/Hello" },
+        .{ .parsed = .{ .import_name = "../../Tools/Foo", .base = .parent, .parent_count = 2, .region = .zero() }, .expected = "Tools/Foo" },
+        .{ .parsed = .{ .import_name = "/Tools/Foo", .base = .package_root, .parent_count = 0, .region = .zero() }, .expected = "Tools/Foo" },
+        .{ .parsed = .{ .import_name = "/lowerDir/Tools/Foo", .base = .package_root, .parent_count = 0, .region = .zero() }, .expected = "lowerDir/Tools/Foo" },
+        .{ .parsed = .{ .import_name = "../../../Escape", .base = .parent, .parent_count = 3, .region = .zero() }, .expected = null },
+        .{ .parsed = .{ .import_name = "../../../../Escape", .base = .parent, .parent_count = 4, .region = .zero() }, .expected = null },
     };
     for (cases) |case| {
         const actual = try resolveLocalImportLogicalPath(gpa, importer, case.parsed);
