@@ -179,9 +179,9 @@ const Candidate = union(enum) { match: usize, miss: usize };
 /// comparing the needle at each. Ordinary text has few false starts, so this
 /// usually settles the search without a `Plan`. Comparing at every candidate
 /// would make periodic input quadratic, so probing stops at the first
-/// candidate whose comparison would take the bytes compared past the bytes
+/// candidate that misses after the bytes compared have outgrown the bytes
 /// scanned plus one needle length. That keeps the work linear, and the
-/// Two-Way search continues from that candidate.
+/// Two-Way search continues after that candidate.
 fn firstCandidate(source: []const u8, start: usize, needle: []const u8) ?Candidate {
     if (needle.len > source.len - start) return null;
     const starts = source[0 .. source.len - needle.len + 1];
