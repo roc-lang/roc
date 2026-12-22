@@ -166,6 +166,33 @@ test "a public module whose file is missing is reported at the package header an
     }
 }
 
+test "a platform's hosted entries for a missing module add nothing to the report of its import" {
+    var workspace = try Workspace.init();
+    defer workspace.deinit();
+    try workspace.write("main.roc",
+        \\platform ""
+        \\    requires { main! : {} => {} }
+        \\    exposes [Echo, Gone, Implicit]
+        \\    packages {}
+        \\    provides { "roc_main": main_for_host! }
+        \\    hosted { "roc_echo": Echo.line!, "roc_gone": Gone.go!, "roc_implicit": Implicit.go!, "roc_wrong": Echo.wrong! }
+        \\import Echo
+        \\import Gone
+        \\
+        \\main_for_host! : {} => {}
+        \\main_for_host! = |_| main!({})
+    );
+    try workspace.write("Echo.roc", "Echo := [].{\n    line! : Str => {}\n}\n");
+
+    const text = try workspace.reports("main.roc", .uncached);
+    defer std.testing.allocator.free(text);
+    try expectContains(text, "module not found", 2);
+    try expectContains(text, "The module Gone was not found", 1);
+    try expectContains(text, "The module Implicit was not found", 1);
+    try expectContains(text, "invalid hosted section", 1);
+    try expectContains(text, "Echo.wrong", 1);
+}
+
 test "creating and deleting an imported file is seen by cached builds, which report what uncached ones do" {
     const gpa = std.testing.allocator;
     var workspace = try Workspace.init();

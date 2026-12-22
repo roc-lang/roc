@@ -1099,7 +1099,10 @@ const Resolver = struct {
     fn failMissingModule(self: *Resolver, entry: DeferredImportRef, reporting: FailureReporting) std.mem.Allocator.Error!void {
         switch (entry.kind) {
             .hosted_entry => {
-                self.env.hosted_entries.items()[entry.node_idx].target_status = .missing_module;
+                self.env.hosted_entries.items()[entry.node_idx].target_status = switch (reporting) {
+                    .reported => .missing_module,
+                    .reported_at_import => .source_not_found,
+                };
             },
             // The import statement owns the diagnostic for a name that denotes
             // no module, so its exposed items do not restate it.

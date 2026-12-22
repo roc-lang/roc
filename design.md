@@ -5869,7 +5869,9 @@ A missing source file is reported once per importing module, at the import that
 names it, with the path that was looked for. That report covers every use of the
 import: `ImportResolution` settles each one as checked-error data whose
 diagnostic is only its node's recovery reason
-(`ResolvedImport.Resolution.source_not_found`), so uses add no reports. No module
+(`ResolvedImport.Resolution.source_not_found`), and a platform header's `hosted`
+entry records `HostedEntry.TargetStatus.source_not_found`, so uses add no
+reports. No module
 is registered for the missing file; its path is recorded in the owning package's
 `PackageState.missing_import_sources`, which keeps it among the build's watch
 inputs. Which imports are missing is an input of checking that neither the

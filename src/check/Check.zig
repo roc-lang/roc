@@ -23071,7 +23071,7 @@ fn checkPlatformHostedSection(self: *Self) std.mem.Allocator.Error!void {
                     } });
                 }
             }
-        } else {
+        } else if (entry.target_status != .source_not_found) {
             const display_name = try hostedEntryDisplayName(self.gpa, self.cir, entry);
             defer self.gpa.free(display_name);
             const name_idx = try self.problems.putExtraString(display_name);

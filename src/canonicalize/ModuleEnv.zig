@@ -1465,6 +1465,9 @@ pub const HostedEntry = struct {
         resolved,
         missing_module,
         missing_value,
+        /// The target's module has no source file, which the import that names
+        /// the module reports.
+        source_not_found,
     };
 
     /// The type module name (e.g., "Stdout"); null for unqualified functions
