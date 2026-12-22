@@ -29959,7 +29959,11 @@ fn declareWhereAliasConstraints(
         self.where_alias_substitutions.deinit(self.gpa);
         self.where_alias_substitutions = subs;
     }
-    const receiver_rigid = self.resolvedRigid(resolved.receiver) orelse return;
+    // A poisoned declaration states no constraints this signature could mean.
+    const receiver_rigid = self.resolvedRigid(resolved.receiver) orelse {
+        try self.markErroneous(owner_var);
+        return;
+    };
     try subs.put(self.gpa, receiver_rigid.name, owner_var);
     for (resolved.params, arg_vars) |param_var, arg_var| {
         if (self.resolvedRigid(param_var)) |param_rigid| {
@@ -31216,7 +31220,9 @@ fn stepRigidAnnoGen(self: *Self, frame: *AnnoGenFrame, rigid: std.meta.fieldInfo
                 return annoGenChild(method.anno, whereMethodCtx(ctx), .pos);
             },
             else => {
-                try self.reportNonFunctionWhereRequirement(scratch_constraint, method);
+                if (try self.rejectNonFunctionWhereRequirement(scratch_constraint, method)) {
+                    try self.markErroneous(anno_var);
+                }
                 self.scratch_static_dispatch_constraints.items.items[scratch_index].state = .completed;
                 state.method_stage = 0;
                 state.completing += 1;
@@ -31230,16 +31236,19 @@ fn stepRigidAnnoGen(self: *Self, frame: *AnnoGenFrame, rigid: std.meta.fieldInfo
 /// a function, directly or through aliases. A hole (`_`) becomes a function
 /// through the body's uses, a type variable never is one, and an erroneous
 /// type was already reported. Other type variables in the signature may not
-/// be resolved yet, so a variable is judged by how it was written.
-fn reportNonFunctionWhereRequirement(
+/// be resolved yet, so a variable is judged by how it was written. Returns
+/// whether the requirement was rejected here. No body can use it as a method,
+/// so its receiver is then erroneous, and with it the annotation or where
+/// alias that states it.
+fn rejectNonFunctionWhereRequirement(
     self: *Self,
     scratch_constraint: ScratchStaticDispatchConstraint,
     method: std.meta.fieldInfo(CIR.WhereClause, .w_method).type,
-) std.mem.Allocator.Error!void {
+) std.mem.Allocator.Error!bool {
     var anno_idx = method.anno;
     const written_variable = while (true) switch (self.cir.store.typeAnnoKind(anno_idx)) {
         .parens => anno_idx = self.cir.store.typeAnnoView(anno_idx).parens.get(.anno),
-        .underscore => return,
+        .underscore => return false,
         .rigid_var, .rigid_var_lookup => break true,
         .apply, .lookup, .tag_union, .tag, .tuple, .record, .@"fn", .malformed => break false,
     };
@@ -31250,7 +31259,7 @@ fn reportNonFunctionWhereRequirement(
         }
         switch (content) {
             .structure => |flat_type| switch (flat_type) {
-                .fn_pure, .fn_effectful, .fn_unbound => return,
+                .fn_pure, .fn_effectful, .fn_unbound => return false,
                 .record,
                 .tuple,
                 .nominal_type,
@@ -31259,7 +31268,7 @@ fn reportNonFunctionWhereRequirement(
                 .empty_tag_union,
                 => {},
             },
-            .err => return,
+            .err => return false,
             .flex, .rigid, .field_presence => {},
             .alias => unreachable, // the loop above follows alias backings until the content is not an alias
         }
@@ -31268,6 +31277,7 @@ fn reportNonFunctionWhereRequirement(
         .method_name = method.method_name,
         .region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(scratch_constraint.where_clause)),
     } });
+    return true;
 }
 
 /// A where-method signature is a SCHEME the constrained body instantiates
