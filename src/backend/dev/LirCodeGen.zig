@@ -18806,8 +18806,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn generateDynCaptureLoad(self: *Self, assign: anytype) Allocator.Error!void {
             const args = self.store.getLocalSpan(assign.args);
             try self.spillAllVectorLocals();
-            switch (assign.op) {
-                .erased_capture_take => {
+            const load = assign.op.captureLoad() orelse
+                base.invariant("LIR/codegen invariant violated: low-level {s} has a dynamic result and no element descriptor", .{@tagName(assign.op)});
+            switch (load) {
+                .take => {
                     const dst = try self.dynTarget(assign.target);
                     var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
                     defer builder.deinit();
@@ -18818,13 +18820,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try builder.addImmArg(@intFromBool(self.hotReloadEnabled()));
                     try self.callBoxyRuntime(&builder, "roc_desc_capture_take");
                 },
-                .erased_capture_load_borrowed => {
+                .borrow => {
                     const address = try self.allocTempGeneral();
                     defer self.codegen.freeGeneral(address);
                     try self.emitLoad(widths.word_width, address, frame_ptr, try self.localSlot(GuardedList.at(args, 0)));
                     try self.bindComponentAddressIn(assign.target, address);
                 },
-                else => base.invariant("LIR/codegen invariant violated: low-level {s} has a dynamic result and no element descriptor", .{@tagName(assign.op)}),
             }
         }
 

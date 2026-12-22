@@ -9714,8 +9714,10 @@ fn emitDescCopy(self: *Self, desc: ProcLocalId, dst: DynTarget, src: ProcLocalId
 /// capture's bytes.
 fn generateDynCaptureLoad(self: *Self, assign: anytype) Allocator.Error!void {
     const args = self.store.getLocalSpan(assign.args);
-    switch (assign.op) {
-        .erased_capture_take => {
+    const load = assign.op.captureLoad() orelse
+        wasmInvariantFmt("WASM/codegen invariant violated: low-level {s} has a dynamic result and no element descriptor", .{@tagName(assign.op)});
+    switch (load) {
+        .take => {
             const target = try self.dynTarget(assign.target);
             try self.emitProcLocal(self.localDyn(assign.target).?.desc);
             try self.emitTargetAddress(target);
@@ -9724,11 +9726,10 @@ fn generateDynCaptureLoad(self: *Self, assign: anytype) Allocator.Error!void {
             try self.emitI32Const(0);
             try self.emitBoxyRuntimeCall(.capture_take);
         },
-        .erased_capture_load_borrowed => {
+        .borrow => {
             try self.emitProcLocal(GuardedList.at(args, 0));
             try self.bindComponentAddress(assign.target);
         },
-        else => wasmInvariantFmt("WASM/codegen invariant violated: low-level {s} has a dynamic result and no element descriptor", .{@tagName(assign.op)}),
     }
 }
 

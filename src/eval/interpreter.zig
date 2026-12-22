@@ -8243,12 +8243,13 @@ pub const Interpreter = struct {
     fn execDynCaptureLoad(self: *LirInterpreter, frame: *Frame, stmt_id: CFStmtId, assign: anytype) Error!void {
         const args = self.store.getLocalSpan(assign.args);
         const record = readAddress(try self.getLocalChecked(frame, GuardedList.at(args, 0)));
-        switch (assign.op) {
-            .erased_capture_take => if (!self.takeUniqueCapture(try self.getLocalChecked(frame, GuardedList.at(args, 1)), .taken_desc)) {
+        const load = assign.op.captureLoad() orelse
+            return self.invariantFailedError("LIR/interpreter invariant violated: low-level {s} has a dynamic result and no element descriptor", .{@tagName(assign.op)});
+        switch (load) {
+            .take => if (!self.takeUniqueCapture(try self.getLocalChecked(frame, GuardedList.at(args, 1)), .taken_desc)) {
                 boxy.walk.captureIncref(record, 1, &self.roc_ops);
             },
-            .erased_capture_load_borrowed => {},
-            else => return self.invariantFailedError("LIR/interpreter invariant violated: low-level {s} has a dynamic result and no element descriptor", .{@tagName(assign.op)}),
+            .borrow => {},
         }
         try self.setComponentTarget(frame, stmt_id, assign.target, record);
     }

@@ -23076,11 +23076,12 @@ test "ARC views a dynamic capture record and the values it only reads in place" 
         const taken = try d.value(field_desc, .frame);
         const result = try d.value(field_desc, .result);
         const len = try d.f.local(.u64);
-        d.f.store.getLocalPtr(record).product = try d.f.store.addStmtRow(LIR.ProductShape, .{
+        const product = try d.f.store.addStmtRow(LIR.ProductShape, .{
             .layouts = try d.f.store.addU32Span(&.{ @backingInt(layout_mod.Idx.opaque_ptr), @backingInt(d.dynamic), @backingInt(d.dynamic) }),
             .slots = try d.f.store.addU32Span(&.{ 0, 0, 1, 2 }),
             .descriptors = try d.f.span(&.{ word_desc, field_desc, field_desc }),
         });
+        d.f.store.getLocalPtr(record).product = product;
 
         var body = try d.f.ret(if (consume) result else len);
         if (consume) {

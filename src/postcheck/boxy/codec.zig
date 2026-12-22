@@ -2295,14 +2295,15 @@ const Gen = struct {
     /// dynamic one, of the family's descriptors, then the captured values.
     fn beginDynamicErased(self: *Gen, worker: lower.Worker) Allocator.Error!Erased {
         const b = self.b;
-        b.entry_hole = try b.newHole();
+        const entry = try b.newHole();
+        b.entry_hole = entry;
         const capture_ptr = try b.closedLocal(.opaque_ptr);
         // The reuse argument owns this worker's own dynamic capture record,
         // so it exists before the record is read.
         _ = try b.beginReuseArg(.dynamic);
         const dynamic = try b.beginDynamicCaptures(worker, capture_ptr, b.program.inputCount(b.worker_id) != 0);
         const start: Builder.ErasedStart = .{
-            .entry = b.entry_hole,
+            .entry = entry,
             .body_start = undefined,
             .capture_ptr = capture_ptr,
             .captures = &.{},
