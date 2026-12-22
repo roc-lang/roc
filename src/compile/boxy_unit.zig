@@ -190,6 +190,7 @@ pub const Built = struct {
             gpa.free(record.rc_ret_conditions);
             gpa.free(record.rc_outcomes);
             gpa.free(record.table_needs);
+            gpa.free(record.slot_fills);
         }
         gpa.free(self.exports);
         for (self.hosted_symbols) |symbol| gpa.free(symbol);
@@ -383,6 +384,7 @@ fn recordInterfaces(interfaces: *ExportInterfaces, entry: object_cache.Entry) Al
         .nonescaping_fn_params = record.nonescaping_fn_params,
         .capture_reuse_fn_params = record.capture_reuse_fn_params,
         .table_needs = record.table_needs,
+        .slot_fills = record.slot_fills,
         .template = record.template,
         .visible = record.visible,
         .procedure = record.procedure,
@@ -427,6 +429,7 @@ fn exportRecord(interfaces: *ExportInterfaces, identity: lir.LIR.ProcIdentity) o
         .nonescaping_fn_params = interface.nonescaping_fn_params,
         .capture_reuse_fn_params = interface.capture_reuse_fn_params,
         .table_needs = interface.table_needs,
+        .slot_fills = interface.slot_fills,
         .template = interface.template,
         .visible = interface.visible,
         .procedure = interface.procedure,
@@ -1054,6 +1057,7 @@ fn dupeRecords(gpa: Allocator, records: []const object_cache.ExportRecord) Alloc
         gpa.free(copy.rc_ret_conditions);
         gpa.free(copy.rc_outcomes);
         gpa.free(copy.table_needs);
+        gpa.free(copy.slot_fills);
     };
     for (records, copies) |record, *copy| {
         copy.rc_ret_conditions = try gpa.dupe(u32, record.rc_ret_conditions);
@@ -1061,6 +1065,8 @@ fn dupeRecords(gpa: Allocator, records: []const object_cache.ExportRecord) Alloc
         copy.rc_outcomes = try gpa.dupe(u32, record.rc_outcomes);
         errdefer gpa.free(copy.rc_outcomes);
         copy.table_needs = try gpa.dupe(u8, record.table_needs);
+        errdefer gpa.free(copy.table_needs);
+        copy.slot_fills = try gpa.dupe(u32, record.slot_fills);
         duped += 1;
     }
     return copies;
