@@ -4741,11 +4741,14 @@ pub const Store = struct {
     /// has one identity for as long as it is frozen.
     ///
     /// A merged class also carries what either side recorded about itself
-    /// (`mergedFlags`), such as a default having chosen it. A frozen class
-    /// stands for every use, so it takes no such mark: when the merge would
-    /// give it one, the two classes stay apart, and the marked class takes the
-    /// frozen type into its own descriptor. Relating a frozen class to an error
-    /// leaves the two apart too: the error side is already poisoned.
+    /// (`mergedFlags`), such as a default having chosen it, and so does each
+    /// class inside it. A frozen class stands for every use, so it takes no
+    /// such mark: when the merge would give one to it, or the other side
+    /// holds a part that itself stayed out of the frozen type, the two classes
+    /// stay apart, as equal types. The other class then takes the marks, and,
+    /// unless it has parts of its own, the frozen type. Relating a frozen
+    /// class to an error leaves the two apart too: the error side is already
+    /// poisoned.
     fn unionWithFrozen(
         self: *Self,
         comptime family: WriteFamily,
@@ -4766,22 +4769,97 @@ pub const Store = struct {
         }
         var kept_flags = merged;
         kept_flags.frozen = true;
-        if (b_frozen and b_word.flags() == kept_flags) {
-            try self.linkStorageRoots(family, a, b, b.desc_idx, b.meta.checked_var);
-            return self.freeDesc(family, a.desc_idx, a.storage_var);
-        }
-        if (a_frozen and a_word.flags() == kept_flags) {
-            try self.linkStorageRoots(family, a, b, a.desc_idx, a.meta.checked_var);
-            return self.freeDesc(family, b.desc_idx, b.storage_var);
+        const other = if (b_frozen) a else b;
+        const other_word = if (b_frozen) a_word else b_word;
+        if ((a_frozen and b_frozen) or self.partsJoinedFrozen(other)) {
+            if (b_frozen and b_word.flags() == kept_flags) {
+                try self.linkStorageRoots(family, a, b, b.desc_idx, b.meta.checked_var);
+                return self.freeDesc(family, a.desc_idx, a.storage_var);
+            }
+            if (a_frozen and a_word.flags() == kept_flags) {
+                try self.linkStorageRoots(family, a, b, a.desc_idx, a.meta.checked_var);
+                return self.freeDesc(family, b.desc_idx, b.storage_var);
+            }
         }
         if (a_frozen and b_frozen) return;
-        const marked = if (b_frozen) a else b;
-        const marked_word = if (b_frozen) a_word else b_word;
-        var row = self.descs.getRow(if (b_frozen) b.desc_idx else a.desc_idx);
+        const own_parts = other_word.kind == frozen_word.kind or
+            (kindIsFunction(other_word.kind) and kindIsFunction(frozen_word.kind));
+        if (own_parts and kindIsFunction(frozen_word.kind)) {
+            // The two agree on the function's effect, which the frozen type
+            // has decided.
+            const func = self.resolveVar(other.storage_var).desc.content.unwrapFunc() orelse unreachable; // `other`'s kind is a function's
+            const decided: Func = .{ .args = func.args, .ret = func.ret };
+            return self.setDesc(family, other.desc_idx, .{
+                .content = .{ .structure = switch (frozen_word.kind) {
+                    .fn_pure => .{ .fn_pure = decided },
+                    .fn_effectful => .{ .fn_effectful = decided },
+                    else => .{ .fn_unbound = func },
+                } },
+                .rank = Rank.min(other_word.rank, frozen_word.rank),
+                .flags = merged,
+            });
+        }
+        const frozen_idx = if (b_frozen) b.desc_idx else a.desc_idx;
+        var row = self.descs.getRow(if (own_parts) other.desc_idx else frozen_idx);
         row.word.setFlags(merged);
         row.word.setUnlistedTagsTail(mergedUnlistedTagsTail(row.word.kind, a_word, b_word));
-        row.word.rank = Rank.min(marked_word.rank, frozen_word.rank);
-        try self.setDescRow(family, marked.desc_idx, row);
+        row.word.rank = Rank.min(other_word.rank, frozen_word.rank);
+        try self.setDescRow(family, other.desc_idx, row);
+    }
+
+    /// Whether every part of the unfrozen class `root` that a merge has
+    /// already related now lies in a frozen class. The unifier merges a type's
+    /// parts before the type, so a part outside one either stayed out to keep
+    /// a mark or is yet to be related; a part yet to be related that is a
+    /// variable, a field kind or an empty row, with nothing recorded about it,
+    /// has nothing to keep.
+    fn partsJoinedFrozen(self: *const Self, root: StorageRoot) bool {
+        switch (self.resolveVar(root.storage_var).desc.content) {
+            .flex, .rigid, .field_presence, .err => return true,
+            // Equal arguments make equal backings.
+            .alias => |alias| return self.allPartsJoinedFrozen(self.sliceAliasAllArgs(alias)),
+            .structure => |flat| switch (flat) {
+                .empty_record, .empty_tag_union => return true,
+                .tuple => |tuple| return self.allPartsJoinedFrozen(self.sliceVars(tuple.elems)),
+                .nominal_type => |nominal| return self.allPartsJoinedFrozen(self.sliceNominalArgs(nominal)),
+                .fn_pure, .fn_effectful, .fn_unbound => |func| return self.partJoinedFrozen(func.ret) and
+                    self.allPartsJoinedFrozen(self.sliceVars(func.args)),
+                .record => |record| {
+                    for (self.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
+                        if (!self.partJoinedFrozen(presence.typeVar())) return false;
+                    }
+                    return self.partJoinedFrozen(record.ext);
+                },
+                .tag_union => |tag_union| {
+                    for (self.getTagsSlice(tag_union.tags).items(.args)) |args| {
+                        if (!self.allPartsJoinedFrozen(self.sliceVars(args))) return false;
+                    }
+                    return self.partJoinedFrozen(tag_union.ext);
+                },
+            },
+        }
+    }
+
+    fn allPartsJoinedFrozen(self: *const Self, parts: []const Var) bool {
+        for (parts) |part| if (!self.partJoinedFrozen(part)) return false;
+        return true;
+    }
+
+    fn partJoinedFrozen(self: *const Self, part: Var) bool {
+        const word = self.resolveVarWord(part).word;
+        if (word.flags().frozen) return true;
+        return switch (word.kind) {
+            .flex => true,
+            .field_presence, .empty_record, .empty_tag_union => word.flags() == types.DescriptorFlags{},
+            .rigid, .err, .alias, .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .tag_union => false,
+        };
+    }
+
+    fn kindIsFunction(kind: types.ContentKind) bool {
+        return switch (kind) {
+            .fn_pure, .fn_effectful, .fn_unbound => true,
+            .flex, .rigid, .field_presence, .err, .alias, .record, .tuple, .nominal_type, .empty_record, .tag_union, .empty_tag_union => false,
+        };
     }
 
     /// Poison a failed unification at its two queried occurrences.
