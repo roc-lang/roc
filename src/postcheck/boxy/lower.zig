@@ -5859,6 +5859,13 @@ fn seedLocalMethod(program: *Program, view: *const types.ModuleView, method: Exp
         }
         // A procedure only direct calls reach has no function value.
         if (site.direct_calls_only) continue;
+        // Its own scheme is the only generalized local it stands in, so the
+        // template's scope is its whole scope (`Body.localProcWorker`).
+        switch (site.lexical_scope) {
+            .root => {},
+            .generalized => |scope| if (try program.localScope(view.index, procedure) != scope)
+                invariant("a local type's method is declared in a generalized local"),
+        }
         const lambda_expr = if (bodies.exprDataKind(procedure) == .closure) bodies.exprDataOf(procedure, .closure).lambda else procedure;
         const outer = try program.templateRefScope(owner);
         var builder = try Body.Builder.init(program, outer);
