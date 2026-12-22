@@ -349,11 +349,13 @@ erased-callable payload—as text in their output languages, so the compiler
 cannot import those restatements. `zig build run-check-glue-abi` is the
 enforcement. It generates Zig glue and compiles `test/glue/zig_abi_lock.zig`
 against both the generated file and the canonical `builtins` definitions for
-x86-64 and AArch64 on Linux, macOS, and Windows, plus wasm32. It also generates
-the vector-heavy `layout-probe` C and Rust bindings: C is compiled over that
-same seven-target matrix, while Rust is compiled for the configured native
-target and wasm32 (rustc requires an installed core library for every
-additional cross target).
+x86-64 and AArch64 on Linux, macOS, and Windows, plus 32-bit Arm Linux and
+wasm32. It also generates the vector-heavy `layout-probe` C and Rust bindings:
+C is compiled over that same eight-target matrix, while Rust is compiled for
+the configured native target and wasm32 (rustc requires an installed core
+library for every additional cross target). On Linux, Rust is also compiled for
+32-bit Arm, from the `fx` platform's bindings, because RustGlue refuses vectors
+there.
 Template drift from `src/builtins/host_abi.zig`, `str.RocStr`,
 `list.RocList`, `dec.RocDec`, or `erased_callable` fails that step at compile
 time. Generated C and Rust files carry matching `offsetof`/`offset_of!` static
