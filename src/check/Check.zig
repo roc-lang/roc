@@ -9671,6 +9671,7 @@ fn appendTypeMismatch(
         .method_conflict = method_conflict,
         .local_type_escape = unifier.localTypeEscapeCause(&unify_env, expected, actual),
         .record_tail_refusal = self.unify_scratch.record_tail_refusal,
+        .row_kind_refusal = try unifier.snapshotRowKindRefusal(&unify_env),
         .tag_tail_closing = self.failedTagTailClosing(),
     } });
     try self.decideStrConversion(
@@ -31395,7 +31396,7 @@ fn stepApplyAnnoGen(self: *Self, frame: *AnnoGenFrame, a: CIR.TypeAnno.Apply, in
             return annoGenChild(anno_args[arg_index], arg_ctx, arg_polarity);
         }
 
-        if (!try self.requireRecordRowArguments(state.positions, anno_arg_vars, env, anno_region)) {
+        if (!try self.requireRowArguments(state.positions, a.name, anno_arg_vars)) {
             try self.markErroneous(anno_var);
             return anno_gen_done;
         }
@@ -31816,7 +31817,10 @@ fn stepTagUnionAnnoGen(self: *Self, frame: *AnnoGenFrame, tag_union: std.meta.fi
         };
     };
 
-    try self.types.requireTagRow(ext_var);
+    if (!try self.requireAnnotatedRowExtKind(ext_var, .tag_union)) {
+        try self.markErroneous(anno_var);
+        return anno_gen_done;
+    }
     // Set the anno's type
     try self.unifyWith(
         anno_var,
@@ -31931,7 +31935,10 @@ fn stepRecordAnnoGen(self: *Self, frame: *AnnoGenFrame, rec: std.meta.fieldInfo(
         ModuleEnv.varFrom(ext_anno_idx)
     else
         try self.freshFromContent(.{ .structure = .empty_record }, env, anno_region);
-    try self.types.requireRecordRow(ext_var);
+    if (!try self.requireAnnotatedRowExtKind(ext_var, .record)) {
+        try self.markErroneous(anno_var);
+        return anno_gen_done;
+    }
 
     // Create the type for the anno in the store
     try self.unifyWith(
@@ -31994,52 +32001,106 @@ fn whereAliasLocalDecl(self: *Self, alias_anno_idx: CIR.TypeAnno.Idx) ?CIR.State
 }
 
 /// Require every argument an application passes for a formal its declaration
-/// writes after a record's `..` to be a record row (design.md "Record Row
-/// Variables"), returning whether they all are. The formal's positions answer
-/// for the whole declaration however its generation is ordered, so a recursive
-/// reference and an alias naming a nominal type not yet generated are held to
-/// the same rule.
-fn requireRecordRowArguments(
+/// writes after a row's `..` to be a row of that kind (design.md "Record Row
+/// Variables"), returning whether they all are. An argument that is not is
+/// reported at the argument. The formal's positions answer for the whole
+/// declaration however its generation is ordered, so a recursive reference and
+/// an alias naming a nominal type not yet generated are held to the same rule.
+/// A formal written after both kinds of `..` is reported at its declaration,
+/// so its arguments are not checked again.
+fn requireRowArguments(
     self: *Self,
     positions: ApplicationPositions,
+    type_name: Ident.Idx,
     anno_arg_vars: []const Var,
-    env: *Env,
-    region: Region,
 ) Allocator.Error!bool {
     var all_rows = true;
     for (anno_arg_vars, 0..) |arg_var, index| {
         const formal = positions.at(index) orelse continue;
-        if (!formal.record_row) continue;
-        var current = arg_var;
-        var guard = types_mod.debug.IterationGuard.init("requireRecordRowArguments");
-        while (true) {
-            guard.tick();
-            switch (self.types.resolveVar(current).desc.content) {
-                .alias => |alias| {
-                    current = self.types.getAliasBackingVar(alias);
-                    continue;
-                },
-                .flex, .rigid => try self.types.requireRecordRow(current),
-                .structure => |flat_type| switch (flat_type) {
-                    .record, .empty_record => {},
-                    .tuple,
-                    .nominal_type,
-                    .fn_pure,
-                    .fn_effectful,
-                    .fn_unbound,
-                    .tag_union,
-                    .empty_tag_union,
-                    => {
-                        try self.reportInvalidAliasRow(.record, arg_var, env, region);
-                        all_rows = false;
-                    },
-                },
-                .field_presence, .err => {},
-            }
-            break;
-        }
+        if (formal.record_row == formal.tag_row) continue;
+        const kind: problem.RowKind = if (formal.record_row) .record else .tag_union;
+        if (try self.requireRowArgument(arg_var, kind)) continue;
+        _ = try self.problems.appendProblem(.{ .row_kind_type_argument = .{
+            .region = self.getRegionAt(arg_var),
+            .type_name = type_name,
+            .argument = try self.snapshotVarForError(arg_var),
+            .kind = kind,
+        } });
+        all_rows = false;
     }
     return all_rows;
+}
+
+/// Require `arg_var`, read through aliases, to be a row of `kind`, returning
+/// whether it is one. A variable is one unless it is already the other kind
+/// of row, and it becomes one of this kind.
+fn requireRowArgument(self: *Self, arg_var: Var, kind: problem.RowKind) Allocator.Error!bool {
+    var current = arg_var;
+    var guard = types_mod.debug.IterationGuard.init("requireRowArgument");
+    while (true) {
+        guard.tick();
+        const resolved = self.types.resolveVarWord(current);
+        switch (resolved.word.kind) {
+            .alias => current = self.types.aliasBackingVarAt(resolved.desc_idx),
+            .flex, .rigid => switch (kind) {
+                .record => {
+                    if (resolved.word.requiresTagRow()) return false;
+                    try self.types.requireRecordRow(current);
+                    return true;
+                },
+                .tag_union => {
+                    if (resolved.word.requiresRecordRow()) return false;
+                    try self.types.requireTagRow(current);
+                    return true;
+                },
+            },
+            .record, .empty_record => return kind == .record,
+            .tag_union, .empty_tag_union => return kind == .tag_union,
+            .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => return false,
+            .field_presence, .err => return true,
+        }
+    }
+}
+
+/// Require the variable an annotation writes after a row's `..` to be a row
+/// of that row's kind (design.md "Record Row Variables"). A variable another
+/// row of the same annotation or declaration already ends as the other kind
+/// is reported where this row writes it, and false is returned: the row is
+/// then erroneous.
+fn requireAnnotatedRowExtKind(self: *Self, ext_var: Var, kind: problem.RowKind) Allocator.Error!bool {
+    var current = ext_var;
+    var guard = types_mod.debug.IterationGuard.init("requireAnnotatedRowExtKind");
+    while (true) {
+        guard.tick();
+        const resolved = self.types.resolveVarWord(current);
+        switch (resolved.word.kind) {
+            .alias => {
+                current = self.types.aliasBackingVarAt(resolved.desc_idx);
+                continue;
+            },
+            .flex, .rigid => {
+                const conflicts = switch (kind) {
+                    .record => resolved.word.requiresTagRow(),
+                    .tag_union => resolved.word.requiresRecordRow(),
+                };
+                if (conflicts) {
+                    _ = try self.problems.appendProblem(.{ .row_kind_conflict = .{
+                        .region = self.getRegionAt(ext_var),
+                        .variable = try self.snapshotVarForError(ext_var),
+                        .kind = kind,
+                    } });
+                    return false;
+                }
+            },
+            .field_presence, .err, .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .tag_union, .empty_tag_union => {},
+        }
+        break;
+    }
+    switch (kind) {
+        .record => try self.types.requireRecordRow(ext_var),
+        .tag_union => try self.types.requireTagRow(ext_var),
+    }
+    return true;
 }
 
 fn validateAliasRows(self: *Self, var_: Var, env: *Env, region: Region) Allocator.Error!bool {
@@ -40945,8 +41006,11 @@ fn relateBranchPatternToScrutinee(
     if (result.isAccepted()) return;
     state.pattern_relation_rejected = true;
     // The report renders the pattern's type, which states each literal's
-    // requirements once the literal has them.
+    // requirements once the literal has them. Settling them relates other
+    // types, so the row kind that refused this relation is kept across it.
+    const row_kind_refusal = self.unify_scratch.row_kind_refusal;
     try self.settlePendingPatternLiterals(env);
+    self.unify_scratch.row_kind_refusal = row_kind_refusal;
     _ = try self.appendTypeMismatch(state.ptrn_target_var, pattern_var, self.mismatchContext(ctx, pattern_var));
 }
 

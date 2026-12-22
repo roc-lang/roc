@@ -157,6 +157,8 @@ pub const Problem = union(enum) {
     generalization_nesting_too_deep: GeneralizationNestingTooDeep,
     derived_parser_error_row: DerivedParserErrorRow,
     derived_codec_open_record: DerivedCodecOpenRecord,
+    row_kind_type_argument: RowKindTypeArgument,
+    row_kind_conflict: RowKindConflict,
 
     pub const Idx = enum(u32) { _ };
     pub const Tag = std.meta.Tag(@This());
@@ -884,12 +886,47 @@ pub const TypeMismatch = struct {
     /// clears this once every binding group is checked, before any report is
     /// built.
     pending_str_methods: ?PendingStrMethods = null,
+    /// Set when the relation failed because a row variable's kind refused
+    /// the type related to it (design.md "Record Row Variables").
+    row_kind_refusal: ?RowKindRefusal = null,
     /// Set when the relation failed because a tag row a `match` closed by
     /// inference refused a tag (design.md "Uncommitted Tag Tails"): the
     /// report shows that match as the reason the row has only its tags.
     tag_tail_closing: ?TagTailClosing = null,
     /// Set when the actual value is a lambda whose body is effectful.
     effectful_body: ?EffectfulBody = null,
+};
+
+/// The two kinds of row a variable written after `..` can be (design.md
+/// "Record Row Variables").
+pub const RowKind = enum { record, tag_union };
+
+/// A row variable whose kind refused the type a relation gave it.
+pub const RowKindRefusal = struct {
+    /// The variable, as the report names it.
+    variable: SnapshotContentIdx,
+    kind: RowKind,
+};
+
+/// A nominal type's argument for a formal its backing uses as a row's
+/// extension is not a row of that kind, such as `T(U8)` for
+/// `T(b) := { x : U8, ..b }`.
+pub const RowKindTypeArgument = struct {
+    /// The argument as written.
+    region: base.Region,
+    type_name: Ident.Idx,
+    argument: SnapshotContentIdx,
+    kind: RowKind,
+};
+
+/// A variable an annotation or type declaration writes after one kind of
+/// row's `..` is already the extension of the other kind.
+pub const RowKindConflict = struct {
+    /// The variable, where it is written after this row's `..`.
+    region: base.Region,
+    variable: SnapshotContentIdx,
+    /// The kind of the row whose `..` is at `region`.
+    kind: RowKind,
 };
 
 /// A `match` that closed an inferred tag row to the tags its branches name.

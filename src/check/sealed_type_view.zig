@@ -442,10 +442,14 @@ pub const SealedTypeView = struct {
     }
 
     /// The row default of the variable `var_` whose content is `content`,
-    /// from the row-tail positions publication reached it through.
+    /// from the row-tail positions publication reached it through. A
+    /// variable required to be a record row is one wherever it is reached,
+    /// such as a nominal type's argument for a formal its backing extends a
+    /// record with.
     fn rowDefault(self: SealedTypeView, var_: Var, content: types.Content) ?RowDefault {
         const var_facts = self.facts(var_);
-        const candidate: ?RowDefault = if (var_facts.record_tail) .empty_record else if (var_facts.tag_tail) .empty_tag_union else null;
+        const record_row = var_facts.record_tail or self.env.types.resolveVarWord(var_).word.requiresRecordRow();
+        const candidate: ?RowDefault = if (record_row) .empty_record else if (var_facts.tag_tail) .empty_tag_union else null;
         return checked_artifact.checkedRowDefaultForContent(self.env, content, candidate);
     }
 };
@@ -889,7 +893,11 @@ const ReachWalker = struct {
             .empty_record => var_facts.record_tail = true,
             .empty_tag_union => var_facts.tag_tail = true,
         }
-        if (std.debug.runtime_safety and var_facts.record_tail and var_facts.tag_tail and
+        // A variable required to be a record row has the empty record as its
+        // default wherever it is reached (`SealedTypeView.rowDefault`), so it
+        // is a record tail here too.
+        const record_row = var_facts.record_tail or resolved.word.requiresRecordRow();
+        if (std.debug.runtime_safety and record_row and var_facts.tag_tail and
             checked_artifact.checkedRowDefaultForContent(self.env, self.env.types.resolveVar(var_).desc.content, .empty_record) != null)
         {
             invariant("checked row variable {d} received incompatible defaults", .{@backingInt(resolved.var_)});
