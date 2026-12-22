@@ -42800,9 +42800,12 @@ fn postponeExhaustiveness(self: *Self, site: PostponedExhaustiveness.Site, env: 
 /// at its rank or deeper before it generalizes, after its pending method
 /// choices are made; a site whose rows a still-pending choice decides at an
 /// enclosing rank stays for that rank's boundary. The module's final pass
-/// judges every site that remains.
-fn judgePostponedExhaustiveness(self: *Self, judgment: ExhaustivenessJudgment, env: *Env) Allocator.Error!void {
+/// judges every site that remains. Returns whether it judged any site: a
+/// judgment closes the rows its patterns cover, which hands the relations
+/// those rows held to the values they are about.
+fn judgePostponedExhaustiveness(self: *Self, judgment: ExhaustivenessJudgment, env: *Env) Allocator.Error!bool {
     std.debug.assert(judgment == .boundary or judgment == .module_end);
+    var judged_any = false;
     var index: usize = 0;
     while (index < self.postponed_exhaustiveness.items.len) {
         const postponed = self.postponed_exhaustiveness.items[index];
@@ -42810,6 +42813,7 @@ fn judgePostponedExhaustiveness(self: *Self, judgment: ExhaustivenessJudgment, e
             index += 1;
             continue;
         }
+        judged_any = true;
         const enclosing_lambdas = self.postponed_exhaustiveness_lambdas.items[postponed.lambdas.start..][0..postponed.lambdas.len];
         const verdict = switch (postponed.site) {
             .match => |match_expr| try self.judgeMatchExhaustiveness(match_expr, enclosing_lambdas, env, judgment),
@@ -42823,6 +42827,7 @@ fn judgePostponedExhaustiveness(self: *Self, judgment: ExhaustivenessJudgment, e
         }
     }
     if (judgment == .module_end) std.debug.assert(self.postponed_exhaustiveness.items.len == 0);
+    return judged_any;
 }
 
 /// The display name of the non-exhaustive nominal type whose unlisted tags
@@ -47569,13 +47574,12 @@ fn pendingAccessJudgmentCounts(self: *const Self) PendingAccessJudgmentCounts {
 }
 
 /// The judgments every value generalization boundary runs before it
-/// generalizes: field kinds, then the tuple accesses whose results it owns,
-/// then the exhaustiveness of the matches and destructures that waited for
-/// its method choices.
+/// generalizes: field kinds, then the tuple accesses whose results it owns.
+/// The matches and destructures that waited for its method choices were
+/// judged earlier, by its literal defaulting (`judgePostponedExhaustivenessAtBoundary`).
 fn judgePendingAccessesAtBoundary(self: *Self, env: *Env) std.mem.Allocator.Error!void {
     try self.judgeFieldKindsAtBoundary(env);
     try self.judgeTupleAccessesAtBoundary(env);
-    try self.judgePostponedExhaustiveness(.boundary, env);
 }
 
 fn judgeRecordUpdates(self: *Self, env: *Env) std.mem.Allocator.Error!void {
@@ -49225,7 +49229,7 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
     // matches and destructures that waited for one are judged against the
     // settled types, and the rows they close are closed before any method on
     // a plain tag union is decided below.
-    try self.judgePostponedExhaustiveness(.module_end, env);
+    _ = try self.judgePostponedExhaustiveness(.module_end, env);
 
     // Every definition has reached its boundary, so the methods called on the
     // plain records and tag unions still waiting are decided now, against
@@ -52444,6 +52448,7 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
         // them and attribute what they instantiate to its own definition.
         try self.checkInstantiatedStaticDispatchConstraints(env, false, .ordinary);
         try self.quiesceConstraints(env, false);
+        try self.judgePostponedExhaustivenessAtBoundary(env);
         try self.quiesceSchemeRequirementsAtBoundary(roots, env, &boundary_codecs);
         return;
     }
@@ -52470,7 +52475,23 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
         .rank = rank,
         .pool_len = pool_vars.len,
     } });
+    try self.judgePostponedExhaustivenessAtBoundary(env);
     try self.quiesceSchemeRequirementsAtBoundary(roots, env, &boundary_codecs);
+}
+
+/// Judge the matches and destructures that waited for this boundary's method
+/// choices (design.md "Exhaustiveness Waits For Pending Method Choices"), once
+/// literal defaulting has made the last of those choices. A judgment closes
+/// the rows its patterns cover, which hands each relation a closed row held
+/// to the value it is about (`entry == entry` on a row a choice decided).
+/// That is this boundary's own work, so it comes before the epilogue that
+/// decides what that work queued: a requirement it leaves on a variable this
+/// boundary quantifies then generalizes with the scheme, rather than being
+/// decided after it, against a scheme that no longer owns that variable.
+fn judgePostponedExhaustivenessAtBoundary(self: *Self, env: *Env) std.mem.Allocator.Error!void {
+    if (!try self.judgePostponedExhaustiveness(.boundary, env)) return;
+    try self.checkStaticDispatchConstraints(env, false);
+    try self.checkAllConstraints(env);
 }
 
 /// The boundary defaulting pass's shared epilogue: drive the grounded
