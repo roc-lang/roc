@@ -2545,9 +2545,7 @@ pub const Program = struct {
     /// compiler fails on any other read.
     pub fn assertConstReadable(self: *const Program, owner: *const types.ModuleView, const_ref: checked.ConstRef) void {
         if (!std.debug.runtime_safety or self.ownsModule(owner.index)) return;
-        for (owner.view.exported_const_templates.templates) |exported| {
-            if (exported.const_ref.template == const_ref.template) return;
-        }
+        if (owner.view.exported_const_templates.lookupByConstRef(const_ref) != null) return;
         invariant("a lowering read a constant of another module that the module does not expose");
     }
 

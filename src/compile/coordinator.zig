@@ -7771,6 +7771,25 @@ pub const Coordinator = struct {
         };
     }
 
+    /// Show `region` of `source` in `report`, as the module's own
+    /// diagnostics show their spans.
+    fn addSourceRegionToReport(
+        report: *Report,
+        source: *const base.CommonEnv,
+        region: base.Region,
+        filename: []const u8,
+    ) Allocator.Error!void {
+        const region_info = source.getRegionInfo(region) catch
+            coordinatorInvariant("an import's region lies outside its module's source", .{});
+        try report.document.addSourceRegion(
+            region_info,
+            .error_highlight,
+            filename,
+            source.source,
+            source.line_starts.items(),
+        );
+    }
+
     /// Normalize one parser-recorded local import into the discovered-import
     /// entry the coordinator registers, reporting an import that traverses
     /// above the package source root.
@@ -7786,6 +7805,7 @@ pub const Coordinator = struct {
         worker_alloc: Allocator,
         scratch: Allocator,
         task: ParseTask,
+        source: *const base.CommonEnv,
         local_import: module_discovery.LocalImport,
         discovered: *std.ArrayList(DiscoveredLocalImport),
         reports: *std.ArrayList(Report),
@@ -7804,6 +7824,12 @@ pub const Coordinator = struct {
                 .source,
             );
             try appendReportOwned(worker_alloc, reports, report);
+            try addSourceRegionToReport(
+                &reports.items[reports.items.len - 1],
+                source,
+                local_import.region,
+                task.path,
+            );
             try discovered.append(worker_alloc, .{
                 .import_name = owned_import_name,
                 .target = .rejected,
@@ -7977,19 +8003,19 @@ pub const Coordinator = struct {
             check.module_reports.deinit(worker_alloc, &stage.reports);
         }
 
-        if (record.diagnostics.len != 0) {
-            // A diagnostic's report reads the source and its line starts, from
-            // the common store the environment body begins with. Only that
-            // store is viewed here.
-            const serialized: *const ModuleEnv.Serialized = @ptrCast(@alignCast(bodies.env_body.ptr));
-            if (base.checks_cache_contents) collections.validateSerializedRelocations(base.CommonEnv.Serialized, &serialized.common, bodies.env_body.len) catch
+        // A diagnostic's or an import's report reads the source and its line
+        // starts, from the common store the environment body begins with.
+        // Only that store is viewed here.
+        const serialized: *const ModuleEnv.Serialized = @ptrCast(@alignCast(bodies.env_body.ptr));
+        if (base.checks_cache_contents and (record.diagnostics.len != 0 or record.local_imports.len != 0))
+            collections.validateSerializedRelocations(base.CommonEnv.Serialized, &serialized.common, bodies.env_body.len) catch
                 coordinatorInvariant("a canonicalized cache entry's common store fails validation", .{});
-            const common = serialized.common.deserializeInto(@intFromPtr(bodies.env_body.ptr), source);
-            for (0..record.diagnostics.len) |i| {
-                const resolved = record.diagnostic(i);
-                const rep = try AST.resolvedDiagnosticToReport(resolved, &common, worker_alloc, task.path);
-                try appendReportOwned(worker_alloc, &stage.reports, rep);
-            }
+        const common = serialized.common.deserializeInto(@intFromPtr(bodies.env_body.ptr), source);
+
+        for (0..record.diagnostics.len) |i| {
+            const resolved = record.diagnostic(i);
+            const rep = try AST.resolvedDiagnosticToReport(resolved, &common, worker_alloc, task.path);
+            try appendReportOwned(worker_alloc, &stage.reports, rep);
         }
 
         for (0..record.local_imports.len) |i| {
@@ -7998,10 +8024,12 @@ pub const Coordinator = struct {
                 worker_alloc,
                 task_allocs.scratch,
                 task,
+                &common,
                 .{
                     .import_name = local_import.import_name,
                     .base = local_import.base,
                     .parent_count = local_import.parent_count,
+                    .region = local_import.region,
                 },
                 &stage.local_imports,
                 &stage.reports,
@@ -8103,6 +8131,7 @@ pub const Coordinator = struct {
                 worker_alloc,
                 task_allocs.scratch,
                 task,
+                &env.common,
                 local_import,
                 &discovered_local_imports,
                 &reports,
@@ -8251,6 +8280,7 @@ pub const Coordinator = struct {
                 .import_name = local_import.import_name,
                 .base = local_import.base,
                 .parent_count = local_import.parent_count,
+                .region = local_import.region,
             });
         }
 
@@ -14293,7 +14323,7 @@ test "test discovery after edits never hides invalid literals or observations" {
     ;
     const Run = struct {
         const Result = struct { errors: bool, observed: bool };
-        fn run(gpa: Allocator, directory: []const u8, path: []const u8) error{ AbsolutePlatformPath, AccessDenied, BuiltinArtifactVersionMismatch, BuiltinLowLevelAnnotationMustBeFunction, Canceled, CorruptArtifact, CorruptBuiltinArtifact, CorruptEmbeddedBuiltins, EmptyCode, FileNotFound, FlushInstructionCacheFailed, HeaderParseFailed, Internal, InvalidPackageHeader, InvalidPlatformPath, IoError, LockedMemoryLimitExceeded, LowLevelOperationsNotFound, MmapFailed, MprotectFailed, NotAnAppHeader, OutOfMemory, RuntimeError, SourceTokenizationFailed, StaleEmbeddedBuiltins, StreamTooLong, SystemResources, ThreadQuotaExceeded, Unexpected, UnsupportedBuiltinAnnotationOnly, UnsupportedPackageSpec, UnsupportedPlatform, UnsupportedPlatformSpec, UnwindRegistrationFailed, VirtualAllocFailed, VirtualProtectFailed }!Result {
+        fn run(gpa: Allocator, directory: []const u8, path: []const u8) error{ AbsolutePlatformPath, AccessDenied, BuiltinLowLevelAnnotationMustBeFunction, Canceled, CorruptArtifact, EmptyCode, FileNotFound, FlushInstructionCacheFailed, HeaderParseFailed, Internal, InvalidPackageHeader, InvalidPlatformPath, IoError, LockedMemoryLimitExceeded, LowLevelOperationsNotFound, MmapFailed, MprotectFailed, NotAnAppHeader, OutOfMemory, RuntimeError, SourceTokenizationFailed, StreamTooLong, SystemResources, ThreadQuotaExceeded, Unexpected, UnsupportedBuiltinAnnotationOnly, UnsupportedPackageSpec, UnsupportedPlatform, UnsupportedPlatformSpec, UnwindRegistrationFailed, VirtualAllocFailed, VirtualProtectFailed }!Result {
             var capture = StderrCapture{ .allocator = gpa };
             defer capture.bytes.deinit(gpa);
             var context = CoreCtx.os(gpa, gpa, std.testing.io);
@@ -14368,7 +14398,7 @@ test "initializer evaluation after edits preserves errors observations and test 
     ;
     const Run = struct {
         const Result = struct { evaluated: u64, errors: bool, observed: bool };
-        fn run(gpa: Allocator, directory: []const u8, app_path: []const u8) error{ AbsolutePlatformPath, AccessDenied, BuiltinArtifactVersionMismatch, BuiltinLowLevelAnnotationMustBeFunction, Canceled, CorruptArtifact, CorruptBuiltinArtifact, CorruptEmbeddedBuiltins, EmptyCode, FileNotFound, FlushInstructionCacheFailed, HeaderParseFailed, Internal, InvalidPackageHeader, InvalidPlatformPath, IoError, LockedMemoryLimitExceeded, LowLevelOperationsNotFound, MmapFailed, MprotectFailed, NotAnAppHeader, OutOfMemory, RuntimeError, SourceTokenizationFailed, StaleEmbeddedBuiltins, StreamTooLong, SystemResources, TestExpectedEqual, TestUnexpectedResult, ThreadQuotaExceeded, Unexpected, UnsupportedBuiltinAnnotationOnly, UnsupportedPackageSpec, UnsupportedPlatform, UnsupportedPlatformSpec, UnwindRegistrationFailed, VirtualAllocFailed, VirtualProtectFailed }!Result {
+        fn run(gpa: Allocator, directory: []const u8, app_path: []const u8) error{ AbsolutePlatformPath, AccessDenied, BuiltinLowLevelAnnotationMustBeFunction, Canceled, CorruptArtifact, EmptyCode, FileNotFound, FlushInstructionCacheFailed, HeaderParseFailed, Internal, InvalidPackageHeader, InvalidPlatformPath, IoError, LockedMemoryLimitExceeded, LowLevelOperationsNotFound, MmapFailed, MprotectFailed, NotAnAppHeader, OutOfMemory, RuntimeError, SourceTokenizationFailed, StreamTooLong, SystemResources, TestExpectedEqual, TestUnexpectedResult, ThreadQuotaExceeded, Unexpected, UnsupportedBuiltinAnnotationOnly, UnsupportedPackageSpec, UnsupportedPlatform, UnsupportedPlatformSpec, UnwindRegistrationFailed, VirtualAllocFailed, VirtualProtectFailed }!Result {
             var capture = StderrCapture{ .allocator = gpa };
             defer capture.bytes.deinit(gpa);
             var context = CoreCtx.os(gpa, gpa, std.testing.io);
