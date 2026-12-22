@@ -21389,13 +21389,25 @@ named by `LirProcSpec.erased_reuse_arg`, and consumes it exactly once
 (Destination-Passing Results and Allocation Reuse): the first dynamic
 closure the body packs repacks it when the worker's own closure is dynamic,
 a packing of the worker's own closed capture layout repacks it when that
-closure is closed, and otherwise ARC releases it. A worker's capture record is
-a view whose owner is that argument, so a packing that would repack the
-allocation while a later read of the captures is still to come retains it
-before the packing statement, and the runtime then packs afresh. The retain
-must precede the packing because the packing decides by the allocation's
-count whether to repack in place; a retain after it would let the packing
-overwrite the captures that later reads still view.
+closure is closed, and otherwise ARC releases it. A worker loads its capture
+record into its own frame once, by an `erased_capture_load` whose owner is
+that argument: a closed record in the entry chain, and a dynamic one at the
+start of the body, once `frame_alloc` has placed the storage its descriptor
+sizes. The captured values are then the fields of that copy, whose bytes no
+packing overwrites, and ARC decides whether they own what they hold ("Constraints Per
+Statement Form"). When the body needs a unit of any of them the load takes
+the record, so a collection captured by a closure that dies at its call
+reaches the body unshared, whatever its type, and an update of it is made in
+place. When it needs none, the values borrow from the reuse argument, and a
+packing that would repack the allocation while such a value is still to be
+read retains it before the packing statement, and the runtime then packs
+afresh. The retain must precede the packing because the packing decides by
+the allocation's count whether to repack in place; a retain after it would
+let the packing release the captures that later reads still borrow.
+
+The entry chain reads two words of a dynamic capture record where it is
+stored, before its body loads it: its descriptor, and the worker's type
+table, which the types of the captured values are read from.
 
 An erased worker whose reuse argument is still unconsumed hands it on to a
 direct call when three conditions hold: the callee is a local procedure only
@@ -29879,8 +29891,13 @@ generates constraints per statement:
   the load's owner: the allocation holding the capture bytes whenever the
   caller transferred it. When a worker needs ownership of a closed-layout,
   refcounted record, ARC's `erased_capture_take` acquires the captures
-  independently of the allocation's lifetime. Reading just the descriptor
-  of a dynamic capture does not acquire the record it describes.
+  independently of the allocation's lifetime. The load of a dynamic capture
+  record is the same operation: its result is a dynamic local in frame
+  storage carrying the record's product shape, so a take of it moves each
+  captured value to its last use as a closed record's does, and the backend
+  acquires it through the record's descriptor (`roc_desc_capture_take`).
+  Reading just the descriptor or the type table word of a dynamic capture
+  does not acquire the record: neither word owns anything.
   If the transfer is a unique heap allocation, its child units move directly
   to the body; only a reusable shell remains. The shell still owns any
   interpreter or hot-reload generation reference and must be repacked or

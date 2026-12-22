@@ -2790,15 +2790,17 @@ pub const Builder = struct {
         const captured_words: usize = if (self.program.inputCount(self.worker_id) != 0 and !per_call) 1 else 0;
         const capture_count = worker.capture_types.len + captured_words;
         var capture_values: []LocalId = &.{};
+        defer if (capture_values.len != 0) self.allocator.free(capture_values);
+        var dynamic_captures: ?DynamicCaptures = null;
         if (!try self.allClosed(worker.capture_types)) {
             _ = try self.beginReuseArg(.dynamic);
-            capture_values = try self.dynamicCaptures(worker, capture_ptr, captured_words);
+            dynamic_captures = try self.beginDynamicCaptures(worker, capture_ptr, captured_words);
         } else if (capture_count != 0) {
             const capture_layout = try self.captureLayout(worker.capture_types, captured_words);
             _ = try self.beginReuseArg(.{ .static = capture_layout });
             // A record of zero-sized captures has no storage to read.
             const record: ?LocalId = if (capture_layout == .zst) null else try self.closedLocal(capture_layout);
-            if (record) |loaded| try self.emitCaptureLoad(loaded, capture_ptr);
+            if (record) |loaded| try self.emitCaptureLoad(loaded, capture_ptr, .entry);
             capture_values = try self.allocator.alloc(LocalId, capture_count);
             for (capture_values, 0..) |*slot, index| {
                 const field_layout = if (index < worker.capture_types.len)
@@ -2814,19 +2816,9 @@ pub const Builder = struct {
                 }
             }
         }
-        if (captured_words != 0 and self.table_local == null) try self.beginTable(capture_values[worker.capture_types.len]);
-        defer if (capture_count != 0) self.allocator.free(capture_values);
-        for (worker.captures, worker.capture_types, 0..) |capture, capture_ty, index| {
-            const binder = capture.pattern;
-            if (self.bodies().binder(binder).recursive_value) {
-                // A recursive value's slot: the value is read from it on
-                // entry, and the slot stays in scope for the callables this
-                // body builds that capture the binder too.
-                try self.recursive_slots.put(self.allocator, binder, capture_values[index]);
-                try self.binders.put(self.allocator, binder, try self.readRecursiveSlot(capture_values[index], capture_ty));
-            } else {
-                try self.binders.put(self.allocator, binder, capture_values[index]);
-            }
+        if (dynamic_captures == null) {
+            if (captured_words != 0) try self.beginTable(capture_values[worker.capture_types.len]);
+            try self.bindCaptures(worker, capture_values, .entry);
         }
 
         // The argument record.
@@ -2851,6 +2843,10 @@ pub const Builder = struct {
 
         const body_start = try self.newHole();
         self.hole = body_start;
+        if (dynamic_captures) |captures| {
+            capture_values = try self.readDynamicCaptures(worker, captures);
+            try self.bindCaptures(worker, capture_values, .body);
+        }
         if (lambda.args.len != worker.params.len) invariant("a lambda's arity differs from its type");
         for (lambda.args, worker.params, 0..) |pattern, param_ty, index| {
             const value = if (own_words != 0)
@@ -2867,6 +2863,24 @@ pub const Builder = struct {
         try self.run();
         if (self.reuse_arg == null) _ = try self.beginReuseArg(.none);
         try self.finishErasedProc(entry, body_start, args.items, ret_layout, capture_ptr);
+    }
+
+    /// Bind the binders `worker` captures to `values`, reading a recursive
+    /// value out of its slot in `chain`, where the captured values are
+    /// defined.
+    fn bindCaptures(self: *Builder, worker: lower.Worker, values: []const LocalId, chain: Chain) Allocator.Error!void {
+        for (worker.captures, worker.capture_types, values[0..worker.capture_types.len]) |capture, capture_ty, value| {
+            const binder = capture.pattern;
+            if (self.bodies().binder(binder).recursive_value) {
+                // A recursive value's slot: the value is read from it once,
+                // and the slot stays in scope for the callables this body
+                // builds that capture the binder too.
+                try self.recursive_slots.put(self.allocator, binder, value);
+                try self.binders.put(self.allocator, binder, try self.readRecursiveSlot(value, capture_ty, chain));
+            } else {
+                try self.binders.put(self.allocator, binder, value);
+            }
+        }
     }
 
     /// The body of a local procedure only direct calls reach
@@ -2888,7 +2902,7 @@ pub const Builder = struct {
             if (self.bodies().binder(binder).recursive_value) {
                 // A recursive value's slot, as `lowerLambdaBody` binds one.
                 try self.recursive_slots.put(self.allocator, binder, param);
-                try self.binders.put(self.allocator, binder, try self.readRecursiveSlot(param, capture_ty));
+                try self.binders.put(self.allocator, binder, try self.readRecursiveSlot(param, capture_ty, .entry));
             } else {
                 try self.binders.put(self.allocator, binder, param);
             }
@@ -2938,7 +2952,7 @@ pub const Builder = struct {
         const capture_layout = try self.captureLayout(worker.capture_types, @intFromBool(has_table));
         const record = try self.closedLocal(capture_layout);
         _ = try self.beginReuseArg(.none);
-        try self.emitCaptureLoad(record, capture_ptr);
+        try self.emitCaptureLoad(record, capture_ptr, .entry);
         const inner = try self.closedLocal(try self.erasedLayout());
         try self.emitEntry(.{ .assign_ref = .{ .target = inner, .op = LIR.RefOp.field(record, 0), .next = undefined } });
         if (has_table) {
@@ -3182,30 +3196,54 @@ pub const Builder = struct {
         return record;
     }
 
-    /// The captures of a dynamic capture record: its `word_count` words
-    /// after its own descriptor and capacity, then its values.
-    pub fn dynamicCaptures(self: *Builder, worker: lower.Worker, capture_ptr: LocalId, word_count: usize) Allocator.Error![]LocalId {
+    /// A dynamic capture record whose descriptor and type table the entry
+    /// chain has read and whose values the body has yet to
+    /// (`beginDynamicCaptures`, `readDynamicCaptures`).
+    pub const DynamicCaptures = struct {
+        capture_ptr: LocalId,
+        /// The body's own copy of the record.
+        record: LocalId,
+        /// The words of the record before its captured values.
+        leading: u32,
+    };
+
+    /// Read what a dynamic capture record needs before the dynamic frame
+    /// region exists: its descriptor, which is its first word, and its
+    /// `word_count` words after its descriptor and capacity, the worker's
+    /// type table. The words own nothing, so they are read where the record
+    /// is stored.
+    pub fn beginDynamicCaptures(self: *Builder, worker: lower.Worker, capture_ptr: LocalId, word_count: usize) Allocator.Error!DynamicCaptures {
+        const dynamic_layout = try self.program.result.layouts.dynamicLayout();
         const record_desc = try self.closedLocal(.opaque_ptr);
-        try self.emitCaptureLoad(record_desc, capture_ptr);
-        // The record's bytes are in the allocation the reuse argument
-        // holds, so reads of them count as uses of it: a packing that
-        // reuses the allocation while a read is still to come retains it,
-        // and the runtime then packs afresh.
-        const record = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = record_desc, .storage = .view } });
-        try self.emitEntry(.{ .dyn = .{ .target = record, .data = try self.store.addStmtRow(LIR.DynOp, .{ .view = .{ .address = capture_ptr, .owner = self.reuse_arg } }), .next = undefined } });
-        const values = try self.allocator.alloc(LocalId, worker.capture_types.len + word_count);
-        for (0..word_count) |index| {
-            const word = try self.closedLocal(.opaque_ptr);
-            try self.emitEntry(.{ .dyn = .{ .target = word, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = record, .desc = record_desc, .field_index = .{ .immediate = @intCast(capture_record_leading_words + index) } } }), .next = undefined } });
-            values[worker.capture_types.len + index] = word;
+        try self.emitCaptureLoad(record_desc, capture_ptr, .entry);
+        if (word_count != 0) {
+            if (word_count != 1) invariant("a dynamic capture record holds more words than its type table");
+            const stored = try self.addLocal(.{ .layout_idx = dynamic_layout, .dyn = .{ .desc = record_desc, .storage = .view } });
+            try self.emitEntry(.{ .dyn = .{ .target = stored, .data = try self.store.addStmtRow(LIR.DynOp, .{ .view = .{ .address = capture_ptr, .owner = self.reuse_arg } }), .next = undefined } });
+            const table = try self.closedLocal(.opaque_ptr);
+            try self.emitEntry(.{ .dyn = .{ .target = table, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = stored, .desc = record_desc, .field_index = .{ .immediate = capture_record_leading_words } } }), .next = undefined } });
+            // The captured values' types are read from the table.
+            try self.beginTable(table);
         }
-        // The captured values' types are read from the table, so it is read
-        // before them.
-        if (word_count != 0) try self.beginTable(values[worker.capture_types.len]);
-        for (worker.capture_types, 0..) |ty, index| {
-            const local = try self.localOf(ty, .view);
-            try self.emitEntry(.{ .dyn = .{ .target = local, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = record, .desc = record_desc, .field_index = .{ .immediate = @intCast(capture_record_leading_words + word_count + index) } } }), .next = undefined } });
-            values[index] = local;
+        const leading: u32 = @intCast(capture_record_leading_words + word_count);
+        const product = try self.productShapeFields(leading, worker.capture_types, &.{}, &.{});
+        return .{
+            .capture_ptr = capture_ptr,
+            .record = try self.addLocal(.{ .layout_idx = dynamic_layout, .dyn = .{ .desc = record_desc, .storage = .frame }, .product = product }),
+            .leading = leading,
+        };
+    }
+
+    /// Load the capture record into this body's frame at the start of the
+    /// body and read each captured value out of it. The load names the reuse
+    /// argument as the record's owner, so ARC takes the values out of a
+    /// callable that dies at the call, and the copy is independent of the
+    /// callable's allocation, which a packing can then repack.
+    pub fn readDynamicCaptures(self: *Builder, worker: lower.Worker, captures: DynamicCaptures) Allocator.Error![]LocalId {
+        try self.emitCaptureLoad(captures.record, captures.capture_ptr, .body);
+        const values = try self.allocator.alloc(LocalId, worker.capture_types.len);
+        for (values, worker.capture_types, captures.leading..) |*value, ty, index| {
+            value.* = try self.argsRecordField(captures.record, @intCast(index), ty);
         }
         return values;
     }
@@ -3232,7 +3270,7 @@ pub const Builder = struct {
             return values;
         }
         const record = try self.closedLocal(record_layout);
-        try self.emitCaptureLoad(record, capture_ptr);
+        try self.emitCaptureLoad(record, capture_ptr, .entry);
         for (values, field_layouts, 0..) |*value, field_layout, index| {
             value.* = try self.closedLocal(field_layout);
             try self.emitEntry(.{ .assign_ref = .{ .target = value.*, .op = LIR.RefOp.field(record, @intCast(index)), .next = undefined } });
@@ -3240,14 +3278,25 @@ pub const Builder = struct {
         return values;
     }
 
-    /// Read an erased worker's capture bytes at `capture_ptr` into `target`
-    /// at the start of its entry chain. The worker's reuse argument names the
+    /// Where a statement goes: the end of the entry chain, or the body's
+    /// current position.
+    pub const Chain = enum { entry, body };
+
+    fn emitInto(self: *Builder, chain: Chain, stmt: LIR.CFStmt) Allocator.Error!void {
+        switch (chain) {
+            .entry => try self.emitEntry(stmt),
+            .body => try self.emitLinear(stmt),
+        }
+    }
+
+    /// Read an erased worker's capture bytes at `capture_ptr` into `target`,
+    /// at the start of its entry chain or its body. The worker's reuse argument names the
     /// allocation those bytes live in whenever the caller transferred it, so
     /// ARC reads the captures out of it as `Box.unbox` reads a payload out of
     /// its box.
-    pub fn emitCaptureLoad(self: *Builder, target: LocalId, capture_ptr: LocalId) Allocator.Error!void {
+    pub fn emitCaptureLoad(self: *Builder, target: LocalId, capture_ptr: LocalId, chain: Chain) Allocator.Error!void {
         const owner = self.reuse_arg orelse invariant("an erased worker read its captures before its reuse argument");
-        try self.emitEntry(.{ .assign_low_level = .{
+        try self.emitInto(chain, .{ .assign_low_level = .{
             .target = target,
             .op = .erased_capture_load,
             .rc_effect = try self.store.addRcEffect(LIR.LowLevel.erased_capture_load.rcEffect()),
@@ -6994,7 +7043,7 @@ pub const Builder = struct {
 
     /// The value the recursive value slot `slot` (of type `slot_ty`) holds,
     /// read in the entry chain.
-    fn readRecursiveSlot(self: *Builder, slot: LocalId, slot_ty: TypeId) Allocator.Error!LocalId {
+    fn readRecursiveSlot(self: *Builder, slot: LocalId, slot_ty: TypeId, chain: Chain) Allocator.Error!LocalId {
         const tuple_ty = switch (self.program.store.get(slot_ty)) {
             .box => |payload| payload,
             .primitive, .empty_record, .record, .tuple, .tag_union, .list, .nominal, .function, .variable => invariant("a recursive value's slot is not a box"),
@@ -7004,9 +7053,9 @@ pub const Builder = struct {
             .primitive, .empty_record, .record, .tag_union, .list, .box, .nominal, .function, .variable => invariant("a recursive value's slot does not hold a tuple"),
         })[0];
         const payload = try self.localOf(tuple_ty, .view);
-        try self.emitEntry(.{ .dyn = .{ .target = payload, .data = try self.store.addStmtRow(LIR.DynOp, .{ .box_payload_addr = .{ .box = slot, .desc = try self.descOf(tuple_ty) } }), .next = undefined } });
+        try self.emitInto(chain, .{ .dyn = .{ .target = payload, .data = try self.store.addStmtRow(LIR.DynOp, .{ .box_payload_addr = .{ .box = slot, .desc = try self.descOf(tuple_ty) } }), .next = undefined } });
         const value = try self.localOf(value_ty, .view);
-        try self.emitEntry(.{ .dyn = .{ .target = value, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = payload, .desc = try self.descOf(tuple_ty), .field_index = .{ .immediate = 0 } } }), .next = undefined } });
+        try self.emitInto(chain, .{ .dyn = .{ .target = value, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = payload, .desc = try self.descOf(tuple_ty), .field_index = .{ .immediate = 0 } } }), .next = undefined } });
         return value;
     }
 

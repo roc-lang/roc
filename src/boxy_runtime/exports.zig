@@ -120,6 +120,16 @@ pub fn roc_desc_capture_copy(capture: ?[*]u8, amount: isize) callconv(.c) void {
     walk.captureIncref(capture, amount, ops());
 }
 
+/// Acquire the dynamic capture record at `capture`, which `desc` describes,
+/// into `dst` for the erased worker running on it: out of `owner`, the
+/// allocation holding the record when the caller transferred it, if it is
+/// unique, and by retaining the record's references otherwise. `owner` still
+/// holds its allocation, which the worker repacks or releases.
+pub fn roc_desc_capture_take(desc: *const TypeDesc, dst: ?[*]u8, capture: [*]u8, owner: ?[*]u8, hot_reload: u8) callconv(.c) void {
+    const record = builtins.erased_callable.takeCapture(capture, owner, &roc_desc_capture_copy, hot_reload != 0, ops());
+    walk.copy(desc, valuePtr(dst), record);
+}
+
 /// The C-ABI form of `walk.elemIncref`.
 pub fn roc_desc_elem_incref(context: ?*anyopaque, element: ?[*]u8) callconv(.c) void {
     walk.elemIncref(context, element);

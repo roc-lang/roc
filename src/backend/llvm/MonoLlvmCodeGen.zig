@@ -4931,7 +4931,7 @@ pub const MonoLlvmCodeGen = struct {
 
     fn lowLevelEmitsCall(self: *const MonoLlvmCodeGen, assign: @FieldType(lir.LIR.CFStmt, "assign_low_level")) bool {
         const extra = self.store.stmtRowOrDefault(assign.extra);
-        if (extra.dyn_elem_desc) return true;
+        if (extra.dyn_elem_desc or self.localDyn(assign.target) != null) return true;
         return switch (low_level_call_kind[@backingInt(assign.op)]) {
             .inline_only => false,
             .runtime_call => true,
@@ -6654,8 +6654,22 @@ pub const MonoLlvmCodeGen = struct {
             .box_unbox_borrowed => try self.emitBoxUnbox(target, GuardedList.at(arg_locals, 0)),
             .box_prepare_update => try self.emitBoxPrepareUpdate(target, GuardedList.at(arg_locals, 0), unique_args),
             .erased_capture_load => unreachable, // ARC normalizes a consuming capture load into the borrowed load plus explicit RC statements
-            .erased_capture_load_borrowed => try self.emitErasedCaptureLoad(target, GuardedList.at(arg_locals, 0)),
-            .erased_capture_take => {
+            .erased_capture_load_borrowed => if (self.localDyn(target)) |dyn|
+                try self.emitDescCopy(dyn.desc, try self.targetAddress(target), try self.wordValue(GuardedList.at(arg_locals, 0)))
+            else
+                try self.emitErasedCaptureLoad(target, GuardedList.at(arg_locals, 0)),
+            .erased_capture_take => if (self.localDyn(target)) |dyn| {
+                const ptr_ty = try self.ptrType();
+                // Generated code reserves no hot-reload header before an
+                // erased callable's captures.
+                _ = try self.callBoxyRuntime("roc_desc_capture_take", .void, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty, .i8 }, &.{
+                    try self.wordValue(dyn.desc),
+                    try self.targetAddress(target),
+                    try self.wordValue(GuardedList.at(arg_locals, 0)),
+                    try self.wordValue(GuardedList.at(arg_locals, 1)),
+                    try self.intValue(.i8, 0),
+                });
+            } else {
                 const ptr_ty = try self.ptrType();
                 const retain = try self.declareRefcountedRcHelper(.{ .op = .incref, .layout_idx = self.localLayout(target) }, .atomic);
                 const capture = try self.callBuiltin(.erased_capture_take, ptr_ty, &.{ ptr_ty, ptr_ty, ptr_ty, .i8 }, &.{

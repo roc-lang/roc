@@ -2287,7 +2287,7 @@ const Gen = struct {
             }
         }
         if (has_table) try b.beginTable(start.captures[worker.capture_types.len]);
-        return try self.finishErasedStart(worker, start);
+        return try self.finishErasedStart(worker, start, null);
     }
 
     /// An erased worker whose captures include a value of an open type (an
@@ -2297,29 +2297,33 @@ const Gen = struct {
         const b = self.b;
         b.entry_hole = try b.newHole();
         const capture_ptr = try b.closedLocal(.opaque_ptr);
-        // The reuse argument holds this worker's own dynamic capture record,
-        // which owns the capture views `dynamicCaptures` reads, so it exists
-        // before them.
+        // The reuse argument owns this worker's own dynamic capture record,
+        // so it exists before the record is read.
         _ = try b.beginReuseArg(.dynamic);
+        const dynamic = try b.beginDynamicCaptures(worker, capture_ptr, @intFromBool(b.program.inputCount(b.worker_id) != 0));
         const start: Builder.ErasedStart = .{
             .entry = b.entry_hole,
             .body_start = undefined,
             .capture_ptr = capture_ptr,
-            .captures = try b.dynamicCaptures(worker, capture_ptr, @intFromBool(b.program.inputCount(b.worker_id) != 0)),
+            .captures = &.{},
             .args = &.{},
             .record = null,
             .ret_layout = undefined,
         };
-        return try self.finishErasedStart(worker, start);
+        return try self.finishErasedStart(worker, start, dynamic);
     }
 
-    fn finishErasedStart(self: *Gen, worker: lower.Worker, start: Builder.ErasedStart) Allocator.Error!Erased {
+    /// The rest of an erased worker's start, reading the captured values of
+    /// a dynamic capture record at the start of the body.
+    fn finishErasedStart(self: *Gen, worker: lower.Worker, begun: Builder.ErasedStart, dynamic: ?Builder.DynamicCaptures) Allocator.Error!Erased {
         const b = self.b;
+        var start = begun;
         var record: ?LocalId = null;
         if (worker.params.len != 0) record = try b.erasedParamLocal(worker.params);
         const ret_layout = try self.resultLayout(worker.ret);
         const body_start = try b.newHole();
         b.hole = body_start;
+        if (dynamic) |captures| start.captures = try b.readDynamicCaptures(worker, captures);
         const args = try b.allocator.alloc(LocalId, worker.params.len);
         for (args, 0..) |*arg, index| arg.* = try b.erasedParamValue(record.?, worker.params, @intCast(index));
         return .{ .start = start, .record = record, .ret_layout = ret_layout, .body_start = body_start, .args = args, .captures = start.captures[0..worker.capture_types.len] };

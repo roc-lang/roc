@@ -18782,6 +18782,32 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.patchJumpsHere(done.items);
         }
 
+        /// The load of a dynamic capture record into its frame storage, the
+        /// one low-level operation other than a list operation over an item
+        /// descriptor whose result is dynamic.
+        fn generateDynCaptureLoad(self: *Self, assign: anytype) Allocator.Error!void {
+            const args = self.store.getLocalSpan(assign.args);
+            const dst = try self.dynTarget(assign.target);
+            const take = switch (assign.op) {
+                .erased_capture_take => true,
+                .erased_capture_load_borrowed => false,
+                else => base.invariant("LIR/codegen invariant violated: low-level {s} has a dynamic result and no element descriptor", .{@tagName(assign.op)}),
+            };
+            try self.spillAllVectorLocals();
+            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+            defer builder.deinit();
+            try self.addWordArg(&builder, self.localDyn(assign.target).?.desc);
+            try addTargetArg(&builder, dst);
+            try self.addWordArg(&builder, GuardedList.at(args, 0));
+            if (take) {
+                try self.addWordArg(&builder, GuardedList.at(args, 1));
+                try builder.addImmArg(@intFromBool(self.hotReloadEnabled()));
+                try self.callBoxyRuntime(&builder, "roc_desc_capture_take");
+            } else {
+                try self.callBoxyRuntime(&builder, "roc_desc_copy");
+            }
+        }
+
         /// `dyn_list_item_addr` (`compiled.listElemAddr`): the list's bytes
         /// plus `index` times the item size. A zero-sized item's address is
         /// the runtime's.
@@ -22330,6 +22356,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
                         .assign_low_level => |assign| if (self.store.stmtRowOrDefault(assign.extra).dyn_elem_desc) {
                             try self.generateDynElemLowLevel(assign);
+                            try work.append(wa, .{ .node = assign.next });
+                        } else if (self.localDyn(assign.target) != null) {
+                            try self.generateDynCaptureLoad(assign);
                             try work.append(wa, .{ .node = assign.next });
                         } else {
                             if (!self.precomputed_overflow_results.contains(stmt_key)) {

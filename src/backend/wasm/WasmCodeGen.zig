@@ -8674,6 +8674,9 @@ fn generateCFStmtNode(self: *Self, work: *std.ArrayList(StmtWork), wa: Allocator
         .assign_low_level => |assign| if (self.store.stmtRowOrDefault(assign.extra).dyn_elem_desc) {
             try self.generateDynElemLowLevel(assign);
             try work.append(wa, .{ .node = .{ .stmt_id = assign.next, .stop = stop } });
+        } else if (self.localDyn(assign.target) != null) {
+            try self.generateDynCaptureLoad(assign);
+            try work.append(wa, .{ .node = .{ .stmt_id = assign.next, .stop = stop } });
         } else {
             if (!self.precomputed_overflow_results.contains(stmt_key)) {
                 const fusion = OverflowFusion.findResultConsumer(self.store, stmt_id);
@@ -9710,6 +9713,26 @@ fn emitDescCopy(self: *Self, desc: ProcLocalId, dst: DynTarget, src: ProcLocalId
     try self.emitTargetAddress(dst);
     try self.emitBytesAddress(src);
     try self.emitBoxyRuntimeCall(.copy);
+}
+
+/// The load of a dynamic capture record into its frame storage, the one
+/// low-level operation other than a list operation over an item descriptor
+/// whose result is dynamic.
+fn generateDynCaptureLoad(self: *Self, assign: anytype) Allocator.Error!void {
+    const args = self.store.getLocalSpan(assign.args);
+    const target = try self.dynTarget(assign.target);
+    try self.emitProcLocal(self.localDyn(assign.target).?.desc);
+    try self.emitTargetAddress(target);
+    try self.emitProcLocal(GuardedList.at(args, 0));
+    switch (assign.op) {
+        .erased_capture_take => {
+            try self.emitProcLocal(GuardedList.at(args, 1));
+            try self.emitI32Const(0);
+            try self.emitBoxyRuntimeCall(.capture_take);
+        },
+        .erased_capture_load_borrowed => try self.emitBoxyRuntimeCall(.copy),
+        else => wasmInvariantFmt("WASM/codegen invariant violated: low-level {s} has a dynamic result and no element descriptor", .{@tagName(assign.op)}),
+    }
 }
 
 /// `set_local`, or a join parameter's initialization, where either side is
