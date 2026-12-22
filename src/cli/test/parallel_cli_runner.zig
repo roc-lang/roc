@@ -13361,11 +13361,12 @@ fn customBoxyTestOutcomeFiles(io: std.Io, allocator: Allocator, env: *const Case
 
     // Main's checked artifact key covers its import closure, so any edit to
     // Lib names a new file for Main and its roots run again, as does
-    // restoring Lib's earlier bytes, which finds Main's earlier file.
+    // restoring Lib's earlier bytes, which finds Main's earlier file. The
+    // edit fails a third root's condition, which is diagrammed too.
     const edited_lib = std.mem.replaceOwned(u8, allocator, lib, "x + 1", "x + 2") catch |err|
         return customInfraFailure(allocator, timer, "edit: {}", .{err});
     if (writeCaseFile(io, allocator, timer, dir, "Lib.roc", edited_lib)) |failure| return failure;
-    if (expectOutcomeRun(io, allocator, &isolated, timer, timeout_ms, main_path, opt_arg, "imported function edit", 8)) |failure| return failure;
+    if (expectOutcomeRun(io, allocator, &isolated, timer, timeout_ms, main_path, opt_arg, "imported function edit", 9)) |failure| return failure;
     if (expectOutcomeRun(io, allocator, &isolated, timer, timeout_ms, main_path, opt_arg, "imported function edit rerun", 0)) |failure| return failure;
     if (expectTestOutcomeFileCount(io, allocator, timer, cache_root, "imported function edit", 4)) |failure| return failure;
     if (writeCaseFile(io, allocator, timer, dir, "Lib.roc", lib)) |failure| return failure;
