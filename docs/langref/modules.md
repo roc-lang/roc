@@ -556,9 +556,15 @@ targets: {
 - WebAssembly targets can also set how the module's memory is laid out: `import_memory`,
   `minimum_memory`, `maximum_memory`, `initial_stack_size`, and `global_base`.
   The two memory sizes are in bytes and have to be a multiple of 65536 (that's the size of a
-  WebAssembly page), from 65536 up to 4294967296. `initial_stack_size` is in bytes too, and has to be
-  a multiple of 16, from 16 up to 4294967280. Anything else is an "Invalid Target Configuration"
-  error, because there's no module `roc build` could produce that has, say, half a page of memory.
+  WebAssembly page), from 65536 up to 4294901760. (That's one page less than 4 GiB, because the
+  end of a full 4 GiB memory wouldn't fit in a 32-bit pointer.) `initial_stack_size` is in bytes
+  too, and has to be a multiple of 16, from 16 up to 4294967280. Anything else is an
+  "Invalid Target Configuration" error, because there's no module `roc build` could produce that
+  has, say, half a page of memory.
+- Every linked WebAssembly module declares a maximum memory. If you leave out `maximum_memory`,
+  that's 4294901760 for a platform with a `global_base`, and otherwise 4 GiB minus the stack's size
+  (rounded down to a multiple of 65536). This matters if you set `import_memory`: the memory your
+  host passes in needs a `maximum` too, and it can't be larger than the module's.
 - A target can't have any other fields, and the WebAssembly ones only go on WebAssembly targets.
   A misspelled or misplaced field is an "Invalid Target Configuration" error rather than something
   `roc build` quietly ignores.
@@ -739,7 +745,7 @@ Hosted functions have a few restrictions:
 
 - They must be [effectful functions](functions#effectful-functions) (with `=>` in their types), because the compiler can't run host code during [compile-time evaluation](compile-time).
 - Every hosted function declaration must be listed in the platform's `hosted` section; otherwise, there would be no host function for calls to it to reach.
-- Type variables in a hosted function's type can only appear inside a `Box`. A `Box` is always a pointer at runtime no matter what it contains, so this lets a single host function work for every type the variable could be.
+- Type variables in a hosted function's type can only appear inside a `Box`, or as an argument to a [nominal type](types#nominal-types) whose definition only uses that argument inside a `Box` (or doesn't use it at all). A `Box` is always a pointer at runtime no matter what it contains, so this lets a single host function work for every type the variable could be.
 - If a type variable appears in what a hosted function gives back, the host has to be able to get a value of that type from what the function is given. Each call chooses the variable's type and the host never learns which type was chosen, so the host can only give back a value of that type if the call gave it one. For example, `take! : Str => Box(a)` is not allowed, but `take! : Box(a) => Box(a)` is, and so is `get! : Capability(a) => Box(a)`, where `Capability(a)` is a handle whose type says which type the host is holding for it. Callbacks count too: if the hosted function takes a callback, the host can get values from that callback's result, but only if it can give the callback its arguments, so `run! : Box(({} -> Box(a))) => Box(a)` is allowed but `run! : Box((Box(a) -> Box(a))) => Box(a)` isn't.
 
 ## Application Modules

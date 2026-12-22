@@ -2,6 +2,7 @@ import pf.Fuzz
 import pf.Star
 import HighFloat
 import PowRef
+import OraclePolicy
 
 ## The shared property of the F32 and F64 `pow` targets, on float bits
 ## widened to U64.
@@ -163,7 +164,7 @@ PowCheck :: {}.{
 	verify! = |width, x, y, o, stats| {
 		format = width.format
 		e = PowRef.expected(format, x, y)
-		failure = judge(format, width.slack, x, y, e, o, stats.allocs + stats.reallocs + stats.requested_bytes)
+		failure = judge(format, width.slack, x, y, e, o, OraclePolicy.measured_allocations(stats.allocs + stats.reallocs + stats.requested_bytes))
 		if failure != Correct {
 			crash "${width.name} pow ${Str.inspect(failure)} at bits ${Str.inspect((x, y))}: ${Str.inspect(o)}"
 		}

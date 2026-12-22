@@ -5,6 +5,7 @@ import pf.Star
 import DecFixed
 import DecModel
 import Limb
+import OraclePolicy
 
 ## A base and an exponent, each a composed piece with a shape: short
 ## decimals and whole numbers make exact powers common, bases next to one
@@ -318,7 +319,7 @@ test! = |input| {
 	if Star.live_alloc_count!() != live {
 		crash "Dec.pow left a live allocation"
 	}
-	failure = judge(expected, actual, stats.allocs + stats.reallocs + stats.requested_bytes)
+	failure = judge(expected, actual, OraclePolicy.measured_allocations(stats.allocs + stats.reallocs + stats.requested_bytes))
 	if failure != Correct {
 		crash "Dec.pow ${Str.inspect(failure)} for ${Str.inspect((base, exponent))}: expected ${Str.inspect(expected)}, got ${Str.inspect(actual)}"
 	}

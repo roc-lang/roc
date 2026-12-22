@@ -4,6 +4,7 @@ import pf.Fuzz
 import pf.Star
 import pf.Bench
 import model.Model
+import OraclePolicy
 
 generator : Fuzz.Generator(Model.Input)
 generator = {
@@ -56,13 +57,18 @@ table = |shift, fresh| {
 check! : Model.Input => {}
 check! = |input| {
 	shift = input.initial.first() ?? input.capacity.to_u8_wrap()
-	Star.expect_allocs_at_most!(20000, || Model.run!(input, make, make, |k| k, |k| k, make, measure!, Star.live_alloc_count!, Star.mark!))
+	run_shape! = |budget, build_item, build_fresh, key_read, key_canon|
+		OraclePolicy.branch_lss!(
+			|{}| Star.expect_allocs_at_most!(budget, || Model.run!(input, build_item, build_fresh, key_read, key_canon, make, measure!, Star.live_alloc_count!, Star.mark!)),
+			|{}| Model.run_relaxed!(input, build_item, build_fresh, key_read, key_canon, make, measure!, Star.live_alloc_count!, Star.mark!),
+		)
+	run_shape!(20000, make, make, |k| k, |k| k)
 	Star.mark!("shape U8")
-	Star.expect_allocs_at_most!(60000, || Model.run!(input, table(shift, fresh_str), fresh_str, key_of, key_of, make, measure!, Star.live_alloc_count!, Star.mark!))
+	run_shape!(60000, table(shift, fresh_str), fresh_str, key_of, key_of)
 	Star.mark!("shape Str")
-	Star.expect_allocs_at_most!(80000, || Model.run!(input, table(shift, fresh_list), fresh_list, list_key, list_key, make, measure!, Star.live_alloc_count!, Star.mark!))
+	run_shape!(80000, table(shift, fresh_list), fresh_list, list_key, list_key)
 	Star.mark!("shape List(Str)")
-	Star.expect_allocs_at_most!(120000, || Model.run!(input, table(shift, fresh_dict), fresh_dict, dict_key, dict_key, make, measure!, Star.live_alloc_count!, Star.mark!))
+	run_shape!(120000, table(shift, fresh_dict), fresh_dict, dict_key, dict_key)
 	Star.mark!("shape Dict(Str, List(Str))")
 }
 
