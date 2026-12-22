@@ -18652,24 +18652,41 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         }
 
         /// A component address in `address`, a register the caller holds: a
-        /// `view` target takes it, a closed target loads the component's bytes.
+        /// `view` target takes it, a closed target loads the component's
+        /// bytes, and any other dynamic target copies them. The sizes
+        /// `emitSizedCopy` handles copy inline; others copy through the
+        /// runtime's `roc_desc_copy`. `address` is clobbered.
         fn bindComponentAddressIn(self: *Self, dst_local: LocalId, address: GeneralReg) Allocator.Error!void {
             if (self.localDyn(dst_local)) |dyn| {
                 if (dyn.storage == .view) {
                     try self.emitStore(widths.word_width, frame_ptr, try self.localSlot(dst_local), address);
                     return;
                 }
-                // Save the component address before setting up the
-                // descriptor copy's arguments, which can clobber registers.
+                // Setting up the runtime call's arguments can clobber
+                // registers, so the call reads the address from the frame.
                 const address_slot = self.codegen.allocStackSlot(8);
                 try self.emitStore(widths.word_width, frame_ptr, address_slot, address);
                 const dst = try self.dynTarget(dst_local);
+                var other: std.ArrayList(usize) = .empty;
+                defer other.deinit(self.allocator);
+                var done: std.ArrayList(usize) = .empty;
+                defer done.deinit(self.allocator);
+                {
+                    const size, const to, const scratch = try self.allocTempGenerals(3);
+                    defer self.freeGenerals(.{ scratch, to, size });
+                    try self.emitLoad(widths.word_width, size, frame_ptr, try self.localSlot(dyn.desc));
+                    try self.emitLoad(.w32, size, size, desc_size_offset);
+                    try self.emitTargetAddress(dst, to);
+                    try self.emitSizedCopy(size, address, to, scratch, &other, &done);
+                }
+                try self.patchJumpsHere(other.items);
                 var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
                 defer builder.deinit();
                 try self.addWordArg(&builder, dyn.desc);
                 try addTargetArg(&builder, dst);
                 try builder.addMemArg(frame_ptr, address_slot);
                 try self.callBoxyRuntime(&builder, "roc_desc_copy");
+                try self.patchJumpsHere(done.items);
                 return self.finishTarget(dst_local, dst);
             }
             const size = self.getLayoutSize(self.localLayout(dst_local));
