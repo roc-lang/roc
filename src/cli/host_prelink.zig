@@ -139,7 +139,10 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const []const u
     const name_property = name_shstrtab + ".shstrtab".len + 1;
     const shstrtab_offset = out.items.len;
     try out.appendSlice(allocator, shstrtab);
-    const property_offset = try appendPropertyNote(allocator, &out);
+    // An AArch64 host's objects claim Branch Target Identification, and so
+    // does this one: the procedure windows a link writes start with a
+    // landing pad (`jump_window.writeJump`).
+    const property_offset = if (arm64) try appendPropertyNote(allocator, &out) else 0;
     while (out.items.len % 8 != 0) try out.append(allocator, 0);
     const shoff = out.items.len;
     const ObjectHeader = struct { name: u32, type: u32, flags: u64, offset: u64, size: u64, link: u32, info: u32, addralign: u64, entsize: u64 };
@@ -152,9 +155,6 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const []const u
         propertyHeader(ObjectHeader, name_property, property_offset),
     };
     const shstrndx = all_headers.len - 2;
-    // An AArch64 host's objects claim Branch Target Identification, and so
-    // does this one: the procedure windows a link writes start with a
-    // landing pad (`jump_window.writeJump`).
     const headers = if (arm64) all_headers[0..] else all_headers[0 .. all_headers.len - 1];
     for (headers) |header| {
         var entry: [64]u8 = undefined;
@@ -303,7 +303,8 @@ pub fn linkPositionIndependentObject(allocator: Allocator, arm64: bool, provides
     const name_property = name_shstrtab + ".shstrtab".len + 1;
     const shstrtab_offset = out.items.len;
     try out.appendSlice(allocator, shstrtab);
-    const property_offset = try appendPropertyNote(allocator, &out);
+    // See `linkObject`.
+    const property_offset = if (arm64) try appendPropertyNote(allocator, &out) else 0;
     while (out.items.len % 8 != 0) try out.append(allocator, 0);
     const shoff = out.items.len;
     const ObjectHeader = struct { name: u32, type: u32, flags: u64, offset: u64, size: u64, link: u32, info: u32, addralign: u64, entsize: u64 };
@@ -321,7 +322,6 @@ pub fn linkPositionIndependentObject(allocator: Allocator, arm64: bool, provides
         propertyHeader(ObjectHeader, name_property, property_offset),
     };
     const shstrndx = all_headers.len - 2;
-    // See `linkObject`.
     const headers = if (arm64) all_headers[0..] else all_headers[0 .. all_headers.len - 1];
     for (headers) |header| {
         var entry: [64]u8 = undefined;
@@ -1281,7 +1281,16 @@ test "the host link object defines each provide at its window" {
     const aarch64 = try linkObject(allocator, true, &.{ "roc_answer", "roc_main" });
     defer allocator.free(aarch64);
     try std.testing.expectEqual(@as(u16, EM_AARCH64), readU16(aarch64, 18));
-    try std.testing.expectEqualSlices(u8, object[20..], aarch64[20..]);
+    // The AArch64 object is the x86_64 one plus a property note claiming
+    // Branch Target Identification, its section header last.
+    try std.testing.expectEqual(@as(u16, 6), readU16(aarch64, 60));
+    const symtab_size = readU64(object, symtab + 32);
+    const arm_symtab: usize = @intCast(readU64(aarch64, 40) + 2 * 64);
+    try std.testing.expectEqualSlices(u8, entries, aarch64[@intCast(readU64(aarch64, arm_symtab + 24))..][0..@intCast(symtab_size)]);
+    const note_header: usize = @intCast(readU64(aarch64, 40) + 5 * 64);
+    try std.testing.expectEqual(@as(u32, gnu_property.SHT_NOTE), readU32(aarch64, note_header + 4));
+    const note = aarch64[@intCast(readU64(aarch64, note_header + 24))..][0..@intCast(readU64(aarch64, note_header + 32))];
+    try std.testing.expect(try gnu_property.claimsBti(note));
 }
 
 test "a position-independent host object defines section windows and anchors a relocation" {

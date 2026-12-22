@@ -183,9 +183,10 @@ const EncodedEhFrame = struct {
         var functions: std.ArrayList(object.eh_frame.Function) = .empty;
         for (unwind.functions) |function| {
             if (function.start_offset == function.end_offset) continue;
-            // Every function the dev backend emits builds a frame, whose
-            // prologue records marks.
-            std.debug.assert(function.marks_len != 0);
+            // A function either builds a frame, whose prologue records
+            // marks, or is frameless (a Branch Target Identification
+            // landing-pad thunk) and stays in the entry state throughout.
+            std.debug.assert(function.marks_len != 0 or (function.frame_size == 0 and function.callee_saved_mask == 0));
             try functions.append(arena, .{
                 .start = function.start_offset,
                 .end = function.end_offset,
