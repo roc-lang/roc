@@ -17387,12 +17387,12 @@ test "RC borrow keeps the lender alive past a consuming use of the lender" {
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
     // The pair is consumed by the call while its borrow is still live, so the
-    // call argument pays a retain. Nothing reads the pair's second field
-    // after the call, so the pair's own unit gives it up before the call and
-    // keeps only the borrowed field, released after the borrow's last use.
-    try f.expectRc(pair, 1, 0, 0);
+    // pair needs a second unit. Nothing reads the pair's second field after
+    // the call, so the call takes the pair's unit and the pair raises only
+    // the borrowed field for itself, released after the borrow's last use.
+    try f.expectRc(pair, 0, 0, 0);
     try f.expectRc(field, 0, 0, 0);
-    try testing.expectEqual(@as(usize, 3), f.countAllRc());
+    try testing.expectEqual(@as(usize, 2), f.countAllRc());
 }
 
 test "RC borrow: reassigned lender forces the read to stay owned" {
@@ -20402,35 +20402,36 @@ fn linearFixtureNext(stmt: LIR.CFStmt) error{TestUnexpectedResult}!LIR.CFStmtId 
     return error.TestUnexpectedResult;
 }
 
-/// The field index of the one take-and-release ARC emitted on the straight
-/// line from `start` to the first direct call, for tests of the release a
-/// retained aggregate pays before the call it moves into.
-fn takenFieldReleasedBeforeCall(f: *const ArcTest, start: LIR.CFStmtId) error{ TestUnexpectedResult, TestExpectedEqual }!u32 {
+/// The field index of the one supply read and retain ARC emitted on the
+/// straight line from `start` to the first direct call, for tests of the
+/// fields a container raises for itself at a whole-move site. Nothing is
+/// released on that line.
+fn suppliedFieldRetainedBeforeCall(f: *const ArcTest, start: LIR.CFStmtId) error{ TestUnexpectedResult, TestExpectedEqual }!u32 {
     var cursor = start;
-    var taken: ?struct { temp: LIR.LocalId, field: u32 } = null;
-    var released: usize = 0;
+    var supplied: ?struct { temp: LIR.LocalId, field: u32 } = null;
+    var retained: usize = 0;
     var remaining: usize = f.store.cfStmtCount() + 1;
     while (remaining > 0) : (remaining -= 1) {
         const stmt = f.store.getCFStmt(cursor);
         if (stmt == .assign_call) break;
         if (stmt == .assign_ref) {
             const assign = stmt.assign_ref;
-            if (f.store.stmtRowOrDefault(assign.extra).take_kind == .take) {
-                try testing.expect(taken == null);
+            if (f.store.stmtRowOrDefault(assign.extra).take_kind == .supply) {
+                try testing.expect(supplied == null);
                 try testing.expectEqual(LIR.RefOp.Kind.field, assign.op.kind);
-                taken = .{ .temp = assign.target, .field = assign.op.index };
+                supplied = .{ .temp = assign.target, .field = assign.op.index };
             }
             cursor = assign.next;
-        } else if (stmt == .decref) {
-            try testing.expectEqual(taken.?.temp, stmt.decref.value);
-            released += 1;
-            cursor = stmt.decref.next;
+        } else if (stmt == .incref) {
+            try testing.expectEqual(supplied.?.temp, stmt.incref.value);
+            retained += 1;
+            cursor = stmt.incref.next;
         } else {
             cursor = try linearFixtureNext(stmt);
         }
     }
-    try testing.expectEqual(@as(usize, 1), released);
-    return taken.?.field;
+    try testing.expectEqual(@as(usize, 1), retained);
+    return supplied.?.field;
 }
 
 test "RC a record moved into a call releases the fields nothing reads afterwards before the call" {
@@ -20438,10 +20439,10 @@ test "RC a record moved into a call releases the fields nothing reads afterwards
     defer f.deinit();
 
     // `sink(pair)` owns its argument, and only the pair's second list is
-    // read afterwards. The pair is retained for the call, so both hold a
-    // unit of every field. Nothing reads the first list again, so the pair
-    // releases it before the call and the callee holds its only unit; the
-    // second list is then taken from the pair, which keeps nothing else.
+    // read afterwards. The callee takes the pair's unit, and the pair raises
+    // only its second list for itself before the call. Nothing reads the
+    // first list again, so the callee holds its only unit; the second list
+    // is then taken from the pair, which keeps nothing else.
     const a = try f.local(f.list_i64);
     const b = try f.local(f.list_i64);
     const pair = try f.local(f.pair_list);
@@ -20460,10 +20461,10 @@ test "RC a record moved into a call releases the fields nothing reads afterwards
     _ = try f.addProc(&.{}, body, f.list_i64);
     try f.run();
 
-    try f.expectRc(pair, 1, 0, 0);
+    try f.expectRc(pair, 0, 0, 0);
     try f.expectRc(kept, 0, 0, 0);
-    try testing.expectEqual(@as(usize, 2), f.countAllRc());
-    try testing.expectEqual(@as(u32, 0), try takenFieldReleasedBeforeCall(&f, f.procBody()));
+    try testing.expectEqual(@as(usize, 1), f.countAllRc());
+    try testing.expectEqual(@as(u32, 1), try suppliedFieldRetainedBeforeCall(&f, f.procBody()));
 }
 
 test "RC a record bound to an owned alias for a call releases its unread fields at the binding" {
@@ -20471,9 +20472,9 @@ test "RC a record bound to an owned alias for a call releases its unread fields 
     defer f.deinit();
 
     // Lowering passes a record through a same-value binding. The binding
-    // owns the argument's unit, retained because the pair's second list is
-    // read after the call, and the pair releases its first list right after
-    // that retain, before the call receives the binding.
+    // takes the pair's unit, and because the pair's second list is read
+    // after the call, the pair raises that list alone for itself at the
+    // binding.
     const a = try f.local(f.list_i64);
     const b = try f.local(f.list_i64);
     const pair = try f.local(f.pair_list);
@@ -20494,11 +20495,11 @@ test "RC a record bound to an owned alias for a call releases its unread fields 
     _ = try f.addProc(&.{}, body, f.list_i64);
     try f.run();
 
-    try f.expectRc(arg, 1, 0, 0);
+    try f.expectRc(arg, 0, 0, 0);
     try f.expectRc(pair, 0, 0, 0);
     try f.expectRc(kept, 0, 0, 0);
-    try testing.expectEqual(@as(usize, 2), f.countAllRc());
-    try testing.expectEqual(@as(u32, 0), try takenFieldReleasedBeforeCall(&f, f.procBody()));
+    try testing.expectEqual(@as(usize, 1), f.countAllRc());
+    try testing.expectEqual(@as(u32, 1), try suppliedFieldRetainedBeforeCall(&f, f.procBody()));
 }
 
 test "RC a record moved into a call keeps the field read afterwards shared with the callee" {
@@ -20506,9 +20507,9 @@ test "RC a record moved into a call keeps the field read afterwards shared with 
     defer f.deinit();
 
     // The same shape, but the list read after the call is the pair's first:
-    // the callee and the pair both need it, so it stays retained across the
-    // call, and only the second list, which nothing reads again, is released
-    // before the call.
+    // the callee and the pair both need it, so the pair raises it for itself
+    // before the call, and the callee holds the only unit of the second
+    // list, which nothing reads again.
     const a = try f.local(f.list_i64);
     const b = try f.local(f.list_i64);
     const pair = try f.local(f.pair_list);
@@ -20527,10 +20528,10 @@ test "RC a record moved into a call keeps the field read afterwards shared with 
     _ = try f.addProc(&.{}, body, f.list_i64);
     try f.run();
 
-    try f.expectRc(pair, 1, 0, 0);
+    try f.expectRc(pair, 0, 0, 0);
     try f.expectRc(kept, 0, 0, 0);
-    try testing.expectEqual(@as(usize, 2), f.countAllRc());
-    try testing.expectEqual(@as(u32, 1), try takenFieldReleasedBeforeCall(&f, f.procBody()));
+    try testing.expectEqual(@as(usize, 1), f.countAllRc());
+    try testing.expectEqual(@as(u32, 0), try suppliedFieldRetainedBeforeCall(&f, f.procBody()));
 }
 
 /// The position, on the straight line from `start`, of the first `decref`
@@ -20746,10 +20747,11 @@ test "RC a record moved into a call on one branch gives up its unread field on e
     defer f.deinit();
 
     // Only one arm of the switch passes the pair to `sink`; the pair's second
-    // list is read after the arms rejoin. The calling arm retains the pair
-    // and releases its first list before the call. The other arm still holds
-    // that list when it reaches the join, so it releases it on its own edge
-    // and both arrive holding the second list alone.
+    // list is read after the arms rejoin. The calling arm moves the pair's
+    // unit into the call and raises only the second list for the pair. The
+    // other arm still holds the first list when it reaches the join, so it
+    // releases it on its own edge and both arrive holding the second list
+    // alone.
     const a = try f.local(f.list_i64);
     const b = try f.local(f.list_i64);
     const pair = try f.local(f.pair_list);
@@ -20781,10 +20783,11 @@ test "RC a record moved into a call on one branch gives up its unread field on e
     _ = try f.addProc(&.{}, body, f.list_i64);
     try f.run();
 
-    // One retain for the call, and one release of the first list per arm.
-    try f.expectRc(pair, 1, 0, 0);
+    // The calling arm's retain of the second list, and the other arm's
+    // release of the first.
+    try f.expectRc(pair, 0, 0, 0);
     try f.expectRc(kept, 0, 0, 0);
-    try testing.expectEqual(@as(usize, 3), f.countAllRc());
+    try testing.expectEqual(@as(usize, 2), f.countAllRc());
 }
 
 /// A caller that lends a pair's first list through `peek`, uses the pair as
