@@ -23711,6 +23711,75 @@ test "RC field death: a borrowed view of a nested record read after its dead slo
     try f.run();
 }
 
+/// A record's number is read, then a wrapper around the whole record is lent
+/// to a callee, then the record's number is read again. The wrapper borrows
+/// the record, and its use reads the record's list.
+fn checkListReadThroughWrapper(wrapper_kind: enum { tag, @"struct" }) (Allocator.Error || error{ TestUnexpectedResult, TestExpectedEqual })!void {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const record = try listAndNumberLayout(&f);
+    const wrapped = switch (wrapper_kind) {
+        .tag => try f.layouts.putTagUnion(&.{ .zst, record }),
+        .@"struct" => try f.layouts.putStructFields(&[_]layout_mod.StructField{
+            .{ .index = 0, .layout = record },
+            .{ .index = 1, .layout = .i64 },
+        }),
+    };
+
+    const param = try f.local(wrapped);
+    const shown = try f.local(.i64);
+    const inspect = try f.addProc(&.{param}, try f.assignI64(shown, 1, try f.ret(shown)), .i64);
+
+    const list = try f.local(f.list_i64);
+    const n = try f.local(.i64);
+    const rec = try f.local(record);
+    const first = try f.local(.i64);
+    const wrapper = try f.local(wrapped);
+    const inspected = try f.local(.i64);
+    const last = try f.local(.i64);
+
+    const read_last = try f.assignRefField(last, rec, 1, try f.ret(last));
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = inspected,
+        .proc = inspect,
+        .args = try f.span(&.{wrapper}),
+        .next = read_last,
+    } }, .test_fixture);
+    const wrap = switch (wrapper_kind) {
+        .tag => try f.assignTag(wrapper, 1, rec, call),
+        .@"struct" => try f.assignStruct(wrapper, &.{ rec, first }, call),
+    };
+    const read_first = try f.assignRefField(first, rec, 1, wrap);
+    const build = try f.assignStruct(rec, &.{ list, n }, read_first);
+    const n_assign = try f.assignI64(n, 7, build);
+    const caller = try f.addProc(&.{}, try f.assignList(list, &.{}, n_assign), .i64);
+    try f.run();
+
+    // The record is released once, after the callee has read the wrapper.
+    try testing.expectEqual(@as(usize, 0), f.countRc(rec, .incref));
+    var cursor = f.store.getProcSpecImmediate(caller).body.get().?;
+    var called = false;
+    var releases: usize = 0;
+    while (true) {
+        const stmt = f.store.getCFStmt(cursor);
+        if (stmt == .assign_call) called = true;
+        if (stmt == .decref) {
+            try testing.expect(called);
+            releases += 1;
+        }
+        cursor = body_clone.linearNextOrNull(stmt) orelse break;
+    }
+    try testing.expectEqual(@as(usize, 1), releases);
+}
+
+test "RC field death: a record's list read through a tag wrapped around the record" {
+    try checkListReadThroughWrapper(.tag);
+}
+
+test "RC field death: a record's list read through a struct wrapped around the record" {
+    try checkListReadThroughWrapper(.@"struct");
+}
+
 test "RC field death: a tag union field read for its discriminant and its payload on one arm" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();

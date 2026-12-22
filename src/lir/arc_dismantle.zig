@@ -906,9 +906,11 @@ const Analysis = struct {
         try candidate.whole_uses.append(self.gpa, stmt);
     }
 
-    /// Records a call or low-level result solved borrowed from a container
-    /// as one value. A result borrowed from a view or from a field read's
-    /// binding is a member of that read's borrow forest instead.
+    /// Records a call or low-level result, or an aggregate over a single
+    /// refcounted operand, solved borrowed from a container as one value: a
+    /// later use of it reads every stored unit of the container. A result
+    /// borrowed from a view or from a field read's binding is a member of that
+    /// read's borrow forest instead.
     fn noteLentResult(self: *Analysis, target: LIR.LocalId) Error!void {
         if (!self.rc_local[@backingInt(target)] or !self.solution.isBorrowed(target)) return;
         const lender = self.solution.borrowSourceOf(target) orelse return;
@@ -3018,10 +3020,12 @@ fn classifyStatement(
         .assign_struct => |stmt| {
             const fields = store.getLocalSpan(stmt.fields);
             for (0..GuardedList.borrowLen(fields)) |i| try analysis.useWholeAt(GuardedList.at(fields, i), current);
+            try analysis.noteLentResult(stmt.target);
             try analysis.noteDef(stmt.target, current);
         },
         .assign_tag => |stmt| {
             if (stmt.payload) |payload| try analysis.useWholeAt(payload, current);
+            try analysis.noteLentResult(stmt.target);
             try analysis.noteDef(stmt.target, current);
         },
         .store_struct => |stmt| {
