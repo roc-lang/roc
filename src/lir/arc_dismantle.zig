@@ -4485,8 +4485,8 @@ pub fn compute(
     // The reads of the container being solved whose call's receipt was
     // declined because the read retains (see `FieldRestitution`), keyed by
     // the read's statement.
-    var declined_receipts = std.AutoHashMapUnmanaged(LIR.CFStmtId, void).empty;
-    defer declined_receipts.deinit(gpa);
+    var declined_receipts = collections.DenseMap(LIR.CFStmtId, void).init(gpa);
+    defer declined_receipts.deinit();
     var held_views = std.AutoHashMapUnmanaged(u32, void).empty;
     defer held_views.deinit(gpa);
 
@@ -5491,7 +5491,7 @@ pub fn compute(
                         if ((receipt.field_mask & emptied_mask) == 0) continue;
                         const kind = read_kinds.get(receipt.projection) orelse dismantleInvariant("ARC dismantle lost a receipt's projection");
                         if (kind.consuming) continue;
-                        try declined_receipts.put(gpa, receipt.projection, {});
+                        try declined_receipts.put(receipt.projection, {});
                         declined_any = true;
                     }
                     if (!declined_any) break :attempt solved_mask;
