@@ -1174,6 +1174,13 @@ runtime_error_call_callees: collections.DenseMapUnmanaged(CIR.Expr.Idx, void) = 
 /// Top-level-equivalent expressions checked in a guarded hoist position. A
 /// root whose expression is in this set is published as a guarded root.
 hoist_guarded_exprs: std.AutoHashMapUnmanaged(CIR.Expr.Idx, void) = .{},
+/// How many destructure validations checking has recorded.
+hoist_validation_count: u32 = 0,
+/// The validations recorded inside each hoist-eligible expression that has
+/// any. A root of the expression evaluates them: pruning keeps no root of a
+/// runtime body whose expression holds a lambda, so none of them waits on a
+/// call.
+hoist_nested_validations: std.AutoHashMapUnmanaged(CIR.Expr.Idx, hoist_roots.ValidationRange) = .{},
 /// Sparse roots selected during checking. Publication consumes this slice and
 /// turns the entries into checked compile-time roots.
 selected_hoisted_roots: std.ArrayListUnmanaged(hoist_roots.SelectedHoistedRoot) = .empty,
@@ -2212,6 +2219,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .rejected_instantiation_exprs = .keyed,
     .runtime_error_call_callees = .keyed,
     .hoist_guarded_exprs = .keyed,
+    .hoist_validation_count = .keyed,
+    .hoist_nested_validations = .keyed,
     .selected_hoisted_roots = .keyed,
     .local_procedure_candidates = .settled,
     .local_procedure_candidate_stack = .frame_stack,
@@ -3886,6 +3895,8 @@ const HoistFrame = struct {
     binding_pattern: collections.OptionalId(CIR.Pattern.Idx),
     candidate_start: usize,
     deferred_dependency_start: usize,
+    /// How many validations checking had recorded when the frame opened.
+    validation_start: u32,
     promotion_dependency: collections.OptionalId(HoistPromotionDependencyId) = .none,
     has_runtime_dependency: bool = false,
     has_contextual_dependency: bool = false,
@@ -3916,7 +3927,8 @@ const HoistPatternValidation = hoist_roots.PatternValidation;
 
 const HoistDeferredPatternValidation = struct {
     validation: HoistPatternValidation,
-    owner_expr: ?CIR.Expr.Idx = null,
+    /// The validation's place in the order checking recorded them.
+    position: u32,
 };
 
 const HoistDeferredRoot = union(enum) {
@@ -4163,7 +4175,7 @@ const HoistSelectionTransaction = struct {
     const RootFinish = union(enum) {
         expr: struct { expr: CIR.Expr.Idx, pattern: ?CIR.Pattern.Idx },
         extraction: struct { pattern: CIR.Pattern.Idx, extraction: HoistPatternExtraction },
-        validation: struct { validation: HoistPatternValidation, owner_expr: ?CIR.Expr.Idx },
+        validation: HoistDeferredPatternValidation,
     };
 
     /// Pending staging work, innermost last. A root stages its expression's
@@ -4227,12 +4239,12 @@ const HoistSelectionTransaction = struct {
 
     fn stagePatternValidationRoot(
         self: *HoistSelectionTransaction,
-        validation: HoistPatternValidation,
-        owner_expr: ?CIR.Expr.Idx,
+        deferred: HoistDeferredPatternValidation,
     ) Allocator.Error!u32 {
+        const validation = deferred.validation;
         if (self.checker.hoist_selected_pattern_validations.get(validation.scrutinee_pattern)) |root_index| return root_index;
         if (self.staged_pattern_validations.get(validation.scrutinee_pattern)) |root_index| return root_index;
-        return self.runRoot(.{ .validation = .{ .validation = validation, .owner_expr = owner_expr } }, null, validation.base_expr);
+        return self.runRoot(.{ .validation = deferred }, null, validation.base_expr);
     }
 
     fn stageBindingRoot(
@@ -4337,6 +4349,7 @@ const HoistSelectionTransaction = struct {
                 try self.staged_roots.append(gpa, .{
                     .expr = expr_root.expr,
                     .pattern = .of(expr_root.pattern),
+                    .validations = self.checker.hoist_nested_validations.get(expr_root.expr) orelse .{},
                     .guarded = self.checker.hoist_guarded_exprs.contains(expr_root.expr),
                 });
                 try self.staged_exprs.put(gpa, expr_root.expr, root_index);
@@ -4349,19 +4362,22 @@ const HoistSelectionTransaction = struct {
                     .expr = extraction_root.extraction.base_expr,
                     .pattern = .some(extraction_root.pattern),
                     .body = .{ .pattern_extraction = extraction_root.extraction },
+                    .validations = self.checker.hoist_nested_validations.get(extraction_root.extraction.base_expr) orelse .{},
                     .guarded = self.checker.hoist_guarded_exprs.contains(extraction_root.extraction.base_expr),
                 });
                 try self.stageBindingAssociation(extraction_root.pattern, root_index);
             },
-            .validation => |validation_root| {
+            .validation => |deferred| {
+                const validation = deferred.validation;
+                const nested = self.checker.hoist_nested_validations.get(validation.base_expr);
                 try self.staged_roots.append(gpa, .{
-                    .expr = validation_root.validation.base_expr,
-                    .body = .{ .pattern_validation = validation_root.validation },
+                    .expr = validation.base_expr,
+                    .body = .{ .pattern_validation = validation },
                     .value_kind = .discarded,
-                    .validation_owner_expr = .of(validation_root.owner_expr),
-                    .guarded = self.checker.hoist_guarded_exprs.contains(validation_root.validation.base_expr),
+                    .validations = .{ .start = if (nested) |range| range.start else deferred.position, .end = deferred.position },
+                    .guarded = self.checker.hoist_guarded_exprs.contains(validation.base_expr),
                 });
-                try self.staged_pattern_validations.put(gpa, validation_root.validation.scrutinee_pattern, root_index);
+                try self.staged_pattern_validations.put(gpa, validation.scrutinee_pattern, root_index);
             },
         }
         return root_index;
@@ -7099,6 +7115,7 @@ fn openHoistFrame(self: *Self, expr: CIR.Expr.Idx, binding_rhs: bool, hoist_posi
         .binding_pattern = .of(if (binding_rhs) self.checking_binding_rhs_pattern else null),
         .candidate_start = self.hoist_expr_candidates.items.len,
         .deferred_dependency_start = self.hoist_deferred_roots.items.len,
+        .validation_start = self.hoist_validation_count,
     });
     self.last_hoist_result = null;
 }
@@ -7152,9 +7169,8 @@ fn finishHoistFrame(self: *Self, expr: CIR.Expr.Idx, does_fx: Fx) Allocator.Erro
         roles.binding_value;
     const current_covers_children = (can_cover_children and !frame.binding_rhs) or binding_rhs_can_cover_children;
     // Any eligible binding RHS suppresses smaller expression candidates, but
-    // only a pattern that can publish that RHS as a binding root may become a
-    // prospective owner for its deferred validation. Other patterns must
-    // bubble validation to an enclosing root or retain a dedicated validation root.
+    // only a pattern that can publish that RHS as a binding root evaluates
+    // the binding dependencies deferred within it.
     const current_covers_deferred_roots = current_covers_children and
         (!frame.binding_rhs or
             (if (frame.binding_pattern.get()) |pattern| self.patternCanOwnHoistedBindingRoot(pattern) else false));
@@ -7177,6 +7193,10 @@ fn finishHoistFrame(self: *Self, expr: CIR.Expr.Idx, does_fx: Fx) Allocator.Erro
     if (records_guarded_expr) {
         try self.hoist_guarded_exprs.ensureUnusedCapacity(self.gpa, 1);
     }
+    const records_nested_validations = semantically_eligible and self.hoist_validation_count != frame.validation_start;
+    if (records_nested_validations) {
+        try self.hoist_nested_validations.ensureUnusedCapacity(self.gpa, 1);
+    }
 
     const has_deferred_roots = self.hoist_deferred_roots.items.len > frame.deferred_dependency_start;
     const should_flush_deferred_roots = selection_allowed and has_deferred_roots and
@@ -7192,8 +7212,7 @@ fn finishHoistFrame(self: *Self, expr: CIR.Expr.Idx, does_fx: Fx) Allocator.Erro
             }
         }
         if (should_flush_deferred_roots) {
-            // Binding roots go first so post-solve pruning can let a kept live
-            // extraction subsume the dedicated validation root.
+            // A validation root follows the binding roots it may read.
             for (self.hoist_deferred_roots.items[frame.deferred_dependency_start..]) |deferred| {
                 switch (deferred) {
                     .binding => |pattern| _ = try transaction.stageBindingRoot(pattern),
@@ -7203,7 +7222,7 @@ fn finishHoistFrame(self: *Self, expr: CIR.Expr.Idx, does_fx: Fx) Allocator.Erro
             for (self.hoist_deferred_roots.items[frame.deferred_dependency_start..]) |deferred| {
                 switch (deferred) {
                     .binding => {},
-                    .pattern_validation => |pending| _ = try transaction.stagePatternValidationRoot(pending.validation, pending.owner_expr),
+                    .pattern_validation => |pending| _ = try transaction.stagePatternValidationRoot(pending),
                 }
             }
         }
@@ -7224,18 +7243,15 @@ fn finishHoistFrame(self: *Self, expr: CIR.Expr.Idx, does_fx: Fx) Allocator.Erro
     if (!selection_allowed or should_flush_deferred_roots) {
         self.hoist_deferred_roots.shrinkRetainingCapacity(frame.deferred_dependency_start);
     } else if (current_covers_deferred_roots) {
-        // The current expression may become the maximal selected owner. Keep a
-        // distinct validation root until post-solve pruning proves that it did,
-        // but consume binding dependencies that the expression evaluates locally.
+        // The expression evaluates its binding dependencies locally. Whether a
+        // published root evaluates a validation is known only at publication,
+        // so every validation stays deferred until it is staged.
         var retained = frame.deferred_dependency_start;
         for (self.hoist_deferred_roots.items[frame.deferred_dependency_start..]) |deferred| {
             switch (deferred) {
                 .binding => {},
-                .pattern_validation => |pending| {
-                    self.hoist_deferred_roots.items[retained] = .{ .pattern_validation = .{
-                        .validation = pending.validation,
-                        .owner_expr = expr,
-                    } };
+                .pattern_validation => {
+                    self.hoist_deferred_roots.items[retained] = deferred;
                     retained += 1;
                 },
             }
@@ -7244,6 +7260,10 @@ fn finishHoistFrame(self: *Self, expr: CIR.Expr.Idx, does_fx: Fx) Allocator.Erro
     }
 
     if (records_guarded_expr) self.hoist_guarded_exprs.putAssumeCapacity(expr, {});
+    if (records_nested_validations) self.hoist_nested_validations.putAssumeCapacity(expr, .{
+        .start = frame.validation_start,
+        .end = self.hoist_validation_count,
+    });
 
     const completed = CompletedHoistResult{
         .promotion_dependency = frame.promotion_dependency.get(),
@@ -7728,9 +7748,8 @@ fn recordHoistPatternProvenance(
 
 /// A pending destructure diagnostic is a strict compile-time demand on the
 /// complete scrutinee, independent of whether any binder is later referenced.
-/// Keep the demand pending until the maximal eligible enclosing expression is
-/// known; only then can selection decide whether that expression owns the
-/// validation or a dedicated validation root is necessary.
+/// Checked publication drops the resulting validation root when another
+/// published root evaluates the destructure.
 fn recordHoistPatternValidationCandidate(
     self: *Self,
     pattern: CIR.Pattern.Idx,
@@ -7748,8 +7767,14 @@ fn recordHoistPatternValidationCandidate(
             .scrutinee_pattern = pattern,
             .erase_runtime = !try self.patternIntroducesValueBinding(pattern),
         },
+        .position = self.nextHoistValidationPosition(),
     } });
     self.problems.markPendingStaticExhaustivenessEmpirical(.{ .destructure_pattern = pattern });
+}
+
+fn nextHoistValidationPosition(self: *Self) u32 {
+    defer self.hoist_validation_count += 1;
+    return self.hoist_validation_count;
 }
 
 fn patternIntroducesValueBinding(self: *const Self, root: CIR.Pattern.Idx) Allocator.Error!bool {
@@ -8158,7 +8183,10 @@ fn ensureHoistedPatternExtractionRoot(
 fn ensureHoistedPatternValidationRoot(self: *Self, validation: HoistPatternValidation) Allocator.Error!u32 {
     var transaction = HoistSelectionTransaction.init(self);
     defer transaction.deinit();
-    const root_index = try transaction.stagePatternValidationRoot(validation, null);
+    const root_index = try transaction.stagePatternValidationRoot(.{
+        .validation = validation,
+        .position = self.nextHoistValidationPosition(),
+    });
     try transaction.commit();
     return root_index;
 }
@@ -8577,6 +8605,8 @@ const HoistSelectionTestState = struct {
         checker.hoist_retired_binders = .{};
         checker.rejected_instantiation_exprs = .{};
         checker.hoist_guarded_exprs = .{};
+        checker.hoist_validation_count = 0;
+        checker.hoist_nested_validations = .{};
         checker.selected_hoisted_roots = .empty;
         checker.last_hoist_result = null;
         checker.hoist_promotion_dependencies = .empty;
@@ -8614,6 +8644,7 @@ const HoistSelectionTestState = struct {
         self.checker.hoist_retired_binders.deinit(self.allocator);
         self.checker.rejected_instantiation_exprs.deinit(self.allocator);
         self.checker.hoist_guarded_exprs.deinit(self.allocator);
+        self.checker.hoist_nested_validations.deinit(self.allocator);
         for (self.checker.selected_hoisted_roots.items) |*root| {
             hoist_roots.deinitSelectedRoot(self.allocator, root);
         }

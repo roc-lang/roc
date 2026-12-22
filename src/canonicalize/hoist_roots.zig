@@ -49,6 +49,14 @@ pub const ValueKind = enum(u8) {
     proven_data_constant,
 };
 
+/// A run of the destructure validations checking recorded in one module, by
+/// the order it recorded them. Checking records a validation once its
+/// right-hand side is checked, so those inside one expression are contiguous.
+pub const ValidationRange = extern struct {
+    start: u32 = 0,
+    end: u32 = 0,
+};
+
 /// A root selected during checking for compile-time evaluation.
 ///
 /// This is producer-side data, not a permanent analysis summary. It is passed
@@ -70,10 +78,9 @@ pub const SelectedHoistedRoot = struct {
     /// Whether finalization archives data, archives an exact callable, or
     /// discards a validation-only result.
     value_kind: ValueKind = .data_constant,
-    /// Prospective expression root that subsumes this validation when that
-    /// expression is published with an eligible request. Selection metadata;
-    /// checked artifact publication does not persist it.
-    validation_owner_expr: collections.OptionalId(CIR.Expr.Idx) = .none,
+    /// The validations inside `expr`, which evaluating it decides. For a
+    /// `.pattern_validation` body, `end` is the root's own position.
+    validations: ValidationRange = .{},
     /// Whether the root's expression is reached only through a branch, guard,
     /// loop body, or expect body. A guarded root whose evaluation crashes is
     /// not a diagnostic: the original expression stays in runtime lowering.

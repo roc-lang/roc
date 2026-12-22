@@ -9250,12 +9250,22 @@ A non-exhaustive destructure in an unguarded runtime position is itself a strict
 compile-time demand when its right-hand side is top-level-equivalent. This demand
 does not depend on whether the pattern contains a binder or whether any binder is
 later referenced. The checker records the complete checked source pattern and
-right-hand side as a deferred validation candidate, together with the prospective
-maximal expression root that can own its evaluation. The candidate retains a
-dedicated validation candidate until request eligibility establishes that the
-published expression owner or a live-binder extraction will run. This prevents a
-non-concrete or otherwise rejected prospective owner from losing the validation,
-while a kept owner prevents the right-hand side from evaluating twice.
+right-hand side as a deferred validation candidate, which selects a validation
+root of its own. Only request eligibility establishes which roots run, so
+checked publication decides whether that root is needed: it is dropped exactly
+when a requested root evaluates the destructure already, either by extracting a
+binder of the same pattern or because the root's expression holds the
+destructure. A validation therefore survives when every root around it is
+rejected or not concrete, and its right-hand side is evaluated once when one of
+them runs.
+
+Publication reads which roots hold a destructure from what checking recorded;
+it walks no expression to find out. Checking numbers the validations in the
+order it records them, each once its right-hand side is checked, so the
+validations inside one expression are contiguous, and each selected root
+carries that range (`SelectedHoistedRoot.validations`). An expression that
+holds a lambda is not a root of a runtime body, so a root evaluates every
+validation in its range without waiting on a call.
 
 A surviving validation-only root evaluates the right-hand side and matches the
 complete source pattern, but its successful result is discarded rather than
@@ -9280,11 +9290,13 @@ Empirical validation decides only the sites that compile-time evaluation alone
 reaches.
 
 One site can be evaluated by more than one root. Every pattern root of a
-top-level destructure matches the shared right-hand side against the complete
-pattern, so a site the first of them replaces is evaluated by each: checked
-publication names all of them in the site's `compile_time_replaced_by_roots`
-policy, the first being the root that replaces the site's source occurrence,
-and any of them may decide it. Every instance root of a polymorphic constant
+destructure matches the shared right-hand side against the complete pattern,
+so a site the first of them replaces is evaluated by each. Roots also nest: a
+root whose expression holds another root's destructure evaluates its sites
+again. Checked publication names every root whose claimed tree holds the site in
+the site's `compile_time_replaced_by_roots` policy (`SiteEvaluators`), the
+first being the root that replaces the site's source occurrence, and any of
+them may decide it. Every instance root of a polymorphic constant
 runs the constant's body. (A function's sites are checked as runtime code, so
 checking reports a missing case there statically, and a root reaching it
 crashes.) The first failure reports the site's diagnostic; it stays pending,
