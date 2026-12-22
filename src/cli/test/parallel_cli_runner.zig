@@ -633,6 +633,7 @@ const CustomCase = enum {
     watch_inputs_reject_absolute_import,
     absolute_platform_path_check_build_reject,
     watch_completed_run_refresh_reruns,
+    watch_missing_inputs_rest,
     issue_13420_watch_leaves_no_zig_cache_in_cwd,
     hot_reload_dev_shim,
     hot_reload_dev_shim_boxy_unit_images,
@@ -1020,6 +1021,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .watch_inputs_reject_absolute_import,
         .absolute_platform_path_check_build_reject,
         .watch_completed_run_refresh_reruns,
+        .watch_missing_inputs_rest,
         .issue_13420_watch_leaves_no_zig_cache_in_cwd,
         .hot_reload_dev_shim,
         .hot_reload_dev_shim_boxy_unit_images,
@@ -3838,6 +3840,7 @@ const subcommand_cases = [_]CliCase{
     // `roc run` reports, instead of accepting the app.
     .{ .id = 0, .suite = .subcommands, .name = "issue 11714: check and build reject an absolute platform path", .body = .{ .custom = .absolute_platform_path_check_build_reject } },
     .{ .id = 0, .suite = .subcommands, .name = "roc check --watch reruns when completed child snapshot is stale", .skip = .{ .windows = "watch refresh race test uses a POSIX wrapper script" }, .body = .{ .custom = .watch_completed_run_refresh_reruns } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc check --watch rests while its missing imports stay missing", .body = .{ .custom = .watch_missing_inputs_rest } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13420: roc check --watch leaves no .zig-cache in the working directory", .body = .{ .custom = .issue_13420_watch_leaves_no_zig_cache_in_cwd } },
     .{ .id = 0, .suite = .subcommands, .name = "roc --watch hot reloads dev shim code", .skip = .{ .windows = "generated hot-reload test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_dev_shim } },
     .{ .id = 0, .suite = .subcommands, .name = "boxy roc --watch with a cache hot reloads dev shim code composed from unit images", .skip = .{ .windows = "generated hot-reload test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_dev_shim_boxy_unit_images } },
@@ -8285,6 +8288,7 @@ fn runCustomCase(
         .watch_inputs_reject_absolute_import => customWatchInputsRejectAbsoluteImport(io, allocator, &env, &timer, timeout_ms),
         .absolute_platform_path_check_build_reject => customAbsolutePlatformPathCheckBuildReject(io, allocator, &env, &timer, timeout_ms),
         .watch_completed_run_refresh_reruns => customWatchCompletedRunRefreshReruns(io, allocator, &env, &timer, timeout_ms),
+        .watch_missing_inputs_rest => customWatchMissingInputsRest(io, allocator, &env, &timer, timeout_ms),
         .issue_13420_watch_leaves_no_zig_cache_in_cwd => customIssue13420WatchLeavesNoZigCacheInCwd(io, allocator, &env, &timer, timeout_ms),
         .hot_reload_dev_shim => customHotReloadDevShim(io, allocator, &env, &timer, timeout_ms, .lss_no_cache),
         .hot_reload_dev_shim_boxy_unit_images => customHotReloadDevShim(io, allocator, &env, &timer, timeout_ms, .boxy_cache),
@@ -8998,6 +9002,62 @@ fn customWatchCompletedRunRefreshReruns(
         return customFailure(allocator, timer, "watch wrapper did not record the post-child source edit: {}", .{err});
     };
 
+    return null;
+}
+
+/// Nothing changes while the command runs, so it must check once and then
+/// wait. Each missing input is a path the compiler and the watching process
+/// both classify: one with no file, and two that descend through a file.
+fn customWatchMissingInputsRest(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    for ([_]struct { name: []const u8, source: []const u8 }{
+        .{ .name = "PlainFile", .source = "not a directory\n" },
+        .{ .name = "App.roc", .source =
+        \\import Missing
+        \\import PlainFile/Child
+        \\import "PlainFile/note.txt" as note : Str
+        \\
+        \\App := [].{
+        \\    text : Str
+        \\    text = note
+        \\}
+        \\
+        },
+    }) |file| {
+        const path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, file.name }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate the path of {s}: {}", .{ file.name, err });
+        defer allocator.free(path);
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = file.source }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to write {s}: {}", .{ file.name, err });
+    }
+
+    const remaining_timeout_ms = childCommandTimeoutMs(timer, timeout_ms) orelse
+        return timeoutFailure(allocator, timer, .run, "case timeout exhausted before roc check --watch started");
+    const result = runRawInEnv(
+        io,
+        allocator,
+        env,
+        &.{ roc_binary_path, "check", "--watch", "--no-cache", "App.roc" },
+        env.dirs.work_dir,
+        null,
+        @min(remaining_timeout_ms, 8_000),
+    ) catch |err| return customInfraFailure(allocator, timer, "roc check --watch spawn error: {}", .{err});
+
+    if (!processTimedOut(result.stderr)) {
+        return customFailure(allocator, timer, "roc check --watch exited before timeout", .{});
+    }
+    const reports = countOccurrences(result.stderr, "module not found");
+    if (reports != 2) {
+        return customFailure(allocator, timer, "expected one check reporting two missing modules, got {d} reports", .{reports});
+    }
+    if (std.mem.find(u8, result.stderr, "change detected; rerunning") != null) {
+        return customFailure(allocator, timer, "roc check --watch reran though no input changed", .{});
+    }
     return null;
 }
 

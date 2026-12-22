@@ -698,7 +698,6 @@ fn osReadFile(_: ?*anyopaque, std_io: std.Io, path: []const u8, allocator: Alloc
         error.NetworkNotFound,
         error.NoDevice,
         error.NoSpaceLeft,
-        error.NotDir,
         error.NotOpenForReading,
         error.PathAlreadyExists,
         error.PermissionDenied,
@@ -712,7 +711,8 @@ fn osReadFile(_: ?*anyopaque, std_io: std.Io, path: []const u8, allocator: Alloc
         error.Unexpected,
         error.WouldBlock,
         => error.IoError,
-        error.FileNotFound => error.FileNotFound,
+        // A path that descends through a file names nothing.
+        error.FileNotFound, error.NotDir => error.FileNotFound,
         error.AccessDenied => error.AccessDenied,
         error.OutOfMemory => error.OutOfMemory,
         error.StreamTooLong => error.StreamTooLong,
@@ -733,7 +733,6 @@ fn osReadFileInto(_: ?*anyopaque, std_io: std.Io, path: []const u8, buffer: []u8
         error.NetworkNotFound,
         error.NoDevice,
         error.NoSpaceLeft,
-        error.NotDir,
         error.PathAlreadyExists,
         error.PermissionDenied,
         error.PipeBusy,
@@ -745,7 +744,8 @@ fn osReadFileInto(_: ?*anyopaque, std_io: std.Io, path: []const u8, buffer: []u8
         error.Unexpected,
         error.WouldBlock,
         => error.IoError,
-        error.FileNotFound => error.FileNotFound,
+        // A path that descends through a file names nothing.
+        error.FileNotFound, error.NotDir => error.FileNotFound,
         error.AccessDenied => error.AccessDenied,
     };
     defer file.close(std_io);
@@ -1699,7 +1699,7 @@ test "default() returns an Io" {
     try std.testing.expectEqualStrings("b", fs.baseName("a/b"));
 }
 
-test "OS stat finds nothing at a path whose parent is a file" {
+test "OS stats and reads find nothing at a path whose parent is a file" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const fs = os(allocator, allocator, io);
@@ -1711,6 +1711,9 @@ test "OS stat finds nothing at a path whose parent is a file" {
     const path = try std.fs.path.join(allocator, &.{ root, "file", "child" });
     defer allocator.free(path);
     try std.testing.expectError(error.FileNotFound, fs.stat(path));
+    try std.testing.expectError(error.FileNotFound, fs.readFile(path, allocator));
+    var buffer: [1]u8 = undefined;
+    try std.testing.expectError(error.FileNotFound, fs.readFileInto(path, &buffer));
 }
 
 test "OS filesystem mutations preserve NotDir" {
