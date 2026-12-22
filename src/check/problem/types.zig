@@ -1129,6 +1129,8 @@ pub const MatchAltBinderMissing = struct {
 pub const DiscardedVarUpdate = struct {
     /// The discarded method call.
     expr_region: base.Region,
+    /// The called method's name, without the `.` before it.
+    method_name_region: base.Region,
     /// The `var` the method was called on.
     var_ident: Ident.Idx,
 };
