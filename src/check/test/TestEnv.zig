@@ -25,7 +25,7 @@ const testing = std.testing;
 const compiled_builtins = @import("compiled_builtins");
 
 /// Errors that can occur while constructing or using a check test environment.
-pub const TestEnvError = Allocator.Error || error{ WriteFailed, TestExpectedEqual, TestUnexpectedResult, CorruptEmbeddedBuiltins };
+pub const TestEnvError = Allocator.Error || error{ WriteFailed, TestExpectedEqual, TestUnexpectedResult };
 
 gpa: std.mem.Allocator,
 module_env: *ModuleEnv,

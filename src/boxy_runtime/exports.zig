@@ -24,6 +24,14 @@ fn ops() *RocOps {
     return builtins.in_process_host.ops();
 }
 
+/// Send what this runtime reports through its own copy of the builtins to
+/// `diagnostics`. The machine-code shim calls this in an isolated-effects
+/// process, where it records what the Roc code does (design.md "Isolated
+/// Effects").
+pub fn roc_desc_redirect_diagnostics(diagnostics: *const builtins.in_process_host.SymbolDiagnostics) callconv(.c) void {
+    builtins.in_process_host.redirectSymbolDiagnostics(diagnostics.*);
+}
+
 fn items(comptime T: type, count: u32, ptr: ?[*]const T) []const T {
     if (count == 0) return &.{};
     return ptr.?[0..count];
@@ -251,9 +259,13 @@ pub fn roc_desc_closure_reuse(
     const old = reuse orelse return roc_desc_closure(callable_fn, record, hot_reload_code_ref, hot_reload_drop, hot_reload_copy);
     const record_desc = captureRecordDesc(record);
     const prefix = hotReloadPrefix(hot_reload_drop);
-    const old_capture = erased.capturePtr(old) + prefix;
-    const capacity = readWord(old_capture + @sizeOf(usize));
-    if (record_desc.size <= capacity and (unique != 0 or builtins.utils.isUnique(old, ops()))) {
+    // A loop step slot's room is its own capacity word (design.md "Loop Step
+    // Slots"), whatever it holds; a heap callable's is its record's.
+    const capacity = if (erased.isSlot(old))
+        erased.slotCapacity(old) -| prefix
+    else
+        readWord(erased.capturePtr(old) + prefix + @sizeOf(usize));
+    if (record_desc.size <= capacity and (unique != 0 or erased.isUnique(old))) {
         const payload = erased.payloadPtr(old);
         if (payload.on_drop) |old_drop| old_drop(erased.capturePtr(old), ops());
         writeClosure(old, callable_fn, record, record_desc, capacity, hot_reload_code_ref, hot_reload_drop, hot_reload_copy);
