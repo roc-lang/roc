@@ -142,7 +142,9 @@ pub const Task = union(enum) {
     /// in presence slots: the types its scheme takes and the arguments'.
     /// `hand_on` marks a call in result position of a promoted local
     /// procedure, which may receive the body's reuse allocation.
-    finish_call: struct { callee: WorkerId, hidden: []Word, bound: []const TypeId, arg_types: []const TypeId, ret: TypeId, result: TypeId, hand_on: bool = false },
+    /// `step_slot` marks the call producing a loop's iterable that is itself
+    /// its iterator, which receives the loop's step slot.
+    finish_call: struct { callee: WorkerId, hidden: []Word, bound: []const TypeId, arg_types: []const TypeId, ret: TypeId, result: TypeId, hand_on: bool = false, step_slot: bool = false },
     finish_erased_call: struct { fn_ty: TypeId, arg_count: u32, result: TypeId },
     /// `type_only_types` are the types of the operation's type-only
     /// operands (`LowLevel.typeOnlyOperands`), which have no values.
@@ -169,7 +171,7 @@ pub const Task = union(enum) {
     /// Push the `Numeral` argument of a `from_numeral` call.
     numeral_arg: struct { literal: NumeralLiteral, ty: TypeId },
     /// Pop a `for` loop's iterable and run the loop.
-    for_start: struct { loop: u32, pattern: PatternId, body: ExprId, plan: static_dispatch.IteratorForPlanId },
+    for_start: struct { loop: u32, pattern: PatternId, body: ExprId, plan: static_dispatch.IteratorForPlanId, iterable_is_iterator: bool },
     /// Rebind a merge's binders to their values where its branches start.
     restore_merge: MergeId,
     /// Rebind the binders a match guard reassigns to their versions after
@@ -270,7 +272,7 @@ pub const Task = union(enum) {
     /// reach and call its worker `callee` with `captures`, the arguments
     /// (adapted from `arg_types` to `params` when `arg_types` is not empty),
     /// and its table at `inputs` (`finishDirectLocalCall`).
-    finish_direct_local_call: struct { callee: WorkerId, captures: []const LocalId, inputs: []const Word, params: []const TypeId, arg_types: []const TypeId, ret: TypeId, result: TypeId, hand_on: bool = false },
+    finish_direct_local_call: struct { callee: WorkerId, captures: []const LocalId, inputs: []const Word, params: []const TypeId, arg_types: []const TypeId, ret: TypeId, result: TypeId, hand_on: bool = false, step_slot: bool = false },
     /// Push an interpolation's literal segments as the `List(Str)` of `ty`.
     segments_arg: struct { expr: ExprId, ty: TypeId },
     /// Pop an interpolation's assembler and call it with the interpolated
@@ -909,20 +911,67 @@ pub const Builder = struct {
     /// capacity, which a dynamic packing repacks, or the closed capture
     /// layout `static`, which a packing of that same layout repacks.
     reuse_kind: ReuseKind = .none,
+    /// Set while packing a closure that is in `result_exprs`: in a step slot
+    /// variant, the one packing that fills the loop's step slot (design.md
+    /// "Loop Step Slots").
+    slot_packing: bool = false,
+    /// The `for` loop iterables that are themselves the iterator the loop
+    /// steps: the call producing one receives the loop's step slot.
+    step_slot_exprs: collections.DenseMapUnmanaged(ExprId, void) = .empty,
+    /// Set by a call task whose expression is in `step_slot_exprs`, for the
+    /// call it finishes next.
+    step_slot_armed: bool = false,
 
     pub const ReuseKind = lower.ReuseKind;
 
     /// The reuse argument for a packing emitted in the body, consumed:
-    /// later packings start fresh.
+    /// later packings start fresh. A step slot is consumed only by the
+    /// packing of a result's closure (`slot_packing`), whatever its capture.
     pub fn takeReuse(self: *Builder, kind: enum { dynamic, static }) ?LocalId {
         if (!self.reuse_available or self.emitting_entry) return null;
         switch (self.reuse_kind) {
             .none => return null,
             .dynamic => if (kind != .dynamic) return null,
             .static => if (kind != .static) return null,
+            .slot => if (!self.slot_packing) return null,
         }
         self.reuse_available = false;
         return self.reuse_arg;
+    }
+
+    /// Record how this step slot variant's body fills its slot.
+    fn addSlotFill(self: *Builder, slot_fill: lower.SlotFill) Allocator.Error!void {
+        try self.program.worker(self.worker_id).slot_fills.append(self.program.arena.allocator(), slot_fill);
+    }
+
+    /// Where the table of a call of `callee` at `inputs` is, for a step slot
+    /// handed to it: none, a word of this worker's table when it reads this
+    /// worker's inputs, or the static table it folds to.
+    fn slotTable(self: *Builder, callee: WorkerId, inputs: []const Word) Allocator.Error!lower.SlotTable {
+        if (inputs.len == 0 and self.program.inputCount(callee) == 0) return .none;
+        const word = try self.tableWord(callee, inputs);
+        const id = switch (word) {
+            .static => |value| return .{ .static = staticTableNode(value) },
+            .recipe => |named| self.recipes.resolve(named),
+        };
+        if (!try self.readsInputs(id)) return .{ .static = staticTableNode(try self.foldWord(id)) };
+        // The call reads the table from where this worker holds it, which
+        // the call's own arguments materialize next in either case.
+        _ = try self.materialize(word);
+        return switch (self.recipes.get(id)) {
+            .input => |index| .{ .word = index },
+            .scope_table, .inherited, .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => .{
+                .word = @intCast(self.program.inputCount(self.worker_id) + (std.mem.findScalar(Tables.RecipeId, self.slots.items, id) orelse invariant("a hand-on table read from this worker's table has no slot of it"))),
+            },
+        };
+    }
+
+    /// The static table a folded table word names.
+    fn staticTableNode(word: StaticDescs.CaptureWord) u32 {
+        return switch (word) {
+            .table => |table| table,
+            .desc, .scoped_desc, .callable, .node, .zero, .int => invariant("a callee's type table folded to a word that is no table"),
+        };
     }
 
     /// Hand this body's unconsumed reuse allocation to a direct call of
@@ -932,13 +981,54 @@ pub const Builder = struct {
     /// returned. Only a local procedure only direct calls reach, or a
     /// top-level procedure's template this lowering defines, has such
     /// variants (`Program.takesReuse`).
-    pub fn handOnReuse(self: *Builder, hand_on: bool, callee: *WorkerId, ret: TypeId) Allocator.Error!?LocalId {
+    ///
+    /// A step slot is handed to the callee's step slot variant
+    /// (`Program.slotVariant`), imported ones included, and the hand-on is
+    /// recorded as one way this body fills it, with the callee's table at
+    /// `inputs`.
+    pub fn handOnReuse(self: *Builder, hand_on: bool, callee: *WorkerId, ret: TypeId, inputs: []const Word) Allocator.Error!?LocalId {
         if (!hand_on or !self.reuse_available or self.emitting_entry or self.reuse_kind == .none) return null;
-        if (!self.program.takesReuse(callee.*)) return null;
         if (try self.program.converter().erasedResultSlots(ret) != .single) return null;
-        callee.* = try self.program.reuseVariant(callee.*, self.reuse_kind);
+        if (self.reuse_kind == .slot) {
+            const variant = try self.program.slotVariant(callee.*) orelse return null;
+            // A call of this body's own procedure fills the slot as this
+            // body does.
+            if (!self.isSelf(variant)) try self.addSlotFill(.{ .via = .{ .callee = variant, .table = try self.slotTable(variant, inputs) } });
+            callee.* = variant;
+        } else {
+            if (!self.program.takesReuse(callee.*)) return null;
+            callee.* = try self.program.reuseVariant(callee.*, self.reuse_kind);
+        }
         self.reuse_available = false;
         return self.reuse_arg;
+    }
+
+    /// The step slot a loop hands to the direct call of `callee.*` producing
+    /// its iterator, whose result `ret` holds exactly one erased-callable
+    /// slot, with its table at `inputs` (design.md "Loop Step Slots"):
+    /// `callee.*` becomes its step slot variant. Null when it has none, or
+    /// when its table reads this worker's inputs, which leave the slot's
+    /// size unknown until run time.
+    fn handOnStepSlot(self: *Builder, callee: *WorkerId, ret: TypeId, inputs: []const Word) Allocator.Error!?LocalId {
+        if (self.emitting_entry) return null;
+        if (try self.program.converter().erasedResultSlots(ret) != .single) return null;
+        // A call of this worker at its own inputs reads the table this
+        // worker holds, which is known only at run time.
+        if (self.isSelf(callee.*) and self.table_local != null and self.isOwnInputs(inputs)) return null;
+        // A slot variant takes its original's inputs, so the original's
+        // table decides before the variant is made.
+        const table = try self.slotTable(callee.*, inputs);
+        switch (table) {
+            .none, .static => {},
+            .word => return null,
+        }
+        const variant = try self.program.slotVariant(callee.*) orelse return null;
+        const slot = try self.closedLocal(try self.erasedLayout());
+        try self.emitDyn(slot, .{ .erased_slot = .{ .capacity = 0 } });
+        const stmt = self.last_stmt orelse invariant("a step slot's statement was not the last emitted");
+        try self.program.step_slots.append(self.allocator, .{ .stmt = stmt, .callee = variant, .table = table });
+        callee.* = variant;
+        return slot;
     }
 
     /// Record `root` and every expression whose value is a part of its
@@ -1045,6 +1135,7 @@ pub const Builder = struct {
         self.value_destinations.deinit(self.allocator);
         self.tail_exprs.deinit(self.allocator);
         self.result_exprs.deinit(self.allocator);
+        self.step_slot_exprs.deinit(self.allocator);
         self.reuse_at_joins.deinit(self.allocator);
         self.tail_calls.deinit();
         self.merges.deinit(self.allocator);
@@ -3759,7 +3850,7 @@ pub const Builder = struct {
                 const plan = self.view.view.static_dispatch_plans.iterator_for_plans.items()[@backingInt(call.plan)];
                 const iterator_ty = try self.convert(plan.iterator_ty);
                 const list = try self.buildList(try self.convert(plan.interpolationSite().seed_list_ty), values);
-                const iterator = try self.emitDispatch(plan.iter.resolution, plan.iter.callable_ty, &.{list}, iterator_ty);
+                const iterator = try self.emitDispatch(plan.iter.resolution, plan.iter.callable_ty, &.{list}, iterator_ty, false);
                 try self.pushValue(try self.emitErasedCall(call.assembler, call.assembler_ty, &.{iterator}, call.result));
             },
             .finish_str_from_parts => |call| {
@@ -3792,6 +3883,7 @@ pub const Builder = struct {
             .finish_local_call => |call| try self.finishLocalCall(call.closure, call.words, call.params, call.ret, call.arg_types, call.result),
             .finish_direct_local_call => |call| {
                 self.hand_on_armed = call.hand_on;
+                self.step_slot_armed = call.step_slot;
                 try self.finishDirectLocalCall(call.callee, call.captures, call.inputs, call.params, call.arg_types, call.ret, call.result);
             },
             .finish_hash => |hash| {
@@ -3883,11 +3975,12 @@ pub const Builder = struct {
                 // availability the body's end bounds, and from its breaks.
                 self.reuse_available = self.reuse_available and loop.breaks_leave_reuse;
             },
-            .for_start => |for_| try self.forStart(for_.loop, for_.pattern, for_.body, for_.plan),
+            .for_start => |for_| try self.forStart(for_.loop, for_.pattern, for_.body, for_.plan, for_.iterable_is_iterator),
             .numeral_arg => |arg| try self.pushValue(try self.numeralArgument(arg.literal, arg.ty)),
             .finish_call => |call| {
                 defer self.allocator.free(call.hidden);
                 self.hand_on_armed = call.hand_on;
+                self.step_slot_armed = call.step_slot;
                 try self.finishCall(call.callee, call.hidden, call.bound, call.arg_types, call.ret, call.result);
             },
             .finish_low_level => |ll| try self.finishLowLevel(ll.op, ll.arg_count, ll.result, ll.arg_types, ll.type_only_types),
@@ -4888,7 +4981,7 @@ pub const Builder = struct {
         };
         const try_ty = try self.program.converter().nominalAt(self.module, ret, &.{ result_ty, try self.convert(row) });
         try self.push(.{ .finish_literal_conversion = .{ .node = node, .kind = kind, .try_ty = try_ty, .result = result_ty } });
-        try self.lowerDispatchAt(plan_id, try_ty);
+        try self.lowerDispatchAt(plan_id, try_ty, false);
     }
 
     /// Pop a literal conversion's `Try` result: push its `Ok` payload at
@@ -6268,7 +6361,7 @@ pub const Builder = struct {
         const related = relation.related;
         defer self.allocator.free(related);
         scheme.per_call = false;
-        const callee = try self.program.lambdaWorker(scope_worker, lambda_expr, per_call_worker.captures, per_call_worker.capture_types, generic_fn, scheme);
+        const callee = try self.program.lambdaWorker(scope_worker, lambda_expr, per_call_worker.captures, per_call_worker.capture_types, generic_fn, scheme, null);
         const values = try arena.alloc(LocalId, if (static_captures) 0 else per_call_worker.captures.len);
         if (!static_captures) {
             const declared = self.declared_captures.get(lambda_expr);
@@ -6793,7 +6886,7 @@ pub const Builder = struct {
         const capture_types = try self.allocator.alloc(TypeId, captures.len);
         defer self.allocator.free(capture_types);
         for (captures, capture_types) |capture, *capture_ty| capture_ty.* = try self.capturedType(capture.pattern, try self.program.converter().convert(self.module, self.bodies().patternType(capture.pattern), env));
-        return try self.program.lambdaWorker(outer, lambda_expr, captures, capture_types, fn_ty, own);
+        return try self.program.lambdaWorker(outer, lambda_expr, captures, capture_types, fn_ty, own, null);
     }
 
     /// The scope a function value of local procedure `local` is built in.
@@ -7164,6 +7257,7 @@ pub const Builder = struct {
                 .ret = ret,
                 .result = try self.exprType(expr_id),
                 .hand_on = self.result_exprs.contains(expr_id),
+                .step_slot = self.step_slot_exprs.contains(expr_id),
             } });
             return try self.pushExprsReversed(call.args);
         }
@@ -7222,6 +7316,7 @@ pub const Builder = struct {
             .ret = function.ret,
             .result = try self.exprType(expr_id),
             .hand_on = self.result_exprs.contains(expr_id),
+            .step_slot = self.step_slot_exprs.contains(expr_id),
         } });
         try self.pushExprsReversed(call.args);
     }
@@ -7244,7 +7339,11 @@ pub const Builder = struct {
         var target_worker = callee;
         const hand_on = self.hand_on_armed;
         self.hand_on_armed = false;
-        const reuse = try self.handOnReuse(hand_on, &target_worker, ret);
+        const step_slot = self.step_slot_armed;
+        self.step_slot_armed = false;
+        // A call producing a loop's iterable that is its iterator receives
+        // the loop's step slot instead.
+        const reuse = if (step_slot) try self.handOnStepSlot(&target_worker, ret, inputs) else try self.handOnReuse(hand_on, &target_worker, ret, inputs);
         const table: ?LocalId = if (self.isOwnTable(target_worker, inputs)) self.table_local else try self.tableLocal(target_worker, inputs);
         const all = try self.allocator.alloc(LocalId, captures.len + args.len + @intFromBool(table != null) + @intFromBool(reuse != null));
         defer self.allocator.free(all);
@@ -7749,7 +7848,7 @@ pub const Builder = struct {
         for (captures, capture_types) |capture, *capture_ty| {
             capture_ty.* = try self.program.converter().convert(owner.module, owner_view.bodies().patternType(capture.pattern), generic);
         }
-        return try self.program.lambdaWorker(owner_worker, lambda_expr, captures, capture_types, generic_fn, own);
+        return try self.program.lambdaWorker(owner_worker, lambda_expr, captures, capture_types, generic_fn, own, null);
     }
 
     /// A template worker's evidence parameters.
@@ -7984,6 +8083,7 @@ pub const Builder = struct {
             .ret = instance.ret,
             .result = try self.exprType(expr_id),
             .hand_on = top_level and self.result_exprs.contains(expr_id),
+            .step_slot = top_level and self.step_slot_exprs.contains(expr_id),
         } });
         try self.pushExprsReversed(call.args);
     }
@@ -9669,7 +9769,7 @@ pub const Builder = struct {
                         // must remain an explicit operation.
                         if (dyn.desc != self.store.localDyn(result).?.desc) return false;
                     },
-                    .frame_alloc, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record_update, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .closure, .view, .adapt => return false,
+                    .frame_alloc, .erased_slot, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record_update, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .closure, .view, .adapt => return false,
                 }
                 op.target = result;
             },
@@ -9691,6 +9791,8 @@ pub const Builder = struct {
         defer self.allocator.free(explicit);
         const hand_on = self.hand_on_armed;
         self.hand_on_armed = false;
+        const step_slot = self.step_slot_armed;
+        self.step_slot_armed = false;
         // Checking identifies compiler-provided operations explicitly. Emit
         // that operation at its checked instantiation, using the same path
         // as the wrapper's own body, rather than calling the wrapper.
@@ -9715,7 +9817,9 @@ pub const Builder = struct {
         // A top-level procedure's call in result position hands this body's
         // unconsumed reuse allocation to the variant receiving it.
         var target_worker = direct;
-        const reuse = try self.handOnReuse(hand_on, &target_worker, ret);
+        // A call producing a loop's iterable that is its iterator receives
+        // the loop's step slot instead.
+        const reuse = if (step_slot) try self.handOnStepSlot(&target_worker, ret, hidden_words) else try self.handOnReuse(hand_on, &target_worker, ret, hidden_words);
         // The callee's one hidden argument: its type table at the hidden
         // words.
         const call_args = try self.callArgs(explicit, target_worker, hidden_words);
@@ -9810,7 +9914,7 @@ pub const Builder = struct {
     }
 
     pub fn lowerDispatch(self: *Builder, expr_id: ExprId, plan_id: static_dispatch.StaticDispatchPlanId) Allocator.Error!void {
-        try self.lowerDispatchAt(plan_id, try self.exprType(expr_id));
+        try self.lowerDispatchAt(plan_id, try self.exprType(expr_id), self.step_slot_exprs.contains(expr_id));
     }
 
     /// The equality test of a custom literal pattern: its `is_eq` dispatch
@@ -9819,7 +9923,7 @@ pub const Builder = struct {
     fn lowerLiteralPatternGuard(self: *Builder, pattern: PatternId) Allocator.Error!void {
         const guard = self.bodies().literalPatternGuard(pattern) orelse invariant("a literal guard was asked of a pattern compared directly");
         self.region = self.nodeRegion(@backingInt(pattern));
-        try self.lowerDispatchAt(guard.equality_plan orelse invariant("a custom literal pattern had no checked equality plan"), try self.convert(guard.equality_ty));
+        try self.lowerDispatchAt(guard.equality_plan orelse invariant("a custom literal pattern had no checked equality plan"), try self.convert(guard.equality_ty), false);
     }
 
     /// The value of a custom literal pattern's guard operand where no
@@ -9859,7 +9963,9 @@ pub const Builder = struct {
         };
     }
 
-    pub fn lowerDispatchAt(self: *Builder, plan_id: static_dispatch.StaticDispatchPlanId, result_ty: TypeId) Allocator.Error!void {
+    /// `step_slot` marks the call producing a loop's iterable that is itself
+    /// its iterator (`step_slot_exprs`).
+    pub fn lowerDispatchAt(self: *Builder, plan_id: static_dispatch.StaticDispatchPlanId, result_ty: TypeId, step_slot: bool) Allocator.Error!void {
         const table = self.view.view.static_dispatch_plans;
         const call_plan = self.dispatchPlan(plan_id);
         const operands = call_plan.argsSlice(table);
@@ -9931,7 +10037,7 @@ pub const Builder = struct {
                         try self.push(.{ .finish_low_level = .{ .op = .bool_not, .arg_count = 1, .result = result_ty } });
                     },
                 }
-                try self.push(.{ .finish_call = .{ .callee = callee, .hidden = instance.hidden, .bound = instance.bound, .arg_types = try self.program.arena.allocator().dupe(TypeId, operand_types), .ret = instance.ret, .result = if (call_plan.result_mode == .equality) try self.program.store.primitive(.bool) else result_ty } });
+                try self.push(.{ .finish_call = .{ .callee = callee, .hidden = instance.hidden, .bound = instance.bound, .arg_types = try self.program.arena.allocator().dupe(TypeId, operand_types), .ret = instance.ret, .result = if (call_plan.result_mode == .equality) try self.program.store.primitive(.bool) else result_ty, .step_slot = step_slot } });
                 var index = operands.len;
                 while (index > 0) {
                     index -= 1;
@@ -10274,6 +10380,10 @@ pub const Builder = struct {
         values: []const LocalId,
         capture_types: []TypeId,
         generalized: ?lower.LocalScheme,
+        /// For a generalized lambda that is not a local procedure: the
+        /// types its own scheme variables take at this construction, its
+        /// only instantiation (caller frees).
+        own_types: []TypeId,
     };
 
     fn closureWorker(self: *Builder, expr_id: ExprId, lambda_expr: ExprId, captures: []const checked.CheckedCapture) Allocator.Error!ClosureWorker {
@@ -10293,6 +10403,11 @@ pub const Builder = struct {
             break :blk try self.program.converter().convert(self.module, self.bodies().exprType(expr_id), .{ .module = self.module, .vars = vars, .bound = bound });
         } else try self.exprType(expr_id);
         const generalized: ?lower.LocalScheme = if (own) |scheme| (if (scheme.isEmpty()) null else scheme) else null;
+        // A generalized lambda that is not a local procedure is instantiated
+        // where it is constructed, and nowhere else: its worker binds its own
+        // variables to the types they take here.
+        const own_types: []TypeId = if (generalized) |scheme| (if (scheme.per_call) &.{} else try self.constructionTypes(expr_id, scheme)) else &.{};
+        errdefer self.allocator.free(own_types);
         const capture_types = try self.allocator.alloc(TypeId, captures.len);
         errdefer self.allocator.free(capture_types);
         const values = try self.program.arena.allocator().alloc(LocalId, captures.len);
@@ -10302,11 +10417,34 @@ pub const Builder = struct {
         }
         try self.declared_captures.put(self.allocator, lambda_expr, values);
         return .{
-            .callee = try self.program.lambdaWorker(self.worker_id, lambda_expr, captures, capture_types, fn_ty, generalized),
+            .callee = try self.program.lambdaWorker(self.worker_id, lambda_expr, captures, capture_types, fn_ty, generalized, if (generalized) |scheme| (if (scheme.per_call) null else own_types) else null),
             .values = values,
             .capture_types = capture_types,
             .generalized = generalized,
+            .own_types = own_types,
         };
+    }
+
+    /// The types the own scheme variables of generalized lambda expression
+    /// `expr_id` (scheme `scheme`, not a local procedure's) take at its
+    /// construction (caller frees). A variable the construction's checked
+    /// instantiation fixes takes that type; one it fixes none for (no use
+    /// relates the value's variables, or the requirement it carried was
+    /// retired, leaving an erroneous type) seals as a variable no use
+    /// relates.
+    fn constructionTypes(self: *Builder, expr_id: ExprId, scheme: lower.LocalScheme) Allocator.Error![]TypeId {
+        const subst = self.siteSubstitution(expr_id);
+        if (subst.len != 0 and subst.len != scheme.scheme_vars.len) invariant("a generalized lambda's construction substitution differs from its scheme");
+        const own_types = try self.allocator.alloc(TypeId, scheme.scheme_vars.len);
+        errdefer self.allocator.free(own_types);
+        for (own_types, scheme.scheme_vars, 0..) |*own_ty, variable, index| {
+            own_ty.* = if (index < subst.len and self.view.types().payloadTag(subst[index]) != .err)
+                try self.convert(subst[index])
+            else
+                try self.program.converter().sealedScheme(self.module, variable);
+        }
+        try self.resolveOwnKinds(self.bodies().exprType(expr_id), scheme, own_types);
+        return own_types;
     }
 
     /// The declaration of a local procedure only direct calls reach, when
@@ -10322,6 +10460,7 @@ pub const Builder = struct {
         if (!try self.program.directCallsOnly(self.module, expr_id)) return false;
         const made = try self.closureWorker(expr_id, lambda_expr, try self.program.siteCaptures(self.module, expr_id));
         self.allocator.free(made.capture_types);
+        self.allocator.free(made.own_types);
         return true;
     }
 
@@ -10337,6 +10476,7 @@ pub const Builder = struct {
         }
         const made = try self.closureWorker(expr_id, lambda_expr, captures);
         defer self.allocator.free(made.capture_types);
+        defer self.allocator.free(made.own_types);
         const callee = made.callee;
         if (self.program.worker(callee).direct) invariant("a function value was built of a local procedure only direct calls reach");
         const capture_types = made.capture_types;
@@ -10350,22 +10490,9 @@ pub const Builder = struct {
         var own_words: std.ArrayList(Word) = .empty;
         defer own_words.deinit(self.allocator);
         if (generalized) |scheme| if (!scheme.per_call) {
-            // A variable the construction's checked instantiation fixes takes
-            // that type; one it fixes none for (no use relates the value's
-            // variables, or the requirement it carried was retired, leaving
-            // an erroneous type) seals as a variable no use relates.
             const subst = self.siteSubstitution(expr_id);
-            if (subst.len != 0 and subst.len != scheme.scheme_vars.len) invariant("a generalized lambda's construction substitution differs from its scheme");
             const evidence = self.view.view.static_dispatch_plans.siteEvidence(expr_id) orelse &.{};
-            const own_types = try self.allocator.alloc(TypeId, scheme.scheme_vars.len);
-            defer self.allocator.free(own_types);
-            for (own_types, scheme.scheme_vars, 0..) |*own_ty, variable, index| {
-                own_ty.* = if (index < subst.len and self.view.types().payloadTag(subst[index]) != .err)
-                    try self.convert(subst[index])
-                else
-                    try self.program.converter().sealedScheme(self.module, variable);
-            }
-            try self.resolveOwnKinds(self.bodies().exprType(expr_id), scheme, own_types);
+            const own_types = made.own_types;
             for (own_types) |own_ty| try own_words.append(self.allocator, try self.descWord(own_ty));
             const scope_id = (try self.program.localScope(self.module, lambda_expr)).?;
             const context = try self.scopeParamContext(scope_id, scheme.scheme_vars, own_types);
@@ -10388,6 +10515,9 @@ pub const Builder = struct {
         };
         // A procedure whose calls pass its table captures none.
         const inputs: []const Word = if (self.program.perCall(callee)) &.{} else try self.lambdaInputs(callee, try self.scopeTableWord(self.worker_id), own_words.items);
+        // In a step slot variant, the result's closure fills the slot.
+        self.slot_packing = self.reuse_kind == .slot and self.result_exprs.contains(expr_id);
+        defer self.slot_packing = false;
         if (try self.allClosed(capture_types)) {
             try self.pushValue(try self.packClosure(callee, values[0..captures.len], capture_types, inputs));
         } else {
@@ -10399,14 +10529,14 @@ pub const Builder = struct {
     /// Values"): a declared-order record of its own descriptor word, its
     /// allocation's capture capacity word, the descriptor and dictionary
     /// words, then the captured values.
-    pub fn dynamicCaptureDesc(self: *Builder, capture_types: []const TypeId, word_count: usize) Allocator.Error!LocalId {
-        return try self.captureRecordDesc(@intCast(capture_record_leading_words + word_count), try self.descWords(capture_types));
+    pub fn dynamicCaptureDesc(self: *Builder, capture_types: []const TypeId, word_count: usize) Allocator.Error!Tables.RecipeId {
+        return try self.captureRecordRecipe(@intCast(capture_record_leading_words + word_count), try self.descWords(capture_types));
     }
 
     /// A capture record's purpose is explicit, including when its fields
     /// happen to match an ordinary argument buffer's fields.
-    fn captureRecordDesc(self: *Builder, leading: u32, elems: []const Word) Allocator.Error!LocalId {
-        return try self.materialize(.{ .recipe = try self.recipes.intern(.{ .args_desc = .{ .leading = leading, .elems = elems, .capture_record = true } }) });
+    fn captureRecordRecipe(self: *Builder, leading: u32, elems: []const Word) Allocator.Error!Tables.RecipeId {
+        return try self.recipes.intern(.{ .args_desc = .{ .leading = leading, .elems = elems, .capture_record = true } });
     }
 
     /// The words before a dynamic capture record's descriptor and
@@ -10423,7 +10553,8 @@ pub const Builder = struct {
             table_word[0] = table;
             break :blk &table_word;
         } else &.{};
-        const record_desc = try self.dynamicCaptureDesc(capture_types, words.len);
+        const desc_recipe = try self.dynamicCaptureDesc(capture_types, words.len);
+        const record_desc = try self.materialize(.{ .recipe = desc_recipe });
         const record = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = record_desc, .storage = .frame } });
         // The capacity word is the runtime's to write when it packs the
         // callable; the record carries its descriptor there until then.
@@ -10431,7 +10562,18 @@ pub const Builder = struct {
         defer self.allocator.free(fields);
         try self.emitDyn(record, .{ .record = .{ .desc = record_desc, .fields = try self.store.addLocalSpan(fields) } });
         const target = try self.closedLocal(try self.erasedLayout());
-        try self.emitDyn(target, .{ .closure = .{ .proc = self.program.worker(callee).proc, .capture = record, .reuse = self.takeReuse(.dynamic) } });
+        const reuse = self.takeReuse(.dynamic);
+        // A step slot is filled with the record its descriptor sizes.
+        if (reuse != null and self.reuse_kind == .slot) {
+            const id = self.recipes.resolve(desc_recipe);
+            try self.addSlotFill(if (try self.readsInputs(id)) .{ .desc = .{
+                .word = @intCast(self.program.inputCount(self.worker_id) + (std.mem.findScalar(Tables.RecipeId, self.slots.items, id) orelse invariant("a capture descriptor read from this worker's table has no slot of it"))),
+            } } else .{ .bytes = self.program.static_descs.argsDescSize(switch (try self.foldWord(id)) {
+                .node => |node| node,
+                .desc, .scoped_desc, .callable, .table, .zero, .int => invariant("a capture record descriptor folded to a word that is no argument-record descriptor"),
+            }) });
+        }
+        try self.emitDyn(target, .{ .closure = .{ .proc = self.program.worker(callee).proc, .capture = record, .reuse = reuse } });
         return target;
     }
 
@@ -10478,8 +10620,17 @@ pub const Builder = struct {
             }
         }
         // A transferred allocation of this worker's own closed capture
-        // layout is repacked in place when unique.
-        const reuse: ?LocalId = if (capture_layout != null and self.reuse_kind == .static and self.reuse_kind.static == capture_layout.?) self.takeReuse(.static) else null;
+        // layout is repacked in place when unique, and a step slot is filled
+        // with whatever capture the result's closure holds.
+        const reuse: ?LocalId = if (capture_layout) |record_layout| switch (self.reuse_kind) {
+            .none, .dynamic => null,
+            .static => |static| if (static == record_layout) self.takeReuse(.static) else null,
+            .slot => reuse: {
+                const taken = self.takeReuse(.static) orelse break :reuse null;
+                try self.addSlotFill(.{ .bytes = self.program.result.layouts.layoutSize(self.program.result.layouts.getLayout(record_layout)) });
+                break :reuse taken;
+            },
+        } else null;
         try self.emitLinear(.{ .assign_packed_erased_fn = .{
             .target = target,
             .data = try self.store.addStmtRow(LIR.PackedErasedFnData, .{
@@ -10532,7 +10683,7 @@ pub const Builder = struct {
                 field.* = .{ .index = @intCast(i), .layout = if (i < words) .opaque_ptr else try self.program.layouts.layoutOf(capture_types[i - words]) };
             }
             record_layout = try self.program.result.layouts.putNominalStructFields(layouts);
-            const record_desc = try self.constantSlot(try self.captureRecordDesc(@intCast(words), capture_descs orelse try self.descWords(capture_types)));
+            const record_desc = try self.constantSlot(try self.materialize(.{ .recipe = try self.captureRecordRecipe(@intCast(words), capture_descs orelse try self.descWords(capture_types)) }));
             const capacity = try self.staticPartsSlot(.opaque_ptr, .{ .word = self.program.result.layouts.layoutSize(self.program.result.layouts.getLayout(record_layout)) }, &.{});
             fields.appendSliceAssumeCapacity(&.{ record_desc, capacity });
             if (table) |slot| fields.appendAssumeCapacity(slot);
@@ -11841,22 +11992,36 @@ pub const Builder = struct {
             try self.push(.{ .expr = iterable });
             return;
         }
+        // A loop over an iterable that is itself the iterator it steps hands
+        // its step slot to the call producing the iterable (design.md "Loop
+        // Step Slots").
+        // An iterable of an erroneous type evaluates, then crashes before
+        // its iterator is produced.
+        const iterator_checked = self.view.view.static_dispatch_plans.iterator_for_plans.items()[@backingInt(plan_id)].iterator_ty;
+        const iterable_checked = self.bodies().exprType(iterable);
+        const iterable_is_iterator = !try self.program.hasError(self.module, iterator_checked) and
+            !try self.program.hasError(self.module, iterable_checked) and
+            try self.convert(iterator_checked) == try self.exprType(iterable);
+        if (iterable_is_iterator) try self.step_slot_exprs.put(self.allocator, iterable, {});
         try self.push(.{ .unreachable_or_unit = {} });
-        try self.push(.{ .for_start = .{ .loop = loop_node, .pattern = pattern, .body = body, .plan = plan_id } });
+        try self.push(.{ .for_start = .{ .loop = loop_node, .pattern = pattern, .body = body, .plan = plan_id, .iterable_is_iterator = iterable_is_iterator } });
         try self.push(.{ .expr = iterable });
     }
 
     /// `for pattern in iterable { body }`: the iterable's iterator is the
     /// loop's state; each step calls `next` and matches its Done, Skip, or
     /// One tag (design.md "Iterator `for`").
-    pub fn forStart(self: *Builder, loop_node: u32, pattern: PatternId, body: ExprId, plan_id: static_dispatch.IteratorForPlanId) Allocator.Error!void {
+    pub fn forStart(self: *Builder, loop_node: u32, pattern: PatternId, body: ExprId, plan_id: static_dispatch.IteratorForPlanId, iterable_is_iterator: bool) Allocator.Error!void {
         const table = self.view.view.static_dispatch_plans;
         const plan = table.iterator_for_plans.items()[@backingInt(plan_id)];
         const iterable = self.popValue();
         const iterator_ty = try self.convert(plan.iterator_ty);
         const for_site = plan.forLoopSite();
         const step_ty = try self.convert(for_site.step_ty);
-        const iterator = try self.emitDispatch(plan.iter.resolution, plan.iter.callable_ty, &.{iterable}, iterator_ty);
+        // An iterable that is no iterator itself hands the loop's step slot
+        // to the call producing its iterator; one that is hands it to the
+        // call producing the iterable (`pushForLoop`).
+        const iterator = try self.emitDispatch(plan.iter.resolution, plan.iter.callable_ty, &.{iterable}, iterator_ty, !iterable_is_iterator);
 
         const binders = try self.bodies().loopMutationBinders(loop_node);
         const exit_merge = try self.beginMerge(binders, .joined);
@@ -11871,7 +12036,7 @@ pub const Builder = struct {
 
         self.hole = head_body;
         if (head_merge) |m| try self.enterMerge(m);
-        const step_value = try self.emitDispatch(plan.next.resolution, plan.next.callable_ty, &.{state}, step_ty);
+        const step_value = try self.emitDispatch(plan.next.resolution, plan.next.callable_ty, &.{state}, step_ty, false);
         const names = self.view.nameStore();
         const done = try self.program.store.internName(names.tagLabelText(for_site.step_topology.done_tag));
         const skip = try self.program.store.internName(names.tagLabelText(for_site.step_topology.skip_tag));
@@ -12101,7 +12266,9 @@ pub const Builder = struct {
 
     /// Call the target a dispatch resolution names with already-lowered
     /// arguments.
-    pub fn emitDispatch(self: *Builder, resolution: static_dispatch.CheckedCallResolution, callable_ty: checked.CheckedTypeId, args: []const LocalId, result_ty: TypeId) Allocator.Error!LocalId {
+    /// `step_slot` marks a loop's iterator call, which hands the loop's step
+    /// slot to a direct callee (`handOnStepSlot`).
+    pub fn emitDispatch(self: *Builder, resolution: static_dispatch.CheckedCallResolution, callable_ty: checked.CheckedTypeId, args: []const LocalId, result_ty: TypeId, step_slot: bool) Allocator.Error!LocalId {
         const table = self.view.view.static_dispatch_plans;
         switch (resolution) {
             .direct_closed, .direct_parametric => |direct| {
@@ -12126,8 +12293,11 @@ pub const Builder = struct {
                     .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
                 };
                 defer self.allocator.free(instance.hidden);
-                const worker_id = try self.program.directCallTarget(callee, instance.bound);
-                const all = try self.callArgs(args, worker_id, instance.hidden);
+                var worker_id = try self.program.directCallTarget(callee, instance.bound);
+                const slot = if (step_slot) try self.handOnStepSlot(&worker_id, instance.ret, instance.hidden) else null;
+                const call_args = try self.callArgs(args, worker_id, instance.hidden);
+                defer self.allocator.free(call_args);
+                const all = if (slot) |local| try std.mem.concat(self.allocator, LocalId, &.{ call_args, &.{local} }) else try self.allocator.dupe(LocalId, call_args);
                 defer self.allocator.free(all);
                 const target = try self.localOf(instance.ret, .frame);
                 try self.emitLinear(.{ .assign_call = .{ .target = target, .proc = self.program.worker(worker_id).proc, .args = try self.store.addLocalSpan(all), .next = undefined } });
