@@ -4735,12 +4735,17 @@ pub const Store = struct {
         try self.function_free_descs.finishMerge(self.gpa, function_free_merge, b_data.desc_idx, a_kept, b_kept);
     }
 
-    /// `union_` when either class is frozen. The merged class keeps the frozen
-    /// descriptor, which already holds the type both sides agreed on, and its
-    /// anchor stays the checked representative, so a frozen class has one
-    /// identity for as long as it is frozen. Relating a frozen class to an
-    /// error leaves the two classes apart: the error side is already poisoned,
-    /// and the frozen side must not change.
+    /// `union_` when either class is frozen. The merged class is the frozen one
+    /// as it stands: its descriptor already holds the type both sides agreed
+    /// on, and its anchor stays the checked representative, so a frozen class
+    /// has one identity for as long as it is frozen.
+    ///
+    /// A merged class also carries what either side recorded about itself
+    /// (`mergedFlags`), such as a default having chosen it. A frozen class
+    /// stands for every use, so it takes no such mark: when the merge would
+    /// give it one, the two classes stay apart, and the marked class takes the
+    /// frozen type into its own descriptor. Relating a frozen class to an error
+    /// leaves the two apart too: the error side is already poisoned.
     fn unionWithFrozen(
         self: *Self,
         comptime family: WriteFamily,
@@ -4752,17 +4757,31 @@ pub const Store = struct {
     ) Allocator.Error!void {
         if (a.storage_var == b.storage_var) return;
         if (merged_is_err) return;
-        const frozen = if (b_word.flags().frozen) b else a;
-        const other = if (b_word.flags().frozen) a else b;
-        if (std.debug.runtime_safety) {
-            const frozen_word = if (b_word.flags().frozen) b_word else a_word;
-            const other_word = if (b_word.flags().frozen) a_word else b_word;
-            if (other_word.flags().static_dispatch_rejected and !frozen_word.flags().static_dispatch_rejected) {
-                base.invariant("a rejected dispatch callable was related to a frozen type class", .{});
-            }
+        const a_frozen = a_word.flags().frozen;
+        const b_frozen = b_word.flags().frozen;
+        const frozen_word = if (b_frozen) b_word else a_word;
+        const merged = mergedFlags(.{}, frozen_word.kind, a_word, b_word);
+        if (!sameCopiedFlags(merged, a_word.flags()) or !sameCopiedFlags(merged, b_word.flags())) {
+            self.ground_epoch +%= 1;
         }
-        try self.linkStorageRoots(family, a, b, frozen.desc_idx, frozen.meta.checked_var);
-        try self.freeDesc(family, other.desc_idx, other.storage_var);
+        var kept_flags = merged;
+        kept_flags.frozen = true;
+        if (b_frozen and b_word.flags() == kept_flags) {
+            try self.linkStorageRoots(family, a, b, b.desc_idx, b.meta.checked_var);
+            return self.freeDesc(family, a.desc_idx, a.storage_var);
+        }
+        if (a_frozen and a_word.flags() == kept_flags) {
+            try self.linkStorageRoots(family, a, b, a.desc_idx, a.meta.checked_var);
+            return self.freeDesc(family, b.desc_idx, b.storage_var);
+        }
+        if (a_frozen and b_frozen) return;
+        const marked = if (b_frozen) a else b;
+        const marked_word = if (b_frozen) a_word else b_word;
+        var row = self.descs.getRow(if (b_frozen) b.desc_idx else a.desc_idx);
+        row.word.setFlags(merged);
+        row.word.setUnlistedTagsTail(mergedUnlistedTagsTail(row.word.kind, a_word, b_word));
+        row.word.rank = Rank.min(marked_word.rank, frozen_word.rank);
+        try self.setDescRow(family, marked.desc_idx, row);
     }
 
     /// Poison a failed unification at its two queried occurrences.
@@ -6220,6 +6239,24 @@ test "a recycled descriptor is neither settled nor watched" {
     try std.testing.expect(!(index < store.class_watch.watched.bit_length and store.class_watch.watched.isSet(index)));
 }
 
+test "a class a default chose keeps that mark when it meets a frozen class" {
+    const gpa = std.testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    const class = try frozenClassWithUse(&store);
+    const defaulted = try store.freshFromContentWithRank(.{ .structure = .empty_record }, Rank.outermost);
+    try store.markVarDefaultDecided(defaulted);
+    try store.union_(defaulted, class.use, .{ .content = .{ .structure = .empty_record }, .rank = Rank.outermost });
+
+    try std.testing.expect(store.varDefaultDecided(defaulted));
+    try std.testing.expectEqual(Content{ .structure = .empty_record }, store.resolveVar(defaulted).desc.content);
+    try std.testing.expect(!store.resolveVar(defaulted).desc.flags.frozen);
+    try std.testing.expect(!store.varDefaultDecided(class.anchor));
+    try std.testing.expect(!store.varDefaultDecided(class.use));
+    try expectFrozenEmptyRecord(&store, class.use);
+}
+
 test "a merge of two frozen classes keeps both anchors" {
     const gpa = std.testing.allocator;
     var store = try Store.init(gpa);
@@ -7000,6 +7037,10 @@ test "Store comprehensive CompactWriter roundtrip" {
     );
     const alias_var = try original.freshFromContent(alias_content);
 
+    // A freeze ends with checking, and nothing of its bookkeeping is stored.
+    try original.freezeClass(str_var);
+    try original.thawFrozenClasses();
+
     // Create a temp file
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
@@ -7026,8 +7067,6 @@ test "Store comprehensive CompactWriter roundtrip" {
     const before_seal = try gpa.alloc(u8, writer.total_bytes);
     defer gpa.free(before_seal);
     _ = try writer.writeToBuffer(before_seal);
-    try original.freezeClass(flex);
-    try original.thawFrozenClasses();
     try original.markSettled(&.{flex});
     try original.seal();
     var sealed_writer = CompactWriter.init();
