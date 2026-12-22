@@ -10452,6 +10452,28 @@ test "a frozen copy carries exactly the flags an instantiated copy carries" {
     try std.testing.expectEqual(original_flags, store.resolveVar(original).desc.flags);
 }
 
+test "a frozen copy is an unlisted-tags tail exactly when its original is" {
+    // The mark lives beside the descriptor rather than in its flags, and it
+    // decides whether a match on the frozen type is exhaustive.
+    const TestEnv = @import("test/TestEnv.zig");
+    var test_env = try TestEnv.initExprOpen("FrozenTail", "1.U64");
+    defer test_env.deinit();
+    const checker = &test_env.checker;
+    const store = checker.types;
+    const marked = try store.freshFromContent(.{ .structure = .empty_tag_union });
+    try store.markUnlistedTagsTail(marked);
+    const unmarked = try store.freshFromContent(.{ .structure = .empty_tag_union });
+    const pair = try store.freshFromContent(.{ .structure = .{ .tuple = .{
+        .elems = try store.appendVars(&.{ marked, unmarked }),
+    } } });
+
+    const copy = (try checker.freezeTypeGraph(pair)).?;
+    defer store.thawFrozenClasses() catch unreachable; // no probe is open at scope exit, so thawing logs nothing and allocates nothing
+    const elems = store.sliceVars(store.resolveVar(copy).desc.content.structure.tuple.elems);
+    try std.testing.expect(store.isUnlistedTagsTail(elems[0]));
+    try std.testing.expect(!store.isUnlistedTagsTail(elems[1]));
+}
+
 test "an expected type a default chose reuses its pristine backup" {
     // The backup is an instantiated copy, which carries no defaulting
     // decision, so the next expected type identical to the first is handed
