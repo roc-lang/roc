@@ -37599,7 +37599,9 @@ Metadata-only changes such as `touch` do not rerun checking or tests and do not
 reprint diagnostics. A readable file's state is the source digest (BLAKE3-256)
 of its bytes as they are on disk; the compiler child records the digest it took
 when it read the file, and the watching parent digests the file the same way to
-compare.
+compare. The parent reads through the same `CoreCtx.readFile` as the child, so
+both classify a path that cannot be read alike; were one to call a path missing
+that the other calls unreadable, the command would rerun without end.
 
 The watch set is exact-file based. The implementation may watch directories
 because operating systems expose directory-level notification APIs, but directory
