@@ -3097,7 +3097,9 @@ const Certifier = struct {
             } });
             return true;
         }
-        if (state.balanceOf(value) != 1 or state.conditionalConditionOf(value) != null) return false;
+        // Every explicit unit is partly dismantled, so only the unit the parent
+        // still holds is intact.
+        if (state.balanceOf(value) != state.dismantlingUnitCount(value) or state.conditionalConditionOf(value) != null) return false;
         const seen = try self.valueWalkScratch();
         // The parent's stored unit goes straight to the consumer.
         return try self.tryClaimSeen(state, value, seen, mutations);
@@ -12161,6 +12163,48 @@ test "issue 12505 a record taken from its parent cannot be dismantled twice from
     var f = try CertifyTest.init(testing.allocator);
     defer f.deinit();
     try buildRetainedRecordDismantledFromParentTwice(&f, false);
+    try testing.expectError(error.Certification, f.certify());
+}
+
+/// A record taken from its parent is retained, then two of its units are
+/// partly dismantled, each followed by a whole release. The second whole
+/// release finds every explicit unit partly dismantled. With `retain_again`
+/// it spends the record's original unit, still held in the parent; without
+/// it one unit too few exists.
+fn buildRecordReleasedWholeBesidePartialUnits(f: *CertifyTest, retain_again: bool) Allocator.Error!void {
+    const parent_layout = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = f.pair_str }});
+    const parent = try f.local(parent_layout);
+    const record = try f.local(f.pair_str);
+    const result = try f.local(.i64);
+    var taken: [4]LIR.LocalId = undefined;
+    for (&taken) |*local| local.* = try f.local(.str);
+    var body = try f.assignI64(result, try f.ret(result));
+    for ([_]usize{ 0, 1 }) |index| {
+        body = try f.decrefStmt(taken[index], .str, body);
+        body = try takeFieldStmt(f, taken[index], record, 0, body);
+    }
+    for ([_]usize{ 2, 3 }) |index| {
+        body = try f.decrefStmt(record, f.pair_str, body);
+        body = try f.decrefStmt(taken[index], .str, body);
+        body = try takeFieldStmt(f, taken[index], record, 1, body);
+        if (index == 3 or retain_again) body = try f.increfStmt(record, f.pair_str, body);
+    }
+    body = try f.increfStmt(record, f.pair_str, body);
+    body = try takeFieldStmt(f, record, parent, 0, body);
+    _ = try f.addProc(&.{parent}, body, .i64);
+}
+
+test "a record's whole release beside partly dismantled units spends its unit held in the parent" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try buildRecordReleasedWholeBesidePartialUnits(&f, true);
+    try f.certify();
+}
+
+test "a record's whole release beside partly dismantled units needs a unit of its own" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try buildRecordReleasedWholeBesidePartialUnits(&f, false);
     try testing.expectError(error.Certification, f.certify());
 }
 
