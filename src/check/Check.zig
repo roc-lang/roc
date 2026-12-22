@@ -71078,19 +71078,30 @@ fn stringLiteralRegionForDispatcher(self: *Self, constraint: StaticDispatchConst
         .quote => {},
     }
     const dispatcher_root = self.types.resolveVar(dispatcher_var).var_;
-    const plan = self.matchingLiteralDispatchPlan(
+    const plan_lists = [_][]const LiteralDispatchPlan{
         self.cir.store.literalDispatchPlans(),
-        .quote,
-        dispatcher_root,
-    ) orelse self.matchingLiteralDispatchPlan(
         self.retired_literal_dispatch_plans.items,
-        .quote,
-        dispatcher_root,
-    ) orelse return null;
-    return self.cir.store.getNodeRegion(@fromBackingInt(@intCast(plan.node_idx)));
+    };
+    // The raw callable names one literal. Many literals can have the same
+    // receiver class, so the class locates the literal only for a conversion
+    // whose callable no plan names.
+    for (plan_lists) |plans| {
+        for (plans) |plan| {
+            if (self.literalDispatchPlanMatchesConstraint(plan, constraint, dispatcher_root))
+                return self.cir.store.getNodeRegion(@fromBackingInt(@intCast(plan.node_idx)));
+        }
+    }
+    for (plan_lists) |plans| {
+        const plan = self.matchingLiteralDispatchPlan(plans, .quote, dispatcher_root) orelse continue;
+        return self.cir.store.getNodeRegion(@fromBackingInt(@intCast(plan.node_idx)));
+    }
+    return null;
 }
 
 const ReportedConstraintError = struct {
+    /// The receiver's class, or the receiver itself when that class is
+    /// frozen: unrelated uses share a frozen class (design.md "Shared Ground
+    /// Types"), so the class does not say which use failed.
     dispatcher: Var,
     fn_name: Ident.Idx,
 };
@@ -71240,8 +71251,9 @@ fn constraintErrorAlreadyReported(
     env: *Env,
     explicit_error_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!bool {
+    const dispatcher = self.types.resolveVar(dispatcher_var);
     const dedup_key = ReportedConstraintError{
-        .dispatcher = self.types.resolveVar(dispatcher_var).var_,
+        .dispatcher = if (dispatcher.desc.flags.frozen) dispatcher_var else dispatcher.var_,
         .fn_name = constraint.fn_name,
     };
     const dedup_entry = try self.reported_constraint_errors.getOrPut(dedup_key);

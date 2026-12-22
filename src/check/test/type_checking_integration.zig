@@ -3815,6 +3815,37 @@ test "check type - value restriction - should fail 2" {
     try checkTypesModule(source, .fail, "Type Mismatch");
 }
 
+test "each unrelated use of one type reports its own missing method" {
+    const source =
+        \\Test := [].{
+        \\    first : U64
+        \\    first = "one"
+        \\
+        \\    second : U64
+        \\    second = "two"
+        \\
+        \\    third : U64 -> U64
+        \\    third = |n| n.missing_method()
+        \\
+        \\    fourth : U64 -> U64
+        \\    fourth = |n| n.missing_method()
+        \\
+        \\    fifth : List(U64)
+        \\    fifth = ["three", 4, "five"]
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertTypeErrorTitles(&.{
+        "Type Mismatch",
+        "Type Mismatch",
+        "Missing Method",
+        "Missing Method",
+        "Type Mismatch",
+        "Type Mismatch",
+    });
+}
+
 test "issue 10763 - a stored call result is monomorphic" {
     // `mk` is rank-1 polymorphic: each call may choose a fresh `val`, but the
     // closure returned by one particular call is not itself polymorphic.
