@@ -19,9 +19,11 @@
 //!
 //! Locals the backend reads or writes outside the statements LIR says access
 //! them keep their activation lifetime: procedure arguments, which the
-//! prologue writes, and every local that takes part in a deferred string-match
-//! capture, which the backend materializes lazily. A local defined in the
-//! caller's result storage has no slot of its own to mark.
+//! prologue writes, every local that takes part in a deferred string-match
+//! capture, which the backend materializes lazily, and every local that is
+//! metadata of a dynamic local, which each access of that dynamic local reads.
+//! A local defined in the caller's result storage has no slot of its own to
+//! mark.
 const std = @import("std");
 const collections = @import("collections");
 const lir = @import("lir");
@@ -99,7 +101,7 @@ pub fn at(self: *const Self, stmt: CFStmtId) []const Marker {
 /// span is `params`. `owners.storageRoot(local)` is the local owning
 /// `local`'s bytes, `owners.ownerDefinition(local)` how defining `local`
 /// writes them, `owners.ownsSlot(local)` whether `local` owns a nonempty slot
-/// in the frame, and `owners.isDeferredCapture(local)` whether the backend
+/// in the frame, and `owners.isAccessedOutsideStatements(local)` whether the backend
 /// accesses `local` outside the statements LIR says access it.
 pub fn plan(self: *Self, store: *const LirStore, root: CFStmtId, params: anytype, owners: anytype) Allocator.Error!void {
     self.clear();
@@ -137,7 +139,7 @@ fn Tracked(comptime Owners: type) type {
 
         pub fn tracks(self: @This(), local: LocalId) bool {
             const owner = self.owners.storageRoot(local);
-            return self.owners.ownsSlot(owner) and !self.owners.isDeferredCapture(owner) and
+            return self.owners.ownsSlot(owner) and !self.owners.isAccessedOutsideStatements(owner) and
                 !self.params.contains(@backingInt(owner));
         }
 
@@ -218,7 +220,7 @@ test "issue 12505 projected call arguments extend their storage owner's lifetime
         pub fn ownsSlot(self: @This(), local: LocalId) bool {
             return local == self.owner;
         }
-        pub fn isDeferredCapture(_: @This(), _: LocalId) bool {
+        pub fn isAccessedOutsideStatements(_: @This(), _: LocalId) bool {
             return false;
         }
     };

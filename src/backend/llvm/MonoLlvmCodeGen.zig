@@ -5569,8 +5569,8 @@ pub const MonoLlvmCodeGen = struct {
             return codegen.layoutByteSize(codegen.localLayout(local)) != 0;
         }
 
-        pub fn isDeferredCapture(self: SlotOwners, local: LocalId) bool {
-            return self.codegen.value_plan.isDeferredCapture(local);
+        pub fn isAccessedOutsideStatements(self: SlotOwners, local: LocalId) bool {
+            return self.codegen.value_plan.isAccessedOutsideStatements(local);
         }
     };
 
@@ -13377,6 +13377,16 @@ pub const MonoLlvmCodeGen = struct {
         try self.defineLocalFromMemory(target, address, self.layoutDataSize(target_layout), self.alignmentForLayout(target_layout));
     }
 
+    /// A `view` target keeps the address of a component stored inside `base`
+    /// and reads it at later statements, which do not name `base`. A value
+    /// with a component of dynamic type is itself dynamic, so its bytes are
+    /// never in a slot whose lifetime `SlotLifetimes` ends.
+    fn assertComponentOutlivesView(self: *const MonoLlvmCodeGen, target: LocalId, base: LocalId) void {
+        if (builtin.mode != .debug) return;
+        const dyn = self.localDyn(target) orelse return;
+        if (dyn.storage == .view and self.localDyn(base) == null) llvmInvariantFmt("view local {d} points into the slot of closed local {d}", .{ @backingInt(target), @backingInt(base) });
+    }
+
     /// Copy a value's bytes from `src` to `dst` through the descriptor
     /// `desc` holds. Reference counts are untouched.
     fn emitDescCopy(self: *MonoLlvmCodeGen, desc: LocalId, dst: LlvmBuilder.Value, src: LlvmBuilder.Value) Error!void {
@@ -13597,11 +13607,14 @@ pub const MonoLlvmCodeGen = struct {
                 }
             },
             .copy => |c| try self.emitDescCopy(c.desc, try self.targetAddress(target), try self.bytesAddress(c.src)),
-            .field_addr => |f| try self.bindComponentAddress(target, try self.callBoxyRuntime("roc_desc_field_addr", ptr_ty, &.{ ptr_ty, ptr_ty, .i32 }, &.{
-                try self.wordValue(f.desc),
-                try self.bytesAddress(f.base),
-                try self.dynIndexValue(f.field_index),
-            })),
+            .field_addr => |f| {
+                self.assertComponentOutlivesView(target, f.base);
+                try self.bindComponentAddress(target, try self.callBoxyRuntime("roc_desc_field_addr", ptr_ty, &.{ ptr_ty, ptr_ty, .i32 }, &.{
+                    try self.wordValue(f.desc),
+                    try self.bytesAddress(f.base),
+                    try self.dynIndexValue(f.field_index),
+                }));
+            },
             .list_item_addr => |e| try self.bindComponentAddress(target, try self.callBoxyRuntime("roc_desc_list_item_addr", ptr_ty, &.{ ptr_ty, ptr_ty, .i64 }, &.{
                 try self.wordValue(e.elem_desc),
                 try self.bytesAddress(e.list),
@@ -13616,11 +13629,14 @@ pub const MonoLlvmCodeGen = struct {
                 try self.prepareLocalWrite(target);
                 try self.storeLocalInt(target, discriminant, self.localLayout(target));
             },
-            .tag_payload_addr => |t| try self.bindComponentAddress(target, try self.callBoxyRuntime("roc_desc_tag_payload_addr", ptr_ty, &.{ ptr_ty, ptr_ty, .i32 }, &.{
-                try self.wordValue(t.desc),
-                try self.bytesAddress(t.base),
-                try self.intValue(.i32, t.payload_index),
-            })),
+            .tag_payload_addr => |t| {
+                self.assertComponentOutlivesView(target, t.base);
+                try self.bindComponentAddress(target, try self.callBoxyRuntime("roc_desc_tag_payload_addr", ptr_ty, &.{ ptr_ty, ptr_ty, .i32 }, &.{
+                    try self.wordValue(t.desc),
+                    try self.bytesAddress(t.base),
+                    try self.intValue(.i32, t.payload_index),
+                }));
+            },
             .record => |r| {
                 const fields = try self.dynLocalArray(r.fields, .bytes);
                 _ = try self.callBoxyRuntime("roc_desc_build_record", .void, &.{ ptr_ty, ptr_ty, .i32, ptr_ty }, &.{

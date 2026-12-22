@@ -19110,28 +19110,26 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// for the whole procedure. A dynamic local's address is set once (by
         /// `frame_alloc`, on entry, or by the statement defining a view) and
         /// read by every later statement that writes, copies, or releases its
-        /// bytes; those statements also read its descriptor, which no local
-        /// operand inventory lists.
+        /// bytes; those statements also read its metadata
+        /// (`LirStore.forEachDynMetadata`), which no local operand inventory
+        /// lists.
         fn pinDynamicLocalSlots(self: *Self, plan: *StackPlan) Allocator.Error!void {
+            const Pin = struct {
+                owner: *Self,
+                plan: *StackPlan,
+
+                fn note(ctx: @This(), pinned: LocalId) Allocator.Error!void {
+                    if (ctx.plan.localIndex(pinned)) |index| ctx.plan.values.items[index].mutable = true;
+                    try ctx.owner.ensureStableLocationForLocal(pinned);
+                }
+            };
+            const pin = Pin{ .owner = self, .plan = plan };
             const locals = self.store.getLocalSpan(self.current_proc_frame_locals);
             for (0..locals.len) |i| {
                 const local = GuardedList.at(locals, i);
-                const dyn = self.localDyn(local) orelse continue;
-                inline for (.{ local, dyn.desc }) |pinned| {
-                    if (plan.localIndex(pinned)) |index| plan.values.items[index].mutable = true;
-                    try self.ensureStableLocationForLocal(pinned);
-                }
-                // A field read of an open row's record reads its field's
-                // position or its rest's descriptor
-                // (`LIR.ProductShape.positions`).
-                const product = self.store.getLocal(local).product;
-                if (product == .none) continue;
-                const positions = self.store.getLocalSpan(self.store.stmtRow(product).positions);
-                for (0..positions.len) |position_index| {
-                    const pinned = GuardedList.at(positions, position_index);
-                    if (plan.localIndex(pinned)) |index| plan.values.items[index].mutable = true;
-                    try self.ensureStableLocationForLocal(pinned);
-                }
+                if (self.localDyn(local) == null) continue;
+                try pin.note(local);
+                try self.store.forEachDynMetadata(local, pin, Pin.note);
             }
         }
 

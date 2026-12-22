@@ -679,9 +679,9 @@ places: std.ArrayList(Place) = .empty,
 inventory: std.ArrayList(LocalId) = .empty,
 view_states: std.ArrayList(ViewState) = .empty,
 view_work: std.ArrayList(LocalId) = .empty,
-/// Locals taking part in deferred string-match captures, which the emitter
-/// materializes outside the statements that LIR says access them.
-deferred: std.AutoHashMapUnmanaged(u32, void) = .empty,
+/// Locals the emitter accesses outside the statements that LIR says access
+/// them (`isAccessedOutsideStatements`).
+outside_accesses: std.AutoHashMapUnmanaged(u32, void) = .empty,
 /// Whole-value copies between locals, as (source, target).
 copies: std.ArrayList([2]LocalId) = .empty,
 /// The statement of each entry of `copies`.
@@ -768,7 +768,7 @@ pub fn deinit(self: *Self) void {
     self.inventory.deinit(self.allocator);
     self.view_states.deinit(self.allocator);
     self.view_work.deinit(self.allocator);
-    self.deferred.deinit(self.allocator);
+    self.outside_accesses.deinit(self.allocator);
     self.copies.deinit(self.allocator);
     self.part_candidates.deinit(self.allocator);
     self.carry_candidates.deinit(self.allocator);
@@ -821,12 +821,14 @@ pub fn storageOffset(self: *const Self, local: LocalId) u32 {
     };
 }
 
-/// Whether `local` takes part in a deferred string-match capture: the
-/// emitter writes its bytes, or reads them, outside the statements LIR says
-/// access it, so it neither shares nor lends storage and keeps its slot for
-/// the whole activation.
-pub fn isDeferredCapture(self: *const Self, local: LocalId) bool {
-    return self.deferred.contains(@backingInt(local));
+/// Whether the emitter writes `local`'s bytes, or reads them, outside the
+/// statements LIR says access it, so it neither shares nor lends storage and
+/// keeps its slot for the whole activation: it takes part in a deferred
+/// string-match capture, which the emitter materializes lazily, or it is
+/// metadata of a dynamic local (`LirStore.forEachDynMetadata`), which every
+/// access of that local reads.
+pub fn isAccessedOutsideStatements(self: *const Self, local: LocalId) bool {
+    return self.outside_accesses.contains(@backingInt(local));
 }
 
 /// How `local`'s definition writes the bytes of its `storageRoot`, for
@@ -884,7 +886,7 @@ pub fn clear(self: *Self) void {
     self.inventory.clearRetainingCapacity();
     for (self.str_literal_defs.items) |def| self.str_literal_slots.items[@backingInt(def.local)] = 0;
     self.str_literal_defs.clearRetainingCapacity();
-    self.deferred.clearRetainingCapacity();
+    self.outside_accesses.clearRetainingCapacity();
     self.copies.clearRetainingCapacity();
     self.copy_stmts.clearRetainingCapacity();
     self.copy_nodes.clearRetainingCapacity();
@@ -1055,13 +1057,17 @@ pub fn plan(
         try lir.BodyClone.appendSuccessors(store, &self.work, id, self.allocator);
     }
     // A copy of a deferred capture defers too (the emitter's `copyLocal`).
-    var changed = self.deferred.count() != 0;
+    var changed = self.outside_accesses.count() != 0;
     while (changed) {
         changed = false;
         for (self.copies.items) |copy| {
-            if (self.deferred.contains(@backingInt(copy[0])) and !(try self.deferred.getOrPut(self.allocator, @backingInt(copy[1]))).found_existing) changed = true;
+            if (self.outside_accesses.contains(@backingInt(copy[0])) and !(try self.outside_accesses.getOrPut(self.allocator, @backingInt(copy[1]))).found_existing) changed = true;
         }
     }
+
+    // After the copies: a copy of a dynamic local's metadata is a local of
+    // its own, which only its statements access.
+    for (self.inventory.items) |local| try store.forEachDynMetadata(local, self, noteDynMetadata);
 
     var param_count: usize = 0;
     for ([_]@TypeOf(frame){ param_locals, frame }, 0..) |locals, list| {
@@ -1079,6 +1085,10 @@ pub fn plan(
     } else false;
     if (self.ssa_locals.items.len == 0 and !has_memory_candidates and self.str_literal_defs.items.len == 0) return;
     try self.classify(store, params, param_count, root, ops);
+}
+
+fn noteDynMetadata(self: *Self, local: LocalId) Allocator.Error!void {
+    try self.outside_accesses.put(self.allocator, @backingInt(local), {});
 }
 
 fn noteCopy(self: *Self, stmt: CFStmtId, source: LocalId, target: LocalId) Allocator.Error!void {
@@ -1174,11 +1184,11 @@ fn notePartCandidate(self: *Self, stmt: CFStmtId, target: LocalId, part: LocalId
 }
 
 fn noteDeferredCaptures(self: *Self, store: *const LirStore, source: LocalId, steps: lir.LIR.StrMatchStepSpan) Allocator.Error!void {
-    try self.deferred.put(self.allocator, @backingInt(source), {});
+    try self.outside_accesses.put(self.allocator, @backingInt(source), {});
     const captures = store.getStrMatchSteps(steps);
     for (0..captures.len) |i| switch (GuardedList.at(captures, i).capture) {
         .discard => {},
-        .view => |view| try self.deferred.put(self.allocator, @backingInt(view), {}),
+        .view => |view| try self.outside_accesses.put(self.allocator, @backingInt(view), {}),
     };
 }
 
@@ -1226,9 +1236,10 @@ fn planMemory(self: *Self, store: *const LirStore, stack: *StackPlan, params: Lo
         // A layout can also have an SSA carrier (Bool is a tag union). An
         // addressed alias must materialize that value, not borrow its address.
         if (self.rep(view.source) != .memory) continue;
-        // The emitter writes a deferred capture's bytes when it first needs
-        // them, not at its definition.
-        if (self.isDeferredCapture(target) or self.isDeferredCapture(view.source)) continue;
+        // The liveness of a local accessed outside its statements is not
+        // what LIR lists: the emitter writes a deferred capture's bytes when
+        // it first needs them, for example, not at its definition.
+        if (self.isAccessedOutsideStatements(target) or self.isAccessedOutsideStatements(view.source)) continue;
         const t = stack.localIndex(target).?;
         const s = stack.localIndex(view.source).?;
         if (stack.values.items[t].definitions != 1 or stack.values.items[t].mutable or
@@ -1321,7 +1332,7 @@ fn localLessThan(_: void, a: LocalId, b: LocalId) bool {
 /// not a parameter, that has exactly `returned_definitions` definitions, all
 /// of them returned.
 fn returnedMemory(self: *const Self, stack: *const StackPlan, local: LocalId, returned_definitions: usize) bool {
-    if (self.rep(local) != .memory or self.isDeferredCapture(local)) return false;
+    if (self.rep(local) != .memory or self.isAccessedOutsideStatements(local)) return false;
     if (self.view_states.items[@backingInt(local)] == .parameter) return false;
     const index = stack.localIndex(local) orelse return false;
     const value = stack.values.items[index];
@@ -1374,9 +1385,10 @@ fn definitionNode(self: *const Self, stack: *const StackPlan, local: LocalId) u3
 }
 
 /// Whether `local` may share storage it does not own the definition of:
-/// a memory local defined once, never replaced, and not captured lazily.
+/// a memory local defined once, never replaced, whose bytes only its LIR
+/// statements access.
 fn singleDefinitionMemory(self: *const Self, stack: *const StackPlan, local: LocalId) bool {
-    if (self.rep(local) != .memory or self.isDeferredCapture(local)) return false;
+    if (self.rep(local) != .memory or self.isAccessedOutsideStatements(local)) return false;
     if (self.view_states.items[@backingInt(local)] == .parameter) return false;
     const index = stack.localIndex(local) orelse return false;
     const value = stack.values.items[index];
@@ -1628,7 +1640,7 @@ fn resultBytesLiveIn(self: *const Self, stack: *const StackPlan, accesses: []con
 /// Whether `local` is a memory local whose bytes only its LIR statements
 /// access, written by definitions that never replace it.
 fn carryable(self: *const Self, stack: *const StackPlan, local: LocalId) bool {
-    if (self.rep(local) != .memory or self.isDeferredCapture(local)) return false;
+    if (self.rep(local) != .memory or self.isAccessedOutsideStatements(local)) return false;
     const index = stack.localIndex(local) orelse return false;
     return !stack.values.items[index].mutable;
 }
@@ -1732,6 +1744,8 @@ fn classify(self: *Self, store: *const LirStore, params: LocalSpan, param_count:
         else
             definitions == 1 and !stack_plan.liveIn(index, accesses[span.start..span.end], entry);
         if (!dominating) {
+            // A merge point's phi covers only the reads LIR statements list.
+            std.debug.assert(!self.isAccessedOutsideStatements(local));
             self.reps.items[@backingInt(local)] = .merged;
             any_merged = true;
         }
@@ -2259,6 +2273,45 @@ test "construction operands are defined in place inside the aggregate that store
     try std.testing.expectEqual(StackPlan.AliasDefinition.writes, value_plan.ownerDefinition(first));
     try std.testing.expectEqual(StackPlan.AliasDefinition.updates, value_plan.ownerDefinition(second));
     try std.testing.expectEqual(StackPlan.AliasDefinition.reads, value_plan.ownerDefinition(record));
+}
+
+test "issue 14071 a dynamic local's metadata keeps its own slot when a construction stores it" {
+    const gpa = std.testing.allocator;
+    var store = LirStore.init(gpa);
+    defer store.deinit();
+    const table = try store.addLocal(.{ .layout_idx = .opaque_ptr });
+    // Three words an aggregate stores: the dynamic value's descriptor, the
+    // descriptor of the rest of its open row, and one no dynamic local reads.
+    const desc = try store.addLocal(.{ .layout_idx = .opaque_ptr });
+    const rest = try store.addLocal(.{ .layout_idx = .opaque_ptr });
+    const plain = try store.addLocal(.{ .layout_idx = .opaque_ptr });
+    const shape = try store.addStmtRow(lir.LIR.ProductShape, .{
+        .layouts = .empty(),
+        .slots = .empty(),
+        .descriptors = try store.addLocalSpan(&.{rest}),
+        .positions = try store.addLocalSpan(&.{rest}),
+    });
+    const value = try store.addLocal(.{ .layout_idx = .str, .dyn = .{ .desc = desc, .storage = .param }, .product = shape });
+    const record = try store.addLocal(.{ .layout_idx = .str });
+    const words = [_]LocalId{ desc, rest, plain };
+    // Returning the dynamic value reads its metadata after the aggregate's
+    // last use, though no statement names that metadata there.
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = value } }, .test_fixture);
+    const use = try store.addCFStmt(.{ .debug = .{ .message = record, .next = ret } }, .test_fixture);
+    var next = try store.addCFStmt(.{ .assign_struct = .{ .target = record, .fields = try store.addLocalSpan(&words), .next = use } }, .test_fixture);
+    for (words, 0..) |word, index| {
+        const entry = try store.addStmtRow(lir.LIR.DynOp, .{ .table_entry = .{ .table = table, .index = @intCast(index) } });
+        next = try store.addCFStmt(.{ .dyn = .{ .target = word, .data = entry, .next = next } }, .test_fixture);
+    }
+    var value_plan = Self.init(gpa);
+    defer value_plan.deinit();
+    try value_plan.plan(&store, try store.addLocalSpan(&.{ value, table }), try store.addLocalSpan(&.{ desc, rest, plain, record }), next, TestOps{ .store = &store, .parts = true });
+    for ([_]LocalId{ desc, rest }) |metadata| {
+        try std.testing.expect(value_plan.isAccessedOutsideStatements(metadata));
+        try std.testing.expect(value_plan.place(metadata) == .slot);
+    }
+    try std.testing.expect(!value_plan.isAccessedOutsideStatements(plain));
+    try std.testing.expectEqual(View{ .source = record, .offset = 16 }, value_plan.place(plain).part);
 }
 
 test "a construction operand keeps its own slot while the previous aggregate is still read" {

@@ -1864,6 +1864,27 @@ pub fn localDyn(self: *const Self, id: LocalId) ?lir_defs.DynLocal {
     return self.storedLocal(id).toLocal().dyn;
 }
 
+/// Call `note(ctx, metadata)` for every local a backend reads through the
+/// dynamic local `id`: its descriptor, and, for an open row's record, the
+/// position or rest descriptor of each field (`LIR.ProductShape.positions`).
+/// Reading, writing, copying, addressing into or releasing the dynamic local
+/// reads these, and so does placing or returning it, without any statement
+/// naming them as operands. A plan that lets storage be reused must keep each
+/// one's storage for the whole procedure.
+pub fn forEachDynMetadata(
+    self: *const Self,
+    id: LocalId,
+    ctx: anytype,
+    comptime note: fn (@TypeOf(ctx), LocalId) Allocator.Error!void,
+) Allocator.Error!void {
+    const local = self.getLocal(id);
+    const dyn = local.dyn orelse return;
+    try note(ctx, dyn.desc);
+    if (local.product == .none) return;
+    const positions = self.getLocalSpan(self.stmtRow(local.product).positions);
+    for (0..positions.len) |index| try note(ctx, GuardedList.at(positions, index));
+}
+
 /// How a field read of the dynamic product `source` addresses its field
 /// (`LIR.ProductShape.positions`).
 pub const DynFieldAccess = union(enum) {
