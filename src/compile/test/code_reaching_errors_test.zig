@@ -169,6 +169,7 @@ test "names a destructuring reassignment introduces bind nothing when its patter
         \\    var $items = []
         \\    (word, $items) = make({})
         \\    echo!(word)
+        \\    echo!(Str.join_with($items, ""))
         \\    Ok({})
         \\}
         \\
@@ -179,6 +180,7 @@ test "names a destructuring reassignment introduces bind nothing when its value 
     try expectReports(
         \\main! = |_args| {
         \\    var $x = "ok"
+        \\    echo!($x)
         \\    (word, $x) = nope
         \\    echo!(word)
         \\    Ok({})
@@ -191,6 +193,7 @@ test "names a destructuring reassignment introduces bind nothing when a variable
     try expectReports(
         \\main! = |_args| {
         \\    var $x = "ok"
+        \\    echo!($x)
         \\    (word, $x) = ("a", 2.U64)
         \\    echo!(word)
         \\    Ok({})
@@ -203,6 +206,7 @@ test "a variable a destructuring reassignment introduces binds nothing when the 
     try expectReports(
         \\main! = |_args| {
         \\    var $x = "ok"
+        \\    echo!($x)
         \\    (var $y, $x) = nope
         \\    echo!($y)
         \\    Ok({})
