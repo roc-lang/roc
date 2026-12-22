@@ -31820,9 +31820,12 @@ const BodyContext = struct {
         args: []const NodeId,
     ) Allocator.Error!void {
         if (!moduleBytesEqual(view.key.bytes, self.view.key.bytes)) {
+            // `task.outer` tells cleanup to release the inner context, so it is
+            // set only once there is one.
+            const inner = try TypeInstantiationContext.initPooled(self.builder, self.builder.allocateInstantiationScope(), view.key.bytes);
             task.outer = .{ .view = self.view, .instantiation = self.instantiation };
             self.view = view;
-            self.instantiation = try TypeInstantiationContext.initPooled(self.builder, self.builder.allocateInstantiationScope(), view.key.bytes);
+            self.instantiation = inner;
         }
 
         const formal_args = declaration.formalArgs(self.view.types);
