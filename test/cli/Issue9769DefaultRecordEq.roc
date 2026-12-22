@@ -5,12 +5,12 @@ Rational := { num : I64, den : I64 }.{
 
     new : { num : I64, den : I64 } -> Rational
     new = |{ num, den }| {
-        { num, den }->reduce()
+        { num, den } |> reduce()
     }
 
     plus : Rational, Rational -> Rational
     plus = |{ num: num1, den: den1 }, { num: num2, den: den2 }| {
-        { num: num1 * den2 + num2 * den1, den: den1 * den2 }->reduce()
+        { num: num1 * den2 + num2 * den1, den: den1 * den2 } |> reduce()
     }
 
     reduce : Rational -> Rational
