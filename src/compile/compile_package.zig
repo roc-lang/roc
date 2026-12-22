@@ -510,6 +510,7 @@ pub fn canonicalizeModuleWithSiblings(
     builtin_module_env: *const ModuleEnv,
     builtin_indices: can.CIR.BuiltinIndices,
     validation: Can.Validation,
+    expect_diagrams: ModuleEnv.ExpectDiagrams,
     is_entry_module: bool,
     source_pin_version: ?[]const u8,
 ) Allocator.Error!void {
@@ -520,6 +521,7 @@ pub fn canonicalizeModuleWithSiblings(
         },
         .compiler_version = source_pin_version,
         .validation = validation,
+        .expect_diagrams = expect_diagrams,
         .is_entry_module = is_entry_module,
     });
     try czer.canonicalizeFile();

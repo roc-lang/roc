@@ -73,6 +73,7 @@ const module_discovery = @import("module_discovery.zig");
 const boxy_interface = @import("boxy_interface.zig");
 const coordinator_mod = @import("coordinator.zig");
 const Coordinator = coordinator_mod.Coordinator;
+const ExpectDiagramDemand = coordinator_mod.ExpectDiagramDemand;
 const DiscoveredParse = @import("messages.zig").DiscoveredParse;
 const roc_target = @import("roc_target");
 const targets_config_mod = @import("targets_config.zig");
@@ -294,6 +295,9 @@ pub const BuildEnv = struct {
     /// owning `main.roc` always takes `.explicit_roots`, and that `main.roc`
     /// takes ordinary `.checking` validation.
     entry_validation: Can.Validation = .checking,
+
+    /// The modules this build diagrams every top-level `expect` of.
+    expect_diagram_demand: ExpectDiagramDemand = .effectful,
 
     /// Whether a separate entry module below an owning `main.roc` is the only
     /// checking root. When set, the owning `main.roc` and the selected
@@ -610,6 +614,10 @@ pub const BuildEnv = struct {
 
     pub fn setEntryValidation(self: *BuildEnv, validation: Can.Validation) void {
         self.entry_validation = validation;
+    }
+
+    pub fn setExpectDiagramDemand(self: *BuildEnv, demand: ExpectDiagramDemand) void {
+        self.expect_diagram_demand = demand;
     }
 
     pub fn setEntryClosureOnly(self: *BuildEnv, enabled: bool) void {
@@ -1033,6 +1041,7 @@ pub const BuildEnv = struct {
         // This is required for roc build so that hosted functions can be called at runtime
         coord.enable_hosted_transform = true;
         coord.setWatchInputTracking(self.track_watch_inputs);
+        coord.expect_diagram_demand = self.expect_diagram_demand;
         coord.cancel_request = self.cancel_request;
         coord.runtime_lowering = self.runtime_lowering;
         coord.debug_observer = self.debug_observer;
