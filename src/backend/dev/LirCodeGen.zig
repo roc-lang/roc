@@ -28393,6 +28393,24 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
         }
 
+        /// Append the branches from calls of linked symbols to their island
+        /// stubs, which a unit image records beside the `codeRefEdges`. No
+        /// excerpt reference names them: the assembly placed the stubs. Call
+        /// after `finishImage`, which places the last ones.
+        pub fn appendExternStubEdges(self: *const Self, allocator: Allocator, edges: *std.ArrayList(UnitImage.CodeEdge)) Allocator.Error!void {
+            std.debug.assert(self.image_finished);
+            switch (isa) {
+                .arm32 => unreachable, // unit images are built only for x86_64 and aarch64 (buildUnitImage)
+                .aarch64 => for (self.codegen.branches.extern_stubs.items) |stub| try edges.append(allocator, .{
+                    .site = stub.call,
+                    .target = self.codegen.relocations.items[stub.address_relocation].linked_data.offset,
+                    .kind = .branch26,
+                    .addend = 0,
+                }),
+                .x86_64 => {},
+            }
+        }
+
         /// The one or two fields of a resolved code reference.
         pub const CodeRefEdges = struct {
             edges: [2]UnitImage.CodeEdge,

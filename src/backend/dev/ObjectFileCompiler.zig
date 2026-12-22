@@ -107,6 +107,10 @@ pub const ComposeOptions = struct {
     /// identical. `ROC_DEV_UNIT_IMAGE_ROUNDTRIP` turns this on for every
     /// unit image a diagnostics-enabled compiler builds.
     check_unit_image: bool = false,
+    /// On arm32 and aarch64, the direct branch reach to place branch islands
+    /// for (`BranchIslands.State.reach_limit`), when not the target's own.
+    /// Tests lower it, so that a small program needs islands.
+    branch_reach_limit: ?usize = null,
 };
 
 /// The code references a composition patched in place, as offsets in its
@@ -1690,6 +1694,10 @@ fn composeWithCodeGen(
     defer final.deinit();
     final.generation_mode = .object_file;
     final.enable_default_platform_runtime = options.enable_default_platform_runtime;
+    if (options.branch_reach_limit) |limit| switch (comptime CodeGen.code_abi.isa()) {
+        .arm32, .aarch64 => final.codegen.branches.reach_limit = limit,
+        .x86_64 => invariant("x86_64 code has no branch islands to lower the reach of", .{}),
+    };
     var procs_by_identity = std.AutoHashMap(lir.ProcIdentity, lir.LIR.LirProcSpecId).init(allocator);
     defer procs_by_identity.deinit();
     var helper_keys = CodeExcerpt.HelperKeys.init(allocator);
@@ -1856,6 +1864,7 @@ fn composeWithCodeGen(
         .message_pool_run, .branch_island => {},
     };
     final.finishImage() catch return CompilationError.OutOfMemory;
+    if (options.unit_image) final.appendExternStubEdges(allocator, &patched_refs.edges) catch return CompilationError.OutOfMemory;
     const code = final.getGeneratedCode();
     const relocations = final.getRelocations();
     var resolved = try resolveObjectSymbols(allocator, &final.codegen.symbols, symbols.items, relocations);
@@ -2305,6 +2314,67 @@ test "every procedure and refcount helper in a unit image has call frame informa
             }
         }.lessThan);
         for (starts.items[0 .. starts.items.len - 1], starts.items[1..]) |a, b| try std.testing.expect(a[1] <= b[0]);
+    }
+}
+
+test "a unit image records the branch from a call of a linked symbol to its island stub" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout.Store.init(allocator, .u64);
+    defer layouts.deinit();
+    // Each procedure calls the linked crash function, and together they are
+    // several times longer than the lowered reach.
+    const crash = try store.addCFStmt(.runtime_error, .test_fixture);
+    for (0..400) |index| _ = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = lir.LIR.ProcIdentity.forTest(@intCast(index + 1)),
+        .args = .empty(),
+        .body = .some(crash),
+        .ret_layout = .i64,
+    }, .none);
+
+    for ([_]RocTarget{ .arm64linux, .arm64mac, .arm64win }) |target| {
+        var compiler = ObjectFileCompiler.init(allocator);
+        var pieces = try compiler.compileToPieces(&store, &layouts, &.{}, &.{}, store.getProcSpecs(), target);
+        defer pieces.deinit();
+        const reach = 4096;
+        var composed = try compiler.composeObject(&.{&pieces}, target, .{
+            .global_procs = true,
+            .unit_image = true,
+            .check_unit_image = true,
+            .branch_reach_limit = reach,
+        });
+        defer composed.deinit();
+        const view = try UnitImage.View.init(composed.image);
+        const text = view.block()[0..view.header.text_size];
+        try std.testing.expect(text.len > 4 * reach);
+
+        // A link that drops an atom moves the ones after it, so a branch to
+        // another atom has to be among its atom's references.
+        var between_atoms: usize = 0;
+        var unrecorded: usize = 0;
+        for (view.atoms(), 0..) |_, index| {
+            const range = view.atomRange(@intCast(index));
+            var offset = range.start;
+            while (offset < @min(range.end, text.len)) : (offset += 4) {
+                const instruction = std.mem.readInt(u32, text[offset..][0..4], .little);
+                if (instruction & 0xfc000000 != 0x94000000) continue; // not a BL
+                const words: i26 = @bitCast(@as(u26, @truncate(instruction)));
+                const branch_target = @as(i64, offset) + @as(i64, words) * 4;
+                if (branch_target >= range.start and branch_target < range.end) continue;
+                between_atoms += 1;
+                for (view.atomRefs(@intCast(index))) |ref| {
+                    if (ref.offset != offset) continue;
+                    try std.testing.expectEqual(UnitImage.RefKind.branch26, @as(UnitImage.RefKind, @fromBackingInt(ref.kind)));
+                    try std.testing.expectEqual(branch_target, @as(i64, view.atoms()[ref.target]) + ref.addend);
+                    try std.testing.expect(std.mem.findScalar(u32, view.atomEdges(@intCast(index)), ref.target) != null);
+                    break;
+                } else unrecorded += 1;
+            }
+        }
+        try std.testing.expect(between_atoms > 100);
+        try std.testing.expectEqual(0, unrecorded);
     }
 }
 

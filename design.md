@@ -38749,7 +38749,10 @@ inside its atom, after the header), each recording what it references and,
 for every reference the image resolved between two of its atoms (and every
 page-relative one inside an atom), where the field is and how it encodes
 its target: an x86_64 displacement, an arm64 branch, page or page offset, or
-the arm64 dev backend's PC-relative address sequence. The writable data
+the arm64 dev backend's PC-relative address sequence. An arm64 call of a
+linked symbol that goes through a stub in a branch island is such a reference
+too: without it, a link could drop the stub, or move it away from the call.
+The writable data
 divides into atoms too, one per datum of the static data a format keeps
 writable, which decide what is reached but are placed with the rest of the
 writable data (Constant Pool). An image's stored constants are no part of
