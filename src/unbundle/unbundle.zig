@@ -9,21 +9,13 @@ const Allocator = std.mem.Allocator;
 const private_dir_permissions: std.Io.Dir.Permissions = if (@hasDecl(std.Io.Dir.Permissions, "fromMode")) .fromMode(0o700) else .default_dir;
 const private_file_permissions: std.Io.Dir.Permissions = if (@hasDecl(std.Io.Dir.Permissions, "fromMode")) .fromMode(0o600) else .default_file;
 const base58 = @import("base58");
-const zstd = std.compress.zstd;
+const Decompressor = @import("zstd.zig").Decompressor;
 const format = @import("format.zig");
 const tar = @import("tar.zig");
 
 // Constants
 const TAR_EXTENSION = format.TAR_EXTENSION;
 const STREAM_BUFFER_SIZE = format.STREAM_BUFFER_SIZE;
-/// The most earlier output a zstd frame can refer back to.
-const WINDOW_LEN: u32 = 1 << format.WINDOW_LOG_MAX;
-/// Buffer size for the stdlib zstd decompressor, which decodes each block after
-/// the window it can refer to and slides the window to the front of the buffer
-/// when the next block does not fit. The space for a second window makes that
-/// happen once per window of output. With only one block of space, every block
-/// would copy the whole window.
-const DECOMPRESS_BUFFER_SIZE: usize = 2 * WINDOW_LEN + zstd.block_size_max;
 // Max path bytes - use 4096 on WASM/freestanding, std.Io.Dir.max_path_bytes elsewhere
 const MAX_PATH_BYTES: usize = if (builtin.os.tag == .freestanding) 4096 else std.Io.Dir.max_path_bytes;
 
@@ -580,7 +572,6 @@ const CountingLimitReader = struct {
 };
 
 /// A reader that decompresses zstd data and verifies hash incrementally
-/// Uses Zig's stdlib zstd for WASM compatibility
 /// Note: Must be heap-allocated to avoid self-referential pointer invalidation
 const DecompressingHashReader = struct {
     allocator: std.mem.Allocator,
@@ -588,10 +579,9 @@ const DecompressingHashReader = struct {
     expected_hash: [32]u8,
     hash_verified: bool,
     hashing_reader: HashingReader,
-    decompressor: zstd.Decompress,
+    decompressor: Decompressor,
     counting_reader: CountingLimitReader,
     hashing_buffer: []u8,
-    decompressor_buffer: []u8,
     counting_buffer: []u8,
 
     const Self = @This();
@@ -612,10 +602,6 @@ const DecompressingHashReader = struct {
         const hashing_buffer = try allocator.alloc(u8, STREAM_BUFFER_SIZE);
         errdefer allocator.free(hashing_buffer);
 
-        // Allocate buffer for decompressor
-        const decompressor_buffer = try allocator.alloc(u8, DECOMPRESS_BUFFER_SIZE);
-        errdefer allocator.free(decompressor_buffer);
-
         // Allocate buffer for the counting reader
         const counting_buffer = try allocator.alloc(u8, STREAM_BUFFER_SIZE);
         errdefer allocator.free(counting_buffer);
@@ -629,7 +615,6 @@ const DecompressingHashReader = struct {
             .decompressor = undefined,
             .counting_reader = undefined,
             .hashing_buffer = hashing_buffer,
-            .decompressor_buffer = decompressor_buffer,
             .counting_buffer = counting_buffer,
         };
 
@@ -638,15 +623,11 @@ const DecompressingHashReader = struct {
         self.hashing_reader = HashingReader.init(input_reader, &self.hasher, hashing_buffer);
 
         // Create decompressor reading from hashing reader
-        self.decompressor = zstd.Decompress.init(
-            &self.hashing_reader.interface,
-            decompressor_buffer,
-            .{ .window_len = WINDOW_LEN },
-        );
+        try self.decompressor.init(allocator, &self.hashing_reader.interface);
 
         // Count every decompressed byte the consumer reads
         self.counting_reader = CountingLimitReader.init(
-            &self.decompressor.reader,
+            self.decompressor.reader(),
             max_expanded_bytes,
             counting_buffer,
         );
@@ -655,8 +636,8 @@ const DecompressingHashReader = struct {
     }
 
     pub fn deinit(self: *Self) void {
+        self.decompressor.deinit(self.allocator);
         self.allocator.free(self.hashing_buffer);
-        self.allocator.free(self.decompressor_buffer);
         self.allocator.free(self.counting_buffer);
         self.allocator.destroy(self);
     }
