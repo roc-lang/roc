@@ -63210,12 +63210,15 @@ fn derivedCodecUncheckedTarget(self: *Self, direction: DerivedCodecDirection, ro
     };
     var pending = std.ArrayListUnmanaged(Var).empty;
     defer pending.deinit(self.gpa);
-    // Only a nominal's backing can lead back to a type already queued.
-    var walked_backings = std.AutoHashMapUnmanaged(types_mod.NominalDecl.Idx, void).empty;
-    defer walked_backings.deinit(self.gpa);
+    // Each type is walked once, however many fields, payloads, and backings
+    // lead to it.
+    var walked = self.reach_marks.acquire();
+    defer self.reach_marks.release(&walked);
     try pending.append(self.gpa, root);
     while (pending.pop()) |var_| {
-        switch (self.types.resolveVar(var_).desc.content) {
+        const resolved = self.types.resolveVar(var_);
+        if (try walked.testAndInsert(resolved.var_)) continue;
+        switch (resolved.desc.content) {
             .alias => |alias| try pending.append(self.gpa, self.types.getAliasBackingVar(alias)),
             .structure => |structure| switch (structure) {
                 .record => |record| {
@@ -63263,7 +63266,6 @@ fn derivedCodecUncheckedTarget(self: *Self, direction: DerivedCodecDirection, ro
                     try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal));
                     if (!owner_is_this_module) continue;
                     const decl_idx = self.types.lookupNominalDecl(nominal) orelse continue;
-                    if ((try walked_backings.getOrPut(self.gpa, decl_idx)).found_existing) continue;
                     try pending.append(self.gpa, self.types.getNominalDecl(decl_idx).backing);
                 },
                 .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => {},
