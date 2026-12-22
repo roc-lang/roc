@@ -4,6 +4,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import ListHoProbe
+import OraclePolicy
 
 ## List.iter, List.iter_rev and List.from_iter, with the conversions that
 ## dispatch to them: Iter.collect into a List and Iter.stream with
@@ -100,7 +101,7 @@ judge! = |what, verdict| {
 
 budget! : Str, Bool, Star.Stats => {}
 budget! = |what, ok, stats| {
-	if !ok {
+	if OraclePolicy.lss_violated(!ok) {
 		crash "${what} exceeded its budget: ${Str.inspect(stats)}"
 	}
 }
@@ -198,7 +199,7 @@ family! = |{ keys, rule, extra }, shape, make, pad, heap, width| {
 	promise = n + extra.to_u64()
 	over = Iter.custom(0, Ok(promise), |i| if (i < n) Ok((items.get(i) ?? crash "custom index", i + 1)) else Err(NoMore))
 	loose = Star.measure!("overestimated hint", || List.from_iter(over))
-	if loose.value != items or loose.stats.reallocs != 0 or loose.value.capacity() < promise {
+	if loose.value != items or OraclePolicy.lss_violated(loose.stats.reallocs != 0) or loose.value.capacity() < promise {
 		crash "from_iter over an overestimating hint for ${what}: ${Str.inspect(loose.stats)}"
 	}
 	if extra > 0 and n > 0 {
@@ -265,7 +266,7 @@ zst! = |keys, shape| {
 	if a != items or b != items or c != items or d != items or e != expected_cycle or keep != ListHoProbe.snapshot(keys, ListHoProbe.zst, {}, shape) {
 		crash "ZST list iteration wrong result"
 	}
-	if res.stats.allocs + res.stats.reallocs + res.stats.requested_bytes != 0 {
+	if OraclePolicy.lss_violated(res.stats.allocs + res.stats.reallocs + res.stats.requested_bytes != 0) {
 		crash "ZST list iteration allocated: ${Str.inspect(res.stats)}"
 	}
 	ListHoProbe.live!(base, now, 0, || "ZST list iteration")

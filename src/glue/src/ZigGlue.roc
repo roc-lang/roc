@@ -1594,8 +1594,9 @@ generate_single_tag_union = |type_table, duplicate_names, preferred_names, type_
 
 		# Payload extern union
 		var $union_fields = ""
-		var $accessors64 = ""
-		var $accessors32 = ""
+		# Accessors for a payload declared as the union or as aligned bytes.
+		var $union_accessors = ""
+		var $bytes_accessors = ""
 		var $union_tag_idx = 0
 		for union_tag in tu.tags {
 			tag_layout = abi_tag_at(abi_tags, $union_tag_idx)
@@ -1612,13 +1613,13 @@ generate_single_tag_union = |type_table, duplicate_names, preferred_names, type_
 					}
 				}
 				$union_fields = Str.concat($union_fields, "        ${field_ident}: ${zig_type},\n")
-				$accessors64 = Str.concat($accessors64, "    pub fn payload_${snake}(self: *const @This()) ${zig_type} {\n        return self.payload.${field_ident};\n    }\n")
-				$accessors32 = Str.concat($accessors32, "    pub fn payload_${snake}(self: *const @This()) ${zig_type} {\n        const ptr: *const ${zig_type} = @ptrCast(@alignCast(&self.payload));\n        return ptr.*;\n    }\n")
+				$union_accessors = Str.concat($union_accessors, "    pub fn payload_${snake}(self: *const @This()) ${zig_type} {\n        return self.payload.${field_ident};\n    }\n")
+				$bytes_accessors = Str.concat($bytes_accessors, "    pub fn payload_${snake}(self: *const @This()) ${zig_type} {\n        const ptr: *const ${zig_type} = @ptrCast(@alignCast(&self.payload));\n        return ptr.*;\n    }\n")
 			} else {
 				tuple_name = "${struct_name}${capitalize_first(union_tag.name)}Payload"
 				$union_fields = Str.concat($union_fields, "        ${field_ident}: ${tuple_name},\n")
-				$accessors64 = Str.concat($accessors64, "    pub fn payload_${snake}(self: *const @This()) ${tuple_name} {\n        return self.payload.${field_ident};\n    }\n")
-				$accessors32 = Str.concat($accessors32, "    pub fn payload_${snake}(self: *const @This()) ${tuple_name} {\n        const ptr: *const ${tuple_name} = @ptrCast(@alignCast(&self.payload));\n        return ptr.*;\n    }\n")
+				$union_accessors = Str.concat($union_accessors, "    pub fn payload_${snake}(self: *const @This()) ${tuple_name} {\n        return self.payload.${field_ident};\n    }\n")
+				$bytes_accessors = Str.concat($bytes_accessors, "    pub fn payload_${snake}(self: *const @This()) ${tuple_name} {\n        const ptr: *const ${tuple_name} = @ptrCast(@alignCast(&self.payload));\n        return ptr.*;\n    }\n")
 			}
 			$union_tag_idx = $union_tag_idx + 1
 		}
@@ -1644,6 +1645,12 @@ generate_single_tag_union = |type_table, duplicate_names, preferred_names, type_
 			""
 		}
 
+		bytes_payload_field = |width| "    payload: [${U64.to_str(abi_discriminant_offset(abi_layout, width))}]u8 align(${U64.to_str(abi_layout.alignment(width))}),\n"
+		struct64 = if abi_layout.payload_union_fits(Pointer64) {
+			"    payload: ${payload_union_name},\n    tag: ${struct_name}Tag,\n${$union_accessors}"
+		} else {
+			"${bytes_payload_field(Pointer64)}    tag: ${struct_name}Tag,\n${$bytes_accessors}"
+		}
 		decl =
 			\\/// Tag discriminant for ${tu.name}.
 			\\pub const ${struct_name}Tag = enum(${disc_type}) {
@@ -1655,12 +1662,9 @@ generate_single_tag_union = |type_table, duplicate_names, preferred_names, type_
 			\\
 			\\/// Tag union: ${tu.name}
 			\\pub const ${struct_name} = if (@sizeOf(usize) == 4) extern struct {
-			\\    payload: [${U64.to_str(abi_discriminant_offset(abi_layout, Pointer32))}]u8 align(${U64.to_str(abi_layout.alignment32)}),
-			\\    tag: ${struct_name}Tag,
-			\\${$accessors32}${method_decls}} else extern struct {
-			\\    payload: ${payload_union_name},
-			\\    tag: ${struct_name}Tag,
-			\\${$accessors64}${method_decls}};
+			\\${bytes_payload_field(Pointer32)}    tag: ${struct_name}Tag,
+			\\${$bytes_accessors}${method_decls}} else extern struct {
+			\\${struct64}${method_decls}};
 		"${$tuple_structs}${decl}\n\n${assertions}"
 	}
 }
