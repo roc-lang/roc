@@ -1406,6 +1406,8 @@ pub const Store = struct {
                     const func = store.funcAt(desc_idx);
                     for (store.sliceVars(func.args)) |arg| try self.visit(arg);
                     try self.visit(func.ret);
+                    // An importer copies a function's effect dependencies.
+                    for (store.sliceVars(func.effect_deps)) |dep| try self.visit(dep);
                 },
                 .record => {
                     try self.flattener.flatten(desc_idx);
@@ -5511,8 +5513,8 @@ test "sealing keeps the classes a reader can reach and drops the solver's own" {
     } } });
 
     // What a reader reaches: a chained row through a holder's variable, and
-    // a tuple through the function variable of a constraint row that only a
-    // holder's index names.
+    // a function and its effect dependency through a constraint row that only
+    // a holder's index names.
     const elem = try store.fresh();
     const tail = try store.freshFromContent(.{ .structure = .empty_record });
     const inner = try store.freshFromContent(.{ .structure = .{ .record = .{
@@ -5523,16 +5525,22 @@ test "sealing keeps the classes a reader can reach and drops the solver's own" {
         .fields = try store.appendRecordFields(&.{.{ .name = a_name, .presence = .required(node) }}),
         .ext = inner,
     } } });
-    const constraint_fn = try store.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = try store.appendVars(&.{ elem, node }) } } });
+    const effect_dep = try store.freshFromContent(try store.mkFuncPure(&.{}, elem));
+    const constraint_fn = try store.freshFromContent(.{ .structure = .{ .fn_unbound = .{
+        .args = try store.appendVars(&.{ elem, node }),
+        .ret = elem,
+        .effect_deps = try store.appendVars(&.{effect_dep}),
+    } } });
     const constraints = try store.appendStaticDispatchConstraints(&.{.{ .fn_name = method, .fn_var = constraint_fn, .origin = .method_call }});
 
     var holders = TestSealHolders{ .raw = @backingInt(row), .typed = node, .constraint_index = @backingInt(constraints.start) };
     try store.canonicalizeAndSeal(&idents, canonical_vars, &holders);
 
-    // The node, the element, the row, its tail and the constraint's tuple.
-    // The row absorbed `inner`, whose own class nothing names after that.
-    try std.testing.expectEqual(@as(u32, 5), store.descs.backing.len());
-    try std.testing.expectEqual(@as(usize, 5), store.len());
+    // The node, the element, the row, its tail, the constraint's function and
+    // its effect dependency. The row absorbed `inner`, whose own class nothing
+    // names after that.
+    try std.testing.expectEqual(@as(u32, 6), store.descs.backing.len());
+    try std.testing.expectEqual(@as(usize, 6), store.len());
     try std.testing.expectEqual(node, holders.typed);
     const record = store.resolveVar(@fromBackingInt(holders.raw)).desc.content.structure.record;
     const fields = store.getRecordFieldsSlice(record.fields);
@@ -5542,8 +5550,12 @@ test "sealing keeps the classes a reader can reach and drops the solver's own" {
     try std.testing.expectEqual(node, fields.items(.presence)[0].var_);
     try std.testing.expect(store.resolveVar(record.ext).desc.content.structure == .empty_record);
     const constraint = store.getStaticDispatchConstraintAt(holders.constraint_index);
-    const elems = store.sliceVars(store.resolveVar(constraint.fn_var).desc.content.structure.tuple.elems);
-    try std.testing.expectEqualSlices(Var, &.{ fields.items(.presence)[1].var_, node }, elems);
+    const func = store.resolveVar(constraint.fn_var).desc.content.structure.fn_unbound;
+    const kept_elem = fields.items(.presence)[1].var_;
+    try std.testing.expectEqualSlices(Var, &.{ kept_elem, node }, store.sliceVars(func.args));
+    const deps = store.sliceVars(func.effect_deps);
+    try std.testing.expectEqual(@as(usize, 1), deps.len);
+    try std.testing.expectEqual(kept_elem, store.resolveVar(deps[0]).desc.content.structure.fn_pure.ret);
 }
 
 test "sealing drops dead descriptors and renumbers the slots and selections naming survivors" {
