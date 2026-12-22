@@ -6604,7 +6604,7 @@ pub const Interpreter = struct {
             .erased_capture_load, .erased_capture_load_borrowed => try self.evalErasedCaptureLoad(args[0], ll.ret_layout),
             .erased_capture_take => blk: {
                 const value = try self.evalErasedCaptureLoad(args[0], ll.ret_layout);
-                if (self.takeUniqueCapture(self.readBoxedDataPointer(args[1]))) break :blk value;
+                if (takeUniqueCapture(self.readBoxedDataPointer(args[1]))) break :blk value;
                 self.performRcHelperRequired(.{ .op = .incref, .layout_idx = ll.ret_layout }, value, 1, .atomic);
                 break :blk value;
             },
@@ -8632,7 +8632,7 @@ pub const Interpreter = struct {
     /// Move the capture out of `owner` when it is unique: its drop no longer
     /// releases the capture, whose references now belong to the taker.
     /// Returns false when the caller must retain the capture instead.
-    fn takeUniqueCapture(self: *LirInterpreter, owner: ?[*]u8) bool {
+    fn takeUniqueCapture(owner: ?[*]u8) bool {
         const ptr = owner orelse return false;
         if (!builtins.erased_callable.isUnique(ptr)) return false;
         // Only the child units moved. The final drop of the context still
@@ -8666,7 +8666,7 @@ pub const Interpreter = struct {
         }
         if (assign.op == .erased_capture_take) {
             const owner = self.readBoxedDataPointer(try self.getLocalChecked(frame, GuardedList.at(args, 1)));
-            if (!self.takeUniqueCapture(owner)) boxy.walk.captureIncref(capture, 1, &self.roc_ops);
+            if (!takeUniqueCapture(owner)) boxy.walk.captureIncref(capture, 1, &self.roc_ops);
         }
         try self.writeDynLocal(frame, assign.target, capture);
     }

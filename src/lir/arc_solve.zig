@@ -1848,6 +1848,7 @@ pub fn findOutcomeRefinement(
                     cursor = dyn_stmt.next;
                 },
                 .frame_alloc,
+                .erased_slot,
                 .table_entry,
                 .copy,
                 .field_addr,

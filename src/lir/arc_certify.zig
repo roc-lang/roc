@@ -6552,6 +6552,7 @@ const Certifier = struct {
                             }
                         },
                         .frame_alloc,
+                        .erased_slot,
                         .table_entry,
                         .copy,
                         .field_addr,
