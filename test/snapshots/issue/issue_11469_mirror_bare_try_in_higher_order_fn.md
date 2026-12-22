@@ -29,22 +29,22 @@ mirror_save = |execute|
 mirror_main = mirror_save(|_sql| Ok({}))
 ~~~
 # EXPECTED
-ANONYMOUS RECURSION - issue_11469_mirror_bare_try_in_higher_order_fn.md:13:1:20:3
-ANONYMOUS RECURSION - issue_11469_mirror_bare_try_in_higher_order_fn.md:22:1:22:41
+ANONYMOUS RECURSION - issue_11469_mirror_bare_try_in_higher_order_fn.md:13:1:13:12
+ANONYMOUS RECURSION - issue_11469_mirror_bare_try_in_higher_order_fn.md:22:1:22:12
 # PROBLEMS
 ~~~clojure
 (reports
 	(report
 		(severity runtime_error)
 		(title "Anonymous Recursion")
-		(region (start 13 1) (end 20 3))
+		(region (start 13 1) (end 13 12))
 		(headline
 			(reflow "I am inferring a recursive type that has no name somewhere in")
 			(reflow " ")
 			(annotated code "mirror_save")
 			(reflow "."))
 		(document
-			(source-region (file "issue_11469_mirror_bare_try_in_higher_order_fn.md") (start 13 1) (end 20 3) (annotation error) (line-text "mirror_save = |execute|\n\tmirror_transaction(\n\t\texecute,\n\t\t|{}| {\n\t\t\t_ = execute(\"INSERT\") ? InsertFailed\n\t\t\tOk({})\n\t\t},\n\t)"))
+			(source-region (file "issue_11469_mirror_bare_try_in_higher_order_fn.md") (start 13 1) (end 13 12) (annotation error) (line-text "mirror_save = |execute|"))
 			(line-break)
 			(reflow "Here is the type I'm inferring. You will see")
 			(reflow " ")
@@ -70,14 +70,14 @@ ANONYMOUS RECURSION - issue_11469_mirror_bare_try_in_higher_order_fn.md:22:1:22:
 	(report
 		(severity runtime_error)
 		(title "Anonymous Recursion")
-		(region (start 22 1) (end 22 41))
+		(region (start 22 1) (end 22 12))
 		(headline
 			(reflow "I am inferring a recursive type that has no name somewhere in")
 			(reflow " ")
 			(annotated code "mirror_main")
 			(reflow "."))
 		(document
-			(source-region (file "issue_11469_mirror_bare_try_in_higher_order_fn.md") (start 22 1) (end 22 41) (annotation error) (line-text "mirror_main = mirror_save(|_sql| Ok({}))"))
+			(source-region (file "issue_11469_mirror_bare_try_in_higher_order_fn.md") (start 22 1) (end 22 12) (annotation error) (line-text "mirror_main = mirror_save(|_sql| Ok({}))"))
 			(line-break)
 			(reflow "Here is the type I'm inferring. You will see")
 			(reflow " ")
