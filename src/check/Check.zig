@@ -50638,6 +50638,19 @@ const SameMethodKey = struct {
     open_row_value: ?Var,
 };
 
+fn sameMethodKey(self: *Self, constraint: StaticDispatchConstraint) SameMethodKey {
+    return .{
+        .fn_name = constraint.fn_name,
+        .open_row_value = self.openRowValueRoot(constraint),
+    };
+}
+
+/// The root of the record or tag union a requirement a row variable holds is
+/// about; null for any other requirement.
+fn openRowValueRoot(self: *Self, constraint: StaticDispatchConstraint) ?Var {
+    return self.types.resolveVar(constraint.openRowValue() orelse return null).var_;
+}
+
 /// A detached requirement on a receiver at the boundary's rank.
 const SameMethodCopy = struct {
     receiver_var: Var,
@@ -50665,8 +50678,9 @@ const NestedTemplateLink = struct {
 /// A type has one method of each name, so a type about to be generalized
 /// holds one requirement of each method: relate every type in this boundary's
 /// pool that holds two. A row variable holds one requirement of each method
-/// per record or tag union ending in it (`SameMethodKey`). Requirements stay separate while the definition is
-/// checked, so each is discharged against the type its receiver resolves to;
+/// per record or tag union ending in it (`SameMethodKey`). Requirements stay
+/// separate while the definition is checked, so each is discharged against
+/// the type its receiver resolves to;
 /// only a receiver that is still a type variable here becomes one requirement.
 /// The relation runs before literal defaulting, and a receiver that
 /// defaulting decides is skipped (`boundaryDefaultsReceiver`): it is not
@@ -51057,19 +51071,6 @@ fn appendSameMethodCopy(
 /// (`retireBoundaryDefinition`), since the type is part of what they share.
 /// Unification does not reject a cycle, so a relation that makes the method's
 /// type infinite, which no type can be, is that conflict too.
-fn sameMethodKey(self: *Self, constraint: StaticDispatchConstraint) SameMethodKey {
-    return .{
-        .fn_name = constraint.fn_name,
-        .open_row_value = self.openRowValueRoot(constraint),
-    };
-}
-
-/// The root of the record or tag union a requirement a row variable holds is
-/// about; null for any other requirement.
-fn openRowValueRoot(self: *Self, constraint: StaticDispatchConstraint) ?Var {
-    return self.types.resolveVar(constraint.openRowValue() orelse return null).var_;
-}
-
 fn relateSameMethodRequirements(
     self: *Self,
     retained_requirement: SameMethodRequirement,
