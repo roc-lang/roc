@@ -3116,14 +3116,14 @@ const Pass = struct {
                 }
             }
             if (relaxSum(bounds, self.closure_sums.items[0], 0)) changed = true;
+            // A contradiction (an interval with `lo > hi`) marks an
+            // infeasible path, which has no unique finite fixpoint.
+            for (bounds) |row| {
+                if (row.lo > row.hi) return;
+            }
         }
-        // Contradiction (negative cycle hitting the pass cap, or an empty
-        // interval `lo > hi` saturating toward `±slack_limit`): an infeasible
-        // path has no unique finite fixpoint across repeated relaxations.
+        // A negative cycle hitting the pass cap is a contradiction too.
         if (changed) return;
-        for (bounds) |row| {
-            if (row.lo > row.hi) return;
-        }
         const a = bounds[pos_a];
         const b = bounds[pos_b];
         if (!self.hasFactAtLeastAsTight(sum.a, sum.root, -b.lo)) {
@@ -3230,9 +3230,14 @@ const Pass = struct {
     /// root ends the closure: its bound is its value, and a fact onward
     /// from it could only tighten that into a contradiction. The sums'
     /// relations relax alongside the facts, and everything repeats until
-    /// nothing moves, at most `query_visit_cap` times, which ends it on a
-    /// negative cycle. Each bound carries the assumptions of the facts
-    /// that produced it.
+    /// nothing moves or a pass leaves some root with a floor above its
+    /// ceiling, at most `query_visit_cap` times. A crossed root proves the
+    /// facts contradict one another: no execution reaches the path, so the
+    /// bounds already reached are as sound as any, and further passes
+    /// would only creep the contradiction's roots apart a few units a pass
+    /// toward `slack_limit`. The cap ends a negative cycle whose bounds
+    /// have not yet crossed. Each bound carries the assumptions of the
+    /// facts that produced it.
     ///
     /// The closure's roots are numbered as they are gathered, and its facts
     /// and sums name their roots by those numbers, so a relaxation reads and
@@ -3309,7 +3314,8 @@ const Pass = struct {
         var step: u32 = 0;
         var passes: usize = 0;
         var changed = true;
-        while (changed and passes < query_visit_cap) : (passes += 1) {
+        var crossed = false;
+        while (changed and !crossed and passes < query_visit_cap) : (passes += 1) {
             changed = false;
             for (self.closure_facts.items) |*fact| {
                 // The ceiling step writes only `a`'s ceiling and the floor
@@ -3326,6 +3332,7 @@ const Pass = struct {
                     a.hi_assumed = b.hi_assumed | fact.assumed;
                     a.hi_moved = step;
                     changed = true;
+                    if (a.hi < a.lo) crossed = true;
                 }
                 const lo_through = clampSlack(a.lo - fact.c);
                 if (lo_through > b.lo) {
@@ -3333,6 +3340,7 @@ const Pass = struct {
                     b.lo_assumed = a.lo_assumed | fact.assumed;
                     b.lo_moved = step;
                     changed = true;
+                    if (b.lo > b.hi) crossed = true;
                 }
             }
             for (self.closure_sums.items) |*sum| {
@@ -3344,11 +3352,14 @@ const Pass = struct {
                 step += 1;
                 sum.relaxed = step;
                 self.work.closure_relaxations += 1;
-                if (relaxSum(bounds, sum.*, step)) changed = true;
+                if (relaxSum(bounds, sum.*, step)) {
+                    changed = true;
+                    if (sumCrossed(bounds, sum.*)) crossed = true;
+                }
             }
         }
         self.work.closure_passes += passes;
-        if (changed) self.work.capped_refreshes += 1;
+        if (changed and !crossed) self.work.capped_refreshes += 1;
         if (builtin.mode == .debug) self.assertClosureBounds();
     }
 
@@ -3359,7 +3370,8 @@ const Pass = struct {
         const bounds = self.closure_check.items;
         var passes: usize = 0;
         var changed = true;
-        while (changed and passes < query_visit_cap) : (passes += 1) {
+        var crossed = false;
+        while (changed and !crossed and passes < query_visit_cap) : (passes += 1) {
             changed = false;
             for (self.closure_facts.items) |fact| {
                 const a_bounds = bounds[fact.a];
@@ -3380,11 +3392,22 @@ const Pass = struct {
             for (self.closure_sums.items) |sum| {
                 if (relaxSum(bounds, sum, 0)) changed = true;
             }
+            for (bounds) |row| {
+                if (row.lo > row.hi) crossed = true;
+            }
         }
         for (bounds, self.closure_bounds.items) |expected, actual| {
             std.debug.assert(expected.lo == actual.lo and expected.hi == actual.hi);
             std.debug.assert(expected.lo_assumed == actual.lo_assumed and expected.hi_assumed == actual.hi_assumed);
         }
+    }
+
+    /// Whether a sum's root or either operand has a floor above its ceiling.
+    fn sumCrossed(bounds: []const RootBounds, sum: ClosureSum) bool {
+        for ([_]u32{ sum.root, sum.a, sum.b }) |position| {
+            if (bounds[position].lo > bounds[position].hi) return true;
+        }
+        return false;
     }
 
     /// Relax one sum's relations between its root and operands at
