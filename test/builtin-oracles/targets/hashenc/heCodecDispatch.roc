@@ -4,6 +4,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import TokenFormat
+import OraclePolicy
 
 ## The format protocol behind `encode` and `decode` on Str, Bool, every
 ## numeric type, and `List.decode`, driven through a custom format
@@ -45,7 +46,9 @@ source = |sliced, tokens| {
 }
 
 budget_ok : Star.Stats, U64 -> Bool
-budget_ok = |stats, calls| stats.allocs + stats.reallocs <= calls and stats.requested_bytes <= calls * 256 + 128 and stats.exit_live_allocs <= stats.entry_live_allocs + calls
+budget_ok = |stats, calls|
+	stats.exit_live_allocs <= stats.entry_live_allocs + calls
+		and OraclePolicy.lss_ok((stats.allocs + stats.reallocs <= calls and stats.requested_bytes <= calls * 256 + 128))
 
 test! : Input => Fuzz.Outcome
 test! = |input| {
@@ -434,7 +437,7 @@ test! = |input| {
 		},
 	)
 	dec_list = dec_list_m.value
-	if !judge_decoded(Ok(input.items), tail, dec_list) or dec_list_m.stats.allocs + dec_list_m.stats.reallocs > input.items.len() + 4 or dec_list_m.stats.requested_bytes > 64 * input.items.len() + 256 {
+	if !judge_decoded(Ok(input.items), tail, dec_list) or OraclePolicy.lss_violated(dec_list_m.stats.allocs + dec_list_m.stats.reallocs > input.items.len() + 4 or dec_list_m.stats.requested_bytes > 64 * input.items.len() + 256) {
 		crash "List.decode returned ${Str.inspect(dec_list)} with ${Str.inspect(dec_list_m.stats)}"
 	}
 	if !input.items.is_empty() {

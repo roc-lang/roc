@@ -1,4 +1,5 @@
 import pf.Star
+import OraclePolicy
 import PullTrace
 
 PullStream :: {}.{
@@ -51,7 +52,7 @@ PullStream :: {}.{
 					Stream.next!($rest)
 				},
 			)
-			if step.stats.allocs + step.stats.reallocs > 4 or step.stats.requested_bytes > 512 {
+			if OraclePolicy.lss_violated(step.stats.allocs + step.stats.reallocs > 4 or step.stats.requested_bytes > 512) {
 				crash "Stream.next! step exceeded its budget: ${Str.inspect(step.stats)}"
 			}
 			match step.value {

@@ -4,6 +4,7 @@ import pf.Fuzz
 import pf.Star
 import pf.Bench
 import model.Model
+import OraclePolicy
 
 # Equality ignores payload; every key deliberately hashes to the same bucket.
 # Payload and nested list allocations exercise copying, retention, and release.
@@ -57,7 +58,10 @@ check! = |input| {
 	lookup = |k| keys.get(k.minus_wrap(shift).to_u64()) ?? crash "missing representative"
 	# Shared table representatives drive the sequence; every replay builds
 	# fresh keys, each owning its payload string and nested list.
-	Model.run!(input, lookup, make, |k| k.raw, token, |k| k, measure!, Star.live_alloc_count!, Star.mark!)
+	OraclePolicy.branch_lss!(
+		|{}| Model.run!(input, lookup, make, |k| k.raw, token, |k| k, measure!, Star.live_alloc_count!, Star.mark!),
+		|{}| Model.run_relaxed!(input, lookup, make, |k| k.raw, token, |k| k, measure!, Star.live_alloc_count!, Star.mark!),
+	)
 	match input.initial.first() {
 		Ok(k) => {
 			key = lookup(k)
@@ -87,7 +91,12 @@ property = Fuzz.target_with!({
 		}
 		# Keep the original whole-property guard in addition to the
 		# operation-level measurements used for regression detection.
-		Star.expect_no_leaks!(|| Star.expect_allocs_at_most!(100000, || check!(input)))
+		Star.expect_no_leaks!(
+			|| OraclePolicy.branch_lss!(
+				|{}| Star.expect_allocs_at_most!(100000, || check!(input)),
+				|{}| check!(input),
+			),
+		)
 		Fuzz.keep
 	},
 	show: Str.inspect,
