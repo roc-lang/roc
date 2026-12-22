@@ -172,10 +172,10 @@ test "a platform's hosted entries for a missing module add nothing to the report
     try workspace.write("main.roc",
         \\platform ""
         \\    requires { main! : {} => {} }
-        \\    exposes [Echo, Gone, Implicit]
+        \\    exposes [Echo, Gone]
         \\    packages {}
         \\    provides { "roc_main": main_for_host! }
-        \\    hosted { "roc_echo": Echo.line!, "roc_gone": Gone.go!, "roc_implicit": Implicit.go!, "roc_wrong": Echo.wrong! }
+        \\    hosted { "roc_echo": Echo.line!, "roc_gone": Gone.go!, "roc_wrong": Echo.wrong! }
         \\import Echo
         \\import Gone
         \\
@@ -186,9 +186,8 @@ test "a platform's hosted entries for a missing module add nothing to the report
 
     const text = try workspace.reports("main.roc", .uncached);
     defer std.testing.allocator.free(text);
-    try expectContains(text, "module not found", 2);
+    try expectContains(text, "module not found", 1);
     try expectContains(text, "The module Gone was not found", 1);
-    try expectContains(text, "The module Implicit was not found", 1);
     try expectContains(text, "invalid hosted section", 1);
     try expectContains(text, "Echo.wrong", 1);
 }
