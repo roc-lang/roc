@@ -20,7 +20,7 @@ sum = |iter| {
 	$s
 }
 
-total = (1..=10)->sum()
+total = (1..=10) |> sum()
 
 main! = |_| {}
 ~~~
@@ -43,7 +43,7 @@ LowerIdent,OpAssign,LowerIdent,OpPlus,LowerIdent,
 CloseCurly,
 LowerIdent,
 CloseCurly,
-LowerIdent,OpAssign,OpenRound,Int,OpDoubleDotEquals,Int,CloseRound,OpArrow,LowerIdent,NoSpaceOpenRound,CloseRound,
+LowerIdent,OpAssign,OpenRound,Int,OpDoubleDotEquals,Int,CloseRound,OpPizza,LowerIdent,NoSpaceOpenRound,CloseRound,
 LowerIdent,OpAssign,OpBar,Underscore,OpBar,OpenCurly,CloseCurly,
 EndOfFile,
 ~~~
@@ -201,7 +201,7 @@ main! = |_| {}
 						(ty-rigid-var-lookup (ty-rigid-var (name "b"))))))))
 	(d-let
 		(p-assign (ident "total"))
-		(e-call (constraint-fn-var 360)
+		(e-call (constraint-fn-var 385)
 			(e-lookup-local
 				(p-assign (ident "sum")))
 			(e-dispatch-call (method "range_inclusive_to") (constraint-fn-var 359)

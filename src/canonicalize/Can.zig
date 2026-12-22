@@ -264,6 +264,11 @@ expect_context: ExpectContext = .none,
 /// (zero outside any `expect`). A var whose declaring scope's index is below
 /// this was declared outside that `expect`, so the body cannot reassign it.
 expect_scope_floor: u32 = 0,
+/// The capture state of the top-level `expect` whose body is being
+/// canonicalized, if any (design.md "Expect Failure Diagrams").
+expect_capture: ?*ExpectCapture = null,
+/// Numbers the temporaries a diagrammed `expect` binds.
+expect_capture_tmp_counter: u32 = 0,
 scopes: std.ArrayList(Scope) = .empty,
 /// Identifier bindings of every open scope, each scope's listed from its
 /// `Scope.ident_head`.
@@ -334,6 +339,10 @@ is_entry_module: bool = false,
 pending_provides_entries: std.ArrayListUnmanaged(PendingProvidesEntry) = .empty,
 /// Tracks which pattern indices have been used/referenced
 used_patterns: collections.DenseMap(Pattern.Idx, void),
+/// Binders introduced by shorthand record fields, like `x` in `{ x, y }`.
+/// Their name is also the field's label, so an unused one is reported with
+/// advice to write the field as `x: _x`.
+shorthand_record_field_binders: collections.DenseMap(Pattern.Idx, void),
 /// Patterns for values that resolve from module-global storage rather than
 /// closure capture.
 globally_resolvable_patterns: collections.DenseMap(Pattern.Idx, void),
@@ -463,6 +472,9 @@ current_local_def_index: ?u32 = null,
 /// Counter for generating unique `#interp_N` locals in interpolated string
 /// desugaring.
 interp_tmp_counter: u32 = 0,
+/// Counter for generating unique `#var_update_N` locals, each holding the
+/// value of a var update call used as an expression.
+var_update_tmp_counter: u32 = 0,
 /// Whether the current declaration-pattern canonicalization should reuse
 /// existing mutable binders when it encounters `$name` patterns.
 allow_pattern_var_reuse: bool = false,
@@ -511,6 +523,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .in_statement_position = .lexical,
     .expect_context = .lexical,
     .expect_scope_floor = .lexical,
+    .expect_capture = .lexical,
+    .expect_capture_tmp_counter = .keyed,
     .scopes = .lexical,
     .ident_bindings = .lexical,
     .alias_bindings = .lexical,
@@ -538,6 +552,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .is_entry_module = .input,
     .pending_provides_entries = .settled,
     .used_patterns = .keyed,
+    .shorthand_record_field_binders = .keyed,
     .globally_resolvable_patterns = .keyed,
     .builtin_auto_imported_types = .input,
     .builtin_type_names_declared_in_source = .input,
@@ -583,6 +598,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .current_local_def_ident = .lexical,
     .current_local_def_index = .lexical,
     .interp_tmp_counter = .keyed,
+    .var_update_tmp_counter = .keyed,
     .allow_pattern_var_reuse = .lexical,
     .var_binder_position = .lexical,
     .pattern_binders = .frame_partitioned,
@@ -985,6 +1001,7 @@ pub fn deinit(
     self.active_decl_import_alias_entries.deinit(gpa);
     self.forward_prepared_import_aliases.deinit();
     self.used_patterns.deinit();
+    self.shorthand_record_field_binders.deinit();
     self.globally_resolvable_patterns.deinit();
     self.builtin_auto_imported_types.deinit();
     self.builtin_type_names_declared_in_source.deinit();
@@ -1074,6 +1091,7 @@ fn initInternal(
         .ident_bindings = .init(gpa),
         .alias_bindings = .init(gpa),
         .used_patterns = .init(gpa),
+        .shorthand_record_field_binders = .init(gpa),
         .forward_prepared_import_aliases = .init(gpa),
         .parser_type_decl_states = .init(gpa),
         .forward_type_scope_eligibility = .init(gpa),
@@ -2689,6 +2707,7 @@ fn placeholderTypeDeclStatement(
             .header = header_idx,
             .anno = .placeholder,
             .is_opaque = type_decl.kind == .@"opaque",
+            .is_non_exhaustive = false,
         } },
         .where_alias => Statement{ .s_where_alias_decl = .{
             .header = header_idx,
@@ -2883,6 +2902,7 @@ fn registerTypeDecl(
     // Set while canonicalizing a where alias body, which needs the receiver and
     // the header's parameters in scope.
     var where_alias_clauses = CIR.WhereClause.Span.empty;
+    var nominal_non_exhaustive = false;
     const anno_idx = maybe_cycle_anno orelse blk: {
         // Enter a new scope for type parameters
         const type_var_scope = self.scopeEnterTypeVar();
@@ -2930,7 +2950,11 @@ fn registerTypeDecl(
 
         break :blk switch (type_decl.kind) {
             .alias => try self.canonicalizeTypeAnno(type_decl.anno, .type_decl_anno),
-            .nominal, .@"opaque" => try self.canonicalizeNominalBackingAnno(type_decl.anno, .top_level),
+            .nominal, .@"opaque" => nb: {
+                const backing = try self.canonicalizeNominalBackingAnno(type_decl.anno, .top_level);
+                nominal_non_exhaustive = backing.non_exhaustive;
+                break :nb backing.anno;
+            },
             .where_alias => wa_blk: {
                 const receiver = where_alias_receiver orelse unreachable; // set above for this kind
                 where_alias_clauses = try self.canonicalizeWhereAliasClauses(type_decl, final_header_idx, receiver);
@@ -2965,6 +2989,7 @@ fn registerTypeDecl(
                         .header = final_header_idx,
                         .anno = anno_idx,
                         .is_opaque = type_decl.kind == .@"opaque",
+                        .is_non_exhaustive = nominal_non_exhaustive,
                     },
                 };
             },
@@ -3413,6 +3438,7 @@ fn ensureParserTypeDeclBinding(
                 .header = header_idx,
                 .anno = .placeholder,
                 .is_opaque = kind == .@"opaque",
+                .is_non_exhaustive = false,
             } },
             .where_alias => Statement{ .s_where_alias_decl = .{
                 .header = header_idx,
@@ -4374,6 +4400,7 @@ const SavedExpectState = struct {
     expect_context: ExpectContext,
     loop_depth: u32,
     expect_scope_floor: u32,
+    expect_capture: ?*ExpectCapture,
 };
 
 /// Begin canonicalizing an `expect` body. Loops enclosing the `expect` are not
@@ -4386,7 +4413,9 @@ fn enterExpect(self: *Self, context: ExpectContext) SavedExpectState {
         .expect_context = self.expect_context,
         .loop_depth = self.loop_depth,
         .expect_scope_floor = self.expect_scope_floor,
+        .expect_capture = self.expect_capture,
     };
+    self.expect_capture = null;
     self.expect_context = context;
     self.loop_depth = 0;
     self.expect_scope_floor = @intCast(self.scopes.items.len);
@@ -4397,6 +4426,7 @@ fn exitExpect(self: *Self, saved: SavedExpectState) void {
     self.expect_context = saved.expect_context;
     self.loop_depth = saved.loop_depth;
     self.expect_scope_floor = saved.expect_scope_floor;
+    self.expect_capture = saved.expect_capture;
 }
 
 /// The diagnostic for reassigning `pattern_idx`, a var declared outside the
@@ -4409,6 +4439,25 @@ fn varReassignedInExpectDiagnostic(self: *Self, ident: Ident.Idx, pattern_idx: P
     } };
 }
 
+/// The kind of a top-level `expect`, which is the kind it was written with.
+fn topLevelExpectKind(kind: AST.ExpectKind) CIR.ExpectKind {
+    return switch (kind) {
+        .pure => .pure,
+        .effectful => .effectful,
+    };
+}
+
+/// The kind of an `expect` inside a body. Only `roc test` runs an `expect!`,
+/// so one written inside a body is reported and canonicalized as the pure
+/// `expect` an inline statement can be.
+fn inlineExpectKind(self: *Self, kind: AST.ExpectKind, region: Region) std.mem.Allocator.Error!CIR.ExpectKind {
+    switch (kind) {
+        .pure => {},
+        .effectful => try self.env.pushDiagnostic(Diagnostic{ .effectful_expect_not_top_level = .{ .region = region } }),
+    }
+    return .pure;
+}
+
 /// The diagnostic for a `break` with no loop to exit. Directly inside an
 /// `expect`, loops enclosing the `expect` are unreachable (see `enterExpect`).
 fn breakWithoutLoopDiagnostic(self: *const Self, region: Region) Diagnostic {
@@ -4416,6 +4465,611 @@ fn breakWithoutLoopDiagnostic(self: *const Self, region: Region) Diagnostic {
         Diagnostic{ .control_flow_in_expect = .{ .region = region, .kind = .break_keyword } }
     else
         Diagnostic{ .break_outside_loop = .{ .region = region } };
+}
+
+/// What canonicalizing a marked source expression of a diagrammed `expect`
+/// adds to it. Every marked expression is a candidate for a captured value.
+const ExpectCapturePosition = struct {
+    /// The expression continues the expect's final-expression chain: a block
+    /// continues with its final expression, an `if` or `match` with each of
+    /// its branches.
+    chain: bool = false,
+    /// The expression runs on only some paths, so a slot records whether
+    /// control entered it.
+    conditional: bool = false,
+};
+
+/// The capture state of one top-level `expect` (design.md "Expect Failure
+/// Diagrams").
+///
+/// The expect's final expression is rewritten so that each intermediate value
+/// is also written to a slot: a `var` declared ahead of the body, holding
+/// `Err({})` until its expression runs and `Ok(value)` afterwards. A passing
+/// expect only writes slots. A failing one renders them with `Str.inspect`
+/// into the message of an `e_expect_err`, from which the test reporter draws
+/// the diagram.
+const ExpectCapture = struct {
+    /// The marked source expressions not yet canonicalized.
+    positions: std.AutoHashMapUnmanaged(AST.Expr.Idx, ExpectCapturePosition) = .empty,
+    /// The var pattern of each slot, in slot order.
+    slots: std.ArrayList(Pattern.Idx) = .empty,
+    /// This expect's records in node order. Their statement is filled in
+    /// once it exists.
+    records: std.ArrayList(ModuleEnv.ExpectCapture) = .empty,
+    /// The expression the diagram shows. It is the body until
+    /// `final_reached`.
+    final_region: Region,
+    /// Whether canonicalization has entered the final expression. A block's
+    /// final expression is the last thing in it, so everything this expect
+    /// canonicalizes from then on is inside the final expression.
+    final_reached: bool = false,
+
+    fn deinit(self: *ExpectCapture, gpa: std.mem.Allocator) void {
+        self.positions.deinit(gpa);
+        self.slots.deinit(gpa);
+        self.records.deinit(gpa);
+    }
+};
+
+/// The value capture `enterExpectCapturePosition` planned for an expression.
+const ExpectValueCapture = struct {
+    /// The token the value's diagram line hangs from.
+    anchor: Region,
+    /// Set for a construction (a list, tuple, record, tag application or
+    /// interpolated string): the slot count before its parts were
+    /// canonicalized. A construction whose parts added no slot is a literal,
+    /// which the diagram does not repeat.
+    slots_before: ?usize = null,
+};
+
+const ExprFinishExpectCaptureWork = struct {
+    capture: *ExpectCapture,
+    /// The whole source expression.
+    source_region: Region,
+    value: ?ExpectValueCapture,
+    conditional: bool,
+};
+
+/// Begin capturing the intermediate values of the top-level `expect` whose
+/// body is `body`. Called after `enterExpect`, whose `exitExpect` restores
+/// the capture state this replaces. The caller ends it with
+/// `finishExpectCaptureRoot`, `recordExpectCaptures` and
+/// `destroyExpectCapture`.
+fn beginExpectCapture(self: *Self, body: AST.Expr.Idx) std.mem.Allocator.Error!*ExpectCapture {
+    const capture = try self.env.gpa.create(ExpectCapture);
+    errdefer self.env.gpa.destroy(capture);
+    capture.* = .{
+        .final_region = self.parse_ir.tokenizedRegionToRegion(self.parse_ir.store.getExpr(body).to_tokenized_region()),
+    };
+    errdefer capture.deinit(self.env.gpa);
+    try capture.positions.put(self.env.gpa, body, .{ .chain = true });
+    self.expect_capture = capture;
+    return capture;
+}
+
+fn destroyExpectCapture(self: *Self, capture: *ExpectCapture) void {
+    capture.deinit(self.env.gpa);
+    self.env.gpa.destroy(capture);
+}
+
+/// File the records of a canonicalized top-level `expect` under its statement.
+fn recordExpectCaptures(self: *Self, capture: *const ExpectCapture, stmt_idx: Statement.Idx) std.mem.Allocator.Error!void {
+    for (capture.records.items) |record| {
+        var filed = record;
+        filed.expect_stmt = @backingInt(stmt_idx);
+        try self.env.recordExpectCapture(filed);
+    }
+}
+
+fn markExpectCapturePosition(self: *Self, capture: *ExpectCapture, expr: AST.Expr.Idx, position: ExpectCapturePosition) std.mem.Allocator.Error!void {
+    try capture.positions.put(self.env.gpa, expr, position);
+}
+
+/// The anchor of a value named by `token`: the name without the `.` a
+/// qualified or attached name's token begins with.
+fn expectCaptureNameAnchor(self: *Self, token: Token.Idx) Region {
+    const region = self.parse_ir.tokens.resolve(token);
+    const text = self.env.getSource(region);
+    if (text.len > 1 and text[0] == '.') {
+        return .{ .start = .{ .offset = region.start.offset + 1 }, .end = region.end };
+    }
+    return region;
+}
+
+/// The anchor of a delimited construction: its opening delimiter when it
+/// fits on one line, its closing delimiter otherwise, so that the diagram of
+/// a construction's last line shows the whole value.
+fn expectCaptureDelimiterAnchor(self: *Self, region: Region) Region {
+    const text = self.env.getSource(region);
+    if (std.mem.findScalar(u8, text, '\n') == null or region.end.offset == region.start.offset) {
+        return .{ .start = region.start, .end = .{ .offset = @min(region.start.offset + 1, region.end.offset) } };
+    }
+    return .{ .start = .{ .offset = region.end.offset - 1 }, .end = region.end };
+}
+
+/// The anchor of a call: the callee's name when it has one, and otherwise
+/// the callee expression's first character.
+fn expectCaptureCalleeAnchor(self: *Self, callee: AST.Expr.Idx) Region {
+    const ast_callee = self.parse_ir.store.getExpr(callee);
+    switch (ast_callee) {
+        .ident => |ident| return self.expectCaptureNameAnchor(ident.token),
+        .tag => |tag| return self.expectCaptureNameAnchor(tag.token),
+        .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => {
+            const region = self.parse_ir.tokenizedRegionToRegion(ast_callee.to_tokenized_region());
+            return .{ .start = region.start, .end = .{ .offset = @min(region.start.offset + 1, region.end.offset) } };
+        },
+    }
+}
+
+/// Plan the capture of a marked source expression about to be canonicalized,
+/// and mark the parts of it that are captured in turn. Returns null when
+/// canonicalizing the expression adds nothing to it.
+fn enterExpectCapturePosition(
+    self: *Self,
+    capture: *ExpectCapture,
+    expr: AST.Expr,
+    position: ExpectCapturePosition,
+) std.mem.Allocator.Error!?ExprFinishExpectCaptureWork {
+    const source_region = self.parse_ir.tokenizedRegionToRegion(expr.to_tokenized_region());
+    var conditional = position.conditional;
+
+    const value: ?ExpectValueCapture = value: {
+        // Parentheses are not an expression of their own.
+        if (expr == .tuple) {
+            const items = self.parse_ir.store.exprSlice(expr.tuple.items);
+            if (items.len == 1) {
+                try self.markExpectCapturePosition(capture, items[0], position);
+                conditional = false;
+                break :value null;
+            }
+        }
+        if (position.chain) {
+            // The branches of a final `if` or `match` are part of it.
+            if (!capture.final_reached and expr != .block) {
+                capture.final_region = source_region;
+                capture.final_reached = true;
+            }
+            switch (expr) {
+                .block => |block| {
+                    const statements = self.parse_ir.store.statementSlice(block.statements);
+                    if (statements.len != 0) {
+                        const last = self.parse_ir.store.getStatement(statements[statements.len - 1]);
+                        if (last == .expr) try self.markExpectCapturePosition(capture, last.expr.expr, .{ .chain = true });
+                    }
+                    break :value null;
+                },
+                .if_then_else => |if_expr| {
+                    try self.markExpectCapturePosition(capture, if_expr.condition, .{});
+                    try self.markExpectCapturePosition(capture, if_expr.then, .{ .chain = true, .conditional = true });
+                    try self.markExpectCapturePosition(capture, if_expr.@"else", .{ .chain = true, .conditional = true });
+                    break :value null;
+                },
+                .match => |match| {
+                    try self.markExpectCapturePosition(capture, match.expr, .{});
+                    for (self.parse_ir.store.matchBranchSlice(match.branches)) |branch_idx| {
+                        const branch = self.parse_ir.store.getBranch(branch_idx);
+                        try self.markExpectCapturePosition(capture, branch.body, .{ .chain = true, .conditional = true });
+                    }
+                    break :value null;
+                },
+                .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .var_update_call, .tuple_access, .incomplete_access, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_without_else, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .for_expr, .malformed => {},
+            }
+        }
+        break :value try self.planExpectValueCapture(capture, expr, source_region);
+    };
+
+    if (value == null and !conditional) return null;
+    return .{
+        .capture = capture,
+        .source_region = source_region,
+        .value = value,
+        .conditional = conditional,
+    };
+}
+
+/// Decide whether a source expression's value is captured, and mark its
+/// parts. Literals and functions have no value worth showing; lambdas, loops
+/// and nested blocks are not entered, because their contents can run any
+/// number of times.
+fn planExpectValueCapture(
+    self: *Self,
+    capture: *ExpectCapture,
+    expr: AST.Expr,
+    source_region: Region,
+) std.mem.Allocator.Error!?ExpectValueCapture {
+    switch (expr) {
+        .ident => |ident| return .{ .anchor = self.expectCaptureNameAnchor(ident.token) },
+        inline .string, .multiline_string, .typed_string, .typed_multiline_string => |string| {
+            for (self.parse_ir.store.exprSlice(string.parts)) |part| {
+                if (self.parse_ir.store.getExpr(part) != .string_part) try self.markExpectCapturePosition(capture, part, .{});
+            }
+            return .{
+                .anchor = .{ .start = source_region.start, .end = .{ .offset = @min(source_region.start.offset + 1, source_region.end.offset) } },
+                .slots_before = capture.slots.items.len,
+            };
+        },
+        inline .list, .tuple => |collection| {
+            for (self.parse_ir.store.exprSlice(collection.items)) |item| try self.markExpectCapturePosition(capture, item, .{});
+            return .{ .anchor = self.expectCaptureDelimiterAnchor(source_region), .slots_before = capture.slots.items.len };
+        },
+        .record => |record| {
+            if (record.ext) |ext| try self.markExpectCapturePosition(capture, ext, .{});
+            for (self.parse_ir.store.recordFieldSlice(record.fields)) |field_idx| {
+                const field = self.parse_ir.store.getRecordField(field_idx);
+                if (field.value.asSupplied()) |supplied| try self.markExpectCapturePosition(capture, supplied, .{});
+            }
+            return .{ .anchor = self.expectCaptureDelimiterAnchor(source_region), .slots_before = capture.slots.items.len };
+        },
+        .apply => |apply| {
+            for (self.parse_ir.store.exprSlice(apply.args)) |arg| try self.markExpectCapturePosition(capture, arg, .{});
+            const anchor = self.expectCaptureCalleeAnchor(apply.@"fn");
+            if (self.parse_ir.store.getExpr(apply.@"fn") == .tag) {
+                return .{ .anchor = anchor, .slots_before = capture.slots.items.len };
+            }
+            return .{ .anchor = anchor };
+        },
+        .method_call => |call| {
+            try self.markExpectCapturePosition(capture, call.receiver, .{});
+            for (self.parse_ir.store.exprSlice(call.args)) |arg| try self.markExpectCapturePosition(capture, arg, .{});
+            return .{ .anchor = self.expectCaptureNameAnchor(call.method_token) };
+        },
+        // The target is the binding the call writes, so its value is not
+        // captured in its place.
+        .var_update_call => |call| {
+            try self.markExpectCaptureVarUpdateArgs(capture, call);
+            return .{ .anchor = self.expectCaptureNameAnchor(call.method_token) };
+        },
+        .field_access => |access| {
+            try self.markExpectCapturePosition(capture, access.receiver, .{});
+            const segments = self.parse_ir.store.fieldAccessSegmentSlice(access.segments);
+            if (segments.len == 0) return null;
+            return .{ .anchor = self.expectCaptureNameAnchor(segments[segments.len - 1].field_token) };
+        },
+        .tuple_access => |access| {
+            try self.markExpectCapturePosition(capture, access.expr, .{});
+            return .{ .anchor = self.expectCaptureNameAnchor(access.elem_token) };
+        },
+        .arrow_call => |arrow| {
+            try self.markExpectCapturePosition(capture, arrow.left, .{});
+            switch (self.parse_ir.store.getExpr(arrow.right)) {
+                .apply => |apply| {
+                    for (self.parse_ir.store.exprSlice(apply.args)) |arg| try self.markExpectCapturePosition(capture, arg, .{});
+                    return .{ .anchor = self.expectCaptureCalleeAnchor(apply.@"fn") };
+                },
+                .method_call => |call| {
+                    for (self.parse_ir.store.exprSlice(call.args)) |arg| try self.markExpectCapturePosition(capture, arg, .{});
+                    return .{ .anchor = self.expectCaptureNameAnchor(call.method_token) };
+                },
+                .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .record_updater, .field_access, .tuple_access, .incomplete_access, .arrow_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => return .{ .anchor = self.expectCaptureCalleeAnchor(arrow.right) },
+            }
+        },
+        .bin_op => |bin_op| {
+            const operator = self.parse_ir.tokens.tokenTag(bin_op.operator);
+            if (operator == .OpQuestion) {
+                // A `?` after a var update call is part of the call.
+                const left = self.parse_ir.store.getExpr(bin_op.left);
+                if (left == .var_update_call) {
+                    try self.markExpectCaptureVarUpdateArgs(capture, left.var_update_call);
+                    try self.markExpectCapturePosition(capture, bin_op.right, .{});
+                    return .{ .anchor = self.parse_ir.tokens.resolve(bin_op.operator) };
+                }
+            }
+            try self.markExpectCapturePosition(capture, bin_op.left, .{});
+            try self.markExpectCapturePosition(capture, bin_op.right, .{
+                .conditional = operator == .OpAnd or operator == .OpOr,
+            });
+            return .{ .anchor = self.parse_ir.tokens.resolve(bin_op.operator) };
+        },
+        .unary_op => |unary| {
+            try self.markExpectCapturePosition(capture, unary.expr, .{});
+            return .{ .anchor = self.parse_ir.tokens.resolve(unary.operator) };
+        },
+        .suffix_single_question => |unary| {
+            // A `?` after a var update call is part of the call.
+            const operand = self.parse_ir.store.getExpr(unary.expr);
+            if (operand == .var_update_call) {
+                try self.markExpectCaptureVarUpdateArgs(capture, operand.var_update_call);
+                return null;
+            }
+            try self.markExpectCapturePosition(capture, unary.expr, .{});
+            return null;
+        },
+        .if_then_else => |if_expr| {
+            try self.markExpectCapturePosition(capture, if_expr.condition, .{});
+            try self.markExpectCapturePosition(capture, if_expr.then, .{ .conditional = true });
+            try self.markExpectCapturePosition(capture, if_expr.@"else", .{ .conditional = true });
+            return .{ .anchor = self.parse_ir.tokens.resolve(expr.to_tokenized_region().start) };
+        },
+        .match => |match| {
+            try self.markExpectCapturePosition(capture, match.expr, .{});
+            for (self.parse_ir.store.matchBranchSlice(match.branches)) |branch_idx| {
+                const branch = self.parse_ir.store.getBranch(branch_idx);
+                try self.markExpectCapturePosition(capture, branch.body, .{ .conditional = true });
+            }
+            return .{ .anchor = self.parse_ir.tokens.resolve(expr.to_tokenized_region().start) };
+        },
+        .int,
+        .frac,
+        .typed_int,
+        .typed_frac,
+        .single_quote,
+        .string_part,
+        .tag,
+        .lambda,
+        .record_updater,
+        .if_without_else,
+        .dbg,
+        .crash,
+        .record_builder,
+        .nominal_record,
+        .nominal_apply,
+        .ellipsis,
+        .@"break",
+        .@"return",
+        .block,
+        .for_expr,
+        .incomplete_access,
+        .malformed,
+        => return null,
+    }
+}
+
+/// Marks the arguments of a var update call as capture positions.
+fn markExpectCaptureVarUpdateArgs(self: *Self, capture: *ExpectCapture, call: AST.VarUpdateCall) std.mem.Allocator.Error!void {
+    for (self.parse_ir.store.exprSlice(call.args)) |arg| try self.markExpectCapturePosition(capture, arg, .{});
+}
+
+/// Add a slot to a diagrammed `expect`, returning its index.
+fn addExpectCaptureSlot(self: *Self, capture: *ExpectCapture) std.mem.Allocator.Error!u32 {
+    var name_buf: [40]u8 = undefined;
+    const name = std.fmt.bufPrint(&name_buf, "#expect_slot_{d}", .{self.expect_capture_tmp_counter}) catch unreachable; // the prefix plus at most 10 digits of a u32 fits in 40 bytes
+    self.expect_capture_tmp_counter += 1;
+    const ident = try self.env.insertIdent(Ident.for_text(name));
+    const pattern_idx = try self.env.addPattern(Pattern{ .var_assign = .{ .ident = ident } }, Region.zero());
+    const slot: u32 = @intCast(capture.slots.items.len);
+    try capture.slots.append(self.env.gpa, pattern_idx);
+    return slot;
+}
+
+/// `$slot = Ok(value)`.
+fn addExpectCaptureSlotWrite(
+    self: *Self,
+    capture: *const ExpectCapture,
+    slot: u32,
+    value: Expr.Idx,
+) std.mem.Allocator.Error!Statement.Idx {
+    const region = Region.zero();
+    const args_start = self.env.store.scratchExprTop();
+    try self.env.store.addScratchExpr(value);
+    const args = try self.env.store.exprSpanFrom(args_start);
+    const ok = try self.addTryTagExpr(try self.resolveTryNominalTarget(), self.env.idents.ok, args, region);
+    return try self.env.addStatement(Statement{ .s_reassign = .{
+        .pattern_idx = capture.slots.items[slot],
+        .expr = ok,
+    } }, region);
+}
+
+/// Wrap a canonicalized marked expression in what its position planned.
+///
+/// The block stands for the expression and has its region. Every other node
+/// made here has the empty region at the start of the file: none of them is
+/// written in the source, so no query by source position may find one.
+fn finishExpectCapture(
+    self: *Self,
+    state: ExprFinishExpectCaptureWork,
+    canonicalized: CanonicalizedExpr,
+) std.mem.Allocator.Error!Expr.Idx {
+    const capture = state.capture;
+    const region = state.source_region;
+    var expr_idx = canonicalized.idx;
+
+    // An expression that never finishes, or that canonicalization rejected,
+    // has no value to capture.
+    const has_value = !canonicalized.diverges and self.env.store.exprKind(expr_idx) != .e_runtime_error;
+
+    if (state.value) |value| {
+        const is_literal = if (value.slots_before) |before| capture.slots.items.len == before else false;
+        if (has_value and !is_literal) {
+            // `{ #value = <expr>; $slot = Ok(#value); #value }`
+            const slot = try self.addExpectCaptureSlot(capture);
+            var name_buf: [40]u8 = undefined;
+            const name = std.fmt.bufPrint(&name_buf, "#expect_value_{d}", .{slot}) catch unreachable; // the prefix plus at most 10 digits of a u32 fits in 40 bytes
+            const value_ident = try self.env.insertIdent(Ident.for_text(name));
+            const value_pattern = try self.env.addPattern(Pattern{ .assign = .{ .ident = value_ident } }, Region.zero());
+
+            const stmts_top = self.env.store.scratchTop("statements");
+            const decl = try self.env.addStatement(Statement{ .s_decl = .{
+                .pattern = value_pattern,
+                .expr = expr_idx,
+                .anno = null,
+            } }, Region.zero());
+            try self.env.store.addScratchStatement(decl);
+            const written = try self.env.addExpr(CIR.Expr{ .e_lookup_local = .{ .pattern_idx = value_pattern } }, Region.zero());
+            try self.env.store.addScratchStatement(try self.addExpectCaptureSlotWrite(capture, slot, written));
+            const stmts = try self.env.store.statementSpanFrom(stmts_top);
+            const result = try self.env.addExpr(CIR.Expr{ .e_lookup_local = .{ .pattern_idx = value_pattern } }, Region.zero());
+            expr_idx = try self.env.addExpr(CIR.Expr{ .e_block = .{
+                .stmts = stmts,
+                .final_expr = result,
+            } }, region);
+            try capture.records.append(self.env.gpa, .{
+                .expect_stmt = 0,
+                .node_idx = @backingInt(ModuleEnv.nodeIdxFrom(expr_idx)),
+                .kind = @backingInt(ModuleEnv.ExpectCapture.Kind.value),
+                .slot = slot,
+                .anchor_start = value.anchor.start.offset,
+                .anchor_end = value.anchor.end.offset,
+                .region_start = region.start.offset,
+                .region_end = region.end.offset,
+            });
+        }
+    }
+
+    if (state.conditional) {
+        // `{ $slot = Ok({}); <expr> }`
+        const slot = try self.addExpectCaptureSlot(capture);
+        const stmts_top = self.env.store.scratchTop("statements");
+        const entered = try self.env.addExpr(CIR.Expr{ .e_empty_record = .{} }, Region.zero());
+        try self.env.store.addScratchStatement(try self.addExpectCaptureSlotWrite(capture, slot, entered));
+        const stmts = try self.env.store.statementSpanFrom(stmts_top);
+        expr_idx = try self.env.addExpr(CIR.Expr{ .e_block = .{
+            .stmts = stmts,
+            .final_expr = expr_idx,
+        } }, region);
+        try capture.records.append(self.env.gpa, .{
+            .expect_stmt = 0,
+            .node_idx = @backingInt(ModuleEnv.nodeIdxFrom(expr_idx)),
+            .kind = @backingInt(ModuleEnv.ExpectCapture.Kind.region),
+            .slot = slot,
+            .anchor_start = region.start.offset,
+            .anchor_end = region.end.offset,
+            .region_start = region.start.offset,
+            .region_end = region.end.offset,
+        });
+    }
+
+    return expr_idx;
+}
+
+/// A call to the compiler-owned `Str.inspect`.
+fn addStrInspectCall(self: *Self, operand: Expr.Idx, region: Region) std.mem.Allocator.Error!Expr.Idx {
+    const inspect_ident = try self.env.insertIdent(Ident.for_text("inspect"));
+    const callee = if (self.builtin_auto_imported_types.get(self.env.idents.str)) |str_info| blk: {
+        const str_stmt = str_info.statement_idx orelse
+            base.invariant("compiler invariant violated: auto-imported builtin type Str has no declaration", .{});
+        const type_node = str_info.env.getExposedNodeIndexByStatementIdx(str_stmt) orelse
+            base.invariant("compiler invariant violated: auto-imported builtin type Str has no exposed node", .{});
+        break :blk try self.canonicalizedExternalAssociatedLookup(
+            try self.getOrCreateCompilerBuiltinAutoImport(),
+            type_node,
+            self.env.idents.str,
+            inspect_ident,
+            region,
+        );
+    } else blk: {
+        // Builtin.roc refers to its own Str declaration.
+        const builtin_ident = try self.env.insertIdent(Ident.for_text("Builtin"));
+        const owner_path = self.moduleParserTypePathForSegments(&.{ builtin_ident, self.env.idents.str }) orelse
+            base.invariant("compiler invariant violated: Builtin.roc has no Builtin.Str type path", .{});
+        const qualified = try self.insertQualifiedIdent("Builtin.Str", "inspect");
+        const pattern = (try self.lookupOrCreateAssocValuePattern(owner_path, inspect_ident, qualified, region)) orelse
+            base.invariant("compiler invariant violated: Builtin.roc has no Builtin.Str.inspect value", .{});
+        break :blk try self.canonicalizedAssociatedLookup(owner_path, inspect_ident, pattern, region);
+    };
+    const args_start = self.env.store.scratchExprTop();
+    try self.env.store.addScratchExpr(operand);
+    const args = try self.env.store.exprSpanFrom(args_start);
+    return self.env.addExpr(.{ .e_call = .{
+        .func = callee.idx,
+        .args = args,
+        .called_via = .apply,
+    } }, region);
+}
+
+/// The failure of a diagrammed `expect` at one site: an `e_expect_err` whose
+/// message lists the rendering of every slot that exists so far, followed by
+/// the rendering of `payload` when the site has one. A slot created later
+/// belongs to an expression that cannot have finished when control is here.
+fn addExpectCaptureReport(
+    self: *Self,
+    capture: *ExpectCapture,
+    kind: ModuleEnv.ExpectCapture.Kind,
+    payload: ?Expr.Idx,
+    region: Region,
+    diagrammed: Region,
+) std.mem.Allocator.Error!Expr.Idx {
+    const elems_start = self.env.store.scratchExprTop();
+    for (capture.slots.items) |slot_pattern| {
+        const slot_value = try self.env.addExpr(CIR.Expr{ .e_lookup_local = .{ .pattern_idx = slot_pattern } }, Region.zero());
+        try self.env.store.addScratchExpr(try self.addStrInspectCall(slot_value, Region.zero()));
+    }
+    if (payload) |payload_expr| try self.env.store.addScratchExpr(try self.addStrInspectCall(payload_expr, Region.zero()));
+    const elems = try self.env.store.exprSpanFrom(elems_start);
+    const renderings = try self.env.addExpr(CIR.Expr{ .e_list = .{ .elems = elems } }, Region.zero());
+
+    const report = try self.env.addExpr(CIR.Expr{ .e_expect_err = .{
+        .expr = renderings,
+        .snippet = try self.env.insertString(self.env.getSource(region)),
+    } }, region);
+    try capture.records.append(self.env.gpa, .{
+        .expect_stmt = 0,
+        .node_idx = @backingInt(ModuleEnv.nodeIdxFrom(report)),
+        .kind = @backingInt(kind),
+        .slot = @intCast(capture.slots.items.len),
+        .anchor_start = diagrammed.start.offset,
+        .anchor_end = diagrammed.end.offset,
+        .region_start = diagrammed.start.offset,
+        .region_end = diagrammed.end.offset,
+    });
+    return report;
+}
+
+/// Complete a diagrammed `expect`: declare its slots ahead of the body, and
+/// fail with the capture report when the body is `False`. An expect that
+/// captured nothing and reports nothing keeps its body as written.
+///
+/// ```roc
+/// {
+///     var $slot_0 = Err({})
+///     ...
+///     if <body> True else <capture report>
+/// }
+/// ```
+fn finishExpectCaptureRoot(self: *Self, capture: *ExpectCapture, body: Expr.Idx, statement_region: Region) std.mem.Allocator.Error!Expr.Idx {
+    // A `?` in the final expression reports to the diagram even when no
+    // value was captured.
+    if (capture.records.items.len == 0) return body;
+    const body_region = self.env.store.getExprRegion(body);
+
+    // The report fails at the whole statement, a region no `?` inside the
+    // statement can have, so a failure's region names its site.
+    const report = try self.addExpectCaptureReport(capture, .root_site, null, statement_region, capture.final_region);
+
+    const stmts_top = self.env.store.scratchTop("statements");
+    const try_target = try self.resolveTryNominalTarget();
+    const slot_region = Region.zero();
+    for (capture.slots.items) |slot_pattern| {
+        const args_start = self.env.store.scratchExprTop();
+        const unit = try self.env.addExpr(CIR.Expr{ .e_empty_record = .{} }, slot_region);
+        try self.env.store.addScratchExpr(unit);
+        const args = try self.env.store.exprSpanFrom(args_start);
+        const not_reached = try self.addTryTagExpr(try_target, self.env.idents.err, args, slot_region);
+        const slot_decl = try self.env.addStatement(Statement{ .s_var = .{
+            .pattern_idx = slot_pattern,
+            .expr = not_reached,
+            .anno = null,
+        } }, slot_region);
+        try self.env.store.addScratchStatement(slot_decl);
+        try capture.records.append(self.env.gpa, .{
+            .expect_stmt = 0,
+            .node_idx = @backingInt(ModuleEnv.nodeIdxFrom(slot_decl)),
+            .kind = @backingInt(ModuleEnv.ExpectCapture.Kind.slot_decl),
+            .slot = @backingInt(unit),
+            .anchor_start = 0,
+            .anchor_end = 0,
+            .region_start = 0,
+            .region_end = 0,
+        });
+    }
+    const stmts = try self.env.store.statementSpanFrom(stmts_top);
+
+    const if_scratch_top = self.env.store.scratchIfBranchTop();
+    const if_branch_idx = try self.env.addIfBranch(Expr.IfBranch{
+        .cond = body,
+        .body = try self.addBoolTagExpr(self.env.idents.true_tag, Region.zero()),
+    }, body_region);
+    try self.env.store.addScratchIfBranch(if_branch_idx);
+    const branches = try self.env.store.ifBranchSpanFrom(if_scratch_top);
+    const passed_or_report = try self.env.addExpr(Expr{ .e_if = .{
+        .branches = branches,
+        .final_else = report,
+        .origin = .expect_capture,
+    } }, body_region);
+
+    return try self.env.addExpr(CIR.Expr{ .e_block = .{
+        .stmts = stmts,
+        .final_expr = passed_or_report,
+    } }, body_region);
 }
 
 /// Canonicalize an `expect` written directly inside an associated block.
@@ -4429,16 +5083,27 @@ fn breakWithoutLoopDiagnostic(self: *const Self, region: Region) Diagnostic {
 fn canonicalizeAssociatedExpectNow(self: *Self, work: AssociatedExpectWork) std.mem.Allocator.Error!void {
     const saved_expect = self.enterExpect(if (work.owner_is_module_visible) .top_level else .@"inline");
     defer self.exitExpect(saved_expect);
+    const capture = if (work.owner_is_module_visible) try self.beginExpectCapture(work.expect.body) else null;
+    defer if (capture) |owned| self.destroyExpectCapture(owned);
 
     const body = try self.canonicalizeExpr(work.expect.body);
-    try self.finishAssociatedExpect(work, body);
+    try self.finishAssociatedExpect(work, body, capture);
 }
 
-fn finishAssociatedExpect(self: *Self, work: AssociatedExpectWork, body: CanonicalizedExpr) std.mem.Allocator.Error!void {
+fn finishAssociatedExpect(
+    self: *Self,
+    work: AssociatedExpectWork,
+    canonicalized: CanonicalizedExpr,
+    capture: ?*ExpectCapture,
+) std.mem.Allocator.Error!void {
     const region = self.parse_ir.tokenizedRegionToRegion(work.expect.region);
+    var body = canonicalized;
+    if (capture) |active| body.idx = try self.finishExpectCaptureRoot(active, body.idx, region);
     const stmt_idx = try self.env.addStatement(Statement{ .s_expect = .{
         .body = body.idx,
+        .kind = if (work.owner_is_module_visible) topLevelExpectKind(work.expect.kind) else try self.inlineExpectKind(work.expect.kind, region),
     } }, region);
+    if (capture) |active| try self.recordExpectCaptures(active, stmt_idx);
 
     if (work.owner_is_module_visible) {
         try self.env.store.addScratchStatement(stmt_idx);
@@ -5099,15 +5764,20 @@ pub fn canonicalizeFile(
 
                 const saved_expect = self.enterExpect(.top_level);
                 defer self.exitExpect(saved_expect);
+                const capture = try self.beginExpectCapture(e.body);
+                defer self.destroyExpectCapture(capture);
 
                 // Canonicalize the expect expression
                 const can_expect = try self.canonicalizeExpr(e.body);
+                const expect_body = try self.finishExpectCaptureRoot(capture, can_expect.idx, region);
 
                 // Create expect statement
                 const expect_stmt = Statement{ .s_expect = .{
-                    .body = can_expect.idx,
+                    .body = expect_body,
+                    .kind = topLevelExpectKind(e.kind),
                 } };
                 const expect_stmt_idx = try self.env.addStatement(expect_stmt, region);
+                try self.recordExpectCaptures(capture, expect_stmt_idx);
                 try self.env.store.addScratchStatement(expect_stmt_idx);
             },
             .@"for" => |for_stmt| {
@@ -9728,10 +10398,14 @@ fn addTryErrBranchValue(
     region: Region,
 ) std.mem.Allocator.Error!Expr.Idx {
     return switch (self.expect_context) {
-        .top_level => try self.env.addExpr(CIR.Expr{ .e_expect_err = .{
-            .expr = payload_expr,
-            .snippet = try self.env.insertString(self.env.getSource(region)),
-        } }, region),
+        // A `?` ahead of the final expression has nothing of it to show.
+        .top_level => if (self.expect_capture != null and self.expect_capture.?.final_reached)
+            try self.addExpectCaptureReport(self.expect_capture.?, .try_site, payload_expr, region, region)
+        else
+            try self.env.addExpr(CIR.Expr{ .e_expect_err = .{
+                .expr = payload_expr,
+                .snippet = try self.env.insertString(self.env.getSource(region)),
+            } }, region),
         .@"inline" => try self.env.pushMalformed(Expr.Idx, Diagnostic{ .control_flow_in_expect = .{
             .region = region,
             .kind = .try_suffix,
@@ -10607,7 +11281,6 @@ const DefiniteInitAnalyzer = struct {
             .e_empty_list,
             .e_empty_record,
             .e_zero_argument_tag,
-            .e_runtime_error,
             .e_ellipsis,
             .e_anno_only,
             .e_derived_method,
@@ -10615,6 +11288,7 @@ const DefiniteInitAnalyzer = struct {
             .e_lambda,
             .e_hosted_lambda,
             => return .{ .done = true },
+            .e_runtime_error => seqJob(null, self.can.env.store.exprView(expr_idx).e_runtime_error.get(.evaluated), null),
             .e_crash => return .{ .done = false },
             .e_break => {
                 try breaks.append(self.allocator, try state.clone(self.allocator));
@@ -10913,6 +11587,439 @@ fn createBlockAnnoOnlyStatement(
     return CanonicalizedStatement{ .idx = stmt_idx, .free_vars = DataSpan.empty(), .diverges = false };
 }
 
+/// Whether a write to the `var` binding `binding` of `ident`, written at
+/// `region`, is allowed where it is written. Every reassignment of a single
+/// `var` name goes through this check: `$x = value` and the var update call
+/// `$x->f(args)` alike.
+const VarWriteCheck = union(enum) {
+    allowed,
+    rejected: VarWriteRejection,
+};
+
+const VarWriteRejection = union(enum) {
+    /// The `var` is declared outside the function the write is in.
+    across_function_boundary: Diagnostic,
+    /// The `var` is declared outside the `expect` the write is in.
+    in_expect: Diagnostic,
+};
+
+fn checkVarWrite(self: *Self, ident: Ident.Idx, binding: ScopeBindingLookup, region: Region) std.mem.Allocator.Error!VarWriteCheck {
+    std.debug.assert(self.isVarPattern(binding.pattern_idx));
+    try self.env.store.recordWriteOccurrence(binding.pattern_idx, region);
+    if (binding.crosses_function_boundary) {
+        return .{ .rejected = .{ .across_function_boundary = Diagnostic{ .var_across_function_boundary = .{
+            .region = region,
+        } } } };
+    }
+    if (binding.scope_idx < self.expect_scope_floor) {
+        return .{ .rejected = .{ .in_expect = self.varReassignedInExpectDiagnostic(ident, binding.pattern_idx, region) } };
+    }
+    return .allowed;
+}
+
+/// Adds the statement a rejected write to `pattern_idx` leaves in its block.
+fn addRejectedVarWriteStatement(
+    self: *Self,
+    block: BlockState,
+    pattern_idx: Pattern.Idx,
+    rejection: VarWriteRejection,
+    region: Region,
+    form: Statement.ReassignForm,
+) std.mem.Allocator.Error!void {
+    const stmt_idx = try self.rejectedVarWriteStatement(pattern_idx, rejection, region, form);
+    try self.addOwnBlockStatement(block, CanonicalizedStatement{ .idx = stmt_idx, .free_vars = DataSpan.empty(), .diverges = false });
+}
+
+/// The statement a rejected write to `pattern_idx` leaves in place of the
+/// write.
+fn rejectedVarWriteStatement(
+    self: *Self,
+    pattern_idx: Pattern.Idx,
+    rejection: VarWriteRejection,
+    region: Region,
+    form: Statement.ReassignForm,
+) std.mem.Allocator.Error!Statement.Idx {
+    return switch (rejection) {
+        .across_function_boundary => |diagnostic| try self.env.addStatement(Statement{ .s_reassign = .{
+            .pattern_idx = pattern_idx,
+            .expr = try self.env.pushMalformed(Expr.Idx, diagnostic),
+            .form = form,
+        } }, region),
+        // No `s_reassign`: the rejected write must not appear in CIR as a
+        // write to a var outside the `expect`.
+        .in_expect => |diagnostic| try self.env.addStatement(Statement{ .s_expr = .{
+            .expr = try self.env.pushMalformed(Expr.Idx, diagnostic),
+        } }, region),
+    };
+}
+
+/// A `?` written directly after a var update call. It belongs inside the
+/// call's desugaring: it applies to the method's result before that result
+/// is assigned or destructured (design.md "Var Update Calls").
+const VarUpdateTry = union(enum) {
+    none,
+    /// `$x->f(args)?`
+    suffix,
+    /// `$x->f(args) ? handler`
+    handler: AST.BinOp,
+};
+
+/// A var update call as written: the call, the `?` after it, and the region
+/// of both together.
+const VarUpdateCallSyntax = struct {
+    call: AST.VarUpdateCall,
+    try_: VarUpdateTry,
+    region: Region,
+};
+
+/// The var update call `expr_idx` is, with any `?` written directly after
+/// it. Parentheses end the call: in `($x->f(a))?` the `?` applies to the
+/// parenthesized expression's value.
+fn varUpdateCallSyntax(self: *const Self, expr_idx: AST.Expr.Idx) ?VarUpdateCallSyntax {
+    const store = &self.parse_ir.store;
+    // Every block statement comes through here, so the node tags rule out
+    // everything else before any node is decoded.
+    if (!store.isVarUpdateCallWithTry(&self.parse_ir.tokens, expr_idx)) return null;
+    return switch (store.getExpr(expr_idx)) {
+        .var_update_call => |call| .{
+            .call = call,
+            .try_ = .none,
+            .region = self.parse_ir.tokenizedRegionToRegion(call.region),
+        },
+        .suffix_single_question => |question| switch (store.getExpr(question.expr)) {
+            .var_update_call => |call| .{
+                .call = call,
+                .try_ = .suffix,
+                .region = self.parse_ir.tokenizedRegionToRegion(question.region),
+            },
+            .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => null,
+        },
+        .bin_op => |bin_op| if (self.parse_ir.tokens.tokens.items(.tag)[bin_op.operator] != .OpQuestion)
+            null
+        else switch (store.getExpr(bin_op.left)) {
+            .var_update_call => |call| .{
+                .call = call,
+                .try_ = .{ .handler = bin_op },
+                .region = self.parse_ir.tokenizedRegionToRegion(bin_op.region),
+            },
+            .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => null,
+        },
+        .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => null,
+    };
+}
+
+/// What the left side of a var update call writes.
+const VarUpdateTarget = union(enum) {
+    /// The `var` binding the call writes.
+    write: Pattern.Idx,
+    /// A `var` binding the call may not write where it is written.
+    rejected_write: struct {
+        pattern_idx: Pattern.Idx,
+        rejection: VarWriteRejection,
+    },
+    /// The left side is not a `var` binding.
+    not_var: Diagnostic,
+    /// No open scope binds the left side's name. The name canonicalizes as
+    /// an ordinary expression: it either reports its own error or names a
+    /// value that is not a `var` binding.
+    unbound: Ident.Idx,
+};
+
+fn resolveVarUpdateTarget(self: *Self, target: AST.Expr.Idx) std.mem.Allocator.Error!VarUpdateTarget {
+    const target_expr = self.parse_ir.store.getExpr(target);
+    const region = self.parse_ir.tokenizedRegionToRegion(target_expr.to_tokenized_region());
+    switch (target_expr) {
+        .ident => |ident| {
+            if (ident.qualifiers.span.len != 0) {
+                return .{ .not_var = Diagnostic{ .var_update_call_target_not_binding = .{ .region = region } } };
+            }
+            const ident_idx = self.parse_ir.tokens.resolveIdentifier(ident.token) orelse
+                return .{ .not_var = Diagnostic{ .var_update_call_target_not_binding = .{ .region = region } } };
+            const binding = self.scopeFindBinding(.ident, ident_idx) orelse return .{ .unbound = ident_idx };
+            if (!self.isVarPattern(binding.pattern_idx)) {
+                try self.used_patterns.put(binding.pattern_idx, {});
+                return .{ .not_var = Diagnostic{ .var_update_call_target_immutable = .{
+                    .ident = ident_idx,
+                    .region = region,
+                } } };
+            }
+            return switch (try self.checkVarWrite(ident_idx, binding, region)) {
+                .allowed => .{ .write = binding.pattern_idx },
+                .rejected => |rejection| .{ .rejected_write = .{
+                    .pattern_idx = binding.pattern_idx,
+                    .rejection = rejection,
+                } },
+            };
+        },
+        .field_access => return .{ .not_var = Diagnostic{ .var_update_call_target_field = .{ .region = region } } },
+        .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .method_call, .tuple_access, .incomplete_access, .arrow_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => return .{ .not_var = Diagnostic{ .var_update_call_target_not_binding = .{ .region = region } } },
+    }
+}
+
+/// Schedules canonicalization of the method call a var update call makes,
+/// `target.method(args)`, with the `?` written after the call applied to its
+/// result. The result is one child expression.
+fn scheduleVarUpdateMethodCall(
+    self: *Self,
+    stacks: *ExprKernelWork,
+    frame_allocator: std.mem.Allocator,
+    syntax: VarUpdateCallSyntax,
+) std.mem.Allocator.Error!void {
+    switch (syntax.try_) {
+        .none => {},
+        .suffix => try stacks.pushChild(.finish_suffix_single_question, frame_allocator, .{
+            .region = syntax.region,
+            .free_vars_start = self.scratch_free_vars.top(),
+        }),
+        .handler => |bin_op| {
+            const rhs_is_bare_tag = self.parse_ir.store.getExpr(bin_op.right) == .tag;
+            try stacks.pushChild(.finish_single_question_binop, frame_allocator, .{
+                .bin_op = bin_op,
+                .region = syntax.region,
+                .free_vars_start = self.scratch_free_vars.top(),
+                .rhs_is_bare_tag = rhs_is_bare_tag,
+            });
+            if (!rhs_is_bare_tag) {
+                try stacks.push(.parse, frame_allocator, .{ .idx = bin_op.right, .target = .scratch });
+            }
+        },
+    }
+
+    const call = syntax.call;
+    const method_name = self.parse_ir.tokens.resolveIdentifier(call.method_token) orelse unreachable; // the parser makes a var update call's method token a lowercase identifier, which is always interned
+    const method_name_region = self.parse_ir.tokens.resolve(call.method_token);
+    const args_slice = self.parse_ir.store.exprSlice(call.args);
+    try stacks.pushChild(.finish_method_call, frame_allocator, .{
+        .region = self.parse_ir.tokenizedRegionToRegion(call.region),
+        .free_vars_start = self.scratch_free_vars.top(),
+        .method_name = method_name,
+        .method_name_region = method_name_region,
+        .arg_count = args_slice.len,
+    });
+    var i = args_slice.len;
+    while (i > 0) {
+        i -= 1;
+        try stacks.push(.parse, frame_allocator, .{ .idx = args_slice[i], .target = .scratch });
+    }
+    try stacks.push(.parse, frame_allocator, .{ .idx = call.target, .target = .scratch });
+}
+
+/// Where a var update call written as a statement puts its statement.
+const VarUpdateStatementSink = union(enum) {
+    /// The next statement of a block.
+    block: struct {
+        block: BlockState,
+        next: usize,
+    },
+    /// A loop body written as this one statement. The payload is the
+    /// number of child slots in use where the loop body starts.
+    loop_body: usize,
+};
+
+/// How a rejected var update call is left in CIR.
+const VarUpdateRejection = union(enum) {
+    /// The call becomes this malformed node.
+    malformed: Diagnostic,
+    /// A write the var rules reject, written as a statement: it leaves the
+    /// statement a rejected `$x = ...` leaves.
+    write_statement: struct {
+        pattern_idx: Pattern.Idx,
+        rejection: VarWriteRejection,
+    },
+};
+
+/// The children a rejected var update call canonicalizes only for their
+/// lookups and diagnostics: its arguments, its `?` handler, and, unless it is
+/// canonicalized on its own, its target. Their results and free variables are
+/// dropped.
+const VarUpdateDiscardedChildren = struct {
+    count: u32,
+    free_vars_start: u32,
+};
+
+/// Schedules the children of a var update call whose call is rejected, so
+/// their names count as used and their own errors are reported. Pushed after
+/// the work that discards them.
+fn scheduleVarUpdateDiscardedChildren(
+    self: *Self,
+    stacks: *ExprKernelWork,
+    frame_allocator: std.mem.Allocator,
+    syntax: VarUpdateCallSyntax,
+    with_target: bool,
+) std.mem.Allocator.Error!void {
+    if (with_target) try stacks.push(.parse, frame_allocator, .{ .idx = syntax.call.target, .target = .scratch });
+    switch (syntax.try_) {
+        .none, .suffix => {},
+        .handler => |bin_op| try stacks.push(.parse, frame_allocator, .{ .idx = bin_op.right, .target = .scratch }),
+    }
+    const args = self.parse_ir.store.exprSlice(syntax.call.args);
+    var i = args.len;
+    while (i > 0) {
+        i -= 1;
+        try stacks.push(.parse, frame_allocator, .{ .idx = args[i], .target = .scratch });
+    }
+}
+
+fn varUpdateDiscardedChildren(self: *const Self, syntax: VarUpdateCallSyntax, with_target: bool) VarUpdateDiscardedChildren {
+    const handler_count: u32 = switch (syntax.try_) {
+        .none, .suffix => 0,
+        .handler => 1,
+    };
+    return .{
+        .count = @as(u32, @intCast(syntax.call.args.span.len)) + handler_count + @intFromBool(with_target),
+        .free_vars_start = self.scratch_free_vars.top(),
+    };
+}
+
+/// Schedules a rejected var update call: its discarded children, then the
+/// rejection left in its place.
+fn scheduleVarUpdateRejected(
+    self: *Self,
+    stacks: *ExprKernelWork,
+    frame_allocator: std.mem.Allocator,
+    syntax: VarUpdateCallSyntax,
+    rejection: VarUpdateRejection,
+    sink: ?VarUpdateStatementSink,
+    as_child: bool,
+) std.mem.Allocator.Error!void {
+    const finish: ExprFinishVarUpdateRejectedWork = .{
+        .rejection = rejection,
+        .sink = sink,
+        .region = syntax.region,
+        .discarded = self.varUpdateDiscardedChildren(syntax, true),
+    };
+    if (as_child) {
+        try stacks.pushChild(.finish_var_update_rejected, frame_allocator, finish);
+    } else {
+        try stacks.push(.finish_var_update_rejected, frame_allocator, finish);
+    }
+    try self.scheduleVarUpdateDiscardedChildren(stacks, frame_allocator, syntax, true);
+}
+
+/// Schedules a var update call used as an expression:
+/// `{ (#var_update_N, $x) = $x.f(args); #var_update_N }`. Its result is one
+/// child expression.
+fn scheduleVarUpdateCallExpr(
+    self: *Self,
+    stacks: *ExprKernelWork,
+    frame_allocator: std.mem.Allocator,
+    syntax: VarUpdateCallSyntax,
+) std.mem.Allocator.Error!void {
+    try self.scheduleResolvedVarUpdateCallExpr(stacks, frame_allocator, syntax, try self.resolveVarUpdateTarget(syntax.call.target), false);
+}
+
+/// Schedules a var update call used as an expression whose target is already
+/// resolved. `as_child` stores the result as a child of the work pushed
+/// before it.
+fn scheduleResolvedVarUpdateCallExpr(
+    self: *Self,
+    stacks: *ExprKernelWork,
+    frame_allocator: std.mem.Allocator,
+    syntax: VarUpdateCallSyntax,
+    target: VarUpdateTarget,
+    as_child: bool,
+) std.mem.Allocator.Error!void {
+    switch (target) {
+        .write => |pattern_idx| {
+            const finish: ExprFinishVarUpdateCallExprWork = .{
+                .pattern_idx = pattern_idx,
+                .region = syntax.region,
+            };
+            if (as_child) {
+                try stacks.pushChild(.finish_var_update_call_expr, frame_allocator, finish);
+            } else {
+                try stacks.push(.finish_var_update_call_expr, frame_allocator, finish);
+            }
+            try self.scheduleVarUpdateMethodCall(stacks, frame_allocator, syntax);
+        },
+        .rejected_write => |rejected| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .malformed = switch (rejected.rejection) {
+            .across_function_boundary, .in_expect => |diagnostic| diagnostic,
+        } }, null, as_child),
+        .not_var => |diagnostic| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .malformed = diagnostic }, null, as_child),
+        .unbound => |ident| try self.scheduleVarUpdateUnboundTarget(stacks, frame_allocator, syntax, ident, as_child),
+    }
+}
+
+/// Schedules the left side of a var update call whose name no open scope
+/// binds, as an ordinary expression, and its rejection. `as_child` stores the
+/// rejection as a child of the work pushed before it.
+fn scheduleVarUpdateUnboundTarget(
+    self: *Self,
+    stacks: *ExprKernelWork,
+    frame_allocator: std.mem.Allocator,
+    syntax: VarUpdateCallSyntax,
+    ident: Ident.Idx,
+    as_child: bool,
+) std.mem.Allocator.Error!void {
+    const target = syntax.call.target;
+    const finish: ExprFinishVarUpdateUnboundTargetWork = .{
+        .ident = ident,
+        .region = self.parse_ir.tokenizedRegionToRegion(self.parse_ir.store.getExpr(target).to_tokenized_region()),
+        .discarded = self.varUpdateDiscardedChildren(syntax, false),
+    };
+    if (as_child) {
+        try stacks.pushChild(.finish_var_update_unbound_target, frame_allocator, finish);
+    } else {
+        try stacks.push(.finish_var_update_unbound_target, frame_allocator, finish);
+    }
+    // The target finishes last, so its result is the last child.
+    try stacks.push(.parse, frame_allocator, .{ .idx = target, .target = .scratch });
+    try self.scheduleVarUpdateDiscardedChildren(stacks, frame_allocator, syntax, false);
+}
+
+/// Schedules a var update call written as a statement: `$x = $x.f(args)`.
+fn scheduleVarUpdateStatement(
+    self: *Self,
+    stacks: *ExprKernelWork,
+    frame_allocator: std.mem.Allocator,
+    syntax: VarUpdateCallSyntax,
+    sink: VarUpdateStatementSink,
+) std.mem.Allocator.Error!void {
+    switch (try self.resolveVarUpdateTarget(syntax.call.target)) {
+        .write => |pattern_idx| {
+            try stacks.push(.finish_var_update_stmt, frame_allocator, .{
+                .sink = sink,
+                .pattern_idx = pattern_idx,
+                .region = syntax.region,
+            });
+            try self.scheduleVarUpdateMethodCall(stacks, frame_allocator, syntax);
+        },
+        .rejected_write => |rejected| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .write_statement = .{
+            .pattern_idx = rejected.pattern_idx,
+            .rejection = rejected.rejection,
+        } }, sink, false),
+        .not_var => |diagnostic| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .malformed = diagnostic }, sink, false),
+        .unbound => |ident| {
+            switch (sink) {
+                .block => |b| try stacks.push(.finish_block_expr_stmt, frame_allocator, .{
+                    .block = b.block,
+                    .next = b.next,
+                    .region = syntax.region,
+                }),
+                .loop_body => |result_start| try stacks.push(.finish_loop_body_stmt, frame_allocator, .{
+                    .region = syntax.region,
+                    .result_start = result_start,
+                }),
+            }
+            try self.scheduleVarUpdateUnboundTarget(stacks, frame_allocator, syntax, ident, true);
+        },
+    }
+}
+
+/// A loop body that is the single statement `stmt`, in a block whose final
+/// expression is `{}`.
+fn singleStatementLoopBody(self: *Self, stmt: CanonicalizedStatement, region: Region) std.mem.Allocator.Error!CanonicalizedExpr {
+    const stmt_start = self.env.store.scratch.?.statements.top();
+    try self.env.store.addScratchStatement(stmt.idx);
+    const stmts = try self.env.store.statementSpanFrom(stmt_start);
+    const final_expr = try self.env.addExpr(CIR.Expr{ .e_empty_record = .{} }, region);
+    const block_idx = try self.env.addExpr(CIR.Expr{ .e_block = .{
+        .stmts = stmts,
+        .final_expr = final_expr,
+    } }, region);
+    return CanonicalizedExpr{ .idx = block_idx, .free_vars = stmt.free_vars, .diverges = stmt.diverges };
+}
+
 fn scheduleBlockDeclContinuation(
     self: *Self,
     stacks: *ExprKernelWork,
@@ -10943,35 +12050,16 @@ fn scheduleBlockDeclContinuation(
             if (self.scopeFindBinding(.ident, ident_idx)) |existing_binding| {
                 const existing_pattern_idx = existing_binding.pattern_idx;
                 if (self.isVarPattern(existing_pattern_idx)) {
-                    try self.env.store.recordWriteOccurrence(existing_pattern_idx, ident_region);
-                    if (existing_binding.crosses_function_boundary) {
-                        if (type_var_scope) |scope_idx| {
-                            self.scopeExitTypeVar(scope_idx);
-                        }
-                        const malformed_idx = try self.env.pushMalformed(Expr.Idx, Diagnostic{ .var_across_function_boundary = .{
-                            .region = ident_region,
-                        } });
-                        const reassign_idx = try self.env.addStatement(Statement{ .s_reassign = .{
-                            .pattern_idx = existing_pattern_idx,
-                            .expr = malformed_idx,
-                        } }, ident_region);
-                        try self.addOwnBlockStatement(block, CanonicalizedStatement{ .idx = reassign_idx, .free_vars = DataSpan.empty(), .diverges = false });
-                        try stacks.push(.block_next, frame_allocator, .{ .block = block, .next = next });
-                        return;
-                    }
-                    if (existing_binding.scope_idx < self.expect_scope_floor) {
-                        if (type_var_scope) |scope_idx| {
-                            self.scopeExitTypeVar(scope_idx);
-                        }
-                        // No `s_reassign`: the rejected write must not appear
-                        // in CIR as a write to a var outside the `expect`.
-                        const malformed_idx = try self.env.pushMalformed(Expr.Idx, self.varReassignedInExpectDiagnostic(ident_idx, existing_pattern_idx, ident_region));
-                        const stmt_idx = try self.env.addStatement(Statement{ .s_expr = .{
-                            .expr = malformed_idx,
-                        } }, ident_region);
-                        try self.addOwnBlockStatement(block, CanonicalizedStatement{ .idx = stmt_idx, .free_vars = DataSpan.empty(), .diverges = false });
-                        try stacks.push(.block_next, frame_allocator, .{ .block = block, .next = next });
-                        return;
+                    switch (try self.checkVarWrite(ident_idx, existing_binding, ident_region)) {
+                        .allowed => {},
+                        .rejected => |rejection| {
+                            if (type_var_scope) |scope_idx| {
+                                self.scopeExitTypeVar(scope_idx);
+                            }
+                            try self.addRejectedVarWriteStatement(block, existing_pattern_idx, rejection, ident_region, .assignment);
+                            try stacks.push(.block_next, frame_allocator, .{ .block = block, .next = next });
+                            return;
+                        },
                     }
 
                     try stacks.push(.finish_block_reassign_stmt, frame_allocator, .{
@@ -11044,7 +12132,7 @@ fn scheduleBlockDeclContinuation(
     }
     self.scratch_reassign_targets.clearFrom(reassign_targets_start);
 
-    try stacks.push(.finish_block_decl_stmt, frame_allocator, .{
+    var finish: ExprFinishBlockDeclStmtWork = .{
         .block = block,
         .next = next,
         .region = region,
@@ -11056,7 +12144,31 @@ fn scheduleBlockDeclContinuation(
         .saved_current_local_def_ident = saved_current_local_def_ident,
         .saved_current_local_def_index = saved_current_local_def_index,
         .type_var_scope = type_var_scope,
-    });
+    };
+
+    // `name = $x->f(args)` is `(name, $x) = $x.f(args)`: the pair is
+    // destructured into the name directly, with no block around the call
+    // (design.md "Var Update Calls").
+    const plain_name = ast_decl_pattern == .ident and !pattern_reused_existing_var and mb_validated_anno == null;
+    if (plain_name) {
+        if (self.varUpdateCallSyntax(d.body)) |syntax| {
+            const target = try self.resolveVarUpdateTarget(syntax.call.target);
+            switch (target) {
+                .write => |var_pattern| {
+                    finish.var_update_var = var_pattern;
+                    try stacks.push(.finish_block_decl_stmt, frame_allocator, finish);
+                    try self.scheduleVarUpdateMethodCall(stacks, frame_allocator, syntax);
+                },
+                .rejected_write, .not_var, .unbound => {
+                    try stacks.push(.finish_block_decl_stmt, frame_allocator, finish);
+                    try self.scheduleResolvedVarUpdateCallExpr(stacks, frame_allocator, syntax, target, true);
+                },
+            }
+            return;
+        }
+    }
+
+    try stacks.push(.finish_block_decl_stmt, frame_allocator, finish);
     try stacks.push(.parse, frame_allocator, .{ .idx = d.body, .target = .scratch });
 }
 
@@ -11141,6 +12253,7 @@ fn canonicalizeBlockTypeDeclStatement(
     };
 
     var where_alias_clauses = CIR.WhereClause.Span.empty;
+    var nominal_non_exhaustive = false;
     const anno_idx = blk: {
         const type_var_scope = self.scopeEnterTypeVar();
         defer self.scopeExitTypeVar(type_var_scope);
@@ -11163,7 +12276,11 @@ fn canonicalizeBlockTypeDeclStatement(
             // Block statements are this function's only route, so this call
             // site is the explicit "block-local" signal for the default
             // restriction (see NominalDeclScope).
-            .nominal, .@"opaque" => try self.canonicalizeNominalBackingAnno(type_decl.anno, .block_local),
+            .nominal, .@"opaque" => nb: {
+                const backing = try self.canonicalizeNominalBackingAnno(type_decl.anno, .block_local);
+                nominal_non_exhaustive = backing.non_exhaustive;
+                break :nb backing.anno;
+            },
             .where_alias => wa_blk: {
                 const receiver = where_alias_receiver orelse unreachable; // set above for this kind
                 where_alias_clauses = try self.canonicalizeWhereAliasClauses(type_decl, header_idx, receiver);
@@ -11184,6 +12301,7 @@ fn canonicalizeBlockTypeDeclStatement(
                 .header = header_idx,
                 .anno = anno_idx,
                 .is_opaque = type_decl.kind == .@"opaque",
+                .is_non_exhaustive = nominal_non_exhaustive,
             },
         },
         .where_alias => .{
@@ -11567,11 +12685,16 @@ fn scanLoopExitFacts(self: *Self, body: Expr.Idx) std.mem.Allocator.Error!LoopEx
                     .e_empty_list,
                     .e_empty_record,
                     .e_zero_argument_tag,
-                    .e_runtime_error,
                     .e_ellipsis,
                     .e_anno_only,
                     .e_derived_method,
                     => {},
+                    .e_runtime_error => {
+                        const runtime_error = self.env.store.exprView(expr_frame.idx).e_runtime_error.decode();
+                        for (self.env.store.sliceExpr(runtime_error.evaluated)) |operand| {
+                            try pending.append(stack_allocator, .{ .expr = .{ .idx = operand, .loop_depth = expr_frame.loop_depth } });
+                        }
+                    },
                 }
             },
             .stmt => |stmt_frame| {
@@ -11747,6 +12870,30 @@ fn runExprKernel(
             const idx = parse_work.idx;
             current_result_target = parse_work.target;
             const expr = self.parse_ir.store.getExpr(idx);
+            if (self.expect_capture) |capture| {
+                if (!parse_work.capture_entered) {
+                    if (capture.positions.fetchRemove(idx)) |position| {
+                        if (try self.enterExpectCapturePosition(capture, expr, position.value)) |finish| {
+                            try stacks.push(.finish_expect_capture, frame_allocator, finish);
+                            try stacks.push(.parse, frame_allocator, .{
+                                .idx = idx,
+                                .target = .scratch,
+                                .loop_body = parse_work.loop_body,
+                                .capture_entered = true,
+                            });
+                            continue :expr_kernel_loop .dispatch;
+                        }
+                    }
+                }
+            }
+            if (parse_work.loop_body) {
+                if (self.varUpdateCallSyntax(idx)) |syntax| {
+                    // A loop body is statements, so a var update call
+                    // written as the whole body is one written as a statement.
+                    try self.scheduleVarUpdateStatement(&stacks, frame_allocator, syntax, .{ .loop_body = child_slots.items.len });
+                    continue :expr_kernel_loop .dispatch;
+                }
+            }
             if (parse_work.loop_body and expr != .block) {
                 // A loop body written as a single expression is that one
                 // statement, in a block whose final expression is `{}`.
@@ -12474,6 +13621,13 @@ fn runExprKernel(
                     });
                     try stacks.push(.parse, frame_allocator, .{ .idx = e.expr, .target = .scratch });
                 },
+                .incomplete_access => |e| {
+                    try stacks.push(.finish_incomplete_access, frame_allocator, .{
+                        .region = self.parse_ir.tokenizedRegionToRegion(e.region),
+                        .free_vars_start = self.scratch_free_vars.top(),
+                    });
+                    try stacks.push(.parse, frame_allocator, .{ .idx = e.expr, .target = .scratch });
+                },
                 .dbg => |e| {
                     try stacks.push(.finish_dbg, frame_allocator, .{
                         .region = self.parse_ir.tokenizedRegionToRegion(e.region),
@@ -12495,6 +13649,10 @@ fn runExprKernel(
                     try stacks.push(.parse, frame_allocator, .{ .idx = e.expr, .target = .scratch });
                 },
                 .suffix_single_question => |e| {
+                    if (self.varUpdateCallSyntax(idx)) |syntax| {
+                        try self.scheduleVarUpdateCallExpr(&stacks, frame_allocator, syntax);
+                        continue :expr_kernel_loop .dispatch;
+                    }
                     try stacks.push(.finish_suffix_single_question, frame_allocator, .{
                         .region = self.parse_ir.tokenizedRegionToRegion(e.region),
                         .free_vars_start = self.scratch_free_vars.top(),
@@ -12523,6 +13681,10 @@ fn runExprKernel(
                     const region = self.parse_ir.tokenizedRegionToRegion(e.region);
                     const op_token = self.parse_ir.tokens.tokens.get(e.operator);
                     if (op_token.tag == .OpQuestion) {
+                        if (self.varUpdateCallSyntax(idx)) |syntax| {
+                            try self.scheduleVarUpdateCallExpr(&stacks, frame_allocator, syntax);
+                            continue :expr_kernel_loop .dispatch;
+                        }
                         // `lhs ? handler`: on Err, map the err payload through the
                         // handler and early-return. A bare tag rhs is applied as a
                         // constructor rather than canonicalized and called.
@@ -12547,6 +13709,14 @@ fn runExprKernel(
                     });
                     try stacks.push(.parse, frame_allocator, .{ .idx = e.right, .target = .scratch });
                     try stacks.push(.parse, frame_allocator, .{ .idx = e.left, .target = .scratch });
+                },
+                .var_update_call => |e| {
+                    const syntax = VarUpdateCallSyntax{
+                        .call = e,
+                        .try_ = .none,
+                        .region = self.parse_ir.tokenizedRegionToRegion(e.region),
+                    };
+                    try self.scheduleVarUpdateCallExpr(&stacks, frame_allocator, syntax);
                 },
                 .method_call => |e| {
                     const region = self.parse_ir.tokenizedRegionToRegion(e.region);
@@ -12843,9 +14013,12 @@ fn runExprKernel(
                 .expect_body => |expect_work| {
                     const saved_expect = self.enterExpect(if (expect_work.owner_is_module_visible) .top_level else .@"inline");
                     errdefer self.exitExpect(saved_expect);
+                    const capture = if (expect_work.owner_is_module_visible) try self.beginExpectCapture(expect_work.expect.body) else null;
+                    errdefer if (capture) |owned| self.destroyExpectCapture(owned);
                     try stacks.push(.finish_associated_expect, frame_allocator, .{
                         .work = expect_work,
                         .saved_expect = saved_expect,
+                        .capture = capture,
                     });
                     try stacks.push(.parse, frame_allocator, .{ .idx = expect_work.expect.body, .target = .scratch });
                 },
@@ -12860,12 +14033,13 @@ fn runExprKernel(
         },
         .finish_associated_expect => {
             const state = stacks.take(.finish_associated_expect);
+            defer if (state.capture) |owned| self.destroyExpectCapture(owned);
             self.exitExpect(state.saved_expect);
 
             const result_start = child_slots.items.len - 1;
             const body = child_slots.items[result_start].expr;
             child_slots.shrinkRetainingCapacity(result_start);
-            try self.finishAssociatedExpect(state.work, body);
+            try self.finishAssociatedExpect(state.work, body, state.capture);
             try stacks.push(.associated_next, frame_allocator, state.work.state);
 
             continue :expr_kernel_loop .dispatch;
@@ -12912,7 +14086,15 @@ fn runExprKernel(
             const next = state.next + 1;
             const ends_block_expr = work.terminal == .block_expr and state.next == work.stmt_idxs.len - 1;
 
-            if (ends_block_expr and (ast_stmt == .expr or ast_stmt == .dbg or ast_stmt == .@"return" or ast_stmt == .crash)) {
+            // A var update call written as a block's last statement is still
+            // a statement, so the block's value is `{}`, as it is after a
+            // reassignment.
+            const ends_with_value = switch (ast_stmt) {
+                .expr => |expr_stmt| self.varUpdateCallSyntax(expr_stmt.expr) == null,
+                .dbg, .@"return", .crash => true,
+                .decl, .@"var", .expect, .@"for", .@"while", .@"break", .import, .file_import, .type_decl, .type_anno, .malformed => false,
+            };
+            if (ends_block_expr and ends_with_value) {
                 switch (ast_stmt) {
                     .expr => |expr_stmt| {
                         try stacks.push(.finish_block_final_expr, frame_allocator, .{
@@ -12989,12 +14171,16 @@ fn runExprKernel(
                     try stacks.push(.parse, frame_allocator, .{ .idx = ast_expr, .target = .scratch });
                 },
                 .expr => |expr_stmt| {
-                    try stacks.push(.finish_block_expr_stmt, frame_allocator, .{
-                        .block = work,
-                        .next = next,
-                        .region = self.parse_ir.tokenizedRegionToRegion(expr_stmt.region),
-                    });
-                    try stacks.push(.parse, frame_allocator, .{ .idx = expr_stmt.expr, .target = .scratch });
+                    if (self.varUpdateCallSyntax(expr_stmt.expr)) |syntax| {
+                        try self.scheduleVarUpdateStatement(&stacks, frame_allocator, syntax, .{ .block = .{ .block = work, .next = next } });
+                    } else {
+                        try stacks.push(.finish_block_expr_stmt, frame_allocator, .{
+                            .block = work,
+                            .next = next,
+                            .region = self.parse_ir.tokenizedRegionToRegion(expr_stmt.region),
+                        });
+                        try stacks.push(.parse, frame_allocator, .{ .idx = expr_stmt.expr, .target = .scratch });
+                    }
                 },
                 .crash => |c| {
                     try stacks.push(.finish_block_crash_stmt, frame_allocator, .{
@@ -13015,10 +14201,12 @@ fn runExprKernel(
                     try stacks.push(.parse, frame_allocator, .{ .idx = d.expr, .target = .scratch });
                 },
                 .expect => |e_| {
+                    const expect_region = self.parse_ir.tokenizedRegionToRegion(e_.region);
                     try stacks.push(.finish_block_expect_stmt, frame_allocator, .{
                         .block = work,
                         .next = next,
-                        .region = self.parse_ir.tokenizedRegionToRegion(e_.region),
+                        .region = expect_region,
+                        .kind = try self.inlineExpectKind(e_.kind, expect_region),
                         .saved_expect = self.enterExpect(.@"inline"),
                     });
                     try stacks.push(.parse, frame_allocator, .{ .idx = e_.body, .target = .scratch });
@@ -13346,6 +14534,7 @@ fn runExprKernel(
             const expr = child_slots.items[result_start].expr;
             const stmt_idx = try self.env.addStatement(Statement{ .s_expect = .{
                 .body = expr.idx,
+                .kind = state.kind,
             } }, state.region);
             // Optimized builds omit inline expects, so code after one is
             // reachable even when its body never finishes.
@@ -13443,6 +14632,124 @@ fn runExprKernel(
 
             continue :expr_kernel_loop .dispatch;
         },
+        .finish_var_update_stmt => {
+            const state = stacks.take(.finish_var_update_stmt);
+            const result_start = child_slots.items.len - 1;
+            const expr = child_slots.items[result_start].expr;
+            const stmt = CanonicalizedStatement{
+                .idx = try self.env.addStatement(Statement{ .s_reassign = .{
+                    .pattern_idx = state.pattern_idx,
+                    .expr = expr.idx,
+                    .form = .var_update_statement,
+                } }, state.region),
+                .free_vars = expr.free_vars,
+                .diverges = expr.diverges,
+            };
+            switch (state.sink) {
+                .block => |b| {
+                    try self.addOwnBlockStatement(b.block, stmt);
+                    child_slots.shrinkRetainingCapacity(b.block.result_start);
+                    try stacks.push(.block_next, frame_allocator, .{ .block = b.block, .next = b.next });
+                },
+                .loop_body => |loop_result_start| {
+                    child_slots.shrinkRetainingCapacity(loop_result_start);
+                    try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, try self.singleStatementLoopBody(stmt, state.region));
+                },
+            }
+
+            continue :expr_kernel_loop .dispatch;
+        },
+        .finish_var_update_call_expr => {
+            const state = stacks.take(.finish_var_update_call_expr);
+            const result_start = child_slots.items.len - 1;
+            const call = child_slots.items[result_start].expr;
+            child_slots.shrinkRetainingCapacity(result_start);
+
+            var name_buf: [40]u8 = undefined;
+            const name = std.fmt.bufPrint(&name_buf, "#var_update_{d}", .{self.var_update_tmp_counter}) catch unreachable; // the prefix plus at most 10 digits of a u32 fits in 40 bytes
+            self.var_update_tmp_counter += 1;
+            const returned_ident = try self.env.insertIdent(Ident.for_text(name));
+            const returned_pattern = try self.env.addPattern(Pattern{ .assign = .{ .ident = returned_ident } }, state.region);
+            const patterns_top = self.env.store.scratchPatternTop();
+            try self.env.store.addScratchPattern(returned_pattern);
+            try self.env.store.addScratchPattern(state.pattern_idx);
+            const pair_pattern = try self.env.addPattern(Pattern{ .tuple = .{
+                .patterns = try self.env.store.patternSpanFrom(patterns_top),
+            } }, state.region);
+            const reassign_idx = try self.env.addStatement(Statement{ .s_reassign = .{
+                .pattern_idx = pair_pattern,
+                .expr = call.idx,
+                .form = .var_update_expression,
+            } }, state.region);
+            const stmts_top = self.env.store.scratch.?.statements.top();
+            try self.env.store.addScratchStatement(reassign_idx);
+            const stmts = try self.env.store.statementSpanFrom(stmts_top);
+            const returned_lookup = try self.env.addExpr(CIR.Expr{ .e_lookup_local = .{
+                .pattern_idx = returned_pattern,
+            } }, state.region);
+            try self.used_patterns.put(returned_pattern, {});
+            const block_idx = try self.env.addExpr(CIR.Expr{ .e_block = .{
+                .stmts = stmts,
+                .final_expr = returned_lookup,
+            } }, state.region);
+            try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = block_idx, .free_vars = call.free_vars, .diverges = call.diverges });
+
+            continue :expr_kernel_loop .dispatch;
+        },
+        .finish_var_update_rejected => {
+            const state = stacks.take(.finish_var_update_rejected);
+            child_slots.shrinkRetainingCapacity(child_slots.items.len - state.discarded.count);
+            self.scratch_free_vars.clearFrom(state.discarded.free_vars_start);
+            const sink = state.sink orelse {
+                const diagnostic = switch (state.rejection) {
+                    .malformed => |diagnostic| diagnostic,
+                    .write_statement => unreachable, // a rejected write used as a value becomes a malformed node
+                };
+                try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, try self.canonicalizedMalformedExpr(diagnostic));
+                continue :expr_kernel_loop .dispatch;
+            };
+            const stmt = CanonicalizedStatement{
+                .idx = switch (state.rejection) {
+                    .malformed => |diagnostic| try self.env.addStatement(Statement{ .s_expr = .{
+                        .expr = try self.env.pushMalformed(Expr.Idx, diagnostic),
+                    } }, state.region),
+                    .write_statement => |write| try self.rejectedVarWriteStatement(write.pattern_idx, write.rejection, state.region, .var_update_statement),
+                },
+                .free_vars = DataSpan.empty(),
+                .diverges = false,
+            };
+            switch (sink) {
+                .block => |b| {
+                    try self.addOwnBlockStatement(b.block, stmt);
+                    child_slots.shrinkRetainingCapacity(b.block.result_start);
+                    try stacks.push(.block_next, frame_allocator, .{ .block = b.block, .next = b.next });
+                },
+                .loop_body => |loop_result_start| {
+                    child_slots.shrinkRetainingCapacity(loop_result_start);
+                    try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, try self.singleStatementLoopBody(stmt, state.region));
+                },
+            }
+
+            continue :expr_kernel_loop .dispatch;
+        },
+        .finish_var_update_unbound_target => {
+            const state = stacks.take(.finish_var_update_unbound_target);
+            const result_start = child_slots.items.len - 1;
+            const target = child_slots.items[result_start].expr;
+            child_slots.shrinkRetainingCapacity(result_start - state.discarded.count);
+            self.scratch_free_vars.clearFrom(state.discarded.free_vars_start);
+            // A name that reports its own error keeps that error alone.
+            const result = if (self.env.store.exprKind(target.idx) == .e_runtime_error)
+                target
+            else
+                try self.canonicalizedMalformedExpr(Diagnostic{ .var_update_call_target_immutable = .{
+                    .ident = state.ident,
+                    .region = state.region,
+                } });
+            try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, result);
+
+            continue :expr_kernel_loop .dispatch;
+        },
         .finish_block_decl_stmt => {
             const state = stacks.take(.finish_block_decl_stmt);
             defer if (state.type_var_scope) |scope_idx| self.scopeExitTypeVar(scope_idx);
@@ -13453,7 +14760,19 @@ fn runExprKernel(
             const result_start = child_slots.items.len - 1;
             const expr = child_slots.items[result_start].expr;
             self.debugAssertLocalFunctionDeclRecorded(state.ast_stmt_idx, state.pattern_idx, expr.idx);
-            const stmt_idx = if (state.pattern_reused_existing_var)
+            const stmt_idx = if (state.var_update_var) |var_pattern| blk: {
+                const patterns_top = self.env.store.scratchPatternTop();
+                try self.env.store.addScratchPattern(state.pattern_idx);
+                try self.env.store.addScratchPattern(var_pattern);
+                const pair_pattern = try self.env.addPattern(Pattern{ .tuple = .{
+                    .patterns = try self.env.store.patternSpanFrom(patterns_top),
+                } }, state.region);
+                break :blk try self.env.addStatement(Statement{ .s_reassign = .{
+                    .pattern_idx = pair_pattern,
+                    .expr = expr.idx,
+                    .form = .var_update_expression,
+                } }, state.region);
+            } else if (state.pattern_reused_existing_var)
                 try self.env.addStatement(Statement{ .s_reassign = .{
                     .pattern_idx = state.pattern_idx,
                     .expr = expr.idx,
@@ -13765,6 +15084,16 @@ fn runExprKernel(
 
             continue :expr_kernel_loop .dispatch;
         },
+        .finish_expect_capture => {
+            const state = stacks.take(.finish_expect_capture);
+            const result_start = child_slots.items.len - 1;
+            var captured = child_slots.items[result_start].expr;
+            child_slots.shrinkRetainingCapacity(result_start);
+            captured.idx = try self.finishExpectCapture(state, captured);
+            try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, captured);
+
+            continue :expr_kernel_loop .dispatch;
+        },
         .finish_dbg => {
             const state = stacks.take(.finish_dbg);
             const result_start = child_slots.items.len - 1;
@@ -13855,6 +15184,23 @@ fn runExprKernel(
             const free_vars_span = self.scratch_free_vars.spanFrom(state.free_vars_start);
             child_slots.shrinkRetainingCapacity(result_start);
             try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = expr_idx, .free_vars = free_vars_span, .diverges = can_tuple.diverges });
+
+            continue :expr_kernel_loop .dispatch;
+        },
+        .finish_incomplete_access => {
+            const state = stacks.take(.finish_incomplete_access);
+            const result_start = child_slots.items.len - 1;
+            const can_receiver = child_slots.items[result_start].expr;
+
+            // The parser already reported the access. Its receiver is a
+            // complete expression, evaluated before the access crashes.
+            const expr_idx = try self.env.pushRuntimeErrorExprAfter(Diagnostic{ .expr_syntax_error = .{
+                .region = state.region,
+            } }, &.{can_receiver.idx});
+
+            const free_vars_span = self.scratch_free_vars.spanFrom(state.free_vars_start);
+            child_slots.shrinkRetainingCapacity(result_start);
+            try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = expr_idx, .free_vars = free_vars_span, .diverges = can_receiver.diverges });
 
             continue :expr_kernel_loop .dispatch;
         },
@@ -17077,6 +18423,7 @@ const ExprKernelLabel = enum {
     associated_exit,
     finish_associated_decl_body,
     finish_associated_expect,
+    finish_expect_capture,
     block_next,
     finish_block,
     finish_statement_list,
@@ -17089,6 +18436,10 @@ const ExprKernelLabel = enum {
     finish_block_return_stmt,
     finish_block_var_stmt,
     finish_block_reassign_stmt,
+    finish_var_update_stmt,
+    finish_var_update_call_expr,
+    finish_var_update_unbound_target,
+    finish_var_update_rejected,
     finish_block_decl_stmt,
     block_while_after_cond,
     finish_block_while_stmt,
@@ -17101,6 +18452,7 @@ const ExprKernelLabel = enum {
     finish_crash,
     finish_return,
     finish_tuple_access,
+    finish_incomplete_access,
     finish_unary,
     finish_suffix_single_question,
     finish_bin_op,
@@ -17141,6 +18493,9 @@ const ExprParseWork = struct {
     /// The expression is a loop body, which only includes statements: every
     /// line of it, including the last, is canonicalized as a statement.
     loop_body: bool = false,
+    /// The expression's position in a diagrammed `expect` is already entered:
+    /// this work canonicalizes the expression itself.
+    capture_entered: bool = false,
 };
 
 const ExprChildSlot = struct {
@@ -17173,6 +18528,8 @@ fn storeExprKernelOutput(
 const ExprFinishAssociatedExpectWork = struct {
     work: AssociatedExpectWork,
     saved_expect: SavedExpectState,
+    /// The expect's capture state, owned by this work, when it is a test root.
+    capture: ?*ExpectCapture,
 };
 
 const ExprFinishAssociatedDeclBodyWork = struct {
@@ -17228,6 +18585,7 @@ const ExprFinishBlockExpectStmtWork = struct {
     block: BlockState,
     next: usize,
     region: Region,
+    kind: CIR.ExpectKind,
     saved_expect: SavedExpectState,
 };
 
@@ -17258,6 +18616,32 @@ const ExprFinishBlockReassignStmtWork = struct {
     type_var_scope: ?TypeVarScopeIdx,
 };
 
+const ExprFinishVarUpdateStmtWork = struct {
+    sink: VarUpdateStatementSink,
+    pattern_idx: Pattern.Idx,
+    region: Region,
+};
+
+const ExprFinishVarUpdateCallExprWork = struct {
+    pattern_idx: Pattern.Idx,
+    region: Region,
+};
+
+const ExprFinishVarUpdateUnboundTargetWork = struct {
+    ident: Ident.Idx,
+    region: Region,
+    /// The call's canonicalized arguments, discarded under the target.
+    discarded: VarUpdateDiscardedChildren,
+};
+
+const ExprFinishVarUpdateRejectedWork = struct {
+    rejection: VarUpdateRejection,
+    /// Where the statement goes; null for a call used as a value.
+    sink: ?VarUpdateStatementSink,
+    region: Region,
+    discarded: VarUpdateDiscardedChildren,
+};
+
 const ExprFinishBlockDeclStmtWork = struct {
     block: BlockState,
     next: usize,
@@ -17270,6 +18654,9 @@ const ExprFinishBlockDeclStmtWork = struct {
     saved_current_local_def_ident: ?Ident.Idx,
     saved_current_local_def_index: ?u32,
     type_var_scope: ?TypeVarScopeIdx,
+    /// The `var` a body written as `$x->f(args)` updates. The statement then
+    /// destructures the method's pair into the declared name and the var.
+    var_update_var: ?Pattern.Idx = null,
 };
 
 const ExprBlockWhileAfterCondWork = struct {
@@ -17364,6 +18751,11 @@ const ExprFinishTupleAccessWork = struct {
 const ExprFinishUnaryWork = struct {
     region: Region,
     operator: Token.Idx,
+};
+
+const ExprFinishIncompleteAccessWork = struct {
+    region: Region,
+    free_vars_start: u32,
 };
 
 const ExprFinishSuffixSingleQuestionWork = struct {
@@ -17595,6 +18987,7 @@ fn exprKernelPayload(comptime label: ExprKernelLabel) type {
         .associated_exit => *AssociatedItemsState,
         .finish_associated_decl_body => ExprFinishAssociatedDeclBodyWork,
         .finish_associated_expect => ExprFinishAssociatedExpectWork,
+        .finish_expect_capture => ExprFinishExpectCaptureWork,
         .block_next => ExprBlockNextWork,
         .finish_block => ExprFinishBlockWork,
         .finish_statement_list => ExprFinishStatementListWork,
@@ -17607,6 +19000,10 @@ fn exprKernelPayload(comptime label: ExprKernelLabel) type {
         .finish_block_return_stmt => ExprFinishBlockReturnStmtWork,
         .finish_block_var_stmt => ExprFinishBlockVarStmtWork,
         .finish_block_reassign_stmt => ExprFinishBlockReassignStmtWork,
+        .finish_var_update_stmt => ExprFinishVarUpdateStmtWork,
+        .finish_var_update_call_expr => ExprFinishVarUpdateCallExprWork,
+        .finish_var_update_unbound_target => ExprFinishVarUpdateUnboundTargetWork,
+        .finish_var_update_rejected => ExprFinishVarUpdateRejectedWork,
         .finish_block_decl_stmt => ExprFinishBlockDeclStmtWork,
         .block_while_after_cond => ExprBlockWhileAfterCondWork,
         .finish_block_while_stmt => ExprFinishBlockWhileStmtWork,
@@ -17619,6 +19016,7 @@ fn exprKernelPayload(comptime label: ExprKernelLabel) type {
         .finish_crash => ExprFinishCrashWork,
         .finish_return => ExprFinishReturnWork,
         .finish_tuple_access => ExprFinishTupleAccessWork,
+        .finish_incomplete_access => ExprFinishIncompleteAccessWork,
         .finish_unary => ExprFinishUnaryWork,
         .finish_suffix_single_question => ExprFinishSuffixSingleQuestionWork,
         .finish_bin_op => ExprFinishBinOpWork,
@@ -17680,10 +19078,13 @@ const ExprKernelWork = struct {
                     continue;
                 },
                 .finish_associated_expect => {
-                    can.exitExpect(self.take(.finish_associated_expect).saved_expect);
+                    const finish = self.take(.finish_associated_expect);
+                    can.exitExpect(finish.saved_expect);
+                    if (finish.capture) |owned| can.destroyExpectCapture(owned);
                     continue;
                 },
                 .parse,
+                .finish_expect_capture,
                 .block_next,
                 .finish_block,
                 .finish_statement_list,
@@ -17696,6 +19097,10 @@ const ExprKernelWork = struct {
                 .finish_block_return_stmt,
                 .finish_block_var_stmt,
                 .finish_block_reassign_stmt,
+                .finish_var_update_stmt,
+                .finish_var_update_call_expr,
+                .finish_var_update_unbound_target,
+                .finish_var_update_rejected,
                 .finish_block_decl_stmt,
                 .block_while_after_cond,
                 .finish_block_while_stmt,
@@ -17708,6 +19113,7 @@ const ExprKernelWork = struct {
                 .finish_crash,
                 .finish_return,
                 .finish_tuple_access,
+                .finish_incomplete_access,
                 .finish_unary,
                 .finish_suffix_single_question,
                 .finish_bin_op,
@@ -17753,6 +19159,15 @@ const ExprKernelWork = struct {
         try self.targets.append(allocator, target);
         errdefer _ = self.targets.pop();
         try self.work.push(label, allocator, item);
+    }
+
+    /// Pushes work whose result is a child of the work pushed before it,
+    /// whatever target is current.
+    inline fn pushChild(self: *ExprKernelWork, comptime label: ExprKernelLabel, allocator: std.mem.Allocator, item: exprKernelPayload(label)) std.mem.Allocator.Error!void {
+        const outer_target = self.current_target;
+        self.current_target = .scratch;
+        defer self.current_target = outer_target;
+        try self.push(label, allocator, item);
     }
 
     inline fn popLabel(self: *ExprKernelWork) ?ExprKernelLabel {
@@ -18333,6 +19748,10 @@ fn canonicalizePatternInGroup(
                 const destruct_idx = try self.env.addRecordDestruct(record_destruct, field_region);
                 try self.env.store.addScratchRecordDestruct(destruct_idx);
 
+                if (!field.rest and duplicate_binder == null) {
+                    try self.shorthand_record_field_binders.put(assign_pattern_idx, {});
+                }
+
                 // Introduce the identifier into scope (an adopted binder is
                 // already there, and a duplicate binder binds nothing)
                 if (duplicate_binder == null and adopted_binder == null) {
@@ -18834,6 +20253,9 @@ const TypeAnnoCtx = struct {
     /// top-level declarations. Only meaningful when `nominal_backing_anno`
     /// is set.
     nominal_decl_is_block_local: bool = false,
+    /// Set when `nominal_backing_anno` is a tag union whose tag list ends
+    /// with `..`, declaring the nominal type non-exhaustive.
+    nominal_backing_non_exhaustive: bool = false,
 
     const TypeAnnoCtxType = enum(u2) {
         /// Regular type declarations - no new type vars can be introduced
@@ -18888,7 +20310,14 @@ const NominalDeclScope = enum { top_level, block_local };
 /// that backing record. Used in place of `canonicalizeTypeAnno(.type_decl_anno)`
 /// for nominal/opaque declarations (aliases keep the plain entry point so they
 /// reject unnamed fields).
-fn canonicalizeNominalBackingAnno(self: *Self, anno_idx: AST.TypeAnno.Idx, decl_scope: NominalDeclScope) std.mem.Allocator.Error!TypeAnno.Idx {
+/// A nominal declaration's canonicalized backing, and whether the backing's
+/// tag list ends with `..`.
+const NominalBacking = struct {
+    anno: TypeAnno.Idx,
+    non_exhaustive: bool,
+};
+
+fn canonicalizeNominalBackingAnno(self: *Self, anno_idx: AST.TypeAnno.Idx, decl_scope: NominalDeclScope) std.mem.Allocator.Error!NominalBacking {
     // The backing record may be wrapped in parentheses (e.g. `Foo := ({ ... })`).
     // The kernel descends through parens and compares each record against the
     // backing AST index, so point the comparison at the unwrapped node it will
@@ -18902,7 +20331,8 @@ fn canonicalizeNominalBackingAnno(self: *Self, anno_idx: AST.TypeAnno.Idx, decl_
         } else break;
     }
     var ctx = TypeAnnoCtx.initNominalBacking(backing_anno, decl_scope);
-    return runTypeAnnoKernel(self, anno_idx, &ctx);
+    const anno = try runTypeAnnoKernel(self, anno_idx, &ctx);
+    return .{ .anno = anno, .non_exhaustive = ctx.nominal_backing_non_exhaustive };
 }
 
 const TypeAnnoKernelLabel = enum {
@@ -19287,6 +20717,14 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                                     } }, open_region);
                                 },
                                 .type_decl_anno => {
+                                    // The `..` ending a nominal declaration's
+                                    // own backing union declares the type
+                                    // non-exhaustive. The backing is then
+                                    // the closed union of the listed tags.
+                                    if (type_anno_ctx.nominal_backing_anno == current_idx) {
+                                        type_anno_ctx.nominal_backing_non_exhaustive = true;
+                                        break :blk null;
+                                    }
                                     last = try self.env.pushMalformed(TypeAnno.Idx, Diagnostic{
                                         .open_ext_not_allowed_in_type_decl = .{
                                             .region = open_region,
@@ -19305,7 +20743,9 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                             break :blk null;
                         },
                     };
-                    if (tag_union.ext == .named or (tag_union.ext == .open and type_anno_ctx.type == .type_decl_anno)) {
+                    if (tag_union.ext == .named or
+                        (tag_union.ext == .open and type_anno_ctx.type == .type_decl_anno and type_anno_ctx.nominal_backing_anno != current_idx))
+                    {
                         continue :typeannokernel_loop .dispatch;
                     }
                     try stacks.push(.tag_union_tags_next, frame_allocator, .{
@@ -21085,7 +22525,7 @@ fn checkUsedUnderscoreVariable(
 
 fn checkScopeForUnusedVariables(self: *Self, scope: *const Scope) std.mem.Allocator.Error!void {
     // Define the type for unused variables
-    const UnusedVar = struct { ident: base.Ident.Idx, region: Region };
+    const UnusedVar = struct { ident: base.Ident.Idx, binder: Diagnostic.UnusedBinder, region: Region };
 
     // Collect all unused variables first so we can sort them
     var unused_vars = std.ArrayList(UnusedVar).empty;
@@ -21136,6 +22576,10 @@ fn checkScopeForUnusedVariables(self: *Self, scope: *const Scope) std.mem.Alloca
         // Collect unused variable for sorting
         try unused_vars.append(self.env.gpa, .{
             .ident = ident_idx,
+            .binder = if (self.shorthand_record_field_binders.contains(pattern_idx))
+                .shorthand_record_field
+            else
+                .variable,
             .region = region,
         });
     }
@@ -21152,6 +22596,7 @@ fn checkScopeForUnusedVariables(self: *Self, scope: *const Scope) std.mem.Alloca
     for (unused_vars.items) |unused| {
         try self.env.pushDiagnostic(Diagnostic{ .unused_variable = .{
             .ident = unused.ident,
+            .binder = unused.binder,
             .region = unused.region,
         } });
     }
@@ -22064,10 +23509,13 @@ fn injectEchoPlatform(self: *Self) std.mem.Allocator.Error!void {
     try self.env.store.scratch.?.patterns.append(arg_pattern_idx);
     const args_span = try self.env.store.patternSpanFrom(patterns_start);
 
-    // Create e_hosted_lambda expression (sole hosted function)
+    // Create e_hosted_lambda expression (sole hosted function). Its linker
+    // symbol is the one the default platform's header gives `Echo.line!`,
+    // which the default platform's startup object defines.
+    const symbol_ident = try self.env.insertIdent(base.Ident.for_text(builtins.shim_symbols.roc_default_echo_line));
     const expr_idx = try self.env.addExpr(.{
         .e_hosted_lambda = .{
-            .symbol_name = echo_ident,
+            .symbol_name = symbol_ident,
             .args = args_span,
         },
     }, synthetic_region);

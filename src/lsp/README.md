@@ -34,6 +34,12 @@ Diagnostics and locations for an open document always use the URI the client ope
 exactly as the client spelled it, since a URI rebuilt from the file's path can name the same file
 differently (percent-encoding, drive-letter case, or a path through a symlink).
 
+A `main.roc` at the top of the workspace folder is the package root for the module files in the
+workspace. Without one, a module file belongs to the nearest `main.roc` in its own folder or a
+parent folder. A module file in the workspace that no `main.roc` owns belongs to a package whose
+root folder is the workspace folder, so its `../` and `/` imports can reach anything inside the
+workspace.
+
 ### Inlay hints
 
 Roc infers most types, and an annotation can still leave parts to inference with `_`, so the
