@@ -3402,7 +3402,11 @@ Builtin :: [].{
 		prepended = |rest, item|
 			Iter.{
 				len_if_known: match rest.len_if_known {
-					Ok(n) => Ok(n + 1)
+					Ok(n) => if n == 18446744073709551615 {
+						Err(Unknown)
+					} else {
+						Ok(n + 1)
+					}
 					Err(Unknown) => Err(Unknown)
 				},
 				step: {
