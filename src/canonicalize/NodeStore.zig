@@ -448,9 +448,13 @@ const copied_diagnostic_shapes = [_]DiagnosticShape{
     .{ .cir = "default_not_allowed_on_local_type_decl", .tag = .diag_default_not_allowed_on_local_type_decl, .payload = null, .names = &.{} },
     .{ .cir = "module_header_deprecated", .tag = .diag_module_header_deprecated, .payload = null, .names = &.{} },
     .{ .cir = "var_across_function_boundary", .tag = .diag_var_across_function_boundary, .payload = null, .names = &.{} },
+    .{ .cir = "var_update_call_target_immutable", .tag = .diag_var_update_call_target_immutable, .payload = "diag_single_ident", .names = &.{"ident"} },
+    .{ .cir = "var_update_call_target_field", .tag = .diag_var_update_call_target_field, .payload = null, .names = &.{} },
+    .{ .cir = "var_update_call_target_not_binding", .tag = .diag_var_update_call_target_not_binding, .payload = null, .names = &.{} },
     .{ .cir = "crash_expects_string", .tag = .diag_crash_expects_string, .payload = null, .names = &.{} },
     .{ .cir = "f64_pattern_literal", .tag = .diag_f64_pattern_literal, .payload = null, .names = &.{} },
     .{ .cir = "break_outside_loop", .tag = .diag_break_outside_loop, .payload = null, .names = &.{} },
+    .{ .cir = "effectful_expect_not_top_level", .tag = .diag_effectful_expect_not_top_level, .payload = null, .names = &.{} },
     .{ .cir = "infinite_loop_never_exits", .tag = .diag_infinite_loop_never_exits, .payload = null, .names = &.{} },
     .{ .cir = "trailing_try_suffix", .tag = .diag_trailing_try_suffix, .payload = null, .names = &.{} },
     .{ .cir = "redundant_return", .tag = .diag_redundant_return, .payload = null, .names = &.{} },
@@ -465,7 +469,7 @@ const copied_diagnostic_shapes = [_]DiagnosticShape{
     .{ .cir = "local_reference_before_definition", .tag = .diag_local_reference_before_definition, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "erroneous_value_use", .tag = .diag_erroneous_value_use, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "qualified_ident_does_not_exist", .tag = .diag_qualified_ident_does_not_exist, .payload = "diag_single_ident", .names = &.{"ident"} },
-    .{ .cir = "unused_variable", .tag = .diag_unused_variable, .payload = "diag_single_ident", .names = &.{"ident"} },
+    .{ .cir = "unused_variable", .tag = .diag_unused_variable, .payload = "diag_two_idents", .names = &.{ "ident", "binder" } },
     .{ .cir = "used_underscore_variable", .tag = .diag_used_underscore_variable, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "exposed_but_not_implemented", .tag = .diagnostic_exposed_but_not_implemented, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "mutually_recursive_local_definitions", .tag = .diag_mutually_recursive_local_definitions, .payload = "diag_two_idents", .names = &.{ "ident1", "ident2" } },
@@ -1051,6 +1055,9 @@ const DiagnosticNodeTag = enum {
     diag_pattern_not_canonicalized,
     diag_if_expr_without_else,
     diag_var_across_function_boundary,
+    diag_var_update_call_target_immutable,
+    diag_var_update_call_target_field,
+    diag_var_update_call_target_not_binding,
     diag_shadowing_warning,
     diag_binding_name_does_not_match_mutability,
     diag_var_in_binder_pattern,
@@ -1110,6 +1117,7 @@ const DiagnosticNodeTag = enum {
     diag_type_var_starting_with_dollar,
     diag_underscore_in_type_declaration,
     diag_break_outside_loop,
+    diag_effectful_expect_not_top_level,
     diag_infinite_loop_never_exits,
     diag_trailing_try_suffix,
     diag_return_outside_fn,
@@ -1622,7 +1630,7 @@ pub fn deinit(store: *NodeStore) void {
 /// when adding/removing variants from ModuleEnv unions. Update these when modifying the unions.
 ///
 /// Count of the diagnostic nodes in the ModuleEnv
-pub const MODULEENV_DIAGNOSTIC_NODE_COUNT = 97;
+pub const MODULEENV_DIAGNOSTIC_NODE_COUNT = 101;
 /// Count of the expression nodes in the ModuleEnv
 pub const MODULEENV_EXPR_NODE_COUNT = 59;
 /// Count of the statement nodes in the ModuleEnv
@@ -2095,9 +2103,10 @@ inline fn statementVariant(store: *const NodeStore, _: Node.Idx, comptime tag: S
             };
         },
         .statement_expect => {
-            const p = payload.statement_single_expr;
+            const p = payload.statement_expect;
             return .{
-                .body = @fromBackingInt(@intCast(p.expr)),
+                .body = @fromBackingInt(@intCast(p.body)),
+                .kind = @fromBackingInt(@intCast(p.kind)),
             };
         },
         .statement_import => {
@@ -3255,6 +3264,23 @@ pub fn replaceStatementWithRuntimeError(
     try store.replaceSourceNodeWithRuntimeError(@fromBackingInt(@backingInt(stmt_idx)), diagnostic_idx, evaluated);
 }
 
+/// Replaces the declaration of a capture slot the checker rejected
+/// (design.md "Expect Failure Diagrams") with the expression statement
+/// `expr_idx`. The declaration is synthesized, so no source node is kept.
+pub fn replaceExpectSlotDeclWithExprStatement(
+    store: *NodeStore,
+    stmt_idx: CIR.Statement.Idx,
+    expr_idx: CIR.Expr.Idx,
+) void {
+    const node_idx: Node.Idx = @fromBackingInt(@backingInt(stmt_idx));
+    std.debug.assert(store.nodes.get(node_idx).tag == .statement_var);
+    var node = Node.init(.statement_expr);
+    node.setPayload(.{ .statement_single_expr = .{
+        .expr = @backingInt(expr_idx),
+    } });
+    store.nodes.set(node_idx, node);
+}
+
 /// Replace a rejected literal leaf while retaining the surrounding definition
 /// pattern and its binder identities. Retire the leaf's evidence atomically.
 /// The pattern as written stays readable through `getSourcePattern`.
@@ -3864,8 +3890,9 @@ fn makeStatementNode(store: *NodeStore, statement: CIR.Statement) Allocator.Erro
         },
         .s_expect => |s| {
             node.tag = .statement_expect;
-            node.setPayload(.{ .statement_single_expr = .{
-                .expr = @backingInt(s.body),
+            node.setPayload(.{ .statement_expect = .{
+                .body = @backingInt(s.body),
+                .kind = @backingInt(s.kind),
             } });
         },
         .s_import => |s| {
@@ -5925,6 +5952,9 @@ pub fn addDiagnosticUnregistered(store: *NodeStore, reason: CIR.Diagnostic) Allo
         .default_not_allowed_on_local_type_decl,
         .record_default_reference_cycle,
         .var_across_function_boundary,
+        .var_update_call_target_immutable,
+        .var_update_call_target_field,
+        .var_update_call_target_not_binding,
         .shadowing_warning,
         .binding_name_does_not_match_mutability,
         .var_in_binder_pattern,
@@ -5975,6 +6005,7 @@ pub fn addDiagnosticUnregistered(store: *NodeStore, reason: CIR.Diagnostic) Allo
         .underscore_in_type_declaration,
         .type_var_starting_with_dollar,
         .break_outside_loop,
+        .effectful_expect_not_top_level,
         .infinite_loop_never_exits,
         .trailing_try_suffix,
         .redundant_return,
@@ -6105,6 +6136,9 @@ pub fn getDiagnostic(store: *const NodeStore, diagnostic: CIR.Diagnostic.Idx) CI
         .diag_pattern_not_canonicalized,
         .diag_if_expr_without_else,
         .diag_var_across_function_boundary,
+        .diag_var_update_call_target_immutable,
+        .diag_var_update_call_target_field,
+        .diag_var_update_call_target_not_binding,
         .diag_shadowing_warning,
         .diag_binding_name_does_not_match_mutability,
         .diag_var_in_binder_pattern,
@@ -6163,6 +6197,7 @@ pub fn getDiagnostic(store: *const NodeStore, diagnostic: CIR.Diagnostic.Idx) CI
         .diag_type_var_starting_with_dollar,
         .diag_underscore_in_type_declaration,
         .diag_break_outside_loop,
+        .diag_effectful_expect_not_top_level,
         .diag_infinite_loop_never_exits,
         .diag_trailing_try_suffix,
         .diag_return_outside_fn,

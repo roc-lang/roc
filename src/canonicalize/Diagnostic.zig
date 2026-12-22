@@ -52,6 +52,16 @@ pub const Diagnostic = union(enum) {
         mutable,
     };
 
+    /// How an unused binder was introduced, which decides how it can be
+    /// marked as intentionally unused.
+    pub const UnusedBinder = enum(u1) {
+        /// An ordinary binder, which can be renamed to `_name`.
+        variable,
+        /// A shorthand record field like `x` in `{ x, y }`. Its name is also
+        /// the field's label, so it is written as `x: _x` instead.
+        shorthand_record_field,
+    };
+
     /// A pattern position whose binders can never be `var`s.
     pub const VarBinderPosition = enum(u1) {
         match_branch,
@@ -222,6 +232,22 @@ pub const Diagnostic = union(enum) {
         region: Region,
     },
     var_across_function_boundary: struct {
+        region: Region,
+    },
+    /// The left side of a var update call (`x->f(args)`) names a binding
+    /// that is not a `var`.
+    var_update_call_target_immutable: struct {
+        ident: Ident.Idx,
+        region: Region,
+    },
+    /// The left side of a var update call is a field access
+    /// (`$r.field->f(args)`); the call updates a whole `var` binding.
+    var_update_call_target_field: struct {
+        region: Region,
+    },
+    /// The left side of a var update call is an expression other than a
+    /// name or a field access.
+    var_update_call_target_not_binding: struct {
         region: Region,
     },
     shadowing_warning: struct {
@@ -428,6 +454,7 @@ pub const Diagnostic = union(enum) {
     },
     unused_variable: struct {
         ident: Ident.Idx,
+        binder: UnusedBinder,
         region: Region,
     },
     used_underscore_variable: struct {
@@ -462,6 +489,11 @@ pub const Diagnostic = union(enum) {
         region: Region,
     },
     break_outside_loop: struct {
+        region: Region,
+    },
+    /// An `expect!` written anywhere but the top level of a module or of a
+    /// module-visible associated block.
+    effectful_expect_not_top_level: struct {
         region: Region,
     },
     infinite_loop_never_exits: struct {
@@ -573,6 +605,9 @@ pub const Diagnostic = union(enum) {
             .default_not_allowed_on_local_type_decl => |d| d.region,
             .record_default_reference_cycle => |d| d.region,
             .var_across_function_boundary => |d| d.region,
+            .var_update_call_target_immutable => |d| d.region,
+            .var_update_call_target_field => |d| d.region,
+            .var_update_call_target_not_binding => |d| d.region,
             .shadowing_warning => |d| d.region,
             .binding_name_does_not_match_mutability => |d| d.region,
             .var_in_binder_pattern => |d| d.region,
@@ -620,6 +655,7 @@ pub const Diagnostic = union(enum) {
             .type_var_starting_with_dollar => |d| d.region,
             .underscore_in_type_declaration => |d| d.region,
             .break_outside_loop => |d| d.region,
+            .effectful_expect_not_top_level => |d| d.region,
             .infinite_loop_never_exits => |d| d.region,
             .trailing_try_suffix => |d| d.region,
             .return_outside_fn => |d| d.region,

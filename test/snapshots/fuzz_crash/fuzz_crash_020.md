@@ -1866,7 +1866,8 @@ import
 	Ba
 Map(a, b) : Lis, (ab) -> List(b)
 
-MapML # Ag
+MapML( # Cb,
+) # Ag
 	: # Aon
 		List( # rg
 		),
@@ -2022,7 +2023,7 @@ expect {
 					(e-num (value "5"))))))
 	(d-let
 		(p-assign (ident "one"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-malformed)))
 	(d-let
@@ -2053,7 +2054,7 @@ expect {
 			(e-runtime-error (tag "erroneous_value_expr"))))
 	(d-let
 		(p-assign (ident "main!"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-malformed)))
 	(d-let
@@ -2069,7 +2070,7 @@ expect {
 		(e-empty_record))
 	(d-let
 		(p-assign (ident "t"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-malformed)))
 	(s-import (mod "pf.Stdout")
@@ -2133,8 +2134,33 @@ expect {
 		(e-runtime-error (tag "ident_not_in_scope")))
 	(s-expect
 		(e-block
-			(s-runtime-error (tag "erroneous_value_expr"))
-			(e-runtime-error (tag "erroneous_value_expr")))))
+			(s-var
+				(p-var-assign (ident "#expect_slot_0"))
+				(e-nominal-external
+					(builtin)
+					(e-tag (name "Err")
+						(args
+							(e-empty_record)))))
+			(e-if
+				(if-branches
+					(if-branch
+						(e-block
+							(s-runtime-error (tag "erroneous_value_expr"))
+							(e-runtime-error (tag "erroneous_value_expr")))
+						(e-nominal-external
+							(builtin)
+							(e-tag (name "True")))))
+				(if-else
+					(e-expect-err (snippet "expect {
+	foo == 1
+h == foo
+}")
+						(e-list
+							(elems
+								(e-call (constraint-fn-var 1220)
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
+									(e-lookup-local
+										(p-var-assign (ident "#expect_slot_0"))))))))))))
 ~~~
 # TYPES
 ~~~clojure

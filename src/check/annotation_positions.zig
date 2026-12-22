@@ -62,15 +62,15 @@ const Adapter = struct {
         };
     }
 
-    pub fn declaration(_: *Adapter, key: Key) Allocator.Error!?struct { body: Annotation, formal_count: usize } {
-        const header, const body = switch (key.owner.store.statementKind(key.statement)) {
+    pub fn declaration(_: *Adapter, key: Key) Allocator.Error!?struct { body: Annotation, formal_count: usize, transparent: bool } {
+        const header, const body, const transparent = switch (key.owner.store.statementKind(key.statement)) {
             .s_alias_decl => decl_blk: {
                 const decl = key.owner.store.statementView(key.statement).s_alias_decl.decode();
-                break :decl_blk .{ decl.header, decl.anno };
+                break :decl_blk .{ decl.header, decl.anno, true };
             },
             .s_nominal_decl => decl_blk: {
                 const decl = key.owner.store.statementView(key.statement).s_nominal_decl.decode();
-                break :decl_blk .{ decl.header, decl.anno };
+                break :decl_blk .{ decl.header, decl.anno, false };
             },
             .s_decl,
             .s_var,
@@ -95,7 +95,7 @@ const Adapter = struct {
         if (body == .placeholder) return null;
         const formals = key.owner.store.sliceTypeAnnos(key.owner.store.getTypeHeader(header).args);
 
-        return .{ .body = body, .formal_count = formals.len };
+        return .{ .body = body, .formal_count = formals.len, .transparent = transparent };
     }
 
     pub fn node(self: *Adapter, key: Key, initial: Annotation) Allocator.Error!Analysis.Node {
@@ -131,7 +131,7 @@ const Adapter = struct {
         }
         self.children.clearRetainingCapacity();
         switch (owner.store.typeAnnoKind(annotation)) {
-            .parens => try self.children.append(self.allocator, owner.store.typeAnnoView(annotation).parens.get(.anno)),
+            .parens => return .{ .group = owner.store.typeAnnoView(annotation).parens.get(.anno) },
             .@"fn" => {
                 const func = owner.store.typeAnnoView(annotation).@"fn".decode();
                 return .{ .function = .{ .args = owner.store.sliceTypeAnnos(func.args), .ret = func.ret } };
@@ -146,7 +146,7 @@ const Adapter = struct {
             .record => {
                 const record = owner.store.typeAnnoView(annotation).record.decode();
                 for (owner.store.sliceAnnoRecordFields(record.fields)) |field| try self.children.append(self.allocator, owner.store.getAnnoRecordField(field).ty);
-                if (record.ext) |ext| try self.children.append(self.allocator, ext);
+                return .{ .record = .{ .fields = self.children.items, .ext = record.ext } };
             },
             .apply => {
                 const apply = owner.store.typeAnnoView(annotation).apply.decode();

@@ -121,14 +121,14 @@ var $names = []
 $names = $names.append("Sam")
 ```
 
-Calling the method without reassigning, as in `$names.append("Sam")` on a line by
-itself, gives a warning, because the updated copy is thrown away and `$names` stays
-the same.
+A [var update call](#var-update-calls), `$names->append("Sam")`, is a shorter way to
+write that.
 
 An [`expect`](#expect) cannot reassign a `var` declared outside of it. (See
 [control flow and variables inside `expect`](#expect-control-flow).)
 
-Only an assignment with `=` changes a `var`. A [`match`](pattern-matching) branch
+Only an assignment with `=`, or a [var update call](#var-update-calls), changes a
+`var`. A [`match`](pattern-matching) branch
 pattern or a [`for`](loops) pattern can't bind a `var` at all, so this gives an
 error at compile time:
 
@@ -152,6 +152,121 @@ for name in names {
     $latest = name
 }
 ```
+
+### Var Update Calls (`->`) {#var-update-calls}
+
+A _var update call_ is a shorter way to call a method on a `var` and store the
+result back in it. `$names->append("Sam")` means the same thing as
+`$names = $names.append("Sam")`:
+
+```roc
+var $names = []
+$names->append("Sam")
+$names->append("Lee") # $names is now ["Sam", "Lee"]
+```
+
+Calling the method with `.` instead of `->`, as in `$names.append("Sam")` on a line
+by itself, gives a warning suggesting `$names->append("Sam")`, because the updated
+copy is thrown away and `$names` stays the same.
+
+Some methods return two things: a result, plus an updated copy of the value they
+were called on. When you use a var update call as a value, rather than as a statement
+on its own, the method has to return a pair like that. The call stores the pair's
+second element in the `var` and evaluates to the first element:
+
+```roc
+Counter := { count : U64 }.{
+    next : Counter -> (U64, Counter)
+    next = |{ count }| (count, { count: count + 1 })
+}
+
+count_three = |counter| {
+    var $counter = counter
+    first = $counter->next()  # Same as `(first, $counter) = $counter.next()`
+    second = $counter->next()
+    third = $counter->next()
+
+    [first, second, third]
+}
+```
+
+The updated copy is always the pair's second element, so any method that follows
+that convention works with `->`, and you can tell what a call stores without looking
+up the method.
+
+A var update call is a statement when it's an entire statement in a block or loop
+body, including the last line of a block. (A block that ends in one has the value
+`{}`, just like a block that ends in a reassignment.) Everywhere else—on the right
+side of `=`, as a function argument, inside parentheses, and so on—it's a value.
+Using the wrong form gives a type mismatch at compile time, which suggests the other
+form:
+
+```roc
+skip_one : Counter -> Counter
+skip_one = |counter| {
+    var $counter = counter
+    $counter->next() # Error: next returns a pair, which isn't a Counter
+
+    $counter
+}
+```
+
+#### `?` After a Var Update Call
+
+A [`?`](operators#-unwrap-if-ok-early-return-if-err) written right after a var update
+call applies to the method's result before anything is stored. If the method returns
+`Err`, the `?` returns early and the `var` keeps its value:
+
+```roc
+var $stack = stack
+$stack->checked_push(item)? # Same as `$stack = $stack.checked_push(item)?`
+top = $stack->pop()?        # Same as `(top, $stack) = $stack.pop()?`
+```
+
+The same goes for `? handler`, as in `$stack->checked_push(item) ? |_| StackFull`.
+To apply `?` to the call's value instead, wrap the call in parentheses:
+`($stack->pop())?`.
+
+Effectful methods work the same way: `$app->perform!()` calls `perform!` and stores
+its result in `$app`.
+
+#### What a Var Update Call Can't Do
+
+The left side of `->` must be a `var`. A name that isn't one, or a record field,
+gives an error at compile time:
+
+```roc
+names = []
+names->append("Sam") # Error: names is not a var
+
+var $config = { names: [] }
+$config.names->append("Sam") # Error: can't update a record field with ->
+$config = { ..$config, names: $config.names.append("Sam") } # Fine
+```
+
+The right side must be one method name followed by its arguments. A var update call
+covers exactly one method call, plus an optional `?`, so nothing else can follow it:
+
+```roc
+total = $counter->next().to_str() # Error: name the result first
+```
+
+By design, there's no way to chain var update calls. In `$x->f()->g()`, it would be
+unclear whether `g` is called on the updated `$x` or on what `f` returned, and either
+reading would surprise someone. Giving the result a name first makes it clear:
+
+```roc
+first = $counter->next()
+label = first.to_str()
+```
+
+`->` has no other meaning in an expression. To pass a value to a function, use the
+[pipe operator `|>`](operators#-pipe).
+
+A var update call is a reassignment, so every rule for reassigning a `var` applies to
+it. A nested function can't update a [variable it didn't declare](naming#var-keyword),
+and an `expect` can't update a variable declared outside of it (see [control flow
+and variables inside `expect`](#expect-control-flow)).
 
 ## `import` {#import}
 
@@ -285,6 +400,69 @@ applies even when the error is only reached indirectly, for example inside a fun
 calls, or inside a method that `==` or a [parser](parsers) calls. An `expect` that calls a function
 containing an error, but never reaches the part with the error, runs as usual. The error itself is
 reported once. See [Code With Errors](compile-time#code-with-errors).
+
+### `expect!` {#effectful-expect}
+
+A top-level `expect` can't call [effectful functions](functions#effectful-functions). An
+`expect!` can:
+
+```roc
+greet! = |name| {
+    greeting = "Hello, ${name}!"
+    echo!(greeting)
+    greeting
+}
+
+expect! greet!("Sam") == "Hello, Sam!"
+
+expect! {
+    greeting = greet!("Ada")
+    greeting.starts_with("Hello")
+}
+```
+
+Other than being allowed to run effects, an `expect!` is a test like any other top-level `expect`.
+It has to evaluate to a [`Bool`](../Bool), [`?`](operators#-unwrap-if-ok-early-return-if-err)
+makes it fail when its expression is an `Err`, and a failure shows the values involved.
+
+Only `roc test` runs an `expect!`. `roc check`, `roc build`, and `roc run` check that it compiles,
+and then leave it out of the program. Nothing in it ever runs at compile time.
+
+Each `expect!` runs in a separate [process](https://en.wikipedia.org/wiki/Process_(computing)) of
+its own. That means one test can't see what another one did to memory the host manages, and a
+test that crashes takes down only itself. It doesn't isolate anything outside the process: if two
+tests write to the same file, they're both writing to the same file, and `roc test` runs several
+tests at once (as many as its `--jobs` flag allows).
+
+Whatever a passing `expect!` writes to stdout or stderr is discarded. When one fails, what it
+wrote is shown right above its failure report, along with any [`dbg`](#dbg) output.
+
+Since effects take time and tests of pure functions usually don't, `roc test` has a `--pure` flag
+for choosing which tests to run:
+
+- `--pure=included` runs both `expect` and `expect!`. This is the default.
+- `--pure=only` runs only `expect`.
+- `--pure=excluded` runs only `expect!`.
+
+An `expect!` is only allowed at the top level. This gives an error at compile time:
+
+```roc
+main! = |_args| {
+    expect! 1 == 1 # ERROR! An expect! can only be written at the top level of a module.
+    echo!("Hello, World!")
+    Ok({})
+}
+```
+
+That's because the only thing that runs an `expect!` is `roc test`, and a function body runs
+wherever the function gets called. A plain `expect` is the one that goes inside function bodies.
+
+Running effects in a test needs the platform's cooperation, because the platform's host is what
+implements those effects. A platform opts in by providing an
+[isolated host](modules#isolated-hosts). If your app's platform hasn't done that, writing an
+`expect!` gives a compile-time error from every command (rather than a test that silently never
+runs). A module that's tested without any platform, like a [type module](modules#type-modules) in a
+package, runs its `expect!`s using the same built-in host that provides `echo!`.
 
 ### Inline `expect`
 

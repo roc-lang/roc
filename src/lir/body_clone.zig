@@ -155,19 +155,49 @@ pub const ForwardedAlias = struct {
 /// without rescanning the procedure for every cloned branch.
 pub const JoinParamIndex = struct {
     params: collections.DenseMap(LIR.JoinPointId, LIR.LocalSpan),
+    /// Every local some recorded join takes as a parameter, with the number
+    /// of recorded joins that take it.
+    param_locals: collections.DenseMap(LocalId, u32),
     next_join_point: u32 = 0,
 
     pub fn init(allocator: Allocator) JoinParamIndex {
-        return .{ .params = collections.DenseMap(LIR.JoinPointId, LIR.LocalSpan).init(allocator) };
+        return .{
+            .params = collections.DenseMap(LIR.JoinPointId, LIR.LocalSpan).init(allocator),
+            .param_locals = collections.DenseMap(LocalId, u32).init(allocator),
+        };
     }
 
     pub fn deinit(self: *JoinParamIndex) void {
+        self.param_locals.deinit();
         self.params.deinit();
     }
 
-    pub fn record(self: *JoinParamIndex, join: @FieldType(LIR.CFStmt, "join")) Allocator.Error!void {
-        try self.params.put(join.id, join.params);
+    pub fn record(self: *JoinParamIndex, store: *const LirStore, join: @FieldType(LIR.CFStmt, "join")) Allocator.Error!void {
+        // Join identities are unique within a procedure, so an index shared
+        // by several procedures replaces one procedure's join with another's.
+        const params = store.getLocalSpan(join.params);
+        for (0..params.len) |index| {
+            const entry = try self.param_locals.getOrPut(GuardedList.at(params, index));
+            entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.* + 1 else 1;
+        }
+        const entry = try self.params.getOrPut(join.id);
+        const replaced: ?LIR.LocalSpan = if (entry.found_existing) entry.value_ptr.* else null;
+        entry.value_ptr.* = join.params;
+        if (replaced) |span| {
+            const old = store.getLocalSpan(span);
+            for (0..old.len) |index| {
+                const local = GuardedList.at(old, index);
+                const count = self.param_locals.getPtr(local).?;
+                count.* -= 1;
+                if (count.* == 0) _ = self.param_locals.remove(local);
+            }
+        }
         self.next_join_point = @max(self.next_join_point, joinPointAfter(@backingInt(join.id)));
+    }
+
+    /// Whether some recorded join takes `local` as a parameter.
+    pub fn isParam(self: *const JoinParamIndex, local: LocalId) bool {
+        return self.param_locals.contains(local);
     }
 
     /// Reserve an identity in the same domain used by subtree clones.
@@ -182,7 +212,7 @@ pub const JoinParamIndex = struct {
         defer walk.deinit();
         while (try walk.next()) |stmt_id| {
             const stmt = store.getCFStmt(stmt_id);
-            if (stmt == .join) try self.record(stmt.join);
+            if (stmt == .join) try self.record(store, stmt.join);
         }
     }
 
@@ -272,20 +302,34 @@ pub fn appendSuccessorsInOrder(
     allocator: Allocator,
     comptime order: EdgeOrder,
 ) Allocator.Error!void {
-    const Appender = struct {
-        work: *std.ArrayList(CFStmtId),
-        allocator: Allocator,
-        failure: ?Allocator.Error = null,
+    var appender: SuccessorAppender = .{ .work = work, .allocator = allocator };
+    forEachSuccessor(store, store.getCFStmtImmediate(stmt_id), order, &appender, SuccessorAppender.push);
+    if (appender.failure) |err| return err;
+}
 
-        fn push(self: *@This(), successor: CFStmtId) void {
-            if (self.failure != null) return;
-            self.work.append(self.allocator, successor) catch |err| {
-                self.failure = err;
-            };
-        }
-    };
-    var appender: Appender = .{ .work = work, .allocator = allocator };
-    forEachSuccessor(store, store.getCFStmtImmediate(stmt_id), order, &appender, Appender.push);
+const SuccessorAppender = struct {
+    work: *std.ArrayList(CFStmtId),
+    allocator: Allocator,
+    failure: ?Allocator.Error = null,
+
+    fn push(self: *SuccessorAppender, successor: CFStmtId) void {
+        if (self.failure != null) return;
+        self.work.append(self.allocator, successor) catch |err| {
+            self.failure = err;
+        };
+    }
+};
+
+/// `appendSuccessors` for a statement's contents, which need not be stored
+/// under any id.
+pub fn appendStmtSuccessors(
+    store: *const LirStore,
+    work: *std.ArrayList(CFStmtId),
+    stmt: LIR.CFStmt,
+    allocator: Allocator,
+) Allocator.Error!void {
+    var appender: SuccessorAppender = .{ .work = work, .allocator = allocator };
+    forEachSuccessor(store, &stmt, .{}, &appender, SuccessorAppender.push);
     if (appender.failure) |err| return err;
 }
 
@@ -487,6 +531,30 @@ pub fn countReachableReadsWithScratch(store: *LirStore, body: CFStmtId, scratch:
 /// Definitions are deliberately excluded, matching `countReachableReads`.
 pub fn countStmtReads(store: *const LirStore, counts: []u32, stmt: LIR.CFStmt) void {
     forEachStmtRead(store, stmt, counts, noteRead);
+}
+
+/// Add one statement's operand reads to sparse counts, as
+/// `countReachableReads` does for each statement it reaches.
+pub fn addStmtReads(store: *const LirStore, counts: *ReadCounts, stmt: LIR.CFStmt) Allocator.Error!void {
+    forEachStmtRead(store, stmt, counts, noteReachableRead);
+    if (counts.failure) |err| return err;
+}
+
+/// Remove one statement's operand reads from sparse counts that hold them.
+pub fn removeStmtReads(store: *const LirStore, counts: *ReadCounts, stmt: LIR.CFStmt) void {
+    forEachStmtRead(store, stmt, counts, forgetRead);
+}
+
+fn forgetRead(counts: *ReadCounts, local: LocalId) void {
+    const count = counts.counts.getPtr(local).?;
+    count.* -= 1;
+}
+
+/// Add one statement's writes to sparse counts, as `countReachableDefs` does
+/// for each statement it reaches.
+pub fn addStmtDefs(store: *const LirStore, counts: *ReadCounts, stmt: LIR.CFStmt) Allocator.Error!void {
+    forEachStmtDef(store, stmt, counts, noteReachableRead);
+    if (counts.failure) |err| return err;
 }
 
 /// Call `note(ctx, local)` for every operand this statement reads, in the
@@ -905,6 +973,9 @@ pub const ReachableStmts = struct {
     work: std.ArrayList(CFStmtId),
     visited: collections.DenseMap(CFStmtId, void),
     lease: ?*WalkPool.Lease = null,
+    /// The work stack's length before `next` pushed the successors of the
+    /// statement it returned last.
+    last_successors_start: usize = 0,
 
     /// Start a walk rooted at `body`.
     pub fn init(store: *const LirStore, body: CFStmtId) Allocator.Error!ReachableStmts {
@@ -955,10 +1026,21 @@ pub const ReachableStmts = struct {
         while (self.work.pop()) |stmt_id| {
             const entry = try self.visited.getOrPut(stmt_id);
             if (entry.found_existing) continue;
+            self.last_successors_start = self.work.items.len;
             try appendSuccessors(self.store, &self.work, stmt_id, self.allocator);
             return stmt_id;
         }
         return null;
+    }
+
+    /// Return `stmt`, the statement `next` returned last, to the walk after
+    /// its contents were replaced: the successors pushed for its old contents
+    /// are dropped, and `next` returns it again, followed by its new
+    /// successors.
+    pub fn revisitLast(self: *ReachableStmts, stmt: CFStmtId) Allocator.Error!void {
+        self.work.shrinkRetainingCapacity(self.last_successors_start);
+        _ = self.visited.remove(stmt);
+        try self.work.append(self.allocator, stmt);
     }
 };
 
@@ -2773,7 +2855,7 @@ pub fn BodyCloner(comptime Rewriter: type) type {
                     else => {
                         frame.built.join.remainder = returned.?;
                         const cloned = try self.store.addCFStmt(frame.built, frame.origin);
-                        if (self.join_params) |params| try params.record(self.store.getCFStmtImmediate(cloned).join);
+                        if (self.join_params) |params| try params.record(self.store, self.store.getCFStmtImmediate(cloned).join);
                         return .{ .finished = cloned };
                     },
                 },
