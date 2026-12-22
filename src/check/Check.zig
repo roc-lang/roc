@@ -10051,8 +10051,8 @@ fn checkForInfiniteType(
     const err_var = self.occurs_scratch.err_var.?;
     const data: problem.VarWithSnapshot = .{
         .var_ = var_,
-        .region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(idx)),
-        .snapshot = try self.snapshotVarForError(err_var),
+        .region = self.bindingRootRegion(Idx, idx),
+        .snapshot = try self.snapshotSettledVarForError(err_var),
         .def_name = self.bindingRootName(Idx, idx),
     };
     _ = try self.problems.appendProblem(switch (occurs_result) {
@@ -11165,7 +11165,7 @@ fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_ro
         const data: problem.VarWithSnapshot = .{
             .var_ = source_var,
             .region = self.getRegionAt(source_var),
-            .snapshot = try self.snapshotVarForError(err_var),
+            .snapshot = try self.snapshotSettledVarForError(err_var),
             .def_name = null,
         };
         _ = try self.problems.appendProblem(switch (occurs_result) {
@@ -12123,6 +12123,17 @@ fn expressionErrorAlreadyEncloses(self: *const Self, region: Region, reported: [
         if (outer.start.offset <= region.start.offset and region.end.offset <= outer.end.offset) return true;
     }
     return false;
+}
+
+/// The region a report about a binding root's type points at: the binding's
+/// pattern for a top-level def, as for a local binding, so the report names
+/// the binding without quoting its whole definition.
+fn bindingRootRegion(self: *const Self, comptime Idx: anytype, idx: Idx) Region {
+    if (comptime Idx == CIR.Def.Idx) {
+        const def = self.cir.store.getDef(idx);
+        return self.cir.store.getPatternRegion(def.pattern);
+    }
+    return self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(idx));
 }
 
 /// The display name for a binding root being occurs-checked, when it has one.
@@ -13965,6 +13976,7 @@ fn groundTypeHash(self: *Self, var_: Var) std.mem.Allocator.Error!?u64 {
         }
         visit.value_ptr.* = @intCast(seen.count() - 1);
         std.hash.autoHash(&hasher, @as(u16, @bitCast(resolved.desc.flags.copied())));
+        std.hash.autoHash(&hasher, self.types.isUnlistedTagsTail(resolved.var_));
         std.hash.autoHash(&hasher, std.meta.activeTag(resolved.desc.content));
         switch (resolved.desc.content) {
             .flex, .rigid, .field_presence, .err => return null,
@@ -14044,6 +14056,7 @@ fn groundTypesIdentical(self: *Self, left: Var, right: Var) std.mem.Allocator.Er
         const r = self.types.resolveVar(pair.right);
         if ((try seen.getOrPut(self.gpa, .{ .left = l.var_, .right = r.var_ })).found_existing) continue;
         if (l.desc.flags.copied() != r.desc.flags.copied()) return false;
+        if (self.types.isUnlistedTagsTail(l.var_) != self.types.isUnlistedTagsTail(r.var_)) return false;
         switch (l.desc.content) {
             .flex, .rigid, .field_presence, .err => return false,
             .alias => |la| {
@@ -28441,7 +28454,9 @@ fn tagRowCanLift(self: *const Self, row: Var) bool {
                     if (resolved.desc.flags.annotation_tag_union) return false;
                     current = tag_union.ext;
                 },
-                .empty_tag_union => return resolved.desc.flags.uncommitted_tag_tail or resolved.desc.flags.nominal_backing_structure,
+                // A row ending in an unlisted-tags tail lifts into that
+                // tail's declaration, which the lift itself checks.
+                .empty_tag_union => return resolved.desc.flags.uncommitted_tag_tail or resolved.desc.flags.nominal_backing_structure or self.types.isUnlistedTagsTail(resolved.var_),
                 .record, .empty_record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => return false,
             },
             .flex => return !resolved.desc.flags.bounded_row_ext,
@@ -53084,6 +53099,16 @@ fn snapshotPreDefaultType(self: *Self, var_: Var, stating_record: ?usize) Alloca
     return try self.snapshots.snapshotVarForErrorWithFlexViews(self.types, &self.type_writer, var_, &views);
 }
 
+/// Snapshot `var_` for a report made once the module's types are settled,
+/// after every default has been committed. No diagnostic names a default
+/// (design.md "Diagnostics About Defaulted Types"), so each class a
+/// defaulting decision chose shows as the program wrote it, as in
+/// `snapshotPreDefaultType`.
+fn snapshotSettledVarForError(self: *Self, var_: Var) Allocator.Error!snapshot_mod.SnapshotContentIdx {
+    try self.linkAllDeferredUses();
+    return self.snapshotPreDefaultType(var_, null);
+}
+
 const PreDefaultGroup = struct {
     name: ?Ident.Idx,
     constraints: std.ArrayListUnmanaged(StaticDispatchConstraint),
@@ -57591,7 +57616,9 @@ fn freezeTypeGraphRoots(self: *Self, roots: []const Var, functions: FreezeFuncti
         // keeps exactly the flags an instantiated copy keeps; it is frozen
         // below.
         const flags = self.types.resolveVar(original).desc.flags.copied();
-        try self.types.dangerousSetVarDesc(self.scratch_freeze_map.get(original).?, .{ .content = content, .rank = .outermost, .flags = flags });
+        const copy = self.scratch_freeze_map.get(original).?;
+        try self.types.dangerousSetVarDesc(copy, .{ .content = content, .rank = .outermost, .flags = flags });
+        if (self.types.isUnlistedTagsTail(original)) try self.types.markUnlistedTagsTail(copy);
     }
     for (self.scratch_freeze_order.items) |original| {
         try self.types.freezeClass(self.scratch_freeze_map.get(original).?);

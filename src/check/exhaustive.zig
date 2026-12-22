@@ -1250,8 +1250,10 @@ fn buildUnionFromTagUnion(
                         current_ext = ext_tu.ext;
                     },
                     .empty_tag_union => {
-                        // Closed union - stop here
-                        is_open = false;
+                        // Closed union - stop here, unless it ends in the
+                        // tags a non-exhaustive declaration does not list
+                        // yet, which, like a rigid, no match closes.
+                        is_open = type_store.isUnlistedTagsTail(ext_resolved.var_);
                         break;
                     },
                     .record,
@@ -1616,7 +1618,8 @@ const InhabitedGraph = struct {
                 break;
             }
             var next: ?RowKey = null;
-            const content = (try resolveType(self.store, key.root)).desc.content;
+            const resolved_row = try resolveType(self.store, key.root);
+            const content = resolved_row.desc.content;
             if (conjunction) {
                 const row = recordRowStep(self.store, content);
                 item.fields = row.fields;
@@ -1627,6 +1630,10 @@ const InhabitedGraph = struct {
                     .structure => |flat| if (flat == .tag_union) {
                         item.tags = flat.tag_union.tags;
                         next = .{ .root = flat.tag_union.ext, .role = .union_row };
+                    } else if (flat == .empty_tag_union and self.store.isUnlistedTagsTail(resolved_row.var_)) {
+                        // The tags a non-exhaustive declaration may gain may
+                        // have values.
+                        item.open = true;
                     },
                     .flex => |flex| item.open = self.flexInhabited(flex),
                     // A rigid stands for whatever type the enclosing
@@ -1707,7 +1714,8 @@ const InhabitedGraph = struct {
     fn expand(self: *InhabitedGraph, root: Var, index: usize) Allocator.Error!void {
         if (comptime builtin.is_test) self.stats.expanded += 1;
         if (self.known_empty.contains(root)) return self.markFalse(index);
-        const content = (try resolveType(self.store, root)).desc.content;
+        const resolved_root = try resolveType(self.store, root);
+        const content = resolved_root.desc.content;
         switch (content) {
             .flex => |flex| if (!self.flexInhabited(flex)) {
                 try self.markFalse(index);
@@ -1716,7 +1724,9 @@ const InhabitedGraph = struct {
             .field_presence, .err => {},
             .alias => |alias| try self.typeEdge(index, self.store.getAliasBackingVar(alias)),
             .structure => |flat| switch (flat) {
-                .empty_tag_union => try self.markFalse(index),
+                // The tags a non-exhaustive declaration does not list yet may
+                // have values.
+                .empty_tag_union => if (!self.store.isUnlistedTagsTail(resolved_root.var_)) try self.markFalse(index),
                 .empty_record, .fn_pure, .fn_effectful, .fn_unbound => {},
                 .tuple => |tuple| for (self.store.sliceVars(tuple.elems)) |elem| {
                     try self.typeEdge(index, elem);
