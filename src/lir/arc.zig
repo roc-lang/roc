@@ -20790,6 +20790,116 @@ test "RC a record moved into a call on one branch gives up its unread field on e
     try testing.expectEqual(@as(usize, 2), f.countAllRc());
 }
 
+/// One supply read ARC emitted: `target = ref.field source[field] supply`.
+const SupplyRead = struct { source: LIR.LocalId, target: LIR.LocalId, field: u32 };
+
+/// The supply reads ARC emitted, in statement order.
+fn supplyReads(f: *const ArcTest, out: *std.ArrayList(SupplyRead)) Allocator.Error!void {
+    for (0..f.store.cfStmtCount()) |stmt_index| {
+        const stmt = f.store.getCFStmt(@fromBackingInt(@intCast(@as(u32, @intCast(stmt_index)))));
+        if (stmt != .assign_ref or f.store.stmtRowOrDefault(stmt.assign_ref.extra).take_kind != .supply) continue;
+        try out.append(testing.allocator, .{ .source = stmt.assign_ref.op.source, .target = stmt.assign_ref.target, .field = stmt.assign_ref.op.index });
+    }
+}
+
+test "RC a record stored whole in a fresh record raises only the field it keeps" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    // `holder = { pair }` while the pair's second list is read afterwards:
+    // the holder takes the pair's unit without a retain, and the pair raises
+    // its second list alone for itself, so the holder owns the only unit of
+    // the first.
+    const holder_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.pair_list },
+    });
+    const a = try f.local(f.list_i64);
+    const b = try f.local(f.list_i64);
+    const pair = try f.local(f.pair_list);
+    const holder = try f.local(holder_layout);
+    const kept = try f.local(f.list_i64);
+    const elem = try f.local(.i64);
+    const appended = try f.local(f.list_i64);
+    const ret = try f.ret(appended);
+    const append = try f.assignLowLevel(appended, &.{ kept, elem }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), ret);
+    const elem_assign = try f.assignI64(elem, 5, append);
+    const read_kept = try f.assignRefField(kept, pair, 1, elem_assign);
+    const store_pair = try f.assignStruct(holder, &.{pair}, read_kept);
+    const pair_assign = try f.assignStruct(pair, &.{ a, b }, store_pair);
+    const b_assign = try f.assignList(b, &.{}, pair_assign);
+    const body = try f.assignList(a, &.{}, b_assign);
+    _ = try f.addProc(&.{}, body, f.list_i64);
+    try f.run();
+
+    try f.expectRc(pair, 0, 0, 0);
+    try f.expectRc(kept, 0, 0, 0);
+    var supplies = std.ArrayList(SupplyRead).empty;
+    defer supplies.deinit(testing.allocator);
+    try supplyReads(&f, &supplies);
+    try testing.expectEqual(@as(usize, 1), supplies.items.len);
+    try testing.expectEqual(pair, supplies.items[0].source);
+    try testing.expectEqual(@as(u32, 1), supplies.items[0].field);
+    try f.expectRc(supplies.items[0].target, 1, 0, 0);
+}
+
+test "RC a record moved into a call raises the one nested field it keeps through its inner record" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    // `outer = { inner: { a, b }, c }` moves into `sink`, and only `b` is
+    // read afterwards, through a view of the inner record. The outer record
+    // raises `b` alone: it reads the inner record with a supply stamp and
+    // raises that record's second field, so the callee holds the only units
+    // of `a` and `c`.
+    const outer_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.pair_str },
+        .{ .index = 1, .layout = .str },
+    });
+    const a = try f.local(.str);
+    const b = try f.local(.str);
+    const c = try f.local(.str);
+    const inner = try f.local(f.pair_str);
+    const outer = try f.local(outer_layout);
+    const sunk = try f.local(.i64);
+    const view = try f.local(f.pair_str);
+    const taken_b = try f.local(.str);
+    const result = try f.local(.i64);
+
+    const ret = try f.ret(result);
+    const consume_b = try f.assignCall(result, &.{taken_b}, ret);
+    const read_b = try f.assignRefField(taken_b, view, 1, consume_b);
+    const read_view = try f.assignRefField(view, outer, 0, read_b);
+    const sink = try f.assignCall(sunk, &.{outer}, read_view);
+    const make_outer = try f.assignStruct(outer, &.{ inner, c }, sink);
+    const make_inner = try f.assignStruct(inner, &.{ a, b }, make_outer);
+    const make_c = try f.assignFreshStr(c, make_inner);
+    const make_b = try f.assignFreshStr(b, make_c);
+    const body = try f.assignFreshStr(a, make_b);
+    _ = try f.addProc(&.{}, body, .i64);
+    try f.run();
+
+    try f.expectRc(outer, 0, 0, 0);
+    try testing.expectEqual(@as(usize, 0), f.countRc(taken_b, .incref));
+    var supplies = std.ArrayList(SupplyRead).empty;
+    defer supplies.deinit(testing.allocator);
+    try supplyReads(&f, &supplies);
+    try testing.expectEqual(@as(usize, 2), supplies.items.len);
+    var inner_read: ?LIR.LocalId = null;
+    for (supplies.items) |supply| {
+        if (supply.source == outer) {
+            try testing.expectEqual(@as(u32, 0), supply.field);
+            inner_read = supply.target;
+        }
+    }
+    for (supplies.items) |supply| {
+        if (supply.source == outer) continue;
+        try testing.expectEqual(inner_read.?, supply.source);
+        try testing.expectEqual(@as(u32, 1), supply.field);
+        try f.expectRc(supply.target, 1, 0, 0);
+    }
+    try f.expectRc(inner_read.?, 0, 0, 0);
+}
+
 /// A caller that lends a pair's first list through `peek`, uses the pair as
 /// `take_first` says, and reads the lent list afterwards. Returns the fixture
 /// with the pair and the local bound to the pair's field read after the
