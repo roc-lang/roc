@@ -53,8 +53,16 @@
 //! of forwarding a uniqueness observation made before that split.
 //!
 //! Element overwrites on a carried list thread an owned flag beside the
-//! limit: one once the list uniquely owns a non-slice allocation, measured on
-//! entry and re-established by every recognized operation. A set guarded by
+//! limit. A flag of one states that the list is the only reference to the
+//! items in its window: nothing else holds its allocation, if it has one.
+//! Such a list may still be a seamless slice, or hold no allocation at all,
+//! because a checked operation that needs no new allocation works on a
+//! unique list in place and hands it back (`RocList.makeUnique` keeps a
+//! unique slice): a set, a reserve of nothing, a copy of a range onto
+//! itself, an append of no items. A flag of zero states nothing. The flag is
+//! measured on entry by `list_owned_unique`, which is stricter (one only for
+//! a unique non-slice allocation), and re-established by every recognized
+//! operation. A set guarded by
 //! that flag still costs a branch per element and keeps a checked call in the
 //! loop body, which is enough to stop the backend from vectorizing the loop.
 //! Once the flag reaches one it never drops back, so a loop whose flags are
@@ -84,25 +92,40 @@
 //! same flag through other operations, and the chain follows them. The
 //! ownership transfer `list_map_prepare_reuse` returns the list it consumed,
 //! so the limit and the flag pass through it. `list_move_out_unsafe` is a
-//! read. `list_map_write_unsafe` stores into the allocation it was given;
-//! its contract is a uniquely owned non-slice list, so having run it leaves
-//! the flag at one and the limit unchanged. A transfer whose result has a
-//! use the pass does not model stays an unmodeled use of its input, so the
-//! chain ends there rather than flowing into operations it cannot follow.
+//! read. `list_map_write_unsafe` stores into a slot of the window it was
+//! given, which only the sole reference to those items may do, so having run
+//! it leaves the flag at one and the limit unchanged. A transfer whose result
+//! has a use the pass does not model stays an unmodeled use of its input, so
+//! the chain ends there rather than flowing into operations it cannot follow.
 //!
 //! Such an update asks `list_owned_unique` before choosing between the
 //! in-place arm and the copying one. That query is a read of a carried
-//! value, and it asks exactly what the value's flag records, so it is a
+//! value, and it asks about what the value's flag records, so it is a
 //! site like a set: its chain threads the flag, and in the unique-only copy
 //! a query whose flag is known one becomes the constant, with the switch on
 //! its result reduced to the arm the constant selects. The cold body keeps
 //! the query as written. The argument is the one for sets. The flag is
 //! consulted only for the value it was computed for: a query on a value
 //! that a consuming use can split from another live use is left alone, as
-//! is one whose flag was measured inside the copy. A flag of one states
-//! that the value held the only reference to a non-slice allocation when
-//! the flag was established, and an unsplit value has had no second
-//! reference made since, so the query would answer one.
+//! is one whose flag was measured inside the copy. An unsplit value has had
+//! no second reference made since its flag was established, so a flag of
+//! one still states that the value is the only reference to its items.
+//!
+//! The query itself asks more: it answers zero for a unique seamless slice
+//! and for a list that holds no allocation, where the flag is one. The
+//! difference cannot matter, because the flag is read only where the window
+//! is all that is needed: by the unchecked store of a set
+//! (`list_set_in_place_unsafe`, whose ownership assumption is `window`), and
+//! by a query that `owned_query_gate.zig` admits. That check computes a
+//! per-procedure union-find gate (`ProcGate`) together with a bottom-up
+//! call-graph SCC parameter summary (`CalleeSummary`) over direct
+//! `assign_call` edges, following every local that may hold the queried
+//! value (aliases, join parameters, operation results, pointer stores/loads,
+//! dynamic value ops, containers, and callee parameters) and refusing the
+//! query when any of them reaches an operation assuming a whole allocation
+//! (`LowLevel.listOwnershipAssumption`). A refused query is not a site and
+//! is never answered from the flag; the runtime check decides it. ARC
+//! applies the same gate before it stamps a query check-free.
 
 const std = @import("std");
 const builtins = @import("builtins");
@@ -112,6 +135,7 @@ const core = @import("lir_core");
 const layout_mod = @import("layout");
 const body_clone = @import("body_clone.zig");
 const UseOrder = @import("use_order.zig").UseOrder;
+const owned_query_gate = @import("owned_query_gate.zig");
 
 const LIR = core.LIR;
 const LirStore = core.LirStore;
@@ -127,9 +151,11 @@ pub const ResourceError = Allocator.Error;
 pub fn run(store: *LirStore, layouts: *const layout_mod.Store) ResourceError!void {
     var analysis = body_clone.AnalysisScratch.init(store.allocator);
     defer analysis.deinit();
+    var callee_summary = try owned_query_gate.CalleeSummary.init(store, store.allocator);
+    defer callee_summary.deinit(store.allocator);
     var pass = Pass.init(store.allocator);
     defer pass.deinit();
-    pass.attach(store, layouts, &analysis);
+    pass.attach(store, layouts, &analysis, &callee_summary);
     const proc_count = store.procSpecCount();
     var proc_index: usize = 0;
     while (proc_index < proc_count) : (proc_index += 1) {
@@ -137,35 +163,7 @@ pub fn run(store: *LirStore, layouts: *const layout_mod.Store) ResourceError!voi
     }
 }
 
-/// Frozen helper summaries shared by procedure workers. No worker classifies
-/// another procedure after rewrites have begun.
-pub const PreparedCallees = struct {
-    kinds: collections.DenseMap(LIR.LirProcSpecId, ?ProcKind),
-
-    pub fn deinit(self: *PreparedCallees) void {
-        self.kinds.deinit();
-    }
-};
-
-/// Classify the phase input before any procedure is rewritten.
-pub fn prepareCallees(store: *LirStore, allocator: Allocator) ResourceError!PreparedCallees {
-    var classifier = Pass.CalleeClassifier{
-        .store = store,
-        .allocator = allocator,
-        .append_kind = collections.DenseMap(LIR.LirProcSpecId, ?ProcKind).init(allocator),
-        .env = collections.DenseMap(LocalId, Pass.CalleeClassifier.Abstract).init(allocator),
-        .provenance = collections.DenseMap(LocalId, usize).init(allocator),
-    };
-    defer classifier.env.deinit();
-    defer classifier.provenance.deinit();
-    errdefer classifier.append_kind.deinit();
-    for (0..store.procSpecCount()) |i| {
-        _ = try classifier.classifyProc(@fromBackingInt(@intCast(i)));
-    }
-    return .{ .kinds = classifier.append_kind };
-}
-
-/// Rewrite one procedure using immutable, phase-wide helper summaries.
+/// Rewrite one procedure.
 pub fn runProc(store: *LirStore, layouts: *const layout_mod.Store, proc_id: LIR.LirProcSpecId, scratch_allocator: Allocator) ResourceError!void {
     var analysis = body_clone.AnalysisScratch.init(scratch_allocator);
     defer analysis.deinit();
@@ -174,9 +172,11 @@ pub fn runProc(store: *LirStore, layouts: *const layout_mod.Store, proc_id: LIR.
 
 /// Rewrite with independent pooled counts for the procedure and its loop body.
 pub fn runProcWithScratch(store: *LirStore, layouts: *const layout_mod.Store, proc_id: LIR.LirProcSpecId, scratch_allocator: Allocator, analysis: *body_clone.AnalysisScratch) ResourceError!void {
+    var callee_summary = try owned_query_gate.CalleeSummary.init(store, scratch_allocator);
+    defer callee_summary.deinit(scratch_allocator);
     var lane = LaneScratch.init(scratch_allocator);
     defer lane.deinit();
-    try runProcInLane(store, layouts, proc_id, &lane, analysis);
+    try runProcInLane(store, layouts, proc_id, &lane, analysis, &callee_summary);
 }
 
 /// Promotion storage one executor lane retains across procedures; only
@@ -194,9 +194,16 @@ pub const LaneScratch = struct {
 };
 
 /// `runProcWithScratch` with lane-retained promotion storage.
-pub fn runProcInLane(store: *LirStore, layouts: *const layout_mod.Store, proc_id: LIR.LirProcSpecId, lane: *LaneScratch, analysis: *body_clone.AnalysisScratch) ResourceError!void {
+pub fn runProcInLane(
+    store: *LirStore,
+    layouts: *const layout_mod.Store,
+    proc_id: LIR.LirProcSpecId,
+    lane: *LaneScratch,
+    analysis: *body_clone.AnalysisScratch,
+    callee_summary: ?*const owned_query_gate.CalleeSummary,
+) ResourceError!void {
     const pass = &lane.pass;
-    pass.attach(store, layouts, analysis);
+    pass.attach(store, layouts, analysis, callee_summary);
     defer pass.release();
     try pass.transformProc(proc_id);
 }
@@ -319,9 +326,9 @@ const EdgeKind = enum {
     /// through.
     transfer,
     /// `target = list_map_write_unsafe(source, index, elem)`: a store into a
-    /// slot of the list's own allocation. Its contract is a uniquely owned
-    /// non-slice list, so the owned flag comes out one; the capacity is
-    /// unchanged, so the limit passes through.
+    /// slot of the list's window, which only the sole reference to its items
+    /// may make, so the owned flag comes out one; the capacity is unchanged,
+    /// so the limit passes through.
     write_in_place,
     /// `set param := source` with initialize-join-param mode.
     param_write,
@@ -336,10 +343,23 @@ const OwnedQuery = struct {
     /// False when the queried value can be split from another live use, so
     /// a flag computed for it may no longer describe it at the query.
     preserves_metadata: bool = true,
+    /// False when some local that may hold the queried value is the list an
+    /// operation assuming a whole allocation works on, so an answer of one
+    /// from the flag could select code that a unique seamless slice or a
+    /// list with no allocation breaks (`owned_query_gate.zig`).
+    needs_only_window: bool = true,
+
+    /// Whether a flag of one may answer this query.
+    fn answerable(self: OwnedQuery) bool {
+        return self.preserves_metadata and self.needs_only_window;
+    }
 };
 
-/// A query on a carried list whose answer the owned flag `flag` implies:
-/// wherever the flag is one, the query answers one.
+/// A query on a carried list that the owned flag `flag` answers: wherever
+/// the flag is one, the unique-only copy takes the query's answer as one.
+/// The query itself would answer zero there for a unique seamless slice or
+/// a list with no allocation, which `OwnedQuery.needs_only_window` makes
+/// indistinguishable to every operation the answer can reach.
 const AnsweredQuery = struct {
     flag: LocalId,
     target: LocalId,
@@ -478,6 +498,8 @@ const Pass = struct {
     scan_active_bodies: collections.DenseMap(LIR.JoinPointId, ?usize),
 
     analysis: *body_clone.AnalysisScratch,
+    callee_summary: ?*const owned_query_gate.CalleeSummary = null,
+    proc_gate: ?owned_query_gate.ProcGate = null,
 
     const BodyScope = struct { id: LIR.JoinPointId, stack_depth: usize };
 
@@ -526,10 +548,11 @@ const Pass = struct {
         };
     }
 
-    fn attach(self: *Pass, store: *LirStore, layouts: *const layout_mod.Store, analysis: *body_clone.AnalysisScratch) void {
+    fn attach(self: *Pass, store: *LirStore, layouts: *const layout_mod.Store, analysis: *body_clone.AnalysisScratch, callee_summary: ?*const owned_query_gate.CalleeSummary) void {
         self.store = store;
         self.layouts = layouts;
         self.analysis = analysis;
+        self.callee_summary = callee_summary;
         self.classifier.store = store;
     }
 
@@ -547,6 +570,7 @@ const Pass = struct {
         self.store = undefined;
         self.layouts = undefined;
         self.analysis = undefined;
+        self.callee_summary = null;
         self.classifier.store = undefined;
     }
 
@@ -581,6 +605,10 @@ const Pass = struct {
 
     fn resetProcState(self: *Pass) void {
         const allocator = self.allocator;
+        if (self.proc_gate) |*gate| {
+            gate.deinit(allocator);
+            self.proc_gate = null;
+        }
         var defs = self.owned_defs.valueIterator();
         while (defs.next()) |list| list.deinit(allocator);
         self.owned_defs.clearRetainingCapacity();
@@ -1201,6 +1229,15 @@ const Pass = struct {
             }
         }
         dropUnmodeledTransfers(scan);
+        if (scan.queries.items.len > 0) {
+            if (self.proc_gate == null) {
+                self.proc_gate = try owned_query_gate.ProcGate.init(allocator, allocator, self.store, body, self.callee_summary);
+            }
+            const gate = &self.proc_gate.?;
+            for (scan.queries.items) |*query| {
+                query.needs_only_window = gate.needsOnlyWindow(query.source);
+            }
+        }
     }
 
     /// An ownership transfer joins the chain graph only when every use of
@@ -1436,6 +1473,10 @@ const Pass = struct {
                     if (attempted.contains(param)) continue;
                     try attempted.put(param, {});
                     if (try self.promoteParam(scan, edge_index, proc_args, proc_id, &metadata_classified, info.stmt, param, &max_join_id, new_locals)) {
+                        if (self.proc_gate) |*gate| {
+                            gate.deinit(allocator);
+                            self.proc_gate = null;
+                        }
                         promoting = true;
                         break :outer;
                     }
@@ -1522,7 +1563,7 @@ const Pass = struct {
         // A query on a carried value is a site too: the owned flag threaded
         // for it answers the query wherever the flag is known to be one.
         for (scan.queries.items) |query| {
-            if (!carriers.contains(query.source) or !query.preserves_metadata) continue;
+            if (!carriers.contains(query.source) or !query.answerable()) continue;
             rewrite_site_count += 1;
             threads_owned = true;
         }
@@ -1652,7 +1693,7 @@ const Pass = struct {
         // A query on a carried value is a site too: the owned flag threaded
         // for it answers the query wherever the flag is known to be one.
         for (scan.queries.items) |query| {
-            if (!carriers.contains(query.source) or !query.preserves_metadata) continue;
+            if (!carriers.contains(query.source) or !query.answerable()) continue;
             rewrite_site_count += 1;
             threads_owned = true;
         }
@@ -1843,8 +1884,8 @@ const Pass = struct {
 
         // One slack parameter per chain join; chains containing element
         // overwrites or ownership queries also carry an owned flag (one
-        // when the list uniquely owns a non-slice allocation, so a set may
-        // run in place and a query answers one).
+        // when the list is the only reference to its items, so a set may
+        // run in place and the unique-only copy answers a query one).
         var slack_params = collections.DenseMap(LocalId, LocalId).init(allocator);
         defer slack_params.deinit();
         var owned_params = collections.DenseMap(LocalId, LocalId).init(allocator);
@@ -2135,7 +2176,7 @@ const Pass = struct {
                         var next = assign.next;
                         if (try self.ownedOutFor(edge.target, threads_owned, &shared_owned, new_locals)) |flag| {
                             // The store ran, so its contract held: the list
-                            // uniquely owns a non-slice allocation.
+                            // is the only reference to its items.
                             try self.noteOwnedDef(flag, .one);
                             next = try self.store.addCFStmt(.{ .assign_literal = .{
                                 .target = flag,
@@ -2162,8 +2203,10 @@ const Pass = struct {
                         const slack_out = shared_slack.get(edge.target) orelse try self.freshLocal(.u64, new_locals);
                         var next = assign.next;
                         if (try self.ownedOutFor(edge.target, threads_owned, &shared_owned, new_locals)) |flag| {
-                            // Every kept list operation returns a uniquely
-                            // owned non-slice result.
+                            // Every kept list operation returns the only
+                            // reference to its items: a fresh copy, or its
+                            // unique input as it was, which may be a
+                            // seamless slice or hold no allocation.
                             try self.noteOwnedDef(flag, .one);
                             next = try self.store.addCFStmt(.{ .assign_literal = .{
                                 .target = flag,
@@ -2199,14 +2242,18 @@ const Pass = struct {
             }
         }
 
-        // A query on a carried value asks what that value's flag records.
-        // The flag was computed for exactly this value, and no other live
-        // use can have split the value since, so a flag of one means the
-        // query answers one. Loop versioning uses that where it knows the
-        // flag.
+        // A query on a carried value asks about what that value's flag
+        // records. The flag was computed for exactly this value, and no
+        // other live use can have split the value since, so a flag of one
+        // means the value is the only reference to its items, and loop
+        // versioning answers the query one where it knows the flag. A query
+        // whose answer could reach code that assumes a whole allocation is
+        // not answerable, so the answer never stands in for the runtime
+        // check where a unique seamless slice or a list with no allocation
+        // would tell them apart.
         if (threads_owned) {
             for (scan.queries.items) |query| {
-                if (!query.preserves_metadata) continue;
+                if (!query.answerable()) continue;
                 const flag = owned_of.get(query.source) orelse continue;
                 try self.answered_queries.put(query.stmt, .{
                     .flag = flag,
@@ -2372,6 +2419,9 @@ const Pass = struct {
             .next = slack_copy,
         } }, origin);
 
+        // A flag of one proves only that the list is the only reference to
+        // the items in its window, and that is all the unchecked store needs.
+        comptime std.debug.assert(LowLevelOp.list_set_in_place_unsafe.listOwnershipAssumption() == .window);
         const hot_jump = try self.store.addCFStmt(.{ .jump = .{ .target = join_id } }, origin);
         const hot_set = try self.store.addCFStmt(.{ .assign_low_level = .{
             .target = call.target,
@@ -2531,9 +2581,11 @@ const Pass = struct {
     /// checked append takes its own in-place path; the cold path keeps the
     /// checked call (which uniquifies and grows) and measures the slack
     /// fresh. The limit names the capacity rather than the spare, so it
-    /// passes through the hot path unchanged, and a word under the limit
-    /// means the list was uniquely owned and not a slice when measured, so
-    /// the owned flag is one on both sides.
+    /// passes through the hot path unchanged. A word under the limit means
+    /// the list was uniquely owned and not a slice when measured, and the
+    /// checked call returns the only reference to its items: a grown copy,
+    /// or, for a count of zero, its unique input as it was, which may be a
+    /// seamless slice. The owned flag is one on both sides.
     fn rewriteLeBytesAppendSite(
         self: *Pass,
         edge: Edge,
@@ -2856,7 +2908,10 @@ const Pass = struct {
         // The call statement becomes the whole construct in place.
         var body = call.next;
         if (owned_out) |flag| {
-            // Both sides guarantee a uniquely owned non-slice list.
+            // Both sides leave the only reference to the list's items. The
+            // hot side ran on a measured non-slice allocation; the checked
+            // call copies, or for a count of zero hands its unique input
+            // back as it was, which may be a seamless slice.
             try self.noteOwnedDef(flag, .one);
             body = try self.store.addCFStmt(.{ .assign_literal = .{
                 .target = flag,
@@ -2909,9 +2964,10 @@ const Pass = struct {
     /// first so an outer loop's copy carries the already-versioned inner one.
     fn versionLoops(self: *Pass, proc_body: CFStmtId, max_join_id: *u32, new_locals: *std.ArrayList(LocalId)) ResourceError!void {
         const allocator = self.allocator;
-        const Candidate = struct { stmt: CFStmtId, size: u32 };
-        var candidates = std.ArrayList(Candidate).empty;
+        var candidates = std.ArrayList(CFStmtId).empty;
         defer candidates.deinit(allocator);
+        var candidate_set = collections.DenseMap(CFStmtId, void).init(allocator);
+        defer candidate_set.deinit();
         var it = self.loop_versions.iterator();
         while (it.next()) |entry| {
             const version = entry.value_ptr;
@@ -2922,11 +2978,8 @@ const Pass = struct {
             // need that environment duplicated, which is not modeled here.
             if (self.store.getLocalSpan(self.store.stmtRowOrDefault(join.extra).retained).len != 0) continue;
             if (self.store.getLocalSpan(self.store.stmtRowOrDefault(join.extra).maybe_uninitialized_params).len != 0) continue;
-            var stmts = try body_clone.ReachableStmts.initWithScratch(self.store, join.body, self.analysis);
-            defer stmts.deinit();
-            var size: u32 = 0;
-            while (try stmts.next()) |_| size += 1;
-            try candidates.append(allocator, .{ .stmt = entry.key_ptr.*, .size = size });
+            try candidates.append(allocator, entry.key_ptr.*);
+            try candidate_set.put(entry.key_ptr.*, {});
         }
         // Only leaf loops are versioned: promoted loops that contain neither
         // another promoted loop nor a procedure call. Versioning exists to
@@ -2936,16 +2989,14 @@ const Pass = struct {
         // cloning its body doubles the emitted code for every level of
         // nesting while removing one predictable branch per site next to a
         // call. Such a loop keeps its flag-dispatched sets.
-        var leaves = std.ArrayList(Candidate).empty;
+        var leaves = std.ArrayList(CFStmtId).empty;
         defer leaves.deinit(allocator);
         for (candidates.items) |candidate| {
             var leaf = true;
-            var stmts = try body_clone.ReachableStmts.initWithScratch(self.store, self.store.getCFStmtImmediate(candidate.stmt).join.body, self.analysis);
+            var stmts = try body_clone.ReachableStmts.initWithScratch(self.store, self.store.getCFStmtImmediate(candidate).join.body, self.analysis);
             defer stmts.deinit();
             while (try stmts.next()) |stmt_id| {
-                for (candidates.items) |other| {
-                    if (other.stmt != candidate.stmt and other.stmt == stmt_id) leaf = false;
-                }
+                if (stmt_id != candidate and candidate_set.contains(stmt_id)) leaf = false;
                 switch (self.store.getCFStmtImmediate(stmt_id).*) {
                     .assign_call, .assign_call_erased => leaf = false,
                     .init_uninitialized,
@@ -2984,7 +3035,7 @@ const Pass = struct {
             if (leaf) try leaves.append(allocator, candidate);
         }
         for (leaves.items) |candidate| {
-            try self.versionLoop(proc_body, candidate.stmt, max_join_id, new_locals);
+            try self.versionLoop(proc_body, candidate, max_join_id, new_locals);
         }
     }
 
@@ -4074,7 +4125,7 @@ fn expectLoopScan(f: *PromoteTest, body: CFStmtId, statements: usize, jumps: usi
     defer analysis.deinit();
     var pass = Pass.init(testing.allocator);
     defer pass.deinit();
-    pass.attach(&f.store, &f.layouts, &analysis);
+    pass.attach(&f.store, &f.layouts, &analysis, null);
     var scan = Pass.Scan{
         .total_uses = collections.DenseMap(LocalId, u32).init(testing.allocator),
         .tracked_uses = collections.DenseMap(LocalId, u32).init(testing.allocator),
@@ -4243,7 +4294,26 @@ const PromoteTest = struct {
     }
 };
 
-test "promote prepared summaries are frozen across long forward helper chains and cycles" {
+/// Every procedure's helper classification, as the pass's on-demand
+/// classifier computes it.
+fn classifyEveryProc(store: *LirStore, allocator: Allocator) ResourceError!collections.DenseMap(LIR.LirProcSpecId, ?ProcKind) {
+    var classifier = Pass.CalleeClassifier{
+        .store = store,
+        .allocator = allocator,
+        .append_kind = collections.DenseMap(LIR.LirProcSpecId, ?ProcKind).init(allocator),
+        .env = collections.DenseMap(LocalId, Pass.CalleeClassifier.Abstract).init(allocator),
+        .provenance = collections.DenseMap(LocalId, usize).init(allocator),
+    };
+    defer classifier.env.deinit();
+    defer classifier.provenance.deinit();
+    errdefer classifier.append_kind.deinit();
+    for (0..store.procSpecCount()) |i| {
+        _ = try classifier.classifyProc(@fromBackingInt(@intCast(i)));
+    }
+    return classifier.append_kind;
+}
+
+test "promote summaries classify long forward helper chains and reject cycles" {
     var f = try PromoteTest.init(testing.allocator);
     defer f.deinit();
     const store = &f.store;
@@ -4281,20 +4351,16 @@ test "promote prepared summaries are frozen across long forward helper chains an
         store.getProcSpecPtr(proc).args = args;
         store.getProcSpecPtr(proc).body = .some(call);
     }
-    var prepared = try prepareCallees(store, testing.allocator);
+    var prepared = try classifyEveryProc(store, testing.allocator);
     defer prepared.deinit();
-    for (wrappers) |proc| try testing.expectEqual(ProcKind.checked_append, prepared.kinds.get(proc).?.?);
+    for (wrappers) |proc| try testing.expectEqual(ProcKind.checked_append, prepared.get(proc).?.?);
 
-    // Phase input changes cannot change an already-prepared summary. A fresh
-    // preparation, however, must reject this recursive cycle exactly.
+    // Closing the chain into a cycle must reject every wrapper exactly.
     const last_body = store.getProcSpecImmediate(wrappers[wrappers.len - 1]).body.get().?;
     store.getCFStmtPtr(last_body).assign_call.proc = wrappers[0];
-    var recursive = try prepareCallees(store, testing.allocator);
+    var recursive = try classifyEveryProc(store, testing.allocator);
     defer recursive.deinit();
-    for (wrappers) |proc| {
-        try testing.expectEqual(ProcKind.checked_append, prepared.kinds.get(proc).?.?);
-        try testing.expectEqual(@as(?ProcKind, null), recursive.kinds.get(proc).?);
-    }
+    for (wrappers) |proc| try testing.expectEqual(@as(?ProcKind, null), recursive.get(proc).?);
 }
 
 test "promote summaries reject ignored recursive calls in either procedure order" {
@@ -4323,10 +4389,10 @@ test "promote summaries reject ignored recursive calls in either procedure order
         } }, .test_fixture);
         f.store.getProcSpecPtr(b).args = args;
         f.store.getProcSpecPtr(b).body = .some(recursive);
-        var prepared = try prepareCallees(&f.store, testing.allocator);
+        var prepared = try classifyEveryProc(&f.store, testing.allocator);
         defer prepared.deinit();
-        try testing.expectEqual(@as(?ProcKind, null), prepared.kinds.get(a).?);
-        try testing.expectEqual(@as(?ProcKind, null), prepared.kinds.get(b).?);
+        try testing.expectEqual(@as(?ProcKind, null), prepared.get(a).?);
+        try testing.expectEqual(@as(?ProcKind, null), prepared.get(b).?);
     }
 }
 
@@ -4366,9 +4432,9 @@ test "promote summaries reject discarded operations before checked append" {
             } }, .test_fixture);
         };
         f.store.getProcSpecPtr(helper).body = .some(prefix);
-        var prepared = try prepareCallees(&f.store, testing.allocator);
+        var prepared = try classifyEveryProc(&f.store, testing.allocator);
         defer prepared.deinit();
-        try testing.expectEqual(@as(?ProcKind, null), prepared.kinds.get(helper).?);
+        try testing.expectEqual(@as(?ProcKind, null), prepared.get(helper).?);
     }
 }
 
@@ -4381,9 +4447,9 @@ test "promote summaries do not treat an exact reserve as an append's growth step
     try testing.expectEqual(LowLevelOp.list_reserve_for_append, reserve.assign_low_level.op);
     reserve.assign_low_level.op = .list_reserve;
     reserve.assign_low_level.rc_effect = try f.store.addRcEffect(LowLevelOp.list_reserve.rcEffect());
-    var prepared = try prepareCallees(&f.store, testing.allocator);
+    var prepared = try classifyEveryProc(&f.store, testing.allocator);
     defer prepared.deinit();
-    try testing.expectEqual(@as(?ProcKind, null), prepared.kinds.get(helper).?);
+    try testing.expectEqual(@as(?ProcKind, null), prepared.get(helper).?);
 }
 
 test "promote summaries preserve direct reserve and unsafe append wrappers" {
@@ -4415,11 +4481,11 @@ test "promote summaries preserve direct reserve and unsafe append wrappers" {
             .body = .some(wrapper_body),
             .ret_layout = f.list,
         }, .none);
-        var prepared = try prepareCallees(&f.store, testing.allocator);
+        var prepared = try classifyEveryProc(&f.store, testing.allocator);
         defer prepared.deinit();
         const expected: ProcKind = if (op == .list_reserve_for_append) .reserve else .append_unsafe;
-        try testing.expectEqual(expected, prepared.kinds.get(helper).?.?);
-        try testing.expectEqual(expected, prepared.kinds.get(wrapper).?.?);
+        try testing.expectEqual(expected, prepared.get(helper).?.?);
+        try testing.expectEqual(expected, prepared.get(wrapper).?.?);
     }
 }
 
@@ -4460,11 +4526,11 @@ test "promote summary provenance distinguishes aliased reserve siblings" {
             .next = ret,
         } }, .test_fixture);
         f.store.getCFStmtPtr(reserve.next).assign_low_level.next = return_alias;
-        var prepared = try prepareCallees(&f.store, testing.allocator);
+        var prepared = try classifyEveryProc(&f.store, testing.allocator);
         defer prepared.deinit();
         try testing.expectEqual(
             @as(?ProcKind, if (discard_sibling) null else .checked_append),
-            prepared.kinds.get(helper).?,
+            prepared.get(helper).?,
         );
     }
 }
@@ -4479,7 +4545,7 @@ fn testMetadataTransfer(f: *PromoteTest, proc: LIR.LirProcSpecId, site_entry: CF
     defer analysis.deinit();
     var pass = Pass.init(allocator);
     defer pass.deinit();
-    pass.attach(&f.store, &f.layouts, &analysis);
+    pass.attach(&f.store, &f.layouts, &analysis, null);
     var scan = Pass.Scan{
         .total_uses = collections.DenseMap(LocalId, u32).init(allocator),
         .tracked_uses = collections.DenseMap(LocalId, u32).init(allocator),
@@ -6426,7 +6492,12 @@ const UpdateSite = struct {
     head: CFStmtId,
     query: CFStmtId,
 
-    fn build(f: *PromoteTest, list: LocalId, merged: LocalId, merge: LIR.JoinPointId, escape: bool) Allocator.Error!UpdateSite {
+    const CutKind = enum { none, set_len, sublist };
+
+    /// `escape` stores the prepared list in a struct before the query.
+    /// `cut` cuts the in-place arm's result with `list_set_len_unsafe` or
+    /// `list_sublist` before it merges.
+    fn build(f: *PromoteTest, list: LocalId, merged: LocalId, merge: LIR.JoinPointId, escape: bool, cut: CutKind) Allocator.Error!UpdateSite {
         const store = &f.store;
         const p = try store.addLocal(.{ .layout_idx = f.list });
         const v = try store.addLocal(.{ .layout_idx = f.list });
@@ -6437,8 +6508,14 @@ const UpdateSite = struct {
         const s = try store.addLocal(.{ .layout_idx = f.list });
 
         const write_jump = try store.addCFStmt(.{ .jump = .{ .target = merge } }, .test_fixture);
-        const write_merge = try store.addCFStmt(.{ .set_local = .{ .target = merged, .value = w, .mode = .initialize_join_param, .next = write_jump } }, .test_fixture);
-        const write = try store.addLowLevelStmt(w, .list_map_write_unsafe, &.{ p, index, item }, write_merge, .test_fixture);
+        const in_place_result = if (cut != .none) try store.addLocal(.{ .layout_idx = f.list }) else w;
+        const write_merge = try store.addCFStmt(.{ .set_local = .{ .target = merged, .value = in_place_result, .mode = .initialize_join_param, .next = write_jump } }, .test_fixture);
+        const after_write = switch (cut) {
+            .none => write_merge,
+            .set_len => try store.addLowLevelStmt(in_place_result, .list_set_len_unsafe, &.{ w, index }, write_merge, .test_fixture),
+            .sublist => try store.addLowLevelStmt(in_place_result, .list_sublist, &.{ w, index, index }, write_merge, .test_fixture),
+        };
+        const write = try store.addLowLevelStmt(w, .list_map_write_unsafe, &.{ p, index, item }, after_write, .test_fixture);
         const move_out = try store.addLowLevelStmt(item, .list_move_out_unsafe, &.{ p, index }, write, .test_fixture);
 
         const set_jump = try store.addCFStmt(.{ .jump = .{ .target = merge } }, .test_fixture);
@@ -6482,7 +6559,7 @@ const UpdateLoop = struct {
     body: CFStmtId,
     site: UpdateSite,
 
-    fn build(f: *PromoteTest, escape: bool) Allocator.Error!UpdateLoop {
+    fn build(f: *PromoteTest, escape: bool, cut: UpdateSite.CutKind) Allocator.Error!UpdateLoop {
         const store = &f.store;
         const out = try store.addLocal(.{ .layout_idx = f.list });
         const init_list = try store.addLocal(.{ .layout_idx = f.list });
@@ -6493,7 +6570,7 @@ const UpdateLoop = struct {
 
         const back_jump = try store.addCFStmt(.{ .jump = .{ .target = loop_id } }, .test_fixture);
         const back_set = try store.addCFStmt(.{ .set_local = .{ .target = out, .value = m, .mode = .initialize_join_param, .next = back_jump } }, .test_fixture);
-        const site = try UpdateSite.build(f, a, m, merge_id, escape);
+        const site = try UpdateSite.build(f, a, m, merge_id, escape, cut);
         const alias_a = try store.addCFStmt(.{ .assign_ref = .{ .target = a, .op = .local(out), .next = site.head } }, .test_fixture);
         const merge = try store.addCFStmt(.{ .join = .{
             .id = merge_id,
@@ -6525,7 +6602,7 @@ test "promote answers an ownership query on a carried list in the unique-only co
     var f = try PromoteTest.init(testing.allocator);
     defer f.deinit();
     const store = &f.store;
-    const built = try UpdateLoop.build(&f, false);
+    const built = try UpdateLoop.build(&f, false, .none);
 
     try run(store, &f.layouts);
 
@@ -6564,6 +6641,156 @@ test "promote answers an ownership query on a carried list in the unique-only co
     try testing.expectEqual(@as(u32, 0), try countLowLevel(store, built.body, .list_slack_unique));
 }
 
+test "promote leaves an ownership query alone when the answer could reach a length cut" {
+    var f = try PromoteTest.init(testing.allocator);
+    defer f.deinit();
+    const store = &f.store;
+
+    // The in-place arm cuts its result with `list_set_len_unsafe`, which a
+    // seamless slice does not support. A flag of one holds for a unique
+    // seamless slice, so it must not stand in for the query anywhere: every
+    // version of the body that holds the in-place arm still asks first.
+    const built = try UpdateLoop.build(&f, false, .set_len);
+
+    try run(store, &f.layouts);
+
+    const writes = try countLowLevel(store, built.loop, .list_map_write_unsafe);
+    try testing.expect(writes >= 1);
+    try testing.expectEqual(writes, try countDispatchedQueries(store, built.loop));
+}
+
+test "promote leaves an ownership query alone when a callee runs list_set_len_unsafe on the list" {
+    var f = try PromoteTest.init(testing.allocator);
+    defer f.deinit();
+    const store = &f.store;
+
+    const c_param = try store.addLocal(.{ .layout_idx = f.list });
+    const c_len = try store.addLocal(.{ .layout_idx = .u64 });
+    const c_cut = try store.addLocal(.{ .layout_idx = f.list });
+    const c_ret = try store.addCFStmt(.{ .ret = .{ .value = c_cut } }, .test_fixture);
+    const c_set_len = try store.addLowLevelStmt(c_cut, .list_set_len_unsafe, &.{ c_param, c_len }, c_ret, .test_fixture);
+    const c_lit = try store.addCFStmt(.{ .assign_literal = .{
+        .target = c_len,
+        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } },
+        .next = c_set_len,
+    } }, .test_fixture);
+    const callee = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(70),
+        .args = try store.addLocalSpan(&.{c_param}),
+        .body = .some(c_lit),
+        .ret_layout = f.list,
+    }, .none);
+
+    const out = try store.addLocal(.{ .layout_idx = f.list });
+    const init_list = try store.addLocal(.{ .layout_idx = f.list });
+    const p = try store.addLocal(.{ .layout_idx = f.list });
+    const q = try store.addLocal(.{ .layout_idx = .u8 });
+    const idx = try store.addLocal(.{ .layout_idx = .u64 });
+    const item = try store.addLocal(.{ .layout_idx = .u8 });
+    const w = try store.addLocal(.{ .layout_idx = f.list });
+    const s = try store.addLocal(.{ .layout_idx = f.list });
+    const m = try store.addLocal(.{ .layout_idx = f.list });
+    const loop_id = f.freshJoinPointId();
+    const merge_id = f.freshJoinPointId();
+
+    const back_jump = try store.addCFStmt(.{ .jump = .{ .target = loop_id } }, .test_fixture);
+    const back_set = try store.addCFStmt(.{ .set_local = .{ .target = out, .value = m, .mode = .initialize_join_param, .next = back_jump } }, .test_fixture);
+    const in_place_jump = try store.addCFStmt(.{ .jump = .{ .target = merge_id } }, .test_fixture);
+    const in_place_set = try store.addCFStmt(.{ .set_local = .{ .target = m, .value = w, .mode = .initialize_join_param, .next = in_place_jump } }, .test_fixture);
+    const write = try store.addLowLevelStmt(w, .list_map_write_unsafe, &.{ p, idx, item }, in_place_set, .test_fixture);
+    const move_out = try store.addLowLevelStmt(item, .list_move_out_unsafe, &.{ p, idx }, write, .test_fixture);
+    const set_jump = try store.addCFStmt(.{ .jump = .{ .target = merge_id } }, .test_fixture);
+    const set_merge = try store.addCFStmt(.{ .set_local = .{ .target = m, .value = s, .mode = .initialize_join_param, .next = set_jump } }, .test_fixture);
+    const set_site = try addSetSite(&f, s, p, set_merge);
+    const dispatch = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = q,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = move_out }}),
+        .default_branch = set_site,
+        .continuation = null,
+    } }, .test_fixture);
+    const query = try store.addLowLevelStmt(q, .list_owned_unique, &.{p}, dispatch, .test_fixture);
+    const prepare = try store.addLowLevelStmt(p, .list_map_prepare_reuse, &.{out}, query, .test_fixture);
+    const idx_lit = try store.addCFStmt(.{ .assign_literal = .{
+        .target = idx,
+        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } },
+        .next = prepare,
+    } }, .test_fixture);
+    const merge = try store.addCFStmt(.{ .join = .{
+        .id = merge_id,
+        .params = try store.addLocalSpan(&.{m}),
+        .body = back_set,
+        .remainder = idx_lit,
+    } }, .test_fixture);
+
+    // Remainder cuts `init_list` via `callee` before entering the loop, so
+    // `init_list` -> `out` -> `p` reaches `whole_allocation` across the call.
+    const cut_res = try store.addLocal(.{ .layout_idx = f.list });
+    const entry_jump = try store.addCFStmt(.{ .jump = .{ .target = loop_id } }, .test_fixture);
+    const entry_set = try store.addCFStmt(.{ .set_local = .{ .target = out, .value = cut_res, .mode = .initialize_join_param, .next = entry_jump } }, .test_fixture);
+    const entry_call = try store.addCFStmt(.{ .assign_call = .{
+        .target = cut_res,
+        .proc = callee,
+        .args = try store.addLocalSpan(&.{init_list}),
+        .next = entry_set,
+    } }, .test_fixture);
+    const loop = try store.addCFStmt(.{ .join = .{
+        .id = loop_id,
+        .params = try store.addLocalSpan(&.{out}),
+        .body = merge,
+        .remainder = entry_call,
+    } }, .test_fixture);
+    _ = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(71),
+        .args = try store.addLocalSpan(&.{init_list}),
+        .body = .some(loop),
+        .ret_layout = f.list,
+    }, .none);
+
+    try run(store, &f.layouts);
+
+    const writes = try countLowLevel(store, loop, .list_map_write_unsafe);
+    try testing.expect(writes >= 1);
+    try testing.expectEqual(writes, try countDispatchedQueries(store, loop));
+}
+
+test "promote answers an ownership query when the in-place arm cuts with list_sublist" {
+    var f = try PromoteTest.init(testing.allocator);
+    defer f.deinit();
+    const store = &f.store;
+
+    // Like List.keep_if: the in-place arm uses .window moves and slices its
+    // tail with `list_sublist`, which assumes only `.none`. The query in the
+    // unique-only copy is answered by the carried flag.
+    const built = try UpdateLoop.build(&f, false, .sublist);
+
+    try run(store, &f.layouts);
+
+    const head = store.getCFStmtImmediate(built.loop).join;
+    const dispatch = store.getCFStmtImmediate(head.body).switch_stmt;
+    const copy = store.getCFStmtImmediate(GuardedList.at(store.getCFSwitchBranches(dispatch.branches), 0).body).join;
+    try testing.expectEqual(@as(u32, 0), try countDispatchedQueries(store, copy.body));
+    try testing.expectEqual(@as(u32, 1), try countLowLevel(store, copy.body, .list_map_write_unsafe));
+    try testing.expectEqual(@as(u32, 1), try countLowLevel(store, copy.body, .list_sublist));
+}
+
+/// The `list_owned_unique` statements under `root` whose next statement
+/// switches on their answer: the queries an update asks, as opposed to the
+/// flag measurements promotion adds.
+fn countDispatchedQueries(store: *LirStore, root: CFStmtId) Allocator.Error!u32 {
+    var stmts = try body_clone.ReachableStmts.init(store, root);
+    defer stmts.deinit();
+    var count: u32 = 0;
+    while (try stmts.next()) |id| {
+        const stmt = store.getCFStmtImmediate(id);
+        if (stmt.* != .assign_low_level or stmt.assign_low_level.op != .list_owned_unique) continue;
+        const next = store.getCFStmtImmediate(stmt.assign_low_level.next);
+        if (next.* == .switch_stmt and next.switch_stmt.cond == stmt.assign_low_level.target) count += 1;
+    }
+    return count;
+}
+
 test "promote ends the chain at a transfer whose result escapes" {
     var f = try PromoteTest.init(testing.allocator);
     defer f.deinit();
@@ -6572,7 +6799,7 @@ test "promote ends the chain at a transfer whose result escapes" {
     // The prepared list is also stored in a struct before the query, so the
     // struct may hold it when the query runs. The transfer is then an
     // unmodeled use of the loop's list and nothing past it is promoted.
-    const built = try UpdateLoop.build(&f, true);
+    const built = try UpdateLoop.build(&f, true, .none);
 
     try run(store, &f.layouts);
 
@@ -6611,7 +6838,7 @@ test "promote keeps an ownership query on a list measured inside the copy" {
 
     const back_jump = try store.addCFStmt(.{ .jump = .{ .target = loop_id } }, .test_fixture);
     const back_set = try store.addCFStmt(.{ .set_local = .{ .target = out, .value = m, .mode = .initialize_join_param, .next = back_jump } }, .test_fixture);
-    const site = try UpdateSite.build(&f, n, m, merge_id, false);
+    const site = try UpdateSite.build(&f, n, m, merge_id, false, .none);
     const merge = try store.addCFStmt(.{ .join = .{
         .id = merge_id,
         .params = try store.addLocalSpan(&.{m}),
@@ -6692,7 +6919,7 @@ test "promote merges metadata into a join parameter that one edge assigns direct
 
     const back_jump = try store.addCFStmt(.{ .jump = .{ .target = loop_id } }, .test_fixture);
     const back_set = try store.addCFStmt(.{ .set_local = .{ .target = out, .value = m, .mode = .initialize_join_param, .next = back_jump } }, .test_fixture);
-    const site = try UpdateSite.build(&f, a, m, merge_id, false);
+    const site = try UpdateSite.build(&f, a, m, merge_id, false, .none);
     const alias_a = try store.addCFStmt(.{ .assign_ref = .{ .target = a, .op = .local(out), .next = site.head } }, .test_fixture);
     const skip_jump = try store.addCFStmt(.{ .jump = .{ .target = merge_id } }, .test_fixture);
     const skip = try store.addCFStmt(.{ .assign_ref = .{ .target = m, .op = .local(out), .next = skip_jump } }, .test_fixture);

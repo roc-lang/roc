@@ -11,5 +11,6 @@ test {
     std.testing.refAllDecls(@import("build_path_check.zig"));
     std.testing.refAllDecls(@import("nix_path.zig"));
     std.testing.refAllDecls(@import("compiler_identity.zig"));
+    std.testing.refAllDecls(@import("link_artifact.zig"));
     std.testing.refAllDecls(@import("unreachable_rationale.zig"));
 }

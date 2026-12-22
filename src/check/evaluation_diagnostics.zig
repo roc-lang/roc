@@ -21,6 +21,8 @@ pub const Exhaustiveness = struct {
     type_display: serde.Span,
     missing_patterns: serde.Span,
     unlisted_missing: problem.UnlistedMissingPatterns,
+    /// Empty when no missing pattern needs a non-exhaustive type's unlisted tags.
+    unlisted_tags_type: serde.Span,
     empirical: bool,
     reported: bool,
 };
@@ -44,12 +46,12 @@ pub const Templates = struct {
         }
         for (result.exhaustiveness.items(), store.pending_static_exhaustiveness.items) |*out, input| {
             std.debug.assert(input.problem == .non_exhaustive_match or input.problem == .non_exhaustive_destructure);
-            const fields: struct { type_display: problem.ExtraStringIdx, missing: problem.MissingPatternsRange, unlisted: problem.UnlistedMissingPatterns, empirical: bool } = if (input.problem == .non_exhaustive_match) blk: {
+            const fields: struct { type_display: problem.ExtraStringIdx, missing: problem.MissingPatternsRange, unlisted: problem.UnlistedMissingPatterns, unlisted_tags_type: problem.ExtraStringIdx, empirical: bool } = if (input.problem == .non_exhaustive_match) blk: {
                 const value = input.problem.non_exhaustive_match;
-                break :blk .{ .type_display = value.condition_type, .missing = value.missing_patterns, .unlisted = value.unlisted_missing, .empirical = value.empirical };
+                break :blk .{ .type_display = value.condition_type, .missing = value.missing_patterns, .unlisted = value.unlisted_missing, .unlisted_tags_type = value.unlisted_tags_type, .empirical = value.empirical };
             } else blk: {
                 const value = input.problem.non_exhaustive_destructure;
-                break :blk .{ .type_display = value.value_type, .missing = value.missing_patterns, .unlisted = value.unlisted_missing, .empirical = value.empirical };
+                break :blk .{ .type_display = value.value_type, .missing = value.missing_patterns, .unlisted = value.unlisted_missing, .unlisted_tags_type = value.unlisted_tags_type, .empirical = value.empirical };
             };
             out.* = .{
                 .kind = input.kind,
@@ -60,6 +62,7 @@ pub const Templates = struct {
                 .type_display = .{ .start = @intCast(fields.type_display.start), .len = @intCast(fields.type_display.count) },
                 .missing_patterns = .{ .start = @intCast(fields.missing.start), .len = @intCast(fields.missing.count) },
                 .unlisted_missing = fields.unlisted,
+                .unlisted_tags_type = .{ .start = @intCast(fields.unlisted_tags_type.start), .len = @intCast(fields.unlisted_tags_type.count) },
                 .empirical = fields.empirical,
                 .reported = input.reported,
             };
@@ -110,6 +113,7 @@ pub const Templates = struct {
                         .condition_type = .{ .start = input.type_display.start, .count = input.type_display.len },
                         .missing_patterns = .{ .start = input.missing_patterns.start, .count = input.missing_patterns.len },
                         .unlisted_missing = input.unlisted_missing,
+                        .unlisted_tags_type = .{ .start = input.unlisted_tags_type.start, .count = input.unlisted_tags_type.len },
                         .empirical = input.empirical,
                     } },
                     .destructure_pattern => |pattern| .{ .non_exhaustive_destructure = .{
@@ -117,6 +121,7 @@ pub const Templates = struct {
                         .value_type = .{ .start = input.type_display.start, .count = input.type_display.len },
                         .missing_patterns = .{ .start = input.missing_patterns.start, .count = input.missing_patterns.len },
                         .unlisted_missing = input.unlisted_missing,
+                        .unlisted_tags_type = .{ .start = input.unlisted_tags_type.start, .count = input.unlisted_tags_type.len },
                         .empirical = input.empirical,
                     } },
                 },
@@ -152,11 +157,13 @@ test "evaluation diagnostics retain exact checked text across serialization" {
         const type_text = try source.putExtraString("[Left(Str), Right(U64)]");
         const missing = try source.putExtraString("Right(_)");
         try source.missing_patterns_backing.append(missing);
+        const unlisted_tags_type = try source.putExtraString("Origin");
         try source.appendPendingStaticExhaustiveness(.match, .empirical, .{ .match_expr = @fromBackingInt(@intCast(3)) }, base.Region.zero(), .{ .non_exhaustive_match = .{
             .match_expr = @fromBackingInt(@intCast(3)),
             .condition_type = type_text,
             .missing_patterns = .{ .start = 0, .count = 1 },
             .unlisted_missing = .{ .counted = 3 },
+            .unlisted_tags_type = unlisted_tags_type,
         } });
         source.pending_static_exhaustiveness.items[0].site = @fromBackingInt(@intCast(2));
         break :blk try Templates.fromStore(allocator, &source);
@@ -189,4 +196,5 @@ test "evaluation diagnostics retain exact checked text across serialization" {
     try std.testing.expectEqualStrings("[Left(Str), Right(U64)]", evaluation.getExtraString(diagnostic.condition_type));
     try std.testing.expectEqualStrings("Right(_)", evaluation.getExtraString(evaluation.getMissingPatterns(diagnostic.missing_patterns)[0]));
     try std.testing.expectEqual(problem.UnlistedMissingPatterns{ .counted = 3 }, diagnostic.unlisted_missing);
+    try std.testing.expectEqualStrings("Origin", evaluation.getExtraString(diagnostic.unlisted_tags_type));
 }

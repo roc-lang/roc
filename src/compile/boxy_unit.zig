@@ -190,6 +190,7 @@ pub const Built = struct {
             gpa.free(record.rc_ret_conditions);
             gpa.free(record.rc_outcomes);
             gpa.free(record.table_needs);
+            gpa.free(record.slot_fills);
         }
         gpa.free(self.exports);
         for (self.hosted_symbols) |symbol| gpa.free(symbol);
@@ -383,42 +384,56 @@ fn recordInterfaces(interfaces: *ExportInterfaces, entry: object_cache.Entry) Al
         .nonescaping_fn_params = record.nonescaping_fn_params,
         .capture_reuse_fn_params = record.capture_reuse_fn_params,
         .table_needs = record.table_needs,
+        .slot_fills = record.slot_fills,
         .template = record.template,
         .visible = record.visible,
+        .procedure = record.procedure,
     });
 }
 
-/// The export records of `lowered`'s exported procedures, recorded in
-/// `interfaces`. The caller owns the result.
+/// The export records of `lowered`'s exported procedures, and of the
+/// templates it names without emitting their workers
+/// (`LirProgram.BoxyScopeTemplate`), recorded in `interfaces`
+/// (`ExportInterfaces.putUnit`). The caller owns the result.
 pub fn exportRecords(gpa: Allocator, lowered: *const lir.CheckedPipeline.LoweredProgram, interfaces: *ExportInterfaces) Allocator.Error![]object_cache.ExportRecord {
-    const procs = &lowered.lir_result.store;
-    const records = try gpa.alloc(object_cache.ExportRecord, lowered.lir_result.exported_procs.items.len);
+    const result = &lowered.lir_result;
+    try interfaces.putUnit(result);
+    const proc_count = result.exported_procs.items.len;
+    const scopes = result.boxy_scope_templates.items;
+    const records = try gpa.alloc(object_cache.ExportRecord, proc_count + scopes.len);
     errdefer gpa.free(records);
-    for (lowered.lir_result.exported_procs.items, records) |proc, *record| {
-        const identity = procs.getProcSpecImmediate(proc).identity;
-        const boxy_export = lowered.lir_result.boxy_exports.get(identity) orelse
-            base.invariant("an exported procedure has no export record of its unit", .{});
-        const interface = try interfaces.putProc(procs, proc, lowered.lir_result.boxy_table_needs.get(identity) orelse &.{}, boxy_export);
-        record.* = .{
-            .identity = procs.getProcSpecImmediate(proc).identity.bytes,
-            .rc_borrowed_params = interface.rc_borrowed_params,
-            .rc_ret_lenders = interface.rc_ret_lenders,
-            .rc_read_only_params = interface.rc_read_only_params,
-            .rc_ret_unique_fields = interface.rc_ret_unique_fields,
-            .rc_ret_borrowed = interface.rc_ret_borrowed,
-            .rc_ret_unique = interface.rc_ret_unique,
-            .may_leave_pending = interface.may_leave_pending,
-            .tail_carry = interface.tail_carry,
-            .rc_ret_conditions = interface.rc_ret_conditions,
-            .rc_outcomes = interface.rc_outcomes,
-            .nonescaping_fn_params = interface.nonescaping_fn_params,
-            .capture_reuse_fn_params = interface.capture_reuse_fn_params,
-            .table_needs = interface.table_needs,
-            .template = interface.template,
-            .visible = interface.visible,
-        };
+    for (result.exported_procs.items, records[0..proc_count]) |proc, *record| {
+        record.* = exportRecord(interfaces, result.store.getProcSpecImmediate(proc).identity);
     }
+    for (scopes, records[proc_count..]) |scope, *record| record.* = exportRecord(interfaces, scope.identity);
     return records;
+}
+
+/// The export record of the interface `interfaces` holds for `identity`,
+/// whose arena owns its slices.
+fn exportRecord(interfaces: *ExportInterfaces, identity: lir.LIR.ProcIdentity) object_cache.ExportRecord {
+    const interface = interfaces.get(identity) orelse
+        base.invariant("a unit's export record has no interface recorded for it", .{});
+    return .{
+        .identity = identity.bytes,
+        .rc_borrowed_params = interface.rc_borrowed_params,
+        .rc_ret_lenders = interface.rc_ret_lenders,
+        .rc_read_only_params = interface.rc_read_only_params,
+        .rc_ret_unique_fields = interface.rc_ret_unique_fields,
+        .rc_ret_borrowed = interface.rc_ret_borrowed,
+        .rc_ret_unique = interface.rc_ret_unique,
+        .may_leave_pending = interface.may_leave_pending,
+        .tail_carry = interface.tail_carry,
+        .rc_ret_conditions = interface.rc_ret_conditions,
+        .rc_outcomes = interface.rc_outcomes,
+        .nonescaping_fn_params = interface.nonescaping_fn_params,
+        .capture_reuse_fn_params = interface.capture_reuse_fn_params,
+        .table_needs = interface.table_needs,
+        .slot_fills = interface.slot_fills,
+        .template = interface.template,
+        .visible = interface.visible,
+        .procedure = interface.procedure,
+    };
 }
 
 /// File `entry` in the per-module Boxy object cache under `key`.
@@ -1042,6 +1057,7 @@ fn dupeRecords(gpa: Allocator, records: []const object_cache.ExportRecord) Alloc
         gpa.free(copy.rc_ret_conditions);
         gpa.free(copy.rc_outcomes);
         gpa.free(copy.table_needs);
+        gpa.free(copy.slot_fills);
     };
     for (records, copies) |record, *copy| {
         copy.rc_ret_conditions = try gpa.dupe(u32, record.rc_ret_conditions);
@@ -1049,6 +1065,8 @@ fn dupeRecords(gpa: Allocator, records: []const object_cache.ExportRecord) Alloc
         copy.rc_outcomes = try gpa.dupe(u32, record.rc_outcomes);
         errdefer gpa.free(copy.rc_outcomes);
         copy.table_needs = try gpa.dupe(u8, record.table_needs);
+        errdefer gpa.free(copy.table_needs);
+        copy.slot_fills = try gpa.dupe(u32, record.slot_fills);
         duped += 1;
     }
     return copies;

@@ -129,8 +129,8 @@ NON EXHAUSTIVE MATCH - everything.md:29:2:29:7
 			(annotated symbol-unqualified "b")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If this variable is intentionally unused, rename it to ")
-			(annotated symbol-unqualified "_b")
+			(reflow "If this field's value is intentionally unused, write the field as ")
+			(annotated code "b: _b")
 			(reflow ".")
 			(line-break)
 			(source-region (file "everything.md") (start 32 11) (end 32 12) (annotation error) (line-text "\t\tZ3({ a, b }) => a"))))
@@ -532,7 +532,7 @@ NO CHANGE
 (can-ir
 	(d-let
 		(p-assign (ident "g"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-fn (effectful false)
 				(ty-rigid-var (name "e"))

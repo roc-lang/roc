@@ -35,7 +35,7 @@ boxed_function! = |use| {
 	stored = || [1.U8, 2].iter()
 	Host.store_seed!(Box.box(stored))
 	taken : Box(() -> Iter(U8))
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	_u = use
 	digits(Box.unbox(taken)())
 }
@@ -44,7 +44,7 @@ boxed_unannotated_function! : Bool => U64
 boxed_unannotated_function! = |use| {
 	Host.store_seed!(Box.box(|n| [1.U8, n].iter().map(|x| x + 1)))
 	taken : Box(U8 -> Iter(U8))
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	digits(
 		Box.unbox(taken)(
 			if use {
@@ -65,7 +65,7 @@ boxed_function_returning_an_adapter! = |use| {
 	}
 	Host.store_seed!(Box.box(|| [1.U8, 2].iter().map(|x| x + n)))
 	taken : Box(() -> Iter(U8))
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	digits(Box.unbox(taken)().map(|x| x + 1))
 }
 
@@ -78,7 +78,7 @@ boxed_function_capturing_an_iterator! = |use| {
 	}
 	Host.store_seed!(Box.box(|| it))
 	taken : Box(() -> Iter(U8))
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	digits(Box.unbox(taken)())
 }
 
@@ -88,7 +88,7 @@ boxed_function_taking_an_iterator! = |use| {
 	stored = |it| it.map(|x| x + 1)
 	Host.store_seed!(Box.box(stored))
 	taken : Box(Iter(U8) -> Iter(U8))
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	f = Box.unbox(taken)
 	digits(
 		f(
@@ -107,7 +107,7 @@ boxed_function_consuming_an_iterator! = |use| {
 	stored = |it, n| digits(it.map(|x| x + n))
 	Host.store_seed!(Box.box(stored))
 	taken : Box((Iter(U8), U8 -> U64))
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	f = Box.unbox(taken)
 	if use {
 		f([1.U8, 2].iter(), 1)
@@ -120,7 +120,7 @@ boxed_function_returning_a_record! : Bool => U64
 boxed_function_returning_a_record! = |use| {
 	Host.store_seed!(Box.box(|n| { it: [1.U8, n].iter(), n: 3.U64 }))
 	taken : Box(U8 -> { it : Iter(U8), n : U64 })
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	rec = Box.unbox(taken)(
 		if use {
 			4
@@ -143,7 +143,7 @@ boxed_function_returning_a_tag! = |use| {
 		),
 	)
 	taken : Box(Bool -> Try(Iter(U8), U64))
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	match Box.unbox(taken)(use) {
 		Ok(it) => digits(it)
 		Err(n) => n
@@ -154,7 +154,7 @@ boxed_function_returning_a_function! : Bool => U64
 boxed_function_returning_a_function! = |use| {
 	Host.store_seed!(Box.box(|| || [1.U8, 2].iter()))
 	taken : Box(() -> (() -> Iter(U8)))
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	_u = use
 	digits(Box.unbox(taken)()())
 }
@@ -163,7 +163,7 @@ boxed_function_returning_nested_iterators! : Bool => U64
 boxed_function_returning_nested_iterators! = |use| {
 	Host.store_seed!(Box.box(|| [[1.U8, 2].iter(), [3.U8].iter()].iter()))
 	taken : Box(() -> Iter(Iter(U8)))
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	var $t = 0.U64
 	for inner in Box.unbox(taken)() {
 		if use {
@@ -177,7 +177,7 @@ boxed_function_returning_a_stream! : Bool => U64
 boxed_function_returning_a_stream! = |use| {
 	Host.store_seed!(Box.box(|| [1.U8, 2].iter().stream()))
 	taken : Box(() -> Stream(U8))
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	_u = use
 	var $total = 0.U64
 	for! x in Box.unbox(taken)() {
@@ -190,7 +190,7 @@ functions_in_a_boxed_record! : Bool => U64
 functions_in_a_boxed_record! = |use| {
 	Host.store_seed!(Box.box({ f: || [1.U8, 2].iter(), g: |it| digits(it) + 1 }))
 	taken : Box({ f : () -> Iter(U8), g : Iter(U8) -> U64 })
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	rec = Box.unbox(taken)
 	_u = use
 	(rec.g)((rec.f)())
@@ -206,7 +206,7 @@ function_in_a_boxed_tag! = |use| {
 	}
 	Host.store_seed!(Box.box(stored))
 	taken : Box([Make(() -> Iter(U8)), Fixed(Iter(U8))])
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	match Box.unbox(taken) {
 		Make(f) => digits(f())
 		Fixed(it) => digits(it)
@@ -219,7 +219,7 @@ held_function_joins_a_local_one! = |use| {
 	stored = [|| [1.U8, 2].iter()]
 	Host.store_seed!(Box.box(stored))
 	taken : Box(List(() -> Iter(U8)))
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	joined = match Box.unbox(taken) {
 		[first, ..] if use => first
 		_ => || [9.U8].iter()
@@ -231,7 +231,7 @@ held_nominal_function_joins_a_local_one! : Bool => U64
 held_nominal_function_joins_a_local_one! = |use| {
 	Host.store_seed!(Box.box(Maker.{ make: || [1.U8, 2].iter() }))
 	taken : Box(Maker)
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	maker = if use {
 		Box.unbox(taken)
 	} else {
@@ -244,7 +244,7 @@ boxed_functions_in_a_boxed_list! : Bool => U64
 boxed_functions_in_a_boxed_list! = |use| {
 	Host.store_seed!(Box.box([Box.box(|| [1.U8, 2].iter()), Box.box(|| [3.U8].iter().map(|x| x + 1))]))
 	taken : Box(List(Box(() -> Iter(U8))))
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	var $total = 0.U64
 	for b in Box.unbox(taken) {
 		if use {

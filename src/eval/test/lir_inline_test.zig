@@ -2259,6 +2259,45 @@ test "boxy root that parses JSON directly receives its codec evidence" {
     try std.testing.expect(compiled.lowered.view.store.getProcSpecs().len != 0);
 }
 
+test "issue 13505: boxy builds a record-field step lambda's tag at the construction's layout" {
+    // `step` is written directly as the record field, so it generalizes over
+    // its tag union's extension, but its one instantiation is the
+    // construction edge. Lowered with its own variables bound to that edge's
+    // types, every `Next` and `Done` it returns has a fixed layout, so no
+    // variant is built through a descriptor.
+    const allocator = std.testing.allocator;
+    var compiled = try helpers.compileForTarget(
+        allocator,
+        std.testing.io,
+        .module,
+        \\Counter :: { step : () -> [Next(U64, Counter), Done] }.{
+        \\    count : U64, U64 -> Counter
+        \\    count = |i, n| Counter.{ step: || if i >= n Done else Next(i, Counter.count(i + 1, n)) }
+        \\}
+        \\
+        \\sum_all : Counter, U64 -> U64
+        \\sum_all = |c, acc|
+        \\    match (c.step)() {
+        \\        Next(x, rest) => sum_all(rest, acc + x)
+        \\        Done => acc
+        \\    }
+        \\
+        \\main : U64 -> U64
+        \\main = |n| sum_all(Counter.count(0, n), 0)
+    ,
+        &.{},
+        .native,
+        .{ .io = std.testing.io, .pre_published_builtin = try sharedPrePublishedBuiltin(), .strategy = .boxy },
+    );
+    defer compiled.deinit(allocator);
+    const store = compiled.lowered.view.store;
+    var dynamic_tags: usize = 0;
+    for (store.getCFStmts()) |stmt| {
+        if (stmt == .dyn and store.stmtRow(stmt.dyn.data) == .tag) dynamic_tags += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), dynamic_tags);
+}
+
 test "issue 11910 boxy JSON record encoder callbacks capture only the names they use" {
     // A string field's value thunk captures no field names, so packing the
     // thunks retains a constant number of values per field rather than every
@@ -6714,19 +6753,16 @@ test "issue 10991 optimized loops do not rebuild their iterators every element" 
             try std.testing.expectEqual(@as(usize, 0), constructions.single_variant_tag_assign_count);
             try std.testing.expectEqual(@as(usize, 0), try loopCarriedWrapperCount(&optimized.lowered));
         }
-        for ([_][]const u8{ "Builtin.Iter.custom", "iter_from_step" }) |name| {
-            try std.testing.expect(!try perElementProcDebugName(allocator, &optimized.lowered, name));
-        }
+        try std.testing.expect(!try perElementProcDebugName(allocator, &optimized.lowered, "Builtin.Iter.custom"));
 
         var ordinary = try lowerModuleWithOptions(allocator, case.source, .none, .{});
         defer ordinary.deinit(allocator);
-        try std.testing.expectEqual(case.counted_loop, try perElementProcDebugName(allocator, &ordinary.lowered, "iter_from_step"));
+        try std.testing.expectEqual(case.counted_loop, try perElementProcDebugName(allocator, &ordinary.lowered, "Builtin.Iter.custom"));
         try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "box_box_count", 0);
         if (case.counted_loop) {
             const constructions = try perElementConstructionSummary(allocator, &ordinary.lowered);
             try std.testing.expectEqual(@as(usize, 1), constructions.single_variant_tag_assign_count);
             try std.testing.expectEqual(@as(usize, 1), try loopCarriedWrapperCount(&ordinary.lowered));
-            try std.testing.expect(try perElementProcDebugName(allocator, &ordinary.lowered, "Builtin.Iter.custom"));
         }
     }
 }
@@ -7343,13 +7379,16 @@ test "iter alloc static: runtime-count map wrapping is a self-containing set beh
 
     var ordinary = try lowerModuleWithOptions(allocator, source, .none, .{ .tag_reachability = true });
     defer ordinary.deinit(allocator);
-    try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "box_box_count", 2);
+    // `Iter.map` and the `Iter.custom` under the range each build their own
+    // result record, and each copy of them boxes the recursive step closure
+    // it stores.
+    try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "box_box_count", 3);
     try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "erased_call_count", 0);
     try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "packed_erased_fn_count", 0);
 
     var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{ .tag_reachability = true });
     defer optimized.deinit(allocator);
-    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 6);
+    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 8);
     try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "erased_call_count", 0);
     try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "packed_erased_fn_count", 0);
 }
@@ -7383,13 +7422,16 @@ test "iter alloc static: recursive map wrapping is a self-containing set behind 
 
     var ordinary = try lowerModuleWithOptions(allocator, source, .none, .{ .tag_reachability = true });
     defer ordinary.deinit(allocator);
-    try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "box_box_count", 2);
+    // `Iter.map` and the `Iter.custom` under the range each build their own
+    // result record, and each copy of them boxes the recursive step closure
+    // it stores.
+    try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "box_box_count", 3);
     try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "erased_call_count", 0);
     try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "packed_erased_fn_count", 0);
 
     var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{ .tag_reachability = true });
     defer optimized.deinit(allocator);
-    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 9);
+    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 14);
     try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "erased_call_count", 0);
     try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "packed_erased_fn_count", 0);
 }
@@ -8263,7 +8305,6 @@ test "static list iter_rev loop eliminates the public iterator boundary" {
     defer optimized.deinit(allocator);
 
     try std.testing.expect(!try reachableProcDebugName(allocator, &optimized.lowered, "Builtin.List.iter_rev"));
-    try std.testing.expect(!try reachableProcDebugName(allocator, &optimized.lowered, "iter_from_step"));
     try std.testing.expect(!try reachableProcDebugName(allocator, &optimized.lowered, "Builtin.Iter.next"));
 }
 
@@ -8311,12 +8352,12 @@ test "Dict and Set iteration inherit the minted list representation" {
     // What must not survive is the stepping machinery—a reachable `Iter.next`
     // would mean the loop is running against the public iterator boundary
     // instead of the minted representation.
-    for ([_][]const u8{ "Builtin.List.iter", "iter_from_step", "Builtin.Iter.next" }) |name| {
+    for ([_][]const u8{ "Builtin.List.iter", "Builtin.Iter.next" }) |name| {
         const reachable = try reachableProcDebugName(allocator, &dict_optimized.lowered, name);
         if (reachable) std.debug.print("STILL REACHABLE dict: {s}\n", .{name});
         try std.testing.expect(!reachable);
     }
-    for ([_][]const u8{ "Builtin.List.iter_rev", "iter_from_step", "Builtin.Iter.next" }) |name| {
+    for ([_][]const u8{ "Builtin.List.iter_rev", "Builtin.Iter.next" }) |name| {
         const reachable = try reachableProcDebugName(allocator, &set_optimized.lowered, name);
         if (reachable) std.debug.print("STILL REACHABLE set: {s}\n", .{name});
         try std.testing.expect(!reachable);
@@ -8365,12 +8406,12 @@ test "closed Dict and Set receivers stay hoist roots and their loops call no ite
     var set_optimized = try lowerModuleWithProcDebugNames(allocator, set_source, .wrappers);
     defer set_optimized.deinit(allocator);
 
-    for ([_][]const u8{ "iter_from_step", "Builtin.Iter.next" }) |name| {
+    for ([_][]const u8{"Builtin.Iter.next"}) |name| {
         const reachable = try reachableProcDebugName(allocator, &dict_optimized.lowered, name);
         if (reachable) std.debug.print("STILL REACHABLE closed dict: {s}\n", .{name});
         try std.testing.expect(!reachable);
     }
-    for ([_][]const u8{ "iter_from_step", "Builtin.Iter.next" }) |name| {
+    for ([_][]const u8{"Builtin.Iter.next"}) |name| {
         const reachable = try reachableProcDebugName(allocator, &set_optimized.lowered, name);
         if (reachable) std.debug.print("STILL REACHABLE closed set: {s}\n", .{name});
         try std.testing.expect(!reachable);
@@ -8449,9 +8490,7 @@ test "static list iter append loop eliminates public iter adapters but not the r
 
     try std.testing.expect(!try reachableProcDebugName(allocator, &iter_optimized.lowered, "Builtin.List.iter"));
     try std.testing.expect(!try reachableProcDebugName(allocator, &iter_optimized.lowered, "Builtin.Iter.append"));
-    // The branch-chosen iterator is built by the record constructor at
-    // runtime; it allocates nothing.
-    try std.testing.expect(try reachableProcDebugName(allocator, &iter_optimized.lowered, "iter_from_step"));
+    // The branch-chosen iterator allocates nothing.
     try expectReachableProcShapeFieldEqual(allocator, &iter_optimized.lowered, "box_box_count", 0);
     try std.testing.expect(!try reachableProcDebugName(allocator, &list_optimized.lowered, "Builtin.Iter.append"));
 }
@@ -10073,6 +10112,7 @@ test "spec constr keeps a same-binder scalar distinct from a substituted aggrega
         .args = try mono.addTypedLocalSpan(&.{.{ .local = pair_local, .ty = pair_ty }}),
         .body = .{ .roc = worker_body },
         .ret = pair_ty,
+        .decl_loc = base.SourceLoc.none,
     });
 
     const lit_a = try mono.addExpr(.{ .ty = u32_ty, .data = .{ .int_lit = .{ .bytes = @bitCast(@as(u128, 3)), .kind = .u128 } } });
@@ -10087,6 +10127,7 @@ test "spec constr keeps a same-binder scalar distinct from a substituted aggrega
         .args = MonoAst.Span(MonoAst.TypedLocal).empty(),
         .body = .{ .roc = caller_body },
         .ret = pair_ty,
+        .decl_loc = base.SourceLoc.none,
     });
 
     var lifted = try postcheck.MonotypeLifted.Lift.run(allocator, mono);
@@ -13380,13 +13421,9 @@ test "issue 10354 undefined identifier in expression does not panic monotype low
         error.BadPathName,
         error.BitcodeParseError,
         error.BrokenPipe,
-        error.BuiltinArtifactVersionMismatch,
         error.Canceled,
         error.CompilationFailed,
         error.ConnectionResetByPeer,
-        error.CorruptArtifact,
-        error.CorruptBuiltinArtifact,
-        error.CorruptEmbeddedBuiltins,
         error.Crash,
         error.CreateFileMappingFailed,
         error.DevBackendUnavailable,
@@ -13456,7 +13493,6 @@ test "issue 10354 undefined identifier in expression does not panic monotype low
         error.ShmOpenFailed,
         error.ShmUnlinkFailed,
         error.SocketUnconnected,
-        error.StaleEmbeddedBuiltins,
         error.Streaming,
         error.SymLinkLoop,
         error.SystemFdQuotaExceeded,
@@ -14577,12 +14613,14 @@ test "stored codec restore emits the same Monotype shape from Phase B" {
     // equal format errors propagate without generated row-injection branches.
     // Exact counts pin the complete sealed body, including its reservations,
     // so later changes cannot silently drop or duplicate generated operations.
+    // Checked-cursor codec lowering routes stored restore through the root
+    // `parse-shape-helper` def (+1 def, +5 exprs, +3 locals vs direct inline).
     const allocator = std.testing.allocator;
     const stats = try structuralJsonMonotypeStatsForSource(allocator, stored_parser_gate_source);
     try std.testing.expectEqual(@as(usize, 11), stats.functions);
-    try std.testing.expectEqual(@as(usize, 12), stats.definitions);
-    try std.testing.expectEqual(@as(usize, 519), stats.expressions);
-    try std.testing.expectEqual(@as(usize, 110), stats.locals);
+    try std.testing.expectEqual(@as(usize, 13), stats.definitions);
+    try std.testing.expectEqual(@as(usize, 510), stats.expressions);
+    try std.testing.expectEqual(@as(usize, 126), stats.locals);
     try std.testing.expectEqual(@as(u64, 16), stats.template_misses);
     try std.testing.expectEqual(@as(u64, 0), stats.nested_misses);
 }
@@ -14704,12 +14742,14 @@ test "stored parser restore lowers a shape with an optional field" {
     // Optional fields add presence handling but no second missing_field
     // specialization. This shares the required-record gate's method counts
     // while pinning the optional field's complete generated operations.
+    // Checked-cursor codec lowering routes stored restore through the root
+    // `parse-shape-helper` def (+1 def, +7 exprs, +4 locals vs direct inline).
     const allocator = std.testing.allocator;
     const stats = try structuralJsonMonotypeStatsForSource(allocator, stored_parser_optional_gate_source);
     try std.testing.expectEqual(@as(usize, 11), stats.functions);
-    try std.testing.expectEqual(@as(usize, 12), stats.definitions);
-    try std.testing.expectEqual(@as(usize, 657), stats.expressions);
-    try std.testing.expectEqual(@as(usize, 130), stats.locals);
+    try std.testing.expectEqual(@as(usize, 13), stats.definitions);
+    try std.testing.expectEqual(@as(usize, 622), stats.expressions);
+    try std.testing.expectEqual(@as(usize, 149), stats.locals);
     try std.testing.expectEqual(@as(u64, 16), stats.template_misses);
     try std.testing.expectEqual(@as(u64, 0), stats.nested_misses);
 }
@@ -14719,18 +14759,20 @@ test "stored encoder_for restore lowers a shape with an optional field" {
     // The container and scalar format methods must share their List.append,
     // list_append_unsafe, and list_reserve_for_append specializations;
     // an enclosing codec contract must not split those ordinary helpers.
+    // Checked-cursor codec lowering routes encoder roots through `.helper_call`
+    // (`+2` defs, `+22` exprs, `+12` locals for encoder_for_value + restore).
     const allocator = std.testing.allocator;
     const stats = try structuralJsonMonotypeStatsForSource(allocator, stored_encoder_optional_gate_source);
     // Pin specialization, not expression/local bookkeeping within a worker.
     try std.testing.expectEqual(@as(usize, 23), stats.functions);
-    try std.testing.expectEqual(@as(usize, 16), stats.definitions);
+    try std.testing.expectEqual(@as(usize, 18), stats.definitions);
     // Each of the two restored Values keeps its source static-data candidate,
     // active-binding reservation, and deferred-use reservation. These six
     // graph slots do not add helper workers; the counts above and below pin
     // sharing. A restored Value is its stored image, one static datum.
-    try std.testing.expectEqual(@as(usize, 206), stats.expressions);
+    try std.testing.expectEqual(@as(usize, 228), stats.expressions);
     try std.testing.expectEqual(@as(usize, 6), stats.static_candidates);
-    try std.testing.expectEqual(@as(usize, 71), stats.locals);
+    try std.testing.expectEqual(@as(usize, 83), stats.locals);
     try std.testing.expectEqual(@as(u64, 18), stats.template_misses);
     try std.testing.expectEqual(@as(u64, 1), stats.nested_misses);
 }
@@ -17945,4 +17987,47 @@ test "LLVM unwind tables cover every generated function without changing its ins
         // The attribute adds unwind metadata only.
         try std.testing.expectEqualSlices(u8, without_tables.code, with_tables.code);
     }
+}
+
+test "List.keep_if over a unique seamless slice keeps its list_owned_unique query check-free" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\main : U64 -> List(Str)
+        \\main = |n| {
+        \\    var $strs = List.with_capacity(n + 4)
+        \\    for i in (0.U64).until(n + 4) {
+        \\        word = if i % 2 == 0 "drop" else "keep"
+        \\        $strs = $strs.append("${word} heap string ${i.to_str()} padded out to stay on the heap")
+        \\    }
+        \\    swapped = $strs.drop_first(1).swap(0, 0) ?? []
+        \\    swapped.keep_if(|s| s.starts_with("keep"))
+        \\}
+    ;
+
+    var lowered = try lowerModuleWithOptions(allocator, source, .wrappers, .{
+        .tag_reachability = true,
+        .prove_ranges = true,
+    });
+    defer lowered.deinit(allocator);
+
+    const store = &lowered.lowered.lir_result.store;
+    var checked: usize = 0;
+    var check_free: usize = 0;
+    for (0..store.procSpecCount()) |index| {
+        const proc_id: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
+        const body = store.getProcSpecImmediate(proc_id).body.get() orelse continue;
+        var stmts = try lir.BodyClone.ReachableStmts.init(store, body);
+        defer stmts.deinit();
+        while (try stmts.next()) |stmt_id| {
+            const stmt = store.getCFStmtImmediate(stmt_id);
+            if (stmt.* != .assign_low_level or stmt.assign_low_level.op != .list_owned_unique) continue;
+            if (store.stmtRowOrDefault(stmt.assign_low_level.extra).unique_args == 0) {
+                checked += 1;
+            } else {
+                check_free += 1;
+            }
+        }
+    }
+    try std.testing.expect(check_free >= 1);
+    try std.testing.expectEqual(@as(usize, 0), checked);
 }

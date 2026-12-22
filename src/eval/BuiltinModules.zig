@@ -5,7 +5,7 @@
 //! duplicated hardcoded strings.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const base = @import("base");
 const can = @import("can");
 const check = @import("check");
 const builtin_static = can.BuiltinStatic;
@@ -29,35 +29,32 @@ pub const BuiltinModules = struct {
     /// bytes. `deinit` tears down only the env wrapper, never the static backing.
     checked_artifact: CheckedModuleArtifact,
 
-    pub const InitError = Allocator.Error || error{ CorruptBuiltinArtifact, BuiltinArtifactVersionMismatch, CorruptArtifact, StaleEmbeddedBuiltins, CorruptEmbeddedBuiltins };
+    pub const InitError = Allocator.Error;
 
     /// Initialize builtin handles over the baked static ModuleEnv and artifact.
     /// Every thread that reads the builtin artifact's key slots waits on them
     /// through `io`.
+    ///
+    /// The baked bytes are data the build wrote into the compiler, so they are
+    /// checked only in Debug builds (design.md "Cache storage"), where a
+    /// mismatch is a compiler invariant.
     pub fn init(allocator: Allocator, io: std.Io) InitError!BuiltinModules {
         const indices = compiled_builtins.builtinIndices(CIR);
-        if (builtin.mode == .debug) {
-            try builtin_static.validateBuiltinManifest(
-                compiled_builtins.builtin_type_registry_hash,
-                compiled_builtins.builtin_indices_layout_hash,
-            );
-        }
+        if (base.checks_cache_contents and !builtin_static.builtinManifestMatches(
+            compiled_builtins.builtin_type_registry_hash,
+            compiled_builtins.builtin_indices_layout_hash,
+        )) base.invariant("the embedded Builtin indices were generated for another builtin type registry", .{});
 
         var builtin_module = try builtin_static.moduleView(allocator, compiled_builtins.builtin_bin[0..], "Builtin", compiled_builtins.builtin_source);
         errdefer builtin_module.deinit();
 
-        if (builtin.mode == .debug) {
-            try builtin_static.validateBuiltinIndices(builtin_module.env, indices);
+        if (base.checks_cache_contents and !builtin_static.builtinIndicesMatch(builtin_module.env, indices)) {
+            base.invariant("the embedded Builtin indices do not name the embedded Builtin module's declarations", .{});
         }
 
         // The baked blob is the serialized artifact followed by a layout-version
-        // trailer. `viewStaticBuiltin` validates and strips it before relocating:
-        // a mismatch means the embedded blob is stale relative to this compiler
-        // (a build-system inconsistency), which we reject rather than relocate
-        // into a differently-shaped struct. It also bounds-checks every
-        // relocatable marker against the blob before any sub-store aliases it,
-        // so a corrupt or truncated baked blob fails cleanly.
-        var checked_artifact = try CheckedModuleArtifact.viewStaticBuiltin(
+        // trailer, which `viewStaticBuiltin` strips before relocating.
+        var checked_artifact = CheckedModuleArtifact.viewStaticBuiltin(
             compiled_builtins.builtin_artifact_bin,
             allocator,
             .{ .static_builtin = builtin_module.env },
