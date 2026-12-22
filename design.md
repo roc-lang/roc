@@ -398,10 +398,11 @@ past it the block freed longest ago is unmapped first: the sizes being freed
 now are the ones about to be requested again, while a finished pass's sizes may
 never be. The bound is a measured engineering constant, not a correctness
 property.
-Smaller requests go to `base.SmallBlockAllocator` on musl, the default ABI of
-every Linux build of the compiler, and on targets without libc; with any other libc they
-go to libc's malloc, so ASan, Valgrind and `LD_PRELOAD` allocators keep
-working there. Freestanding targets use `std.heap.wasm_allocator`. A Debug
+Smaller requests go to `base.SmallBlockAllocator` on macOS, on musl (the
+default ABI of every Linux build of the compiler) and on targets without libc;
+with any other libc they go to libc's malloc. ASan, Valgrind and `LD_PRELOAD`
+allocators see small requests only where libc's malloc serves them.
+Freestanding targets use `std.heap.wasm_allocator`. A Debug
 compiler wraps `defaultGpa()` in `base.StaleBorrowAllocator`, and its CLI
 uses the leak-checking `DebugAllocator` (also wrapped) instead, as does a
 compiler built with `-Ddebug-gpa`; under Valgrind the CLI uses libc's malloc.
@@ -420,7 +421,9 @@ class in each thread slot keeps most requests off the class lock, and is
 bounded so that idle threads hold little. A span whose slots are all free
 returns to a buddy page heap shared by all classes, which releases pages to
 the operating system once the free memory it keeps resident passes a fixed
-bound. Size classes step by a quarter of each power of two, bounding rounding
+bound. A released page must really leave the process, or the bound counts
+nothing: Linux takes `MADV_DONTNEED`, macOS, which only treats that as a hint,
+has fresh pages mapped over the block, and Windows decommits it. Size classes step by a quarter of each power of two, bounding rounding
 at a quarter and averaging about a tenth. The size-class table, the cache
 bounds and the resident bound are measured engineering constants, each
 documented where it is defined; none is a correctness property.
