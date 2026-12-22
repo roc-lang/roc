@@ -80,18 +80,19 @@ pub const Plan = struct {
     /// nonempty needle makes this sentinel distinct from every valid start.
     pub fn find(plan: Plan, source: []const u8, start: usize, needle: []const u8) usize {
         std.debug.assert(start <= source.len and needle.len != 0);
-        if (needle.len > source.len - start) return source.len;
-        // Ordinary text often contains no false starts. One vectorized
-        // scan and comparison handles it without entering the Two-Way
-        // loop. Do this only once: repeating the full comparison for each
-        // candidate would make periodic input quadratic.
-        const last = source.len - needle.len;
-        const first = std.mem.findScalarPos(u8, source[0 .. last + 1], start, needle[0]) orelse return source.len;
-        countComparisons(needle.len);
-        if (std.mem.eql(u8, source[first..][0..needle.len], needle)) return first;
+        const first = firstCandidate(source, start, needle) orelse return source.len;
+        return switch (first) {
+            .match => |index| index,
+            .miss => |index| plan.findAfter(source, index, needle),
+        };
+    }
+
+    /// Two-Way search for the first match starting after `miss`, a start
+    /// that does not match.
+    fn findAfter(plan: Plan, source: []const u8, miss: usize, needle: []const u8) usize {
         const shift = if (plan.period != 0) plan.period else @max(plan.cut, needle.len - plan.cut + 1);
         const overlap = if (plan.period != 0) needle.len - shift else 0;
-        var pos = first + 1;
+        var pos = miss + 1;
         var known: usize = 0;
         while (pos <= source.len - needle.len) {
             // Bulk-skip positions whose final byte cannot match. The
@@ -99,7 +100,7 @@ pub const Plan = struct {
             // needle is periodic; a skip discards the overlap proof.
             const end = pos + (needle.len - 1);
             if (source[end] != needle[needle.len - 1]) {
-                const next = std.mem.findScalarPos(u8, source, end + 1, needle[needle.len - 1]) orelse return source.len;
+                const next = findByte(source, end + 1, needle[needle.len - 1]) orelse return source.len;
                 pos += next - end;
                 known = 0;
             }
@@ -126,23 +127,27 @@ pub const Plan = struct {
     /// texts read backward.
     pub fn findLast(plan: Plan, source: []const u8, needle: []const u8) ?usize {
         std.debug.assert(needle.len != 0);
-        if (needle.len > source.len) return null;
+        return switch (lastCandidate(source, needle) orelse return null) {
+            .match => |index| index,
+            .miss => |index| plan.findLastBefore(source, index, needle),
+        };
+    }
+
+    /// Backward Two-Way search for the last match starting before `miss`, a
+    /// start that does not match.
+    fn findLastBefore(plan: Plan, source: []const u8, miss: usize, needle: []const u8) ?usize {
         const n = source.len;
         const m = needle.len;
         // A match ending at backward position `pos` starts at `n - pos - m`.
         const last = n - m;
-        const first_byte = std.mem.findScalarLast(u8, source[m - 1 ..], needle[m - 1]) orelse return null;
-        const first = n - 1 - (m - 1 + first_byte);
-        countComparisons(m);
-        if (std.mem.eql(u8, source[n - first - m ..][0..m], needle)) return n - first - m;
         const shift = if (plan.period != 0) plan.period else @max(plan.cut, m - plan.cut + 1);
         const overlap = if (plan.period != 0) m - shift else 0;
-        var pos = first + 1;
+        var pos = n - m - miss + 1;
         var known: usize = 0;
         while (pos <= last) {
             const end = pos + (m - 1);
             if (at(source, end, .backward) != needle[0]) {
-                const byte = std.mem.findScalarLast(u8, source[0 .. n - 1 - end], needle[0]) orelse return null;
+                const byte = findByteLast(source[0 .. n - 1 - end], needle[0]) orelse return null;
                 pos += (n - 1 - byte) - end;
                 known = 0;
                 if (pos > last) return null;
@@ -166,12 +171,117 @@ pub const Plan = struct {
     }
 };
 
+/// The first start a search tries: the first position at or after `start`
+/// whose byte begins the needle, and whether the needle matches there.
+/// Ordinary text often contains no false starts, so one scan and one
+/// comparison settle it without a `Plan`. The comparison runs only once:
+/// repeating it for each candidate would make periodic input quadratic.
+const Candidate = union(enum) { match: usize, miss: usize };
+
+fn firstCandidate(source: []const u8, start: usize, needle: []const u8) ?Candidate {
+    if (needle.len > source.len - start) return null;
+    const last = source.len - needle.len;
+    const first = findByte(source[0 .. last + 1], start, needle[0]) orelse return null;
+    countComparisons(needle.len);
+    if (std.mem.eql(u8, source[first..][0..needle.len], needle)) return .{ .match = first };
+    return .{ .miss = first };
+}
+
+/// `firstCandidate` for a backward search: the last start whose match would
+/// end with the needle's final byte.
+fn lastCandidate(source: []const u8, needle: []const u8) ?Candidate {
+    if (needle.len > source.len) return null;
+    const m = needle.len;
+    // Byte `i` of `source[m - 1 ..]` ends a match starting at `i`.
+    const start = findByteLast(source[m - 1 ..], needle[m - 1]) orelse return null;
+    countComparisons(m);
+    if (std.mem.eql(u8, source[start..][0..m], needle)) return .{ .match = start };
+    return .{ .miss = start };
+}
+
 /// The start of the first occurrence of a nonempty `needle` in `source`.
+/// The `Plan` is derived only once the first candidate misses.
 pub fn findFirst(source: []const u8, needle: []const u8) ?usize {
     std.debug.assert(needle.len != 0);
-    if (needle.len == 1) return std.mem.findScalar(u8, source, needle[0]);
-    const index = Plan.init(needle).find(source, 0, needle);
-    return if (index == source.len) null else index;
+    if (needle.len == 1) return findByte(source, 0, needle[0]);
+    return switch (firstCandidate(source, 0, needle) orelse return null) {
+        .match => |index| index,
+        .miss => |index| {
+            const found = Plan.init(needle).findAfter(source, index, needle);
+            return if (found == source.len) null else found;
+        },
+    };
+}
+
+/// The start of the last occurrence of a nonempty `needle` in `source`.
+/// The `Plan` is derived only once the last candidate misses.
+pub fn findLast(source: []const u8, needle: []const u8) ?usize {
+    std.debug.assert(needle.len != 0);
+    if (needle.len == 1) return findByteLast(source, needle[0]);
+    return switch (lastCandidate(source, needle) orelse return null) {
+        .match => |index| index,
+        .miss => |index| Plan.initLast(needle).findLastBefore(source, index, needle),
+    };
+}
+
+/// Whether the target has vectors for `std.mem`'s byte scans. The builtins
+/// bitcode the LLVM backend links is built for a target-neutral baseline
+/// without them, where those scans compare one byte at a time.
+const has_byte_vectors = std.simd.suggestVectorLength(u8) != null;
+
+/// The first `byte` in `source` at or after `start`.
+fn findByte(source: []const u8, start: usize, byte: u8) ?usize {
+    if (comptime has_byte_vectors) return std.mem.findScalarPos(u8, source, start, byte);
+    return findByteByWords(source, start, byte);
+}
+
+/// The last `byte` in `source`.
+fn findByteLast(source: []const u8, byte: u8) ?usize {
+    if (comptime has_byte_vectors) return std.mem.findScalarLast(u8, source, byte);
+    return findByteLastByWords(source, byte);
+}
+
+const Word = usize;
+const word_size = @sizeOf(Word);
+const low_bits: Word = std.math.maxInt(Word) / 255 * 0x7f;
+
+/// A word with the high bit set in each byte where `word` has a zero byte,
+/// and no other bits set.
+inline fn zeroBytes(word: Word) Word {
+    return ~(((word & low_bits) +% low_bits) | word | low_bits);
+}
+
+inline fn wordAt(source: []const u8, i: usize) Word {
+    return std.mem.readInt(Word, source[i..][0..word_size], .little);
+}
+
+/// `findByte` reading a machine word at a time.
+fn findByteByWords(source: []const u8, start: usize, byte: u8) ?usize {
+    const pattern = std.math.maxInt(Word) / 255 * @as(Word, byte);
+    var i = start;
+    while (i + word_size <= source.len) : (i += word_size) {
+        const zeros = zeroBytes(wordAt(source, i) ^ pattern);
+        if (zeros != 0) return i + @ctz(zeros) / 8;
+    }
+    while (i < source.len) : (i += 1) {
+        if (source[i] == byte) return i;
+    }
+    return null;
+}
+
+/// `findByteLast` reading a machine word at a time.
+fn findByteLastByWords(source: []const u8, byte: u8) ?usize {
+    const pattern = std.math.maxInt(Word) / 255 * @as(Word, byte);
+    var end = source.len;
+    while (end >= word_size) : (end -= word_size) {
+        const zeros = zeroBytes(wordAt(source, end - word_size) ^ pattern);
+        if (zeros != 0) return end - 1 - @clz(zeros) / 8;
+    }
+    while (end > 0) {
+        end -= 1;
+        if (source[end] == byte) return end;
+    }
+    return null;
 }
 
 const Direction = enum { forward, backward };
@@ -216,6 +326,46 @@ test "backward Two-Way search agrees with a direct search over every short binar
                         std.mem.findLast(u8, source[0..len], needle[0..m]),
                         plan.findLast(source[0..len], needle[0..m]),
                     );
+                }
+            }
+        }
+    }
+}
+
+test "word-at-a-time byte scans agree with a direct scan" {
+    var source: [3 * word_size + 3]u8 = undefined;
+    for (&source, 0..) |*b, i| b.* = @intCast(i % 7);
+    for (0..source.len + 1) |len| {
+        for (0..8) |byte_int| {
+            const byte: u8 = @intCast(byte_int);
+            for (0..len + 1) |start| {
+                try std.testing.expectEqual(std.mem.findScalarPos(u8, source[0..len], start, byte), findByteByWords(source[0..len], start, byte));
+            }
+            try std.testing.expectEqual(std.mem.findScalarLast(u8, source[0..len], byte), findByteLastByWords(source[0..len], byte));
+        }
+    }
+    // Bytes that differ from the sought one only in their high or low bit.
+    var mixed: [2 * word_size]u8 = undefined;
+    for (&mixed, 0..) |*b, i| b.* = if (i % 2 == 0) 0x81 else 0x00;
+    for (0..mixed.len + 1) |len| {
+        for ([_]u8{ 0x80, 0x01, 0x81, 0x00, 0xff }) |byte| {
+            try std.testing.expectEqual(std.mem.findScalarPos(u8, mixed[0..len], 0, byte), findByteByWords(mixed[0..len], 0, byte));
+            try std.testing.expectEqual(std.mem.findScalarLast(u8, mixed[0..len], byte), findByteLastByWords(mixed[0..len], byte));
+        }
+    }
+}
+
+test "findFirst and findLast agree with a direct search over every short binary word" {
+    var source: [8]u8 = undefined;
+    var needle: [5]u8 = undefined;
+    for (1..needle.len + 1) |m| {
+        for (0..@as(usize, 1) << @intCast(m)) |bits| {
+            for (needle[0..m], 0..) |*b, i| b.* = @intCast((bits >> @intCast(i)) & 1);
+            for (0..1 << source.len) |word| {
+                for (&source, 0..) |*b, i| b.* = @intCast((word >> @intCast(i)) & 1);
+                for (0..source.len + 1) |len| {
+                    try std.testing.expectEqual(std.mem.find(u8, source[0..len], needle[0..m]), findFirst(source[0..len], needle[0..m]));
+                    try std.testing.expectEqual(std.mem.findLast(u8, source[0..len], needle[0..m]), findLast(source[0..len], needle[0..m]));
                 }
             }
         }
