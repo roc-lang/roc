@@ -29990,8 +29990,8 @@ branches.
   inherits the whole anchor set.
 
 Borrowing a single-unit aggregate, a join parameter, or an erased frame's
-capture record (a *merged borrow*) is an option, never an obligation, and the solver takes it only where it costs
-nothing. Owning one moves its sources' units into it, so a consumer can take
+capture record (a *merged borrow*) is an option, never an obligation, and the
+solver takes it only where it costs nothing. Owning one moves its sources' units into it, so a consumer can take
 the unit that a borrow would have to retain. A merged borrow is therefore
 demanded, and owned with a demand on each source exactly as before these
 rules, when:

@@ -4083,8 +4083,8 @@ fn appendDefSources(solver: *const Solver, index: u32, sources: *std.ArrayList(u
 }
 
 /// A merged borrow (a single-unit aggregate, a capture record or a join
-/// parameter) borrows only while nothing consumes it or a value read through it. A consumed
-/// borrow is retained where it is consumed and its lenders are released at
+/// parameter) borrows only while nothing consumes it or a value read through
+/// it. A consumed borrow is retained where it is consumed and its lenders are released at
 /// their own deaths; owning the merged borrow instead moves its sources'
 /// units into it, so the consumer (or a complete read of the aggregate's
 /// payload) can take that unit, which never costs more. A merged borrow the
