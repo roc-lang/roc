@@ -1,6 +1,6 @@
 //! An import that names a module whose source file does not exist is rejected
 //! by import resolution like any other invalid import (design.md
-//! "Compilation Outcomes And Diagnostics"): it is reported once, at the
+//! "Module Completion Boundary"): it is reported once, at the
 //! import, and everything else in the build is still checked and reported.
 
 const std = @import("std");
