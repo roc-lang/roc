@@ -3659,6 +3659,7 @@ fn registerInstantiatedAttachedDispatch(
         .instantiation_expr = .of(instantiation_expr),
         .owner_group_index = .of(owner_group_index),
     });
+    if (std.c.getenv("RDBG") != null) for (self.types.sliceStaticDispatchConstraints(constraints)) |c| std.debug.print("DBG attached copy {d} {s} expr {any} owner {any}\n", .{ @backingInt(receiver_var), self.cir.getIdent(c.fn_name), instantiation_expr, self.active_scheme_root }); // TMPDBG
     try self.recordAmbiguityCandidate(receiver_var, .instantiation, instantiation_expr, receiver_position);
     // An attached constraint copied by instantiation lives on the fresh
     // receiver's descriptor exactly like a creation-site attached constraint,
@@ -13938,6 +13939,7 @@ fn instantiateTypeScheme(
     defer trace.end();
     std.debug.assert(self.isBindingSchemeVar(var_to_instantiate));
 
+    if (std.c.getenv("RDBG") != null) std.debug.print("DBG use of {d} reqs {any}\n", .{ @backingInt(var_to_instantiate), if (self.typeSchemeIndexForRoot(var_to_instantiate)) |x| self.type_schemes.items[x].dispatch_requirements.items.len else null }); // TMPDBG
     var instantiate_ctx = self.baseInstantiator(env.rank(), .fresh_flex);
     instantiate_ctx.polarity_var_behavior = .close;
     // A hole-sharing predeclared scheme's hole leaves are the LIVE
@@ -52346,6 +52348,7 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
     if (sharing.members.count() == 0) return;
 
     try self.collectSharedRequirements(&sharing);
+    if (std.c.getenv("RDBG") != null) for (sharing.shared.items, 0..) |entry, r| for (sharing.members.keys(), 0..) |m, mi| std.debug.print("DBG shared {d} {s} recv {d} member {any} {any} needed {any}\n", .{ r, self.cir.getIdent(entry.requirement.constraint.fn_name), @backingInt(self.types.resolveVar(entry.requirement.receiver_var).var_), m, sharing.standings.items[sharing.cell(r, mi)], sharing.needed.items[sharing.cell(r, mi)] }); // TMPDBG
     if (sharing.shared.items.len == 0) return;
     try self.collectReferenceSubstitutions(&sharing, frame.scheme_uses_top);
 

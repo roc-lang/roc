@@ -24451,10 +24451,16 @@ fn publishLiteralArgumentRoots(
                         }),
                         .monomorphic, .alias, .derived_from_callable => {},
                     },
-                    // A method declared in a function body is called through
-                    // its function value, whose scheme its construction or
-                    // use instantiates.
-                    .local_proc, .structural => {},
+                    // A method declared in a function body is a use of its
+                    // local procedure, as a lookup of one by name is.
+                    .local_proc => |local| if (local.dispatch_scope) |scope_id| try self.add(.{
+                        .key = .{ .node = id },
+                        .callee = .{ .scope = scope_id },
+                        .subst = self.plans.site_substitutions.items()[node.subst.start..][0..node.subst.len],
+                        .scope = scope,
+                        .owner_expr = owner_expr,
+                    }),
+                    .structural => {},
                 }
                 switch (node.nested) {
                     .resolved => try self.entries(self.plans.nestedEvidence(node)),

@@ -4660,6 +4660,8 @@ pub const Program = struct {
         if (target_worker.literal_scopes.len == 0 or literal_requirement >= target_worker.literal_scopes[0].len) invariant("a literal thunk names an literal_requirement its target's scope does not have");
         const ty = target_worker.literal_scopes[0][literal_requirement].ty;
         const ret = try self.converter().convert(target_worker.module, ty, .{ .module = target_worker.module, .vars = target_worker.scheme_vars, .bound = bound });
+        // A thunk takes no descriptors, so it converts at a type it can name.
+        if (self.store.get(ret) == .variable) invariant("a literal thunk converts its literal at a type variable");
         return try self.addErasedWorker(key, target_worker.module, &.{}, &.{}, ret, "boxy.literal_thunk");
     }
 

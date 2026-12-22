@@ -5612,7 +5612,19 @@ pub const Builder = struct {
                         const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
                         return try self.enterSubstitutedWorkerFrame(callee, subst, table.nestedEvidence(node), edge, .{ .value = callable });
                     },
-                    .local_proc, .structural => invariant("a literal argument's edge instantiates no procedure template"),
+                    .local_proc => |local| {
+                        const scope_id = local.dispatch_scope orelse invariant("a literal argument's edge uses a local procedure without a scheme");
+                        return try self.enterLocalScopeFrame(scope_id, .{
+                            .edge = edge,
+                            .subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len],
+                            .evidence = switch (node.nested) {
+                                .resolved => table.nestedEvidence(node),
+                                .from_callable => invariant("callable-derived evidence carries no substitution, so checking records no literal edge for it"),
+                                .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
+                            },
+                        });
+                    },
+                    .structural => invariant("a literal argument's edge instantiates no procedure"),
                 };
                 const callee = try self.program.templateRefScope(procedure.template);
                 const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
@@ -5680,7 +5692,7 @@ pub const Builder = struct {
                     switch (record.ref) {
                         .local_proc => |local| {
                             const scope_id = local.dispatch_scope orelse invariant("a literal argument's edge uses a local procedure without a scheme");
-                            return try self.enterLocalScopeFrame(scope_id, expr);
+                            return try self.enterLocalScopeFrame(scope_id, self.localScopeUse(expr));
                         },
                         inline .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc, .platform_required_proc => |ref, tag| {
                             const use = if (tag == .platform_required_proc) ref.procedure else ref;
@@ -5716,7 +5728,7 @@ pub const Builder = struct {
                 // A generalized local function's construction: the scope
                 // the function owns.
                 for (self.view.view.checked_procedure_templates.dispatch_scopes.items(), 0..) |scope, scope_index| {
-                    if (scope.checked_expr == expr) return try self.enterLocalScopeFrame(@fromBackingInt(@intCast(scope_index)), expr);
+                    if (scope.checked_expr == expr) return try self.enterLocalScopeFrame(@fromBackingInt(@intCast(scope_index)), self.localScopeUse(expr));
                 }
                 invariant("a literal argument's edge is neither a use nor a construction");
             },
@@ -5827,20 +5839,35 @@ pub const Builder = struct {
         return alias_step.literal_requirements;
     }
 
+    /// How a use of a local procedure instantiates its scope.
+    const LocalScopeUse = struct {
+        edge: checked.LiteralEdge,
+        subst: []const checked.CheckedTypeId,
+        evidence: []const static_dispatch.CheckedEvidence,
+    };
+
+    /// The use of a local procedure at the site `site`: a lookup of its name,
+    /// or its construction.
+    fn localScopeUse(self: *Builder, site: ExprId) LocalScopeUse {
+        return .{
+            .edge = self.useEdge(site),
+            .subst = self.siteSubstitution(site),
+            .evidence = self.view.view.static_dispatch_plans.siteEvidence(site) orelse &.{},
+        };
+    }
+
     /// Enter the frame of the generalized local scope `scope_id` of this
-    /// body's module as the site `site` instantiates it.
-    fn enterLocalScopeFrame(self: *Builder, scope_id: checked.DispatchScopeId, site: ExprId) Allocator.Error![]const checked.LiteralRequirement {
+    /// body's module as `use` instantiates it.
+    fn enterLocalScopeFrame(self: *Builder, scope_id: checked.DispatchScopeId, use: LocalScopeUse) Allocator.Error![]const checked.LiteralRequirement {
         const arena = self.program.arena.allocator();
         const scheme = try self.localScheme(scope_id);
-        const subst = self.siteSubstitution(site);
         const context: ParamContext = .{
             .module = self.module,
             .params = self.scopeParams(scope_id),
-            .env = try types.LazySubstitution.init(arena, self.module, scheme.scheme_vars, subst, self.module, self.env, self.env),
+            .env = try types.LazySubstitution.init(arena, self.module, scheme.scheme_vars, use.subst, self.module, self.env, self.env),
         };
-        const evidence = self.view.view.static_dispatch_plans.siteEvidence(site) orelse &.{};
-        const deferred_dicts = try self.deferredDictionaries(evidence, context, scheme.dictionaries.len);
-        const args = self.view.view.checked_procedure_templates.literalEdgeArgs(self.useEdge(site));
+        const deferred_dicts = try self.deferredDictionaries(use.evidence, context, scheme.dictionaries.len);
+        const args = self.view.view.checked_procedure_templates.literalEdgeArgs(use.edge);
         if (args.len != scheme.literal_requirements.len) invariant("a local scope's site has no literal arguments for its literal_requirements");
         const deferred: DeferredLiterals = .{ .edge = .{ .args = args, .module = self.module, .view = self.view, .env = self.env } };
         self.env = context.env;
@@ -6376,8 +6403,12 @@ pub const Builder = struct {
         const dicts = try self.localSchemeDictionaries(scheme, context, evidence, site);
         // The procedure's own scheme's literal arguments. The declaring
         // scope's reach it through that scope's table.
+        const declaring_module = self.module;
+        const declaring_view = self.view;
         const literals = try arena.alloc(Word, scheme.literal_requirements.len);
         if (edge) |use_edge| {
+            self.enterSiteView(site);
+            defer self.leaveSiteView(declaring_module, declaring_view);
             try self.fillLiteralArgs(null, use_edge, literals);
         } else {
             const bound_all = try std.mem.concat(self.allocator, TypeId, &.{ scope.bound, own_types });
@@ -6467,37 +6498,40 @@ pub const Builder = struct {
         return dicts;
     }
 
-    /// The function value of the local procedure a dispatch edge `node`
+    /// The function value of the local procedure the dispatch edge `node_id`
     /// selected, at the function type `fn_ty`. A method of a type declared
     /// in a function body is a local procedure of that body, which this
     /// body is, or is nested in.
-    pub fn localMethodValue(self: *Builder, node: static_dispatch.EvidenceNode, fn_ty: TypeId) Allocator.Error!LocalId {
-        const method = try self.localMethod(node);
+    pub fn localMethodValue(self: *Builder, node_id: static_dispatch.EvidenceNodeId, fn_ty: TypeId) Allocator.Error!LocalId {
+        const node = self.view.view.static_dispatch_plans.evidenceNode(node_id);
+        const method = try self.localMethod(node_id);
         const site = self.view;
         const declaring = self.program.moduleByIdx(node.target.module_idx);
         self.enterSiteView(declaring);
         defer self.leaveSiteView(site.index, site);
-        return try self.localProcInstanceValue(method.local, fn_ty, method.evidence, null, method.subst, site);
+        return try self.localProcInstanceValue(method.local, fn_ty, method.evidence, method.edge, method.subst, site);
     }
 
     /// `localMethodValue` as an immortal callable, which a dictionary holds.
-    pub fn localMethodWord(self: *Builder, node: static_dispatch.EvidenceNode, fn_ty: TypeId) Allocator.Error!Word {
-        const method = try self.localMethod(node);
+    pub fn localMethodWord(self: *Builder, node_id: static_dispatch.EvidenceNodeId, fn_ty: TypeId) Allocator.Error!Word {
+        const node = self.view.view.static_dispatch_plans.evidenceNode(node_id);
+        const method = try self.localMethod(node_id);
         const site = self.view;
         const declaring = self.program.moduleByIdx(node.target.module_idx);
         self.enterSiteView(declaring);
         defer self.leaveSiteView(site.index, site);
-        return try self.localProcWord(method.local, fn_ty, method.evidence, null, method.subst, site);
+        return try self.localProcWord(method.local, fn_ty, method.evidence, method.edge, method.subst, site);
     }
 
-    /// The local procedure a dispatch edge `node` selected, and the edge's
-    /// evidence and substitution of its scheme.
-    fn localMethod(self: *Builder, node: static_dispatch.EvidenceNode) Allocator.Error!struct { local: checked.LocalProcedureBinding, evidence: ?[]const static_dispatch.CheckedEvidence, subst: []const checked.CheckedTypeId } {
+    /// The local procedure the dispatch edge `node_id` selected, and the
+    /// edge's evidence, literal arguments, and substitution of its scheme.
+    fn localMethod(self: *Builder, node_id: static_dispatch.EvidenceNodeId) Allocator.Error!struct { local: checked.LocalProcedureBinding, evidence: ?[]const static_dispatch.CheckedEvidence, edge: ?checked.LiteralEdge, subst: []const checked.CheckedTypeId } {
+        const table = self.view.view.static_dispatch_plans;
+        const node = table.evidenceNode(node_id);
         const target = switch (node.target.kind) {
             .local_proc => |target| target,
             .procedure, .structural, .callable_binding => invariant("a local method value names a procedure that is not local"),
         };
-        const table = self.view.view.static_dispatch_plans;
         return .{
             .local = .{ .binder = target.binder, .expr = target.expr, .dispatch_scope = target.dispatch_scope },
             .evidence = switch (node.nested) {
@@ -6505,6 +6539,9 @@ pub const Builder = struct {
                 .from_callable => null,
                 .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
             },
+            // Callable-derived evidence carries no substitution, so checking
+            // records no literal edge for it.
+            .edge = if (node.nested == .from_callable) null else .{ .node = node_id },
             .subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len],
         };
     }
@@ -8493,7 +8530,7 @@ pub const Builder = struct {
                 const node = table.evidenceNode(node_id);
                 if (node.target.kind == .local_proc) {
                     const fn_ty = (try self.instantiationCallable(node.instantiation)) orelse try self.convert(node.target.callable_ty);
-                    return try self.localMethodWord(node, fn_ty);
+                    return try self.localMethodWord(node_id, fn_ty);
                 }
                 if (node.target.kind == .callable_binding) {
                     // The entry restores the value when called, so the
@@ -9981,7 +10018,7 @@ pub const Builder = struct {
                     // A method declared in a function body is a call of
                     // its local procedure's function value.
                     const fn_ty = try self.dispatchCallable(call_plan.resolution, call_plan.callable_ty);
-                    const value = try self.localMethodValue(node, fn_ty);
+                    const value = try self.localMethodValue(direct.evidence, fn_ty);
                     switch (call_plan.result_mode) {
                         .value, .parser_for, .encoder_for, .hash, .map, .map_effectful => {},
                         .equality => |equality| if (equality.negated) {
@@ -12288,7 +12325,7 @@ pub const Builder = struct {
                 const node = table.evidenceNode(direct.evidence);
                 if (node.target.kind == .local_proc) {
                     const fn_ty = try self.dispatchCallable(resolution, callable_ty);
-                    return try self.emitErasedCall(try self.localMethodValue(node, fn_ty), fn_ty, args, result_ty);
+                    return try self.emitErasedCall(try self.localMethodValue(direct.evidence, fn_ty), fn_ty, args, result_ty);
                 }
                 if (node.target.kind == .callable_binding) {
                     const fn_ty = try self.dispatchCallable(resolution, callable_ty);

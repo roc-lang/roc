@@ -3043,6 +3043,10 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "echo platform: recursive definitions share what they require of their types (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/recursive_group_requirements.roc", .exit = .success, .stdout_exact = recursive_group_requirements_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: recursive definitions share what they require of their types (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/recursive_group_requirements.roc", .exit = .success, .stdout_exact = recursive_group_requirements_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: recursive definitions share what they require of their types (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/recursive_group_requirements.roc", .exit = .success, .stdout_exact = recursive_group_requirements_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type converts its literals at each call's types (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_method_literals.roc", .exit = .success, .stdout_exact = "8 8.5 3\n(2, 5, 6)\n(2.5, 5, 6)\n4 z 3\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type converts its literals at each call's types (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_method_literals.roc", .exit = .success, .stdout_exact = "8 8.5 3\n(2, 5, 6)\n(2.5, 5, 6)\n4 z 3\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type converts its literals at each call's types (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_method_literals.roc", .exit = .success, .stdout_exact = "8 8.5 3\n(2, 5, 6)\n(2.5, 5, 6)\n4 z 3\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type converts its literals at each call's types (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_method_literals.roc", .exit = .success, .stdout_exact = "8 8.5 3\n(2, 5, 6)\n(2.5, 5, 6)\n4 z 3\n" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: another module calls recursive definitions that share requirements (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/recursive_group_import.roc", .exit = .success, .stdout_exact = recursive_group_import_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: another module calls recursive definitions that share requirements (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/recursive_group_import.roc", .exit = .success, .stdout_exact = recursive_group_import_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: another module calls recursive definitions that share requirements (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/recursive_group_import.roc", .exit = .success, .stdout_exact = recursive_group_import_stdout } } },
@@ -12453,6 +12457,21 @@ const recursive_group_requirements_stdout =
     \\{"v":5}
     \\{"v":3}
     \\4
+    \\{"v":"s"}
+    \\{"v":3}
+    \\{"v":"s"}
+    \\{"v":3}
+    \\{"v":41}
+    \\{"v":3}
+    \\{"v":41.0}
+    \\{"v":3}
+    \\{"inner":{"v":41.0}}
+    \\{"x":3,"y":7.0} {"x":"s","y":7.0} {"x":3,"y":7.0}
+    \\{"x":"s","y":4}
+    \\{"x":3,"y":7.0} {"x":"s","y":7.0} {"x":3,"y":7.0}
+    \\{"x":"s","y":4}
+    \\{"x":3,"y":4} {"x":"s","y":4}
+    \\3 3 v v
     \\41.0
     \\9
     \\1

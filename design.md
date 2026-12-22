@@ -7173,6 +7173,15 @@ definitions refer back to the binding, as a method `get` that a function
 `overlay` dispatches to and that calls `overlay` by name does. The pinned copies generalize with the binding, as
 the shared structure of an unannotated dispatch cycle does.
 
+A group that refers back to an enclosing one finishes first, but a variable
+its definitions share with the enclosing group generalizes only there. When an
+annotated definition's body holds such a variable in one of its slots, the
+scheme stays open past its own group's boundary: the boundary that generalizes
+the last of the slots relates the scheme's uses and publishes it
+(`PredeclaredSlots.open_at`), and a use made meanwhile is pinned at that
+boundary's rank. A slot judged earlier would look like one the scheme does not
+quantify, and its uses would all share one type.
+
 A rejected relation is a Type Mismatch at the use, naming the use's type
 and the definition's final one; the use becomes a runtime error and the
 definition keeps its scheme, as for any other rejected use. A body slot
@@ -7811,6 +7820,29 @@ its scheme states it. Otherwise the function depends on the type context of
 the definition around it, as one that names an enclosing type variable does, so
 it is never a promoted local procedure (`Check.LocalProcedureCandidate`), and
 its evidence comes from the enclosing scheme.
+
+A local binding with a type of its own is a step of the propagation between the
+definitions, because each use of it instantiates it separately. In
+
+```roc
+run = |n, v| {
+	again = |x| encode(x, n - 1)
+	"${again(v)} ${again("s")}"
+}
+```
+
+where `encode` is an annotated member that shares a hidden `b`, `again`
+quantifies the type of `x`, so the codec of `{ x : x, y : b }` is a requirement
+of `again`, and `run` requires the codec at each of the two types `again` is
+used at. The boundary therefore records references to such a binding as it
+records references to the definitions (`Check.in_flight_locals`), and each
+requirement stops at the innermost local function that quantifies one of its
+variables. That function states the requirement in its published evidence
+(`publishLocalSharedRequirement`), and its uses carry it further out. A
+requirement that no local function around a reference quantifies passes
+straight to the definition. A name for a definition, `g = show`, is a step in
+the same way: its uses take the requirements it quantifies from `g` and every
+other one from the reference it names.
 
 A definition whose references are only mentions takes no requirement from
 them: `_ = show` binds nothing, and a local `g = show` refers to `show` only
@@ -18144,7 +18176,10 @@ The kind rules:
   only classify a literal after the method signatures selected by all
   pre-boundary type evidence have propagated through the graph. Each defaulting
   round runs the same joint quiescence after its commits, with default-origin
-  diagnostics enabled for relations grounded by those commits. Still-flex
+  diagnostics enabled for relations grounded by those commits. A variable a
+  boundary leaves open can still be determined by the definition's uses, so a
+  codec that needs one waits for the scheme there, and only the finalization
+  rounds judge it undetermined. Still-flex
   receivers remain parked, so quiescence does not speculatively select or
   reject a method.
   A nested record pattern (`{ outer: { n } }`) is judged exactly as it is
