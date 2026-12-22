@@ -142,7 +142,7 @@ test "a nominal type whose is_eq takes another type rejects a string pattern" {
     try expectReports(
         \\Repro := { t : Str }.{
         \\    from_quote : Str -> Try(Repro, [BadQuotedBytes(Str)])
-        \\    from_quote = |t| Ok({ t })
+        \\    from_quote = |t| Ok({ t: t })
         \\
         \\    is_eq : Repro, Str -> Bool
         \\    is_eq = |_, _| True
