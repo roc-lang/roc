@@ -3,6 +3,7 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 import pf.Bench
 import pf.Fuzz
 import pf.Star
+import OraclePolicy
 
 ## Construction and rendering: `Set.from_list`, `Set.single`, `Set.empty`,
 ## `Set.with_capacity` and `Set.to_inspect`.
@@ -166,7 +167,8 @@ from_list_statement! = |shape, keys, form, removal| {
 	for k in hidden {
 		$hidden_cost = $hidden_cost + cost!(shape, k)
 	}
-	consumed = keeper.is_empty() and form % 2 == 0
+	form_kind = form % 5
+	consumed = keeper.is_empty() and (form_kind == 0 or form_kind == 2 or form_kind == 4)
 	snapshot = keeper.map(shape.token)
 	before = Star.live_alloc_count!()
 	built = Star.measure!("from_list", || Set.from_list(list))
@@ -175,8 +177,8 @@ from_list_statement! = |shape, keys, form, removal| {
 	released = if (consumed) owned + $hidden_cost + duplicates else 0
 	expected_live = before + allocations - released
 	actual = built.value.to_list().map(shape.token)
-	verdict = judge(expected, actual, expected_live, after, allocations)
-	if verdict != Correct or built.stats.reallocs != 0 {
+	verdict = judge(expected, actual, expected_live, after, OraclePolicy.measured_allocations(allocations))
+	if verdict != Correct or OraclePolicy.lss_violated(built.stats.reallocs != 0) {
 		crash "Set.from_list from a ${form_name(form)}: ${Str.inspect(verdict)}, members ${Str.inspect(actual)}, expected ${Str.inspect(expected)}, ${after.to_str()} live against ${expected_live.to_str()}, ${Str.inspect(built.stats)}"
 	}
 	if built.value.len() != expected.len() or built.value.is_empty() != expected.is_empty() or built.value.capacity() < expected.len() {
@@ -269,7 +271,7 @@ single_statement! = |shape, k, shared| {
 	one = Star.measure!("single", || Set.single(member))
 	allocations = one.stats.allocs + one.stats.reallocs
 	after = Star.live_alloc_count!()
-	verdict = judge([k], one.value.to_list().map(shape.token), before + allocations, after, allocations)
+	verdict = judge([k], one.value.to_list().map(shape.token), before + allocations, after, OraclePolicy.measured_allocations(allocations))
 	if verdict != Correct or !one.value.contains((shape.fresh)(k)) or one.value.len() != 1 {
 		crash "Set.single (shared: ${Str.inspect(shared)}): ${Str.inspect(verdict)}"
 	}
@@ -287,7 +289,7 @@ empty_statement! = |shape, requested| {
 	before = Star.live_alloc_count!()
 	nothing = Star.measure!("empty", || Set.empty())
 	expect_live!("Set.empty", before)
-	if nothing.stats.allocs != 0 or nothing.value.len() != 0 or !nothing.value.is_empty() or nothing.value.capacity() != 0 or nothing.value.contains((shape.fresh)(1)) {
+	if OraclePolicy.lss_violated(nothing.stats.allocs != 0) or nothing.value.len() != 0 or !nothing.value.is_empty() or nothing.value.capacity() != 0 or nothing.value.contains((shape.fresh)(1)) {
 		crash "Set.empty was not an unallocated empty set"
 	}
 	if Set.to_inspect(nothing.value) != "Set.from_list([])" {
@@ -297,7 +299,7 @@ empty_statement! = |shape, requested| {
 	room = Star.measure!("with_capacity", || Set.with_capacity(requested))
 	allocations = room.stats.allocs + room.stats.reallocs
 	expect_live!("Set.with_capacity", start + allocations)
-	if room.value.capacity() < requested or room.value.len() != 0 or allocations > 2 or (requested == 0 and allocations != 0) {
+	if room.value.capacity() < requested or room.value.len() != 0 or OraclePolicy.lss_violated(allocations > 2 or (requested == 0 and allocations != 0)) {
 		crash "Set.with_capacity(${requested.to_str()}) gave capacity ${room.value.capacity().to_str()} with ${allocations.to_str()} allocations"
 	}
 	if room.value.contains((shape.fresh)(0)) {
@@ -317,7 +319,7 @@ clear_statement! = |shape, keys, shared| {
 	cleared = Star.measure!("clear", || set.clear())
 	stats = cleared.stats
 	want = if (shared) 0 else room
-	if stats.allocs + stats.reallocs > 0 or stats.requested_bytes > 0 or !cleared.value.is_empty() or cleared.value.capacity() != want {
+	if OraclePolicy.lss_violated(stats.allocs + stats.reallocs > 0 or stats.requested_bytes > 0) or !cleared.value.is_empty() or cleared.value.capacity() != want {
 		crash "Set.clear (shared: ${Str.inspect(shared)}) left capacity ${cleared.value.capacity().to_str()} from ${room.to_str()}: ${Str.inspect(stats)}"
 	}
 	if keeper.to_list().map(shape.token) != (if (shared) first_seen(keys) else []) {
@@ -376,7 +378,7 @@ property = Fuzz.target_with!({
 	examples: cases.map(|(name, input)| Fuzz.example({ name, revision: "1", make: || input })),
 	generator: { keys: Fuzz.list(Fuzz.u8_in(0, 40), 48), form: Fuzz.u8_in(0, 4), removal: Fuzz.u8 }.Fuzz,
 	test!: |input| {
-		if input.keys.len() > 48 or input.keys.any(|k| k > 40) {
+		if input.keys.len() > 48 or input.keys.any(|k| k > 40) or input.form > 4 {
 			return Fuzz.reject
 		}
 		Star.expect_no_leaks!(|| check!(input))

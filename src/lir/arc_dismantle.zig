@@ -3966,7 +3966,11 @@ fn materializedPlaceLink(
     if (representative == target_index or projected_stmt[target_index].get() != read.stmt) return read.link;
     const representative_local: LIR.LocalId = @fromBackingInt(representative);
     if (!representativeHoldsTake(store, layouts, analysis, result, path_takes, representative_local)) return read.link;
-    return placeLinkOf(store, layouts, solution, read.stmt, .{ .target = assign.target, .op = LIR.RefOp.local(representative_local) });
+    // An owned target holds a unit of its own, so it starts its own place. The
+    // solution learns of this alias only once every component is solved, so a
+    // borrowed target links here without consulting its solved alias chain.
+    if (!solution.isBorrowed(assign.target)) return null;
+    return .{ .source = representative, .target = target_index, .kind = .alias };
 }
 
 /// Solve field takes and commit each component's base signatures before its

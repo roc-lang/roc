@@ -5,6 +5,7 @@ import pf.Star
 import pf.Bench
 import NumText
 import Prefix
+import OraclePolicy
 
 ## Random values of all thirteen numeric types, rendered by `to_str` and by
 ## `Str.inspect`, then followed by a terminator from `", ]\n"` and an arbitrary
@@ -46,7 +47,7 @@ round_trip! = |label, expected, text, case, ops, same| {
 		_ => crash "${label}.from_str failed to recover the original value from ${Str.inspect(text)}"
 	}
 	{ value: result, stats } = Star.measure!("parse bytes", || (ops.utf8_prefix)(joined))
-	if stats.allocs != 0 or stats.requested_bytes != 0 {
+	if OraclePolicy.lss_violated(stats.allocs != 0 or stats.requested_bytes != 0) {
 		crash "${label}: parsing the rendered value allocated"
 	}
 	match result {

@@ -3,6 +3,7 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 import pf.Fuzz
 import pf.Star
 import Approx
+import OraclePolicy
 
 Input := { a : F32, b_raw : F32, b_mode : U8, ulps : U8, rel_raw : U64, rel_mode : U8, abs_raw : F32, abs_mode : U8 }.{
 	parser_for : _
@@ -106,7 +107,7 @@ test! = |input| {
 
 	# Comparing scalar operands requires zero allocations and thus zero bytes.
 	{ value: result, stats } = Star.measure!("is_approx_eq", || F32.is_approx_eq(a, b, tol))
-	if stats.allocs != 0 or stats.reallocs != 0 or stats.requested_bytes != 0 {
+	if OraclePolicy.lss_violated(stats.allocs != 0 or stats.reallocs != 0 or stats.requested_bytes != 0) {
 		crash "unexpected allocation in F32.is_approx_eq"
 	}
 

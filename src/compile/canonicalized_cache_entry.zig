@@ -40,7 +40,7 @@ const DeclIndex = AST.DeclIndex;
 
 /// Version of the layout below. Folded into the cache entry's version hash,
 /// so a format change invalidates every stored entry.
-pub const format_version: u32 = 6;
+pub const format_version: u32 = 7;
 
 /// A readable source pin was checked against this version. Null means the
 /// caller did not report a recognized release/nightly version, which skips
@@ -94,6 +94,8 @@ pub const LocalImport = struct {
     import_name: []const u8,
     base: DeclIndex.Import.LocalBase,
     parent_count: u16,
+    /// Source span of the import, for reports about it.
+    region: base.Region,
 };
 
 /// The parse-stage facts one cache entry carries.
@@ -126,6 +128,8 @@ pub const StoredLocalImport = extern struct {
     name: StoredName,
     base: u16,
     parent_count: u16,
+    region_start: u32,
+    region_end: u32,
 };
 
 /// Whether the source declared a version pin, and whether the pin was checked
@@ -177,6 +181,8 @@ pub fn write(record: ParseStageRecord, gpa: Allocator, writer: *CompactWriter) A
         .name = try names.add(gpa, local_import.import_name),
         .base = @backingInt(local_import.base),
         .parent_count = local_import.parent_count,
+        .region_start = local_import.region.start.offset,
+        .region_end = local_import.region.end.offset,
     });
     var external_imports = try SafeList(StoredName).initCapacity(gpa, record.external_imports.len);
     for (record.external_imports) |name| _ = external_imports.appendAssumeCapacity(try names.add(gpa, name));
@@ -269,10 +275,12 @@ pub const View = struct {
     /// The `index`th local import. Its name borrows from the record.
     pub fn localImport(self: View, index: usize) LocalImport {
         const stored = self.local_imports[index];
+        if (base.checks_cache_contents and stored.region_start > stored.region_end) corrupt();
         return .{
             .import_name = self.name(stored.name),
             .base = storedEnum(DeclIndex.Import.LocalBase, stored.base),
             .parent_count = stored.parent_count,
+            .region = .{ .start = .{ .offset = stored.region_start }, .end = .{ .offset = stored.region_end } },
         };
     }
 
@@ -330,8 +338,8 @@ test "parse-stage record round-trips every field" {
         },
     };
     const local_imports = [_]LocalImport{
-        .{ .import_name = "Shared/Foo", .base = .importer, .parent_count = 0 },
-        .{ .import_name = "../Up", .base = .parent, .parent_count = 2 },
+        .{ .import_name = "Shared/Foo", .base = .importer, .parent_count = 0, .region = .{ .start = .{ .offset = 0 }, .end = .{ .offset = 17 } } },
+        .{ .import_name = "../Up", .base = .parent, .parent_count = 2, .region = .{ .start = .{ .offset = 18 }, .end = .{ .offset = 30 } } },
     };
     const external_imports = [_][]const u8{ "pf.Stdout", "json.Json" };
 
@@ -363,6 +371,8 @@ test "parse-stage record round-trips every field" {
         try std.testing.expectEqualStrings(expected.import_name, actual.import_name);
         try std.testing.expectEqual(expected.base, actual.base);
         try std.testing.expectEqual(expected.parent_count, actual.parent_count);
+        try std.testing.expectEqual(expected.region.start.offset, actual.region.start.offset);
+        try std.testing.expectEqual(expected.region.end.offset, actual.region.end.offset);
     }
 
     try std.testing.expectEqual(external_imports.len, view.external_imports.len);
