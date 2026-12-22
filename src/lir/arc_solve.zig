@@ -8685,7 +8685,16 @@ fn noteFieldRead(
     const container = marks.indexOf(container_local) orelse return;
     const take = switch (takes) {
         .none => false,
-        .stamped => store.stmtRowOrDefault(store.getCFStmtImmediate(@fromBackingInt(@intCast(stmt))).assign_ref.extra).take_kind == .take,
+        .stamped => stamped: {
+            const read = store.getCFStmtImmediate(@fromBackingInt(@intCast(stmt))).assign_ref;
+            if (store.stmtRowOrDefault(read.extra).take_kind != .take) break :stamped false;
+            // Emission releases a dying field by taking it and dropping it at
+            // once. That read hands its value to no one, so it neither
+            // carries the field's uniqueness nor speaks for the takes that
+            // do, on this path or any other.
+            const next = store.getCFStmtImmediate(read.next);
+            break :stamped next.* != .decref or next.decref.value != target_local;
+        },
         .set => |set| set.takes.isSet(stmt),
     };
     try reads.append(allocator, .{ .container = container, .target = target, .field = field, .stmt = stmt, .take = take });

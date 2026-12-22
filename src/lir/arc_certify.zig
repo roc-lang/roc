@@ -8253,6 +8253,84 @@ test "unique-argument certification rejects a multiply-defined local with a fore
     try testing.expect(std.mem.find(u8, f.diag.message(), "without a unique birth") != null);
 }
 
+/// A record holding one fresh string is built, then one arm of a switch
+/// copies the string and releases the record's own, and the other arm moves
+/// the string out into a check-free append. With `copied_before_move` the
+/// moving arm copies the string first.
+fn buildFieldMovedBesideReleasingArm(f: *CertifyTest, copied_before_move: bool) Allocator.Error!void {
+    const record = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = .str },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const cond = try f.local(.bool);
+    const left = try f.local(.str);
+    const right = try f.local(.str);
+    const number = try f.local(.i64);
+    const fresh = try f.local(.str);
+    const container = try f.local(record);
+    const copy = try f.local(.str);
+    const released = try f.local(.str);
+    const moved = try f.local(.str);
+    const result = try f.local(.str);
+    const concat_effect = try f.store.addRcEffect(LIR.LowLevel.str_concat.rcEffect());
+
+    const append = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = result,
+        .op = .str_concat,
+        .rc_effect = concat_effect,
+        .args = try f.store.addLocalSpan(&.{ moved, right }),
+        .extra = try f.store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .unique_args = 1 }),
+        .next = try f.ret(result),
+    } }, .test_fixture);
+    const move = try takeFieldStmt(f, moved, container, 0, append);
+    const release_field = try takeFieldStmt(f, released, container, 0, try f.decrefStmt(released, .str, try f.ret(copy)));
+    const copyThen = struct {
+        fn build(fixture: *CertifyTest, target: LIR.LocalId, source: LIR.LocalId, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
+            return fixture.store.addCFStmt(.{ .assign_ref = .{
+                .target = target,
+                .op = .field(source, 0),
+                .next = try fixture.increfStmt(target, .str, next),
+            } }, .test_fixture);
+        }
+    }.build;
+    const releasing_arm = try copyThen(f, copy, container, release_field);
+    const moving_arm = if (copied_before_move) try copyThen(f, try f.local(.str), container, move) else move;
+    const dispatch = try f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = cond,
+        .branches = try f.store.addCFSwitchBranches(&.{.{ .value = 1, .body = moving_arm }}),
+        .default_branch = releasing_arm,
+        .continuation = null,
+    } }, .test_fixture);
+    const build = try f.store.addCFStmt(.{ .assign_struct = .{
+        .target = container,
+        .fields = try f.store.addLocalSpan(&.{ fresh, number }),
+        .next = dispatch,
+    } }, .test_fixture);
+    const birth = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = fresh,
+        .op = .str_concat,
+        .rc_effect = concat_effect,
+        .args = try f.store.addLocalSpan(&.{ left, right }),
+        .next = try f.assignI64(number, build),
+    } }, .test_fixture);
+    _ = try f.addProc(&.{ cond, left, right }, birth, .str);
+}
+
+test "unique-argument certification keeps a moved field's birth beside an arm that copies and releases the field" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try buildFieldMovedBesideReleasingArm(&f, false);
+    try f.certifyUniqueArgsOnly();
+}
+
+test "unique-argument certification rejects a field moved after it was copied" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try buildFieldMovedBesideReleasingArm(&f, true);
+    try testing.expectError(error.Certification, f.certifyUniqueArgsOnly());
+    try testing.expect(std.mem.find(u8, f.diag.message(), "without a unique birth") != null);
+}
+
 test "certify accepts owned binding released once" {
     var f = try CertifyTest.init(testing.allocator);
     defer f.deinit();
