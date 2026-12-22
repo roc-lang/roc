@@ -40386,8 +40386,9 @@ helpers from dev binaries, and cross-builds the exhaustive corpus through the
 AArch64 dev backend so every supported operation/type lowering is instantiated.
 `zig build run-check-glue-abi` compiles
 generated Zig and C declarations for x86-64 and AArch64 Linux/macOS/Windows plus
-wasm, compiles Rust for native and wasm, and the native/wasm glue runtime matrix
-calls the generated contracts in both directions.
+arm32 Linux and wasm, and compiles Rust for native and wasm, and on Linux for
+arm32. The native/wasm glue runtime matrix calls the generated contracts in both
+directions.
 
 ### WebAssembly 1.0 SIMD legalization
 

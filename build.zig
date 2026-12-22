@@ -3570,11 +3570,12 @@ pub fn build(b: *std.Build) void {
     run_check_arm32_programs_step.dependOn(&run_arm32_programs_check.step);
 
     // Glue ABI locks compile the generated bindings themselves. Zig is checked
-    // for every native architecture/OS plus wasm, C is checked against the
-    // vector-heavy layout probe over the same matrix, and Rust is checked for
-    // the configured native target plus wasm (rustc requires an installed core
-    // library for each cross target). Native integration tests execute all
-    // three languages in both directions on each CI host OS/architecture.
+    // for every native architecture/OS plus arm32 Linux and wasm, C is checked
+    // against the vector-heavy layout probe over the same matrix, and Rust is
+    // checked for the configured native target plus wasm, and on Linux for
+    // arm32 (rustc requires an installed core library for each cross target).
+    // Native integration tests execute all three languages in both directions
+    // on each CI host OS/architecture.
     //
     // The Zig locks and the lock generator are compile steps, so they belong to
     // `build-check-glue-abi`. The C and Rust locks stay with the run step: they
