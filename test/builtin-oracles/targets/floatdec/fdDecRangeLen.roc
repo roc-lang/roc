@@ -4,6 +4,7 @@ import pf.Fuzz
 import pf.Star
 import DecModel
 import DecRangeModel
+import OraclePolicy
 
 ## A lower bound, a step and a member count from which `DecRangeModel`
 ## places the upper bound, plus an independent upper bound and the
@@ -140,7 +141,7 @@ test! : Input => Fuzz.Outcome
 test! = |input| {
 	c = case_of(input)
 	{ value: observed, stats } = Star.measure!("range_len", || lengths(c))
-	if stats.allocs != 0 or stats.reallocs != 0 or stats.requested_bytes != 0 {
+	if OraclePolicy.lss_violated(stats.allocs != 0 or stats.reallocs != 0 or stats.requested_bytes != 0) {
 		crash "unexpected allocation in Dec range length"
 	}
 	expected_items = DecRangeModel.prefix(c, limit)

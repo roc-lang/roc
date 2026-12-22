@@ -272,6 +272,14 @@ pub fn resolveVar(self: *Self, view_id: Var) Allocator.Error!Resolved {
     return .{ .var_ = view_id, .desc = descriptor };
 }
 
+/// Whether `view_id` is an unlisted-tags tail (`Descriptor.Word.unlistedTagsTail`):
+/// a view is one when the template root it projects is.
+pub fn isUnlistedTagsTail(self: *const Self, view_id: Var) bool {
+    if (@backingInt(view_id) < self.source_len) return self.source.isUnlistedTagsTail(view_id);
+    const node = self.nodes.items[@backingInt(view_id) - self.source_len];
+    return self.source.isUnlistedTagsTail(self.scopes.items[node.scope].dependencies.nodes.items[node.dependency].root);
+}
+
 /// Actuals are already in their caller's scope. Substitution returns them
 /// directly and never interprets their rigid names in the callee's scope.
 pub fn openNominalBacking(self: *Self, nominal: types.NominalType) Allocator.Error!?Var {
