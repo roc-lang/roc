@@ -410,6 +410,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_13757_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13758_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13800_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13839_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13795_test.zig"));
     std.testing.refAllDecls(@import("test/derived_codec_signature_test.zig"));
     std.testing.refAllDecls(@import("test/import_cycle_checked_test.zig"));
@@ -423,4 +424,5 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_13695_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13425_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13714_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14164_test.zig"));
 }
