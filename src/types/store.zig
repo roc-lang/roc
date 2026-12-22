@@ -138,6 +138,12 @@ const DerivedMapPlanEntry = struct {
     const SafeList = collections.SafeList(@This());
 };
 
+/// One declaration's entry in `Store.unlisted_tag_tails`.
+const UnlistedTagTail = struct {
+    decl: NominalDecl.Idx,
+    tail: Var,
+};
+
 /// One class's entry in `Store.tag_tail_closings`.
 const TagTailClosingEntry = struct {
     class: DescStore.Idx,
@@ -538,6 +544,17 @@ pub const Store = struct {
     /// serialized or cloned; sealing releases it.
     tag_tail_closings: std.ArrayListUnmanaged(TagTailClosingEntry) = .empty,
 
+    /// The unlisted-tags tail of each non-exhaustive nominal declaration
+    /// registered here (design.md "Non-Exhaustive Nominal Tag Unions"): one
+    /// variable per declaration, holding the empty tag union marked
+    /// `Desc.Word.unlistedTagsTail` at the outermost rank, which
+    /// every row a value of the declaration's type lifts ends in. Being the
+    /// same class for one declaration and different classes for two is what
+    /// lets a row lift into the declaration it already ended in and into no
+    /// other. Registration creates it, outside any probe; sealing releases
+    /// it, since only checking reads it.
+    unlisted_tag_tails: std.ArrayListUnmanaged(UnlistedTagTail) = .empty,
+
     /// Descriptors no slot names any more: a class merge keeps one side's
     /// descriptor and orphans the other's. The next class created takes the
     /// most recently freed one (and its `root_metas` entry) instead of
@@ -743,6 +760,7 @@ pub const Store = struct {
         // Canonicalization renumbers classes, and no report reads a closing
         // once checking has finished.
         self.tag_tail_closings.clearRetainingCapacity();
+        self.unlisted_tag_tails.clearRetainingCapacity();
         var columns = try SealColumns.init(self, fixed_vars);
         defer columns.deinit(self.gpa);
         holders.visitSealHolders(SealHolderVisitor(.keep){ .columns = &columns });
@@ -1040,7 +1058,10 @@ pub const Store = struct {
                 .alias, .nominal_type => row.payload[0],
                 .flex, .rigid, .field_presence, .err, .record, .tuple, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .tag_union, .empty_tag_union => 0,
             };
-            if (!std.meta.eql(row, self.descAt(desc_idx).encode(identity, self))) {
+            // The unlisted-tags tail mark is the stored word's alone.
+            var encoded = self.descAt(desc_idx).encode(identity, self);
+            encoded.word.setUnlistedTagsTail(row.word.unlistedTagsTail());
+            if (!std.meta.eql(row, encoded)) {
                 base.invariant("sealing left descriptor {d}'s stored row unlike its descriptor's encoding", .{index});
             }
             switch (row.word.kind) {
@@ -1536,6 +1557,8 @@ pub const Store = struct {
         self.undo_log = .empty;
         self.tag_tail_closings.deinit(self.gpa);
         self.tag_tail_closings = .empty;
+        self.unlisted_tag_tails.deinit(self.gpa);
+        self.unlisted_tag_tails = .empty;
         self.free_descs.deinit(self.gpa);
         self.free_descs = .empty;
         self.pending_free_descs.deinit(self.gpa);
@@ -1606,6 +1629,7 @@ pub const Store = struct {
             .derived_map_plans = try self.derived_map_plans.clone(gpa),
             .nominal_identities = try self.nominal_identities.clone(gpa),
             .alias_identities = try self.alias_identities.clone(gpa),
+            .unlisted_tag_tails = try self.unlisted_tag_tails.clone(gpa),
         };
     }
 
@@ -2041,6 +2065,9 @@ pub const Store = struct {
         // A whole row replaces the word, so it must not replace one a
         // generalization pass has marked.
         std.debug.assert(!self.descs.getWord(idx).marked());
+        // The unlisted-tags tail mark lives in the stored word alone, so a
+        // whole row that keeps the class an empty tag union must carry it.
+        std.debug.assert(!self.descs.getWord(idx).unlistedTagsTail() or row.word.kind != .empty_tag_union or row.word.unlistedTagsTail());
         try self.journalDescWrite(family, idx);
         if (self.descs.getWord(idx).kind != row.word.kind) self.class_watch.noteWrite(idx);
         if ((self.settled_descs.contains(idx) or self.function_free_descs.contains(idx)) and
@@ -3156,7 +3183,10 @@ pub const Store = struct {
     }
 
     /// Record the kind of a variable used as an extension. Aliases are
-    /// transparent; a known non-row is rejected by the annotation checker.
+    /// transparent; a known non-row is rejected by the annotation checker. A
+    /// flex that must stay a record row keeps that requirement: relating it
+    /// to the tag row's other uses reports the conflict. A rigid can hold
+    /// both, and checking rejects the tag row (`validateSettledValueRows`).
     pub fn requireTagRow(self: *Self, target_var: Var) Allocator.Error!void {
         return self.requireTagRowWith(.plain, target_var);
     }
@@ -3173,13 +3203,11 @@ pub const Store = struct {
             const resolved = self.resolveVarWord(current);
             const flags = resolved.word.flags();
             if (flags.requires_tag_row) return;
+            if (flags.requires_record_row and resolved.word.kind == .flex) return;
             switch (resolved.word.kind) {
                 .alias => current = self.aliasBackingVarAt(resolved.desc_idx),
                 .rigid, .flex, .tag_union => {
                     if (flags.uncommitted_record_tail or flags.frozen) return;
-                    // A class required to be a record row is no tag row; the
-                    // caller reports that conflict.
-                    std.debug.assert(!flags.requires_record_row);
                     var word = resolved.word;
                     word.setFlag(.requires_tag_row, true);
                     try self.setDescWord(family, resolved.desc_idx, word);
@@ -3190,9 +3218,14 @@ pub const Store = struct {
         }
     }
 
-    /// Record that a variable is a record row's extension, the record of the
-    /// other fields. Aliases are transparent; a structure already is or is not
-    /// a record, which relating it decides, so only a variable records it.
+    /// Record that a variable ending a record row is also named as a value
+    /// (`DescriptorFlags.requires_record_row`): a record pattern's `..rest`
+    /// binder, or a type variable an annotation writes after a record's `..`.
+    /// Aliases are transparent. An uncommitted record tail is a record row
+    /// already, and a flex that must stay a tag row keeps that requirement:
+    /// relating it to the record's other uses reports the conflict. A rigid
+    /// can hold both, and checking rejects the tag row
+    /// (`validateSettledValueRows`).
     pub fn requireRecordRow(self: *Self, target_var: Var) Allocator.Error!void {
         return self.requireRecordRowWith(.plain, target_var);
     }
@@ -3209,13 +3242,11 @@ pub const Store = struct {
             const resolved = self.resolveVarWord(current);
             const flags = resolved.word.flags();
             if (flags.requires_record_row) return;
+            if (flags.requires_tag_row and resolved.word.kind == .flex) return;
             switch (resolved.word.kind) {
                 .alias => current = self.aliasBackingVarAt(resolved.desc_idx),
                 .rigid, .flex => {
-                    if (flags.frozen) return;
-                    // A class required to be a tag row is no record row; the
-                    // caller reports that conflict.
-                    std.debug.assert(!flags.requires_tag_row);
+                    if (flags.uncommitted_record_tail or flags.frozen) return;
                     var word = resolved.word;
                     word.setFlag(.requires_record_row, true);
                     try self.setDescWord(family, resolved.desc_idx, word);
@@ -3925,6 +3956,7 @@ pub const Store = struct {
                     const existing = entries[mid].decl;
                     self.noteNominalDeclWrite(decl);
                     self.nominal_decls.set(existing, decl);
+                    if (decl.flags.non_exhaustive) try self.ensureUnlistedTagTail(existing);
                     return existing;
                 },
             }
@@ -3937,7 +3969,58 @@ pub const Store = struct {
             .statement = statement,
             .decl = decl_idx,
         });
+        if (decl.flags.non_exhaustive) try self.ensureUnlistedTagTail(decl_idx);
         return decl_idx;
+    }
+
+    /// Give a non-exhaustive declaration its unlisted-tags tail
+    /// (`unlisted_tag_tails`) unless it has one.
+    fn ensureUnlistedTagTail(self: *Self, decl_idx: NominalDecl.Idx) Allocator.Error!void {
+        for (self.unlisted_tag_tails.items) |entry| {
+            if (entry.decl == decl_idx) return;
+        }
+        const tail = try self.register(.{
+            .content = .{ .structure = .empty_tag_union },
+            .rank = Rank.outermost,
+        });
+        try self.markUnlistedTagsTail(tail);
+        try self.unlisted_tag_tails.append(self.gpa, .{ .decl = decl_idx, .tail = tail });
+    }
+
+    /// The unlisted-tags tail of `decl_idx`, a registered non-exhaustive
+    /// declaration (`unlisted_tag_tails`).
+    pub fn unlistedTagTail(self: *const Self, decl_idx: NominalDecl.Idx) Var {
+        for (self.unlisted_tag_tails.items) |entry| {
+            if (entry.decl == decl_idx) return entry.tail;
+        }
+        base.invariant("a non-exhaustive nominal declaration was registered without its unlisted-tags tail", .{});
+    }
+
+    /// Mark the empty tag union `var_` resolves to as an unlisted-tags tail
+    /// (`Desc.Word.unlistedTagsTail`): a declaration's own, or an imported
+    /// copy of one.
+    pub fn markUnlistedTagsTail(self: *Self, var_: Var) Allocator.Error!void {
+        const resolved = self.resolveVarWord(var_);
+        var word = resolved.word;
+        word.setUnlistedTagsTail(true);
+        try self.setDescWord(.plain, resolved.desc_idx, word);
+    }
+
+    /// Whether `var_` resolves to an unlisted-tags tail
+    /// (`Desc.Word.unlistedTagsTail`).
+    pub fn isUnlistedTagsTail(self: *const Self, var_: Var) bool {
+        return self.resolveVarWord(var_).word.unlistedTagsTail();
+    }
+
+    /// The declaration whose unlisted-tags tail `var_` is, if it is one
+    /// (`unlisted_tag_tails`). A copy of such a tail that no relation has
+    /// joined to it is none.
+    pub fn unlistedTagTailDecl(self: *const Self, var_: Var) ?NominalDecl.Idx {
+        const class = self.resolveVar(var_).desc_idx;
+        for (self.unlisted_tag_tails.items) |entry| {
+            if (self.resolveVar(entry.tail).desc_idx == class) return entry.decl;
+        }
+        return null;
     }
 
     /// Look up a nominal declaration by its key: the declaring module's
@@ -4446,7 +4529,9 @@ pub const Store = struct {
 
         var merged_desc = new_desc;
         merged_desc.flags = mergedFlags(new_desc.flags, types.ContentKind.of(new_desc.content), a_word, b_word);
-        return self.unionRows(family, a_data, a_word, b_data, b_word, try self.encodeDesc(merged_desc));
+        var merged_row = try self.encodeDesc(merged_desc);
+        merged_row.word.setUnlistedTagsTail(mergedUnlistedTagsTail(merged_row.word.kind, a_word, b_word));
+        return self.unionRows(family, a_data, a_word, b_data, b_word, merged_row);
     }
 
     /// One of the two classes a merge relates.
@@ -4507,6 +4592,7 @@ pub const Store = struct {
         std.debug.assert(!content.word.marked());
         var merged_row = content;
         merged_row.word.setFlags(mergedFlags(.{}, content.word.kind, a_word, b_word));
+        merged_row.word.setUnlistedTagsTail(mergedUnlistedTagsTail(content.word.kind, a_word, b_word));
         merged_row.word.rank = rank;
         return self.unionRows(family, a_data, a_word, b_data, b_word, merged_row);
     }
@@ -4529,6 +4615,13 @@ pub const Store = struct {
         }
     }
 
+    /// Whether the class two classes merge into is an unlisted-tags tail: an
+    /// unlisted-tags tail relates only to a flex or to another such tail, so
+    /// the class stays one.
+    fn mergedUnlistedTagsTail(merged_kind: types.ContentKind, a_word: Desc.Word, b_word: Desc.Word) bool {
+        return merged_kind == .empty_tag_union and (a_word.unlistedTagsTail() or b_word.unlistedTagsTail());
+    }
+
     /// The flags of the class two classes merge into, given the flags the
     /// merged descriptor states and the kind of content it holds.
     fn mergedFlags(
@@ -4544,10 +4637,11 @@ pub const Store = struct {
             (a_flags.annotation_tag_ext or b_flags.annotation_tag_ext);
         flags.bounded_row_ext = a_flags.bounded_row_ext or b_flags.bounded_row_ext;
         flags.requires_tag_row = a_flags.requires_tag_row or b_flags.requires_tag_row;
-        // Only a variable needs the record row requirement: structure states
-        // its own kind.
+        // An uncommitted record tail is a record row already, and a class
+        // that became structure is whatever row it is.
         flags.requires_record_row = (merged_kind == .flex or merged_kind == .rigid) and
-            (a_flags.requires_record_row or b_flags.requires_record_row);
+            (a_flags.requires_record_row or b_flags.requires_record_row) and
+            !(merged_kind == .flex and (a_flags.uncommitted_record_tail or b_flags.uncommitted_record_tail));
         flags.host_fixed_row = a_flags.host_fixed_row or b_flags.host_fixed_row;
         // A rejected dispatch edge is a fact about the constraint callable's
         // equivalence class, so merging two classes rejects the result if
@@ -4603,7 +4697,9 @@ pub const Store = struct {
         if ((kindIsLeaf(merged_row.word.kind) and
             (!kindIsLeaf(a_word.kind) or !kindIsLeaf(b_word.kind))) or
             !sameCopiedFlags(merged_row.word.flags(), a_word.flags()) or
-            !sameCopiedFlags(merged_row.word.flags(), b_word.flags()))
+            !sameCopiedFlags(merged_row.word.flags(), b_word.flags()) or
+            merged_row.word.unlistedTagsTail() != a_word.unlistedTagsTail() or
+            merged_row.word.unlistedTagsTail() != b_word.unlistedTagsTail())
         {
             self.ground_epoch +%= 1;
         }
@@ -4901,6 +4997,16 @@ pub const Store = struct {
         /// `DescStore.err_written` of `descs`, as 0 or 1.
         descs_err_written: u8,
         _padding: [6]u8 = @splat(0),
+
+        /// Each slot has one union rank and each descriptor one root meta,
+        /// so those lists grow in lockstep. Checked by
+        /// `validateSerializedRelocations`, which only Debug builds run over
+        /// cache entries (`base.checks_cache_contents`), where a failure is a
+        /// compiler invariant. Constant time.
+        pub fn validateShape(self: *const Serialized) error{CorruptArtifact}!void {
+            if (self.union_ranks.len != self.slots.words.len) return error.CorruptArtifact;
+            if (self.root_metas.len() != self.descs.backing.len()) return error.CorruptArtifact;
+        }
 
         /// Serialize a Store into this Serialized struct, appending data to the writer
         pub fn serialize(
@@ -7219,6 +7325,44 @@ test "Store.Serialized roundtrip" {
     try std.testing.expectEqual(@as(usize, 2), writable_fields.len);
     try std.testing.expectEqual(null, writable_fields.items(.presence)[0].presenceVar());
     try std.testing.expectEqual(field_presence, writable_fields.items(.presence)[1].presenceVar());
+}
+
+test "debug cache checks report a Store.Serialized whose lockstep lists differ in length" {
+    const gpa = std.testing.allocator;
+    const CompactWriter = collections.CompactWriter;
+
+    var store = try Store.init(gpa);
+    defer store.deinit();
+    const flex = try store.fresh();
+    _ = try store.freshFromContent(Content{ .structure = .empty_record });
+    _ = try store.freshRedirect(flex);
+
+    var writer = CompactWriter.init();
+    defer writer.deinit(gpa);
+    const header = try writer.appendAlloc(gpa, Store.Serialized);
+    try header.serialize(&store, gpa, &writer);
+    const bytes = try gpa.alignedAlloc(u8, CompactWriter.SERIALIZATION_ALIGNMENT, writer.total_bytes);
+    defer gpa.free(bytes);
+    _ = try writer.writeToBuffer(bytes);
+    const loaded: *Store.Serialized = @ptrCast(@alignCast(bytes.ptr));
+    try collections.validateSerializedRelocations(Store.Serialized, loaded, bytes.len);
+
+    // A header a writer bug left with a slot without a union rank. The
+    // shortened list still lies inside the buffer, so only the shape check
+    // reports it.
+    loaded.union_ranks.len -= 1;
+    loaded.union_ranks.capacity -= 1;
+    try std.testing.expectError(error.CorruptArtifact, collections.validateSerializedRelocations(Store.Serialized, loaded, bytes.len));
+    loaded.union_ranks.len += 1;
+    loaded.union_ranks.capacity += 1;
+
+    // A header a writer bug left with a descriptor without a root meta,
+    // every root meta column shortened alike.
+    inline for (comptime std.meta.fieldNames(@TypeOf(loaded.root_metas.columns))) |name| {
+        @field(loaded.root_metas.columns, name).len -= 1;
+        @field(loaded.root_metas.columns, name).capacity -= 1;
+    }
+    try std.testing.expectError(error.CorruptArtifact, collections.validateSerializedRelocations(Store.Serialized, loaded, bytes.len));
 }
 
 test "Store.Serialized bytes are a function of the stored types" {

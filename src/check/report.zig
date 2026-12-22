@@ -184,8 +184,6 @@ pub const ReportBuilder = struct {
     /// explains that conflict at the context's region instead of comparing the
     /// operands, whose difference it would not show.
     method_conflict: ?MethodConflict = null,
-    /// The row variable whose kind refused the type mismatch being reported.
-    row_kind_refusal: ?problem_mod.RowKindRefusal = null,
     /// When the current mismatch refused a use's record a field its function
     /// built it without, the report explains that refusal, so the generic
     /// missing-field hint is left out.
@@ -258,7 +256,6 @@ pub const ReportBuilder = struct {
         self.typo_suggestions.clearRetainingCapacity();
         self.record_pattern_hint = null;
         self.method_conflict = null;
-        self.row_kind_refusal = null;
         self.record_gained_field = false;
         self.mismatch_leaf = null;
         self.effectful_body = null;
@@ -688,8 +685,6 @@ pub const ReportBuilder = struct {
             try report.document.addCodeBlock(expected_type_str);
         }
 
-        if (self.row_kind_refusal) |refusal| try self.appendRowKindRefusal(&report, refusal);
-
         // Print static hints
         for (hints, 0..) |hint, i| {
             if (i == 0) try report.document.addLineBreak();
@@ -1027,7 +1022,6 @@ pub const ReportBuilder = struct {
                     if (mismatch.leaf) |leaf| return self.buildInterpolationTieReport(tie, leaf);
                 }
                 self.method_conflict = mismatch.method_conflict;
-                self.row_kind_refusal = mismatch.row_kind_refusal;
                 self.record_gained_field = if (mismatch.record_tail_refusal) |refusal| refusal == .added_field else false;
                 if (mismatch.leaf) |leaf| self.mismatch_leaf = .{ .root = mismatch.types, .leaf = leaf };
                 self.effectful_body = mismatch.effectful_body;
@@ -1195,8 +1189,6 @@ pub const ReportBuilder = struct {
             .optional_access_of_required_field => |data| return self.buildOptionalAccessOfRequiredFieldReport(data),
             .derived_parser_error_row => |data| return self.buildDerivedParserErrorRowReport(data),
             .derived_codec_open_record => |data| return self.buildDerivedCodecOpenRecordReport(data),
-            .row_kind_type_argument => |data| return self.buildRowKindTypeArgumentReport(data),
-            .row_kind_conflict => |data| return self.buildRowKindConflictReport(data),
             .unset_of_required_field => |data| return self.buildUnsetOfRequiredFieldReport(data),
             .unset_of_defaulted_field => |data| return self.buildUnsetOfDefaultedFieldReport(data),
             .effectful_default_value => |data| return self.buildEffectfulDefaultValueReport(data),
@@ -1237,6 +1229,7 @@ pub const ReportBuilder = struct {
             .try_operator_expr => |ctx| self.buildTryOperatorExprReport(mismatch.types, ctx),
             .try_operator_value => |ctx| self.buildTryOperatorValueReport(mismatch.types, ctx),
             .statement_value => self.buildStatementValueReport(mismatch.types, mismatch.actual_region),
+            .var_update_call => |ctx| self.buildVarUpdateCallReport(mismatch.types, mismatch.actual_region, ctx),
             .early_return => self.buildEarlyReturnReport(mismatch.types, mismatch.actual_region),
             .try_operator => |ctx| self.buildTryOperatorReport(mismatch.types, mismatch.actual_region, ctx),
             .nominal_constructor => |ctx| switch (ctx.backing_type) {
@@ -1869,6 +1862,71 @@ pub const ReportBuilder = struct {
                 },
             },
         );
+    }
+
+    /// Build a report for a var update call whose method's result does not
+    /// fit the reassignment the call desugars to.
+    fn buildVarUpdateCallReport(self: *Self, types: TypePair, actual_region: Region, ctx: Context.VarUpdateCallContext) Allocator.Error!Report {
+        const var_text = self.can_ir.getIdent(ctx.var_ident);
+        const var_name = D.ident(ctx.var_ident).withAnnotation(.inline_code);
+        switch (ctx.form) {
+            .statement => {
+                const meaning = try std.fmt.allocPrint(self.gpa, "{s} = {s}.method(args)", .{ var_text, var_text });
+                defer self.gpa.free(meaning);
+                const as_value = try std.fmt.allocPrint(self.gpa, "result = {s}->method(args)", .{var_text});
+                defer self.gpa.free(as_value);
+                return try self.makeMismatchReport(
+                    .{ .direct = actual_region },
+                    &.{
+                        D.bytes("This var update call stores its method's result back in"),
+                        var_name,
+                        D.bytes(", but the result does not have").withNoPrecedingSpace(),
+                        var_name,
+                        D.bytes("'s type.").withNoPrecedingSpace(),
+                    },
+                    &.{D.bytes("The method returns:")},
+                    types.actual_snapshot,
+                    &.{ D.bytes("But"), var_name, D.bytes("has the type:") },
+                    types.expected_snapshot,
+                    &.{
+                        &.{
+                            D.bytes("Hint:").withAnnotation(.emphasized),
+                            D.bytes("Written as a statement, the call means"),
+                            D.bytes(meaning).withAnnotation(.inline_code),
+                            D.bytes(". If the method returns a pair of a result and the updated value, use the call as a value instead, as in").withNoPrecedingSpace(),
+                            D.bytes(as_value).withAnnotation(.inline_code),
+                            D.bytes(".").withNoPrecedingSpace(),
+                        },
+                    },
+                );
+            },
+            .expression => {
+                const meaning = try std.fmt.allocPrint(self.gpa, "(result, {s}) = {s}.method(args)", .{ var_text, var_text });
+                defer self.gpa.free(meaning);
+                return try self.makeMismatchReport(
+                    .{ .direct = actual_region },
+                    &.{
+                        D.bytes("This var update call is used as a value, so its method must return a pair of the call's value and the updated"),
+                        var_name,
+                        D.bytes(".").withNoPrecedingSpace(),
+                    },
+                    &.{D.bytes("The method returns:")},
+                    types.actual_snapshot,
+                    &.{ D.bytes("But it needs to return a pair whose second element has"), var_name, D.bytes("'s type:").withNoPrecedingSpace() },
+                    types.expected_snapshot,
+                    &.{
+                        &.{
+                            D.bytes("Hint:").withAnnotation(.emphasized),
+                            D.bytes("Used as a value, the call means"),
+                            D.bytes(meaning).withAnnotation(.inline_code),
+                            D.bytes(". To store the method's result in").withNoPrecedingSpace(),
+                            var_name,
+                            D.bytes("instead, write the call as a statement on its own line."),
+                        },
+                    },
+                );
+            },
+        }
     }
 
     /// Build a report for early return type mismatch
@@ -4410,91 +4468,6 @@ pub const ReportBuilder = struct {
         return report;
     }
 
-    /// What a row variable of `kind` stands for.
-    fn rowKindRest(kind: problem_mod.RowKind) []const u8 {
-        return switch (kind) {
-            .record => "the rest of a record's fields",
-            .tag_union => "the rest of a tag union's tags",
-        };
-    }
-
-    fn rowKindTypeName(kind: problem_mod.RowKind) []const u8 {
-        return switch (kind) {
-            .record => "record",
-            .tag_union => "tag union",
-        };
-    }
-
-    /// Explain that a row variable can only be a row of its kind, after a
-    /// mismatch it refused. When the relation already settled the variable to a type of its kind,
-    /// the types shown say everything, and nothing is added.
-    fn appendRowKindRefusal(self: *Self, report: *Report, refusal: problem_mod.RowKindRefusal) Allocator.Error!void {
-        switch (self.snapshots.?.getContent(refusal.variable)) {
-            .flex, .rigid => {},
-            .alias, .structure, .recursive, .err => return,
-        }
-        const variable = try report.addOwnedString(try self.getFormattedString(refusal.variable));
-        try report.document.addLineBreaks(2);
-        try D.renderSlice(&.{
-            D.bytes(variable).withAnnotation(.inline_code),
-            D.bytes("stands for"),
-            D.bytes(rowKindRest(refusal.kind)),
-            D.bytes(", so it can only be a").withNoPrecedingSpace(),
-            D.bytes(rowKindTypeName(refusal.kind)),
-            D.bytes("type."),
-        }, self, report);
-    }
-
-    fn buildRowKindTypeArgumentReport(self: *Self, data: problem_mod.RowKindTypeArgument) Allocator.Error!Report {
-        const type_name = if (self.import_mapping.get(data.type_name)) |display_ident| display_ident else data.type_name;
-        var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error, .source);
-        errdefer report.deinit();
-        try D.renderSliceInto(&.{D.bytes("This type argument can't be used here.")}, self, &report, &report.headline);
-        try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
-        try report.document.addLineBreak();
-        const argument = try report.addOwnedString(try self.getFormattedString(data.argument));
-        const type_name_text = try report.addOwnedString(self.module_env.getIdent(type_name));
-        try D.renderSlice(&.{
-            D.bytes(type_name_text).withAnnotation(.inline_code),
-            D.bytes("uses this argument as"),
-            D.bytes(rowKindRest(data.kind)),
-            D.bytes(", so it has to be a").withNoPrecedingSpace(),
-            D.bytes(rowKindTypeName(data.kind)),
-            D.bytes("type."),
-            D.bytes(argument).withAnnotation(.inline_code),
-            D.bytes("is not a"),
-            D.bytes(rowKindTypeName(data.kind)),
-            D.bytes("type."),
-        }, self, &report);
-        return report;
-    }
-
-    fn buildRowKindConflictReport(self: *Self, data: problem_mod.RowKindConflict) Allocator.Error!Report {
-        const other_kind: problem_mod.RowKind = switch (data.kind) {
-            .record => .tag_union,
-            .tag_union => .record,
-        };
-        var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error, .source);
-        errdefer report.deinit();
-        const variable = try report.addOwnedString(try self.getFormattedString(data.variable));
-        try D.renderSliceInto(&.{
-            D.bytes(variable).withAnnotation(.inline_code),
-            D.bytes("can't be the rest of both a tag union and a record."),
-        }, self, &report, &report.headline);
-        try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
-        try report.document.addLineBreak();
-        try D.renderSlice(&.{
-            D.bytes("It is already used as"),
-            D.bytes(rowKindRest(other_kind)),
-            D.bytes(", so it can't also be").withNoPrecedingSpace(),
-            D.bytes(switch (data.kind) {
-                .record => "the rest of this record's fields.",
-                .tag_union => "the rest of this tag union's tags.",
-            }),
-        }, self, &report);
-        return report;
-    }
-
     /// Build a report for a derived parser or encoder requested for a record
     /// whose row is still open in its definition's type.
     fn buildDerivedCodecOpenRecordReport(
@@ -6202,6 +6175,25 @@ pub const ReportBuilder = struct {
             },
             .plain_record => |plain_row| try self.renderPlainRowRefusal(report, plain_row, .record),
             .plain_tag_union => |plain_row| try self.renderPlainRowRefusal(report, plain_row, .tag_union),
+            .closed_tags_non_exhaustive => |nominal| {
+                try D.renderSlice(&.{
+                    D.typeIdent(nominal).withAnnotation(.inline_code),
+                    D.bytes("is declared non-exhaustive: its tag list ends with"),
+                    D.bytes("..").withAnnotation(.inline_code),
+                    D.bytes(", so it may gain more tags later. This tag union has exactly the tags a").withNoPrecedingSpace(),
+                    D.bytes("match").withAnnotation(.inline_code),
+                    D.bytes("or pattern handles, so it can't hold a value of a type that may gain tags."),
+                }, self, report);
+                try report.document.addLineBreaks(2);
+                try D.renderSlice(&.{
+                    D.bytes("Hint:").withAnnotation(.emphasized),
+                    D.bytes("Wherever these tags are handled, handle every other tag too, for example with a"),
+                    D.bytes("_").withAnnotation(.inline_code),
+                    D.bytes("branch in a"),
+                    D.bytes("match").withAnnotation(.inline_code),
+                    D.bytes(".").withNoPrecedingSpace(),
+                }, self, report);
+            },
         }
     }
 
@@ -7310,20 +7302,24 @@ pub const ReportBuilder = struct {
         try D.renderSlice(&.{
             D.bytes("Calling a method on"),
             var_name,
+            D.bytes("with"),
+            D.bytes(".").withAnnotation(.inline_code),
             D.bytes("does not change"),
             var_name,
-            D.bytes(". To update").withNoPrecedingSpace(),
+            D.bytes(". To store the updated copy in").withNoPrecedingSpace(),
             var_name,
-            D.bytes(", reassign it:").withNoPrecedingSpace(),
+            D.bytes(", call the method with").withNoPrecedingSpace(),
+            D.bytes("->").withAnnotation(.inline_code),
+            D.bytes("instead:"),
         }, self, &report);
         try report.document.addLineBreak();
 
-        const reassignment = try std.fmt.allocPrint(self.gpa, "{s} = {s}", .{
+        const update_call = try std.fmt.allocPrint(self.gpa, "{s}->{s}", .{
             self.can_ir.getIdent(data.var_ident),
-            self.source[data.expr_region.start.offset..data.expr_region.end.offset],
+            self.source[data.method_name_region.start.offset..data.expr_region.end.offset],
         });
-        defer self.gpa.free(reassignment);
-        try report.document.addCodeBlock(try report.addOwnedString(reassignment));
+        defer self.gpa.free(update_call);
+        try report.document.addCodeBlock(try report.addOwnedString(update_call));
 
         return report;
     }
