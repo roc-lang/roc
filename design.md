@@ -5875,16 +5875,22 @@ no reports. No module is registered for the missing file; its path is recorded
 in the owning package's `PackageState.missing_import_sources`, which keeps it
 among the build's watch inputs. Which imports are missing is an input of
 checking that neither the module's source nor its resolved imports carry, so
-the typing cache key hashes their names. The report is made when the importing
-module's canonicalized environment is installed (`applyCanonicalizedModule`),
-the point at which a cold and a cached module both have their source. An entry
-module—one the build was given rather than one an import selected—is never
-missing in this sense: its own parse task reads its source or already holds it.
+the typing cache key hashes their names. The report is made where the rejection
+is recorded, when the importing module's imports are registered
+(`registerDiscoveredImports`), so no later failure of a dependency or of the
+build can hide it. A parse result owns the source the report quotes. A
+canonicalized-cache hit delivers its parse stage before its environment is
+loaded, so that result borrows the source and line starts from the task, and
+the task's own result, which is always handled later, owns them even when the
+load runs out of memory (`UnfinishedLoad`). An entry module—one the build was
+given rather than one an import selected—is never missing in this sense: its
+own parse task reads its source or already holds it.
 
-Only the absence of the file is a rejection. A file that exists and cannot be
-read, a path whose state cannot be determined, and a file that disappears
-between resolution and its read are operational failures that abort the
-operation, as below. So is a missing root file, which no import selected.
+Only the absence of the file is a rejection. A path that descends through a
+file which is not a directory names no file, so it is one. A file that exists
+and cannot be read, a path whose state cannot be determined, and a file that
+disappears between resolution and its read are operational failures that abort
+the operation, as below. So is a missing root file, which no import selected.
 
 An import cycle is resolved the same way. Its members wait on each other, so
 they are still pending when the coordinator has no task queued or running; by
@@ -34882,6 +34888,10 @@ the spec is checked, the plugin's stamp is verified against the checked
 root's identity, and the marshaller reads the entrypoint's host boundary
 (below), which is the host ABI the plugin's wrapper was compiled against
 under either strategy (`InstalledGlueSpec`).
+
+However it would run, a spec with error diagnostics is refused once they are
+rendered (`checkGlueSpec`, `UnitImageGlueGenerator.prepare`): `roc glue` runs
+none of it and writes no file, and `roc install` installs no plugin.
 
 A glue spec is an app on the glue platform, so its program is rooted and
 divided exactly as a composed dev run's is: the spec and every module it
