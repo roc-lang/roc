@@ -3369,6 +3369,25 @@ test "check type - def - nested lambda with wrong annotation" {
     try checkTypesModule(source, .fail, "Type Mismatch");
 }
 
+test "check type - def - a body-free declaration with an erroneous annotation is not retired" {
+    {
+        var env = try TestEnv.init("Test",
+            \\missing : U64 -> Missing
+        );
+        defer env.deinit();
+        try testing.expect(env.module_env.store.getExpr(try env.defExpr("missing")) == .e_anno_only);
+    }
+    {
+        var env = try TestEnv.initHosted("Effect",
+            \\Effect := [].{
+            \\    call! : U64 => Missing
+            \\}
+        );
+        defer env.deinit();
+        try testing.expect(env.module_env.store.getExpr(try env.defExpr("Effect.call!")) == .e_hosted_lambda);
+    }
+}
+
 test "check type - def - wrong arg" {
     const source =
         \\main! = |_| {}
