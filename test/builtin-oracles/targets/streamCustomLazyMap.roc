@@ -5,6 +5,7 @@ import pf.Fuzz
 import pf.Star
 import PullTrace
 import PullStream
+import OraclePolicy
 
 Case : { items : List(Str), layers : U8, pulls : U8, known : Bool }
 
@@ -103,7 +104,7 @@ check! = |case| {
 			mapped
 		},
 	)
-	if build.stats.allocs + build.stats.reallocs > 16 or build.stats.requested_bytes > 2048 {
+	if OraclePolicy.lss_violated(build.stats.allocs + build.stats.reallocs > 16 or build.stats.requested_bytes > 2048) {
 		crash "building a lazy stream exceeded its fixed-size budget"
 	}
 	result = Star.measure!(
@@ -114,7 +115,7 @@ check! = |case| {
 			drive!(build.value, limit)
 		},
 	)
-	failure = judge(expected, result.value, result.stats.allocs + result.stats.reallocs, result.stats.requested_bytes)
+	failure = judge(expected, result.value, OraclePolicy.measured_allocations(result.stats.allocs + result.stats.reallocs), OraclePolicy.measured_allocations(result.stats.requested_bytes))
 	if failure != Correct {
 		crash "mapped stream ${Str.inspect(failure)}: ${Str.inspect(expected)}, ${Str.inspect(result)}"
 	}
