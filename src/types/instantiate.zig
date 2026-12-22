@@ -1643,11 +1643,11 @@ pub const Instantiator = struct {
 
         // Every copy of a frozen class would be the same ground type, and no
         // write reaches it through another occurrence, so the class itself
-        // stands for the copy whatever the copy's rank behavior. A copy that
-        // opens closed rows is not the same type.
+        // stands for the copy whatever the copy's rank behavior, named by its
+        // anchor. A copy that opens closed rows is not the same type.
         if (!force_root_copy and resolved.word.flags().frozen and self.opened_closed_exts == null) {
             self.shared_any = true;
-            try machine.value_stack.append(self.store.gpa, self.store.frozenAnchor(desc_idx));
+            try machine.value_stack.append(self.store.gpa, resolved_var);
             return true;
         }
 

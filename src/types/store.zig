@@ -468,13 +468,12 @@ pub const Store = struct {
     /// cloned, or relocated; released when the store is sealed.
     backing_openings: instantiate.BackingOpenings = .{},
 
-    /// For each frozen class (see `DescriptorFlags.frozen`), keyed by its
-    /// descriptor, the variable it was frozen at. A merge leaves a frozen
-    /// class's descriptor in place but may hand its checked representative to
-    /// another member; a write aimed at that member hands the class back to
-    /// this anchor before detaching the member. Runtime-only: frozen classes
-    /// are thawed before a store is serialized or cloned.
-    frozen_anchors: collections.DenseMap(DescStore.Idx, Var),
+    /// Every variable a class was frozen at (see `DescriptorFlags.frozen`). An
+    /// anchor is part of the type it was frozen in, never an occurrence of its
+    /// own, so no write changes one, including the anchor of a frozen class
+    /// that merged into another. Runtime-only: frozen classes are thawed
+    /// before a store is serialized or cloned.
+    frozen_anchors: collections.DenseMap(Var, void),
     /// The members of the frozen class `detachOccurrence` is splitting.
     /// Runtime-only scratch, reused across detaches.
     detach_members_scratch: std.ArrayListUnmanaged(Var) = .empty,
@@ -2244,7 +2243,7 @@ pub const Store = struct {
 
     /// Put a dead descriptor on the free list, forgetting everything the
     /// store itself remembers about it by index: a settled mark, a watch,
-    /// a frozen anchor, a derived map plan, and a tag tail closing. The caller has reserved the
+    /// a derived map plan, and a tag tail closing. The caller has reserved the
     /// list's room.
     fn recycleDesc(self: *Self, desc_idx: DescStore.Idx) void {
         std.debug.assert(!self.probe_open);
@@ -2252,7 +2251,6 @@ pub const Store = struct {
         if (index < self.settled_descs.bits.bit_length) self.settled_descs.bits.unset(index);
         if (index < self.function_free_descs.bits.bit_length) self.function_free_descs.bits.unset(index);
         if (index < self.class_watch.watched.bit_length) self.class_watch.watched.unset(index);
-        if (self.descs.getWord(desc_idx).flags().frozen) _ = self.frozen_anchors.remove(desc_idx);
         const plan_slot = self.derivedMapPlanSlot(desc_idx);
         if (plan_slot.found) _ = self.derived_map_plans.orderedRemove(plan_slot.index);
         const closing_slot = self.tagTailClosingSlot(desc_idx);
@@ -2790,17 +2788,8 @@ pub const Store = struct {
         var word = self.descs.getWord(storage.desc_idx);
         word.setFlag(.frozen, true);
         word.rank = .outermost;
-        try self.frozen_anchors.put(storage.desc_idx, var_);
+        try self.frozen_anchors.put(var_, {});
         try self.setDescWordUnguarded(.plain, storage.desc_idx, word);
-    }
-
-    /// The variable that stands for the frozen class at `desc_idx` wherever a
-    /// type refers to it: no write ever changes an anchor, while any other
-    /// member may be detached from the class.
-    pub fn frozenAnchor(self: *const Self, desc_idx: DescStore.Idx) Var {
-        std.debug.assert(self.descs.getWord(desc_idx).flags().frozen);
-        return self.frozen_anchors.get(desc_idx) orelse
-            base.invariant("a frozen type class has no anchor", .{});
     }
 
     /// End every class's freeze; afterwards the store holds no frozen class.
@@ -2808,7 +2797,7 @@ pub const Store = struct {
         self.debugAssertUnsealed();
         var anchors = self.frozen_anchors.constIterator();
         while (anchors.next()) |entry| {
-            const idx = entry.key_ptr.*;
+            const idx = self.resolveStorageRoot(entry.key_ptr.*).desc_idx;
             var word = self.descs.getWord(idx);
             word.setFlag(.frozen, false);
             try self.setDescWordUnguarded(.plain, idx, word);
@@ -2818,24 +2807,19 @@ pub const Store = struct {
 
     /// When `target_var` is a member of a frozen class, detach it into a class
     /// of its own holding the same type, so a write aimed at it changes it
-    /// alone. A class whose checked representative is `target_var` is first
-    /// handed back to its anchor. Returns false when `target_var` is the
-    /// anchor itself, which no write may change.
+    /// alone. Returns false when `target_var` is an anchor, which no write may
+    /// change.
     inline fn isolateFromFrozenClass(self: *Self, comptime family: WriteFamily, target_var: Var) Allocator.Error!bool {
         if (self.frozen_anchors.count() == 0) return true;
         return self.isolateFromFrozenClassSlow(family, target_var);
     }
 
     fn isolateFromFrozenClassSlow(self: *Self, comptime family: WriteFamily, target_var: Var) Allocator.Error!bool {
-        var class = self.resolveStorageRoot(target_var);
+        const class = self.resolveStorageRoot(target_var);
         if (!class.desc.flags.frozen) return true;
         if (family == .unifier and self.probe_open) unreachable; // the unifier writes content only to variables, and a frozen class is ground
-        const anchor = self.frozenAnchor(class.desc_idx);
-        if (target_var == anchor) return false;
-        if (class.meta.checked_var == target_var) {
-            try self.setRootMeta(family, class.desc_idx, .{ .checked_var = anchor });
-            class.meta.checked_var = anchor;
-        }
+        if (self.frozen_anchors.contains(target_var)) return false;
+        std.debug.assert(class.meta.checked_var != target_var);
         try self.detachOccurrence(class, target_var);
         var desc = class.desc;
         desc.flags.frozen = false;
@@ -4740,10 +4724,11 @@ pub const Store = struct {
     }
 
     /// `union_` when either class is frozen. The merged class keeps the frozen
-    /// descriptor, which already holds the type both sides agreed on, and `b`
-    /// stays the checked representative as in every merge. Relating a frozen
-    /// class to an error leaves the two classes apart: the error side is
-    /// already poisoned, and the frozen side must not change.
+    /// descriptor, which already holds the type both sides agreed on, and its
+    /// anchor stays the checked representative, so a frozen class has one
+    /// identity for as long as it is frozen. Relating a frozen class to an
+    /// error leaves the two classes apart: the error side is already poisoned,
+    /// and the frozen side must not change.
     fn unionWithFrozen(
         self: *Self,
         comptime family: WriteFamily,
@@ -4764,7 +4749,7 @@ pub const Store = struct {
                 base.invariant("a rejected dispatch callable was related to a frozen type class", .{});
             }
         }
-        try self.linkStorageRoots(family, a, b, frozen.desc_idx, b.meta.checked_var);
+        try self.linkStorageRoots(family, a, b, frozen.desc_idx, frozen.meta.checked_var);
         try self.freeDesc(family, other.desc_idx, other.storage_var);
     }
 
@@ -6124,16 +6109,17 @@ fn expectFrozenEmptyRecord(store: *const Store, var_: Var) error{ TestExpectedEq
     try std.testing.expectEqual(Rank.outermost, resolved.desc.rank);
 }
 
-test "a merge with a frozen class keeps its descriptor and the second operand's identity" {
+test "a merge with a frozen class keeps its descriptor and its identity" {
     const gpa = std.testing.allocator;
     var store = try Store.init(gpa);
     defer store.deinit();
 
     const class = try frozenClassWithUse(&store);
+    try std.testing.expectEqual(class.anchor, store.resolveVar(class.use).var_);
     const later = try store.fresh();
     try store.union_(later, class.use, .{ .content = .{ .flex = Flex.init() }, .rank = @fromBackingInt(3) });
     try expectFrozenEmptyRecord(&store, later);
-    try std.testing.expectEqual(class.use, store.resolveVar(class.anchor).var_);
+    try std.testing.expectEqual(class.anchor, store.resolveVar(later).var_);
 }
 
 /// The descriptor index `var_`'s storage root names.
@@ -6220,7 +6206,7 @@ test "a recycled descriptor is neither settled nor watched" {
     try std.testing.expect(!(index < store.class_watch.watched.bit_length and store.class_watch.watched.isSet(index)));
 }
 
-test "a merge of two frozen classes drops the dead descriptor's anchor" {
+test "a merge of two frozen classes keeps both anchors" {
     const gpa = std.testing.allocator;
     var store = try Store.init(gpa);
     defer store.deinit();
@@ -6229,13 +6215,19 @@ test "a merge of two frozen classes drops the dead descriptor's anchor" {
     const second = try frozenClassWithUse(&store);
     const first_desc = storageDescIdx(&store, first.anchor);
     const second_desc = storageDescIdx(&store, second.anchor);
-    try std.testing.expectEqual(@as(usize, 2), store.frozen_anchors.count());
 
     try store.union_(first.use, second.use, .{ .content = .{ .structure = .empty_record }, .rank = Rank.outermost });
     try std.testing.expectEqual(second_desc, store.resolveVar(first.anchor).desc_idx);
-    try std.testing.expect(!store.frozen_anchors.contains(first_desc));
-    try std.testing.expectEqual(second.anchor, store.frozen_anchors.get(second_desc).?);
+    try std.testing.expectEqual(second.anchor, store.resolveVar(first.anchor).var_);
     try std.testing.expectEqual(first_desc, store.free_descs.items[store.free_descs.items.len - 1]);
+
+    // Types still refer to both anchors, so a mismatch at either leaves it as
+    // it is.
+    const mismatch = try store.fresh();
+    try store.poisonOnMismatch(first.anchor, mismatch);
+    try std.testing.expectEqual(Content.err, store.resolveVar(mismatch).desc.content);
+    try expectFrozenEmptyRecord(&store, first.anchor);
+    try expectFrozenEmptyRecord(&store, second.anchor);
 
     // The reissued descriptor is an ordinary class: not frozen, not anchored.
     const reissued = try store.fresh();
@@ -6361,7 +6353,7 @@ test "a probe frees nothing until it is kept and reissues no freed descriptor" {
     }
 }
 
-test "poisoning a frozen class's checked representative detaches it alone" {
+test "poisoning a use of a frozen class detaches it alone" {
     const gpa = std.testing.allocator;
     var store = try Store.init(gpa);
     defer store.deinit();

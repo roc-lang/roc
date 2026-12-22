@@ -13443,7 +13443,7 @@ fn instantiateVarPolarized(
         defer self.releaseGroundMarks(&marks);
         if (opened_marker_exts.items.len == 0 and marks.isGround(self.types.resolveVar(instantiated).var_)) {
             try self.freezeGroundClasses(&marks);
-            try self.ground_polarized_instances.put(self.gpa, instance_key, self.sharedOccurrence(instantiated));
+            try self.ground_polarized_instances.put(self.gpa, instance_key, self.types.resolveVar(instantiated).var_);
         } else if (reads_every_recorded_subtree) {
             try self.debugAssertMaximalGroundSubtreeCopies(&marks, recorded_subtrees.?);
         } else {
@@ -13691,14 +13691,6 @@ fn freezeGroundClasses(self: *Self, marks: *const GroundMarks) Allocator.Error!v
     }
 }
 
-/// The variable through which a type may refer to `var_`'s class for as long
-/// as the module is checked: the anchor of a frozen class, and `var_` itself
-/// otherwise.
-fn sharedOccurrence(self: *const Self, var_: Var) Var {
-    const resolved = self.types.resolveVar(var_);
-    return if (resolved.desc.flags.frozen) self.types.frozenAnchor(resolved.desc_idx) else var_;
-}
-
 /// Hand an instantiation of a type declaration the marker pre-walk outcome
 /// recorded at the same position, or have it record one. The pre-walk reads
 /// the declaration's committed type graph and the declaration-position facts
@@ -13877,9 +13869,8 @@ const ExpectedTypeBackup = struct {
 /// it stays pristine.
 fn expectedTypeBackup(self: *Self, expected_var: Var, env: *Env) std.mem.Allocator.Error!ExpectedTypeBackup {
     // A frozen class never changes, so its anchor already is the copy.
-    if (self.types.resolveVar(expected_var).desc.flags.frozen) {
-        return .{ .var_ = self.sharedOccurrence(expected_var), .shared = true };
-    }
+    const expected = self.types.resolveVar(expected_var);
+    if (expected.desc.flags.frozen) return .{ .var_ = expected.var_, .shared = true };
     const hash = try self.groundTypeHash(expected_var);
     if (hash) |key| {
         if (self.ground_expected_backups.get(key)) |cached| {
