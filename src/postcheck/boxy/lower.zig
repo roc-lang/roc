@@ -5790,7 +5790,7 @@ fn seedUnitWorkers(program: *Program) Allocator.Error!void {
             // "Loop Step Slots").
             if (program.returnsIterator(worker)) _ = try program.reuseVariant(worker, .slot);
         }
-        var seeded_local_procedures: std.AutoHashMapUnmanaged(ExprId, void) = .empty;
+        var seeded_local_procedures: collections.DenseMapUnmanaged(ExprId, void) = .empty;
         defer seeded_local_procedures.deinit(program.allocator);
         for (view.view.method_registry.entries.items()) |entry| {
             const target = entry.target orelse continue;
@@ -5836,7 +5836,7 @@ fn seedUnitWorkers(program: *Program) Allocator.Error!void {
 /// local procedures the method refers to. `seeded` holds the local procedures
 /// of `view` already set up, so each is visited once however many methods
 /// refer to it.
-fn seedLocalMethod(program: *Program, view: *const types.ModuleView, method: ExprId, seeded: *std.AutoHashMapUnmanaged(ExprId, void)) Allocator.Error!void {
+fn seedLocalMethod(program: *Program, view: *const types.ModuleView, method: ExprId, seeded: *collections.DenseMapUnmanaged(ExprId, void)) Allocator.Error!void {
     const bodies = view.bodies();
     var pending: std.ArrayList(ExprId) = .empty;
     defer pending.deinit(program.allocator);
