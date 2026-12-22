@@ -13255,7 +13255,10 @@ test "a task still running when the coordinator shuts down can run a session of 
                 var wake = reservation;
                 wake.deinit();
                 std.atomic.spinLoopHint();
-            } else |err| if (err != error.Closed) @panic("post-check test could not poll the worker queue");
+            } else |err| switch (err) {
+                error.Closed => {},
+                else => @panic("post-check test could not poll the worker queue"),
+            }
             const task: post_check_executor.Task = .{ .id = 0, .context = &self.inner_runs, .run = Inner.run };
             var completions: [3]post_check_executor.Completion = undefined;
             self.executor.run(&.{ task, task, task }, &completions) catch
