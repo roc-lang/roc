@@ -56,43 +56,43 @@
         // Net effect: these stay correct on any CPU of their architecture no
         // matter which `-Dcpu` roc itself is built with.
         .roc_deps_aarch64_macos_none = .{
-            .url = "https://github.com/roc-lang/roc-bootstrap/releases/download/zig-0.17.0/aarch64-macos-none.tar.xz",
-            .hash = "N-V-__8AAPOuPRLK1oNUw3WwQQzBRNkTOff2oOlXtnscSdOO",
+            .url = "https://github.com/roc-lang/roc-bootstrap/releases/download/zig-0.17.0-1/aarch64-macos-none.tar.xz",
+            .hash = "N-V-__8AAAOvPRKmqt4_mm3nBX0D6utRFoY3t4oua6aJx86B",
             .lazy = true,
         },
         .roc_deps_aarch64_linux_musl = .{
-            .url = "https://github.com/roc-lang/roc-bootstrap/releases/download/zig-0.17.0/aarch64-linux-musl.tar.xz",
-            .hash = "N-V-__8AAI28HhhG0Nx8NG4UWcEadzHaIBt4m-lIs_M-xRNP",
+            .url = "https://github.com/roc-lang/roc-bootstrap/releases/download/zig-0.17.0-1/aarch64-linux-musl.tar.xz",
+            .hash = "N-V-__8AAJ28HhgERPlSx4FOp-X95D5h1ybV0RoR-J7kdg8U",
             .lazy = true,
         },
         .roc_deps_aarch64_windows_gnu = .{
-            .url = "https://github.com/roc-lang/roc-bootstrap/releases/download/zig-0.17.0/aarch64-windows-gnu.zip",
-            .hash = "N-V-__8AAILeexlcrD3R0nKDv_nFeowG7dLWpZuQCMjeMgN_",
+            .url = "https://github.com/roc-lang/roc-bootstrap/releases/download/zig-0.17.0-1/aarch64-windows-gnu.zip",
+            .hash = "N-V-__8AAJLeexmzwtUnTnyqoWy6IX9w2SGhYNNXH8ZczNtn",
             .lazy = true,
         },
         .roc_deps_arm_linux_musleabihf = .{
-            .url = "https://github.com/roc-lang/roc-bootstrap/releases/download/zig-0.17.0/arm-linux-musleabihf.tar.xz",
-            .hash = "N-V-__8AAMGvTxiyNmCHtvc7ThHsFU25_TnBjl1zIDWh_0g_",
+            .url = "https://github.com/roc-lang/roc-bootstrap/releases/download/zig-0.17.0-1/arm-linux-musleabihf.tar.xz",
+            .hash = "N-V-__8AANGvTxhb1fWtL9K7l1I70CCvmIWHBvKbSx5YK-nc",
             .lazy = true,
         },
         .roc_deps_x86_linux_musl = .{
-            .url = "https://github.com/roc-lang/roc-bootstrap/releases/download/zig-0.17.0/x86-linux-musl.tar.xz",
-            .hash = "N-V-__8AAFEjaRWoQd3IMN0XCm8oziHcSolDSrLVXTQgcIWd",
+            .url = "https://github.com/roc-lang/roc-bootstrap/releases/download/zig-0.17.0-1/x86-linux-musl.tar.xz",
+            .hash = "N-V-__8AAGEjaRX0d6X04_ZUJ25aIAZte1yByEelq1hXjE6N",
             .lazy = true,
         },
         .roc_deps_x86_64_linux_musl = .{
-            .url = "https://github.com/roc-lang/roc-bootstrap/releases/download/zig-0.17.0/x86_64-linux-musl.tar.xz",
-            .hash = "N-V-__8AAFRVFhloG5rlb8GkGn4-7ays_ZfWOq4W_pi1ETcU",
+            .url = "https://github.com/roc-lang/roc-bootstrap/releases/download/zig-0.17.0-1/x86_64-linux-musl.tar.xz",
+            .hash = "N-V-__8AAFRVFhkctyb4RtKm9vExMivKQKkRStyb1puy5M4W",
             .lazy = true,
         },
         .roc_deps_x86_64_macos_none = .{
-            .url = "https://github.com/roc-lang/roc-bootstrap/releases/download/zig-0.17.0/x86_64-macos-none.tar.xz",
-            .hash = "N-V-__8AADTKtxK-zH-_M4lsXzYzvaCcHdcoPvm_kQvmKaoG",
+            .url = "https://github.com/roc-lang/roc-bootstrap/releases/download/zig-0.17.0-1/x86_64-macos-none.tar.xz",
+            .hash = "N-V-__8AAETKtxLQAEX7wv1HF5GWpOydvAh8g_qR6C3z35Gv",
             .lazy = true,
         },
         .roc_deps_x86_64_windows_gnu = .{
-            .url = "https://github.com/roc-lang/roc-bootstrap/releases/download/zig-0.17.0/x86_64-windows-gnu.zip",
-            .hash = "N-V-__8AAG24mBxL085Yl7ox-jj-YgHWzMXsf6uj7SH6LnxQ",
+            .url = "https://github.com/roc-lang/roc-bootstrap/releases/download/zig-0.17.0-1/x86_64-windows-gnu.zip",
+            .hash = "N-V-__8AAHe4mBz9n3WDgHPGBbuBBs4CaLlwXQufWNxANHqL",
             .lazy = true,
         },
         // No runtime dispatch, and nothing that would benefit from it: every

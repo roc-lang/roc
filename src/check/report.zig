@@ -89,6 +89,7 @@ const HostedUnboxedFunction = problem_mod.HostedUnboxedFunction;
 const PolymorphicRecursion = problem_mod.PolymorphicRecursion;
 const HostedFunctionNotEffectful = problem_mod.HostedFunctionNotEffectful;
 const HostedTypeVariableNotBoxed = problem_mod.HostedTypeVariableNotBoxed;
+const HostedTypeVariableWithoutSource = problem_mod.HostedTypeVariableWithoutSource;
 const HostBoundaryOpenRow = problem_mod.HostBoundaryOpenRow;
 const HostBoundaryOptionalField = problem_mod.HostBoundaryOptionalField;
 const AnnotationOnlyValue = problem_mod.AnnotationOnlyValue;
@@ -1163,6 +1164,9 @@ pub const ReportBuilder = struct {
             },
             .hosted_type_variable_not_boxed => |data| {
                 return self.buildHostedTypeVariableNotBoxedReport(data);
+            },
+            .hosted_type_variable_without_source => |data| {
+                return self.buildHostedTypeVariableWithoutSourceReport(data);
             },
             .host_boundary_open_row => |data| {
                 return self.buildHostBoundaryOpenRowReport(data);
@@ -5802,6 +5806,26 @@ pub const ReportBuilder = struct {
         });
     }
 
+    fn buildHostedTypeVariableWithoutSourceReport(self: *Self, data: HostedTypeVariableWithoutSource) Allocator.Error!Report {
+        const explanation = [_]D{
+            D.bytes("The host has to be able to build every value this hosted function gives back from the values Roc gives it, using an argument's value directly, a parameter of a function the host returns, or the result of a callback it can call because it has everything that callback needs. Nothing Roc gives the host supplies a value of this type where the result needs one. Every caller chooses the variable's type, and the host cannot know which type was chosen, so it has no value of that type to give. Take an argument whose type fixes the variable, like a"),
+            D.bytes("Box(a)").withAnnotation(.inline_code),
+            D.bytes("or a typed handle such as"),
+            D.bytes("Capability(a)").withAnnotation(.inline_code),
+            D.bytes("."),
+        };
+        if (data.variable) |variable| {
+            return self.buildHighlightedRegionReport("Hosted Type Variable Has No Source", "The host has no way to obtain a value of this type variable's type.", .runtime_error, data.region, &([_]D{
+                D.bytes("The result of this hosted function mentions the type variable"),
+                D.ident(variable).withAnnotation(.inline_code),
+                D.bytes("."),
+            } ++ explanation));
+        }
+        return self.buildHighlightedRegionReport("Hosted Type Variable Has No Source", "The host has no way to obtain a value of this type variable's type.", .runtime_error, data.region, &([_]D{
+            D.bytes("The result of this hosted function mentions a type variable."),
+        } ++ explanation));
+    }
+
     fn buildPolymorphicProvidedFunctionReport(self: *Self, data: problem_mod.PolymorphicProvidedFunction) Allocator.Error!Report {
         var report = try Report.init(self.gpa, "Polymorphic Provided Function", "A function provided to the host cannot have type variables.", .runtime_error, .source);
         errdefer report.deinit();
@@ -5851,7 +5875,9 @@ pub const ReportBuilder = struct {
     }
 
     fn buildEffectfulExpectReport(self: *Self, data: EffectfulExpect) Allocator.Error!Report {
-        return self.buildEffectCauseReport("Effectful Expect", "This expect", " while evaluating its condition.", data.region, data.cause, "Keep expect conditions pure, and test effectful behavior from a function body instead.");
+        var report = try self.buildEffectCauseReport("Effectful Expect", "This expect", " while evaluating its condition.", data.region, data.cause, "Keep expect conditions pure, and test effectful behavior from a function body instead.");
+        report.expect_performs_effects = true;
+        return report;
     }
 
     /// A report on `region` whose headline is `subject`, what makes it
@@ -6973,6 +6999,76 @@ pub const ReportBuilder = struct {
         return report;
     }
 
+    /// List a non-exhaustive report's missing patterns. When the check
+    /// stopped looking before counting the rest, the list says it holds
+    /// examples; when it counted them, it says how many more there are.
+    fn appendMissingPatterns(self: *Self, report: *Report, range: problem_mod.MissingPatternsRange, unlisted: problem_mod.UnlistedMissingPatterns) Allocator.Error!void {
+        try D.renderSlice(&.{
+            D.bytes(switch (unlisted) {
+                .none, .counted => "Missing patterns:",
+                .uncounted => "Here are some examples of missing patterns:",
+            }),
+        }, self, report);
+        try report.document.addLineBreak();
+
+        const missing_patterns = self.problems.getMissingPatterns(range);
+        for (missing_patterns) |pattern_idx| {
+            const pattern = self.problems.getExtraString(pattern_idx);
+            const owned_pattern = try report.addOwnedString(pattern);
+            try report.document.addText("    ");
+            try report.document.addCodeBlock(owned_pattern);
+            try report.document.addLineBreak();
+        }
+        switch (unlisted) {
+            .none, .uncounted => {},
+            .counted => |count| {
+                // "...and 18,446,744,073,709,551,615 more." fits in 48 bytes.
+                var digits: [20]u8 = undefined;
+                const plain = std.fmt.bufPrint(&digits, "{d}", .{count}) catch unreachable; // a u64 has at most 20 digits
+                var buf: [48]u8 = undefined;
+                var len: usize = 0;
+                for ("...and ") |c| {
+                    buf[len] = c;
+                    len += 1;
+                }
+                for (plain, 0..) |digit, i| {
+                    if (i > 0 and (plain.len - i) % 3 == 0) {
+                        buf[len] = ',';
+                        len += 1;
+                    }
+                    buf[len] = digit;
+                    len += 1;
+                }
+                for (" more.") |c| {
+                    buf[len] = c;
+                    len += 1;
+                }
+                try report.document.addText("    ");
+                try report.document.addText(buf[0..len]);
+                try report.document.addLineBreak();
+            },
+        }
+    }
+
+    /// Explain that a missing pattern stands for the tags a non-exhaustive
+    /// nominal type does not list, when one does.
+    fn appendUnlistedTagsExplanation(self: *Self, report: *Report, type_name: problem_mod.ExtraStringIdx, site: enum { match, destructure }) Allocator.Error!void {
+        if (type_name.count == 0) return;
+        const name = try report.addOwnedString(self.problems.getExtraString(type_name));
+        try report.document.addLineBreak();
+        try D.renderSlice(&.{
+            D.bytes(name).withAnnotation(.type_variable),
+            D.bytes("is declared non-exhaustive: its tag list ends with"),
+            D.bytes("..").withAnnotation(.inline_code),
+            D.bytes(", so it may gain more tags later.").withNoPrecedingSpace(),
+            D.bytes(switch (site) {
+                .match => "A match on it needs a branch that handles tags it does not list yet, even when every tag it lists today has a branch.",
+                .destructure => "A pattern on it cannot cover every value, even when it names every tag the type lists today.",
+            }),
+        }, self, report);
+        try report.document.addLineBreak();
+    }
+
     fn buildNonExhaustiveMatchReport(self: *Self, data: NonExhaustiveMatch) Allocator.Error!Report {
         var report = try Report.init(self.gpa, "Non Exhaustive Match", "This match expression doesn't cover all possible cases.", .runtime_error, .source);
         errdefer report.deinit();
@@ -6990,19 +7086,8 @@ pub const ReportBuilder = struct {
         try report.document.addAnnotated(condition_type, .type_variable);
         try report.document.addLineBreaks(2);
 
-        try D.renderSlice(&.{
-            D.bytes("Missing patterns:"),
-        }, self, &report);
-        try report.document.addLineBreak();
-
-        const missing_patterns = self.problems.getMissingPatterns(data.missing_patterns);
-        for (missing_patterns) |pattern_idx| {
-            const pattern = self.problems.getExtraString(pattern_idx);
-            const owned_pattern = try report.addOwnedString(pattern);
-            try report.document.addText("    ");
-            try report.document.addCodeBlock(owned_pattern);
-            try report.document.addLineBreak();
-        }
+        try self.appendMissingPatterns(&report, data.missing_patterns, data.unlisted_missing);
+        try self.appendUnlistedTagsExplanation(&report, data.unlisted_tags_type, .match);
 
         try report.document.addLineBreak();
         try D.renderSlice(&.{
@@ -7036,19 +7121,8 @@ pub const ReportBuilder = struct {
         try report.document.addAnnotated(value_type, .type_variable);
         try report.document.addLineBreaks(2);
 
-        try D.renderSlice(&.{
-            D.bytes("Missing patterns:"),
-        }, self, &report);
-        try report.document.addLineBreak();
-
-        const missing_patterns = self.problems.getMissingPatterns(data.missing_patterns);
-        for (missing_patterns) |pattern_idx| {
-            const pattern = self.problems.getExtraString(pattern_idx);
-            const owned_pattern = try report.addOwnedString(pattern);
-            try report.document.addText("    ");
-            try report.document.addCodeBlock(owned_pattern);
-            try report.document.addLineBreak();
-        }
+        try self.appendMissingPatterns(&report, data.missing_patterns, data.unlisted_missing);
+        try self.appendUnlistedTagsExplanation(&report, data.unlisted_tags_type, .destructure);
 
         if (data.empirical) {
             try report.document.addLineBreak();

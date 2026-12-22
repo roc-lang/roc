@@ -406,6 +406,7 @@ fn addTokenNote(ctx: ParseReportContext, report: *reporting.Report) Allocator.Er
         token_tag == .KwDbg or
         token_tag == .KwElse or
         token_tag == .KwExpect or
+        token_tag == .KwExpectBang or
         token_tag == .KwExposes or
         token_tag == .KwExposing or
         token_tag == .KwFor or
@@ -1078,6 +1079,15 @@ pub const TypeDeclKind = enum {
     where_alias,
 };
 
+/// Whether an `expect` may run effects.
+pub const ExpectKind = enum(u8) {
+    /// `expect`: a pure condition, run wherever its statement runs.
+    pure,
+    /// `expect!`: an effectful condition, written only at the top level and
+    /// run only by `roc test` through the platform's isolated-effects host.
+    effectful,
+};
+
 /// Which iteration protocol a `for` loop uses.
 pub const ForKind = enum(u8) {
     /// `for`: calls `iter` on the operand and pulls items with the pure `next`.
@@ -1108,6 +1118,7 @@ pub const Statement = union(enum) {
     },
 
     expect: struct {
+        kind: ExpectKind,
         body: Expr.Idx,
         region: TokenizedRegion,
     },
@@ -1326,7 +1337,10 @@ pub const Statement = union(enum) {
                 try tree.endNode(begin, attrs);
             },
             .expect => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "s-expect", a.region);
+                const begin = try ast.beginSexprNodeAt(env, tree, switch (a.kind) {
+                    .pure => "s-expect",
+                    .effectful => "s-expect-effectful",
+                }, a.region);
                 const attrs = tree.beginNode();
 
                 try ast.store.getExpr(a.body).pushToSExprTree(gpa, env, ast, tree);
@@ -2260,8 +2274,14 @@ pub const ExposedItem = union(enum) {
 /// A targets section in a platform header
 pub const TargetsSection = struct {
     inputs_dir: ?Token.Idx, // "inputs_dir:" directive string literal
-    entries: TargetEntry.Span, // per-target entries
+    /// Per-target entries, and the section's `isolated` entry if it has one.
+    entries: TargetEntry.Span,
     region: TokenizedRegion,
+
+    /// The name of the entry that is not a target: its record maps each
+    /// input file an isolated-effects link replaces to the file replacing
+    /// it. The entries of that record are named by string content tokens.
+    pub const isolated_entry_name = "isolated";
 
     pub const Idx = enum(u32) { _ };
 };
@@ -2818,6 +2838,13 @@ pub const Expr = union(enum) {
         elem_token: Token.Idx,
         region: TokenizedRegion,
     },
+    /// An access with nothing after its dot: `value.` or `f(x).`. It is a
+    /// syntax error, reported when it is parsed, that keeps its receiver.
+    incomplete_access: struct {
+        /// The expression before the dot
+        expr: Expr.Idx,
+        region: TokenizedRegion,
+    },
     arrow_call: ArrowCall,
     bin_op: BinOp,
     suffix_single_question: Unary,
@@ -2909,7 +2936,7 @@ pub const Expr = union(enum) {
     /// Extract the region from any Expr variant
     pub fn to_tokenized_region(self: @This()) TokenizedRegion {
         return switch (self) {
-            inline .ident, .int, .frac, .typed_int, .typed_frac, .string, .multiline_string, .typed_string, .typed_multiline_string, .tag, .list, .record, .tuple, .field_access, .method_call, .tuple_access, .arrow_call, .lambda, .record_updater, .bin_op, .unary_op, .suffix_single_question, .apply, .if_then_else, .if_without_else, .match, .dbg, .crash, .block, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .for_expr, .malformed, .string_part, .single_quote => |v| v.region,
+            inline .ident, .int, .frac, .typed_int, .typed_frac, .string, .multiline_string, .typed_string, .typed_multiline_string, .tag, .list, .record, .tuple, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .lambda, .record_updater, .bin_op, .unary_op, .suffix_single_question, .apply, .if_then_else, .if_without_else, .match, .dbg, .crash, .block, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .for_expr, .malformed, .string_part, .single_quote => |v| v.region,
         };
     }
 
@@ -3267,6 +3294,12 @@ pub const Expr = union(enum) {
                 const begin = try ast.beginSexprNodeAt(env, tree, "e-malformed", a.region);
                 try tree.pushStringPair("reason", @tagName(a.reason));
                 try tree.endNodeWithoutChildren(begin);
+            },
+            .incomplete_access => |a| {
+                const begin = try ast.beginSexprNodeAt(env, tree, "e-incomplete-access", a.region);
+                const attrs = tree.beginNode();
+                try ast.store.getExpr(a.expr).pushToSExprTree(gpa, env, ast, tree);
+                try tree.endNode(begin, attrs);
             },
             .suffix_single_question => |a| {
                 const begin = try ast.beginSexprNodeAt(env, tree, "e-question-suffix", a.region);

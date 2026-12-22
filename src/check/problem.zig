@@ -19,6 +19,7 @@ pub const Store = store.Store;
 // Re-export all problem data types
 pub const ExtraStringIdx = types.ExtraStringIdx;
 pub const MissingPatternsRange = types.MissingPatternsRange;
+pub const UnlistedMissingPatterns = types.UnlistedMissingPatterns;
 pub const RelationOwner = types.RelationOwner;
 
 // Type mismatch types
@@ -99,6 +100,7 @@ pub const HostedUnboxedFunction = types.HostedUnboxedFunction;
 pub const PolymorphicRecursion = types.PolymorphicRecursion;
 pub const HostedFunctionNotEffectful = types.HostedFunctionNotEffectful;
 pub const HostedTypeVariableNotBoxed = types.HostedTypeVariableNotBoxed;
+pub const HostedTypeVariableWithoutSource = types.HostedTypeVariableWithoutSource;
 pub const HostBoundaryOpenRow = types.HostBoundaryOpenRow;
 pub const HostBoundaryOptionalField = types.HostBoundaryOptionalField;
 pub const PolymorphicProvidedFunction = types.PolymorphicProvidedFunction;
