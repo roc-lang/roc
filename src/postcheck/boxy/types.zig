@@ -2818,6 +2818,40 @@ test "Boxy literal substitution composes deep chains without native recursion" {
     try std.testing.expectEqual(try store.emptyRecord(), try converter.convert(module, variable, env));
 }
 
+test "Boxy conversion shares a closed type whether or not undetermined kinds seal" {
+    const a = std.testing.allocator;
+    var checked_store = try errorTestStore(a);
+    defer checked_store.deinit(a);
+    // Each tuple holds the one below it twice, so walking every path to a
+    // leaf would take 2^64 steps.
+    const depth = 64;
+    var tuples: [depth]checked.CheckedTypeId = undefined;
+    var below = try checked_store.appendSyntheticPayloadRoot(a, .empty_record);
+    for (&tuples) |*tuple| {
+        tuple.* = try checked_store.appendSyntheticPayloadRoot(a, .{ .tuple = try a.dupe(checked.CheckedTypeId, &.{ below, below }) });
+        below = tuple.*;
+    }
+    var empty_modules: Common.EmptyCheckedModulesForTest = undefined;
+    try empty_modules.init(a);
+    defer empty_modules.deinit(a);
+    var modules = Modules{ .allocator = a };
+    defer modules.deinit();
+    const module = try addErrorTestModule(&empty_modules, &modules, &checked_store);
+    var store = Store.init(a);
+    defer store.deinit();
+    const env: Env = .{ .module = module, .vars = &.{}, .bound = &.{} };
+    const sealing: Converter = .{ .store = &store, .modules = &modules, .seal_undetermined_kinds = true };
+    // Checked on a small type first, so a conversion that remembers nothing
+    // fails here instead of walking the whole graph.
+    const small = try sealing.convert(module, tuples[1], env);
+    const memo = store.closed_memo.get(.{ .module = module, .ty = tuples[1] }) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(small, memo.ty);
+
+    const whole = try sealing.convert(module, tuples[depth - 1], env);
+    const converter: Converter = .{ .store = &store, .modules = &modules };
+    try std.testing.expectEqual(whole, try converter.convert(module, tuples[depth - 1], env));
+}
+
 test "Boxy error reachability separates modules and preserves proofs across append-only publication" {
     const a = std.testing.allocator;
     var first = try errorTestStore(a);
