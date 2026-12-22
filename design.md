@@ -25635,7 +25635,11 @@ retired: the receiver belongs to the type they share, so none of them has a
 type to run under (Every Rejection Is Explicit Recovery). When relating the
 requirements defers checks onto the types it related, a deferred check that
 later fails is that same mismatch and retires the same definitions. An annotation that declares two such requirements
-is the same mismatch, reported at the second requirement. A requirement a
+is the same mismatch, reported at the second requirement, whether it writes
+both or a where alias brings one in. Its variable then has no possible type,
+so it is poisoned once declared and the annotation is erroneous: the
+definition's body is the runtime error and every use of it is retired, as for
+any erroneous annotation (Every Rejection Is Explicit Recovery). A requirement a
 use copies out of a definition's type fails at that use, not inside the
 definition: its report shows the code in the definition that introduced it,
 and, when its type shares a variable with a requirement this boundary related
