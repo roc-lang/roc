@@ -11,7 +11,7 @@ const collections = @import("collections");
 const Allocator = std.mem.Allocator;
 const CompactWriter = collections.CompactWriter;
 const SafeList = collections.SafeList;
-const scope = "source-import-inventory-v4";
+const scope = "source-import-inventory-v5";
 
 /// All slices belong to the allocator supplied to the producer or decoder.
 /// Callers use an arena for the inventory's lifetime.
@@ -76,6 +76,8 @@ pub fn encode(allocator: Allocator, inventory: Inventory) Allocator.Error![]cons
         .name = try names.add(allocator, item.import_name),
         .base = @backingInt(item.base),
         .parent_count = item.parent_count,
+        .region_start = item.region.start.offset,
+        .region_end = item.region.end.offset,
     });
     var external = try SafeList(codec.StoredName).initCapacity(allocator, inventory.external.len);
     for (inventory.external) |name| _ = external.appendAssumeCapacity(try names.add(allocator, name));
@@ -125,7 +127,7 @@ pub fn decode(allocator: Allocator, bytes: []const u8) Allocator.Error!Inventory
     const local = try allocator.alloc(discovery.LocalImport, record.local_imports.len);
     for (local, 0..) |*out, i| {
         const item = record.localImport(i);
-        out.* = .{ .import_name = item.import_name, .base = item.base, .parent_count = item.parent_count };
+        out.* = .{ .import_name = item.import_name, .base = item.base, .parent_count = item.parent_count, .region = item.region };
     }
     const external = try allocator.alloc([]const u8, record.external_imports.len);
     for (external, 0..) |*out, i| out.* = record.externalImport(i);
@@ -180,7 +182,7 @@ test "loc inventory roundtrip preserves relative imports and public aliases" {
     defer arena.deinit();
     const a = arena.allocator();
     const inventory: Inventory = .{
-        .local = &.{.{ .import_name = "../Foo", .base = .parent, .parent_count = 1 }},
+        .local = &.{.{ .import_name = "../Foo", .base = .parent, .parent_count = 1, .region = .{ .start = .{ .offset = 0 }, .end = .{ .offset = 13 } } }},
         .external = &.{"dep.Foo"},
         .public = &.{.{ .name = "Alias", .target = "Internal/Foo", .nested_type = null }},
     };
@@ -189,6 +191,7 @@ test "loc inventory roundtrip preserves relative imports and public aliases" {
     try std.testing.expectEqualStrings("../Foo", restored.local[0].import_name);
     try std.testing.expectEqual(.parent, restored.local[0].base);
     try std.testing.expectEqual(@as(u16, 1), restored.local[0].parent_count);
+    try std.testing.expectEqual(@as(u32, 13), restored.local[0].region.end.offset);
     try std.testing.expectEqualStrings("dep.Foo", restored.external[0]);
     try std.testing.expectEqualStrings("Alias", restored.public[0].name);
     try std.testing.expectEqualStrings("Internal/Foo", restored.public[0].target);
