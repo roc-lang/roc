@@ -4924,9 +4924,12 @@ Which expects a module records is an input of its canonicalization
 cache keys, so a module compiled both ways has two entries. Every command but
 `roc test` compiles every module with only its `expect!`s recording.
 
-The second run compiles the sources the first one did, and fails only when one
-changed in between. The failures are then reported without diagrams, and so
-are those of a module whose source changed.
+The second run compiles the sources the first one did. When a source or a file
+one imports changed in between, the second run may compute other values than
+the ones that failed, so the failures are reported without diagrams. Any other
+error of the second run is the command's error. What its build writes, such as
+compile-time `dbg` output, the first run's build already wrote, so it is
+discarded.
 
 #### Captures are canonicalization sugar
 

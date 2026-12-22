@@ -14600,24 +14600,26 @@ fn expectFailureDiagram(
 /// in the first one, with each module holding one compiled to record the
 /// values its expects compute (design.md "Expect Failure Diagrams").
 const ExpectDiagramPass = struct {
-    /// The first run's results, which take the diagrams.
-    results: []CliModuleTestResult,
-    /// Each module with a failed expect.
+    /// Each module the first run compiled.
+    first_modules: []const BuildEnv.CompiledModuleInfo,
+    /// Each module with a failed pure expect.
     modules: compile.coordinator.ExpectDiagramDemand.Modules = .empty,
     /// Where each module's failures were reported, ascending, by module path.
     failures: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
+    /// The first run's results, which take the diagrams (`attach`).
+    results: []CliModuleTestResult = &.{},
 
     /// Whether a result is a failure the pass runs again.
     fn wants(result: CliTestResultItem) bool {
         return result.result == .failed and !result.inline_expect and result.diagram == null and result.detail_origin != .none;
     }
 
-    /// The failures of a run that compiled `compiled`, whose names the pass
-    /// borrows.
-    fn init(allocator: Allocator, results: []CliModuleTestResult, compiled: []const BuildEnv.CompiledModuleInfo) Allocator.Error!ExpectDiagramPass {
-        var self = ExpectDiagramPass{ .results = results };
+    /// The failures among `pure_results`, the results of the pure expects of a
+    /// run that compiled `compiled`. The pass borrows both.
+    fn init(allocator: Allocator, pure_results: []const CliModuleTestResult, compiled: []const BuildEnv.CompiledModuleInfo) Allocator.Error!ExpectDiagramPass {
+        var self = ExpectDiagramPass{ .first_modules = compiled };
         errdefer self.deinit(allocator);
-        for (results) |module_result| {
+        for (pure_results) |module_result| {
             for (module_result.results) |result| {
                 if (!wants(result)) continue;
                 const entry = try self.failures.getOrPutValue(allocator, module_result.path, .empty);
@@ -14652,10 +14654,64 @@ const ExpectDiagramPass = struct {
         return first < offsets.len and offsets[first] < region.end.offset;
     }
 
-    /// Give the first run's failures the diagrams the second run drew. A
-    /// module whose source changed between the runs keeps its results as they
-    /// are.
-    fn attach(self: *const ExpectDiagramPass, allocator: Allocator, rerun: []const CliModuleTestResult) Allocator.Error!void {
+    /// Whether every module the second run compiled has the source and the
+    /// imported files it had in the first. A value either one computes can
+    /// come from any of them.
+    fn compiledSameInputs(self: *const ExpectDiagramPass, second_modules: []const BuildEnv.CompiledModuleInfo) bool {
+        for (second_modules) |second| {
+            const first = for (self.first_modules) |module| {
+                if (std.mem.eql(u8, module.path, second.path) and std.mem.eql(u8, module.package_name, second.package_name)) break module;
+            } else return false;
+            if (!std.mem.eql(u8, first.source, second.source)) return false;
+            const first_files = first.semantic.env.file_dependencies.items();
+            const second_files = second.semantic.env.file_dependencies.items();
+            if (first_files.len != second_files.len) return false;
+            for (first_files, second_files) |a, b| {
+                if (a.state != b.state or !std.mem.eql(u8, &a.content_hash, &b.content_hash)) return false;
+            }
+        }
+        return true;
+    }
+
+    /// The second run could not check its modules. The first run checked the
+    /// same ones, so either something they are made of changed in between,
+    /// and the failures have no diagrams, or `err` is an error to report.
+    fn checkingFailed(self: *const ExpectDiagramPass, ctx: *CliCtx, err: CliMainError) CliMainError!void {
+        if (!try self.inputsChangedOnDisk(ctx)) return err;
+    }
+
+    fn inputsChangedOnDisk(self: *const ExpectDiagramPass, ctx: *CliCtx) Allocator.Error!bool {
+        for (self.first_modules) |module| {
+            // The compiler's own modules are not read from disk.
+            if (module.package_origin == .compiler_owned) continue;
+            const read = (try readUnlessGone(ctx, module.path)) orelse return true;
+            const source = try base.source_utils.normalizeLineEndingsRealloc(ctx.gpa, read);
+            defer ctx.gpa.free(source);
+            if (!std.mem.eql(u8, source, module.source)) return true;
+            const env = module.semantic.env;
+            for (env.file_dependencies.items()) |file| {
+                if (file.state != .present) continue;
+                const path = try std.fs.path.resolve(ctx.gpa, &.{ std.fs.path.dirname(module.path) orelse ".", env.fileDependencyRelativePath(file) });
+                defer ctx.gpa.free(path);
+                const bytes = (try readUnlessGone(ctx, path)) orelse return true;
+                defer ctx.gpa.free(bytes);
+                if (!std.mem.eql(u8, &base.SourceDigest.of(bytes).bytes, &file.content_hash)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// A file's bytes, or null when it can no longer be read.
+    fn readUnlessGone(ctx: *CliCtx, path: []const u8) Allocator.Error!?[]u8 {
+        return std.Io.Dir.cwd().readFileAlloc(ctx.io.std_io, path, ctx.gpa, .unlimited) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+    }
+
+    /// Give the first run's failures the diagrams the second run drew.
+    fn attach(self: *const ExpectDiagramPass, allocator: Allocator, rerun: []const CliModuleTestResult, second_modules: []const BuildEnv.CompiledModuleInfo) Allocator.Error!void {
+        if (!self.compiledSameInputs(second_modules)) return;
         const Place = struct { start: u32, end: u32 };
         for (rerun) |drawn_module| {
             var drawn: std.AutoHashMapUnmanaged(Place, expect_diagram.Diagram) = .empty;
@@ -14667,7 +14723,6 @@ const ExpectDiagramPass = struct {
             if (drawn.count() == 0) continue;
             for (self.results) |*module_result| {
                 if (!std.mem.eql(u8, module_result.path, drawn_module.path)) continue;
-                if (!std.mem.eql(u8, module_result.env.source, drawn_module.env.source)) continue;
                 const updated = try allocator.dupe(CliTestResultItem, module_result.results);
                 allocator.free(module_result.results);
                 module_result.results = updated;
@@ -14681,26 +14736,22 @@ const ExpectDiagramPass = struct {
     }
 };
 
-/// Draw the diagram of each pure expect that failed, by running those expects
+/// Draw the diagram of each pure expect `pass` holds, by running those expects
 /// again in modules compiled to record the values they compute. A pure
 /// expect computes the same values every time it runs.
-///
-/// The first run compiled the same sources, so the second fails only when a
-/// source changed in between. The failures are then reported without diagrams,
-/// as an expect with nothing to diagram is.
-fn diagramFailedExpects(ctx: *CliCtx, args: cli_args.TestArgs, results: []CliModuleTestResult, compiled: []const BuildEnv.CompiledModuleInfo) Allocator.Error!void {
-    var pass = try ExpectDiagramPass.init(ctx.gpa, results, compiled);
-    defer pass.deinit(ctx.gpa);
+fn diagramFailedExpects(ctx: *CliCtx, args: cli_args.TestArgs, pass: *const ExpectDiagramPass) CliMainError!void {
     if (pass.modules.count() == 0) return;
     var rerun_args = args;
     rerun_args.pure = .only;
     rerun_args.timings = false;
+    rerun_args.verbose = false;
     rerun_args.watch_inputs_file = null;
-    runTestPipeline(ctx, rerun_args, &pass) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {},
-    };
+    return runTestPipeline(ctx, rerun_args, pass);
 }
+
+/// Writes nothing. Everything a diagram pass's build would write, such as
+/// compile-time `dbg` output, the first run's build already wrote.
+fn discardStderr(_: ?*anyopaque, _: std.Io, _: []const u8) CoreCtx.StdioError!void {}
 
 const CliTestExecutionMode = enum {
     interpreter,
@@ -18177,6 +18228,7 @@ fn runTestPipeline(ctx: *CliCtx, args: cli_args.TestArgs, diagram_pass: ?*const 
     });
     defer build_env.deinit();
     build_env.defer_post_check = true;
+    if (diagram_pass != null) build_env.filesystem.vtable.writeStderr = discardStderr;
     // The modules of a dev or interpreter run record nothing for a pure
     // expect, so an expect that passes costs what it says and no more; a
     // diagram pass compiles the failures again. An optimized run prints each
@@ -18211,7 +18263,7 @@ fn runTestPipeline(ctx: *CliCtx, args: cli_args.TestArgs, diagram_pass: ?*const 
 
     reporter.begin("Resolving Dependencies");
     build_env.discoverResolvingMain(args.path, args.main) catch |err| {
-        if (diagram_pass != null) return err;
+        if (diagram_pass) |pass| return pass.checkingFailed(ctx, err);
         _ = try build_env.renderDiagnostics(stderr, ctx.reportConfig(.stderr));
         if (args.watch_inputs_file) |file_path| {
             try writeWatchInputsFile(ctx, file_path, &build_env, extra_paths);
@@ -18222,7 +18274,7 @@ fn runTestPipeline(ctx: *CliCtx, args: cli_args.TestArgs, diagram_pass: ?*const 
 
     reporter.begin("Type Checking");
     build_env.compileDiscovered() catch |err| {
-        if (diagram_pass != null) return err;
+        if (diagram_pass) |pass| return pass.checkingFailed(ctx, err);
         _ = try build_env.renderDiagnostics(stderr, ctx.reportConfig(.stderr));
         if (args.watch_inputs_file) |file_path| {
             try writeWatchInputsFile(ctx, file_path, &build_env, extra_paths);
@@ -18354,7 +18406,7 @@ fn runTestPipeline(ctx: *CliCtx, args: cli_args.TestArgs, diagram_pass: ?*const 
         build_env.setRuntimeLowering(runtime_config);
     }
     finishCheckedProgramPhase(ctx.arena, ctx.reportConfig(.stderr), &build_env, &reporter) catch |err| {
-        if (diagram_pass != null) return err;
+        if (diagram_pass) |pass| return pass.checkingFailed(ctx, err);
         _ = try build_env.renderDiagnostics(stderr, ctx.reportConfig(.stderr));
         return err;
     };
@@ -18574,7 +18626,14 @@ fn runTestPipeline(ctx: *CliCtx, args: cli_args.TestArgs, diagram_pass: ?*const 
             total.modules_with_tests += summary.modules_with_tests;
         }
     }
-    if (diagram_pass) |pass| return pass.attach(ctx.gpa, module_results.items);
+    if (diagram_pass) |pass| return pass.attach(ctx.gpa, module_results.items, modules);
+    // Every result so far is a pure expect's. An `expect!` and every expect of
+    // an optimized run recorded its values when it ran.
+    var failed_expects: ?ExpectDiagramPass = if (args.repl == null and !use_live_optimized_output)
+        try ExpectDiagramPass.init(ctx.gpa, module_results.items, modules)
+    else
+        null;
+    defer if (failed_expects) |*pass| pass.deinit(ctx.gpa);
     if (isolated_link) |link| runCliIsolatedTests(
         ctx,
         &build_env,
@@ -18592,7 +18651,13 @@ fn runTestPipeline(ctx: *CliCtx, args: cli_args.TestArgs, diagram_pass: ?*const 
     };
     // The diagram pass compiles on this thread, so it starts once nothing of
     // this run is left to compile.
-    if (args.repl == null and !use_live_optimized_output) try diagramFailedExpects(ctx, args, module_results.items, modules);
+    if (failed_expects) |*pass| {
+        pass.results = module_results.items;
+        diagramFailedExpects(ctx, args, pass) catch |err| {
+            reporter.fail();
+            return err;
+        };
+    }
     try coalesceInlineExpectResults(ctx.gpa, module_results.items, &total);
     total.modules_with_tests = test_plan.modules_with_tests;
     total.diagnostic_errors = diag.errors;
