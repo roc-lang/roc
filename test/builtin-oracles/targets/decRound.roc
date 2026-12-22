@@ -2,6 +2,7 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 
 import pf.Fuzz
 import pf.Star
+import OraclePolicy
 
 Input := { hi : U64, lo : U64, mode : U8, fraction : U64 }.{
 	parser_for : _
@@ -124,7 +125,7 @@ test! = |input| {
 			truncated: Dec.trunc(x),
 		},
 	)
-	if stats.allocs != 0 or stats.reallocs != 0 or stats.requested_bytes != 0 {
+	if OraclePolicy.lss_violated(stats.allocs != 0 or stats.reallocs != 0 or stats.requested_bytes != 0) {
 		crash "unexpected allocation in Dec rounding"
 	}
 

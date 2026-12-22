@@ -7061,7 +7061,7 @@ fn lowerRunUnits(
     const cache_manager = build_env.cache_manager orelse base.invariant("roc run invariant violated: a run composed from unit images has no cache manager", .{});
     const root_key = try boxyObjectKey(ctx.gpa, &tables.digests, root_artifact, boxyUnitPlatform(root_artifact, library.?.platform), policy, target, library.?.paired_platforms, true);
 
-    const selected_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(ctx.gpa, root_artifact.root_requests.runtime_requests.items());
+    const selected_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(ctx.gpa, root_artifact.root_requests.runtimeRequests());
     defer ctx.gpa.free(selected_roots);
     const entrypoint_names = try ctx.arena.alloc([]const u8, selected_roots.len);
     for (selected_roots, entrypoint_names) |root, *name| name.* = try ctx.arena.dupe(u8, nativeEntrypointSymbolName(root_artifact, root));
@@ -9603,9 +9603,11 @@ fn linkWasmOutput(
     const global_base = if (link_inputs.wasm) |wasm| wasm.global_base else null;
     const maximum_memory = if (link_inputs.wasm) |wasm| wasm.maximum_memory else null;
     const initial_memory = configuredWasmMinimumMemory(args, link_inputs.wasm);
+    const stack_layout = linker.wasmStackLayout(global_base);
     // The maximum the link declares, as `linker.link` passes it to wasm-ld.
-    const declared_maximum: ?u64 = switch (linker.wasmStackLayout(global_base)) {
-        .stack_first => maximum: {
+    const declared_maximum = linker.declaredMaximumMemory(stack_layout, maximum_memory, stack_size);
+    switch (stack_layout) {
+        .stack_first => {
             const limit = linker.stackFirstMaximumMemory(stack_size);
             if (maximum_memory) |bytes| {
                 if (bytes > limit) return ctx.fail(.{ .wasm_maximum_memory_too_large = .{
@@ -9618,16 +9620,14 @@ fn linkWasmOutput(
             // The stack is the lowest region of memory, so memory holds at
             // least the stack. wasm-ld reads a maximum of 0 as no maximum at
             // all, so a maximum the stack does not fit under never reaches it.
-            const maximum = maximum_memory orelse limit;
-            if (maximum < stack_size) return ctx.fail(wasmMemoryLayoutProblem(link_inputs.target_name, .{
+            if (declared_maximum < stack_size) return ctx.fail(wasmMemoryLayoutProblem(link_inputs.target_name, .{
                 .what = .maximum_memory_too_small,
                 .needed = stack_size,
-                .configured = maximum,
+                .configured = declared_maximum,
             }));
-            break :maximum maximum;
         },
-        .data_first => maximum_memory,
-    };
+        .data_first => {},
+    }
     var memory_problem: ?linker.WasmMemoryProblem = null;
     const link_config = linker.LinkConfig{
         .target_format = .wasm,
@@ -9656,21 +9656,15 @@ fn linkWasmOutput(
         .scratch_dir = scratch_dir,
     };
     linker.link(ctx, link_config) catch |err| {
-        // wasm-ld finds a size too small only when that size was passed to it.
-        if (memory_problem) |problem| {
-            const configured: ?u64 = switch (problem.what) {
-                .initial_memory_too_small => initial_memory,
-                .maximum_memory_too_small => declared_maximum,
-            };
-            if (configured) |bytes| return ctx.fail(wasmMemoryLayoutProblem(link_inputs.target_name, .{
-                .what = switch (problem.what) {
-                    .initial_memory_too_small => .initial_memory_too_small,
-                    .maximum_memory_too_small => .maximum_memory_too_small,
-                },
+        if (memory_problem) |problem| switch (problem.what) {
+            // wasm-ld finds an initial size too small only when one was passed to it.
+            .initial_memory_too_small => if (initial_memory) |bytes| return ctx.fail(wasmMemoryLayoutProblem(link_inputs.target_name, .{
+                .what = .initial_memory_too_small,
                 .needed = problem.needed,
                 .configured = bytes,
-            }));
-        }
+            })),
+            .maximum_memory_too_small => return ctx.fail(wasmMemoryLayoutProblem(link_inputs.target_name, wasm_link.maximumMemoryProblem(stack_layout, maximum_memory, declared_maximum, problem.needed))),
+        };
         return failLink(ctx, err, link_inputs.target_name);
     };
 }
@@ -14725,8 +14719,8 @@ fn lowerCheckedSourceToLir(
     boxy_unit: ?postcheck.Boxy.Lower.ModuleUnit,
 ) eval.CompileTimeFinalization.RuntimeMaterializationError!lir.CheckedPipeline.LoweredProgram {
     const selected_roots: []const check.CheckedArtifact.RootRequest = switch (roots) {
-        .platform_entrypoints => try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root_artifact.root_requests.runtime_requests.items()),
-        .linked_output => try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root_artifact.root_requests.runtime_requests.items()),
+        .platform_entrypoints => try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root_artifact.root_requests.runtimeRequests()),
+        .linked_output => try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root_artifact.root_requests.runtimeRequests()),
         .test_plan => |plan| plan.requests,
     };
     defer switch (roots) {
@@ -20325,7 +20319,7 @@ const UnitImageGlueGenerator = struct {
         const units = &self.units.?;
         const root_artifact = units.root_artifact;
 
-        const selected_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(ctx.gpa, root_artifact.root_requests.runtime_requests.items());
+        const selected_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(ctx.gpa, root_artifact.root_requests.runtimeRequests());
         defer ctx.gpa.free(selected_roots);
         const request = for (selected_roots) |root| {
             if (std.mem.eql(u8, nativeEntrypointSymbolName(root_artifact, root), shim_symbols.roc_make_glue)) break root;
@@ -22146,16 +22140,12 @@ fn handleProcessFileError(err: ProcessFileError, stderr: anytype, path: []const 
         error.AntivirusInterference,
         error.BadPathName,
         error.BrokenPipe,
-        error.BuiltinArtifactVersionMismatch,
         error.BuiltinLowLevelAnnotationMustBeFunction,
         error.Canceled,
         error.CheckFailed,
         error.CliError,
         error.ConcurrencyUnavailable,
         error.ConnectionResetByPeer,
-        error.CorruptArtifact,
-        error.CorruptBuiltinArtifact,
-        error.CorruptEmbeddedBuiltins,
         error.CurrentDirUnlinked,
         error.DeviceBusy,
         error.DiskQuota,
@@ -22208,7 +22198,6 @@ fn handleProcessFileError(err: ProcessFileError, stderr: anytype, path: []const 
         error.ResourceLimitReached,
         error.RuntimeError,
         error.SocketUnconnected,
-        error.StaleEmbeddedBuiltins,
         error.StreamTooLong,
         error.Streaming,
         error.SymLinkLoop,
@@ -22311,12 +22300,8 @@ fn requireReportableCheckFailure(err: CheckFileWithBuildEnvPreservedError) error
         error.AccessDenied,
         error.AntivirusInterference,
         error.BadPathName,
-        error.BuiltinArtifactVersionMismatch,
         error.BuiltinLowLevelAnnotationMustBeFunction,
         error.Canceled,
-        error.CorruptArtifact,
-        error.CorruptBuiltinArtifact,
-        error.CorruptEmbeddedBuiltins,
         error.DeviceBusy,
         error.DownloadFailed,
         error.EmptyCode,
@@ -22355,7 +22340,6 @@ fn requireReportableCheckFailure(err: CheckFileWithBuildEnvPreservedError) error
         error.PermissionDenied,
         error.PipeBusy,
         error.ProcessFdQuotaExceeded,
-        error.StaleEmbeddedBuiltins,
         error.StreamTooLong,
         error.SymLinkLoop,
         error.SystemFdQuotaExceeded,
