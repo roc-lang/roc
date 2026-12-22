@@ -7209,7 +7209,35 @@ const Certifier = struct {
                         }
                         break :blk read;
                     },
-                    else => blk: {
+                    .init_uninitialized,
+                    .assign_literal,
+                    .assign_call_erased,
+                    .assign_packed_erased_fn,
+                    .assign_list,
+                    .assign_struct,
+                    .assign_tag,
+                    .store_struct,
+                    .store_tag,
+                    .set_local,
+                    .debug,
+                    .expect,
+                    .expect_err,
+                    .dyn,
+                    .runtime_error,
+                    .comptime_exhaustiveness_failed,
+                    .incref,
+                    .decref,
+                    .decref_if_initialized,
+                    .free,
+                    .switch_stmt,
+                    .switch_initialized_payload,
+                    .str_match,
+                    .str_match_set,
+                    .join,
+                    .jump,
+                    .ret,
+                    .crash,
+                    => blk: {
                         var probe = AliasMention{ .aliases = &aliases, .list_reads = &list_reads };
                         body_clone.forEachStmtRead(self.store, stmt, &probe, AliasMention.note);
                         break :blk probe.read;
