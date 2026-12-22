@@ -1872,6 +1872,9 @@ pub const Instantiator = struct {
                 const copied = try self.pushLeafCopy(resolved_var, Content{ .structure = FlatType.empty_tag_union }, flags);
                 // A copy of a tail a match closed carries that closing.
                 if (flags.uncommitted_tag_tail) try self.store.carryTagTailClosing(resolved_var, self.scratch().value_stack.getLast());
+                // A copy of an unlisted-tags tail is one too, whose
+                // declaration no relation has named yet.
+                if (resolved.word.unlistedTagsTail()) try self.store.markUnlistedTagsTail(self.scratch().value_stack.getLast());
                 return copied;
             },
             .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .tag_union => {
