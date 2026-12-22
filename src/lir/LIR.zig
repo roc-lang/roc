@@ -2206,7 +2206,7 @@ pub const LirProcSpec = struct {
     capture_reuse_fn_params: u64 = 0,
 
     comptime {
-        std.debug.assert(@sizeOf(LirProcSpec) == 256);
+        std.debug.assert(@sizeOf(LirProcSpec) == 248);
     }
 
     /// The body ARC analyzes and places reference counts in. A static
