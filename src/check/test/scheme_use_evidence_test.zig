@@ -67,7 +67,7 @@ test "issue 11311: forwarding evidence belongs to the value and not its annotati
 const constrained_forwarding =
     \\a.Stringable : where [a.to_str : a -> Str]
     \\render : Try(a, Str) -> Str where [a.Stringable]
-    \\render = |result| match result {
+    \\render = |outcome| match outcome {
     \\    Ok(value) => value.to_str()
     \\    Err(message) => message
     \\}
@@ -210,7 +210,7 @@ test "scheme use evidence resolves Builtin Iter min and max through exact raw wh
     var artifact_owns_module = false;
     errdefer if (!artifact_owns_module) builtin_module.deinit();
 
-    var artifact = try checked_artifact.CheckedModuleArtifact.viewStaticBuiltin(
+    var artifact = checked_artifact.CheckedModuleArtifact.viewStaticBuiltin(
         compiled_builtins.builtin_artifact_bin,
         gpa,
         .{ .static_builtin = builtin_module.env },

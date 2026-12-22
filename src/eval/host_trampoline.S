@@ -7,18 +7,47 @@
  * argument register (x0 / rdi). `Call`'s extern layout fixes the byte offsets (8 bytes per
  * field): target@0 gp@8 sse@16 stack@24 stack_size@32 sret@40 res_gp@48 res_sse@56.
  *
- * Both the bare and underscore-prefixed symbols are defined so the Zig `extern` resolves on
- * ELF (no prefix) and Mach-O (leading underscore) alike. */
+ * The symbol is the C name of the Zig `extern`: underscore-prefixed on Mach-O and bare
+ * elsewhere, so an archive defines exactly the one name its object format's C code reaches.
+ *
+ * Unwinders walk through the trampoline by its unwind entry: DWARF call frame information
+ * (`.cfi_*`) on ELF and Mach-O, and Windows unwind codes (`.seh_*`) on Windows. After its
+ * prologue the frame register holds the canonical frame address's base, so the stack
+ * pointer may move freely below it. */
+
+#if defined(__APPLE__)
+#define TRAMPOLINE _rocCallTrampoline
+#else
+#define TRAMPOLINE rocCallTrampoline
+#endif
+
+#if defined(_WIN32)
+#define CFI(...)
+#define SEH(...) __VA_ARGS__
+#else
+#define CFI(...) __VA_ARGS__
+#define SEH(...)
+#endif
 
 #if defined(__aarch64__)
 
-.global rocCallTrampoline
-.global _rocCallTrampoline
-rocCallTrampoline:
-_rocCallTrampoline:
+.global TRAMPOLINE
+TRAMPOLINE:
+	CFI(.cfi_startproc)
+	SEH(.seh_proc TRAMPOLINE)
 	stp x29, x30, [sp, #-32]!
+	CFI(.cfi_def_cfa_offset 32)
+	CFI(.cfi_offset x29, -32)
+	CFI(.cfi_offset x30, -24)
+	SEH(.seh_save_fplr_x 32)
 	stp x19, x20, [sp, #16]
+	CFI(.cfi_offset x19, -16)
+	CFI(.cfi_offset x20, -8)
+	SEH(.seh_save_regp x19, 16)
 	mov x29, sp
+	CFI(.cfi_def_cfa x29, 32)
+	SEH(.seh_set_fp)
+	SEH(.seh_endprologue)
 	mov x19, x0
 	ldr x20, [x19, #32]
 	cbz x20, 2f
@@ -50,24 +79,42 @@ _rocCallTrampoline:
 	ldr x9, [x19, #56]
 	stp q0, q1, [x9, #0]
 	stp q2, q3, [x9, #32]
+	SEH(.seh_startepilogue)
 	mov sp, x29
+	SEH(.seh_set_fp)
 	ldp x19, x20, [sp, #16]
+	CFI(.cfi_restore x19)
+	CFI(.cfi_restore x20)
+	SEH(.seh_save_regp x19, 16)
 	ldp x29, x30, [sp], #32
+	CFI(.cfi_def_cfa sp, 0)
+	CFI(.cfi_restore x29)
+	CFI(.cfi_restore x30)
+	SEH(.seh_save_fplr_x 32)
+	SEH(.seh_endepilogue)
 	ret
+	CFI(.cfi_endproc)
+	SEH(.seh_endproc)
 
 #elif defined(__x86_64__)
 
-.global rocCallTrampoline
-.global _rocCallTrampoline
-rocCallTrampoline:
-_rocCallTrampoline:
+.global TRAMPOLINE
+TRAMPOLINE:
 #if defined(_WIN64)
+	.seh_proc TRAMPOLINE
 	push %rbp
-	mov %rsp, %rbp
+	.seh_pushreg %rbp
 	push %rbx
+	.seh_pushreg %rbx
 	push %rsi
+	.seh_pushreg %rsi
 	push %rdi
+	.seh_pushreg %rdi
 	push %r12
+	.seh_pushreg %r12
+	mov %rsp, %rbp
+	.seh_setframe %rbp, 0
+	.seh_endprologue
 	mov %rcx, %rbx
 	mov 32(%rbx), %r12
 	add $32, %r12
@@ -101,18 +148,25 @@ _rocCallTrampoline:
 	mov 56(%rbx), %rcx
 	movups %xmm0, 0(%rcx)
 	movups %xmm1, 16(%rcx)
-	lea -32(%rbp), %rsp
+	lea 0(%rbp), %rsp
 	pop %r12
 	pop %rdi
 	pop %rsi
 	pop %rbx
 	pop %rbp
 	ret
+	.seh_endproc
 #else
+	.cfi_startproc
 	push %rbp
+	.cfi_def_cfa_offset 16
+	.cfi_offset %rbp, -16
 	mov %rsp, %rbp
+	.cfi_def_cfa_register %rbp
 	push %rbx
+	.cfi_offset %rbx, -24
 	push %r12
+	.cfi_offset %r12, -32
 	mov %rdi, %rbx
 	mov 32(%rbx), %r12
 	test %r12, %r12
@@ -153,9 +207,14 @@ _rocCallTrampoline:
 	movups %xmm1, 16(%rcx)
 	lea -16(%rbp), %rsp
 	pop %r12
+	.cfi_restore %r12
 	pop %rbx
+	.cfi_restore %rbx
 	pop %rbp
+	.cfi_def_cfa %rsp, 8
+	.cfi_restore %rbp
 	ret
+	.cfi_endproc
 #endif
 
 #endif

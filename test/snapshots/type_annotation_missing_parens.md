@@ -30,6 +30,7 @@ DECLARATION HAS NO VALUE - type_annotation_missing_parens.md:1:1:1:12
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "List(U8)")
@@ -97,7 +98,7 @@ nums : List
 (can-ir
 	(d-let
 		(p-assign (ident "nums"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-lookup (name "List") (builtin)))))
 ~~~

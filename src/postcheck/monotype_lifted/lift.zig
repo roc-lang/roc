@@ -117,6 +117,8 @@ pub fn run(
         output.platform_requirement_filling = owned.platform_requirement_filling;
         output.local_name_table = owned.local_name_table;
         owned.local_name_table = .{};
+        output.row_join_edges = owned.row_join_edges;
+        owned.row_join_edges = .empty;
         name_store = undefined;
         types = undefined;
         const_fn_evidence = undefined;
@@ -618,20 +620,17 @@ const Lifter = struct {
             },
             .hosted => |vars| .{ .hosted = vars },
         };
-        var source = if (def.fn_id.get()) |source_fn_id| self.defSource(source_fn_id, def.fn_def) else null;
+        var source = if (def.fn_id.get()) |source_fn_id| self.source.fnSource(source_fn_id) else null;
         if (source) |*template| template.frozen_fn = def.fn_id;
         self.output.setFn(fn_id, .{
             .symbol = def.symbol,
-            .source = source,
-            // A served body already passed this normalization. Its scope is
-            // part of source identity even though no body remains to rewrite.
-            .root_identity = def.root_identity,
             .args = def.args,
             .captures = .empty(),
             .body = body,
             .ret = def.ret,
             .shapes = shapes,
         });
+        self.output.setFnIdentity(fn_id, .{ .source = source, .root_identity = def.root_identity, .decl_loc = def.decl_loc });
         try self.initialized_fns.put(fn_id, {});
     }
 
@@ -640,17 +639,17 @@ const Lifter = struct {
         try self.rewriteExpr(fn_id, def.body);
         const shapes = self.output.finishFnShapes(outer_shapes);
         const capture_span = try self.output.addTypedLocalSpan(self.fn_captures[@backingInt(fn_id)]);
-        var source = self.nestedSource(def.fn_id, def.fn_def);
+        var source = self.source.fnSource(def.fn_id);
         source.frozen_fn = .some(def.fn_id);
         self.output.setFn(fn_id, .{
             .symbol = def.symbol,
-            .source = source,
             .args = def.args,
             .captures = capture_span,
             .body = .{ .roc = def.body },
             .ret = def.ret,
             .shapes = shapes,
         });
+        self.output.setFnIdentity(fn_id, .{ .source = source, .decl_loc = def.decl_loc });
         try self.initialized_fns.put(fn_id, {});
     }
 
@@ -675,6 +674,8 @@ const Lifter = struct {
         fn_id: Ast.FnId,
         ty: @import("../monotype/type.zig").TypeId,
         lambda: Mono.LambdaExpr,
+        /// The lambda expression's location, where its function is defined.
+        decl_loc: base.SourceLoc,
         outer_shapes: Ast.Program.FnShapesScope,
         /// Owned: the lambda's solved capture slots.
         captures: []const Ast.TypedLocal,
@@ -775,7 +776,7 @@ const Lifter = struct {
                 const fn_def = self.output.getExpr(expr_id).data.fn_def;
                 const lifted = self.liftedFn(fn_def.fn_id);
                 const captures = try self.fnRefCaptureExprSpanForFnDef(lifted, fn_def.captures, expr_id);
-                self.output.setExprData(expr_id, .{ .fn_ref = .{
+                try self.output.setExprData(expr_id, .{ .fn_ref = .{
                     .fn_id = lifted,
                     .captures = captures,
                 } });
@@ -910,7 +911,7 @@ const Lifter = struct {
                 if (raw >= self.def_map.len()) Common.invariant("Monotype definition reference was outside the definition table");
                 const fn_id = self.def_map.get(raw);
                 const captures = try self.captureExprSpanForFn(fn_id, expr_id);
-                output.setExprData(expr_id, .{ .fn_ref = .{
+                try output.setExprData(expr_id, .{ .fn_ref = .{
                     .fn_id = fn_id,
                     .captures = captures,
                 } });
@@ -1013,7 +1014,7 @@ const Lifter = struct {
         const call = self.output.getExpr(expr_id).data.call_value;
         const fn_def = self.output.getExpr(call.callee).data.fn_def;
         const lifted = self.liftedFn(fn_def.fn_id);
-        self.output.setExprData(expr_id, .{ .call_proc = .{
+        try self.output.setExprData(expr_id, .{ .call_proc = .{
             .callee = .{ .lifted = lifted },
             .args = call.args,
             .captures = try self.fnRefCaptureExprSpanForFnDef(lifted, fn_def.captures, expr_id),
@@ -1047,7 +1048,7 @@ const Lifter = struct {
                     call.captures,
             },
         };
-        self.output.setExprData(expr_id, .{ .call_proc = .{
+        try self.output.setExprData(expr_id, .{ .call_proc = .{
             .callee = rewritten.callee,
             .args = call.args,
             .captures = rewritten.captures,
@@ -1063,7 +1064,7 @@ const Lifter = struct {
         const fn_id = try self.reserveFn(lambda.fn_id);
         if (self.nested_fn_ids.contains(fn_id) or self.initialized_fns.contains(fn_id)) {
             const captures = try self.captureExprSpanForFn(fn_id, expr_id);
-            self.output.setExprData(expr_id, .{ .fn_ref = .{
+            try self.output.setExprData(expr_id, .{ .fn_ref = .{
                 .fn_id = fn_id,
                 .captures = captures,
             } });
@@ -1090,7 +1091,7 @@ const Lifter = struct {
         sortCaptureSlots(self.output, captures.items.items);
 
         const capture_exprs = try self.captureOperandSpanForSlots(captures.items.items, &.{}, expr_id);
-        self.output.setExprData(expr_id, .{ .fn_ref = .{
+        try self.output.setExprData(expr_id, .{ .fn_ref = .{
             .fn_id = fn_id,
             .captures = capture_exprs,
         } });
@@ -1100,6 +1101,7 @@ const Lifter = struct {
             .fn_id = fn_id,
             .ty = ty,
             .lambda = lambda,
+            .decl_loc = self.output.exprLoc(expr_id),
             .outer_shapes = self.output.beginFnShapes(fn_id),
             .captures = owned_captures,
         };
@@ -1114,13 +1116,13 @@ const Lifter = struct {
         source.frozen_fn = .some(lambda.fn_id);
         self.output.setFn(fn_id, .{
             .symbol = self.symbols.fresh(),
-            .source = source,
             .args = lambda.args,
             .captures = capture_span,
             .body = .{ .roc = lambda.body },
             .ret = functionRet(&self.output.types, finish.ty),
             .shapes = shapes,
         });
+        self.output.setFnIdentity(fn_id, .{ .source = source, .decl_loc = finish.decl_loc });
         try self.initialized_fns.put(fn_id, {});
     }
 
@@ -1238,24 +1240,6 @@ const Lifter = struct {
     ) Allocator.Error!Ast.Span(Ast.CaptureOperand) {
         const explicit = self.output.fnDefCaptureSpan(explicit_span);
         return try self.captureOperandSpanForSlots(self.fn_captures[@backingInt(fn_id)], explicit, call_expr);
-    }
-
-    fn defSource(self: *Lifter, mono_fn_id: Mono.FnId, expected: ?Mono.FnTemplate) ?Mono.FnTemplate {
-        const source = self.source.fnSource(mono_fn_id);
-        if (expected) |template| {
-            if (!std.meta.eql(source, template)) {
-                Common.invariant("Monotype definition source disagreed with its function specialization source");
-            }
-        }
-        return source;
-    }
-
-    fn nestedSource(self: *Lifter, mono_fn_id: Mono.FnId, expected: Mono.FnTemplate) Mono.FnTemplate {
-        const source = self.source.fnSource(mono_fn_id);
-        if (!std.meta.eql(source, expected)) {
-            Common.invariant("Monotype nested definition source disagreed with its function specialization source");
-        }
-        return source;
     }
 };
 
@@ -1648,7 +1632,7 @@ const CaptureSet = struct {
                 expr_id,
                 bound,
             );
-        self.program.setExprData(expr_id, .{ .fn_ref = .{
+        try self.program.setExprData(expr_id, .{ .fn_ref = .{
             .fn_id = fn_ref.fn_id,
             .captures = captures,
         } });
@@ -1671,7 +1655,7 @@ const CaptureSet = struct {
             expr_id,
             bound,
         );
-        self.program.setExprData(expr_id, .{ .call_proc = .{
+        try self.program.setExprData(expr_id, .{ .call_proc = .{
             .callee = call.callee,
             .args = call.args,
             .captures = finalized,
@@ -2375,7 +2359,7 @@ const CaptureDependencyGraph = struct {
                     if (data != .fn_ref) Common.invariant("capture graph function-reference site changed expression kind");
                     const fn_ref = data.fn_ref;
                     if (fn_ref.fn_id != edge.target) Common.invariant("capture graph function-reference target changed");
-                    self.program.setExprData(expr_id, .{ .fn_ref = .{
+                    try self.program.setExprData(expr_id, .{ .fn_ref = .{
                         .fn_id = fn_ref.fn_id,
                         .captures = try self.finalizedSpan(edge_id, expr_id),
                     } });
@@ -2389,7 +2373,7 @@ const CaptureDependencyGraph = struct {
                         .func => Common.invariant("capture graph direct-call site changed target kind"),
                     };
                     if (target != edge.target) Common.invariant("capture graph direct-call target changed");
-                    self.program.setExprData(expr_id, .{ .call_proc = .{
+                    try self.program.setExprData(expr_id, .{ .call_proc = .{
                         .callee = call.callee,
                         .args = call.args,
                         .captures = try self.finalizedSpan(edge_id, expr_id),

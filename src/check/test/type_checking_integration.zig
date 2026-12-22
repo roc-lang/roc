@@ -570,9 +570,11 @@ test "check type - record - opt - field supplied with wrong type" {
         \\```
         \\                                       ^^^^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    U8
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
     );
@@ -1615,9 +1617,11 @@ test "check type - list literal with annotated elem type rejects wrong element" 
         \\```
         \\         ^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    U8
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
     );
@@ -3387,9 +3391,11 @@ test "check type - def - wrong arg" {
         \\```
         \\                     ^^^^^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    U8
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
         ,
@@ -3628,9 +3634,11 @@ test "check type - def - call with mismatch arg" {
         \\```
         \\                      ^^^^^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    U8
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
         ,
@@ -4361,9 +4369,11 @@ test "check type - if else - different branch types 1" {
         \\```
         \\            ^^^^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    U8
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
         ,
@@ -4611,9 +4621,11 @@ test "check type - match - diff cond types 1" {
         \\```
         \\        ^^^^^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    [True]
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
         ,
@@ -4661,9 +4673,11 @@ test "check type - match alternative binders reject incompatible types" {
         \\```
         \\                               ^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    U8
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
         ,
@@ -4995,9 +5009,11 @@ test "check type - record - update - fail - field mismatch" {
         \\```
         \\               ^^^^^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    U8
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
     );
@@ -5020,9 +5036,11 @@ test "check type - record - update - fail - field mismatch 2" {
         \\```
         \\               ^^^^^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    Dec
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
     );
@@ -5074,9 +5092,11 @@ test "check type - record - update - fail 2" {
         \\```
         \\                           ^^^^^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    U8
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
     );
@@ -8408,9 +8428,11 @@ test "check type - early return - fail" {
         \\```
         \\           ^^^^^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    List(_a)
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
         ,
@@ -8434,9 +8456,11 @@ test "check type - early return - ? - fail" {
         \\```
         \\                 ^^^^^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    Bool
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
         ,
@@ -8495,9 +8519,11 @@ test "check type - self recursive function - fibonacci - fail" {
         \\```
         \\        ^^^^^^^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    U8
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
         ,
@@ -15857,7 +15883,7 @@ test "methods on open rows - each call answers the requirement with the type it 
     const source = open_row_tagged_decls ++
         \\a = same(one, two)
         \\b = same({ id: 1 }, { id: 2 })
-        \\c = read_foo(one, two)
+        \\foo_result = read_foo(one, two)
         \\d = is_red(Green)
         \\e = is_red(Other("x"))
         \\generic_foo = |x, y| x.foo(y)
@@ -16126,6 +16152,27 @@ test "methods on open rows - an annotation decides a built record before it is c
         \\}
     ;
     var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+}
+
+test "methods on open rows - a held method a bounded result row cannot supply is a missing method" {
+    var test_env = try TestEnv.init("Test",
+        \\g : U64 -> [T]
+        \\g = |n| if n == 0 1 + 2 else T
+    );
+    defer test_env.deinit();
+    try test_env.assertTypeErrorTitles(&.{ "Type Mismatch", "Missing Method" });
+}
+
+test "methods on open rows - a held comparison joining a bounded result row is the plain union's" {
+    var test_env = try TestEnv.init("Test",
+        \\g : U64 -> [T, U]
+        \\g = |n| {
+        \\    v = if n == 0 T else U
+        \\    if v == T v else U
+        \\}
+    );
     defer test_env.deinit();
     try test_env.assertNoErrors();
 }

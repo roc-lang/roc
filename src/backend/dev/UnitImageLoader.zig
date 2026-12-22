@@ -18,7 +18,11 @@
 //! for a macOS one, either for a Windows one, so this loads them only on
 //! those hosts (`backend.dev.UnitImageLoader` is `void` elsewhere). A
 //! Windows image's unwind tables are loaded after the stubs and registered
-//! with the process, so the unwinder knows the loaded functions. With the
+//! with the process, so the unwinder knows the loaded functions. Any other
+//! image's call frame information is not loaded: the compiler's process
+//! unwinds with Zig's unwinder, which reads only the executable's own
+//! tables and walks loaded code by its frame pointers, and nothing in it
+//! keeps a registry of loaded code's call frame information. With the
 //! developer diagnostic `ROC_PERF_MAP` set, each loaded image's functions
 //! are appended to the process's perf map (`PerfMap`).
 
@@ -155,7 +159,7 @@ pub const Loaded = struct {
             .bss => base + self.bss_offset,
             .pdata => base + self.unwind_offset,
             .xdata => base + self.xdata_offset,
-            .debug_line, .debug_info, .debug_abbrev => unreachable, // debug regions are never loaded, and no allocated site or symbol lives in one
+            .debug_line, .debug_info, .debug_abbrev, .eh_frame => unreachable, // debug regions and call frame information are never loaded, and no symbol or site target lives in one
         };
     }
 
@@ -249,14 +253,14 @@ pub fn load(gpa: std.mem.Allocator, view: UnitImage.View, resolver: Resolver, di
     // the binding is beyond their reach from anywhere in the mapping.
     for (view.sites()) |site| {
         const region: UnitImage.Region = @fromBackingInt(site.region);
-        if (!region.isAllocated()) continue;
+        if (!region.isAllocated() or region == .eh_frame) continue;
         const kind: UnitImage.SiteKind = @fromBackingInt(site.kind);
         const region_offset: usize = switch (region) {
             .block => 0,
             .data => data_offset,
             .pdata => unwind_offset,
             .xdata => xdata_offset,
-            .bss, .debug_line, .debug_info, .debug_abbrev => unreachable, // a site is a field with bytes in an allocated region: the block, the data or the unwind tables
+            .bss, .debug_line, .debug_info, .debug_abbrev, .eh_frame => unreachable, // a site is a field with bytes in an allocated region: the block, the data or the unwind tables
         };
         const field = memory[region_offset + site.offset ..][0..@intCast(UnitImage.kindWidth(kind))];
         const site_address = @intFromPtr(memory.ptr) + region_offset + site.offset;

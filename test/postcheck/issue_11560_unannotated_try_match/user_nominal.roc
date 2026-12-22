@@ -9,7 +9,7 @@ app [main!] { pf: platform "./platform/main.roc" }
 
 Res(a) := [Ok(a), Err(U8)]
 
-h = |t| match t {
+h = |value| match value {
     Ok(x) => x
     _ => 0
 }

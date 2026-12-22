@@ -35,9 +35,9 @@ TYPE MISMATCH - interpolation_defaulted_local_sites_unrelated.md:6:12:6:18
 			(annotated symbol-unqualified "$o")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_$o")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "interpolation_defaulted_local_sites_unrelated.md") (start 3 6) (end 3 8) (annotation error) (line-text "\tvar $o = \"\""))))
 	(report
@@ -194,7 +194,7 @@ NO CHANGE
 (can-ir
 	(d-let
 		(p-assign (ident "echo!"))
-		(e-hosted-lambda (symbol "echo!")
+		(e-hosted-lambda (symbol "roc_default_echo_line")
 			(args
 				(p-assign (ident "_echo_arg"))))
 		(annotation

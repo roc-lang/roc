@@ -60,10 +60,14 @@ pub const RocList = extern struct {
         return capacity << capacity_shift;
     }
 
-    /// The largest capacity a list of zero-sized items records. Such a list
-    /// holds no allocation, so its capacity is a count alone, bounded only by
-    /// what the capacity word encodes.
-    pub const max_zero_sized_capacity: usize = std.math.maxInt(usize) >> capacity_shift;
+    /// The largest capacity, and the largest length, a list of zero-sized
+    /// items records. Such a list holds no allocation, so its capacity is a
+    /// count alone, bounded only by what the capacity word encodes.
+    pub const max_zero_sized_capacity: usize = utils.maxCollectionLen(0);
+
+    comptime {
+        std.debug.assert(max_zero_sized_capacity == std.math.maxInt(usize) >> capacity_shift);
+    }
 
     pub inline fn encodeCapacity(capacity: usize) usize {
         return encodeCapacityGeneric(usize, capacity);
@@ -131,10 +135,20 @@ pub const RocList = extern struct {
     /// A list of `length` zero-sized items whose capacity is `capacity`, or
     /// `length` when that is larger. Such a list holds no allocation, so its
     /// data pointer is null and its capacity is a count alone, bounded by
-    /// `max_zero_sized_capacity`.
+    /// `max_zero_sized_capacity`. Callers that grow a length check it with
+    /// `checkedZeroSizedLen` first.
     pub fn zeroSized(length: usize, capacity: u64) RocList {
-        const bounded: usize = @intCast(@min(capacity, max_zero_sized_capacity));
-        return .{ .bytes = null, .length = length, .capacity_or_alloc_ptr = encodeCapacity(@max(bounded, length)) };
+        std.debug.assert(length <= max_zero_sized_capacity);
+        const bounded: usize = @intCast(@min(@max(capacity, length), max_zero_sized_capacity));
+        return .{ .bytes = null, .length = length, .capacity_or_alloc_ptr = encodeCapacity(bounded) };
+    }
+
+    /// `length` as the length of a list of zero-sized items, crashing when it
+    /// exceeds `max_zero_sized_capacity`, as any other collection too large
+    /// for its capacity word does.
+    pub fn checkedZeroSizedLen(length: u64, roc_ops: *RocOps) usize {
+        if (length > max_zero_sized_capacity) utils.crashAllocationTooLarge(roc_ops);
+        return @intCast(length);
     }
 
     /// The list of `length` zero-sized items an operation makes of this list
@@ -593,6 +607,43 @@ pub const RocList = extern struct {
         return new_list;
     }
 
+    /// `makeUnique` for an op that consumes this list under `update_mode`:
+    /// the list itself when it is exclusive (which `.InPlace` asserts in
+    /// debug builds), and a copy otherwise.
+    pub fn makeUniqueFor(
+        self: RocList,
+        update_mode: UpdateMode,
+        alignment: u32,
+        element_width: usize,
+        elements_refcounted: bool,
+        inc_context: ?*anyopaque,
+        inc: Inc,
+        dec_context: ?*anyopaque,
+        dec: Dec,
+        roc_ops: *RocOps,
+    ) RocList {
+        if (self.isExclusive(update_mode, roc_ops)) return self;
+        return self.makeUnique(alignment, element_width, elements_refcounted, inc_context, inc, dec_context, dec, roc_ops);
+    }
+
+    /// This list as the result of an op whose `RcEffect` claims
+    /// `result_unique` (`base/LowLevel.zig`). ARC records that result as a
+    /// birth and lets later writes to it skip their runtime uniqueness
+    /// checks, so a result another reference also holds would be written in
+    /// place under that reference. A path whose arguments ask for no change
+    /// (equal indices, a zero count, too few elements to move) is no
+    /// exception: it returns the list made unique, like every other path.
+    /// Debug builds hold the claim against the runtime count; release
+    /// builds carry no check.
+    pub inline fn uniqueResult(self: RocList, roc_ops: *RocOps) RocList {
+        if (comptime builtin.mode == .debug) {
+            if (!self.isUnique(roc_ops)) {
+                utils.builtinInvariant(roc_ops, "an op whose row claims result_unique returned a list another reference still holds");
+            }
+        }
+        return self;
+    }
+
     pub fn list_allocate(
         elem_alignment: u32,
         length: usize,
@@ -636,6 +687,8 @@ pub const RocList = extern struct {
     /// list's items at its start and `new_length` as its length. An
     /// allocation this list cannot reuse is copied, and the copy keeps the
     /// capacity `copyCapacity` gives it when that exceeds `new_length`.
+    /// A copy with neither items nor capacity is the empty list, which holds
+    /// no allocation.
     pub fn reallocate(
         self: RocList,
         alignment: u32,
@@ -690,18 +743,23 @@ pub const RocList = extern struct {
         // the out-of-window elements before freeing the raw allocation.
         const move_slice_elements = self.isSeamlessSlice() and self.isUnique(roc_ops);
 
-        if (self.bytes) |source_ptr| {
-            // transfer the memory
-            const dest_ptr = result.bytes orelse utils.builtinInvariant(roc_ops, "reallocateFresh of an allocated list requested a zero new_length");
+        // A zero `new_length` gives the empty list, which holds no
+        // allocation. A list that owns an allocation but no elements, such
+        // as a shared `List.with_capacity` result, then has nothing to copy:
+        // the copy is the empty list, and the input is released below.
+        if (result.bytes) |dest_ptr| {
+            if (self.bytes) |source_ptr| {
+                @memcpy(dest_ptr[0..(old_length * element_width)], source_ptr[0..(old_length * element_width)]);
 
-            @memcpy(dest_ptr[0..(old_length * element_width)], source_ptr[0..(old_length * element_width)]);
-
-            if (elements_refcounted and !move_slice_elements) {
-                var i: usize = 0;
-                while (i < old_length) : (i += 1) {
-                    inc(inc_context, dest_ptr + i * element_width);
+                if (elements_refcounted and !move_slice_elements) {
+                    var i: usize = 0;
+                    while (i < old_length) : (i += 1) {
+                        inc(inc_context, dest_ptr + i * element_width);
+                    }
                 }
             }
+        } else if (old_length != 0) {
+            utils.builtinInvariant(roc_ops, "reallocateFresh asked for fewer elements than the list holds");
         }
 
         if (move_slice_elements) {
@@ -790,7 +848,7 @@ pub fn listReserve(
         // branch can therefore only fire for a slice when no growth was
         // requested, so returning the unchanged slice touches no allocation.
         std.debug.assert(!list.isSeamlessSlice() or spare == 0);
-        return list;
+        return list.uniqueResult(roc_ops);
     } else {
         const desired_cap = @as(u64, @intCast(original_len)) +| spare;
         // Make sure on 32-bit targets we don't accidentally wrap when we cast our U64 desired capacity to U32.
@@ -809,7 +867,7 @@ pub fn listReserve(
             roc_ops,
         );
         output.length = original_len;
-        return output;
+        return output.uniqueResult(roc_ops);
     }
 }
 
@@ -856,7 +914,7 @@ pub fn listReserveForAppend(
     std.debug.assert(original_len <= cap);
     if (list.isExclusive(update_mode, roc_ops) and spare <= cap - @as(u64, @intCast(original_len))) {
         std.debug.assert(!list.isSeamlessSlice() or spare == 0);
-        return list;
+        return list.uniqueResult(roc_ops);
     }
 
     const needed = @as(u64, @intCast(original_len)) +| spare;
@@ -875,13 +933,13 @@ pub fn listReserveForAppend(
         roc_ops,
     );
     output.length = original_len;
-    return output;
+    return output.uniqueResult(roc_ops);
 }
 
 /// Append `count` elements copied from the list itself beginning at `start`.
 /// The copy reads through its own freshly appended elements, so a range past
 /// the original end repeats the elements from `start` onward. The caller has
-/// already verified `start < list.len()` and `count > 0`.
+/// already verified `start < list.len()` whenever `count > 0`.
 pub fn listAppendRangeWithin(
     list: RocList,
     start_u64: u64,
@@ -898,6 +956,12 @@ pub fn listAppendRangeWithin(
 ) callconv(.c) RocList {
     const start: usize = @intCast(start_u64);
     const count: usize = @intCast(@min(count_u64, @as(u64, @intCast(std.math.maxInt(usize)))));
+
+    // Appending nothing still hands the list back as the result, so it is
+    // made unique like any other (`RocList.uniqueResult`).
+    if (count == 0) {
+        return list.makeUniqueFor(update_mode, alignment, element_width, elements_refcounted, inc_context, inc, dec_context, dec, roc_ops).uniqueResult(roc_ops);
+    }
 
     // Reserve scratch beyond the appended range so every copy below may run
     // in bursts of whole-word stores that overshoot the range. The scratch
@@ -917,7 +981,7 @@ pub fn listAppendRangeWithin(
         roc_ops,
     );
     appendRangeWithinCore(&output, start, count, element_width, elements_refcounted, inc_context, inc);
-    return output;
+    return output.uniqueResult(roc_ops);
 }
 
 /// The bytes past an appended range that a range-within append's whole-word
@@ -974,9 +1038,11 @@ pub fn listCopyRangeWithin(
     const dest_index: usize = @intCast(dest_index_u64);
     const src_index: usize = @intCast(src_index_u64);
     const count: usize = @intCast(count_u64);
-    if (count == 0 or element_width == 0 or dest_index == src_index) return list;
 
+    // A copy that moves nothing still hands the list back as the result, so
+    // it is made unique first like any other (`RocList.uniqueResult`).
     const output = list.makeUnique(alignment, element_width, elements_refcounted, inc_context, inc, dec_context, dec, roc_ops);
+    if (count == 0 or element_width == 0 or dest_index == src_index) return output.uniqueResult(roc_ops);
     const base = output.bytes.?;
 
     if (elements_refcounted) {
@@ -998,7 +1064,7 @@ pub fn listCopyRangeWithin(
     const src = base[src_index * element_width ..][0..total];
     const dest = base[dest_index * element_width ..][0..total];
     @memmove(dest, src);
-    return output;
+    return output.uniqueResult(roc_ops);
 }
 
 /// The copy-and-lengthen half of a range-within append. The capacity for the
@@ -1128,11 +1194,36 @@ pub fn listAppendSublist(
     roc_ops: *RocOps,
 ) callconv(.c) RocList {
     const count: usize = @intCast(len_u64);
-    if (count == 0) return list;
+    // Appending nothing still hands the list back as the result, so it is
+    // made unique like any other (`RocList.uniqueResult`).
+    if (count == 0) {
+        return list.makeUniqueFor(update_mode, alignment, element_width, elements_refcounted, inc_context, inc, dec_context, dec, roc_ops).uniqueResult(roc_ops);
+    }
     const original_len = list.len();
     const start: usize = @intCast(start_u64);
+    const source = src.bytes.? + start * element_width;
+    const prefix_bytes = original_len * element_width;
+    const range_bytes = count * element_width;
 
-    var output = listReserveForAppend(
+    // The source may be another view of the destination's allocation, with its
+    // own start and length. Growing the destination may free that allocation,
+    // and keeps only the destination's own items, as the output's prefix. A
+    // range within those items is read from the prefix. Any other range of the
+    // allocation is copied before the destination's reference is released.
+    const same_allocation = list.getAllocationDataPtr(roc_ops) == src.getAllocationDataPtr(roc_ops);
+    const prefix_offset: ?usize = if (same_allocation and @intFromPtr(source) >= @intFromPtr(list.bytes.?) and
+        @intFromPtr(source) + range_bytes <= @intFromPtr(list.bytes.?) + prefix_bytes)
+        @intFromPtr(source) - @intFromPtr(list.bytes.?)
+    else
+        null;
+    const copies_both = same_allocation and prefix_offset == null;
+
+    var output = if (copies_both) blk: {
+        const capacity = amortizedCapacity(list, original_len +| count, element_width, update_mode, roc_ops);
+        const fresh = RocList.allocateWithCapacity(alignment, original_len, capacity, element_width, elements_refcounted, roc_ops);
+        @memcpy(fresh.bytes.?[0..prefix_bytes], list.bytes.?[0..prefix_bytes]);
+        break :blk fresh;
+    } else listReserveForAppend(
         list,
         alignment,
         len_u64,
@@ -1146,14 +1237,8 @@ pub fn listAppendSublist(
         roc_ops,
     );
     const base = output.bytes.?;
-    // When the source aliases the destination, the reserve above may have
-    // moved (and freed) the destination's old allocation. The old contents
-    // survive as the output's prefix, so read the range from there.
-    const src_ptr = if (src.bytes == list.bytes) base else src.bytes.?;
-    @memcpy(
-        (base + original_len * element_width)[0 .. count * element_width],
-        (src_ptr + start * element_width)[0 .. count * element_width],
-    );
+    const range = if (prefix_offset) |offset| base + offset else source;
+    @memcpy((base + prefix_bytes)[0..range_bytes], range[0..range_bytes]);
 
     if (elements_refcounted) {
         var i: usize = 0;
@@ -1162,8 +1247,14 @@ pub fn listAppendSublist(
         }
     }
 
+    // The appended items hold their own references by now, so releasing the
+    // original cannot free them.
+    if (copies_both) {
+        list.releaseAfterCopyingElements(base, alignment, element_width, elements_refcounted, inc_context, inc, dec_context, dec, roc_ops);
+    }
+
     output.length = original_len + count;
-    return output;
+    return output.uniqueResult(roc_ops);
 }
 
 /// The number of elements that can be appended in place without any further
@@ -1209,7 +1300,11 @@ pub fn listAppendLeBytes(
     roc_ops: *RocOps,
 ) callconv(.c) RocList {
     const count: usize = @intCast(count_u64);
-    if (count == 0) return list;
+    // Appending no bytes still hands the list back as the result, so it is
+    // made unique like any other (`RocList.uniqueResult`).
+    if (count == 0) {
+        return list.makeUniqueFor(update_mode, alignment, 1, false, null, @ptrCast(&utils.rcNone), null, @ptrCast(&utils.rcNone), roc_ops).uniqueResult(roc_ops);
+    }
     const original_len = list.len();
 
     // A unique list with a full word of spare capacity takes one unaligned
@@ -1223,7 +1318,7 @@ pub fn listAppendLeBytes(
             std.mem.writeInt(u64, bytes[original_len..][0..8], value, .little);
             var output = list;
             output.length = original_len + count;
-            return output;
+            return output.uniqueResult(roc_ops);
         }
     }
 
@@ -1248,7 +1343,7 @@ pub fn listAppendLeBytes(
         word >>= 8;
     }
     output.length = original_len + count;
-    return output;
+    return output.uniqueResult(roc_ops);
 }
 
 /// Reduce memory usage by trimming unused capacity when list has shrunk significantly.
@@ -1267,7 +1362,7 @@ pub fn listReleaseExcessCapacity(
     const old_length = list.len();
 
     if (list.canReuseAllocation(update_mode, roc_ops) and list.getCapacity() == old_length) {
-        return list;
+        return list.uniqueResult(roc_ops);
     } else if (old_length == 0) {
         list.decref(alignment, element_width, elements_refcounted, dec_context, dec, roc_ops);
         return RocList.empty();
@@ -1278,7 +1373,7 @@ pub fn listReleaseExcessCapacity(
 
         @memcpy(dest_ptr[0..(old_length * element_width)], source_ptr[0..(old_length * element_width)]);
         list.releaseAfterCopyingElements(dest_ptr, alignment, element_width, elements_refcounted, inc_context, inc, dec_context, dec, roc_ops);
-        return output;
+        return output.uniqueResult(roc_ops);
     }
 }
 
@@ -1351,7 +1446,7 @@ pub fn listPrepend(
             var result = list;
             result.bytes = target;
             result.length += 1;
-            return result;
+            return result.uniqueResult(roc_ops);
         }
     }
 
@@ -1384,7 +1479,7 @@ pub fn listPrepend(
         }
     }
 
-    return with_capacity;
+    return with_capacity.uniqueResult(roc_ops);
 }
 
 /// Exchange elements at two positions within the list.
@@ -1403,41 +1498,21 @@ pub fn listSwap(
     copy: CopyFallbackFn,
     roc_ops: *RocOps,
 ) callconv(.c) RocList {
-    // Early exit to avoid swapping the same element.
-    if (index_1 == index_2)
-        return list;
+    // A swap that moves nothing (both indices name one slot, or one lies
+    // outside the list) still hands the list back as the result, so the list
+    // is made unique before deciding whether any element moves
+    // (`RocList.uniqueResult`).
+    const new_list = list.makeUniqueFor(update_mode, alignment, element_width, elements_refcounted, inc_context, inc, dec_context, dec, roc_ops);
 
-    const size = @as(u64, @intCast(list.len()));
-    if (index_1 == index_2 or index_1 >= size or index_2 >= size) {
-        // Either one index was out of bounds, or both indices were the same; just return
-        return list;
+    const size = @as(u64, @intCast(new_list.len()));
+    if (element_width != 0 and index_1 != index_2 and index_1 < size and index_2 < size) {
+        // Both indices are less than the stored list length, which is usize,
+        // so casting them to usize is lossless, and a list with an element of
+        // nonzero width has bytes.
+        swapElements(new_list.bytes.?, element_width, @intCast(index_1), @intCast(index_2), copy);
     }
 
-    const newList = blk: {
-        if (update_mode == .InPlace) {
-            break :blk list;
-        } else {
-            break :blk list.makeUnique(
-                alignment,
-                element_width,
-                elements_refcounted,
-                inc_context,
-                inc,
-                dec_context,
-                dec,
-                roc_ops,
-            );
-        }
-    };
-
-    const source_ptr = @as([*]u8, @ptrCast(newList.bytes));
-
-    swapElements(source_ptr, element_width, @as(usize,
-        // We already verified that both indices are less than the stored list length,
-        // which is usize, so casting them to usize will definitely be lossless.
-        @intCast(index_1)), @as(usize, @intCast(index_2)), copy);
-
-    return newList;
+    return new_list.uniqueResult(roc_ops);
 }
 
 /// The `rest` of a numeric prefix parse (`T.from_utf8_prefix`): the bytes of
@@ -1627,13 +1702,13 @@ pub fn listClear(
         }
         var output = list;
         output.length = 0;
-        return output;
+        return output.uniqueResult(roc_ops);
     }
     // A slice's capacity is its window, which is no reservation to keep.
     const capacity = if (!list.isSeamlessSlice() and list.isStaticData(roc_ops)) list.getCapacity() else 0;
     list.decref(alignment, element_width, elements_refcounted, dec_context, dec, roc_ops);
     if (capacity == 0) return RocList.empty();
-    return RocList.allocateWithCapacity(alignment, 0, capacity, element_width, elements_refcounted, roc_ops);
+    return RocList.allocateWithCapacity(alignment, 0, capacity, element_width, elements_refcounted, roc_ops).uniqueResult(roc_ops);
 }
 
 /// Remove element at specified index, shifting remaining elements.
@@ -1852,35 +1927,23 @@ pub fn listReverse(
     copy: CopyFallbackFn,
     roc_ops: *RocOps,
 ) callconv(.c) RocList {
-    if (list.len() <= 1) {
-        return list;
-    }
+    // A list too short to reorder still comes back as the result, so it is
+    // made unique like any other (`RocList.uniqueResult`).
+    const new_list = list.makeUniqueFor(update_mode, alignment, element_width, elements_refcounted, inc_context, inc, dec_context, dec, roc_ops);
 
-    const new_list = if (update_mode == .InPlace)
-        list
-    else
-        list.makeUnique(
-            alignment,
-            element_width,
-            elements_refcounted,
-            inc_context,
-            inc,
-            dec_context,
-            dec,
-            roc_ops,
-        );
-
-    if (new_list.bytes) |source_ptr| {
-        var lo: usize = 0;
-        var hi: usize = new_list.len() - 1;
-        while (lo < hi) {
-            swapElements(source_ptr, element_width, lo, hi, copy);
-            lo += 1;
-            hi -= 1;
+    if (new_list.len() > 1) {
+        if (new_list.bytes) |source_ptr| {
+            var lo: usize = 0;
+            var hi: usize = new_list.len() - 1;
+            while (lo < hi) {
+                swapElements(source_ptr, element_width, lo, hi, copy);
+                lo += 1;
+                hi -= 1;
+            }
         }
     }
 
-    return new_list;
+    return new_list.uniqueResult(roc_ops);
 }
 
 /// List.concat - concatenates two lists into one.
@@ -1918,22 +1981,27 @@ pub fn listConcat(
     // Returning a shared allocation here would let ARC treat it as freshly
     // owned and hand a later op a static in-place path into memory someone else
     // is reading.
+    //
+    // An empty list_a whose own allocation can hold list_b's elements is not
+    // dropped: it is the receiver of `List.with_capacity(n).concat(xs)`, and
+    // the result keeps the capacity it reserved. The general path below
+    // copies list_b into that allocation.
     if (list_a.isEmpty()) {
         if (list_b.isEmpty()) {
             // Both are empty, return list_a and clean up list_b
             list_b.decref(alignment, element_width, elements_refcounted, dec_context, dec, roc_ops);
-            return list_a.makeUnique(alignment, element_width, elements_refcounted, inc_context, inc, dec_context, dec, roc_ops);
-        } else {
-            // list_a is empty, list_b has elements - return list_b
+            return list_a.makeUnique(alignment, element_width, elements_refcounted, inc_context, inc, dec_context, dec, roc_ops).uniqueResult(roc_ops);
+        } else if (list_a.getCapacity() < list_b.len() or !list_a.canReuseAllocation(update_mode_a, roc_ops)) {
+            // list_a has no reusable room for list_b's elements - return list_b
             // list_a might still need decref if it has capacity
             list_a.decref(alignment, element_width, elements_refcounted, dec_context, dec, roc_ops);
-            return list_b.makeUnique(alignment, element_width, elements_refcounted, inc_context, inc, dec_context, dec, roc_ops);
+            return list_b.makeUnique(alignment, element_width, elements_refcounted, inc_context, inc, dec_context, dec, roc_ops).uniqueResult(roc_ops);
         }
     } else if (list_b.isEmpty()) {
         // list_b is empty, list_a has elements - return list_a
         // list_b might still need decref if it has capacity
         list_b.decref(alignment, element_width, elements_refcounted, dec_context, dec, roc_ops);
-        return list_a.makeUnique(alignment, element_width, elements_refcounted, inc_context, inc, dec_context, dec, roc_ops);
+        return list_a.makeUnique(alignment, element_width, elements_refcounted, inc_context, inc, dec_context, dec, roc_ops).uniqueResult(roc_ops);
     }
 
     // Check if both lists share the same underlying allocation.
@@ -1956,6 +2024,9 @@ pub fn listConcat(
 
     const total_length: usize = list_a.len() + list_b.len();
 
+    // Past the checks above, list_b is non-empty and list_a either is
+    // non-empty or has an allocation with room for list_b's elements, so
+    // every list read below has non-null bytes.
     if (use_a_path) {
         var resized_list_a = list_a.reallocate(
             alignment,
@@ -1971,8 +2042,8 @@ pub fn listConcat(
         );
         resized_list_a.length = total_length;
 
-        const source_a = resized_list_a.bytes orelse unreachable; // both lists are non-empty past the isEmpty checks above, and non-empty lists have non-null bytes
-        const source_b = list_b.bytes orelse unreachable; // both lists are non-empty past the isEmpty checks above, and non-empty lists have non-null bytes
+        const source_a = resized_list_a.bytes orelse unreachable; // see the note above `use_a_path`
+        const source_b = list_b.bytes orelse unreachable; // see the note above `use_a_path`
 
         // Use @memmove instead of @memcpy to handle potential aliasing
         const dest_slice = source_a[(list_a.len() * element_width)..(total_length * element_width)];
@@ -1981,7 +2052,7 @@ pub fn listConcat(
 
         list_b.releaseAfterCopyingElements(dest_slice.ptr, alignment, element_width, elements_refcounted, inc_context, inc, dec_context, dec, roc_ops);
 
-        return resized_list_a;
+        return resized_list_a.uniqueResult(roc_ops);
     } else if (can_consume_b) {
         var resized_list_b = list_b.reallocate(
             alignment,
@@ -1997,8 +2068,8 @@ pub fn listConcat(
         );
         resized_list_b.length = total_length;
 
-        const source_a = list_a.bytes orelse unreachable; // both lists are non-empty past the isEmpty checks above, and non-empty lists have non-null bytes
-        const source_b = resized_list_b.bytes orelse unreachable; // both lists are non-empty past the isEmpty checks above, and non-empty lists have non-null bytes
+        const source_a = list_a.bytes orelse unreachable; // see the note above `use_a_path`
+        const source_b = resized_list_b.bytes orelse unreachable; // see the note above `use_a_path`
 
         // This is a bit special, we need to first copy the elements of list_b to the end,
         // then copy the elements of list_a to the beginning.
@@ -2010,7 +2081,7 @@ pub fn listConcat(
 
         list_a.releaseAfterCopyingElements(source_b, alignment, element_width, elements_refcounted, inc_context, inc, dec_context, dec, roc_ops);
 
-        return resized_list_b;
+        return resized_list_b.uniqueResult(roc_ops);
     }
 
     // Neither allocation can be reused, so the items go into a fresh one. It
@@ -2024,9 +2095,9 @@ pub fn listConcat(
         total_length;
     const output = RocList.allocateWithCapacity(alignment, total_length, output_capacity, element_width, elements_refcounted, roc_ops);
 
-    const target = output.bytes orelse unreachable; // total_length is nonzero because both lists are non-empty past the isEmpty checks above
-    const source_a = list_a.bytes orelse unreachable; // both lists are non-empty past the isEmpty checks above, and non-empty lists have non-null bytes
-    const source_b = list_b.bytes orelse unreachable; // both lists are non-empty past the isEmpty checks above, and non-empty lists have non-null bytes
+    const target = output.bytes orelse unreachable; // total_length is nonzero because list_b is non-empty past the isEmpty checks above
+    const source_a = list_a.bytes orelse unreachable; // see the note above `use_a_path`
+    const source_b = list_b.bytes orelse unreachable; // see the note above `use_a_path`
 
     @memcpy(target[0..(list_a.len() * element_width)], source_a[0..(list_a.len() * element_width)]);
     @memcpy(target[(list_a.len() * element_width)..(total_length * element_width)], source_b[0..(list_b.len() * element_width)]);
@@ -2038,10 +2109,12 @@ pub fn listConcat(
     list_a.releaseAfterCopyingElements(target, alignment, element_width, elements_refcounted, inc_context, inc, dec_context, dec, roc_ops);
     list_b.releaseAfterCopyingElements(target + list_a.len() * element_width, alignment, element_width, elements_refcounted, inc_context, inc, dec_context, dec, roc_ops);
 
-    return output;
+    return output.uniqueResult(roc_ops);
 }
 
-/// Replace element at index, returning original value. No allocation when unique.
+/// Replace element at index, returning original value, in a list the caller
+/// proved unique (`.InPlace`). Debug builds hold that proof against the
+/// refcount (`RocList.uniqueResult`).
 pub fn listReplaceInPlace(
     list: RocList,
     index: u64,
@@ -2049,6 +2122,7 @@ pub fn listReplaceInPlace(
     element_width: usize,
     out_element: ?[*]u8,
     copy: CopyFallbackFn,
+    roc_ops: *RocOps,
 ) callconv(.c) RocList {
     // INVARIANT: bounds checking happens on the roc side
     //
@@ -2057,7 +2131,7 @@ pub fn listReplaceInPlace(
     // so we don't do a bounds check here. Hence, the list is also non-empty,
     // because inserting into an empty list is always out of bounds,
     // and it's always safe to cast index to usize.
-    return listReplaceInPlaceHelp(list, @as(usize, @intCast(index)), element, element_width, out_element, copy);
+    return listReplaceInPlaceHelp(list, @as(usize, @intCast(index)), element, element_width, out_element, copy).uniqueResult(roc_ops);
 }
 
 /// Replace element at index, ensuring list uniqueness through copy-on-write.
@@ -2091,7 +2165,7 @@ pub fn listReplace(
         element_width,
         out_element,
         copy,
-    );
+    ).uniqueResult(roc_ops);
 }
 
 /// Replace an element and release the displaced value.
@@ -2132,7 +2206,7 @@ pub fn listSet(
     const element_at_index = output_bytes + (@as(usize, @intCast(index)) * element_width);
     if (elements_refcounted) dec(dec_context, element_at_index);
     copy(element_at_index, element, element_width);
-    return output;
+    return output.uniqueResult(roc_ops);
 }
 
 inline fn listReplaceInPlaceHelp(
@@ -2248,6 +2322,76 @@ test "listConcat prepending onto a unique full list takes a geometric growth ste
     defer concatted.decref(@alignOf(u64), @sizeOf(u64), false, null, rcNone, test_env.getOps());
     try std.testing.expectEqualSlices(u64, &.{ 1, 2, 3, 4, 5 }, concatted.elements(u64).?[0..concatted.len()]);
     try std.testing.expectEqual(utils.geometricGrowth(3, @sizeOf(u64)), concatted.getCapacity());
+}
+
+// `List.with_capacity(n).concat(xs)` keeps the receiver's reserved capacity `n`
+// rather than producing a list with only the capacity of `xs`.
+test "listConcat onto an empty unique list with reserved capacity keeps that capacity" {
+    var test_env = TestEnv.init(std.testing.allocator);
+    defer test_env.deinit();
+
+    const reserved: u64 = 1000;
+    const list_a = listWithCapacity(reserved, @alignOf(u8), @sizeOf(u8), false, null, rcNone, test_env.getOps());
+    try std.testing.expectEqual(@as(usize, reserved), list_a.getCapacity());
+
+    const shared_b = RocList.fromSlice(u8, ([_]u8{ 7, 7 })[0..], false, test_env.getOps());
+    shared_b.incref(1, false, test_env.getOps());
+    defer shared_b.decref(@alignOf(u8), @sizeOf(u8), false, null, rcNone, test_env.getOps());
+
+    const concatted = listConcat(list_a, shared_b, @alignOf(u8), @sizeOf(u8), false, null, rcNone, null, rcNone, .Immutable, .Immutable, test_env.getOps());
+    defer concatted.decref(@alignOf(u8), @sizeOf(u8), false, null, rcNone, test_env.getOps());
+    try std.testing.expectEqualSlices(u8, &.{ 7, 7 }, concatted.elements(u8).?[0..concatted.len()]);
+    try std.testing.expectEqual(@as(usize, reserved), concatted.getCapacity());
+}
+
+test "listConcat of a unique list onto an empty list with reserved capacity keeps the receiver's allocation" {
+    var test_env = TestEnv.init(std.testing.allocator);
+    defer test_env.deinit();
+
+    const reserved: u64 = 64;
+    const list_a = listWithCapacity(reserved, @alignOf(u8), @sizeOf(u8), false, null, rcNone, test_env.getOps());
+    const receiver_bytes = list_a.bytes;
+
+    const list_b = RocList.fromSlice(u8, ([_]u8{ 1, 2, 3 })[0..], false, test_env.getOps());
+
+    const concatted = listConcat(list_a, list_b, @alignOf(u8), @sizeOf(u8), false, null, rcNone, null, rcNone, .Immutable, .Immutable, test_env.getOps());
+    defer concatted.decref(@alignOf(u8), @sizeOf(u8), false, null, rcNone, test_env.getOps());
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, concatted.elements(u8).?[0..concatted.len()]);
+    try std.testing.expectEqual(receiver_bytes, concatted.bytes);
+    try std.testing.expectEqual(@as(usize, reserved), concatted.getCapacity());
+}
+
+test "listConcat onto an empty list without room for the other list returns the other list" {
+    var test_env = TestEnv.init(std.testing.allocator);
+    defer test_env.deinit();
+
+    const list_a = listWithCapacity(2, @alignOf(u8), @sizeOf(u8), false, null, rcNone, test_env.getOps());
+
+    const list_b = RocList.fromSlice(u8, ([_]u8{ 1, 2, 3 })[0..], false, test_env.getOps());
+    const other_bytes = list_b.bytes;
+
+    const concatted = listConcat(list_a, list_b, @alignOf(u8), @sizeOf(u8), false, null, rcNone, null, rcNone, .Immutable, .Immutable, test_env.getOps());
+    defer concatted.decref(@alignOf(u8), @sizeOf(u8), false, null, rcNone, test_env.getOps());
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, concatted.elements(u8).?[0..concatted.len()]);
+    try std.testing.expectEqual(other_bytes, concatted.bytes);
+}
+
+test "listConcat onto a shared empty list with reserved capacity leaves that list alone" {
+    var test_env = TestEnv.init(std.testing.allocator);
+    defer test_env.deinit();
+
+    const shared_a = listWithCapacity(64, @alignOf(u8), @sizeOf(u8), false, null, rcNone, test_env.getOps());
+    shared_a.incref(1, false, test_env.getOps());
+    defer shared_a.decref(@alignOf(u8), @sizeOf(u8), false, null, rcNone, test_env.getOps());
+
+    const list_b = RocList.fromSlice(u8, ([_]u8{ 1, 2, 3 })[0..], false, test_env.getOps());
+    const other_bytes = list_b.bytes;
+
+    const concatted = listConcat(shared_a, list_b, @alignOf(u8), @sizeOf(u8), false, null, rcNone, null, rcNone, .Immutable, .Immutable, test_env.getOps());
+    defer concatted.decref(@alignOf(u8), @sizeOf(u8), false, null, rcNone, test_env.getOps());
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, concatted.elements(u8).?[0..concatted.len()]);
+    try std.testing.expectEqual(other_bytes, concatted.bytes);
+    try std.testing.expectEqual(@as(usize, 0), shared_a.len());
 }
 
 test "listConcat refcounted seamless slice releases backing allocation when reused" {
@@ -2437,6 +2581,20 @@ test "RocList capacity operations" {
     const capacity = list.getCapacity();
     try std.testing.expect(capacity >= list.len());
     try std.testing.expect(capacity >= 2);
+}
+
+test "RocList zeroSized holds the largest length its capacity word encodes" {
+    var test_env = TestEnv.init(std.testing.allocator);
+    defer test_env.deinit();
+
+    const largest = RocList.max_zero_sized_capacity;
+    const list = RocList.zeroSized(RocList.checkedZeroSizedLen(largest, test_env.getOps()), 0);
+    try std.testing.expectEqual(largest, list.len());
+    try std.testing.expectEqual(largest, list.getCapacity());
+
+    const reserved = list.zeroSizedReserving(std.math.maxInt(u64));
+    try std.testing.expectEqual(largest, reserved.len());
+    try std.testing.expectEqual(largest, reserved.getCapacity());
 }
 
 test "RocList equality operations" {
@@ -3334,6 +3492,115 @@ test "listSwap basic functionality" {
     try std.testing.expectEqual(@as(u16, 200), elements[3]); // was 400, now 200
 }
 
+/// Runs `op` on a list of the bytes 1, 2, 3, 4, first while another
+/// reference holds it and then while nothing else does, with arguments that
+/// ask for no change. Every op here claims `result_unique`, so the shared
+/// input must come back as a copy with the same bytes and the unique one as
+/// itself.
+fn expectNoOpKeepsResultUnique(comptime op: fn (RocList, *RocOps) RocList, len: usize) error{ TestUnexpectedResult, TestExpectedEqual }!void {
+    var test_env = TestEnv.init(std.testing.allocator);
+    defer test_env.deinit();
+    const ops = test_env.getOps();
+    const bytes = [_]u8{ 1, 2, 3, 4 };
+
+    const shared = RocList.fromSlice(u8, bytes[0..len], false, ops);
+    shared.incref(1, false, ops);
+    const copied = op(shared, ops);
+    defer copied.decref(@alignOf(u8), @sizeOf(u8), false, null, rcNone, ops);
+    defer shared.decref(@alignOf(u8), @sizeOf(u8), false, null, rcNone, ops);
+    try std.testing.expect(copied.bytes != shared.bytes);
+    try std.testing.expect(copied.isUnique(ops));
+    try std.testing.expect(shared.isUnique(ops));
+    try std.testing.expectEqualSlices(u8, bytes[0..len], shared.elements(u8).?[0..shared.len()]);
+    try std.testing.expectEqualSlices(u8, bytes[0..len], copied.elements(u8).?[0..copied.len()]);
+
+    const unique = RocList.fromSlice(u8, bytes[0..len], false, ops);
+    const kept = op(unique, ops);
+    defer kept.decref(@alignOf(u8), @sizeOf(u8), false, null, rcNone, ops);
+    try std.testing.expect(kept.bytes == unique.bytes);
+    try std.testing.expect(kept.isUnique(ops));
+}
+
+test "copy-on-write ops given no-op arguments copy a shared list and keep a unique one" {
+    const w = @sizeOf(u8);
+    const a = @alignOf(u8);
+    try expectNoOpKeepsResultUnique(struct {
+        fn run(list: RocList, ops: *RocOps) RocList {
+            return listSwap(list, a, w, 1, 1, false, null, rcNone, null, rcNone, .Immutable, &copy_fallback, ops);
+        }
+    }.run, 4);
+    try expectNoOpKeepsResultUnique(struct {
+        fn run(list: RocList, ops: *RocOps) RocList {
+            return listCopyRangeWithin(list, 1, 1, 2, a, w, false, null, rcNone, null, rcNone, ops);
+        }
+    }.run, 4);
+    try expectNoOpKeepsResultUnique(struct {
+        fn run(list: RocList, ops: *RocOps) RocList {
+            return listCopyRangeWithin(list, 0, 2, 0, a, w, false, null, rcNone, null, rcNone, ops);
+        }
+    }.run, 4);
+    try expectNoOpKeepsResultUnique(struct {
+        fn run(list: RocList, ops: *RocOps) RocList {
+            return listAppendSublist(list, RocList.empty(), 0, 0, a, w, false, null, rcNone, null, rcNone, .Immutable, ops);
+        }
+    }.run, 4);
+    try expectNoOpKeepsResultUnique(struct {
+        fn run(list: RocList, ops: *RocOps) RocList {
+            return listAppendLeBytes(list, 0xFF, 0, a, .Immutable, ops);
+        }
+    }.run, 4);
+    try expectNoOpKeepsResultUnique(struct {
+        fn run(list: RocList, ops: *RocOps) RocList {
+            return listAppendRangeWithin(list, 0, 0, a, w, false, null, rcNone, null, rcNone, .Immutable, ops);
+        }
+    }.run, 4);
+    try expectNoOpKeepsResultUnique(struct {
+        fn run(list: RocList, ops: *RocOps) RocList {
+            return listReverse(list, a, w, false, null, rcNone, null, rcNone, .Immutable, &copy_fallback, ops);
+        }
+    }.run, 1);
+}
+
+/// Runs `op` on an empty list that has room for 4 elements of `width` bytes
+/// while another reference holds it. The input owns an allocation but no
+/// elements, so a copy of it may need no allocation at all.
+fn expectSharedEmptyWithCapacity(comptime op: fn (RocList, *RocOps) RocList, width: usize, capacity: usize) error{ TestUnexpectedResult, TestExpectedEqual }!void {
+    var test_env = TestEnv.init(std.testing.allocator);
+    defer test_env.deinit();
+    const ops = test_env.getOps();
+
+    const shared = listWithCapacity(4, 8, width, false, null, rcNone, ops);
+    shared.incref(1, false, ops);
+    const copied = op(shared, ops);
+    defer copied.decref(8, width, false, null, rcNone, ops);
+    defer shared.decref(8, width, false, null, rcNone, ops);
+    try std.testing.expect(copied.bytes != shared.bytes);
+    try std.testing.expect(copied.isUnique(ops));
+    try std.testing.expect(shared.isUnique(ops));
+    try std.testing.expectEqual(@as(usize, 0), copied.len());
+    try std.testing.expectEqual(capacity, copied.getCapacity());
+    try std.testing.expectEqual(@as(usize, 4), shared.getCapacity());
+}
+
+test "growing ops on a shared empty list with capacity copy it into the requested room" {
+    try expectSharedEmptyWithCapacity(struct {
+        fn run(list: RocList, ops: *RocOps) RocList {
+            return listReserve(list, 8, 0, @sizeOf(u64), false, null, rcNone, null, rcNone, .Immutable, ops);
+        }
+    }.run, @sizeOf(u64), 0);
+    try expectSharedEmptyWithCapacity(struct {
+        fn run(list: RocList, ops: *RocOps) RocList {
+            return listReserve(list, 8, 5, @sizeOf(u64), false, null, rcNone, null, rcNone, .Immutable, ops);
+        }
+    }.run, @sizeOf(u64), 5);
+    // An element wider than the first growth step leaves that step at zero.
+    try expectSharedEmptyWithCapacity(struct {
+        fn run(list: RocList, ops: *RocOps) RocList {
+            return listReserveForAppend(list, 8, 0, 128, false, null, rcNone, null, rcNone, .Immutable, ops);
+        }
+    }.run, 128, 0);
+}
+
 test "listAppendUnsafe basic functionality" {
     var test_env = TestEnv.init(std.testing.allocator);
     defer test_env.deinit();
@@ -3432,6 +3699,205 @@ test "listAppendSublist on an exclusive list grows geometrically in place" {
     try std.testing.expectEqual(@as(usize, 1000), items.len());
     try std.testing.expect(reallocations <= 8);
     items.decref(@alignOf(u8), @sizeOf(u8), false, null, rcNone, ops);
+}
+
+/// Retains and releases the heap strings of an aliasing test's lists, and
+/// counts both.
+const AliasTestStrs = struct {
+    ops: *RocOps,
+    incs: usize = 0,
+    decs: usize = 0,
+
+    fn inc(context: ?*anyopaque, element: ?[*]u8) callconv(.c) void {
+        const self: *AliasTestStrs = @ptrCast(@alignCast(context.?));
+        const str: *RocStr = @ptrCast(@alignCast(element.?));
+        str.incref(1, self.ops);
+        self.incs += 1;
+    }
+
+    fn dec(context: ?*anyopaque, element: ?[*]u8) callconv(.c) void {
+        const self: *AliasTestStrs = @ptrCast(@alignCast(context.?));
+        const str: *RocStr = @ptrCast(@alignCast(element.?));
+        str.decref(self.ops);
+        self.decs += 1;
+    }
+
+    /// The contents of item `index`, too long for a small string.
+    fn bytesFor(index: usize, buf: *[64]u8) []const u8 {
+        const text = "item __ of a list of heap strings";
+        std.debug.assert(index < 100);
+        @memcpy(buf[0..text.len], text);
+        buf[5] = '0' + @as(u8, @intCast(index / 10));
+        buf[6] = '0' + @as(u8, @intCast(index % 10));
+        return buf[0..text.len];
+    }
+};
+
+const alias_test_len = 64;
+
+/// A view of a backing list: the whole list, the whole list with its length
+/// cut to `shortened` in place, or a seamless slice of it.
+const AliasTestView = union(enum) {
+    whole,
+    shortened: usize,
+    slice: struct { start: usize, len: usize },
+
+    fn of(view: AliasTestView, backing: RocList, width: usize, refcounted: bool, ops: *RocOps) RocList {
+        return switch (view) {
+            .whole => backing,
+            .shortened => |len| .{ .bytes = backing.bytes, .length = len, .capacity_or_alloc_ptr = backing.capacity_or_alloc_ptr },
+            .slice => |slice| listSublistBorrowed(backing, width, slice.start, slice.len, refcounted, ops),
+        };
+    }
+
+    fn start(view: AliasTestView) usize {
+        return switch (view) {
+            .whole, .shortened => 0,
+            .slice => |slice| slice.start,
+        };
+    }
+};
+
+fn expectAliasTestItems(comptime T: type, list: RocList, dest_start: usize, dest_len: usize, src_start: usize) error{ TestUnexpectedResult, TestExpectedEqual }!void {
+    for (list.elements(T).?[0..list.len()], 0..) |item, i| {
+        const index = if (i < dest_len) dest_start + i else src_start + (i - dest_len);
+        if (T == RocStr) {
+            var buf: [64]u8 = undefined;
+            try std.testing.expect(item.eqlSlice(AliasTestStrs.bytesFor(index, &buf)));
+        } else {
+            try std.testing.expectEqual(@as(T, @intCast(index)), item);
+        }
+    }
+}
+
+/// Appends `count` items of `src` from `start` onto `dest`, both views of one
+/// list. When `shared`, the backing list holds its own reference and must
+/// survive unchanged; otherwise the destination consumes the only one.
+fn expectAppendSublistOfSameAllocation(
+    comptime T: type,
+    dest: AliasTestView,
+    src: AliasTestView,
+    start: usize,
+    count: usize,
+    shared: bool,
+    spare: usize,
+) error{ TestUnexpectedResult, TestExpectedEqual }!void {
+    var test_env = TestEnv.init(std.testing.allocator);
+    defer test_env.deinit();
+    const ops = test_env.getOps();
+
+    const refcounted = T == RocStr;
+    const width = @sizeOf(T);
+    const alignment = @alignOf(T);
+    var strs: AliasTestStrs = .{ .ops = ops };
+    const context: ?*anyopaque = if (refcounted) &strs else null;
+    const inc: Inc = if (refcounted) AliasTestStrs.inc else rcNone;
+    const dec: Dec = if (refcounted) AliasTestStrs.dec else rcNone;
+
+    const backing = RocList.allocateWithCapacity(alignment, alias_test_len, alias_test_len + spare, width, refcounted, ops);
+    for (backing.elements(T).?[0..alias_test_len], 0..) |*item, i| {
+        if (T == RocStr) {
+            var buf: [64]u8 = undefined;
+            item.* = RocStr.fromSlice(AliasTestStrs.bytesFor(i, &buf), ops);
+        } else {
+            item.* = @intCast(i);
+        }
+    }
+
+    if (shared) backing.incref(1, refcounted, ops);
+    const dest_list = dest.of(backing, width, refcounted, ops);
+    const src_list = src.of(backing, width, refcounted, ops);
+    const update_mode: UpdateMode = if (shared) .Immutable else .InPlace;
+    const result = listAppendSublist(dest_list, src_list, start, count, alignment, width, refcounted, context, inc, context, dec, update_mode, ops);
+
+    try std.testing.expectEqual(dest_list.len() + count, result.len());
+    try std.testing.expect(!result.isSeamlessSlice());
+    try std.testing.expect(result.isUnique(ops));
+    try expectAliasTestItems(T, result, dest.start(), dest_list.len(), src.start() + start);
+
+    if (shared) {
+        // The copy takes the amortized growth step from the items it copies.
+        const growth = utils.geometricGrowth(dest_list.len(), width);
+        try std.testing.expectEqual(@max(result.len(), growth), result.getCapacity());
+        // Every item of the result is a new reference next to the backing's.
+        try std.testing.expect(backing.isUnique(ops));
+        try std.testing.expectEqual(if (refcounted) result.len() else 0, strs.incs);
+        try std.testing.expectEqual(@as(usize, 0), strs.decs);
+    } else {
+        // The destination's items move, so only the appended ones are
+        // retained, and the items outside its window are released.
+        try std.testing.expectEqual(if (refcounted) count else 0, strs.incs);
+        try std.testing.expectEqual(if (refcounted) alias_test_len - dest_list.len() else 0, strs.decs);
+    }
+
+    // Releasing the result leaves the backing's items readable.
+    result.decref(alignment, width, refcounted, context, dec, ops);
+    if (shared) {
+        try expectAliasTestItems(T, backing, 0, alias_test_len, 0);
+        backing.decref(alignment, width, refcounted, context, dec, ops);
+    }
+    if (refcounted) try std.testing.expectEqual(alias_test_len + strs.incs, strs.decs);
+    try std.testing.expectEqual(@as(usize, 0), test_env.getAllocationCount());
+}
+
+const AliasTestCase = struct { dest: AliasTestView, src: AliasTestView, start: usize, count: usize };
+
+fn expectAppendSublistAliasCases(cases: []const AliasTestCase) error{ TestUnexpectedResult, TestExpectedEqual }!void {
+    for (cases) |case| {
+        for ([_]bool{ true, false }) |shared| {
+            // An exclusive list cut short in place has released the items
+            // past its new end, so there is no range there to read. A shared
+            // list is cut in place only when ARC wrongly claims it is unique.
+            if (!shared and case.dest == .shortened) continue;
+            for ([_]usize{ 0, alias_test_len }) |spare| {
+                inline for (.{ u8, u32, RocStr }) |T| {
+                    try expectAppendSublistOfSameAllocation(T, case.dest, case.src, case.start, case.count, shared, spare);
+                }
+            }
+        }
+    }
+}
+
+test "listAppendSublist onto a slice reads the range from a sibling view of its allocation" {
+    try expectAppendSublistAliasCases(&.{
+        // The views start together, but the range lies past the destination.
+        .{ .dest = .{ .slice = .{ .start = 0, .len = 2 } }, .src = .whole, .start = 40, .count = 8 },
+        .{ .dest = .{ .slice = .{ .start = 0, .len = 2 } }, .src = .{ .slice = .{ .start = 0, .len = 60 } }, .start = 40, .count = 8 },
+        .{ .dest = .{ .slice = .{ .start = 0, .len = 4 } }, .src = .whole, .start = 2, .count = 6 },
+        // The source starts after, before and inside the destination.
+        .{ .dest = .{ .slice = .{ .start = 10, .len = 4 } }, .src = .{ .slice = .{ .start = 30, .len = 20 } }, .start = 5, .count = 6 },
+        .{ .dest = .{ .slice = .{ .start = 30, .len = 10 } }, .src = .{ .slice = .{ .start = 5, .len = 15 } }, .start = 2, .count = 9 },
+        .{ .dest = .{ .slice = .{ .start = 10, .len = 10 } }, .src = .{ .slice = .{ .start = 15, .len = 15 } }, .start = 0, .count = 10 },
+        // The range starts before the destination and runs into it, and
+        // starts in the destination and runs past its end.
+        .{ .dest = .{ .slice = .{ .start = 10, .len = 10 } }, .src = .whole, .start = 6, .count = 8 },
+        .{ .dest = .{ .slice = .{ .start = 10, .len = 10 } }, .src = .whole, .start = 16, .count = 8 },
+        // The range misses the destination by one item at either edge, and
+        // fills it exactly.
+        .{ .dest = .{ .slice = .{ .start = 10, .len = 10 } }, .src = .whole, .start = 9, .count = 5 },
+        .{ .dest = .{ .slice = .{ .start = 10, .len = 10 } }, .src = .whole, .start = 16, .count = 5 },
+        .{ .dest = .{ .slice = .{ .start = 10, .len = 10 } }, .src = .whole, .start = 10, .count = 10 },
+        // The views are the same window.
+        .{ .dest = .{ .slice = .{ .start = 10, .len = 10 } }, .src = .{ .slice = .{ .start = 10, .len = 10 } }, .start = 3, .count = 5 },
+    });
+}
+
+test "listAppendSublist onto a whole list reads the range from a view of that list" {
+    try expectAppendSublistAliasCases(&.{
+        .{ .dest = .whole, .src = .whole, .start = 0, .count = alias_test_len },
+        .{ .dest = .whole, .src = .whole, .start = 40, .count = 8 },
+        .{ .dest = .whole, .src = .{ .slice = .{ .start = 0, .len = 10 } }, .start = 2, .count = 4 },
+        .{ .dest = .whole, .src = .{ .slice = .{ .start = 30, .len = 20 } }, .start = 5, .count = 6 },
+        .{ .dest = .whole, .src = .{ .slice = .{ .start = 50, .len = 14 } }, .start = 0, .count = 14 },
+    });
+}
+
+test "listAppendSublist onto a list shorter than its allocation reads the range from a view past its end" {
+    try expectAppendSublistAliasCases(&.{
+        .{ .dest = .{ .shortened = 12 }, .src = .{ .slice = .{ .start = 12, .len = 12 } }, .start = 2, .count = 2 },
+        .{ .dest = .{ .shortened = 12 }, .src = .whole, .start = 10, .count = 4 },
+        .{ .dest = .{ .shortened = 12 }, .src = .whole, .start = 3, .count = 4 },
+    });
 }
 
 test "listPrepend basic functionality" {
@@ -4212,7 +4678,7 @@ test "listReplaceInPlace basic functionality" {
     // Replace element at index 2 (value 30) with 99
     const new_element: u8 = 99;
     var out_element: u8 = 0;
-    const result = listReplaceInPlace(list, 2, @as(?[*]u8, @ptrCast(@constCast(&new_element))), @sizeOf(u8), @as(?[*]u8, @ptrCast(&out_element)), copy_fn);
+    const result = listReplaceInPlace(list, 2, @as(?[*]u8, @ptrCast(@constCast(&new_element))), @sizeOf(u8), @as(?[*]u8, @ptrCast(&out_element)), copy_fn, test_env.getOps());
     defer result.decref(@alignOf(u8), @sizeOf(u8), false, null, rcNone, test_env.getOps());
 
     try std.testing.expectEqual(@as(usize, 4), result.len());
@@ -4248,7 +4714,7 @@ test "listReplaceInPlace vs listReplace comparison" {
     const list1 = RocList.fromSlice(u8, data[0..], false, test_env.getOps());
     const new_element1: u8 = 99;
     var out_element1: u8 = 0;
-    const result1 = listReplaceInPlace(list1, 2, @as(?[*]u8, @ptrCast(@constCast(&new_element1))), @sizeOf(u8), @as(?[*]u8, @ptrCast(&out_element1)), copy_fn);
+    const result1 = listReplaceInPlace(list1, 2, @as(?[*]u8, @ptrCast(@constCast(&new_element1))), @sizeOf(u8), @as(?[*]u8, @ptrCast(&out_element1)), copy_fn, test_env.getOps());
     defer result1.decref(@alignOf(u8), @sizeOf(u8), false, null, rcNone, test_env.getOps());
 
     // Test listReplace with same parameters

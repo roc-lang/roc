@@ -198,6 +198,10 @@ pub const ExportInterface = struct {
     /// For a worker that takes a type table: its encoded needs list
     /// (`StoredFn.encodeNeeds`), which an importer fills its tables from.
     table_needs: []const u8 = &.{},
+    /// For a step slot variant: how it fills a loop's step slot
+    /// (`Program.encodeSlotFills`), which an importer's loop sizes the slot
+    /// from (design.md "Loop Step Slots").
+    slot_fills: []const u32 = &.{},
     /// For a template's worker: its template's position in its module's
     /// checked table, which a needs list naming the worker by identity
     /// resolves it to (`LirProgram.BoxyExport.template`).
@@ -205,7 +209,17 @@ pub const ExportInterface = struct {
     /// Whether another unit may read this interface: the module's export
     /// digest covers only these (`LirProgram.BoxyExport.visible`).
     visible: bool = false,
+    /// Whether the record is of a worker the module's object emits. A
+    /// template the object names without emitting its worker
+    /// (`LirProgram.BoxyScopeTemplate`) has a record that only locates it,
+    /// and no unit calls it or fills its table.
+    procedure: bool = true,
 };
+
+/// Why a link's encoding names a template (`Program.noteLinkTemplate`):
+/// to find the templates the unit's object records, or in an encoding the
+/// unit exports for other units to read.
+pub const LinkTemplateUse = enum { collected, exported };
 
 /// The export interfaces of every object a unit imports, by worker identity.
 /// Units lowered in parallel read and record interfaces concurrently, so
@@ -259,6 +273,7 @@ pub const ExportInterfaces = struct {
             owned.rc_ret_conditions = try self.arena.allocator().dupe(u32, owned.rc_ret_conditions);
             owned.rc_outcomes = try self.arena.allocator().dupe(u32, owned.rc_outcomes);
             owned.table_needs = try self.arena.allocator().dupe(u8, owned.table_needs);
+            owned.slot_fills = try self.arena.allocator().dupe(u32, owned.slot_fills);
             try self.map.put(self.allocator, entry.key_ptr.*, owned);
         }
     }
@@ -271,13 +286,14 @@ pub const ExportInterfaces = struct {
         owned.rc_ret_conditions = try self.arena.allocator().dupe(u32, interface.rc_ret_conditions);
         owned.rc_outcomes = try self.arena.allocator().dupe(u32, interface.rc_outcomes);
         owned.table_needs = try self.arena.allocator().dupe(u8, interface.table_needs);
+        owned.slot_fills = try self.arena.allocator().dupe(u32, interface.slot_fills);
         try self.map.put(self.allocator, identity, owned);
     }
 
     /// Record the interface ARC solved for `proc` of `store`, with the
-    /// worker's encoded needs list `table_needs`, under the procedure's
-    /// identity, and return it.
-    pub fn putProc(self: *ExportInterfaces, store: *const lir_core.LirStore, proc: LIR.LirProcSpecId, table_needs: []const u8, boxy_export: LirProgram.BoxyExport) Allocator.Error!ExportInterface {
+    /// worker's encoded needs list `table_needs` and step slot fills
+    /// `slot_fills`, under the procedure's identity, and return it.
+    pub fn putProc(self: *ExportInterfaces, store: *const lir_core.LirStore, proc: LIR.LirProcSpecId, table_needs: []const u8, slot_fills: []const u32, boxy_export: LirProgram.BoxyExport) Allocator.Error!ExportInterface {
         const spec = store.getProcSpec(proc);
         const words = store.getU32Span(spec.rc_ret_conditions);
         self.mutex.lockUncancelable(self.io);
@@ -301,11 +317,28 @@ pub const ExportInterfaces = struct {
             .nonescaping_fn_params = spec.nonescaping_fn_params,
             .capture_reuse_fn_params = spec.capture_reuse_fn_params,
             .table_needs = try self.arena.allocator().dupe(u8, table_needs),
+            .slot_fills = try self.arena.allocator().dupe(u32, slot_fills),
             .template = boxy_export.template,
             .visible = boxy_export.visible,
         };
         try self.map.put(self.allocator, spec.identity, interface);
         return interface;
+    }
+
+    /// Record the interface of every record a module unit's lowering `result`
+    /// gives its object: each exported procedure's (`putProc`), with its
+    /// needs list, step slot fills and export record, and each template the unit names
+    /// without emitting its worker (`LirProgram.BoxyScopeTemplate`).
+    pub fn putUnit(self: *ExportInterfaces, result: *const LirProgram.Result) Allocator.Error!void {
+        for (result.exported_procs.items) |proc| {
+            const identity = result.store.getProcSpec(proc).identity;
+            const boxy_export = result.boxy_exports.get(identity) orelse
+                invariant("an exported procedure has no export record of its unit");
+            _ = try self.putProc(&result.store, proc, result.boxy_table_needs.get(identity) orelse &.{}, result.boxy_slot_fills.get(identity) orelse &.{}, boxy_export);
+        }
+        for (result.boxy_scope_templates.items) |scope| {
+            try self.put(scope.identity, .{ .template = .some(scope.template), .procedure = false });
+        }
     }
 
     pub fn get(self: *ExportInterfaces, identity: LIR.ProcIdentity) ?ExportInterface {
@@ -359,8 +392,11 @@ pub const Output = struct {
 
 /// A worker's identity: what it lowers.
 pub const WorkerKey = union(enum) {
-    /// A procedure template, lowered at `binding`.
-    template: struct { module: ModuleIndex, template: checked_names.CheckedProcedureTemplateId, binding: TemplateBinding = .generic },
+    /// A procedure template, lowered at `binding`. `reuse` names the
+    /// variant of a promoted local procedure's template that receives an
+    /// erased-callable allocation of that kind as its last argument
+    /// (`Program.reuseVariant`).
+    template: struct { module: ModuleIndex, template: checked_names.CheckedProcedureTemplateId, binding: TemplateBinding = .generic, reuse: ReuseKind = .none },
     /// A function value of type `to` calling one of type `from`, which differ
     /// in the storage of record fields (design.md "Field Kinds"); both are
     /// in the variable space of the worker `outer`, whose descriptors the
@@ -427,9 +463,10 @@ pub const WorkerKey = union(enum) {
     /// The erased entry of a method bound to a computed callable
     /// (`MethodTargetKind.callable_binding`): it takes the method's
     /// arguments as its argument record, restores the binding's function
-    /// value, and calls it. A dictionary or descriptor holds this entry, so
-    /// composing one never evaluates the binding's root (design.md
-    /// "Procedure Aliases").
+    /// value, and calls it. Its type table is the binding's entry
+    /// wrapper's, at the instance the composing dictionary names. A
+    /// dictionary or descriptor holds this entry, so composing one never
+    /// evaluates the binding's root (design.md "Procedure Aliases").
     callable_eval_entry: CallableEvalBinding,
     /// The static row conversion of `module` from the closed type `from` to
     /// the closed type `to`, whose rows widen `from`'s along the coercion's
@@ -591,8 +628,33 @@ pub const RowNode = struct {
 /// a dynamic capture record with its capacity, which a dynamic packing
 /// repacks, or the closed capture layout `static`, which a packing of that
 /// same layout repacks (design.md "Destination-Passing Results and
-/// Allocation Reuse").
-pub const ReuseKind = union(enum) { none, dynamic, static: layout.Idx };
+/// Allocation Reuse"); or a `for` loop's step slot, which the packing of the
+/// result's step closure fills, whatever its capture (design.md "Loop Step
+/// Slots").
+pub const ReuseKind = union(enum) { none, dynamic, static: layout.Idx, slot };
+
+/// One way a step slot variant's body fills the slot a loop hands it
+/// (design.md "Loop Step Slots"): the capacity a loop gives the slot is the
+/// largest any of its callee's fills needs.
+pub const SlotFill = union(enum) {
+    /// A closed capture of this many bytes.
+    bytes: u32,
+    /// A dynamic capture record whose descriptor is word `word` of the table
+    /// reached from the worker's own table through the table words `tables`,
+    /// in order.
+    desc: struct { tables: []const u32 = &.{}, word: u32 },
+    /// Handed on to the slot variant `callee`, called with the table `table`.
+    via: struct { callee: WorkerId, table: SlotTable },
+};
+
+/// Where the table of a call that hands a step slot on is: none, word `word`
+/// of the caller's table, or the static table `static`.
+pub const SlotTable = union(enum) { none, word: u32, static: u32 };
+
+/// A step slot a loop hands to the slot variant `callee` called with the
+/// table `table`: the `erased_slot` statement `stmt`, whose capacity is
+/// filled in once every worker is lowered (`Program.fillStepSlots`).
+pub const StepSlotSite = struct { stmt: LIR.CFStmtId, callee: WorkerId, table: SlotTable };
 
 /// One worker: its procedure and the signature callers use.
 pub const Worker = struct {
@@ -629,6 +691,13 @@ pub const Worker = struct {
     /// filled with that type's, so the worker's inputs are the generic
     /// worker's.
     list_int: ?ListIntSlot = null,
+    /// For a lambda worker instantiated where it is constructed (a
+    /// generalized lambda that is not a local procedure, whose construction
+    /// edge is its only instantiation): the types its own scheme variables
+    /// take there, in its creator's scope, which its body binds them to.
+    /// Their descriptors stay inputs, filled with those types', so the
+    /// worker's inputs are the generic worker's.
+    own_bound: []const TypeId = &.{},
     /// Evidence parameters that are runtime dictionaries, in hidden
     /// dictionary order (indices into the template's params).
     dictionary_params: []const u32,
@@ -689,6 +758,12 @@ pub const Worker = struct {
     /// For a worker with inputs (`Program.inputCount`), once lowered or
     /// imported: what each word of its type tables is (`tables.zig`).
     needs: ?Tables.Needs = null,
+    /// For a step slot variant, once lowered or imported: each way its body
+    /// fills the slot (`SlotFill`), in the program's arena.
+    slot_fills: std.ArrayList(SlotFill) = .empty,
+    /// Whether a walk of slot fills is following this step slot variant's
+    /// fills (`Program.flatSlotFills`, `Program.slotBytes`).
+    slot_fills_visiting: bool = false,
 
     /// The bytes of the worker's procedure identity.
     pub fn identityBytes(self: *const Worker, program: *const Program) [32]u8 {
@@ -876,9 +951,10 @@ pub const RequirementResolution = union(enum) {
     crash: CrashDictionary,
     /// The dictionary a body's scope holds for scope variable `index`.
     scope_variable: u32,
-    /// The erased entry of a method bound to a computed callable
-    /// (`WorkerKey.callable_eval_entry`), composed with no captures.
-    callable_eval: WorkerId,
+    /// A method bound to a computed callable: its binding's entry wrapper,
+    /// whose own requirements remain, and the erased entry calling the
+    /// wrapper's value (`WorkerKey.callable_eval_entry`).
+    callable_eval: struct { wrapper: WorkerId, entry: WorkerId },
     /// A derived codec or map, which checking selects with its plan at the
     /// dispatch it serves: a requirement resolved from a type alone only
     /// names it.
@@ -906,6 +982,8 @@ pub const DictionaryNode = struct {
 
     pub const Target = struct {
         target: WorkerId,
+        /// The dictionary's code: the target's method entry when null.
+        entry: ?WorkerId = null,
         instance: TargetInstance,
         /// The node of each of `instance.requirements`.
         children: []const u32,
@@ -968,7 +1046,13 @@ pub const Program = struct {
     static_descs: StaticDescs,
     workers: std.ArrayList(Worker) = .empty,
     worker_ids: std.AutoHashMapUnmanaged(WorkerKey, WorkerId) = .empty,
+    /// Different roots can store the same value at the same type. In a
+    /// module unit those restores name one procedure, not one per root.
+    restores_by_identity: std.AutoHashMapUnmanaged(LIR.ProcIdentity, WorkerId) = .empty,
     worklist: std.ArrayList(WorkerId) = .empty,
+    /// The step slots loops hand to slot variants, whose capacities are
+    /// filled in once every worker is lowered (`fillStepSlots`).
+    step_slots: std.ArrayList(StepSlotSite) = .empty,
     /// The table holding or inheriting the scope inputs of each static
     /// table asked about (`scopeOwnerTable`).
     scope_owner_tables: std.AutoHashMapUnmanaged(u32, u32) = .empty,
@@ -1239,7 +1323,13 @@ pub const Program = struct {
         var hasher = base.TypeDigestHasher.init();
         hasher.update("roc.boxy.worker.v2");
         switch (key) {
-            .template => |template| return self.templateIdentity(template.module, template.template, template.binding),
+            .template => |template| {
+                const identity = self.templateIdentity(template.module, template.template, template.binding);
+                if (template.reuse == .none) return identity;
+                hasher.update("template");
+                hasher.update(&identity.bytes);
+                try self.hashReuseKind(&hasher, template.reuse);
+            },
             .lambda => |lambda| {
                 const site = try self.lambdaSite(lambda.module, lambda.expr);
                 const outer = self.worker(lambda.outer);
@@ -1263,17 +1353,7 @@ pub const Program = struct {
                 }
                 hashWord(&hasher, site.ordinal);
                 hasher.update(&[_]u8{@intFromBool(lambda.captured_scheme)});
-                // A reuse variant is named by its kind; a closed capture
-                // layout by its content digest, which every lowering of the
-                // layout shares.
-                switch (lambda.reuse) {
-                    .none => {},
-                    .dynamic => hasher.update("reuse.dynamic"),
-                    .static => |static| {
-                        hasher.update("reuse.static");
-                        hasher.update(&(try self.layouts.layouts.contentDigest(static)));
-                    },
-                }
+                try self.hashReuseKind(&hasher, lambda.reuse);
             },
             .method_entry => |target| {
                 hasher.update("method_entry");
@@ -1283,6 +1363,20 @@ pub const Program = struct {
             .adapter, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => invariant("a worker no module's object exports has no content identity"),
         }
         return .{ .bytes = hasher.finalResult() };
+    }
+
+    /// Name a reuse variant by its kind; a closed capture layout by its
+    /// content digest, which every lowering of the layout shares.
+    fn hashReuseKind(self: *Program, hasher: anytype, reuse: ReuseKind) Allocator.Error!void {
+        switch (reuse) {
+            .none => {},
+            .dynamic => hasher.update("reuse.dynamic"),
+            .slot => hasher.update("reuse.slot"),
+            .static => |static| {
+                hasher.update("reuse.static");
+                hasher.update(&(try self.layouts.layouts.contentDigest(static)));
+            },
+        }
     }
 
     /// The identity of module `module_index`'s template worker for
@@ -1619,6 +1713,44 @@ pub const Program = struct {
         };
     }
 
+    /// Note that a link's encoding of this unit (`StoredFn.LinkTemplates`)
+    /// writes `identity` for template `template` of module `module_index`,
+    /// which every reader resolves through the records of the objects it
+    /// imports (`StoredFn.Decoder.template`). A template of this unit's
+    /// modules whose worker the unit does not export gets a record that only
+    /// locates it (`LirProgram.BoxyScopeTemplate`), so the records of this
+    /// unit's object are exactly the templates its encodings name. Another
+    /// module's template is located by that module's object, whose own
+    /// encodings recorded it; debug builds assert it did when this unit
+    /// exports the encoding (`.exported`).
+    pub fn noteLinkTemplate(self: *Program, module_index: ModuleIndex, template: checked_names.CheckedProcedureTemplateId, identity: LIR.ProcIdentity, use: LinkTemplateUse) Allocator.Error!void {
+        const unit = self.moduleUnit() orelse invariant("a link's encoding of a template was written outside a module unit");
+        if (!self.ownsModule(module_index)) {
+            if (std.debug.runtime_safety and use == .exported) {
+                const interface = unit.imports.get(identity) orelse
+                    invariant("a link's encoding names a template of an imported module whose object records nothing of it");
+                if (interface.template.get() != @backingInt(template)) invariant("a link's encoding names a template of an imported module whose record locates another template");
+            }
+            return;
+        }
+        if (self.result.boxy_exports.get(identity)) |record| {
+            if (std.debug.runtime_safety and record.template.get() != @backingInt(template)) invariant("a link's encoding names a template by the identity of an exported worker of another template");
+            return;
+        }
+        const scopes = &self.result.boxy_scope_templates;
+        const ByIdentity = struct {
+            fn order(target: LIR.ProcIdentity, scope: LirProgram.BoxyScopeTemplate) std.math.Order {
+                return std.mem.order(u8, &target.bytes, &scope.identity.bytes);
+            }
+        };
+        const at = std.sort.lowerBound(LirProgram.BoxyScopeTemplate, scopes.items, identity, ByIdentity.order);
+        if (at < scopes.items.len and std.mem.eql(u8, &scopes.items[at].identity.bytes, &identity.bytes)) {
+            if (std.debug.runtime_safety and scopes.items[at].template != @backingInt(template)) invariant("two templates of a unit share one worker identity");
+            return;
+        }
+        try scopes.insert(self.result.store.allocator, at, .{ .identity = identity, .template = @backingInt(template) });
+    }
+
     /// Give the proc of imported worker `id` the ownership signature its
     /// defining object solved (design.md "Per-Module Output"), once a direct
     /// call to it compiles against that signature.
@@ -1628,6 +1760,7 @@ pub const Program = struct {
         const proc = self.result.store.getProcSpecPtr(imported.proc);
         const interface = unit.imports.get(proc.identity) orelse
             invariant("a call reached a worker of an imported module whose object exports no such worker");
+        if (std.debug.runtime_safety and !interface.procedure) invariant("a call reached a template its module's object names but does not emit (`recordScopeTemplates`)");
         if (std.debug.runtime_safety and !interface.visible) invariant("a call reached a worker its module's export digest leaves out (`recordExports`)");
         proc.rc_borrowed_params = interface.rc_borrowed_params;
         proc.rc_ret_borrowed = interface.rc_ret_borrowed;
@@ -1764,9 +1897,11 @@ pub const Program = struct {
         self.modules.deinit();
         self.workers.deinit(self.allocator);
         self.worker_ids.deinit(self.allocator);
+        self.restores_by_identity.deinit(self.allocator);
         self.scope_owner_tables.deinit(self.allocator);
         self.scope_envs.deinit(self.allocator);
         self.worklist.deinit(self.allocator);
+        self.step_slots.deinit(self.allocator);
         self.type_contents.deinit(self.allocator);
         self.row_node_reads.deinit(self.allocator);
         self.scope_conversions.types.deinit(self.allocator);
@@ -1829,14 +1964,45 @@ pub const Program = struct {
     pub fn callableEvalEntryWorker(self: *Program, module_index: ModuleIndex, binding: CallableEvalBinding) Allocator.Error!WorkerId {
         const key: WorkerKey = .{ .callable_eval_entry = binding };
         if (self.worker_ids.get(key)) |existing| return existing;
-        const template = self.module(binding.module).view.callable_eval_templates.templates[@backingInt(binding.template)];
-        const fn_ty = try self.converter().convert(binding.module, template.checked_fn_root, .{ .module = binding.module, .vars = &.{}, .bound = &.{} });
-        const function = switch (self.store.get(fn_ty)) {
+        // The entry is the binding's value over its entry wrapper's scheme:
+        // its type table holds the wrapper's inputs, which the dictionary
+        // composing it supplies at the dispatch's instantiation.
+        const wrapper = self.worker(try self.callableEvalWrapperScope(binding)).*;
+        const function = switch (self.store.get(wrapper.ret)) {
             .function => |function| function,
             .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .variable => invariant("a method bound to a computed callable has no function type"),
         };
         const params = try self.arena.allocator().dupe(TypeId, self.store.span(function.args));
-        return try self.addErasedWorker(key, module_index, &.{}, params, function.ret, "boxy.callable_eval_entry");
+        const id = try self.addErasedWorker(key, module_index, wrapper.scheme_vars, params, function.ret, "boxy.callable_eval_entry");
+        // The entry runs in its wrapper's scopes, whose descriptors,
+        // dictionaries, and literal arguments it captures.
+        const entry = self.worker(id);
+        entry.dict_scopes = wrapper.dict_scopes;
+        entry.dict_scope_params = wrapper.dict_scope_params;
+        entry.literal_scopes = wrapper.literal_scopes;
+        return id;
+    }
+
+    /// The entry wrapper worker of callable-eval binding `binding`, the
+    /// procedure computing the binding's value, as a scope: queued for
+    /// lowering only when something calls it (`templateWorker`).
+    pub fn callableEvalWrapperScope(self: *Program, binding: CallableEvalBinding) Allocator.Error!WorkerId {
+        const ref = self.callableEvalWrapperRef(binding);
+        return try self.templateScope(self.moduleByKey(.{ .bytes = ref.artifact.bytes }).index, ref.template);
+    }
+
+    /// The worker `callableEvalWrapperScope` made for `binding`'s entry
+    /// wrapper, which exists once the binding's entry does.
+    pub fn callableEvalWrapperId(self: *const Program, binding: CallableEvalBinding) WorkerId {
+        const ref = self.callableEvalWrapperRef(binding);
+        const key: WorkerKey = .{ .template = .{ .module = self.moduleByKey(.{ .bytes = ref.artifact.bytes }).index, .template = ref.template } };
+        return self.worker_ids.get(key) orelse invariant("a computed callable's entry exists without its wrapper's worker");
+    }
+
+    fn callableEvalWrapperRef(self: *const Program, binding: CallableEvalBinding) checked_names.ProcedureTemplateRef {
+        const root = self.module(binding.module).view.callable_eval_templates.templates[@backingInt(binding.template)].root;
+        return self.wrapper_by_root.get(.{ .module = binding.module, .root = root }) orelse
+            invariant("a callable-eval binding's root has no entry wrapper");
     }
 
     pub fn moduleByIdx(self: *const Program, idx: u32) *const types.ModuleView {
@@ -2372,6 +2538,56 @@ pub const Program = struct {
         return kept;
     }
 
+    /// Instantiate `callee`'s scheme variables at `checked_subst` and `call_fn` in `env`.
+    pub fn boundTypesIn(
+        self: *Program,
+        site_module: ModuleIndex,
+        env: types.Env,
+        callee: WorkerId,
+        checked_subst: []const checked.CheckedTypeId,
+        call_fn: ?TypeId,
+    ) Allocator.Error![]TypeId {
+        const target = self.worker(callee).*;
+        const subst = try self.keptSubstitution(callee, checked_subst);
+        const recorded = subst.len != 0;
+        const first_node = target.scheme_vars.len - target.row_nodes.len;
+        if (recorded and subst.len != first_node) invariant("a call's checked substitution differs from its target's scheme");
+        const bound = try self.allocator.alloc(TypeId, target.scheme_vars.len);
+        errdefer self.allocator.free(bound);
+        const row_vars = try self.allocator.alloc(bool, target.scheme_vars.len);
+        defer self.allocator.free(row_vars);
+        @memset(row_vars, false);
+        const captured = try self.allocator.alloc(Related, target.row_nodes.len);
+        defer self.allocator.free(captured);
+        @memset(captured, .none);
+        const related: []Related = if (call_fn) |actual| blk: {
+            const formal = try self.store.intern(.{ .function = .{ .args = target.params, .ret = target.ret, .effectful = false } });
+            break :blk try self.relateVariablesCapturing(self.allocator, &.{.{ formal, actual }}, target.scheme_vars.len, row_vars, target.row_nodes, captured);
+        } else try self.allocator.alloc(Related, 0);
+        defer self.allocator.free(related);
+        if (!recorded and related.len != 0) try self.relateThroughTargetRequirements(callee, related);
+        const site_types = self.module(site_module).types();
+        for (bound, 0..) |*slot, index| {
+            const ty = if (index < related.len) related[index].get() else null;
+            if (row_vars[index] and ty != null) {
+                slot.* = ty.?;
+                continue;
+            }
+            if (index >= first_node) {
+                slot.* = try self.store.emptyRecord();
+                continue;
+            }
+            if (recorded and site_types.payloadTag(subst[index]) != .err) {
+                slot.* = try self.converter().convert(site_module, subst[index], env);
+                continue;
+            }
+            slot.* = ty orelse try self.converter().sealedScheme(target.module, target.scheme_vars[index]);
+        }
+        try self.fillRowNodes(callee, bound, captured);
+        try self.resolveKindSlots(target.kinds, bound);
+        return bound;
+    }
+
     /// Assert that this lowering may read the constant `const_ref` of
     /// `owner`: any constant of a module it emits, and only an exposed
     /// constant of another module, whose value is the only kind another
@@ -2379,9 +2595,7 @@ pub const Program = struct {
     /// compiler fails on any other read.
     pub fn assertConstReadable(self: *const Program, owner: *const types.ModuleView, const_ref: checked.ConstRef) void {
         if (!std.debug.runtime_safety or self.ownsModule(owner.index)) return;
-        for (owner.view.exported_const_templates.templates) |exported| {
-            if (exported.const_ref.template == const_ref.template) return;
-        }
+        if (owner.view.exported_const_templates.lookupByConstRef(const_ref) != null) return;
         invariant("a lowering read a constant of another module that the module does not expose");
     }
 
@@ -2422,6 +2636,7 @@ pub const Program = struct {
         capture_types: []const TypeId,
         fn_ty: TypeId,
         own: ?LocalScheme,
+        own_bound: ?[]const TypeId,
     ) Allocator.Error!WorkerId {
         const outer = self.reuseOriginal(outer_creator);
         const outer_worker = self.worker(outer).*;
@@ -2437,18 +2652,33 @@ pub const Program = struct {
         const key: WorkerKey = .{ .lambda = .{ .module = outer_worker.module, .expr = lambda_expr, .outer = outer, .captured_scheme = if (own) |scheme| scheme.per_call == false and (try self.isLocalProc(outer_worker.module, lambda_expr)) else false } };
         if (self.worker_ids.get(key)) |existing| return existing;
         const scheme_vars = if (own) |scheme| try std.mem.concat(self.arena.allocator(), checked.CheckedTypeId, &.{ outer_worker.scheme_vars, scheme.scheme_vars }) else outer_worker.scheme_vars;
-        // A lambda of an integer list worker's scope binds the item variable
-        // to that worker's integer type, in its signature and captures as in
-        // its body.
+        // A lambda binds each variable its creator's scope binds (an integer
+        // list worker's item variable, or an instantiated lambda's own
+        // variables), and, when it is instantiated where it is constructed,
+        // its own variables to the construction's types: in its signature
+        // and captures as in its body.
         var lambda_ty = fn_ty;
         const stored_capture_types = try self.arena.allocator().dupe(TypeId, capture_types);
-        if (outer_worker.list_int) |list_int| {
+        const stored_own_bound: []const TypeId = if (own_bound) |types_at| blk: {
+            const scheme = own orelse invariant("a lambda's own variables were bound without a scheme of its own");
+            if (scheme.per_call or types_at.len != scheme.scheme_vars.len) invariant("an instantiated lambda's bound types differ from its scheme");
+            break :blk try self.arena.allocator().dupe(TypeId, types_at);
+        } else &.{};
+        {
             const bound = try self.allocator.alloc(TypeId, scheme_vars.len);
             defer self.allocator.free(bound);
-            for (bound, 0..) |*entry, index| entry.* = try self.store.variable(@intCast(index));
-            bound[list_int.slot] = try self.store.primitive(list_int.item.primitive());
-            lambda_ty = try self.substitute(self.allocator, fn_ty, bound);
-            for (stored_capture_types) |*capture_ty| capture_ty.* = try self.substitute(self.allocator, capture_ty.*, bound);
+            const outer_bound = (try self.scopeEnv(outer)).bound;
+            if (outer_bound.len != outer_worker.scheme_vars.len) invariant("a worker's scope binds a different number of variables than it has");
+            @memcpy(bound[0..outer_bound.len], outer_bound);
+            for (bound[outer_bound.len..], outer_bound.len..) |*entry, index| entry.* = try self.store.variable(@intCast(index));
+            @memcpy(bound[outer_bound.len..][0..stored_own_bound.len], stored_own_bound);
+            const binds = for (bound, 0..) |entry, index| {
+                if (entry != try self.store.variable(@intCast(index))) break true;
+            } else false;
+            if (binds) {
+                lambda_ty = try self.substitute(self.allocator, fn_ty, bound);
+                for (stored_capture_types) |*capture_ty| capture_ty.* = try self.substitute(self.allocator, capture_ty.*, bound);
+            }
         }
         const signature = switch (self.store.get(lambda_ty)) {
             .function => |function| function,
@@ -2478,6 +2708,7 @@ pub const Program = struct {
             .scheme_vars = scheme_vars,
             .row_nodes = outer_worker.row_nodes,
             .list_int = outer_worker.list_int,
+            .own_bound = stored_own_bound,
             .dictionary_params = &.{},
             .params = try self.arena.allocator().dupe(TypeId, self.store.span(signature.args)),
             .ret = signature.ret,
@@ -2513,29 +2744,56 @@ pub const Program = struct {
         return id;
     }
 
-    /// The worker a reuse variant (`directReuseVariant`) varies, or
-    /// `id` itself: the lambdas of a variant's body are the lambdas of the
-    /// procedure it varies, whose scope and tables are the variant's.
+    /// The worker a reuse variant (`reuseVariant`) varies, or `id` itself:
+    /// the lambdas of a variant's body are the lambdas of the procedure it
+    /// varies, whose scope and tables are the variant's.
     pub fn reuseOriginal(self: *Program, id: WorkerId) WorkerId {
-        const key = self.worker(id).key;
-        if (key != .lambda or key.lambda.reuse == .none) return id;
-        var original = key;
-        original.lambda.reuse = .none;
+        var original = self.worker(id).key;
+        switch (original) {
+            .lambda => |*lambda| {
+                if (lambda.reuse == .none) return id;
+                lambda.reuse = .none;
+            },
+            .template => |*template| {
+                if (template.reuse == .none) return id;
+                template.reuse = .none;
+            },
+            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => return id,
+        }
         return self.worker_ids.get(original) orelse invariant("a reuse variant's original worker is missing");
     }
 
-    /// The variant of the local procedure only direct calls reach `callee`
-    /// that receives an erased-callable allocation of kind `reuse` as its
-    /// last argument, which its body's first packing of that kind repacks
-    /// (design.md "Destination-Passing Results and Allocation Reuse").
-    pub fn directReuseVariant(self: *Program, callee: WorkerId, reuse: ReuseKind) Allocator.Error!WorkerId {
+    /// Whether a direct call of worker `callee` in result position may hand
+    /// it an erased worker's reuse allocation (design.md "Function Values"):
+    /// `callee` is a local procedure only direct calls reach, or the
+    /// template of a top-level procedure this lowering defines.
+    pub fn takesReuse(self: *Program, callee: WorkerId) bool {
+        const callee_worker = self.worker(callee);
+        return switch (callee_worker.key) {
+            .lambda => callee_worker.direct,
+            .template => !callee_worker.imported,
+            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => false,
+        };
+    }
+
+    /// The variant of `callee`, a worker `takesReuse` accepts, that receives
+    /// an erased-callable allocation of kind `reuse` as its last argument,
+    /// which its body's first packing of that kind repacks (design.md
+    /// "Destination-Passing Results and Allocation Reuse").
+    pub fn reuseVariant(self: *Program, callee: WorkerId, reuse: ReuseKind) Allocator.Error!WorkerId {
         const original = self.worker(callee).*;
-        if (!original.direct) invariant("a reuse variant was asked of a worker that is not a direct local procedure");
-        // The caller is lowered here, and the callee is declared in a body
-        // of the caller's scope chain, whose workers are never imported.
+        // The caller is lowered here, and `takesReuse` accepts only workers
+        // this lowering defines.
         if (original.imported) invariant("a reuse variant was asked of an imported worker");
         var key = original.key;
-        key.lambda.reuse = reuse;
+        switch (key) {
+            .lambda => |*lambda| {
+                if (!original.direct) invariant("a reuse variant was asked of a lambda that is not a direct local procedure");
+                lambda.reuse = reuse;
+            },
+            .template => |*template| template.reuse = reuse,
+            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => invariant("a reuse variant was asked of a worker that is no local procedure"),
+        }
         if (self.worker_ids.get(key)) |existing| return existing;
         const id: WorkerId = @fromBackingInt(@intCast(self.workers.items.len));
         const identity = try self.workerIdentity(key);
@@ -2557,6 +2815,249 @@ pub const Program = struct {
         try self.worker_ids.put(self.allocator, key, id);
         try self.worklist.append(self.allocator, id);
         return id;
+    }
+
+    /// Whether worker `id`'s result is an iterator, `Iter` or `Stream`: the
+    /// value a `for` loop's iterable call produces.
+    pub fn returnsIterator(self: *Program, id: WorkerId) bool {
+        const ret = self.store.get(self.worker(id).ret);
+        if (ret != .nominal) return false;
+        const builtin = ret.nominal.builtin orelse return false;
+        return builtin == .iter or builtin == .stream;
+    }
+
+    /// The step slot variant of `callee` (design.md "Loop Step Slots"): the
+    /// variant receiving a loop's step slot as its last argument, which the
+    /// packing of its result's step closure fills. Null when it has none: a
+    /// worker `takesReuse` refuses, or an imported template whose object
+    /// publishes no such variant.
+    pub fn slotVariant(self: *Program, callee: WorkerId) Allocator.Error!?WorkerId {
+        const original = self.worker(callee).*;
+        if (!original.imported) {
+            if (!self.takesReuse(callee)) return null;
+            return try self.reuseVariant(callee, .slot);
+        }
+        var key = original.key;
+        switch (key) {
+            .template => |*template| template.reuse = .slot,
+            .lambda, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => return null,
+        }
+        if (self.worker_ids.get(key)) |existing| return existing;
+        const unit = self.moduleUnit() orelse invariant("an imported worker outside a module unit");
+        const identity = try self.workerIdentity(key);
+        const interface = unit.imports.get(identity) orelse return null;
+        // A variant whose body fills no slot takes none.
+        if (interface.slot_fills.len == 0) return null;
+        const id: WorkerId = @fromBackingInt(@intCast(self.workers.items.len));
+        var variant = original;
+        variant.key = key;
+        variant.proc = try self.addImportedProc(identity, original.module, .roc);
+        variant.needs = null;
+        variant.slot_fills = .empty;
+        variant.lowered = true;
+        variant.queued = true;
+        try self.workers.append(self.allocator, variant);
+        try self.worker_ids.put(self.allocator, key, id);
+        try self.declareImportedTemplateSignature(id);
+        // The slot follows the explicit arguments and the table.
+        const store = &self.result.store;
+        const declared = store.getLocalSpan(store.getProcSpecImmediate(variant.proc).args);
+        var args: std.ArrayList(LIR.LocalId) = .empty;
+        defer args.deinit(self.allocator);
+        for (0..collections.GuardedList.borrowLen(declared)) |index| try args.append(self.allocator, collections.GuardedList.at(declared, index));
+        try args.append(self.allocator, try store.addLocal(.{ .layout_idx = try self.result.layouts.insertErasedCallable() }));
+        store.getProcSpecPtr(variant.proc).args = try store.addLocalSpan(args.items);
+        self.bindImportedInterface(id);
+        try self.decodeSlotFills(id, interface.slot_fills);
+        return id;
+    }
+
+    /// The fills slot variant `id`'s object publishes (`encodeSlotFills`).
+    fn decodeSlotFills(self: *Program, id: WorkerId, words: []const u32) Allocator.Error!void {
+        const arena = self.arena.allocator();
+        var fills: std.ArrayList(SlotFill) = .empty;
+        var at: usize = 0;
+        while (at < words.len) {
+            switch (words[at]) {
+                0 => {
+                    try fills.append(arena, .{ .bytes = words[at + 1] });
+                    at += 2;
+                },
+                1 => {
+                    const count = words[at + 1];
+                    const tables = try arena.dupe(u32, words[at + 2 ..][0..count]);
+                    try fills.append(arena, .{ .desc = .{ .tables = tables, .word = words[at + 2 + count] } });
+                    at += 3 + count;
+                },
+                else => invariant("a published step slot fill has an unknown kind"),
+            }
+        }
+        self.worker(id).slot_fills = fills;
+    }
+
+    /// The fills of slot variant `id` as its object publishes them: each
+    /// hand-on followed to its callee's fills, a descriptor reached through
+    /// a table word as a path from the variant's own table, and one reached
+    /// through a static table as the size it is (`SlotFill`). Every worker
+    /// is lowered and every table filled. Caller frees.
+    pub fn encodeSlotFills(self: *Program, allocator: Allocator, id: WorkerId) Allocator.Error![]u32 {
+        var flat: std.ArrayList(SlotFill) = .empty;
+        defer flat.deinit(self.allocator);
+        try self.flatSlotFills(id, &flat);
+        var words: std.ArrayList(u32) = .empty;
+        errdefer words.deinit(allocator);
+        for (flat.items) |fill| switch (fill) {
+            .bytes => |bytes| try words.appendSlice(allocator, &.{ 0, bytes }),
+            .desc => |desc| {
+                try words.appendSlice(allocator, &.{ 1, @intCast(desc.tables.len) });
+                try words.appendSlice(allocator, desc.tables);
+                try words.append(allocator, desc.word);
+            },
+            .via => unreachable, // `flatSlotFills` follows every hand-on
+        };
+        return try words.toOwnedSlice(allocator);
+    }
+
+    /// Append the fills of slot variant `id` to `out` with every hand-on
+    /// followed. A hand-on that reaches a variant already being followed
+    /// adds nothing: that variant's own fills are its path's.
+    fn flatSlotFills(self: *Program, id: WorkerId, out: *std.ArrayList(SlotFill)) Allocator.Error!void {
+        if (self.worker(id).slot_fills_visiting) return;
+        self.worker(id).slot_fills_visiting = true;
+        defer self.worker(id).slot_fills_visiting = false;
+        var index: usize = 0;
+        while (index < self.worker(id).slot_fills.items.len) : (index += 1) {
+            const fill = self.worker(id).slot_fills.items[index];
+            switch (fill) {
+                .bytes, .desc => try out.append(self.allocator, fill),
+                .via => |via| {
+                    var inner: std.ArrayList(SlotFill) = .empty;
+                    defer inner.deinit(self.allocator);
+                    try self.flatSlotFills(via.callee, &inner);
+                    for (inner.items) |inner_fill| switch (inner_fill) {
+                        .bytes => try out.append(self.allocator, inner_fill),
+                        .desc => |desc| switch (via.table) {
+                            .none => invariant("a slot variant without a table fills its slot through a descriptor"),
+                            .word => |word| try out.append(self.allocator, .{ .desc = .{
+                                .tables = try std.mem.concat(self.arena.allocator(), u32, &.{ &.{word}, desc.tables }),
+                                .word = desc.word,
+                            } }),
+                            .static => |table| try out.append(self.allocator, .{ .bytes = try self.slotDescBytes(table, desc.tables, desc.word) }),
+                        },
+                        .via => unreachable, // `flatSlotFills` follows every hand-on
+                    };
+                },
+            }
+        }
+    }
+
+    /// The bytes of the capture record whose descriptor is word `word` of
+    /// the table reached from the static table `table` through the table
+    /// words `tables`.
+    fn slotDescBytes(self: *Program, table: u32, tables: []const u32, word: u32) Allocator.Error!u32 {
+        var node = table;
+        for (tables) |index| node = switch (try self.tableWordAt(node, index)) {
+            .table => |next| next,
+            .desc, .scoped_desc, .callable, .node, .zero, .int => invariant("a step slot's table path reads a word that is no table"),
+        };
+        return switch (try self.tableWordAt(node, word)) {
+            .node => |desc| self.static_descs.argsDescSize(desc),
+            .desc, .scoped_desc, .callable, .table, .zero, .int => invariant("a step slot's capture descriptor word is no argument-record descriptor"),
+        };
+    }
+
+    /// Word `index` of the filled static table `table`, evaluated again
+    /// from its worker's needs at its inputs, as `fillTable` evaluated it.
+    fn tableWordAt(self: *Program, table: u32, index: u32) Allocator.Error!StaticDescs.CaptureWord {
+        const record = self.static_descs.tableRecord(table);
+        const needs = self.worker(record.worker).needs orelse invariant("a filled type table's worker has no needs");
+        if (index < needs.input_count) return record.inputs[index];
+        var evaluation = Tables.Evaluation.init(self, .{ .needs = &needs }, record.inputs, self.inputLayout(record.worker), .{ .table = table });
+        defer evaluation.deinit();
+        return try evaluation.word(needs.slots[index - needs.input_count]);
+    }
+
+    /// The capture bytes slot variant `id` called with the static table
+    /// `table` (null when it takes none) needs: the most any of its fills
+    /// needs, the hot-reload header excluded.
+    fn slotBytes(self: *Program, id: WorkerId, table: ?u32) Allocator.Error!u32 {
+        if (self.worker(id).slot_fills_visiting) return 0;
+        self.worker(id).slot_fills_visiting = true;
+        defer self.worker(id).slot_fills_visiting = false;
+        var most: u32 = 0;
+        var index: usize = 0;
+        while (index < self.worker(id).slot_fills.items.len) : (index += 1) {
+            const bytes = switch (self.worker(id).slot_fills.items[index]) {
+                .bytes => |bytes| bytes,
+                .desc => |desc| try self.slotDescBytes(table orelse invariant("a slot variant without a table fills its slot through a descriptor"), desc.tables, desc.word),
+                .via => |via| try self.slotBytes(via.callee, switch (via.table) {
+                    .none => null,
+                    .word => |word| switch (try self.tableWordAt(table orelse invariant("a slot variant without a table hands its slot on through a table word"), word)) {
+                        .table => |next| next,
+                        .desc, .scoped_desc, .callable, .node, .zero, .int => invariant("a step slot's hand-on table word is no table"),
+                    },
+                    .static => |static| static,
+                }),
+            };
+            most = @max(most, bytes);
+        }
+        return most;
+    }
+
+    /// Fill in each step slot's capacity (design.md "Loop Step Slots"): the
+    /// most capture bytes any fill of its callee needs at the callee's table,
+    /// with the hot-reload header, written into the `erased_slot` row in
+    /// place. Every worker is lowered and every table filled.
+    pub fn fillStepSlots(self: *Program) Allocator.Error!void {
+        const store = &self.result.store;
+        for (self.step_slots.items) |site| {
+            const bytes = try self.slotBytes(site.callee, switch (site.table) {
+                .none => null,
+                .static => |table| table,
+                .word => invariant("a loop handed a step slot to a call whose table reads its inputs"),
+            });
+            const capacity: u32 = if (bytes == 0) 0 else self.result.erased_capture_prefix + bytes;
+            store.replaceStmtRow(store.getCFStmt(site.stmt).dyn.data, .{ .erased_slot = .{ .capacity = capacity } });
+        }
+    }
+
+    /// The tag row `row` with every tag of the tag row `other` that it does
+    /// not list. A tag of one label and arity in both is one tag (design.md
+    /// "Row Union Normalization"), as `rewriteType` reads a row whose
+    /// remainder repeats a tag the row names.
+    pub fn rowWithTagsOf(self: *Program, row: TypeId, other: TypeId) Allocator.Error!TypeId {
+        const own = switch (self.store.get(row)) {
+            .tag_union => |tag_union| tag_union,
+            // The remainder is the caller's own row variable, which the
+            // variable's instance is too.
+            .variable => return row,
+            .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function => invariant("a tag row's remainder is not a tag row"),
+        };
+        const extra = switch (self.store.get(other)) {
+            .tag_union => |tag_union| tag_union,
+            // A caller's own row variable lists no tag.
+            .variable => return row,
+            .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function => invariant("a row variable's checked instance is not a tag row"),
+        };
+        const own_tags = self.store.tagSpan(own.tags);
+        const extra_tags = self.store.tagSpan(extra.tags);
+        var tags: std.ArrayList(types.TagInput) = .empty;
+        defer tags.deinit(self.allocator);
+        for (extra_tags) |tag| {
+            const listed = for (own_tags) |known| {
+                if (known.name == tag.name and known.payloads.len == tag.payloads.len) break true;
+            } else false;
+            if (!listed) try tags.append(self.allocator, .{ .name = tag.name, .payloads = self.store.span(tag.payloads) });
+        }
+        if (tags.items.len == 0) return row;
+        for (own_tags) |tag| try tags.append(self.allocator, .{ .name = tag.name, .payloads = self.store.span(tag.payloads) });
+        const store = &self.store;
+        std.mem.sort(types.TagInput, tags.items, store, struct {
+            fn lessThan(s: *types.Store, a: types.TagInput, b: types.TagInput) bool {
+                return s.nameLessThan(a.name, b.name);
+            }
+        }.lessThan);
+        return try self.store.intern(.{ .tag_union = .{ .tags = tags.items, .ext = own.ext } });
     }
 
     /// Bool's tags: the tag union `[False, True]` it is.
@@ -3175,11 +3676,15 @@ pub const Program = struct {
                         continue;
                     },
                     // The entry restores the value when called, so the
-                    // descriptor holds the entry: composing a descriptor
-                    // never evaluates the binding's root.
+                    // descriptor holds the entry at the wrapper's instance
+                    // the override's interface relates: composing a
+                    // descriptor never evaluates the binding's root.
                     .callable_binding => |binding| {
-                        const entry = try self.callableEvalEntryWorker(nominal.decl.module, self.callableEvalBinding(binding));
-                        slot.* = .{ .procedure = .{ .entry = entry, .target = entry, .bound = &.{}, .dicts = &.{} } };
+                        const eval = self.callableEvalBinding(binding);
+                        const entry = try self.callableEvalEntryWorker(nominal.decl.module, eval);
+                        const wrapper = self.callableEvalWrapperId(eval);
+                        const instance = try self.instantiateTarget(wrapper, try self.entryFormal(entry), try self.overrideInterface(method_index, nominal_ty));
+                        slot.* = .{ .procedure = .{ .entry = entry, .target = wrapper, .bound = instance.bound, .dicts = instance.requirements } };
                         continue;
                     },
                 };
@@ -3318,7 +3823,7 @@ pub const Program = struct {
         defer walk.frames.deinit(self.allocator);
         switch (root) {
             .requirement => |requirement| try walk.visit(requirement),
-            .target => |target| try walk.enter(null, target.target, target.instance),
+            .target => |target| try walk.enter(null, target.target, null, target.instance),
         }
         while (walk.frames.items.len > 0) {
             const frame = &walk.frames.items[walk.frames.items.len - 1];
@@ -3373,12 +3878,15 @@ pub const Program = struct {
         fn visit(self: *DictionaryWalk, requirement: DictRequirement) Allocator.Error!void {
             const resolution = try self.program.resolveRequirement(requirement);
             switch (resolution) {
-                .target => |target| try self.enter(requirement, target, try self.program.targetAt(target, requirement.callable)),
-                .structural, .crash, .scope_variable, .derived, .callable_eval => _ = try self.add(.{ .requirement = requirement, .kind = .{ .resolved = resolution } }),
+                .target => |target| try self.enter(requirement, target, null, try self.program.targetAt(target, requirement.callable)),
+                // The wrapper's value is the method: the wrapper takes the
+                // instantiation relating the entry's type to the callable.
+                .callable_eval => |eval| try self.enter(requirement, eval.wrapper, eval.entry, try self.program.instantiateTarget(eval.wrapper, try self.program.entryFormal(eval.entry), requirement.callable)),
+                .structural, .crash, .scope_variable, .derived => _ = try self.add(.{ .requirement = requirement, .kind = .{ .resolved = resolution } }),
             }
         }
 
-        fn enter(self: *DictionaryWalk, requirement: ?DictRequirement, target: WorkerId, instance: TargetInstance) Allocator.Error!void {
+        fn enter(self: *DictionaryWalk, requirement: ?DictRequirement, target: WorkerId, entry: ?WorkerId, instance: TargetInstance) Allocator.Error!void {
             for (self.frames.items) |frame| {
                 const on_path = &self.nodes.items[frame.node].kind.target;
                 if (on_path.target != target or !std.mem.eql(TypeId, on_path.instance.bound, instance.bound)) continue;
@@ -3388,12 +3896,32 @@ pub const Program = struct {
             }
             const node = try self.add(.{ .requirement = requirement, .kind = .{ .target = .{
                 .target = target,
+                .entry = entry,
                 .instance = instance,
                 .children = &.{},
             } } });
             try self.frames.append(self.program.allocator, .{ .node = node });
         }
     };
+
+    /// The function type of a dictionary entry, over its target's scheme
+    /// variables: the method its dictionary is.
+    pub fn entryFormal(self: *Program, entry: WorkerId) Allocator.Error!TypeId {
+        const entry_worker = self.worker(entry).*;
+        return try self.store.intern(.{ .function = .{ .args = entry_worker.params, .ret = entry_worker.ret, .effectful = false } });
+    }
+
+    /// The erased entry of the dictionary a requirement tree's target node
+    /// builds.
+    pub fn targetEntry(self: *Program, target: DictionaryNode.Target) Allocator.Error!WorkerId {
+        return target.entry orelse try self.methodEntryWorker(target.target);
+    }
+
+    /// The function type of the dictionary a requirement tree's target node
+    /// builds, over the target's scheme variables.
+    pub fn targetFormal(self: *Program, target: DictionaryNode.Target) Allocator.Error!TypeId {
+        return try self.entryFormal(target.entry orelse target.target);
+    }
 
     /// `target` instantiated at the callable `callable` its requirement
     /// names (`instantiateTarget`).
@@ -3556,7 +4084,10 @@ pub const Program = struct {
                 .target => |target| switch (target.kind) {
                     .procedure => |procedure| return .{ .target = try self.templateRefWorker(procedure.template) },
                     .structural => |kind| return structuralResolution(kind, requirement.dispatcher),
-                    .callable_binding => |binding| return .{ .callable_eval = try self.callableEvalEntryWorker(requirement.module, self.callableEvalBinding(binding)) },
+                    .callable_binding => |binding| {
+                        const entry = try self.callableEvalEntryWorker(requirement.module, self.callableEvalBinding(binding));
+                        return .{ .callable_eval = .{ .wrapper = self.callableEvalWrapperId(self.callableEvalBinding(binding)), .entry = entry } };
+                    },
                     .local_proc => invariant("a method a local procedure implements belongs to a type declared in a function body, which no type-resolved requirement outside that body names"),
                 },
             };
@@ -3652,6 +4183,7 @@ pub const Program = struct {
     pub fn adapterWorker(self: *Program, outer: WorkerId, from: TypeId, to: TypeId) Allocator.Error!WorkerId {
         const key: WorkerKey = .{ .adapter = .{ .outer = outer, .from = from, .to = to } };
         if (self.worker_ids.get(key)) |existing| return existing;
+
         const outer_worker = self.worker(outer).*;
         const signature = switch (self.store.get(to)) {
             .function => |function| function,
@@ -4023,6 +4555,14 @@ pub const Program = struct {
         if (self.worker_ids.get(key)) |existing| return existing;
         const id: WorkerId = @fromBackingInt(@intCast(self.workers.items.len));
         const identity = try self.generatedWorkerIdentity(key, module_index, @backingInt(id), &.{ty});
+        if (self.moduleUnit() != null) {
+            const entry = try self.restores_by_identity.getOrPut(self.allocator, identity);
+            if (entry.found_existing) {
+                try self.worker_ids.put(self.allocator, key, entry.value_ptr.*);
+                return entry.value_ptr.*;
+            }
+            entry.value_ptr.* = id;
+        }
         return try self.addErasedWorkerWithIdentity(key, module_index, &.{}, &.{}, ty, identity, .isolated);
     }
 
@@ -4541,12 +5081,33 @@ pub const Program = struct {
             const demanded = try self.static_descs.drainDemand();
             if (timing) |t| started = t.lap(started, .demand);
             if (demanded) continue;
-            const unfilled = self.static_descs.nextUnfilledTable() orelse return;
+            const unfilled = self.static_descs.nextUnfilledTable() orelse {
+                if (std.debug.runtime_safety) try self.assertVariantsShareNeeds();
+                return;
+            };
             try self.fillTable(unfilled);
             if (timing) |t| {
                 t.tables_filled += 1;
                 started = t.lap(started, .tables);
             }
+        }
+    }
+
+    /// Every lowered reuse variant's needs are its original's: the two read
+    /// one table (`Program.reuseOriginal`), which is filled by the
+    /// original's needs.
+    fn assertVariantsShareNeeds(self: *Program) Allocator.Error!void {
+        for (0..self.workers.items.len) |index| {
+            const id: WorkerId = @fromBackingInt(@intCast(index));
+            const original = self.reuseOriginal(id);
+            if (original == id) continue;
+            const variant_needs = self.worker(id).needs orelse continue;
+            const original_needs = self.worker(original).needs orelse invariant("a lowered reuse variant's original has no needs");
+            const variant_bytes = try StoredFn.encodeNeeds(self.allocator, self, variant_needs, .compared);
+            defer self.allocator.free(variant_bytes);
+            const original_bytes = try StoredFn.encodeNeeds(self.allocator, self, original_needs, .compared);
+            defer self.allocator.free(original_bytes);
+            if (!std.mem.eql(u8, variant_bytes, original_bytes)) invariant("a reuse variant's table needs differ from its original's");
         }
     }
 
@@ -4565,6 +5126,7 @@ pub const Program = struct {
             const unit = self.moduleUnit() orelse invariant("an imported worker outside a module unit");
             const interface = unit.imports.get(self.result.store.getProcSpecImmediate(target.proc).identity) orelse
                 invariant("a type table names a worker of an imported module whose object exports no such worker");
+            if (std.debug.runtime_safety and !interface.procedure) invariant("a type table names a template its module's object names but does not emit (`recordScopeTemplates`)");
             if (interface.table_needs.len == 0) invariant("an imported worker with inputs exports no needs");
             if (std.debug.runtime_safety and !interface.visible) invariant("a type table names a worker its module's export digest leaves out (`recordExports`)");
             const decoded = try StoredFn.decodeNeeds(self, interface.table_needs);
@@ -4615,6 +5177,17 @@ pub const Program = struct {
             const bound = try arena.alloc(TypeId, target.scheme_vars.len);
             for (bound, 0..) |*slot, index| slot.* = try self.store.variable(@intCast(index));
             if (target.list_int) |list_int| bound[list_int.slot] = try self.store.primitive(list_int.item.primitive());
+            // A lambda's scope leads with its creator's, binding what that
+            // binds, then its own variables, bound to their types at its
+            // construction when it is instantiated there.
+            switch (target.key) {
+                .lambda => |key| {
+                    const outer_bound = (try self.scopeEnv(key.outer)).bound;
+                    @memcpy(bound[0..outer_bound.len], outer_bound);
+                    @memcpy(bound[outer_bound.len..][0..target.own_bound.len], target.own_bound);
+                },
+                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => {},
+            }
             const positions = try arena.create(types.VarPositions);
             positions.* = try types.VarPositions.init(arena, target.scheme_vars);
             const built = try arena.create(types.Env);
@@ -4653,10 +5226,17 @@ pub const Program = struct {
         return switch (target.key) {
             .template => Tables.InputLayout.flat(.{ .descs = @intCast(target.scheme_vars.len), .dicts = @intCast(target.dictionary_params.len), .literals = target.literal_params }),
             .lambda => target.lambda_layout,
-            .adapter, .codec, .default => Tables.InputLayout.flat(.{ .descs = @intCast(target.scheme_vars.len) }),
+            .codec => |piece| Tables.InputLayout.flat(.{
+                .descs = @intCast(target.scheme_vars.len),
+                .dicts = Codec.pieceDictCount(self, piece),
+            }),
+            .adapter, .default => Tables.InputLayout.flat(.{ .descs = @intCast(target.scheme_vars.len) }),
             .method_entry => |entry_target| self.inputLayout(entry_target),
             .structural, .structural_map => Tables.InputLayout.flat(.{ .descs = target.structural_descs }),
-            .literal_thunk, .root_slot, .root_restore, .root, .static_data, .inline_literal, .crash_dictionary, .convert, .callable_eval_entry => .{},
+            // The entry's table is its binding's entry wrapper's
+            // (`callableEvalEntryWorker`), which exists once the entry does.
+            .callable_eval_entry => |binding| self.inputLayout(self.callableEvalWrapperId(binding)),
+            .literal_thunk, .root_slot, .root_restore, .root, .static_data, .inline_literal, .crash_dictionary, .convert => .{},
         };
     }
 
@@ -5076,6 +5656,7 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
     }
 
     if (input.timing) |timing| step_started = timing.lap(step_started, .requests);
+    try program.fillStepSlots();
     // The worker's cross-unit ownership contract is independent of whether
     // this lowering produces separate objects or one program.
     if (program.moduleUnit() == null) {
@@ -5090,9 +5671,18 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
             // An importer fills the worker's tables from its needs.
             if (worker.needs) |needs| {
                 const result_allocator = program.result.store.allocator;
-                const bytes = try StoredFn.encodeNeeds(result_allocator, program, needs);
+                const bytes = try StoredFn.encodeNeeds(result_allocator, program, needs, .exported);
                 errdefer result_allocator.free(bytes);
                 try program.result.boxy_table_needs.put(result_allocator, program.result.store.getProcSpecImmediate(worker.proc).identity, bytes);
+            }
+            // An importer's loops size the step slots they hand it from its
+            // fills.
+            if (worker.key == .template and worker.key.template.reuse == .slot) {
+                const result_allocator = program.result.store.allocator;
+                const id = program.worker_ids.get(worker.key) orelse invariant("a lowered worker has no id");
+                const words = try program.encodeSlotFills(result_allocator, id);
+                errdefer result_allocator.free(words);
+                try program.result.boxy_slot_fills.put(result_allocator, program.result.store.getProcSpecImmediate(worker.proc).identity, words);
             }
         }
     }
@@ -5182,8 +5772,15 @@ fn seedUnitWorkers(program: *Program) Allocator.Error!void {
             // types name them by symbol (design.md "Pre-Specialized Integer
             // List Workers").
             if (try program.listItemSlot(worker) != null) {
-                for (std.enums.values(ListIntItem)) |item| _ = try program.listIntTemplateWorker(view.index, @fromBackingInt(@intCast(index)), item);
+                for (std.enums.values(ListIntItem)) |item| {
+                    const int_worker = try program.listIntTemplateWorker(view.index, @fromBackingInt(@intCast(index)), item);
+                    if (program.returnsIterator(int_worker)) _ = try program.reuseVariant(int_worker, .slot);
+                }
             }
+            // A template whose result is an iterator has a step slot variant,
+            // which an importer's loops hand their step slots to (design.md
+            // "Loop Step Slots").
+            if (program.returnsIterator(worker)) _ = try program.reuseVariant(worker, .slot);
         }
         for (view.view.method_registry.entries.items()) |entry| {
             const target = entry.target orelse continue;
@@ -5240,10 +5837,7 @@ fn seedStoredValueWorkers(program: *Program, view: *const types.ModuleView, out:
         switch (store.get(node)) {
             .pending, .image, .crash, .checked_error => {},
             .fn_value => invariant("a Boxy stored value holds an LSS function"),
-            .list => |list| switch (list.items) {
-                .nodes => |items| try pending.appendSlice(program.allocator, items),
-                .empty => {},
-            },
+            .list => |list| try pending.appendSlice(program.allocator, list.items),
             .box => |inner| try pending.append(program.allocator, inner),
             .tuple, .record => |items| try pending.appendSlice(program.allocator, items),
             .tag => |tag| try pending.appendSlice(program.allocator, tag.payloads),
@@ -5324,9 +5918,11 @@ fn recordExports(program: *Program, stored_value_workers: []const WorkerId) Allo
         fn template(self: @This(), module_index: ModuleIndex, ref: checked_names.ProcedureTemplateRef) Allocator.Error!void {
             const owner = self.program.moduleByKey(.{ .bytes = ref.artifact.bytes });
             if (owner.index != module_index) return;
-            if (self.program.worker_ids.get(.{ .template = .{ .module = module_index, .template = ref.template } })) |id| try self.worker(id);
-            for (std.enums.values(ListIntItem)) |item| {
-                if (self.program.worker_ids.get(.{ .template = .{ .module = module_index, .template = ref.template, .binding = .{ .list_int = item } } })) |id| try self.worker(id);
+            for ([_]ReuseKind{ .none, .slot }) |reuse| {
+                if (self.program.worker_ids.get(.{ .template = .{ .module = module_index, .template = ref.template, .reuse = reuse } })) |id| try self.worker(id);
+                for (std.enums.values(ListIntItem)) |item| {
+                    if (self.program.worker_ids.get(.{ .template = .{ .module = module_index, .template = ref.template, .binding = .{ .list_int = item }, .reuse = reuse } })) |id| try self.worker(id);
+                }
             }
         }
 
@@ -5383,17 +5979,16 @@ fn recordExports(program: *Program, stored_value_workers: []const WorkerId) Allo
     for (program.modules.views.items) |*view| {
         if (!program.ownsModule(view.index)) continue;
         const module_index = view.index;
-        for (view.view.exported_procedure_templates.templates) |exported| try visit.template(module_index, exported.template);
         for (view.view.exported_procedure_bindings.bindings) |exported| try visit.binding(module_index, exported.body);
         for (view.view.callable_eval_templates.templates) |callable| {
             if (callable.forwarded_lookup.get()) |lookup| try visit.literalRoots(module_index, lookup);
         }
+        for (view.view.method_registry.method_aliases.items()) |alias| switch (alias.binding) {
+            .local => |local| try visit.literalRoots(module_index, local.lookup),
+            .top_level => {},
+        };
         for (view.view.method_registry.entries.items()) |entry| {
             const target = entry.target orelse continue;
-            if (target.alias) |alias| switch (alias.binding) {
-                .local => |local| try visit.literalRoots(module_index, local.lookup),
-                .top_level => {},
-            };
             switch (target.kind) {
                 .procedure => |procedure| try visit.template(module_index, procedure.template),
                 .local_proc, .structural, .callable_binding => {},
@@ -5421,7 +6016,7 @@ fn recordExports(program: *Program, stored_value_workers: []const WorkerId) Allo
         for (needs.recipes) |recipe| switch (recipe) {
             .callable => |callable| try visit.worker(callable.entry),
             .table => |table| try visit.worker(table.worker),
-            .input, .inherited, .scope_table, .desc, .args_desc, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => {},
+            .input, .inherited, .scope_table, .desc, .args_desc, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => {},
         };
     }
 
@@ -5435,6 +6030,40 @@ fn recordExports(program: *Program, stored_value_workers: []const WorkerId) Allo
         };
         program.result.boxy_exports.putAssumeCapacity(program.result.store.getProcSpecImmediate(worker.proc).identity, .{ .template = template, .visible = is_visible });
     }
+    try recordScopeTemplates(program);
+}
+
+/// Record the position of every template of this unit's modules that a
+/// link's encoding of one of its exported workers names but whose worker the
+/// unit does not export (`LirProgram.BoxyScopeTemplate`).
+///
+/// A link's encoding (function metadata, a needs list) names a lambda by its
+/// owner's template and its outer workers, and a template by its worker's
+/// identity, which a reader resolves through the template's record
+/// (`StoredFn.Decoder.template`). A lambda written in the body of a
+/// constant, a callable binding or a polymorphic constant's instance whose
+/// value is stored has that root's entry wrapper as its owner and its
+/// outermost scope, and the unit neither lowers nor emits the wrapper
+/// (design.md "Stored Function Values"), so no record of an emitted worker
+/// locates it. Yet the function value such a lambda builds reaches another
+/// unit's function metadata reader whenever that unit's compile-time
+/// evaluation runs code of this module's object that restores the value, as
+/// a constant reading an exposed constant that holds it does. A scope's
+/// record carries its template's position and no calling contract, so no
+/// unit calls the wrapper or fills a table through it; like every template
+/// position it is no part of the export digest.
+///
+/// The encoder itself records them (`Program.noteLinkTemplate`), so the
+/// records are the templates encodings write. Every encoding this unit
+/// publishes records what it writes as it writes it, including any written
+/// after this point, and here the unit encodes each worker it exports as a
+/// link's encoding does and discards the bytes: an importer's encoding of
+/// its own worker over one of this unit's (an adapter over its lambda) names
+/// what this unit's encoding of that worker names, and this object's records
+/// are final before any importer lowers. An importer reaches only exported
+/// workers.
+fn recordScopeTemplates(program: *Program) Allocator.Error!void {
+    try StoredFn.recordExportedLinkTemplates(program);
 }
 
 /// Whether checking rejected `template`'s signature: it has no type to lower

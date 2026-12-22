@@ -37,25 +37,25 @@ make_glue = |types_list| {
 # =============================================================================
 
 type_id_to_c : TypeTable, List(Str), List(Str), TypeNamePlan.PreferredNames, U64 -> Str
-type_id_to_c = |type_table, duplicate_record_names, duplicate_tag_names, preferred_names, type_id| {
+type_id_to_c = |type_table, record_name_dups, duplicate_tag_names, preferred_names, type_id| {
 	# A zero-sized value has no host representation.
 	if type_table.is_zero_sized(type_id) {
 		return "void"
 	}
 
 	type_repr = type_table.get(type_id)
-	type_repr_to_c(type_table, duplicate_record_names, duplicate_tag_names, preferred_names, type_id, type_repr)
+	type_repr_to_c(type_table, record_name_dups, duplicate_tag_names, preferred_names, type_id, type_repr)
 }
 
 type_repr_to_c : TypeTable, List(Str), List(Str), TypeNamePlan.PreferredNames, U64, TypeRepr -> Str
-type_repr_to_c = |type_table, duplicate_record_names, duplicate_tag_names, preferred_names, type_id, type_repr| {
+type_repr_to_c = |type_table, record_name_dups, duplicate_tag_names, preferred_names, type_id, type_repr| {
 	match type_repr {
 		RocBool => "bool"
 		RocBox(inner_id) =>
 			match type_table.get(inner_id) {
 				RocUnknown(_) => "RocBox"
 				_ => {
-					inner_c = type_id_to_c(type_table, duplicate_record_names, duplicate_tag_names, preferred_names, inner_id)
+					inner_c = type_id_to_c(type_table, record_name_dups, duplicate_tag_names, preferred_names, inner_id)
 					if inner_c == "void*" or inner_c == "RocBox" or type_table.is_zero_sized(inner_id) {
 						"RocBox"
 					} else {
@@ -100,9 +100,9 @@ type_repr_to_c = |type_table, duplicate_record_names, duplicate_tag_names, prefe
 			if rec.name == "" {
 				"void*"
 			} else {
-				record_struct_name(type_table, duplicate_record_names, type_id, rec)
+				record_struct_name(type_table, record_name_dups, type_id, rec)
 			}
-		RocTagUnion(tu) => resolve_tag_union_type_c(type_table, duplicate_record_names, duplicate_tag_names, preferred_names, type_id, tu)
+		RocTagUnion(tu) => resolve_tag_union_type_c(type_table, record_name_dups, duplicate_tag_names, preferred_names, type_id, tu)
 		# A function stored inside a value is one erased-callable allocation,
 		# exactly like `Box(fn)`.
 		RocErasedCallable(_) => "RocErasedCallable"
@@ -111,9 +111,9 @@ type_repr_to_c = |type_table, duplicate_record_names, duplicate_tag_names, prefe
 }
 
 resolve_tag_union_type_c : TypeTable, List(Str), List(Str), TypeNamePlan.PreferredNames, U64, TagUnionRepr -> Str
-resolve_tag_union_type_c = |type_table, duplicate_record_names, duplicate_tag_names, preferred_names, type_id, tu|
+resolve_tag_union_type_c = |type_table, record_name_dups, duplicate_tag_names, preferred_names, type_id, tu|
 	match type_table.single_variant_payload(type_id, tu) {
-		SinglePayload(payload_id) => type_id_to_c(type_table, duplicate_record_names, duplicate_tag_names, preferred_names, payload_id)
+		SinglePayload(payload_id) => type_id_to_c(type_table, record_name_dups, duplicate_tag_names, preferred_names, payload_id)
 		SinglePayloadStruct(_) => tag_union_struct_name(type_table, preferred_names, duplicate_tag_names, type_id, tu)
 		SingleNoPayload => "void"
 		NotSingleVariant =>
@@ -255,7 +255,7 @@ tag_constants_c = |tag_names|
 	TypeNamePlan.member_idents(tag_names, name_to_struct_name, "_")
 
 c_record_field_decl : TypeTable, List(Str), List(Str), TypeNamePlan.PreferredNames, Str, AbiFieldLayout, AbiWidth, Bool -> Str
-c_record_field_decl = |type_table, duplicate_record_names, duplicate_tag_names, preferred_names, member_name, field, width, wrap_vector_members| {
+c_record_field_decl = |type_table, record_name_dups, duplicate_tag_names, preferred_names, member_name, field, width, wrap_vector_members| {
 	if field.is_padding {
 		field_name = name_to_c_field_ident(field.name)
 
@@ -263,7 +263,7 @@ c_record_field_decl = |type_table, duplicate_record_names, duplicate_tag_names, 
 		"    uint8_t ${field_name}[${U64.to_str(AbiFieldLayout.size(field, width))}];\n"
 	} else {
 		field_name = member_name
-		c_type = type_id_to_c(type_table, duplicate_record_names, duplicate_tag_names, preferred_names, field.type_id)
+		c_type = type_id_to_c(type_table, record_name_dups, duplicate_tag_names, preferred_names, field.type_id)
 		if wrap_vector_members {
 			"    union { ${c_type} value; uint8_t bytes[${U64.to_str(AbiFieldLayout.size(field, width))}]; } ${field_name};\n"
 		} else {
@@ -275,7 +275,7 @@ c_record_field_decl = |type_table, duplicate_record_names, duplicate_tag_names, 
 ## Fields arrive in committed layout order (valid at both pointer widths);
 ## only per-width padding byte counts differ between the two renderings.
 c_record_fields_decl : TypeTable, List(Str), List(Str), TypeNamePlan.PreferredNames, TypeNamePlan.MemberIdents, List(AbiFieldLayout), AbiWidth, Bool -> Str
-c_record_fields_decl = |type_table, duplicate_record_names, duplicate_tag_names, preferred_names, field_idents, fields, width, wrap_vector_members| {
+c_record_fields_decl = |type_table, record_name_dups, duplicate_tag_names, preferred_names, field_idents, fields, width, wrap_vector_members| {
 	var $field_strs = ""
 	var $member_index = 0
 	for field in fields {
@@ -290,7 +290,7 @@ c_record_fields_decl = |type_table, duplicate_record_names, duplicate_tag_names,
 
 		# A zero-sized field occupies no storage, and C has no zero-sized member.
 		if !field.is_zero_sized() {
-			$field_strs = Str.concat($field_strs, c_record_field_decl(type_table, duplicate_record_names, duplicate_tag_names, preferred_names, member_name, field, width, wrap_vector_members))
+			$field_strs = Str.concat($field_strs, c_record_field_decl(type_table, record_name_dups, duplicate_tag_names, preferred_names, member_name, field, width, wrap_vector_members))
 		}
 	}
 	$field_strs
@@ -659,6 +659,18 @@ declares_tag_union_struct_c = |type_table, type_id, tu|
 	match type_table.single_variant_payload(type_id, tu) {
 		SinglePayloadStruct(_) => tu.name != ""
 		NotSingleVariant => tu.name != "" and type_table.layout(type_id).tag_union_has_payload()
+		SinglePayload(_) => Bool.False
+		SingleNoPayload => Bool.False
+	}
+
+## Whether the generated header declares the tag union at `type_id` as an
+## integer typedef with tag constants: a named union of several variants, none
+## of which has a payload.
+declares_tag_union_enum_c : TypeTable, U64, TagUnionRepr -> Bool
+declares_tag_union_enum_c = |type_table, type_id, tu|
+	match type_table.single_variant_payload(type_id, tu) {
+		NotSingleVariant => tu.name != "" and !type_table.layout(type_id).tag_union_has_payload()
+		SinglePayloadStruct(_) => Bool.False
 		SinglePayload(_) => Bool.False
 		SingleNoPayload => Bool.False
 	}
@@ -1086,8 +1098,13 @@ generate_type_decls = |type_table, duplicate_records, duplicate_tags, preferred_
 
 generate_opaque_type_decls : TypeTable, List(Str), List(Str), TypeNamePlan.PreferredNames -> Str
 generate_opaque_type_decls = |type_table, duplicate_records, duplicate_tags, preferred_names| {
+	# Struct types are forward-declared and payload-free unions are declared
+	# in full before any struct definition, so a struct may name either one
+	# through a pointer (as `Box` fields do) wherever it appears.
 	var $forwards = ""
+	var $enums = ""
 	var $seen_names = []
+	var $enum_names = []
 	var $type_id = 0
 
 	for type_info in type_table.entries() {
@@ -1107,13 +1124,19 @@ generate_opaque_type_decls = |type_table, duplicate_records, duplicate_tags, pre
 						$seen_names = $seen_names.append(type_name)
 						$forwards = Str.concat($forwards, "typedef struct ${type_name} ${type_name};\n")
 					}
+				} else if declares_tag_union_enum_c(type_table, $type_id, tu) {
+					type_name = tag_union_struct_name(type_table, preferred_names, duplicate_tags, $type_id, tu)
+					if !(List.contains($enum_names, type_name)) {
+						$enum_names = $enum_names.append(type_name)
+						$enums = Str.concat($enums, generate_tag_union_type_decl(type_table, duplicate_records, duplicate_tags, preferred_names, $type_id, tu, type_info.layout))
+					}
 				}
 			_ => {}
 		}
 		$type_id = $type_id + 1
 	}
 
-	var $state = { content: "", seen_names: [] }
+	var $state = { content: $enums, seen_names: $enum_names }
 	$type_id = 0
 	for _type_info in type_table.entries() {
 		$state = generate_type_decl_c($state, type_table, duplicate_records, duplicate_tags, preferred_names, $type_id)
@@ -1299,6 +1322,7 @@ generate_tag_union_type_decl = |type_table, duplicate_records, duplicate_tags, p
 			\\${static_asserts(struct_name, abi_layout.size64, abi_layout.alignment64)}
 		"${decl}\n"
 	} else {
+		union_fits64 = abi_layout.payload_union_fits(Pointer64)
 		var $payload_structs = ""
 		var $union_fields = ""
 		var $constructors = ""
@@ -1326,26 +1350,26 @@ generate_tag_union_type_decl = |type_table, duplicate_records, duplicate_tags, p
 					tuple_name
 				}
 				$union_fields = Str.concat($union_fields, "    ${payload_type} ${field_name};\n")
+				copy_in = "    roc_abi_copy_bytes(out.payload, &payload, sizeof(payload));"
+				copy_out = "    ${payload_type} payload;\n    roc_abi_copy_bytes(&payload, value->payload, sizeof(payload));\n    return payload;"
+				(store_payload, load_payload) = if union_fits64 {
+					(
+						"#if UINTPTR_MAX == UINT64_MAX\n    out.payload.${field_name} = payload;\n#else\n${copy_in}\n#endif",
+						"#if UINTPTR_MAX == UINT64_MAX\n    return value->payload.${field_name};\n#else\n${copy_out}\n#endif",
+					)
+				} else {
+					(copy_in, copy_out)
+				}
 				constructor =
 					\\static inline ${struct_name} ${struct_name}_make_${field_name}(${payload_type} payload) {
 					\\    ${struct_name} out = {0};
 					\\    out.tag = ${struct_name}Tag_${constant_name};
-					\\#if UINTPTR_MAX == UINT64_MAX
-					\\    out.payload.${field_name} = payload;
-					\\#else
-					\\    roc_abi_copy_bytes(out.payload, &payload, sizeof(payload));
-					\\#endif
+					\\${store_payload}
 					\\    return out;
 					\\}
 				accessor =
 					\\static inline ${payload_type} ${struct_name}_payload_${field_name}(const ${struct_name}* value) {
-					\\#if UINTPTR_MAX == UINT64_MAX
-					\\    return value->payload.${field_name};
-					\\#else
-					\\    ${payload_type} payload;
-					\\    roc_abi_copy_bytes(&payload, value->payload, sizeof(payload));
-					\\    return payload;
-					\\#endif
+					\\${load_payload}
 					\\}
 				$constructors = Str.concat($constructors, "${constructor}\n\n")
 				$accessors = Str.concat($accessors, "${accessor}\n\n")
@@ -1356,6 +1380,12 @@ generate_tag_union_type_decl = |type_table, duplicate_records, duplicate_tags, p
 		assertions64 = c_tag_union_layout_assertions(struct_name, abi_layout, Pointer64)
 		assertions32 = c_tag_union_layout_assertions(struct_name, abi_layout, Pointer32)
 		payload_union_name = "${struct_name}TagPayloadStorage"
+		bytes_payload_member = |width| "    ROC_ALIGNAS(${U64.to_str(abi_layout.alignment(width))}) uint8_t payload[${U64.to_str(abi_layout.discriminant_offset(width))}];"
+		payload_member64 = if union_fits64 {
+			"    ${payload_union_name} payload;"
+		} else {
+			bytes_payload_member(Pointer64)
+		}
 		decl =
 			\\${$payload_structs}typedef ${disc_type} ${struct_name}Tag;
 			\\enum {${$tag_constants}};
@@ -1363,12 +1393,12 @@ generate_tag_union_type_decl = |type_table, duplicate_records, duplicate_tags, p
 			\\${$union_fields}} ${payload_union_name};
 			\\#if UINTPTR_MAX == UINT64_MAX
 			\\struct ${struct_name} {
-			\\    ${payload_union_name} payload;
+			\\${payload_member64}
 			\\    ${struct_name}Tag tag;
 			\\};
 			\\${assertions64}#else
 			\\struct ${struct_name} {
-			\\    ROC_ALIGNAS(${U64.to_str(abi_layout.alignment32)}) uint8_t payload[${U64.to_str(abi_layout.discriminant_offset(Pointer32))}];
+			\\${bytes_payload_member(Pointer32)}
 			\\    ${struct_name}Tag tag;
 			\\};
 			\\${assertions32}#endif

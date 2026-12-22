@@ -28,8 +28,8 @@ processItems = |items| {
 # EXPECTED
 VAR NAME MISSING `$` - can_var_scoping_regular_var.md:3:6:3:12
 VAR NAME MISSING `$` - can_var_scoping_regular_var.md:4:6:4:12
-VAR REASSIGNMENT ERROR - :0:0:0:0
-VAR REASSIGNMENT ERROR - :0:0:0:0
+VAR REASSIGNMENT ERROR - can_var_scoping_regular_var.md:12:3:12:9
+VAR REASSIGNMENT ERROR - can_var_scoping_regular_var.md:13:3:13:9
 UNUSED VARIABLE - can_var_scoping_regular_var.md:2:17:2:22
 # PROBLEMS
 ~~~clojure
@@ -79,22 +79,28 @@ UNUSED VARIABLE - can_var_scoping_regular_var.md:2:17:2:22
 	(report
 		(severity runtime_error)
 		(title "Var Reassignment Error")
+		(region (start 12 3) (end 12 9))
 		(headline
 			(reflow "Cannot reassign a ")
 			(annotated keyword "var")
 			(reflow " from outside the function where it was declared."))
 		(document
+			(source-region (file "can_var_scoping_regular_var.md") (start 12 3) (end 12 9) (annotation error) (line-text "\t\tcount_ = count_ + 5 # Should cause error - different function"))
+			(line-break)
 			(reflow "Variables declared with ")
 			(annotated keyword "var")
 			(reflow " can only be reassigned within the same function scope.")))
 	(report
 		(severity runtime_error)
 		(title "Var Reassignment Error")
+		(region (start 13 3) (end 13 9))
 		(headline
 			(reflow "Cannot reassign a ")
 			(annotated keyword "var")
 			(reflow " from outside the function where it was declared."))
 		(document
+			(source-region (file "can_var_scoping_regular_var.md") (start 13 3) (end 13 9) (annotation error) (line-text "\t\ttotal_ = total_ * 2 # Should cause error - different function"))
+			(line-break)
 			(reflow "Variables declared with ")
 			(annotated keyword "var")
 			(reflow " can only be reassigned within the same function scope.")))
@@ -107,9 +113,9 @@ UNUSED VARIABLE - can_var_scoping_regular_var.md:2:17:2:22
 			(annotated symbol-unqualified "items")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_items")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "can_var_scoping_regular_var.md") (start 2 17) (end 2 22) (annotation error) (line-text "processItems = |items| {")))))
 ~~~

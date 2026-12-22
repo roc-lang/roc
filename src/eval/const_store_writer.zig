@@ -280,6 +280,7 @@ pub const Writer = struct {
             .platform_required_binding,
             .hosted_export,
             .test_expect,
+            .test_expect_effectful,
             .dev_expr,
             => writerInvariant("non compile-time root reached ConstStore writer"),
         };
@@ -544,12 +545,15 @@ pub const Writer = struct {
         // function of its type alone: its plan holds no function, or holds
         // `.boxy` functions, which every layout holds as erased callables
         // (an `.lss` function's layout is its lambda set's, which its type
-        // does not decide), and its type is closed (a part of a `.boxy`
-        // capture of a polymorphic function may hold a variable in its
-        // functions' types).
+        // does not decide), and its type holds no variable (a part of a
+        // `.boxy` capture of a polymorphic function may hold one, even in a
+        // function type alone, as an empty list of functions does).
         const functions = try self.planFunctions(request.plan);
-        const imaged = functions != .lss and !try self.valueHoldsFunction(request) and self.partTypeIsClosed(request.ty);
-        if (imaged) return self.fillPartImage(node, request.plan, layout_idx, request.ty, part);
+        const imaged = functions != .lss and !try self.valueHoldsFunction(request) and self.partTypeIsVariableFree(request.ty);
+        if (imaged) {
+            const unboxed = self.recursionPayload(request.plan, layout_idx, part);
+            return self.fillPartImage(node, request.plan, unboxed.layout_idx, request.ty, unboxed.value);
+        }
         const requests_start = self.store_requests.items.len;
         const children = &self.store_requests;
         const finish: StoreFinish = switch (self.constPlan(request.plan).*) {
@@ -603,6 +607,24 @@ pub const Writer = struct {
                 return .{ .layout_idx = boxed.getIdx(), .value = .{ .ptr = payload } };
             },
         }
+    }
+
+    /// The value a part of plan `plan` at `layout_idx` is: where a recursive
+    /// type closes its recursion, its layout holds the part behind a box the
+    /// plan does not name, and the part is that box's payload. An image is
+    /// of the part itself, at the layout its type alone decides (design.md
+    /// "Stored Images").
+    fn recursionPayload(self: *Writer, plan: LirProgram.ConstPlanId, layout_idx: layout.Idx, value: Value) struct { layout_idx: layout.Idx, value: Value } {
+        const boxed = self.program.layouts.getLayout(layout_idx);
+        if (boxed.tag != .box) return .{ .layout_idx = layout_idx, .value = value };
+        var structural = plan;
+        while (true) switch (self.constPlan(structural).*) {
+            .named => |named| structural = named.backing,
+            .box => return .{ .layout_idx = layout_idx, .value = value },
+            .pending, .layout_only, .zst, .scalar, .str, .list, .tuple, .record, .tag_union, .fn_value, .erased_fn, .boxy_fn => break,
+        };
+        const payload = self.readBoxDataPointer(value) orelse writerInvariant("a recursive type's box held a null payload pointer");
+        return .{ .layout_idx = boxed.getIdx(), .value = .{ .ptr = payload } };
     }
 
     /// Store `value` of `plan` at `layout_idx`, of the program's stored type
@@ -675,12 +697,12 @@ pub const Writer = struct {
     }
 
     /// Whether a part of type `ty` can be stored at its type: every stored
-    /// type is closed, and a `.boxy` capture's part is when its type holds
-    /// no variable.
-    fn partTypeIsClosed(self: *const Writer, ty: PartType) bool {
+    /// type holds no variable, and a `.boxy` capture's part does when its
+    /// type holds none.
+    fn partTypeIsVariableFree(self: *const Writer, ty: PartType) bool {
         return switch (ty) {
             .stored => true,
-            .boxy => |boxy| self.boxyFunctions().retained.typeIsClosed(self.boxyFunctions().result, boxy),
+            .boxy => |boxy| self.boxyFunctions().retained.typeIsVariableFree(self.boxyFunctions().result, boxy),
         };
     }
 
@@ -811,25 +833,25 @@ pub const Writer = struct {
         const nodes = self.store_nodes.items[frame.nodes_start..][0..frame.requests_len];
         const capture_types = self.store_capture_types.items[frame.capture_types_start..][0..frame.slots.len];
         switch (frame.finish) {
-            .list => |list| self.store.fill(list.node, .{ .list = .{ .items = .{ .nodes = nodes }, .capacity = list.capacity } }),
-            .box => |node| self.store.fill(node, .{ .box = nodes[0] }),
-            .tuple => |node| self.store.fill(node, .{ .tuple = nodes }),
-            .record => |node| self.store.fill(node, .{ .record = nodes }),
-            .nominal => |nominal| self.store.fill(nominal.node, .{ .nominal = .{
+            .list => |list| try self.store.fill(list.node, .{ .list = .{ .items = nodes, .capacity = list.capacity } }),
+            .box => |node| try self.store.fill(node, .{ .box = nodes[0] }),
+            .tuple => |node| try self.store.fill(node, .{ .tuple = nodes }),
+            .record => |node| try self.store.fill(node, .{ .record = nodes }),
+            .nominal => |nominal| try self.store.fill(nominal.node, .{ .nominal = .{
                 .named_type = self.constPlan(nominal.plan).named.named_type,
                 .backing = nodes[0],
             } }),
             .tag => |tag| {
                 const tag_name = try self.store.allocator.dupe(u8, tag.name);
                 defer self.store.allocator.free(tag_name);
-                self.store.fill(tag.node, .{ .tag = .{
+                try self.store.fill(tag.node, .{ .tag = .{
                     .tag_name = tag_name,
                     .payloads = nodes,
                 } });
             },
             .boxy_fn => |function| {
                 defer self.allocator.free(function.recipe);
-                self.store.fill(function.node, .{ .boxy_fn = .{ .recipe = try self.storeBytes(function.recipe), .captures = nodes } });
+                try self.store.fill(function.node, .{ .boxy_fn = .{ .recipe = try self.storeBytes(function.recipe), .captures = nodes } });
             },
             .fn_value => |fn_value| {
                 const captures = try self.store.allocator.alloc(const_store.ConstCapture, frame.slots.len);
@@ -849,7 +871,7 @@ pub const Writer = struct {
                     .evidence_frame_head = template.evidence_frame_head.get(),
                 });
                 if (fn_value.node) |node| {
-                    self.store.fill(node, .{ .fn_value = fn_id });
+                    try self.store.fill(node, .{ .fn_value = fn_id });
                     return null;
                 }
                 return fn_id;

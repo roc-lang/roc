@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const base = @import("base");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const backend = @import("backend");
 const eval = @import("eval");
 const lir = @import("lir");
@@ -85,7 +85,7 @@ test "linked Boxy CTFE roots omit unrelated workers while both producer modes ex
         1,
         roc_target.RocTarget.detectNative(),
         &builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         CoreCtx.os(allocator, allocator, io),
         .boxy,
@@ -130,10 +130,7 @@ test "linked Boxy CTFE roots omit unrelated workers while both producer modes ex
     });
     defer producer.lir_result.deinit();
     defer static_data_exports.deinitStaticData(allocator, producer.static_data);
-    for (producer.lir_result.exported_procs.items) |proc| {
-        const identity = producer.lir_result.store.getProcSpec(proc).identity;
-        _ = try interfaces.putProc(&producer.lir_result.store, proc, producer.lir_result.boxy_table_needs.get(identity) orelse &.{}, producer.lir_result.boxy_exports.get(identity).?);
-    }
+    try interfaces.putUnit(&producer.lir_result);
 
     // Identify the worker from the checked declaration, independently of the
     // lowering's export inventory. Its generic argument also requires a table
@@ -148,7 +145,8 @@ test "linked Boxy CTFE roots omit unrelated workers while both producer modes ex
         if (std.mem.eql(u8, library.canonical_names.exportNameText(name), "used")) break template.template_id;
     } else return error.TestUnexpectedResult;
     const used_identity = lir.CheckedPipeline.boxyTemplateWorkerIdentity(names.of(&library_view), library_view.templateName(used_template));
-    const roots = library.root_requests.compile_time_requests.items();
+    const roots = try library.root_requests.compileTimeRequests().toOwnedSlice(std.testing.allocator);
+    defer std.testing.allocator.free(roots);
     try std.testing.expect(roots.len != 0);
 
     const Case = struct {
@@ -245,7 +243,10 @@ test "linked Boxy CTFE roots omit unrelated workers while both producer modes ex
 fn excerptDifference(expected: CodeExcerpt.Excerpt, expected_names: *const CodeExcerpt.ContentNames, actual: CodeExcerpt.Excerpt) ?[]const u8 {
     if (!std.mem.eql(u8, expected.code, actual.code)) return "code";
     if (expected.entry != actual.entry) return "entry";
-    if (!std.meta.eql(expected.frame, actual.frame)) return "frame";
+    if ((expected.frame == null) != (actual.frame == null)) return "frame";
+    if (expected.frame) |expected_frame| {
+        if (!expected_frame.eql(actual.frame.?)) return "frame";
+    }
     if (expected.refs.len != actual.refs.len) return "reference count";
     for (expected.refs, actual.refs) |left, right| {
         if (left.site != right.site or left.form != right.form or left.delta != right.delta) return "reference";
@@ -335,7 +336,7 @@ test "every procedure compile-time evaluation shares with a dev build is the bui
         1,
         roc_target.RocTarget.detectNative(),
         &builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         CoreCtx.os(allocator, allocator, io),
         .lss,

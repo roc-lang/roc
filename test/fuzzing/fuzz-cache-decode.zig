@@ -1,9 +1,13 @@
-//! Fuzzing for Roc binary and text persistence decoders.
+//! Fuzzing for Roc binary and text persistence decoders that must reject
+//! arbitrary bytes.
 //!
-//! Corrupt cache entries, sidecars, manifests, bundles, and persisted images
-//! are user-facing failures, never compiler invariants: every decoder must
-//! return an error or null cleanly on arbitrary bytes without crashing,
-//! asserting, panicking, or leaking memory.
+//! Corrupt sidecars, manifests, bundles, persisted images and cache files of
+//! the wrong length are user-facing failures, never compiler invariants:
+//! every decoder here must return an error or null cleanly on arbitrary bytes
+//! without crashing, asserting, panicking, or leaking memory. The decoders of
+//! cache entries past their length framing are not here: release builds read
+//! those as written and Debug builds treat what they reject as a compiler
+//! invariant (design.md "Cache storage").
 //!
 //! Input format:
 //! - Byte 0 selects which decoder to invoke (`byte % @typeInfo(Decoder).@"enum".fields.len`).
@@ -21,42 +25,24 @@ const build_options = @import("build_options");
 const base = @import("base");
 const base58 = @import("base58");
 const backend = @import("backend");
-const can = @import("can");
-const check = @import("check");
 const cli_install = @import("cli_install");
-const collections = @import("collections");
 const compile = @import("compile");
 const lir = @import("lir");
-const test_outcome_file = @import("test_outcome_file");
 const unbundle = @import("unbundle");
 const FuzzHarness = @import("FuzzHarness.zig");
 
-const checked_cache_entry = compile.checked_cache_entry;
-const canonicalized_cache_entry = compile.canonicalized_cache_entry;
-const boxy_object_cache = compile.boxy_object_cache;
-const source_inventory = compile.source_inventory;
 const package_resolution = compile.package_resolution;
-const cache_module = compile.cache_module;
 
 /// Every persistence decoder covered by this target.
 pub const Decoder = enum(u8) {
-    checked_module_envelope = 0,
-    platform_pairing_envelope = 1,
-    canonicalized_parse_stage = 2,
-    cache_module = 3,
-    boxy_object_decode = 4,
-    boxy_object_view = 5,
-    source_inventory = 6,
-    package_sidecar = 7,
-    install_manifest = 8,
-    test_outcomes = 9,
-    base58_and_bundle_path = 10,
-    unbundle_stream = 11,
-    lir_image = 12,
-    unit_image = 13,
-    unit_pieces = 14,
-    dev_run_image = 15,
-    artifact_framing = 16,
+    package_sidecar = 0,
+    install_manifest = 1,
+    base58_and_bundle_path = 2,
+    unbundle_stream = 3,
+    lir_image = 4,
+    dev_run_image = 5,
+    artifact_framing = 6,
+    tar_stream = 7,
 
     pub fn fromByte(byte: u8) Decoder {
         const count = @typeInfo(Decoder).@"enum".field_names.len;
@@ -104,23 +90,14 @@ pub fn zig_fuzz_test_inner(buf: [*]u8, len: isize, debug: bool) void {
     }
 
     switch (decoder) {
-        .checked_module_envelope => fuzzCheckedModuleEnvelope(gpa, payload),
-        .platform_pairing_envelope => fuzzPlatformPairingEnvelope(gpa, payload),
-        .canonicalized_parse_stage => fuzzCanonicalizedParseStage(gpa, payload),
-        .cache_module => fuzzCacheModule(gpa, payload),
-        .boxy_object_decode => fuzzBoxyObjectDecode(gpa, payload),
-        .boxy_object_view => fuzzBoxyObjectView(gpa, payload),
-        .source_inventory => fuzzSourceInventory(gpa, payload),
         .package_sidecar => fuzzPackageSidecar(gpa, payload),
         .install_manifest => fuzzInstallManifest(payload),
-        .test_outcomes => fuzzTestOutcomes(gpa, payload),
         .base58_and_bundle_path => fuzzBase58AndBundlePath(payload),
         .unbundle_stream => fuzzUnbundleStream(gpa, payload),
         .lir_image => fuzzLirImage(gpa, payload),
-        .unit_image => fuzzUnitImage(gpa, payload),
-        .unit_pieces => fuzzUnitPieces(gpa, payload),
         .dev_run_image => fuzzDevRunImage(gpa, payload),
         .artifact_framing => fuzzArtifactFraming(payload),
+        .tar_stream => fuzzTarStream(gpa, payload),
     }
 }
 
@@ -130,109 +107,15 @@ fn copyAligned16(gpa: std.mem.Allocator, payload: []const u8) std.mem.Allocator.
     return aligned;
 }
 
-const storage_key_offset = checked_cache_entry.checked_module_cache_magic.len + 32;
-
-fn fuzzCheckedModuleEnvelope(gpa: std.mem.Allocator, payload: []const u8) void {
-    const aligned = copyAligned16(gpa, payload) catch return;
-    defer gpa.free(aligned);
-
-    const zero_key: check.CheckedArtifact.CheckedModuleArtifactKey = .{ .bytes = @splat(0) };
-    _ = checked_cache_entry.decodeCheckedCacheEnvelope(.checked_module, zero_key, aligned);
-
-    if (aligned.len >= storage_key_offset + 32) {
-        const embedded_key: check.CheckedArtifact.CheckedModuleArtifactKey = .{
-            .bytes = aligned[storage_key_offset..][0..32].*,
-        };
-        if (checked_cache_entry.decodeCheckedModuleCacheEntry(embedded_key, aligned)) |bodies| {
-            const env_serialized: *const can.ModuleEnv.Serialized = @ptrCast(@alignCast(bodies.env_body.ptr));
-            env_serialized.validate(bodies.env_body.len) catch {};
-            const artifact_serialized: *const check.CheckedArtifact.CheckedModuleArtifact.Serialized = @ptrCast(@alignCast(bodies.artifact_body.ptr));
-            artifact_serialized.validate(bodies.artifact_body.len) catch {};
-        }
-    }
-}
-
-fn fuzzPlatformPairingEnvelope(gpa: std.mem.Allocator, payload: []const u8) void {
-    const aligned = copyAligned16(gpa, payload) catch return;
-    defer gpa.free(aligned);
-
-    const zero_key: check.CheckedArtifact.CheckedModuleArtifactKey = .{ .bytes = @splat(0) };
-    _ = checked_cache_entry.decodeCheckedCacheEnvelope(.platform_pairing, zero_key, aligned);
-
-    if (aligned.len >= storage_key_offset + 32) {
-        const embedded_key: check.CheckedArtifact.CheckedModuleArtifactKey = .{
-            .bytes = aligned[storage_key_offset..][0..32].*,
-        };
-        if (checked_cache_entry.decodeCheckedCacheEnvelope(.platform_pairing, embedded_key, aligned)) |bodies| {
-            if (bodies.artifact_body.len >= @sizeOf(check.CheckedArtifact.PlatformPairing.Serialized)) {
-                const pairing_serialized: *const check.CheckedArtifact.PlatformPairing.Serialized = @ptrCast(@alignCast(bodies.artifact_body.ptr));
-                pairing_serialized.validate(bodies.artifact_body.len) catch {};
-            }
-        }
-    }
-}
-
-fn fuzzCanonicalizedParseStage(gpa: std.mem.Allocator, payload: []const u8) void {
-    const aligned = copyAligned16(gpa, payload) catch return;
-    defer gpa.free(aligned);
-
-    const view = canonicalized_cache_entry.View.init(aligned) catch return;
-    for (0..view.diagnostics.len) |i| {
-        _ = view.diagnostic(i) catch break;
-    }
-    for (0..view.local_imports.len) |i| {
-        _ = view.localImport(i) catch break;
-    }
-    for (0..view.external_imports.len) |i| {
-        _ = view.externalImport(i) catch break;
-    }
-}
-
-fn fuzzCacheModule(gpa: std.mem.Allocator, payload: []const u8) void {
-    const aligned = copyAligned16(gpa, payload) catch return;
-    defer gpa.free(aligned);
-
-    const cached = cache_module.CacheModule.fromMappedMemory(aligned) catch return;
-    const env = cached.restore(gpa, "fuzz", "") catch return;
-    defer {
-        env.deinit();
-        gpa.destroy(env);
-    }
-}
-
-fn fuzzBoxyObjectDecode(gpa: std.mem.Allocator, payload: []const u8) void {
-    const entry = boxy_object_cache.decode(gpa, payload) catch return;
-    defer boxy_object_cache.deinitEntry(gpa, entry);
-}
-
-fn fuzzBoxyObjectView(gpa: std.mem.Allocator, payload: []const u8) void {
-    const entry = boxy_object_cache.decodeView(gpa, payload) catch return;
-    defer boxy_object_cache.deinitEntryView(gpa, entry);
-}
-
-fn fuzzSourceInventory(gpa: std.mem.Allocator, payload: []const u8) void {
-    const aligned = copyAligned16(gpa, payload) catch return;
-    defer gpa.free(aligned);
-
-    var arena = collections.SingleThreadArena.init(gpa);
-    defer arena.deinit();
-    _ = source_inventory.decode(arena.allocator(), aligned) catch return;
-}
-
 fn fuzzPackageSidecar(gpa: std.mem.Allocator, payload: []const u8) void {
     const sidecar = (package_resolution.Sidecar.decode(gpa, payload) catch return) orelse return;
-    defer gpa.free(sidecar.deps);
+    defer sidecar.freeArrays(gpa);
 }
 
 fn fuzzInstallManifest(payload: []const u8) void {
     _ = cli_install.parseManifest(payload);
     _ = cli_install.classifySourceRef(payload);
     _ = cli_install.isValidShorthand(payload);
-}
-
-fn fuzzTestOutcomes(gpa: std.mem.Allocator, payload: []const u8) void {
-    const outcomes = test_outcome_file.parse(gpa, payload) catch return;
-    defer test_outcome_file.free(gpa, outcomes);
 }
 
 fn fuzzBase58AndBundlePath(payload: []const u8) void {
@@ -272,22 +155,6 @@ fn fuzzLirImage(gpa: std.mem.Allocator, payload: []const u8) void {
     defer view.deinit();
 }
 
-fn fuzzUnitImage(gpa: std.mem.Allocator, payload: []const u8) void {
-    const aligned = gpa.alignedAlloc(u8, backend.dev.UnitImage.alignment, payload.len) catch return;
-    defer gpa.free(aligned);
-    @memcpy(aligned, payload);
-
-    const view = backend.dev.UnitImage.View.init(aligned) catch return;
-    _ = view.block();
-    _ = view.symbols();
-    _ = view.exports();
-}
-
-fn fuzzUnitPieces(gpa: std.mem.Allocator, payload: []const u8) void {
-    var pieces = backend.dev.UnitPieces.decode(gpa, payload) catch return;
-    defer pieces.deinit();
-}
-
 fn fuzzDevRunImage(gpa: std.mem.Allocator, payload: []const u8) void {
     const aligned = copyAligned16(gpa, payload) catch return;
     defer gpa.free(aligned);
@@ -301,5 +168,44 @@ fn fuzzArtifactFraming(payload: []const u8) void {
     if (compile.artifacts.fileLengthsMatch(payload)) {
         const body = compile.artifacts.payload(payload);
         std.mem.doNotOptimizeAway(body.len);
+    }
+}
+
+fn fuzzTarStream(gpa: std.mem.Allocator, payload: []const u8) void {
+    const max_expanded_bytes: u64 = 256 * 1024;
+    var reader = std.Io.Reader.fixed(payload);
+    var file_name_buffer: [4096]u8 = undefined;
+    var link_name_buffer: [4096]u8 = undefined;
+    var tar_reader = unbundle.tar.Reader.init(&reader, &file_name_buffer, &link_name_buffer);
+
+    var buf_writer = unbundle.BufferExtractWriter.init(gpa);
+    defer buf_writer.deinit();
+    const extract_writer = buf_writer.extractWriter();
+
+    var total_bytes: u64 = 0;
+    while (true) {
+        const maybe_entry = tar_reader.next() catch return;
+        const entry = maybe_entry orelse break;
+        if (unbundle.pathHasUnbundleErr(entry.name) != null) return;
+        switch (entry.kind) {
+            .directory => extract_writer.makeDir(entry.name) catch return,
+            .file => {
+                if (entry.size > max_expanded_bytes or total_bytes > max_expanded_bytes - entry.size) return;
+                total_bytes += entry.size;
+                const file_writer = extract_writer.createFile(entry.name) catch return;
+                tar_reader.streamContent(entry, file_writer) catch {
+                    extract_writer.finishFile() catch {};
+                    return;
+                };
+                file_writer.flush() catch {
+                    extract_writer.finishFile() catch {};
+                    return;
+                };
+                extract_writer.finishFile() catch return;
+            },
+            .sym_link => {
+                _ = unbundle.linkTargetUnbundleErr(entry.link_name);
+            },
+        }
     }
 }

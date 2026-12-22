@@ -178,11 +178,8 @@ export fn compileAndRun(source_ptr: [*]const u8, source_len: usize) u8 {
     return result;
 }
 
-fn compileAndRunInner(source: []const u8) (runner.RunEchoError || error{CorruptEmbeddedBuiltins})!u8 {
-    compiled_builtins.decompress() catch |err| {
-        jsWrite(null, "echo: failed to decompress the embedded builtins\n");
-        return err;
-    };
+fn compileAndRunInner(source: []const u8) runner.RunEchoError!u8 {
+    compiled_builtins.decompress();
 
     fba.reset();
     allocator = fba.allocator();

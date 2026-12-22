@@ -48,9 +48,9 @@ UNUSED VARIABLE - dollar_prefix_record_fields.md:3:8:3:10
 			(annotated symbol-unqualified "$a")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
-			(annotated symbol-unqualified "_$a")
-			(reflow " to suppress this warning.")
+			(reflow "If this field's value is intentionally unused, write the field as ")
+			(annotated code "$a: _a")
+			(reflow ".")
 			(line-break)
 			(source-region (file "dollar_prefix_record_fields.md") (start 3 8) (end 3 10) (annotation error) (line-text "f = |{ $a }| \"y\"")))))
 ~~~

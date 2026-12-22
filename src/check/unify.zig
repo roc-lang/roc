@@ -696,7 +696,12 @@ const Unifier = struct {
                         return Content{ .structure = FlatType{ .fn_pure = .{ .args = func.args, .ret = func.ret } } };
                     },
                     .fn_effectful => |func| {
-                        return Content{ .structure = FlatType{ .fn_effectful = try self.funcForMerge(vars, func) } };
+                        // An effectful function's effect is decided: no
+                        // dependency can change it, so the merged type
+                        // carries none. Kept, they would make the functions
+                        // they name reachable from this type, holding them
+                        // back from generalizing wherever it is shared.
+                        return Content{ .structure = FlatType{ .fn_effectful = .{ .args = func.args, .ret = func.ret } } };
                     },
                     .fn_unbound => |func| {
                         return Content{ .structure = FlatType{ .fn_unbound = try self.funcForMerge(vars, func) } };
@@ -732,7 +737,8 @@ const Unifier = struct {
     /// rank. Ranks never increase going deeper (design.md "Def Checking
     /// Order"); a younger child left under this older node would be reached by
     /// no variable its own generalization visits, and would be quantified
-    /// while the older node still refers to it.
+    /// while the older node still refers to it. A node at generalized rank
+    /// lowers nothing (`lowerRankTo`).
     fn freshParent(self: *Self, vars: *const ResolvedVarDescs, content: Content) std.mem.Allocator.Error!Var {
         return self.freshParentAtRank(Rank.min(vars.a.desc.rank, vars.b.desc.rank), content);
     }
@@ -770,7 +776,14 @@ const Unifier = struct {
         return var_;
     }
 
+    /// Lower `var_` to the rank of a node that now holds it. A node at
+    /// generalized rank is part of a scheme, which already quantifies every
+    /// variable it means to: a child at an ordinary rank is one the scheme
+    /// shares with every use of it (a weak binding's numeral, for example),
+    /// and making that child generalized would quantify a variable no
+    /// generalization chose. So a generalized node lowers nothing.
     fn lowerRankTo(self: *Self, var_: Var, rank: Rank) std.mem.Allocator.Error!void {
+        if (rank == .generalized) return;
         const resolved = self.types_store.resolveVar(var_);
         if (@backingInt(resolved.desc.rank) > @backingInt(rank)) {
             try self.types_store.unifierSetDescRank(resolved.desc_idx, rank);
@@ -1093,6 +1106,14 @@ const Unifier = struct {
             // the relation that first fixes it to a non-row owns the error.
             if (a.word.requiresTagRow()) try self.checkTagRowKind(b);
             if (b.word.requiresTagRow()) try self.checkTagRowKind(a);
+            if (a.word.requiresRecordRow()) try self.checkRecordRowKind(a, b);
+            if (b.word.requiresRecordRow()) try self.checkRecordRowKind(b, a);
+            // An uncommitted record tail is a record row too, and a literal's
+            // type is never one.
+            if (a.word.kind == .flex and b.word.kind == .flex) {
+                if (a.word.flags().uncommitted_record_tail and self.isLiteralType(b)) return error.TypeMismatch;
+                if (b.word.flags().uncommitted_record_tail and self.isLiteralType(a)) return error.TypeMismatch;
+            }
 
             // A deferred requirement callable is linked to its copy before
             // anything relates it.
@@ -1574,7 +1595,7 @@ const Unifier = struct {
         while (remaining > 0) : (remaining -= 1) {
             switch (current.word.kind) {
                 .flex, .rigid, .tag_union => {
-                    if (current.word.flags().uncommitted_record_tail) return error.TypeMismatch;
+                    if (current.word.flags().uncommitted_record_tail or current.word.requiresRecordRow()) return error.TypeMismatch;
                     // A transparent alias keeps its own spelling. The
                     // obligation must reach its backing's independent uses.
                     if (other.word.kind == .alias) try self.types_store.unifierRequireTagRow(current.var_);
@@ -1586,6 +1607,65 @@ const Unifier = struct {
             }
         }
         return error.TypeMismatch;
+    }
+
+    /// A class that must stay a record row (`requires_record_row`: a record
+    /// pattern's `..rest` binder, or a type variable an annotation writes
+    /// after a record's `..`) relates only to a record row: a flex that is
+    /// not a tag row or a literal's type, a rigid that is itself a record
+    /// row, a record, the empty record, or an alias of one (design.md "Record
+    /// Row Variables"). A rigid relates to no structure,
+    /// so within its definition it stays a record row by itself: only its
+    /// copies, which are flexes, are checked against what they meet, and the
+    /// rigid only refuses to join a class that must be a tag row when it is
+    /// not also one (an annotation that ends both rows with it, which
+    /// checking rejects in `validateSettledValueRows`).
+    fn checkRecordRowKind(self: *Self, required: ResolvedVarWord, other: ResolvedVarWord) Error!void {
+        if (other.word.requiresRecordRow()) return;
+        var current = other;
+        var remaining = self.types_store.len();
+        if (required.word.kind == .rigid) {
+            if (required.word.requiresTagRow()) return;
+            while (remaining > 0) : (remaining -= 1) {
+                if (current.word.requiresTagRow()) return error.TypeMismatch;
+                if (current.word.kind != .alias) return;
+                current = self.types_store.resolveVarWord(self.types_store.aliasBackingVarAt(current.desc_idx));
+            }
+            return error.TypeMismatch;
+        }
+        while (remaining > 0) : (remaining -= 1) {
+            switch (current.word.kind) {
+                .flex, .rigid => {
+                    if (current.word.requiresRecordRow()) return;
+                    if (current.word.requiresTagRow()) return error.TypeMismatch;
+                    // A rigid stands for any type its caller chooses unless
+                    // its annotation writes it after a record's `..`.
+                    if (current.word.kind == .rigid) return error.TypeMismatch;
+                    // A literal's type is a number or a string, never a
+                    // record.
+                    if (current.word.kind == .flex and self.isLiteralType(current)) return error.TypeMismatch;
+                    // A transparent alias keeps its own spelling. The
+                    // obligation must reach its backing's independent uses.
+                    if (other.word.kind == .alias) try self.types_store.unifierRequireRecordRow(current.var_);
+                    return;
+                },
+                .alias => current = self.types_store.resolveVarWord(self.types_store.aliasBackingVarAt(current.desc_idx)),
+                .record, .empty_record, .err => return,
+                .field_presence, .tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_tag_union => return error.TypeMismatch,
+            }
+        }
+        return error.TypeMismatch;
+    }
+
+    /// Whether a flex class is the still-undetermined type of a literal: it
+    /// carries a literal marker or a literal conversion requirement.
+    fn isLiteralType(self: *Self, flex: ResolvedVarWord) bool {
+        if (flex.word.literal() != .none) return true;
+        const constraints = self.types_store.flexAt(flex.desc_idx).constraints;
+        for (self.types_store.sliceStaticDispatchConstraints(constraints)) |constraint| {
+            if (constraint.origin.literalKind() != null) return true;
+        }
+        return false;
     }
 
     /// The bounded extension a row reaches along its extension chain, so that
@@ -1806,10 +1886,12 @@ const Unifier = struct {
                     }
                 };
 
+                const a_kept = try self.releaseHeldIntoBoundedRow(vars, vars.a.desc.flags.bounded_row_ext, vars.b.desc.flags.bounded_row_ext, a_flex.constraints);
+                const b_kept = try self.releaseHeldIntoBoundedRow(vars, vars.b.desc.flags.bounded_row_ext, vars.a.desc.flags.bounded_row_ext, b_flex.constraints);
                 const merged_constraints = try self.unifyStaticDispatchConstraints(
                     .{ .expected = vars.a.var_, .actual = vars.b.var_ },
-                    a_flex.constraints,
-                    b_flex.constraints,
+                    a_kept,
+                    b_kept,
                 );
                 try self.merge(vars, Content{ .flex = .{
                     .name = mb_ident,
@@ -1846,6 +1928,42 @@ const Unifier = struct {
                 try self.merge(vars, .err);
             },
         }
+    }
+
+    /// A bounded row holds no requirement about the value it ends: the bound
+    /// means no call supplies that value's type, so such a requirement is
+    /// decided against the plain record or tag union (design.md "Methods On
+    /// Open Rows"). When a row holding requirements joins a bounded row, the
+    /// requirements it holds about its value are queued on the merged row,
+    /// where the checker hands each to the value it is about, and only the
+    /// rest stay on the merged class. Returns the constraints that stay.
+    fn releaseHeldIntoBoundedRow(
+        self: *Self,
+        vars: *const ResolvedVarDescs,
+        own_bounded: bool,
+        other_bounded: bool,
+        constraints: StaticDispatchConstraint.SafeList.Range,
+    ) Error!StaticDispatchConstraint.SafeList.Range {
+        if (own_bounded or !other_bounded) return constraints;
+        const all = self.types_store.sliceStaticDispatchConstraints(constraints);
+        const holds_any = for (all) |constraint| {
+            if (constraint.receiver == .open_row_value) break true;
+        } else false;
+        if (!holds_any) return constraints;
+
+        var held: std.ArrayListUnmanaged(StaticDispatchConstraint) = .empty;
+        defer held.deinit(self.scratch.gpa);
+        var kept: std.ArrayListUnmanaged(StaticDispatchConstraint) = .empty;
+        defer kept.deinit(self.scratch.gpa);
+        for (self.types_store.sliceStaticDispatchConstraints(constraints)) |constraint| {
+            switch (constraint.receiver) {
+                .open_row_value => try held.append(self.scratch.gpa, constraint),
+                .holder => try kept.append(self.scratch.gpa, constraint),
+            }
+        }
+        const held_range = try self.types_store.unifierAppendStaticDispatchConstraintsAfter(.empty(), held.items);
+        try self.recordDeferredConstraint(vars, held_range);
+        return try self.types_store.unifierAppendStaticDispatchConstraintsAfter(.empty(), kept.items);
     }
 
     // Unify rigid //
@@ -3925,7 +4043,7 @@ const Unifier = struct {
     fn memberBinding(self: *Self, binder: Var, payload: Var) bool {
         const a = self.types_store.resolveVarWord(binder);
         const b = self.types_store.resolveVarWord(payload);
-        return a.desc_idx == b.desc_idx or (self.isPlainFlex(a) and !a.word.requiresTagRow() and
+        return a.desc_idx == b.desc_idx or (self.isPlainFlex(a) and !a.word.requiresRowKind() and
             !a.word.flags().frozen and !b.word.flags().frozen and self.storedContentMerge(a, b) != null);
     }
 
@@ -4062,7 +4180,7 @@ const Unifier = struct {
     /// adding the member to a row relates the variable to nothing.
     fn isFreshPayload(self: *const Self, payload: Var) bool {
         const word = self.types_store.resolveVarWord(payload);
-        return self.isPlainFlex(word) and !word.word.flags().frozen and !word.word.requiresTagRow();
+        return self.isPlainFlex(word) and !word.word.flags().frozen and !word.word.requiresRowKind();
     }
 
     /// One stored run holding the members of two runs that share no name. Tag
@@ -5538,10 +5656,10 @@ fn mergeStaticDispatchConstraintMetadata(
         const retained_info = store.constraintNumeralInfo(retained).?;
         const merged_info = types_mod.NumeralInfo.merged(other_info, retained_info);
         if (!std.meta.eql(merged_info, retained_info)) {
-            merged.numeral = if (std.meta.eql(merged_info, other_info))
-                other.numeral
+            merged.extra = .ofNumeral(if (std.meta.eql(merged_info, other_info))
+                other.numeralIdx()
             else
-                try store.appendNumeralInfo(merged_info);
+                try store.appendNumeralInfo(merged_info));
         }
     }
 
@@ -5551,8 +5669,8 @@ fn mergeStaticDispatchConstraintMetadata(
     if (merged.provenance.intro_expr == .none) {
         merged.provenance.intro_expr = other.provenance.intro_expr;
     }
-    if (merged.interpolation == .none) {
-        merged.interpolation = other.interpolation;
+    if (merged.origin.literalKind() == .interpolation and merged.interpolationIdx() == .none) {
+        merged.extra = .ofInterpolation(other.interpolationIdx());
     }
     return merged;
 }
@@ -5927,7 +6045,7 @@ fn literalConversionAbsorbs(store: *const types_mod.Store, retained: StaticDispa
         if (!std.meta.eql(merged, retained_info)) return false;
     }
     if (retained.provenance.intro_expr == .none and joining.provenance.intro_expr != .none) return false;
-    return retained.interpolation != .none or joining.interpolation == .none;
+    return retained.interpolationIdx() != .none or joining.interpolationIdx() == .none;
 }
 
 /// An entry that reappears further along its row's extension chain.
