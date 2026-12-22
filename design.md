@@ -10647,6 +10647,12 @@ The guard's dispatch participates in its enclosing procedure's call-edge
 evidence and specialization relations. Both lowering strategies consume the
 guard through ordinary equality lowering; neither reconstructs the pattern's
 equality target.
+A custom target is judged at the type's outermost nominal layer, past only
+transparent aliases: a nominal whose backing is a builtin number or `Str`
+still compares through its own conversion and equality. A generalized pattern
+whose type nothing in the specialization relates takes the checked literal
+default (`numeric_default_phase`) where Monotype lowers the pattern, the same
+rule that literal expressions follow.
 Multiple literal guards and a source guard compose in source evaluation order
 with short-circuiting. Monotype consumes each as a condition and produces an
 explicit internal predicate; it does not equate the representation of a source
