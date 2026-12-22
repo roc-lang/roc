@@ -14734,8 +14734,11 @@ inline fn registerInstantiatedVar(
         }
     }
 
-    // Add to pool
-    try env.var_pool.addVarToRank(fresh_var, fresh_resolved.word.rank);
+    // A substituted argument can be a frozen class, which no generalization
+    // boundary reaches; every other copy joins its rank's pool.
+    if (!fresh_resolved.word.flags().frozen) {
+        try env.var_pool.addVarToRank(fresh_var, fresh_resolved.word.rank);
+    }
 
     self.var_regions.setOrigin(ctx.copy_origins, fresh_var, old);
 }
@@ -24613,9 +24616,9 @@ fn debugAssertNothingToDeduplicate(self: *Self, scheme_var: Var) Allocator.Error
 
 /// Record the classes that the annotation generation which just ran in
 /// `env`'s innermost scope made for itself: every class of that scope's
-/// rank in its pool from `pool_start` on, except the instances and ground
-/// subtrees the generation recorded for later references to read. Generating
-/// the annotation again would make the former afresh and read the latter.
+/// rank in its pool from `pool_start` on. Generating the annotation again
+/// would make those afresh. The ground types it shares with later references
+/// are frozen at `outermost`, and generating it again would read them.
 fn retainGenerationVars(self: *Self, env: *Env, pool_start: usize) Allocator.Error!VarRange {
     const scope_rank = env.rank();
     const start: u32 = @intCast(self.retained_annotation_vars.items.len);
