@@ -909,9 +909,9 @@ const Analysis = struct {
 
     /// Records a call or low-level result, or an aggregate over a single
     /// refcounted operand, solved borrowed from a container as one value: a
-    /// later use of it reads every stored unit of the container. A result
-    /// borrowed from a view or from a field read's binding is a member of that
-    /// read's borrow forest instead.
+    /// later use of it reads every stored unit of the container, or of the view
+    /// once the view holds its slots. A result borrowed from a view or from a
+    /// field read's binding is also a member of that read's borrow forest.
     fn noteLentResult(self: *Analysis, target: LIR.LocalId) Error!void {
         if (!self.rc_local[@backingInt(target)] or !self.solution.isBorrowed(target)) return;
         const lender = self.solution.borrowSourceOf(target) orelse return;
@@ -919,6 +919,10 @@ const Analysis = struct {
         if (self.unionRootOf(root)) |root_index| {
             const entry = try self.unionEntryOf(root_index);
             try entry.lent_results.append(self.gpa, target);
+        }
+        if (self.isView(root)) {
+            try self.viewCandidateOf(root).lent_results.append(self.gpa, target);
+            return;
         }
         const candidate = (try self.entryOf(root)) orelse return;
         try candidate.lent_results.append(self.gpa, target);
@@ -1004,7 +1008,11 @@ const Analysis = struct {
         // If the view itself takes the union, the ordinary complete-projection
         // move applies instead. It cannot also dismantle via a borrowed payload.
         try self.touchUnion(op.source);
-        const candidate = (try self.entryOf(self.resolveRoot(op.source))) orelse return false;
+        // The view's root can itself be borrowed from an enclosing container,
+        // whose stored unit this read observes through it.
+        const root = self.resolveRoot(op.source);
+        try self.noteMention(stmt, root);
+        const candidate = (try self.entryOf(root)) orelse return false;
         try self.recordSlotRead(candidate, .{
             .stmt = stmt,
             .target = target,
@@ -1110,27 +1118,18 @@ const Analysis = struct {
         }
         const target_index = @backingInt(target);
         const through: OptionalU32 = if (through_view) .some(self.view_head.get(@backingInt(source))) else .none;
+        const root = self.resolveRoot(source);
         // A refcounted field read through a borrowed source observes the
         // source's stored unit at the read itself when the target retains.
         // A read through a view is a read of the view's root in its own
-        // right instead.
+        // right instead. That root can itself be borrowed from an enclosing
+        // container (a complete projection, or a tag union's payload), whose
+        // stored unit the read then observes through it.
         if (self.rc_local[target_index]) {
-            if (through_view) {
-                self.read_through_view[target_index] = true;
-            } else {
-                try self.noteMention(stmt, source);
-            }
+            if (through_view) self.read_through_view[target_index] = true;
+            try self.noteMention(stmt, if (through_view) root else source);
         } else if (!through_view and self.solution.mergeSourcesOf(source).len != 0) {
             try self.noteMention(stmt, source);
-        }
-        const root = self.resolveRoot(source);
-        // A tag-union view's payload is a container of its own, so this read
-        // belongs to the payload. It also reads the slot the enclosing
-        // container lends the tag-union view.
-        if (through_view and self.rc_local[target_index]) {
-            if (self.view_root.items[@backingInt(root)].get()) |viewed_union| {
-                if (self.isView(@fromBackingInt(viewed_union))) try self.noteMention(stmt, root);
-            }
         }
         const representative_index = self.projected_container[target_index].get() orelse target_index;
         if (representative_index != target_index) {
@@ -1906,8 +1905,9 @@ const ReadKind = struct {
     /// A consuming operand of a borrowed read's binding rather than a read.
     site: bool = false,
     /// A whole use of the tag union a payload view dismantles, or a use of a
-    /// value the union lends as a whole, and nothing else. The flow follows every path from the view's definition, so a
-    /// use it never reaches runs after no take and observes nothing taken.
+    /// value the union lends as a whole, and nothing else. The flow follows
+    /// every path from the view's definition, so a use it never reaches runs
+    /// after no take and observes nothing taken.
     union_whole_use: bool = false,
 };
 

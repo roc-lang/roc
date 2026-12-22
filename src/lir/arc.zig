@@ -23834,11 +23834,28 @@ test "RC field death: a tag union field read for its discriminant and its payloa
     try f.run();
 }
 
+/// The refcounted fields a record holds beside the field under test.
+const SiblingLists = enum { none, one };
+
+/// A record of `inner`, a number, and `siblings`, in that field order.
+fn recordHolding(f: *ArcTest, inner: layout_mod.Idx, siblings: SiblingLists) Allocator.Error!layout_mod.Idx {
+    const fields = [_]layout_mod.StructField{
+        .{ .index = 0, .layout = inner },
+        .{ .index = 1, .layout = .i64 },
+        .{ .index = 2, .layout = f.list_i64 },
+    };
+    return try f.layouts.putStructFields(switch (siblings) {
+        .none => fields[0..2],
+        .one => fields[0..3],
+    });
+}
+
 /// A record's tag union has a payload read on each arm of its match. One
-/// payload holds a pair of lists beside a third list. The payload and the pair are read through borrows, then a list is read out
-/// of the pair, and the record's number is read last. With `retained` the list
-/// is appended to; without, it is only read.
-fn checkListReadThroughPayload(retained: bool) (Allocator.Error || error{TestUnexpectedResult})!void {
+/// payload holds a pair of lists beside a third list. The payload and the
+/// pair are read through borrows, then a list is read out of the pair, and
+/// the record's number is read last. With `retained` the list is appended to;
+/// without, it is only read.
+fn checkListReadThroughPayload(siblings: SiblingLists, retained: bool) (Allocator.Error || error{TestUnexpectedResult})!void {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
     const payload_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
@@ -23850,10 +23867,7 @@ fn checkListReadThroughPayload(retained: bool) (Allocator.Error || error{TestUne
         .{ .index = 1, .layout = .i64 },
     });
     const union_layout = try f.layouts.putTagUnion(&.{ other_layout, payload_layout });
-    const outer = try f.layouts.putStructFields(&[_]layout_mod.StructField{
-        .{ .index = 0, .layout = union_layout },
-        .{ .index = 1, .layout = .i64 },
-    });
+    const outer = try recordHolding(&f, union_layout, siblings);
     const a = try f.local(f.list_i64);
     const b = try f.local(f.list_i64);
     const c = try f.local(f.list_i64);
@@ -23898,7 +23912,14 @@ fn checkListReadThroughPayload(retained: bool) (Allocator.Error || error{TestUne
     const dispatch = try f.switchStmt(d, read_payload, other_arm, null);
     const read_d = try f.assignDiscriminant(d, viewed, dispatch);
     const read_union = try f.assignRefField(viewed, rec, 0, read_d);
-    const build = try f.assignStruct(rec, &.{ made_union, n }, read_union);
+    const build = switch (siblings) {
+        .none => try f.assignStruct(rec, &.{ made_union, n }, read_union),
+        .one => sibling: {
+            const list_field = try f.local(f.list_i64);
+            const build = try f.assignStruct(rec, &.{ made_union, n, list_field }, read_union);
+            break :sibling try f.assignList(list_field, &.{}, build);
+        },
+    };
     const make_union = try f.assignTag(made_union, 1, made_payload, build);
     const make_payload = try f.assignStruct(made_payload, &.{ made_pair, c }, make_union);
     const n_assign = try f.assignI64(n, 7, make_payload);
@@ -23920,11 +23941,151 @@ fn checkListReadThroughPayload(retained: bool) (Allocator.Error || error{TestUne
 }
 
 test "RC field death: a list borrowed out of a record inside a tag union field's payload" {
-    try checkListReadThroughPayload(false);
+    for ([_]SiblingLists{ .none, .one }) |siblings| try checkListReadThroughPayload(siblings, false);
 }
 
 test "RC field death: a list retained out of a record inside a tag union field's payload" {
-    try checkListReadThroughPayload(true);
+    for ([_]SiblingLists{ .none, .one }) |siblings| try checkListReadThroughPayload(siblings, true);
+}
+
+/// A record holds a record that holds a pair of lists and a third list. The
+/// inner record and the pair are read through borrows before a loop whose
+/// every iteration appends to a list of the pair, and the outer record's
+/// number is read after the loop.
+fn checkNestedListAppendedInLoop(siblings: SiblingLists) (Allocator.Error || error{TestExpectedEqual})!void {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const inner_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.pair_list },
+        .{ .index = 1, .layout = f.list_i64 },
+    });
+    const outer = try recordHolding(&f, inner_layout, siblings);
+    const a = try f.local(f.list_i64);
+    const b = try f.local(f.list_i64);
+    const c = try f.local(f.list_i64);
+    const made_pair = try f.local(f.pair_list);
+    const made_inner = try f.local(inner_layout);
+    const n = try f.local(.i64);
+    const rec = try f.local(outer);
+    const inner = try f.local(inner_layout);
+    const pair = try f.local(f.pair_list);
+    const i = try f.local(.i64);
+    const next_i = try f.local(.i64);
+    const list = try f.local(f.list_i64);
+    const appended = try f.local(f.list_i64);
+    const last = try f.local(.i64);
+    const join_id = f.freshJoinPointId();
+
+    const exit_arm = try f.assignRefField(last, rec, 1, try f.ret(last));
+    const back = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const rebind = try f.setLocal(i, next_i, .initialize_join_param, back);
+    const step = try f.assignI64(next_i, 1, rebind);
+    const append = try f.assignLowLevel(appended, &.{ list, i }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), step);
+    const loop_arm = try f.assignRefField(list, pair, 0, append);
+    const body = try f.switchStmt(i, exit_arm, loop_arm, null);
+    const init_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_i = try f.setLocal(i, next_i, .initialize_join_param, init_jump);
+    const start_i = try f.assignI64(next_i, 0, init_i);
+    const join = try f.store.addCFStmt(.{ .join = .{ .id = join_id, .params = try f.span(&.{i}), .body = body, .remainder = start_i } }, .test_fixture);
+    const read_pair = try f.assignRefField(pair, inner, 0, join);
+    const read_inner = try f.assignRefField(inner, rec, 0, read_pair);
+    const build = switch (siblings) {
+        .none => try f.assignStruct(rec, &.{ made_inner, n }, read_inner),
+        .one => sibling: {
+            const list_field = try f.local(f.list_i64);
+            const build = try f.assignStruct(rec, &.{ made_inner, n, list_field }, read_inner);
+            break :sibling try f.assignList(list_field, &.{}, build);
+        },
+    };
+    const n_assign = try f.assignI64(n, 7, build);
+    const make_inner = try f.assignStruct(made_inner, &.{ made_pair, c }, n_assign);
+    const c_assign = try f.assignList(c, &.{}, make_inner);
+    const make_pair = try f.assignStruct(made_pair, &.{ a, b }, c_assign);
+    const b_assign = try f.assignList(b, &.{}, make_pair);
+    _ = try f.addProc(&.{}, try f.assignList(a, &.{}, b_assign), .i64);
+    try f.run();
+
+    // Each iteration appends to a list the record still holds.
+    try testing.expectEqual(@as(usize, 1), f.countRc(list, .incref));
+}
+
+test "RC field death: a list inside nested records that every loop iteration appends to" {
+    for ([_]SiblingLists{ .none, .one }) |siblings| try checkNestedListAppendedInLoop(siblings);
+}
+
+/// A pair of lists inside a record is read through a borrow and wrapped, one
+/// of its lists is appended to, and a callee then reads the wrapper. The
+/// other path only reads the record's number, or with `keep_whole` first
+/// passes the pair to a call that stores it.
+fn checkWrappedViewReadAfterAppend(keep_whole: bool) (Allocator.Error || error{TestExpectedEqual})!void {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const outer = try recordHolding(&f, f.pair_list, .one);
+    const wrapped = try f.layouts.putTagUnion(&.{ .zst, f.pair_list });
+
+    const stored = try f.local(f.pair_list);
+    const holder = try f.local(try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.pair_list },
+        .{ .index = 1, .layout = f.pair_list },
+    }));
+    const kept = try f.local(.i64);
+    const keep = try f.addProc(&.{stored}, try f.assignStruct(holder, &.{ stored, stored }, try f.assignI64(kept, 1, try f.ret(kept))), .i64);
+    const param = try f.local(wrapped);
+    const shown = try f.local(.i64);
+    const inspect = try f.addProc(&.{param}, try f.assignI64(shown, 1, try f.ret(shown)), .i64);
+
+    const cond = try f.local(.i64);
+    const a = try f.local(f.list_i64);
+    const b = try f.local(f.list_i64);
+    const c = try f.local(f.list_i64);
+    const made_pair = try f.local(f.pair_list);
+    const n = try f.local(.i64);
+    const rec = try f.local(outer);
+    const pair = try f.local(f.pair_list);
+    const kept_result = try f.local(.i64);
+    const wrapper = try f.local(wrapped);
+    const list = try f.local(f.list_i64);
+    const appended = try f.local(f.list_i64);
+    const inspected = try f.local(.i64);
+    const other = try f.local(f.list_i64);
+    const last = try f.local(.i64);
+
+    const read_last = try f.assignRefField(last, rec, 1, try f.ret(last));
+    const keep_arm = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = kept_result,
+        .proc = keep,
+        .args = try f.span(&.{pair}),
+        .next = read_last,
+    } }, .test_fixture);
+    const use_other = try f.expectStmt(other, try f.ret(inspected));
+    const read_other = try f.assignRefField(other, rec, 2, use_other);
+    const call_inspect = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = inspected,
+        .proc = inspect,
+        .args = try f.span(&.{wrapper}),
+        .next = read_other,
+    } }, .test_fixture);
+    const append = try f.assignLowLevel(appended, &.{ list, n }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), call_inspect);
+    const read_list = try f.assignRefField(list, pair, 0, append);
+    const wrap_arm = try f.assignTag(wrapper, 1, pair, read_list);
+    const dispatch = try f.switchStmt(cond, if (keep_whole) keep_arm else read_last, wrap_arm, null);
+    const read_pair = try f.assignRefField(pair, rec, 0, dispatch);
+    const build = try f.assignStruct(rec, &.{ made_pair, n, c }, read_pair);
+    const n_assign = try f.assignI64(n, 7, build);
+    const c_assign = try f.assignList(c, &.{}, n_assign);
+    const make_pair = try f.assignStruct(made_pair, &.{ a, b }, c_assign);
+    const b_assign = try f.assignList(b, &.{}, make_pair);
+    _ = try f.addProc(&.{cond}, try f.assignList(a, &.{}, b_assign), .i64);
+    try f.run();
+
+    // The callee reads the list through the wrapper, so the append gets a
+    // unit of its own: one retained for the list, or the one left in the
+    // record when the wrapper holds a retained copy of the pair.
+    try testing.expectEqual(@as(usize, 1), f.countRc(list, .incref) + f.countRc(pair, .incref));
+}
+
+test "RC field take: a wrapper around a nested record read after one of its lists is appended to" {
+    for ([_]bool{ false, true }) |keep_whole| try checkWrappedViewReadAfterAppend(keep_whole);
 }
 
 test "RC field death: a tag union field read only for its discriminant" {
