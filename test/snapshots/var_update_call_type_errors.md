@@ -315,8 +315,7 @@ NO CHANGE
 					(e-lookup-local
 						(p-assign (ident "counter"))))
 				(s-runtime-error (tag "erroneous_value_expr"))
-				(e-lookup-local
-					(p-assign (ident "count")))))
+				(e-runtime-error (tag "erroneous_value_expr"))))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-lookup (name "Counter") (local))
