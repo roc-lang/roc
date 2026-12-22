@@ -25102,8 +25102,8 @@ its function is also used as a value (a value's type is the program's), when
 its identity depends on its lexical context or a codec contract, when it has
 more parameters than ARC tracks modes for (`LIR.tracked_param_count`, past which
 every position is owned, while a parameter holding a hole must be borrowed), or
-when the shaped signature would hold, anywhere in an argument or the result, a type
-Lambda Solved could change (`LayoutKey.solvingCanChange`): a function, a boxed
+when the shaped signature would hold, anywhere in an argument or the result, a
+type Lambda Solved could change (`LayoutKey.solvingCanChange`): a function, a boxed
 erased callable included, or a tag row other than the backing of a builtin
 whose layout is fixed (`Bool`'s). Lambda Solved relates nothing across
 a shaped call, so no lambda set, and no erased callable's member set, ever
@@ -25149,8 +25149,8 @@ a recursive component's members hold a hole together.
 value meets a hole: a layout accepts another when they are equal, when the
 expected one is a list or box of holes and the actual one is a list or box,
 when both are lists or both boxes whose items accept, or when both are structs
-of one shape whose fields accept pairwise. Direct LIR lowers a shaped call's arguments at their own types, and
-its local assignments and representation boundaries accept a value at a
+of one shape whose fields accept pairwise. Direct LIR lowers a shaped call's
+arguments at their own types, and its local assignments and representation boundaries accept a value at a
 hole-holding layout; an inlined shaped body binds its parameters to the
 caller's locals directly. When a header-only operand is snapshotted inside
 that body, its temporary keeps the concrete binding's item layout. The
@@ -25168,8 +25168,9 @@ every value the loop rebinds it to is a borrow of a parameter that lives for
 the whole call. Two invariants pin this: requesting a
 refcount operation on such a value fails, and so does a procedure signature
 that owns such a parameter. The interpreter's refcount-effect conformance
-observer names the allocations of the list and box headers in such a value
-that hold the hole, and nothing behind them.
+observer names what such a value's fields without a hole reach, and the
+allocation of each list or box header that holds one, but nothing behind that
+header.
 
 A shaped specialization's procedure identity renders its holes as holes,
 and the specialization set stays a function of the source tree: the demand

@@ -621,7 +621,7 @@ pub const Store = struct {
         // A layout reserved outside a graph commit names only finished
         // layouts, so it closes no cycle. A graph commit settles the facts of
         // the layouts it reserved once they are finished.
-        _ = try self.layout_facts.append(self.allocator, .{ .holds_hole = self.contentHoldsHole(layout) });
+        _ = try self.layout_facts.append(self.allocator, .{ .holds_hole = self.reachesHole(idx) });
         return idx;
     }
 
@@ -2510,6 +2510,7 @@ pub const Store = struct {
                 const node = visit.node;
                 if (entering) {
                     visit.children = digest_mod.Digests.Children.init(self, @fromBackingInt(@intCast(first + node)));
+                    facts[first + node] = .{ .holds_hole = visit.children.layout.tag == .hole };
                     visit_index[node] = next_index;
                     lowlink[node] = next_index;
                     next_index += 1;
@@ -2519,7 +2520,10 @@ pub const Store = struct {
                 }
                 if (visit.children.next()) |child_idx| {
                     const child_raw: usize = @intCast(@backingInt(child_idx));
-                    if (child_raw < first) continue;
+                    if (child_raw < first) {
+                        if (facts[child_raw].holds_hole) facts[first + node].holds_hole = true;
+                        continue;
+                    }
                     const child: u32 = @intCast(child_raw - first);
                     if (child == node) names_itself[node] = true;
                     if (visit_index[child] == unvisited) {
@@ -2527,6 +2531,8 @@ pub const Store = struct {
                         entering = true;
                     } else if (on_stack[child]) {
                         lowlink[node] = @min(lowlink[node], visit_index[child]);
+                    } else if (facts[child_raw].holds_hole) {
+                        facts[first + node].holds_hole = true;
                     }
                     continue;
                 }
@@ -2534,6 +2540,7 @@ pub const Store = struct {
                 if (visits.items.len != 0) {
                     const parent = visits.items[visits.items.len - 1].node;
                     lowlink[parent] = @min(lowlink[parent], lowlink[node]);
+                    if (facts[first + node].holds_hole) facts[first + parent].holds_hole = true;
                 }
                 if (lowlink[node] != visit_index[node]) continue;
                 // `node` roots a strongly connected component: everything
@@ -2542,18 +2549,15 @@ pub const Store = struct {
                 while (component_stack.items[component_start] != node) component_start -= 1;
                 const component = component_stack.items[component_start..];
                 const cyclic = component.len > 1 or names_itself[node];
-                // Every layout the component reaches outside itself is
-                // settled, and its members reach one another, so they hold a
+                // Each member recorded the holes it reaches outside its back
+                // edges, and the members reach one another, so they hold a
                 // hole together.
+                const holds_hole = for (component) |member| {
+                    if (facts[first + member].holds_hole) break true;
+                } else false;
                 for (component) |member| {
                     on_stack[member] = false;
-                    facts[first + member] = .{ .on_cycle = cyclic };
-                }
-                const holds_hole = for (component) |member| {
-                    if (self.contentHoldsHole(self.getLayout(@fromBackingInt(@intCast(first + member))))) break true;
-                } else false;
-                if (holds_hole) {
-                    for (component) |member| facts[first + member].holds_hole = true;
+                    facts[first + member] = .{ .on_cycle = cyclic, .holds_hole = holds_hole };
                 }
                 component_stack.shrinkRetainingCapacity(component_start);
             }
@@ -2621,9 +2625,8 @@ pub const Store = struct {
     /// procedure reads a list or box that holds a hole only as its header,
     /// which every element type shares, and such headers have one size and
     /// alignment whatever their items are, so accepting items have one size
-    /// and alignment too. A tag union never
-    /// crosses a demand-shaped call (its row joins where values flow), so an
-    /// unequal tag union is not accepted.
+    /// and alignment too. A tag union never crosses a demand-shaped call (its
+    /// row joins where values flow), so an unequal tag union is not accepted.
     pub fn acceptsAtHoles(self: *const Self, allocator: std.mem.Allocator, actual: Idx, expected: Idx) std.mem.Allocator.Error!bool {
         var pending: std.ArrayList([2]Idx) = .empty;
         defer pending.deinit(allocator);
@@ -2671,38 +2674,23 @@ pub const Store = struct {
         return true;
     }
 
-    /// Whether a value of this layout carries a demand hole at any depth: the
-    /// hole itself, or a list, box, or aggregate that reaches one. No refcount
-    /// plan exists for such a value; the procedures that hold one borrow it
+    /// Whether this layout reaches a demand hole: it is the hole itself, or a
+    /// layout it names, at any depth, is one. No refcount plan exists for a
+    /// value of such a layout; the procedures that hold one borrow it
     /// (design.md "Specialization By Demand").
     pub fn layoutHoldsHole(self: *const Self, layout_idx: Idx) bool {
         return self.layout_facts.items()[@backingInt(layout_idx)].holds_hole;
     }
 
-    /// Whether `layout` is a hole or directly names a layout whose settled
-    /// facts say it holds one.
-    fn contentHoldsHole(self: *const Self, layout: Layout) bool {
-        return switch (layout.tag) {
-            .hole => true,
-            .list, .box => self.layoutHoldsHole(layout.getIdx()),
-            .closure => self.layoutHoldsHole(layout.getClosure().captures_layout_idx),
-            .struct_ => blk: {
-                const fields = self.struct_fields.sliceRange(self.getStructData(layout.getStruct().idx).getFields());
-                for (fields.items(.layout), fields.items(.is_padding)) |field_layout, is_padding| {
-                    // Padding spacers hold no value.
-                    if (!is_padding and self.layoutHoldsHole(field_layout)) break :blk true;
-                }
-                break :blk false;
-            },
-            .tag_union => blk: {
-                const variants = self.getTagUnionVariants(self.getTagUnionData(layout.getTagUnion().idx));
-                for (variants.items(.payload_layout)) |payload_layout| {
-                    if (self.layoutHoldsHole(payload_layout)) break :blk true;
-                }
-                break :blk false;
-            },
-            .scalar, .box_of_zst, .list_of_zst, .erased_callable, .zst, .ptr, .dynamic => false,
-        };
+    /// `layoutHoldsHole` from the layout's contents, whose own facts are
+    /// settled.
+    fn reachesHole(self: *const Self, layout_idx: Idx) bool {
+        if (self.getLayout(layout_idx).tag == .hole) return true;
+        var children = digest_mod.Digests.Children.init(self, layout_idx);
+        while (children.next()) |child| {
+            if (self.layoutHoldsHole(child)) return true;
+        }
+        return false;
     }
 
     pub fn runtimeRepresentationLayoutIdx(self: *const Self, layout_idx: Idx) Idx {
@@ -3359,7 +3347,7 @@ pub const Store = struct {
         ptr.* = layout;
         self.digest_cache.invalidateLayout(idx);
         self.resolved_list_layouts.items()[@backingInt(idx)] = .of(self.computeResolvedListLayoutIdx(idx));
-        self.layout_facts.items()[@backingInt(idx)].holds_hole = self.contentHoldsHole(layout);
+        self.layout_facts.items()[@backingInt(idx)].holds_hole = self.reachesHole(idx);
     }
 
     /// Overwrite a layout that the running graph commit reserved. The commit
@@ -4863,6 +4851,17 @@ test "a list or box of holes accepts any list or box, alone or inside a struct" 
     try testing.expect(!try store.acceptsAtHoles(testing.allocator, try store.insertBox(concrete), list_of_shaped));
     try testing.expect(!try store.acceptsAtHoles(testing.allocator, list_of_zsts, list_of_shaped));
     try testing.expect(try store.acceptsAtHoles(testing.allocator, try store.insertBox(list_of_strs), try store.insertBox(list_of_holes)));
+
+    // A padding field has its type's layout, so it meets holes too.
+    const padded_shaped = try store.putStructFields(&.{
+        .{ .index = 0, .layout = .str },
+        .{ .index = 1, .layout = list_of_holes, .is_padding = true },
+    });
+    const padded_concrete = try store.putStructFields(&.{
+        .{ .index = 0, .layout = .str },
+        .{ .index = 1, .layout = list_of_strs, .is_padding = true },
+    });
+    try testing.expect(try store.acceptsAtHoles(testing.allocator, padded_concrete, padded_shaped));
 }
 
 // repro for https://github.com/roc-lang/roc/issues/14078
