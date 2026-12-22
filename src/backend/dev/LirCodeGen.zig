@@ -931,8 +931,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             delta: i32 = 0,
             /// The callee (AArch64 only).
             target_proc: lir.LIR.LirProcSpecId = undefined,
-            /// The site's own exit, relative to the body start, once emitted
-            /// (AArch64 only).
+            /// The exit for the site's callee and delta, relative to the body
+            /// start, once emitted (AArch64 only).
             exit_offset: usize = 0,
         };
 
@@ -968,10 +968,13 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// A pending RC-helper reference (call or address literal) whose target
         /// offset is resolved once the worklist drain has compiled every helper.
         pub const PendingRcRef = struct {
-            /// Offset of the BL/CALL or ADR/LEA instruction (needs patching).
+            /// Offset of the BL/CALL, B, or ADR/LEA instruction (needs patching).
             instr_offset: usize,
             /// Encoded RC helper key whose compiled offset this reference targets.
             target_key: u64,
+            /// For a call reference, `.jump` when it is the AArch64 `B` of a
+            /// callback helper's landing pad.
+            form: PendingCallForm = .call,
         };
 
         /// What a reference from generated code into the code buffer names.
@@ -12905,9 +12908,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
             for (self.pending_rc_calls.items) |ref| {
                 const offset = self.compiled_rc_helpers.get(ref.target_key) orelse base.invariant("LIR/codegen invariant violated: pending RC call targets uncompiled helper {d}", .{ref.target_key});
-                try self.patchCallTarget(ref.instr_offset, offset);
+                switch (ref.form) {
+                    .call => try self.patchCallTarget(ref.instr_offset, offset),
+                    .jump => try self.patchJumpTarget(ref.instr_offset, offset),
+                }
                 try self.internal_call_patches.append(self.allocator, .{ .call_offset = ref.instr_offset, .target_offset = offset });
-                try self.code_refs.append(self.allocator, .{ .site = ref.instr_offset, .form = .call, .target = .{ .rc_helper = ref.target_key } });
+                try self.code_refs.append(self.allocator, .{ .site = ref.instr_offset, .form = ref.form.codeRefForm(), .target = .{ .rc_helper = ref.target_key } });
             }
             for (self.pending_rc_addrs.items) |ref| {
                 const offset = self.compiled_rc_helpers.get(ref.target_key) orelse base.invariant("LIR/codegen invariant violated: pending RC address targets uncompiled helper {d}", .{ref.target_key});
@@ -13561,6 +13567,40 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             return self.compileRcHelperCallable(helper);
         }
 
+        /// Compile the variant of an RC helper that indirect calls reach on a
+        /// target that uses Branch Target Identification: a landing pad, then
+        /// a direct `B` to the variant direct calls reach. The thunk has no
+        /// frame, so its unwind entry is the entry state throughout.
+        fn compileRcHelperLandingPad(self: *Self, payload: RcHelperVariant, cache_key: u64) Allocator.Error!usize {
+            switch (isa) {
+                .aarch64 => {},
+                .x86_64 => unreachable, // no x86_64 ABI uses BTI
+            }
+            var direct = payload;
+            direct.entry = .direct_only;
+            const region_start = self.codegen.currentOffset();
+            // The statement being emitted jumps over the thunk.
+            const skip_jump = try self.codegen.emitJump();
+            const entry = self.codegen.currentOffset();
+            try self.recordCompiledRcHelper(cache_key, entry);
+            try self.codegen.emit.btiC();
+            try self.pending_rc_calls.append(self.allocator, .{
+                .instr_offset = try self.codegen.emitJump(),
+                .target_key = direct.encode(machine_abi),
+                .form = .jump,
+            });
+            try self.scheduleRcHelper(direct);
+            try self.recordUnwindFunction(entry, self.codegen.currentOffset(), 0, 0, 0, 0, 0, false, .{ .start = @intCast(self.unwind_marks.items.len), .len = 0 });
+            try self.codegen.patchJump(skip_jump, self.codegen.currentOffset());
+            try self.code_regions.append(self.allocator, .{
+                .start = region_start,
+                .end = self.codegen.currentOffset(),
+                .entry = entry - region_start,
+                .kind = .{ .rc_helper = cache_key },
+            });
+            return entry;
+        }
+
         /// Compile one out-of-line builtin RC helper.
         fn compileRcHelperCallable(
             self: *Self,
@@ -13577,6 +13617,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const helper_plan = self.layout_store.rcHelperPlan(payload.key);
             if (helper_plan == .noop) {
                 base.invariant("Dev/codegen invariant violated: attempted to compile noop RC helper for layout {d}", .{@backingInt(payload.key.layout_idx)});
+            }
+            if (payload.entry == .any and machine_abi.usesBranchTargetIdentification()) {
+                return self.compileRcHelperLandingPad(payload, cache_key);
             }
 
             const helper_region_start = self.codegen.currentOffset();
@@ -20024,7 +20067,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 try self.code_refs.append(self.allocator, .{ .site = pending.instr_offset, .form = .addr, .target = .{ .proc = pending.target_proc } });
             }
             for (self.pending_rc_calls.items) |pending| {
-                try self.code_refs.append(self.allocator, .{ .site = pending.instr_offset, .form = .call, .target = .{ .rc_helper = pending.target_key } });
+                try self.code_refs.append(self.allocator, .{ .site = pending.instr_offset, .form = pending.form.codeRefForm(), .target = .{ .rc_helper = pending.target_key } });
             }
             for (self.pending_rc_addrs.items) |pending| {
                 try self.code_refs.append(self.allocator, .{ .site = pending.instr_offset, .form = .addr, .target = .{ .rc_helper = pending.target_key } });
@@ -20388,7 +20431,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
             // The frame teardown of frame-replacing calls depends on the final
             // callee-saved set and frame size. On x86_64 every site calls one
-            // shared restore; on AArch64 each site jumps to its own exit.
+            // shared restore; on AArch64 each site jumps to the exit for its
+            // callee and stack delta.
             const body_tail_exit_offset = self.codegen.currentOffset();
             if (self.tail_exit_patches.items.len > saved_tail_exit_patches_len) {
                 const actual_locals: u32 = switch (isa) {
@@ -20401,7 +20445,16 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 builder.setStackSize(actual_locals);
                 switch (isa) {
                     .aarch64 => {
-                        for (self.tail_exit_patches.items[saved_tail_exit_patches_len..]) |*exit| {
+                        const exits = self.tail_exit_patches.items[saved_tail_exit_patches_len..];
+                        emit_exits: for (exits, 0..) |*exit, index| {
+                            // Sites with the same callee and stack delta
+                            // share one exit.
+                            for (exits[0..index]) |earlier| {
+                                if (earlier.target_proc == exit.target_proc and earlier.delta == exit.delta) {
+                                    exit.exit_offset = earlier.exit_offset;
+                                    continue :emit_exits;
+                                }
+                            }
                             const exit_offset = self.codegen.currentOffset();
                             try self.emitReleaseDynRegion();
                             try builder.emitTailCallExitAarch64(&self.codegen.emit, exit.delta);
@@ -20487,7 +20540,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 self.early_return_ret_layout = saved_early_return_ret_layout;
 
                 // Point each frame-replacing call at its tail exit: on aarch64
-                // a jump to the site's own exit, and on x86_64 a call to the
+                // a jump to the exit for its callee and stack delta, and on x86_64 a call to the
                 // shared callee-saved restore, which returns to the call site.
                 const final_tail_exit = body_tail_exit_offset - body_start + prologue_size + prologue_start;
                 for (self.tail_exit_patches.items[saved_tail_exit_patches_len..]) |exit| {

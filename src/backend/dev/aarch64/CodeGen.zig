@@ -611,6 +611,10 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             return (inst >> 26) == 0b100101;
         }
 
+        fn isBInst(inst: u32) bool {
+            return (inst >> 26) == 0b000101;
+        }
+
         fn isAdrInst(inst: u32) bool {
             return (inst & 0x9F000000) == 0x10000000;
         }
@@ -790,6 +794,10 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
                 const offset_words = @divExact(branchByteOffset(loc, target_loc), 4);
                 assertBranchFits(offset_words, 26, "BL");
                 self.writeInst(loc, encodeBl(offset_words));
+                return;
+            }
+            if (isBInst(inst)) {
+                self.writeInst(loc, encodeB(@divExact(branchByteOffset(loc, target_loc), 4)));
                 return;
             }
             std.debug.assert(isAdrInst(inst));

@@ -29713,7 +29713,7 @@ releases its carry after writing the result.
   the larger. The part of the teardown that depends on the final callee-saved
   set and frame size is emitted after the procedure's body: on x86_64 once,
   as a restore every frame-replacing call calls before its register jump to
-  the callee; on AArch64 once per frame-replacing call, ending in a direct
+  the callee; on AArch64 once per callee and stack delta, ending in a direct
   `B` to the callee, so a callee entered this way needs no landing pad
   (Branch Target Identification).
 - The LLVM backend emits `musttail` calls between `tailcc` functions. An
@@ -37020,9 +37020,10 @@ data:
   Separate Specializations"); every platform entrypoint wrapper and the
   evaluator's root, which their callers reach through a pointer; and every
   refcount helper whose address is taken (a builtin callback, a static-data
-  helper slot, an erased callable's drop function), which is a separate
-  emission of the helper (`layout.rc_helper.Entry`), named apart from the
-  direct-only helper the same key also names. A procedure only called
+  helper slot, an erased callable's drop function). That variant
+  (`layout.rc_helper.Entry`), named apart from the direct-only helper the
+  same key also names, is a frameless thunk of `BTI c` and a direct `B` to
+  the direct-only helper, so the helper's body is emitted once. A procedure only called
   directly gets no pad. The dev backend emits no jump tables, and its
   frame-replacing calls end in a direct `B` (Frame-Replacing Calls).
 - The dev backend's far branches are the exception it cannot pad: a branch
