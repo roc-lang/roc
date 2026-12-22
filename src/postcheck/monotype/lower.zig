@@ -5145,6 +5145,36 @@ fn BoxPool(comptime T: type) type {
     };
 }
 
+/// Frame stacks kept with their capacity for the next run that needs one. Any
+/// number may be out at once; taking one reserves the room it returns to, so
+/// giving it back neither allocates nor fails.
+fn StackPool(comptime Frame: type) type {
+    return struct {
+        const Self = @This();
+        spare: std.ArrayList(std.ArrayList(Frame)) = .empty,
+        /// Stacks taken and not yet given back.
+        outstanding: usize = 0,
+
+        fn take(self: *Self, allocator: Allocator) Allocator.Error!std.ArrayList(Frame) {
+            try self.spare.ensureUnusedCapacity(allocator, self.outstanding + 1);
+            self.outstanding += 1;
+            return self.spare.pop() orelse .empty;
+        }
+
+        fn give(self: *Self, stack: *std.ArrayList(Frame)) void {
+            self.outstanding -= 1;
+            stack.clearRetainingCapacity();
+            self.spare.appendAssumeCapacity(stack.*);
+            stack.* = .empty;
+        }
+
+        fn deinit(self: *Self, allocator: Allocator) void {
+            for (self.spare.items) |*stack| stack.deinit(allocator);
+            self.spare.deinit(allocator);
+        }
+    };
+}
+
 /// A list a computation takes for its run and gives back afterwards. A nested
 /// run of the same computation finds the slot empty and starts its own list.
 fn ScratchSlot(comptime T: type) type {
@@ -5178,8 +5208,8 @@ fn ScratchSlot(comptime T: type) type {
 /// See `Builder.task_storage`. Every body context of a builder allocates with
 /// the builder's allocator, so any context may release what another took.
 const TaskStorage = struct {
-    inst_frames: solve.ListPool(BodyContext.InstFrame) = .{},
-    evidence_frames: solve.ListPool(BodyContext.EvidenceFrame) = .{},
+    inst_frames: StackPool(BodyContext.InstFrame) = .{},
+    evidence_frames: StackPool(BodyContext.EvidenceFrame) = .{},
     contexts: BoxPool(BodyContext) = .{},
     blocks: BoxPool(BodyContext.BlockTask) = .{},
     nested_fns: BoxPool(BodyContext.NestedFnTask) = .{},
@@ -6751,7 +6781,7 @@ const Builder = struct {
     /// capacity for the next run. Each run takes its own stack, so a nested
     /// run never moves the frame an outer step is still working on, and a
     /// body's lowering does not grow a stack from empty per nested run.
-    lower_frame_pool: solve.ListPool(BodyContext.LowerFrame) = .{},
+    lower_frame_pool: StackPool(BodyContext.LowerFrame) = .{},
     /// Declaration-backing scope maps of finished nominal backings, emptied
     /// with their capacity kept for the next backing. Scope maps are never
     /// forked.
@@ -30920,9 +30950,12 @@ const BodyContext = struct {
     }
 
     fn runInst(self: *BodyContext, root: InstTask) Allocator.Error!InstResult {
-        const spare = &self.builder.task_storage.inst_frames;
-        var frames = spare.take();
-        defer spare.give(self.allocator, &frames);
+        const stacks = &self.builder.task_storage.inst_frames;
+        var frames = stacks.take(self.allocator) catch |err| {
+            self.destroyInstTaskBox(root);
+            return err;
+        };
+        defer stacks.give(&frames);
         errdefer {
             // Scopes nest, so the innermost frame releases first.
             var index = frames.items.len;
@@ -34805,7 +34838,9 @@ const BodyContext = struct {
 
     fn stepHostedEvidence(self: *BodyContext, task: *HostedEvidenceTask) Allocator.Error!LowerStep {
         if (!task.started) {
-            task.frames = self.builder.task_storage.evidence_frames.take();
+            const stacks = &self.builder.task_storage.evidence_frames;
+            task.frames = try stacks.take(self.allocator);
+            errdefer stacks.give(&task.frames);
             try task.frames.append(self.allocator, .{ .ctx = self, .task = task.root });
             task.started = true;
         }
@@ -35230,9 +35265,13 @@ const BodyContext = struct {
     /// Run an evidence computation to completion on an explicit frame stack,
     /// drafting each nested callable it needs in place.
     fn runEvidence(self: *BodyContext, root: EvidenceTask) Allocator.Error!EvidenceResult {
-        const spare = &self.builder.task_storage.evidence_frames;
-        var frames = spare.take();
-        defer spare.give(self.allocator, &frames);
+        const stacks = &self.builder.task_storage.evidence_frames;
+        var frames = stacks.take(self.allocator) catch |err| {
+            var unstarted: EvidenceFrame = .{ .ctx = self, .task = root };
+            self.releaseEvidenceFrame(&unstarted);
+            return err;
+        };
+        defer stacks.give(&frames);
         errdefer releaseEvidenceFrames(&frames);
         frames.append(self.allocator, .{ .ctx = self, .task = root }) catch |err| {
             var unstarted: EvidenceFrame = .{ .ctx = self, .task = root };
@@ -39414,8 +39453,12 @@ const BodyContext = struct {
     /// Run a lowering computation to completion on an explicit frame stack.
     fn runLower(self: *BodyContext, root: LowerTask) Allocator.Error!LowerResult {
         const frames_allocator = self.builder.allocator;
-        var frames = self.builder.lower_frame_pool.take();
-        defer self.builder.lower_frame_pool.give(frames_allocator, &frames);
+        var frames = self.builder.lower_frame_pool.take(frames_allocator) catch |err| {
+            var unstarted: LowerFrame = .{ .ctx = self, .task = root };
+            self.releaseLowerFrame(&unstarted);
+            return err;
+        };
+        defer self.builder.lower_frame_pool.give(&frames);
         errdefer {
             while (frames.pop()) |frame| {
                 var owned = frame;
@@ -39863,7 +39906,7 @@ const BodyContext = struct {
                     self.releaseEvidenceFrame(&unstarted);
                 }
                 releaseEvidenceFrames(&task.frames);
-                self.builder.task_storage.evidence_frames.give(self.allocator, &task.frames);
+                if (task.started) self.builder.task_storage.evidence_frames.give(&task.frames);
                 self.destroyLowerTaskBox(task);
             },
             .draft_callables => |task| {
@@ -78381,6 +78424,26 @@ test "issue 11362: checked instantiation reserves only recursive node identities
     try std.testing.expectEqual(cycle, try ctx.instNode(recursive));
     var entries = ctx.instantiation.node_map.valueIterator();
     while (entries.next()) |entry| try std.testing.expect(entry.* == .node);
+}
+
+test "a stack pool takes back every stack that was out at once" {
+    const allocator = std.testing.allocator;
+    var pool: StackPool(u64) = .{};
+    defer pool.deinit(allocator);
+
+    var stacks: [40]std.ArrayList(u64) = undefined;
+    for ([_]usize{ 1, stacks.len, 7 }) |count| {
+        for (stacks[0..count]) |*stack| {
+            stack.* = try pool.take(allocator);
+            try std.testing.expectEqual(@as(usize, 0), stack.items.len);
+            // Room for this stack and for every other one still out.
+            try std.testing.expect(pool.spare.capacity >= pool.spare.items.len + pool.outstanding);
+            try stack.append(allocator, count);
+        }
+        for (stacks[0..count]) |*stack| pool.give(stack);
+        try std.testing.expectEqual(@as(usize, 0), pool.outstanding);
+    }
+    try std.testing.expectEqual(stacks.len, pool.spare.items.len);
 }
 
 test "issue 11362: allocation failure removes active checked instantiation markers" {
