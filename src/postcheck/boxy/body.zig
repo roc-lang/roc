@@ -3213,7 +3213,7 @@ pub const Builder = struct {
     /// order, so the words are a closed struct at its start whatever its
     /// values are, and they own nothing.
     pub fn beginDynamicCaptures(self: *Builder, worker: lower.Worker, capture_ptr: LocalId, has_table: bool) Allocator.Error!DynamicCaptures {
-        const leading: u32 = capture_record_leading_words + @intFromBool(has_table);
+        const leading: u32 = capture_record_leading_words + @as(u32, @intFromBool(has_table));
         var fields: [capture_record_leading_words + 1]layout.StructField = undefined;
         for (fields[0..leading], 0..) |*field, index| field.* = .{ .index = @intCast(index), .layout = .opaque_ptr };
         const words = try self.closedLocal(try self.program.result.layouts.putNominalStructFields(fields[0..leading]));
