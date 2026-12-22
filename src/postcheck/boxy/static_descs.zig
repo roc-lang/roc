@@ -470,6 +470,7 @@ pub const StaticDescs = struct {
         try appendKeyWord(self.allocator, &key, @backingInt(scope_id));
         for (elems) |ty| try appendKeyWord(self.allocator, &key, @backingInt(ty));
         if (self.args_descs.get(key.items)) |existing| {
+            if (capture_record) self.exports.items[existing.node].distinct = distinctId(existing);
             if (capture_record) _ = try self.retainCaptureRecord(existing, leading, elems, scope_id);
             return existing;
         }
@@ -484,6 +485,8 @@ pub const StaticDescs = struct {
         const committed = try self.result.layouts.putNominalStructFields(fields);
         const desc_layout = desc_format.TypeDesc.layout(self.width);
         const reserved = try self.addSlotWithNode(desc_layout.size + @as(u32, if (ends_with_ordinal) @sizeOf(u32) else 0), desc_layout.alignment);
+        // A stored function's capture record names this descriptor by address.
+        self.exports.items[reserved.node].distinct = if (capture_record) distinctId(reserved) else null;
         if (capture_record) if (try self.retainCaptureRecord(reserved, leading, elems, scope_id)) |ordinal| {
             if (ends_with_ordinal) writeU32(@constCast(self.exports.items[reserved.node].bytes), desc_layout.size, ordinal);
         };
@@ -509,6 +512,12 @@ pub const StaticDescs = struct {
         try self.args_descs.put(self.allocator, owned_key, reserved);
         try self.args_desc_sizes.put(self.allocator, reserved.node, self.layouts.layouts.layoutSize(committed_layout));
         return reserved;
+    }
+
+    /// The identity of the table or capture-record descriptor `reserved`: the
+    /// position of its own slot, which it alone was reserved with.
+    pub fn distinctId(reserved: Reserved) LirProgram.DistinctConstantId {
+        return @fromBackingInt(@backingInt(reserved.slot));
     }
 
     /// Keep the producer record of the capture-record descriptor `reserved`,
@@ -548,6 +557,8 @@ pub const StaticDescs = struct {
         for (inputs) |word| try appendCaptureWordKey(self.allocator, &key, word);
         if (self.tables.get(key.items)) |existing| return existing;
         const reserved = try self.addSlotWithNode(0, self.ptrSize());
+        // A stored function's captures name this table by address.
+        self.exports.items[reserved.node].distinct = distinctId(reserved);
         const owned_inputs = try self.allocator.dupe(CaptureWord, inputs);
         errdefer self.allocator.free(owned_inputs);
         try self.unfilled_tables.ensureUnusedCapacity(self.allocator, 1);

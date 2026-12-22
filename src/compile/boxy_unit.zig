@@ -949,10 +949,17 @@ fn functionMetadata(gpa: Allocator, functions: *lir.CheckedPipeline.BoxyStoredFu
     var compiled: std.ArrayList(Metadata.CompiledFunction) = .empty;
     defer compiled.deinit(gpa);
     const view = backend.dev.UnitImage.View.init(image_bytes) catch unreachable; // buildUnitImage just emitted these bytes from the compiled pieces
-    var symbols: Metadata.ImageSymbols = .empty;
+    var symbols: std.StringHashMapUnmanaged(u32) = .empty;
     defer symbols.deinit(gpa);
     try symbols.ensureTotalCapacity(gpa, @intCast(view.symbols().len));
     for (view.symbols(), 0..) |symbol, index| symbols.putAssumeCapacity(view.name(symbol.name), @intCast(index));
+    var data: Metadata.ImageSymbols = .empty;
+    defer data.deinit(gpa);
+    try data.ensureTotalCapacity(gpa, @intCast(pieces.distinct_data.len));
+    for (pieces.distinct_data) |datum| {
+        const symbol = symbols.get(datum.name) orelse unreachable; // a library unit's image keeps every procedure, with all the data the pieces' code and host-visible constants reach
+        data.putAssumeCapacity(datum.id, symbol);
+    }
     for (pieces.set.excerpts) |excerpt| switch (excerpt.kind) {
         .proc => |identity| {
             var name: [lir.LIR.ProcIdentity.symbol_name_len]u8 = undefined;
@@ -961,7 +968,7 @@ fn functionMetadata(gpa: Allocator, functions: *lir.CheckedPipeline.BoxyStoredFu
         },
         .rc_helper, .entrypoint, .message_pool_run, .branch_island => {},
     };
-    return try Metadata.encodeMetadata(functions, result, compiled.items, &symbols);
+    return try Metadata.encodeMetadata(functions, result, compiled.items, &data);
 }
 
 /// A module's top-level expects, in source order: the roots a test unit

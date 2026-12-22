@@ -175,7 +175,14 @@ pub const DataItem = struct {
     /// (`lir.Program.StaticDataExport.pool_image`): a unit image leaves it to
     /// the constant pool and imports it (design.md "Constant Pool").
     pool_image: bool = false,
+    /// The datum's address identifies it among its program's constants
+    /// (`lir.Program.StaticDataExport.distinct`), so its content name digests
+    /// that identity too.
+    distinct: ?lir.Program.DistinctConstantId = null,
 };
+
+/// The content name a unit's data has a `distinct` constant under.
+pub const DistinctDatum = struct { id: lir.Program.DistinctConstantId, name: []const u8 };
 
 /// Immutable catalog storage, shared by worker fragments and assembled sets.
 /// Only the reference count changes after the catalog is published.
@@ -452,6 +459,7 @@ fn copyData(a: Allocator, item: DataItem) Allocator.Error!DataItem {
         .relocations = relocations,
         .program_local_name = item.program_local_name,
         .pool_image = item.pool_image,
+        .distinct = item.distinct,
     };
 }
 
@@ -515,16 +523,46 @@ pub fn combine(allocator: Allocator, sets: []const *const Set) Allocator.Error!S
 /// dropped, and references to it resolve to the first copy. The sets share
 /// one source-file table, as programs of one Solved program do.
 pub fn combineDistinct(allocator: Allocator, sets: []const *const Set) Allocator.Error!Set {
-    return combineDistinctNamed(allocator, sets, true);
+    return combineDistinctNamed(allocator, sets, true, null);
 }
+
+/// `combineDistinct` for the one set of a unit's excerpts, reporting the
+/// content name of each `distinct` constant they carry.
+pub fn combineUnit(allocator: Allocator, set: *const Set, distinct_data: *DistinctData) Allocator.Error!Set {
+    return combineDistinctNamed(allocator, &.{set}, true, distinct_data);
+}
+
+/// Collects the names of a unit's `distinct` constants, each once.
+pub const DistinctData = struct {
+    /// Owns the collected names.
+    arena: Allocator,
+    names: std.AutoArrayHashMapUnmanaged(lir.Program.DistinctConstantId, []const u8) = .empty,
+
+    /// Collect the `distinct` constants `names` gave content names.
+    pub fn collect(self: *DistinctData, names: *const ContentNames) Allocator.Error!void {
+        var items = names.items.valueIterator();
+        while (items.next()) |item| {
+            const id = item.distinct orelse continue;
+            if (self.names.contains(id)) continue;
+            try self.names.put(self.arena, id, try self.arena.dupe(u8, names.of(item.name)));
+        }
+    }
+
+    /// The collected names, owned by `arena`.
+    pub fn toOwnedSlice(self: *const DistinctData) Allocator.Error![]const DistinctDatum {
+        const data = try self.arena.alloc(DistinctDatum, self.names.count());
+        for (self.names.keys(), self.names.values(), data) |id, name, *datum| datum.* = .{ .id = id, .name = name };
+        return data;
+    }
+};
 
 /// `combineDistinct` for sets whose constants are already named by content:
 /// one definition per procedure and helper, with no renaming.
 pub fn distinct(allocator: Allocator, set: *const Set) Allocator.Error!Set {
-    return combineDistinctNamed(allocator, &.{set}, false);
+    return combineDistinctNamed(allocator, &.{set}, false, null);
 }
 
-fn combineDistinctNamed(allocator: Allocator, sets: []const *const Set, rename: bool) Allocator.Error!Set {
+fn combineDistinctNamed(allocator: Allocator, sets: []const *const Set, rename: bool, distinct_data: ?*DistinctData) Allocator.Error!Set {
     const source_files: []const [32]u8 = if (sets.len == 0) &.{} else sets[0].source_files;
     if (@import("builtin").mode == .debug) for (sets) |set| {
         if (set.source_files.len != source_files.len) base.invariant("{s}", .{"combined excerpt sets index different source-file tables"});
@@ -613,6 +651,7 @@ fn combineDistinctNamed(allocator: Allocator, sets: []const *const Set, rename: 
         // before the sets meet.
         var names = try ContentNames.init(allocator, set);
         defer names.deinit();
+        if (distinct_data) |data| try data.collect(&names);
         const shared = rename and for (set.excerpts) |excerpt| {
             if (excerpt.data_graph != null) break true;
         } else false;
@@ -763,7 +802,9 @@ pub const ExtractError = Allocator.Error || error{
 /// different constants must not, so every carried item with a
 /// `program_local_name` is named by the digest of its own rendering: bytes,
 /// alignment, symbol offset, and relocations, with program-local targets by
-/// digest and every other target by its name. A constant can point back at
+/// digest and every other target by its name. A `distinct` constant's
+/// rendering holds that identity as well, so two of them keep two
+/// names and two addresses even when their contents are the same. A constant can point back at
 /// itself through a cycle; the walk writes a back-reference by relative
 /// stack depth, as the procedure identity renderer does, and remembers every
 /// node whose rendering refers to nothing above its own frame.
@@ -811,7 +852,9 @@ pub const ContentNames = struct {
     /// can place a weak symbol inside a datum, so each constant is the datum
     /// whose symbol marks its first byte: one whose symbol sits
     /// `symbol_offset` bytes in is named with that offset folded into every
-    /// reference to it, and its code addresses it the same way.
+    /// reference to it, and its code addresses it the same way. Nothing reads
+    /// a pack's constants by address, so a `distinct` one is named by its
+    /// content alone.
     pub fn initObjectData(allocator: Allocator, exports: []const lir.Program.StaticDataExport) Allocator.Error!ContentNames {
         var self = ContentNames{ .allocator = allocator, .arena = collections.SingleThreadArena.init(allocator) };
         errdefer self.deinit();
@@ -930,6 +973,10 @@ pub const ContentNames = struct {
         sub.update(item.bytes);
         writeWord(&sub, item.alignment);
         writeWord(&sub, item.symbol_offset);
+        if (item.distinct) |id| {
+            sub.update("distinct");
+            writeWord(&sub, @backingInt(id));
+        }
         var low: u32 = no_back_reference;
         // Relocations are rendered in offset order; ones already in that
         // order are read in place.
@@ -1173,6 +1220,7 @@ pub const PreparedData = struct {
                 .relocations = relocations,
                 .program_local_name = !constant.is_exported and !constant.pool_image,
                 .pool_image = constant.pool_image,
+                .distinct = constant.distinct,
             };
             try items.put(a, item.name, .{ .item = item });
         }
@@ -3090,6 +3138,32 @@ fn testExport(name: []const u8, bytes: []const u8, relocations: []const lir.Prog
         .is_exported = is_exported,
         .relocations = relocations,
     };
+}
+
+test "distinct constants of equal content keep their own names, and so do the constants naming them" {
+    const allocator = std.testing.allocator;
+    const to_first = [_]DataRelocation{.{ .offset = 0, .name = "roc__d1_1", .addend = 0, .function = false }};
+    const to_second = [_]DataRelocation{.{ .offset = 0, .name = "roc__d2_1", .addend = 0, .function = false }};
+    for ([_]bool{ false, true }) |distinct_nodes| {
+        var first = testItem("roc__d1_1", "contents", &.{}, true);
+        first.distinct = if (distinct_nodes) @fromBackingInt(1) else null;
+        var second = testItem("roc__d2_1", "contents", &.{}, true);
+        second.distinct = if (distinct_nodes) @fromBackingInt(2) else null;
+        const items = [_]DataItem{ first, second, testItem("roc__d1", "pointer!", &to_first, true), testItem("roc__d2", "pointer!", &to_second, true) };
+        var names = try ContentNames.initItems(allocator, &items);
+        defer names.deinit();
+        try std.testing.expectEqual(!distinct_nodes, std.mem.eql(u8, names.of("roc__d1_1"), names.of("roc__d2_1")));
+        try std.testing.expectEqual(!distinct_nodes, std.mem.eql(u8, names.of("roc__d1"), names.of("roc__d2")));
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var collected = DistinctData{ .arena = arena.allocator() };
+        try collected.collect(&names);
+        try collected.collect(&names);
+        const data = try collected.toOwnedSlice();
+        try std.testing.expectEqual(@as(usize, if (distinct_nodes) 2 else 0), data.len);
+        for (data) |datum| try std.testing.expectEqualStrings(names.of(if (@backingInt(datum.id) == 1) "roc__d1_1" else "roc__d2_1"), datum.name);
+    }
 }
 
 fn testItem(name: []const u8, bytes: []const u8, relocations: []const DataRelocation, program_local_name: bool) DataItem {

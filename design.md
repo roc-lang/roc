@@ -22334,13 +22334,12 @@ none, since no evaluation loads them.
 
 The metadata lists the callable workers the unit's code emits, their capture
 shapes and worker recipes, and, for each type table and capture-record
-descriptor of the unit that a function value can capture, its immutable
+descriptor of the unit, its immutable
 inputs. Each worker, table and descriptor is named by its symbol in the unit's
 image. Descriptor inputs retain their nominal override scopes: each override
 is an explicit callable with its capture edges, not a method to resolve again
-from a type. A table belongs in the list when its worker's kind can be a
-function value (`isFunctionValueWorker`), and a node the image does not hold,
-because nothing the unit emits reaches it, is left out: no address can name it.
+from a type. A node the image does not hold, because nothing the unit emits
+reaches it, is left out: no address can name it.
 
 Lowering's explicit callable-worker inventory is intersected with the backend's
 emitted procedure inventory: dead workers have no symbol, and direct-call
@@ -22364,9 +22363,17 @@ captures follow the same immutable constant-graph rules as uncached evaluation.
 
 The evaluator identifies a function value's code, type table and
 capture-record descriptor by the addresses the value holds
-(`BoxyLinkedImages.origins`). A table's words begin with its inputs, so tables
-with different inputs are different data at different addresses, and an address
-names exactly one unit's table. The addresses of an image are indexed when a
+(`BoxyLinkedImages.origins`). A unit names its constants by content, so two
+constants with the same content are one symbol at one address. Tables of two
+workers, or of one worker at two override scopes, can have the same content and
+different recipes, so lowering marks every type table and capture-record
+descriptor with its identity in the program (`StaticDataExport.distinct`),
+which compaction keeps although it renumbers slots and renames symbols. The
+content name of such a constant digests the identity too, so no other constant
+shares its address, and an address names exactly one table or descriptor of one
+unit. The identity does not depend on whether metadata is recorded. The backend
+reports the name it gave each (`UnitPieces.Pieces.distinct_data`), which the
+metadata's symbols come from. The addresses of an image are indexed when a
 program storing function values first selects the image; a program storing none
 reads no metadata. A table or descriptor in no loaded unit is the evaluating
 program's own, which ends with its ordinal among that program's

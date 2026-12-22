@@ -1129,8 +1129,8 @@ const ImportedMetadata = struct {
     }
 };
 
-/// Whether a worker of `key` can be a function value, whose code and type
-/// table a stored function names.
+/// Whether a worker of `key` can be a function value, whose code a stored
+/// function names.
 fn isFunctionValueWorker(key: lower.WorkerKey) bool {
     return switch (key) {
         .template, .default, .root, .static_data, .inline_literal, .convert => false,
@@ -1138,23 +1138,16 @@ fn isFunctionValueWorker(key: lower.WorkerKey) bool {
     };
 }
 
-/// The unit image's symbols by name, as the unit's metadata names its
-/// functions and data.
-pub const ImageSymbols = std.StringHashMapUnmanaged(u32);
-
-/// The image symbol of the node of `reserved`, or null when the unit's image
-/// does not hold it: nothing the unit emits reaches it.
-fn nodeSymbol(allocator: Allocator, symbols: *const ImageSymbols, reserved: StaticDescs.Reserved) Allocator.Error!?u32 {
-    const name = try LirProgram.staticDataNodeSymbolName(allocator, @backingInt(reserved.slot), 1);
-    defer allocator.free(name);
-    return symbols.get(name);
-}
+/// The unit image's symbol of each type table and capture-record descriptor
+/// it holds, by identity (`StaticDescs.distinctId`). One it does not hold is
+/// absent: nothing the unit emits reaches it.
+pub const ImageSymbols = std.AutoHashMapUnmanaged(LirProgram.DistinctConstantId, u32);
 
 /// Record what reading a function value of the unit needs: the callable
 /// workers the backend emitted, and the immutable inputs of the type tables
-/// and capture-record descriptors its image holds that a function value can
-/// capture. `compiled` is the backend producer's procedure list, not a
-/// guessed reachability scan, and `symbols` its image's symbols.
+/// and capture-record descriptors its image holds. `compiled` is the backend
+/// producer's procedure list, not a guessed reachability scan, and `symbols`
+/// names the data its image holds.
 pub fn encodeMetadata(retained: *Retained, result: *LirProgram.Result, compiled: []const CompiledFunction, symbols: *const ImageSymbols) Allocator.Error![]const u8 {
     const program = retained.program;
     program.result = result.*;
@@ -1171,13 +1164,12 @@ pub fn encodeMetadata(retained: *Retained, result: *LirProgram.Result, compiled:
     const Record = struct { symbol: u32, leading: u32, elems: []const u32 };
     var tables: std.ArrayList(Table) = .empty;
     for (program.static_descs.unfilled_tables.items) |table| {
-        if (!isFunctionValueWorker(program.worker(table.worker).key)) continue;
-        const symbol = try nodeSymbol(allocator, symbols, table.reserved) orelse continue;
+        const symbol = symbols.get(StaticDescs.distinctId(table.reserved)) orelse continue;
         try tables.append(scratch.allocator(), .{ .symbol = symbol, .inputs = try graph.span(table.inputs) });
     }
     var records: std.ArrayList(Record) = .empty;
     for (program.static_descs.captured_records.items) |record| {
-        const symbol = try nodeSymbol(allocator, symbols, record.reserved) orelse continue;
+        const symbol = symbols.get(StaticDescs.distinctId(record.reserved)) orelse continue;
         try records.append(scratch.allocator(), .{ .symbol = symbol, .leading = record.leading, .elems = try graph.span(record.elems) });
     }
     try encodeCaptureGraph(&encoder, graph.nodes.items);
