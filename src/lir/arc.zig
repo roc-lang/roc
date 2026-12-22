@@ -3085,27 +3085,30 @@ const Inserter = struct {
             .dynamic,
             => arcInvariant("ARC representation shell did not have struct or tag union layout"),
         }
-        var absent = std.ArrayList(u32).empty;
-        defer absent.deinit(self.emission_allocator);
         if (all_rc_fields_absent) {
             if (absent_mask != 0) arcInvariant("ARC representation-shell alias mixed full and residual absent-field domains");
-            var slots = std.ArrayList(layout_mod.Store.RcSlot).empty;
-            defer slots.deinit(self.emission_allocator);
-            try self.layouts.appendRcSlots(self.emission_allocator, target_layout, 0, &slots);
-            for (slots.items) |slot| try absent.append(self.emission_allocator, slot.slot);
-            return try self.store.addU32Span(absent.items);
+            return try self.everyRcSlot(target_layout);
         }
 
         // The absent pieces' stored units, in the shell's own slots.
-        const container_unit, const first: u32 = if (shell_view) |view| blk: {
-            const placement = self.viewForEmission(view) orelse arcInvariant("ARC view shell named a local that is no view");
-            break :blk .{ self.unitOf(placement.root), placement.base };
-        } else .{ self.unitOf(assign.op.source), 0 };
+        const placement = if (shell_view) |view|
+            self.viewForEmission(view) orelse arcInvariant("ARC view shell named a local that is no view")
+        else
+            null;
+        const container_unit = self.unitOf(if (placement) |view| view.root else self.solution.representationSourceOf(assign.op.source));
         const container = self.dismantleFor(container_unit) orelse
             arcInvariant("ARC residual representation-shell alias has no committed field domain");
         if ((absent_mask & ~container.full_mask) != 0) {
             arcInvariant("ARC representation-shell alias exceeded its committed field domain");
         }
+        const first: u32 = if (placement) |view| view.base else switch (self.completeProjectionPlace(container, target_layout)) {
+            .fields_from => |slot| slot,
+            .within => |slot| {
+                const piece = container.pieceOf(slot) orelse arcInvariant("ARC container pieces missed a projection's slot");
+                if ((absent_mask & (@as(u64, 1) << piece)) == 0) return .empty();
+                return try self.everyRcSlot(target_layout);
+            },
+        };
         if (self.layouts.getLayout(target_layout).tag == .tag_union) {
             const piece = container.pieceOf(first) orelse arcInvariant("ARC container pieces missed a tag union slot");
             return if ((absent_mask & (@as(u64, 1) << piece)) != 0)
@@ -3113,8 +3116,55 @@ const Inserter = struct {
             else
                 .empty();
         }
+        var absent = std.ArrayList(u32).empty;
+        defer absent.deinit(self.emission_allocator);
         try self.appendAbsentSlots(container, ~absent_mask, target_layout, first, first, &absent);
         return try self.store.addU32Span(absent.items);
+    }
+
+    /// Every slot of a struct of `layout_idx` that holds a stored unit.
+    fn everyRcSlot(self: *Inserter, layout_idx: layout_mod.Idx) ResourceError!LIR.U32Span {
+        var rc_slots = std.ArrayList(layout_mod.Store.RcSlot).empty;
+        defer rc_slots.deinit(self.emission_allocator);
+        try self.layouts.appendRcSlots(self.emission_allocator, layout_idx, 0, &rc_slots);
+        const slots = try self.emission_allocator.alloc(u32, rc_slots.items.len);
+        defer self.emission_allocator.free(slots);
+        for (slots, rc_slots.items) |*slot, rc_slot| slot.* = rc_slot.slot;
+        return try self.store.addU32Span(slots);
+    }
+
+    const ProjectionPlace = union(enum) {
+        /// The projection is the container or a record nested in it, and its
+        /// slots start at this one of the container's.
+        fields_from: u32,
+        /// The projection is read out of the value in this one slot, so it
+        /// holds its stored units exactly when the container holds the slot.
+        within: u32,
+    };
+
+    /// Where a struct of `layout_idx` sits in `container`, when it is the
+    /// container or a complete projection of it. A complete projection covers
+    /// every stored unit of its root, so it lies along the one refcounted
+    /// field of each struct on the way to it.
+    fn completeProjectionPlace(self: *const Inserter, container: arc_dismantle.Container, layout_idx: layout_mod.Idx) ProjectionPlace {
+        var slot: u32 = 0;
+        var cursor = container.layout_idx;
+        while (cursor != layout_idx) {
+            const cursor_layout = self.layouts.getLayout(cursor);
+            if (cursor_layout.tag != .struct_) return .{ .within = slot };
+            const info = self.layouts.getStructInfo(cursor_layout);
+            var only: ?u32 = null;
+            for (0..info.fields.len) |index| {
+                const field = info.fields.get(@intCast(index));
+                if (field.is_padding or !self.layouts.layoutContainsRefcounted(self.layouts.getLayout(field.layout))) continue;
+                if (only != null) arcInvariant("ARC complete projection skipped a refcounted field of its root");
+                only = @intCast(index);
+            }
+            const position = only orelse arcInvariant("ARC complete projection's root holds no refcounted field");
+            slot += self.layouts.ownershipSlotBaseAt(cursor, position);
+            cursor = info.fields.get(position).layout;
+        }
+        return .{ .fields_from = slot };
     }
 
     const ViewShellShape = struct {
@@ -12395,6 +12445,59 @@ fn residualShellOf(f: *const ArcTest, target: LIR.LocalId) Allocator.Error!?[]co
         return out;
     }
     return null;
+}
+
+test "RC residual shell of a projection through a tag names the projection's own slots" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    // outer = { n: I64, tag: [A, B({ a: Str, b: Str, count: I64 })] }: the
+    // tag is one slot of `outer`, and the payload holds two of its own.
+    const payload_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = .str },
+        .{ .index = 1, .layout = .str },
+        .{ .index = 2, .layout = .i64 },
+    });
+    const tag_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{ .zst, payload_layout });
+    const outer_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = .i64 },
+        .{ .index = 1, .layout = tag_layout },
+    });
+    const a = try f.local(.str);
+    const b = try f.local(.str);
+    const count = try f.local(.i64);
+    const payload = try f.local(payload_layout);
+    const tag = try f.local(tag_layout);
+    const outer = try f.local(outer_layout);
+    const tag_view = try f.local(tag_layout);
+    const payload_view = try f.local(payload_layout);
+    const taken = try f.local(tag_layout);
+    const call_result = try f.local(.i64);
+    const shell = try f.local(payload_layout);
+    const result = try f.local(.i64);
+
+    const ret = try f.ret(result);
+    const read_count = try f.assignRefField(result, shell, 2, ret);
+    const alias_shell = try f.assignRefLocal(shell, payload_view, read_count);
+    const consume_tag = try f.assignCall(call_result, &.{taken}, alias_shell);
+    const take_tag = try f.assignRefField(taken, outer, 1, consume_tag);
+    const read_payload = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = payload_view,
+        .op = .tagPayloadStruct(tag_view, 1, 1),
+        .next = take_tag,
+    } }, .test_fixture);
+    const read_tag = try f.assignRefField(tag_view, outer, 1, read_payload);
+    const make_outer = try f.assignStruct(outer, &.{ count, tag }, read_tag);
+    const make_tag = try f.assignTag(tag, 1, payload, make_outer);
+    const make_payload = try f.assignStruct(payload, &.{ a, b, count }, make_tag);
+    const make_count = try f.assignI64(count, 1, make_payload);
+    const make_b = try f.assignFreshStr(b, make_count);
+    const body = try f.assignFreshStr(a, make_b);
+    _ = try f.addProc(&.{}, body, .i64);
+    try f.run();
+
+    const absent = (try residualShellOf(&f, shell)).?;
+    defer testing.allocator.free(absent);
+    try testing.expectEqualSlices(u32, &.{ 0, 1 }, absent);
 }
 
 test "RC field takes reach a record nested in a dying record through repeated views" {
