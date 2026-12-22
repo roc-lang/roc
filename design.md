@@ -33068,6 +33068,18 @@ kept items down the same way: it can stop at an `Err`, and a swap leaves
 every slot holding a live item, so the list is released like any other on
 that path.
 
+`Dict.keep_if` filters its entry list with `List.keep_if`, and so do the Dict
+and Set filters built on it. When no entry was dropped, every entry kept its
+index, so the bucket table is still right and passes through unread. Otherwise
+the table is rebuilt. `dict_empty_table` picks the table to fill: it empties
+the old one in place when `list_owned_unique` says nothing else refers to it
+and it is no larger than the entry list's room calls for, and otherwise
+allocates one for the entries that were kept, or none when no entry was. A
+shared table is therefore never copied, and a table never outlives the room
+that justified its size. `Dict.clear` picks its table the same way, except that
+a new one is sized for the entry list's room, because a cleared dictionary
+keeps its capacity.
+
 `list_map_can_reuse` is not a uniqueness-inference site. Its answer also
 depends on the layout decision below, and `List.map` asks it once per call
 rather than once per item, so a proof would remove one count read per map.

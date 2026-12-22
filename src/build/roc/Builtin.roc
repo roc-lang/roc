@@ -6734,11 +6734,14 @@ Builtin :: [].{
 					# rather than copy it.
 					HashMap({ entries, buckets: [], max_entries_before_grow: 0, shifts: dict_shifts_for_current_seed(dict_initial_shifts) })
 				} else {
+					room = List.capacity(entries).min(data.max_entries_before_grow)
+					table = { buckets: data.buckets, max_entries_before_grow: data.max_entries_before_grow, shifts: data.shifts }
+					metadata = dict_empty_table(table, room, room)
 					HashMap({
 						entries,
-						buckets: List.map(data.buckets, |_| dict_empty_bucket),
-						max_entries_before_grow: data.max_entries_before_grow,
-						shifts: data.shifts,
+						buckets: metadata.buckets,
+						max_entries_before_grow: metadata.max_entries_before_grow,
+						shifts: metadata.shifts,
 					})
 				}
 			}
@@ -7060,24 +7063,36 @@ Builtin :: [].{
 		##            .keep_if(|(_k, v)| v >= 18)
 		##            .len() == 2
 		## ```
+		## ## Performance Details
+		##
+		## A unique dictionary (nothing else refers to its storage) is filtered in
+		## place. It allocates nothing and keeps its capacity.
+		##
+		## If the dictionary is shared and every pair is kept, Roc returns the
+		## original dictionary unaltered. Otherwise the result gets storage of its
+		## own, sized for the pairs it had and kept rather than for any extra
+		## capacity the original had reserved.
 		keep_if : Dict(k, v), ((k, v) -> Bool) -> Dict(k, v)
 			where [k.to_hash : k, Hasher -> Hasher]
 		keep_if = |dict, predicate| match dict {
 			HashMap(data) => {
 				length = List.len(data.entries)
-				var $entries = List.with_capacity(length)
-				var $index = 0
-				while $index < length {
-					(key, value) = list_get_unsafe(data.entries, $index)
-					if predicate((key, value)) {
-						$entries = List.append($entries, (key, value))
+				entries = List.keep_if(data.entries, predicate)
+				kept = List.len(entries)
+				if kept == length {
+					# Every entry kept its index, so the bucket table still
+					# describes them.
+					HashMap({ entries, buckets: data.buckets, max_entries_before_grow: data.max_entries_before_grow, shifts: data.shifts })
+				} else {
+					table = { buckets: data.buckets, max_entries_before_grow: data.max_entries_before_grow, shifts: data.shifts }
+					metadata = dict_empty_table(table, List.capacity(entries), kept)
+					if List.is_empty(metadata.buckets) {
+						Dict.empty()
+					} else {
+						buckets = dict_fill_buckets_from_entries(metadata.buckets, entries, metadata.shifts)
+						HashMap({ entries, buckets, max_entries_before_grow: metadata.max_entries_before_grow, shifts: metadata.shifts })
 					}
-					$index = $index + 1
 				}
-				empty_buckets = List.map(data.buckets, |_| dict_empty_bucket)
-				shifts = dict_shifts_for_current_seed(data.shifts)
-				buckets = dict_fill_buckets_from_entries(empty_buckets, $entries, shifts)
-				HashMap({ entries: $entries, buckets, max_entries_before_grow: data.max_entries_before_grow, shifts })
 			}
 		}
 
@@ -7092,6 +7107,9 @@ Builtin :: [].{
 		##            .drop_if(|(_k, v)| v >= 18)
 		##            .len() == 1
 		## ```
+		## ## Performance Details
+		##
+		## `Dict.drop_if` has the same performance characteristics as [Dict.keep_if].
 		drop_if : Dict(k, v), ((k, v) -> Bool) -> Dict(k, v)
 			where [k.to_hash : k, Hasher -> Hasher]
 		drop_if = |dict, predicate| Dict.keep_if(dict, |pair| !predicate(pair))
@@ -24595,6 +24613,34 @@ dict_allocate_buckets_for_capacity = |requested| {
 			max_entries_before_grow: dict_max_entries_for_bucket_count(bucket_count),
 			shifts,
 		}
+	}
+}
+
+# Returns an empty bucket table to fill for an entry list with room for
+# `entries_capacity` entries. The given table is emptied in place when nothing
+# else refers to it and it is no larger than that room calls for. Otherwise it
+# is released, and the result is a new table for `needed` entries, so neither a
+# shared table nor one that has outlived its entry list's room is ever copied.
+dict_empty_table : Dict.DictMetadata, U64, U64 -> Dict.DictMetadata
+dict_empty_table = |table, entries_capacity, needed| {
+	room = entries_capacity.min(table.max_entries_before_grow)
+	fits = dict_actual_shifts(table.shifts) >= dict_shifts_for_capacity(room)
+	buckets = list_map_prepare_reuse(table.buckets)
+	if fits and list_owned_unique(buckets) == 1 {
+		bucket_count = List.len(buckets)
+		var $emptied = buckets
+		var $index = 0
+		while $index < bucket_count {
+			$emptied = list_move_in_unsafe($emptied, $index, dict_empty_bucket)
+			$index = $index + 1
+		}
+		{
+			buckets: $emptied,
+			max_entries_before_grow: table.max_entries_before_grow,
+			shifts: dict_shifts_for_current_seed(table.shifts),
+		}
+	} else {
+		dict_allocate_buckets_for_capacity(needed)
 	}
 }
 
