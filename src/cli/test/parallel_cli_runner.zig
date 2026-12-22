@@ -13351,10 +13351,13 @@ fn customBoxyTestOutcomeFiles(io: std.Io, allocator: Allocator, env: *const Case
     if (writeCaseFile(io, allocator, timer, dir, "Lib.roc", lib)) |failure| return failure;
     if (writeCaseFile(io, allocator, timer, dir, "Main.roc", main_source)) |failure| return failure;
 
-    // Cold, then unchanged: every root runs once, then none.
-    if (expectOutcomeRun(io, allocator, &isolated, timer, timeout_ms, main_path, opt_arg, "cold", 6)) |failure| return failure;
+    // Cold, then unchanged: every root runs once, then none. The two whose
+    // own condition failed run a second time, in a compilation of Main that
+    // records their values and files its outcomes under its own key
+    // (design.md "Only a failure pays for its diagram").
+    if (expectOutcomeRun(io, allocator, &isolated, timer, timeout_ms, main_path, opt_arg, "cold", 8)) |failure| return failure;
     if (expectOutcomeRun(io, allocator, &isolated, timer, timeout_ms, main_path, opt_arg, "unchanged", 0)) |failure| return failure;
-    if (expectTestOutcomeFileCount(io, allocator, timer, cache_root, "unchanged", 1)) |failure| return failure;
+    if (expectTestOutcomeFileCount(io, allocator, timer, cache_root, "unchanged", 2)) |failure| return failure;
 
     // Main's checked artifact key covers its import closure, so any edit to
     // Lib names a new file for Main and its roots run again, as does
@@ -13362,19 +13365,20 @@ fn customBoxyTestOutcomeFiles(io: std.Io, allocator: Allocator, env: *const Case
     const edited_lib = std.mem.replaceOwned(u8, allocator, lib, "x + 1", "x + 2") catch |err|
         return customInfraFailure(allocator, timer, "edit: {}", .{err});
     if (writeCaseFile(io, allocator, timer, dir, "Lib.roc", edited_lib)) |failure| return failure;
-    if (expectOutcomeRun(io, allocator, &isolated, timer, timeout_ms, main_path, opt_arg, "imported function edit", 6)) |failure| return failure;
+    if (expectOutcomeRun(io, allocator, &isolated, timer, timeout_ms, main_path, opt_arg, "imported function edit", 8)) |failure| return failure;
     if (expectOutcomeRun(io, allocator, &isolated, timer, timeout_ms, main_path, opt_arg, "imported function edit rerun", 0)) |failure| return failure;
-    if (expectTestOutcomeFileCount(io, allocator, timer, cache_root, "imported function edit", 2)) |failure| return failure;
+    if (expectTestOutcomeFileCount(io, allocator, timer, cache_root, "imported function edit", 4)) |failure| return failure;
     if (writeCaseFile(io, allocator, timer, dir, "Lib.roc", lib)) |failure| return failure;
     if (expectOutcomeRun(io, allocator, &isolated, timer, timeout_ms, main_path, opt_arg, "imported function restored", 0)) |failure| return failure;
 
-    // Editing one test in Main names a new file for Main and reruns its roots.
+    // Editing one test in Main names a new file for Main and reruns its
+    // roots. The edited test passes, so one failure is diagrammed.
     const edited_main = std.mem.replaceOwned(u8, allocator, main_source, "7 == 8", "7 == 7") catch |err|
         return customInfraFailure(allocator, timer, "edit: {}", .{err});
     if (writeCaseFile(io, allocator, timer, dir, "Main.roc", edited_main)) |failure| return failure;
-    if (expectOutcomeRun(io, allocator, &isolated, timer, timeout_ms, main_path, opt_arg, "own test edit", 6)) |failure| return failure;
+    if (expectOutcomeRun(io, allocator, &isolated, timer, timeout_ms, main_path, opt_arg, "own test edit", 7)) |failure| return failure;
     if (expectOutcomeRun(io, allocator, &isolated, timer, timeout_ms, main_path, opt_arg, "own test edit rerun", 0)) |failure| return failure;
-    if (expectTestOutcomeFileCount(io, allocator, timer, cache_root, "own test edit", 3)) |failure| return failure;
+    if (expectTestOutcomeFileCount(io, allocator, timer, cache_root, "own test edit", 6)) |failure| return failure;
 
     // Restoring Main's bytes finds its earlier file again.
     if (writeCaseFile(io, allocator, timer, dir, "Main.roc", main_source)) |failure| return failure;
@@ -13412,16 +13416,16 @@ fn customBoxyTestOutcomeFiles(io: std.Io, allocator: Allocator, env: *const Case
         .run => |run| run,
         .failure => |failure| return failure,
     };
-    if (no_cache.executed != 6) return customFailure(allocator, timer, "--no-cache executed {d} test roots, expected 6", .{no_cache.executed});
+    if (no_cache.executed != 8) return customFailure(allocator, timer, "--no-cache executed {d} test roots, expected 8", .{no_cache.executed});
     if (expectTestOutcomeFileCount(io, allocator, timer, cache_root, "--no-cache", 0)) |failure| return failure;
-    for ([_]u64{ 6, 0 }, [_][]const u8{ "specialized cold", "specialized rerun" }) |executed, step| {
+    for ([_]u64{ 8, 0 }, [_][]const u8{ "specialized cold", "specialized rerun" }) |executed, step| {
         const run = switch (runOutcomeCase(io, allocator, &isolated, timer, timeout_ms, main_path, &.{ "test", opt_arg, "--specialize=yes" })) {
             .run => |run| run,
             .failure => |failure| return failure,
         };
         if (run.executed != executed) return customFailure(allocator, timer, "{s}: executed {d} test roots, expected {d}", .{ step, run.executed, executed });
     }
-    if (expectTestOutcomeFileCount(io, allocator, timer, cache_root, "--specialize=yes", 1)) |failure| return failure;
+    if (expectTestOutcomeFileCount(io, allocator, timer, cache_root, "--specialize=yes", 2)) |failure| return failure;
 
     // A root that overflowed its stack observed the program under its fixed
     // stack budget, so its outcome is reused like its neighbour's, and the

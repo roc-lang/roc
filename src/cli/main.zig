@@ -13675,6 +13675,10 @@ const CliTestPlanModule = struct {
     module: BuildEnv.CompiledModuleInfo,
     artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
     test_roots: []check.CheckedArtifact.RootRequest,
+    /// Each source root's position among all of its module's test roots
+    /// (`boxy_unit.testRootRequests`), which names its test unit's wrapper
+    /// whether or not the plan selects the roots before it.
+    unit_root_indices: []u32,
     /// Complete reporting-plan slot for each source root, independent of the subset.
     result_indices: []u32,
     /// For each source root, the index of its outcome in the module's
@@ -13693,6 +13697,7 @@ const CliTestPlanModule = struct {
 
     fn deinit(self: *CliTestPlanModule, allocator: Allocator) void {
         allocator.free(self.test_roots);
+        allocator.free(self.unit_root_indices);
         allocator.free(self.result_indices);
         allocator.free(self.reused);
         if (self.outcome_file) |*file| file.deinit(allocator);
@@ -13846,19 +13851,35 @@ fn collectTestRootRequests(
     artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
     selection: cli_args.PureSelection,
     selected: CliTestExpects,
-) Allocator.Error![]check.CheckedArtifact.RootRequest {
+) Allocator.Error!CollectedTestRoots {
     var roots = std.ArrayList(check.CheckedArtifact.RootRequest).empty;
     errdefer roots.deinit(allocator);
-    if (!selection.runsPure()) return try roots.toOwnedSlice(allocator);
-
-    for (artifact.root_requests.requests.items()) |root| {
-        if (root.kind != .test_expect or root.requires_pairing) continue;
-        if (!selected.contains(module, testRootRegion(module.semantic.env, root.source))) continue;
-        try roots.append(allocator, root);
+    var unit_root_indices = std.ArrayList(u32).empty;
+    errdefer unit_root_indices.deinit(allocator);
+    if (selection.runsPure()) {
+        var next_unit_root: u32 = 0;
+        for (artifact.root_requests.requests.items()) |root| {
+            if (root.kind != .test_expect) continue;
+            const unit_root = next_unit_root;
+            next_unit_root += 1;
+            if (root.requires_pairing) continue;
+            if (!selected.contains(module, testRootRegion(module.semantic.env, root.source))) continue;
+            try roots.append(allocator, root);
+            try unit_root_indices.append(allocator, unit_root);
+        }
     }
 
-    return try roots.toOwnedSlice(allocator);
+    const owned_roots = try roots.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_roots);
+    return .{ .roots = owned_roots, .unit_root_indices = try unit_root_indices.toOwnedSlice(allocator) };
 }
+
+/// A module's selected test roots, with each one's position among all of the
+/// module's test roots (`CliTestPlanModule.unit_root_indices`).
+const CollectedTestRoots = struct {
+    roots: []check.CheckedArtifact.RootRequest,
+    unit_root_indices: []u32,
+};
 
 /// The top-level expects a run of the `roc test` pipeline selects.
 const CliTestExpects = union(enum) {
@@ -13936,8 +13957,10 @@ fn buildCliTestPlan(
             .fetched, .compiler_owned => continue,
         }
         const artifact = module.semantic.checked_artifact orelse continue;
-        const test_roots = try collectTestRootRequests(ctx.gpa, module, artifact, selection, selected);
+        const collected = try collectTestRootRequests(ctx.gpa, module, artifact, selection, selected);
+        const test_roots = collected.roots;
         errdefer ctx.gpa.free(test_roots);
+        errdefer ctx.gpa.free(collected.unit_root_indices);
 
         // An expect's condition is a `Bool`, so its root is ineligible only
         // when checking rejected code in the condition itself and left it no
@@ -13993,6 +14016,7 @@ fn buildCliTestPlan(
         }
         if (test_roots.len == 0) {
             ctx.gpa.free(test_roots);
+            ctx.gpa.free(collected.unit_root_indices);
             continue;
         }
 
@@ -14020,6 +14044,7 @@ fn buildCliTestPlan(
             .module = module,
             .artifact = artifact,
             .test_roots = test_roots,
+            .unit_root_indices = collected.unit_root_indices,
             .result_indices = result_indices,
             .reused = reused,
         });
@@ -16139,6 +16164,7 @@ fn checkCliOutcomeOwnership(operation: CliOutcomeOwnershipTest) (Allocator.Error
         },
         .artifact = undefined,
         .test_roots = &roots,
+        .unit_root_indices = &indices,
         .result_indices = &indices,
         .reused = &reused,
         .outcome_file = .{ .key = identity, .outcomes = &outcomes, .bytes = null, .bytes_allocator = allocator },
@@ -16878,9 +16904,9 @@ fn runUnitImageTestPlan(
         const roots = try ctx.gpa.alloc(eval.Inspected.UnitImageBoolRoot, planned.runCount());
         errdefer ctx.gpa.free(roots);
         var cursor: usize = 0;
-        for (planned.test_roots, planned.reused, 0..) |root, reused, root_index| {
+        for (planned.test_roots, planned.reused, planned.unit_root_indices) |root, reused, root_index| {
             if (reused != .none) continue;
-            const entry = program.wrappers.get(.{ .module = module, .root_index = @intCast(root_index) }) orelse
+            const entry = program.wrappers.get(.{ .module = module, .root_index = root_index }) orelse
                 base.invariant("roc test invariant violated: no loaded test unit exports the wrapper of root {d} of module {s}", .{ root_index, planned.module.semantic.env.qualifiedModuleName() });
             roots[cursor] = .{ .entry = entry };
             cursor += 1;

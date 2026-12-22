@@ -4907,7 +4907,8 @@ computes the same values every time it runs. The second compilation starts
 from the modules with failures and compiles only them and what they import
 (`BuildEnv.diagramStarts`): a module that imports one of them is not needed,
 and would have to be compiled again if it were, because its cache key names
-its imports. The imports come from the first run's cache entries, and running
+its imports. When the root file or its platform's root file is among them, the
+second compilation starts from the root file as the first did. The imports come from the first run's cache entries, and running
 the same failing test again finds the recording modules in the cache too, with
 their outcomes ("Test outcome files").
 
@@ -4930,7 +4931,8 @@ are those of a module whose source changed.
 #### Captures are canonicalization sugar
 
 `Can` rewrites the final expression of an expect that records its values so
-that it stores each intermediate value as it is computed. The rewrite uses only CIR that exists for other reasons
+that it stores each intermediate value as it is computed. The rewrite uses
+only CIR that exists for other reasons
 (`s_var`, `s_reassign`, `s_decl`, `e_block`, `e_if`, `e_list`, a call to
 `Str.inspect`, `e_expect_err`, and the builtin `Try` tags), so checking,
 both post-check lowerings, LIR, ARC and every backend handle a diagrammed

@@ -1492,10 +1492,11 @@ pub const BuildEnv = struct {
     }
 
     /// The modules this build starts from in place of its root file: the ones
-    /// it diagrams, unless they include a file the build starts from anyway,
-    /// which imports the others. A package whose source root the caller
-    /// chose resolves its imports through its root module, so a build of one
-    /// starts there.
+    /// it diagrams, unless they include a file the build starts from anyway:
+    /// its root file, which imports the others, or its platform's, which
+    /// needs the root file to supply what it requires. A package whose source
+    /// root the caller chose resolves its imports through its root module, so
+    /// a build of one starts there.
     fn diagramStarts(self: *const BuildEnv, pkg_root_file: []const u8) ?*const ExpectDiagramDemand.Modules {
         const modules = switch (self.expect_diagram_demand) {
             .effectful, .every => return null,
@@ -1503,6 +1504,11 @@ pub const BuildEnv = struct {
         };
         if (self.root_source_dir_override != null) return null;
         if (modules.contains(self.entry_module_abs orelse pkg_root_file)) return null;
+        if (self.selected_platform_package_name) |platform_name| {
+            const platform = self.packages.get(platform_name) orelse
+                base.invariant("build env invariant violated: the selected platform names no package", .{});
+            if (modules.contains(platform.root_file)) return null;
+        }
         return modules;
     }
 
