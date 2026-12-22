@@ -10,7 +10,6 @@ const base = @import("base");
 const dev_diagnostics = base.dev_diagnostics;
 const collections = @import("collections");
 
-const LIR = @import("lir_core").LIR;
 const Common = @import("../common.zig");
 const LiteralDemand = @import("../literal_demand.zig");
 const AnyAll = collections.AnyAll;
@@ -16022,7 +16021,7 @@ const Builder = struct {
         const demands = view.templates.templateDemands(&template);
         if (demands.len != subst.len) Common.invariant("specialization substitution length differed from its template's demand vector");
         const types_ = &self.program.types;
-        if (types_.span(functionShape(types_, fn_ty, "a demand-shaped request's type was not a function").args).len > LIR.tracked_param_count) return null;
+        if (types_.span(functionShape(types_, fn_ty, "a demand-shaped request's type was not a function").args).len > Common.max_demand_shaped_params) return null;
         const name_store = &self.program.names;
         var changed = false;
         const shaped = try self.evidence_arena.allocator().alloc(SealedSubstSlot, subst.len);

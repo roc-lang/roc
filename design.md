@@ -25100,7 +25100,7 @@ requests that agree on everything their body demands reuse one
 specialization. A request is not shaped when a slot is a checking error, when
 its function is also used as a value (a value's type is the program's), when
 its identity depends on its lexical context or a codec contract, when it has
-more parameters than ARC tracks modes for (`LIR.tracked_param_count`, past which
+more parameters than ARC tracks modes for (`max_demand_shaped_params`, past which
 every position is owned, while a parameter holding a hole must be borrowed), or
 when the shaped signature would hold, anywhere in an argument or the result, a
 type Lambda Solved could change (`LayoutKey.solvingCanChange`): a function, a boxed
@@ -25165,9 +25165,11 @@ such a parameter a join parameter that each loop jump rebinds. That join
 parameter carries no ownership unit, and rebinding it demands nothing of its
 value: a value holding a hole comes only from the procedure's parameters, so
 every value the loop rebinds it to is a borrow of a parameter that lives for
-the whole call. Two invariants pin this: requesting a
-refcount operation on such a value fails, and so does a procedure signature
-that owns such a parameter. The interpreter's refcount-effect conformance
+the whole call. When the loop carries a record parameter's fields separately,
+the join parameter is a local of its own rather than one of the procedure's
+parameters, and the solver binds it as a borrow with no lender. Two invariants
+pin this: requesting a refcount operation on such a value fails, and so does a
+procedure signature that owns such a parameter. The interpreter's refcount-effect conformance
 observer names what such a value's fields without a hole reach, and the
 allocation of each list or box header that holds one, but nothing behind that
 header.

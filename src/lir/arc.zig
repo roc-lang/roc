@@ -22734,6 +22734,57 @@ test "RC pinned signature borrows a record parameter holding a demand hole" {
     try f.expectRc(param, 0, 0, 0);
 }
 
+test "RC loop parameter carrying a field that holds a demand hole owns no unit" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    const hole = try f.layouts.insertLayout(layout_mod.Layout.hole());
+    const list_hole = try f.layouts.insertList(hole);
+    const shaped = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = list_hole },
+        .{ .index = 1, .layout = .u64 },
+    });
+
+    // A tail loop over a demand-shaped procedure that swaps its two record
+    // parameters and never reads their lists. The loop carries each list as a
+    // join parameter of its own.
+    const left = try f.local(shaped);
+    const right = try f.local(shaped);
+    const again = try f.local(.i64);
+    const answer = try f.local(.u64);
+    const left_items = try f.local(list_hole);
+    const right_items = try f.local(list_hole);
+    const carried_left = try f.local(list_hole);
+    const carried_right = try f.local(list_hole);
+    const saved = try f.local(list_hole);
+    const loop = f.freshJoinPointId();
+
+    const back_jump = try f.store.addCFStmt(.{ .jump = .{ .target = loop } }, .test_fixture);
+    const write_right = try f.setLocal(carried_right, saved, .initialize_join_param, back_jump);
+    const write_left = try f.setLocal(carried_left, carried_right, .initialize_join_param, write_right);
+    const save_left = try f.assignRefLocal(saved, carried_left, write_left);
+    const loop_body = try f.switchStmt(again, save_left, try f.ret(answer), null);
+
+    const entry_jump = try f.store.addCFStmt(.{ .jump = .{ .target = loop } }, .test_fixture);
+    const enter_right = try f.setLocal(carried_right, right_items, .initialize_join_param, entry_jump);
+    const read_right = try f.assignRefField(right_items, right, 0, enter_right);
+    const enter_left = try f.setLocal(carried_left, left_items, .initialize_join_param, read_right);
+    const read_left = try f.assignRefField(left_items, left, 0, enter_left);
+    const body = try f.store.addCFStmt(.{ .join = .{
+        .id = loop,
+        .params = try f.span(&.{ carried_left, carried_right }),
+        .body = loop_body,
+        .remainder = read_left,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{ left, right, again, answer }, body, .u64);
+
+    try f.run();
+
+    for ([_]LIR.LocalId{ left, right, left_items, right_items, carried_left, carried_right, saved }) |local| {
+        try f.expectRc(local, 0, 0, 0);
+    }
+}
+
 test "ARC ownership iteration skips absent resources and preserves release order" {
     var arena = collections.SingleThreadArena.init(testing.allocator);
     defer arena.deinit();

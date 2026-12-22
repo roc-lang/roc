@@ -4654,11 +4654,19 @@ fn liftVisibilitySeed(solver: *Solver, local: LIR.LocalId) SolveError!void {
 /// Whether a join parameter carries an ownership unit into its body. One
 /// holding a demand hole carries none (design.md "Specialization By
 /// Demand"): only a tail loop over a demand-shaped procedure binds such a
-/// parameter, which is one of that procedure's own parameters, borrowed by
-/// its type, and every value the loop rebinds it to holds a hole too, so it
-/// is a borrow of one of those parameters, which live for the whole call.
+/// parameter, which is one of that procedure's own parameters or carries a
+/// field of one, and every value the loop rebinds it to holds a hole too, so
+/// it is a borrow of one of those parameters, which live for the whole call.
 fn joinParamCarriesUnit(solver: *const Solver, param: LIR.LocalId) bool {
     return !solver.layouts.layoutHoldsHole(solver.store.getLocal(param).layout_idx);
+}
+
+fn isProcParam(solver: *const Solver, proc_index: u32, local: LIR.LocalId) bool {
+    const args = solver.store.getLocalSpan(solver.store.getProcSpecImmediate(@fromBackingInt(proc_index)).args);
+    for (0..GuardedList.borrowLen(args)) |position| {
+        if (GuardedList.at(args, position) == local) return true;
+    }
+    return false;
 }
 
 /// The binding facts of an `assign_struct` or `assign_tag`. Its layout is
@@ -5052,7 +5060,12 @@ fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) 
             const params = store.getLocalSpan(join_stmt.params);
             for (0..GuardedList.borrowLen(params)) |param_index| {
                 const param = GuardedList.at(params, param_index);
-                if (!joinParamCarriesUnit(solver, param)) continue;
+                if (!joinParamCarriesUnit(solver, param)) {
+                    // A procedure parameter's signature binds it borrowed; any
+                    // other is a borrow whose lenders outlive the loop.
+                    if (!isProcParam(solver, proc_index, param)) try solver.binding_facts.append(allocator, .{ .immortal = param });
+                    continue;
+                }
                 if (solver.domain.indexOf(param)) |arc_index| solver.join_param.set(arc_index);
                 try solver.unique_facts.append(allocator, .{ .join_target = param });
             }
