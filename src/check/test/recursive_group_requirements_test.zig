@@ -73,3 +73,44 @@ test "a definition's requirements on types its own type does not mention leave i
 
     try test_env.assertDefType("count", "U64 -> Str");
 }
+
+test "a recursion that grows a type through an unannotated definition is reported once" {
+    var test_env = try TestEnv.init("Test",
+        \\rec : a, U64 -> Str where [a.Json.Encodable([])]
+        \\rec = |x, n| help(x, 7, n)
+        \\help = |x, y, n| if n == 0 Json.to_str({ x, y }) else rec([x], n - 1)
+    );
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeError("Polymorphic Recursion");
+}
+
+test "a recursive use that changes the type of a method its target shares is a type mismatch" {
+    var test_env = try TestEnv.init("Test",
+        \\Upper := [Upper].{
+        \\    encode_dec : Dec, Str -> Try(Str, [])
+        \\    encode_dec = |d, out| Ok("${out}U${d.to_str()}")
+        \\    encode_u8 : U8, Str -> Try(Str, [])
+        \\    encode_u8 = |d, out| Ok("${out}U${d.to_str()}")
+        \\}
+        \\Lower := [Lower].{
+        \\    encode_dec : Dec, Str -> Try(Str, [])
+        \\    encode_dec = |d, out| Ok("${out}l${d.to_str()}")
+        \\    encode_u8 : U8, Str -> Try(Str, [])
+        \\    encode_u8 = |d, out| Ok("${out}l${d.to_str()}")
+        \\}
+        \\enc : v, fmt -> Str where [v.encoder_for : fmt -> (v, Str -> Try(Str, []))]
+        \\enc = |v, fmt| {
+        \\    V : v
+        \\    Ok(s) = V.encoder_for(fmt)(v, "")
+        \\    s
+        \\}
+        \\run : fmt, U64 -> Str where [fmt.encode_dec : Dec, Str -> Try(Str, []), fmt.encode_u8 : U8, Str -> Try(Str, [])]
+        \\run = |f, n| go(f, 7, n)
+        \\
+        \\go = |f, y, n| if n == 0 enc(y, f) else run(Lower.Lower, n - 1)
+    );
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeError("Type Mismatch");
+}

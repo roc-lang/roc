@@ -777,6 +777,10 @@ pending_predeclared_use_relations: std.ArrayListUnmanaged(PendingPredeclaredUseR
 /// Backing storage for `PendingPredeclaredUseRelation.fresh`. Reclaimed once
 /// no relation is pending.
 predeclared_relation_vars: std.ArrayListUnmanaged(Var) = .empty,
+/// The annotations of finished top-level definitions that share a variable of
+/// their own scheme with a group still open: the boundary that quantifies the
+/// variable publishes the scheme (`PredeclaredSlots.open_at`).
+open_predeclared_schemes: std.ArrayListUnmanaged(CIR.Annotation.Idx) = .empty,
 /// The block-local (`s_decl`) analogue of `predeclared_scheme_vars`, keyed by
 /// pattern and live only while the local def is in flight (entries are
 /// removed when the statement finishes). The value is the def's annotation,
@@ -1573,8 +1577,7 @@ captured_scheme_owners: std.AutoHashMapUnmanaged(Var, void) = .empty,
 /// The top-level definition each scheme root belongs to, for the roots
 /// `DefActivity` activates.
 scheme_owner_defs: std.AutoHashMapUnmanaged(Var, CIR.Def.Idx) = .empty,
-/// The local function each scheme root of an annotated local function belongs
-/// to. An unannotated one's scheme root is its binding pattern's variable.
+/// The binding pattern of the local function each scheme root belongs to.
 scheme_owner_local_procedures: std.AutoHashMapUnmanaged(Var, CIR.Pattern.Idx) = .empty,
 /// Every reference to a definition whose requirements were not final when the
 /// reference was checked. Each open group frame owns a suffix
@@ -1585,10 +1588,11 @@ in_flight_references: std.ArrayListUnmanaged(InFlightReference) = .empty,
 /// definition whose group is open, so a reference to one is an in-flight
 /// reference too.
 in_flight_group_members: collections.DenseMapUnmanaged(CIR.Def.Idx, void) = .empty,
-/// Local names bound to a bare in-flight reference (`g = f`), with the
-/// reference each one names. Binding the name uses nothing; each lookup of the
-/// name is a reference to that definition.
-in_flight_aliases: collections.DenseMapUnmanaged(CIR.Pattern.Idx, InFlightAlias) = .empty,
+/// Local bindings that hold an in-flight reference, so a lookup of one is an
+/// in-flight reference too.
+in_flight_locals: collections.DenseMapUnmanaged(CIR.Pattern.Idx, InFlightLocal) = .empty,
+/// Backing storage for `InFlightLocal.quantified`.
+in_flight_local_vars: std.ArrayListUnmanaged(Var) = .empty,
 /// Whether this module declares a method in a function body. Only such a
 /// method can be a local procedure, so no dispatch selects one otherwise.
 module_declares_local_methods: ?bool = null,
@@ -2153,6 +2157,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .waiting_predeclared_dispatch_uses = .boundary,
     .pending_predeclared_use_relations = .boundary,
     .predeclared_relation_vars = .keyed,
+    .open_predeclared_schemes = .boundary,
     .predeclared_local_annotations = .lexical,
     .hole_shared_schemes = .keyed,
     .hole_shared_vars = .keyed,
@@ -2372,7 +2377,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scheme_owner_local_procedures = .keyed,
     .in_flight_references = .frame_partitioned,
     .in_flight_group_members = .frame_partitioned,
-    .in_flight_aliases = .frame_partitioned,
+    .in_flight_locals = .frame_partitioned,
+    .in_flight_local_vars = .frame_partitioned,
     .component_derivation_by_child_fn_var = .keyed,
     .module_declares_local_methods = .keyed,
     .local_method_names = .keyed,
@@ -3768,9 +3774,12 @@ const InFlightReference = struct {
     /// The definition the reference is in, or null for one no definition's
     /// scheme encloses.
     user: collections.OptionalId(CIR.Def.Idx),
-    target: CIR.Def.Idx,
+    target: InFlightTarget,
     /// The scheme root the reference was made under.
     owner: collections.OptionalId(Var),
+    /// The local name whose whole right-hand side the reference is (`g = f`).
+    /// Binding the name uses nothing; each lookup of the name does.
+    binding: collections.OptionalId(CIR.Pattern.Idx) = .none,
     /// Where a requirement the reference leaves undetermined is reported.
     expr: collections.OptionalId(CIR.Expr.Idx),
     use: Use,
@@ -3784,10 +3793,23 @@ const InFlightReference = struct {
     };
 };
 
-/// The definition a local name stands for, and the expression that named it.
-const InFlightAlias = struct {
-    target: CIR.Def.Idx,
-    expr: CIR.Expr.Idx,
+const InFlightTarget = union(enum) {
+    def: CIR.Def.Idx,
+    /// A local binding that holds an in-flight reference of its own
+    /// (`Check.in_flight_locals`).
+    local: CIR.Pattern.Idx,
+};
+
+const InFlightLocal = struct {
+    kind: enum {
+        /// A function: its body holds in-flight references.
+        function,
+        /// A name for what one in-flight reference refers to.
+        alias,
+    },
+    /// The variables the binding's type quantifies, once it has generalized:
+    /// each use instantiates them.
+    quantified: VarRange = .{ .start = 0, .len = 0 },
 };
 
 const PendingPredeclaredSchemeUse = struct {
@@ -3876,6 +3898,10 @@ const PredeclaredSlots = struct {
     /// Whether the binding's own scheme is final: the boundary that publishes
     /// it has related every pending use, and a later use is related at once.
     published: bool = false,
+    /// The rank of the enclosing boundary that makes the binding's own scheme
+    /// final, once the binding's group has finished without doing so
+    /// (`Check.open_predeclared_schemes`).
+    open_at: ?Rank = null,
     /// Set while the annotation's nodes still hold the generation the scheme
     /// was copied from, for the definition's body to take over
     /// (`takeOverRetainedAnnotation`): the pool entries of the classes that
@@ -24957,7 +24983,7 @@ fn recordPredeclaredBodySlots(self: *Self, annotation_idx: CIR.Annotation.Idx) A
         if (self.defIsInFlight(waiting.target_def)) {
             try self.recordInFlightReference(
                 waiting.owner.get(),
-                waiting.target_def,
+                .{ .def = waiting.target_def },
                 if (waiting.node_idx == 0) null else @fromBackingInt(waiting.node_idx),
                 .{ .dispatch = waiting.constraint_fn_var },
             );
@@ -25189,8 +25215,9 @@ fn recordInFlightPredeclaredSchemeUse(
 /// Relate a use of a predeclared scheme to its binding's own scheme now if
 /// that scheme is published, or keep it for the boundary that publishes it.
 ///
-/// A kept use of a top-level binding whose group is on the stack is related
-/// by that group's boundary. Relating unifies the use's copy of a slot the
+/// A kept use of a top-level binding is related by the boundary of its group,
+/// while that is on the stack, or by the enclosing one its scheme is open at.
+/// Relating unifies the use's copy of a slot the
 /// body may solve, an implicitly opened row, so that copy is pinned at the
 /// boundary's rank (Invariant D): no boundary nested inside it, such as a
 /// group checked at it for a dispatch target that refers back to the binding,
@@ -25209,19 +25236,19 @@ fn relateOrDeferPredeclaredUse(
     if (self.predeclaredSlotsPtr(annotation_idx).published) {
         return self.relatePredeclaredUse(annotation_idx, use_copies, site, null, env);
     }
-    if (target_def) |def_idx| {
-        if (self.defGroupIndex(def_idx)) |group_index| {
-            if (self.activeGroupFrameIndex(group_index)) |frame_index| {
-                const boundary_rank = self.group_stack.items[frame_index].boundary_rank;
-                const body = try self.predeclaredBodySlots(annotation_idx);
-                for (body, use_copies[0..body.len]) |body_var, use_copy| {
-                    const written_type_variable = switch (self.types.resolveVar(body_var).desc.content) {
-                        .rigid => |rigid| !rigid.name.eql(self.cir.idents.polarity_var),
-                        .flex, .alias, .field_presence, .structure, .err => false,
-                    };
-                    if (!written_type_variable) try self.pinVarAtRank(use_copy, boundary_rank, env);
-                }
-            }
+    const boundary: ?Rank = self.predeclaredSlotsPtr(annotation_idx).open_at orelse group: {
+        const group_index = self.defGroupIndex(target_def orelse break :group null) orelse break :group null;
+        const frame_index = self.activeGroupFrameIndex(group_index) orelse break :group null;
+        break :group self.group_stack.items[frame_index].boundary_rank;
+    };
+    if (boundary) |boundary_rank| {
+        const body = try self.predeclaredBodySlots(annotation_idx);
+        for (body, use_copies[0..body.len]) |body_var, use_copy| {
+            const written_type_variable = switch (self.types.resolveVar(body_var).desc.content) {
+                .rigid => |rigid| !rigid.name.eql(self.cir.idents.polarity_var),
+                .flex, .alias, .field_presence, .structure, .err => false,
+            };
+            if (!written_type_variable) try self.pinVarAtRank(use_copy, boundary_rank, env);
         }
     }
     try self.deferPredeclaredUse(annotation_idx, use_copies, site);
@@ -25299,6 +25326,92 @@ fn publishBoundaryPredeclaredSchemes(self: *Self, roots: []const BoundaryRoot) v
         const slots = self.predeclared_slots.getPtr(annotation_idx) orelse continue;
         slots.published = true;
     }
+}
+
+/// `relateBoundaryPredeclaredUses` for a group's boundary. A member that
+/// shares a variable of its own scheme with an enclosing group's definition,
+/// through a reference back to it, has no scheme until that group's boundary
+/// quantifies the variable, which then relates the member's uses too.
+fn relateGroupPredeclaredUses(self: *Self, roots: []const BoundaryRoot, env: *Env) Allocator.Error!bool {
+    // Ranks settle before they say which boundary quantifies a slot.
+    const leads_out = self.topGroupLeadsOut();
+    if (leads_out and env.var_pool.generalizesInnermostScope()) try self.generalizer.adjustEscapes(&env.var_pool);
+
+    var related = false;
+    for (roots) |root| {
+        const annotation_idx = root.annotation.get() orelse continue;
+        const slots = self.predeclared_slots.getPtr(annotation_idx) orelse continue;
+        if (leads_out) if (try self.predeclaredSchemeOpenAt(annotation_idx, env.rank())) |rank| {
+            if (slots.open_at == null) try self.open_predeclared_schemes.append(self.gpa, annotation_idx);
+            self.predeclaredSlotsPtr(annotation_idx).open_at = rank;
+            continue;
+        };
+        if (try self.relatePendingPredeclaredUsesOf(annotation_idx, env.rank(), env)) related = true;
+    }
+    for (self.open_predeclared_schemes.items) |annotation_idx| {
+        const open_at = self.predeclaredSlotsPtr(annotation_idx).open_at.?;
+        if (@backingInt(open_at) < @backingInt(env.rank())) continue;
+        if (try self.predeclaredSchemeOpenAt(annotation_idx, env.rank())) |rank| {
+            self.predeclaredSlotsPtr(annotation_idx).open_at = rank;
+            continue;
+        }
+        if (try self.relatePendingPredeclaredUsesOf(annotation_idx, env.rank(), env)) related = true;
+    }
+    return related;
+}
+
+/// `publishBoundaryPredeclaredSchemes` for a group's boundary: its own members'
+/// schemes and those of finished definitions that waited for it, except any
+/// that wait for an enclosing boundary.
+fn publishGroupPredeclaredSchemes(self: *Self, roots: []const BoundaryRoot, env: *Env) void {
+    for (roots) |root| {
+        const slots = self.predeclared_slots.getPtr(root.annotation.get() orelse continue) orelse continue;
+        slots.published = slots.open_at == null;
+    }
+    var kept: usize = 0;
+    for (self.open_predeclared_schemes.items) |annotation_idx| {
+        const slots = self.predeclaredSlotsPtr(annotation_idx);
+        if (@backingInt(slots.open_at.?) < @backingInt(env.rank())) {
+            self.open_predeclared_schemes.items[kept] = annotation_idx;
+            kept += 1;
+            continue;
+        }
+        slots.open_at = null;
+        slots.published = true;
+    }
+    self.open_predeclared_schemes.shrinkRetainingCapacity(kept);
+}
+
+/// Whether the innermost group refers to a definition that an enclosing
+/// group's boundary generalizes.
+fn topGroupLeadsOut(self: *const Self) bool {
+    if (self.group_stack.items.len < 2) return false;
+    const top = self.group_stack.items.len - 1;
+    for (self.in_flight_references.items[self.group_stack.items[top].in_flight_references_top..]) |reference| {
+        const target = switch (reference.target) {
+            .def => |def_idx| def_idx,
+            .local => continue,
+        };
+        if (self.in_flight_group_members.contains(target)) return true;
+        const group_index = self.defGroupIndex(target) orelse continue;
+        const frame_index = self.activeGroupFrameIndex(group_index) orelse continue;
+        if (frame_index != top) return true;
+    }
+    return false;
+}
+
+/// The rank of the enclosing boundary that quantifies the last of the slots
+/// of `annotation_idx`'s own scheme, or null when every slot is quantified at
+/// `boundary` or never is.
+fn predeclaredSchemeOpenAt(self: *Self, annotation_idx: CIR.Annotation.Idx, boundary: Rank) Allocator.Error!?Rank {
+    var open_at: ?Rank = null;
+    for (try self.predeclaredBodySlots(annotation_idx)) |body_var| {
+        const rank = self.types.resolveVar(body_var).desc.rank;
+        if (rank == .generalized or @backingInt(rank) <= @backingInt(Rank.outermost)) continue;
+        if (@backingInt(rank) >= @backingInt(open_at orelse boundary)) continue;
+        open_at = rank;
+    }
+    return open_at;
 }
 
 /// Relate one use of a predeclared scheme to its binding's own scheme
@@ -25437,7 +25550,7 @@ fn recordPredeclaredDispatchUse(
     const target_slots = self.predeclaredSlotsPtr(annotation_idx);
     if (target_slots.body != null or target_slots.body_took_over) {
         if (self.defIsInFlight(target_def)) {
-            try self.recordInFlightReference(owner, target_def, if (node_idx == 0) null else @fromBackingInt(node_idx), .{ .dispatch = constraint_fn_var });
+            try self.recordInFlightReference(owner, .{ .def = target_def }, if (node_idx == 0) null else @fromBackingInt(node_idx), .{ .dispatch = constraint_fn_var });
         }
         return self.recordInFlightPredeclaredSchemeUse(annotation_idx, target_def, .dispatch_target, node_idx, @backingInt(constraint_fn_var), scheme_root, policy, site, env);
     }
@@ -26229,11 +26342,11 @@ fn stepBoundary(self: *Self, state: *BoundaryActivity, input: ?CheckActivityResu
             // Every use of a root's predeclared scheme relates to the scheme
             // this boundary publishes. A relation can pin a receiver, so the
             // boundary runs another round after relating any.
-            const related_predeclared_uses = try self.relateBoundaryPredeclaredUses(state.roots, env);
+            const related_predeclared_uses = try self.relateGroupPredeclaredUses(state.roots, env);
             if (!state.replayed_before_capture and !replayed_after_capture and !related_predeclared_uses and
                 self.pending_dispatch_targets.items.len == state.pending_before)
             {
-                self.publishBoundaryPredeclaredSchemes(state.roots);
+                self.publishGroupPredeclaredSchemes(state.roots, env);
                 try self.finalizeFunctionEffectsAtBoundary(state.roots);
                 // Invariant D: every remaining deferred dispatch constraint targets a
                 // checked def, an annotated scheme, or a still-flex receiver.
@@ -26390,7 +26503,8 @@ fn clearGroupFrames(self: *Self) void {
     self.group_frame_positions.clearRetainingCapacity();
     self.in_flight_references.clearRetainingCapacity();
     self.in_flight_group_members.clearRetainingCapacity();
-    self.in_flight_aliases.clearRetainingCapacity();
+    self.in_flight_locals.clearRetainingCapacity();
+    self.in_flight_local_vars.clearRetainingCapacity();
 }
 
 /// Whether a same-module dispatch target whose def var has not generalized
@@ -26478,13 +26592,15 @@ fn resolveLocalDispatchTargetByStatus(
             return .{ .in_flight_rhs = ModuleEnv.varFrom(def.expr) };
         },
         .processed => {
-            if (!self.defInOnStackGroup(def_idx)) return .def_var;
-            // A previously checked member of a still-open recursive group has
-            // not reached the shared generalization boundary, so its def var
-            // is not a scheme yet. Dispatch instantiates the predeclared
-            // scheme—the same polymorphic-recursion rule a name reference to
-            // such a member follows.
+            if (!self.defIsInFlight(def_idx)) return .def_var;
+            // A checked definition that shares variables with a still-open
+            // group has not reached the generalization boundary they have in
+            // common, so its def var is not a scheme yet. Dispatch
+            // instantiates the predeclared scheme—the same
+            // polymorphic-recursion rule a name reference to such a
+            // definition follows.
             if (mb_predeclared_scheme) |scheme_var| return .{ .predeclared_scheme = scheme_var };
+            if (!self.defInOnStackGroup(def_idx)) return .def_var;
             if (self.dispatchTargetFrameNestedInsideObligationOwner(def_idx, deferred_constraint.owner_group_index)) {
                 try self.deferDispatchObligationForUncheckedTarget(deferred_constraint, constraint, def_idx, env);
                 return .waiting;
@@ -35796,7 +35912,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                 switch (processing_def.status) {
                     .not_processed => {
                         if (mb_predeclared_scheme) |scheme_var| {
-                            try self.recordInFlightLookup(.{ .target = processing_def.def_idx, .expr = expr_idx }, expr_idx, frame.binding_pattern);
+                            try self.recordInFlightLookup(.{ .def = processing_def.def_idx }, expr_idx, frame.binding_pattern);
                             try self.instantiatePendingPredeclaredSchemeUse(
                                 processing_def.def_idx,
                                 scheme_var,
@@ -35843,7 +35959,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                                 @backingInt(expr_idx),
                                 ModuleEnv.varFrom(processing_def.def_idx),
                             );
-                            try self.recordInFlightLookup(.{ .target = processing_def.def_idx, .expr = expr_idx }, expr_idx, frame.binding_pattern);
+                            try self.recordInFlightLookup(.{ .def = processing_def.def_idx }, expr_idx, frame.binding_pattern);
                             break :blk;
                         }
                     },
@@ -35858,7 +35974,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                             // requirements cover the implementation cycle. The
                             // edge is recorded against the def's own scheme,
                             // which is the scheme its template publishes.
-                            try self.recordInFlightLookup(.{ .target = processing_def.def_idx, .expr = expr_idx }, expr_idx, frame.binding_pattern);
+                            try self.recordInFlightLookup(.{ .def = processing_def.def_idx }, expr_idx, frame.binding_pattern);
                             const instantiated = try self.instantiateBindingVar(scheme_var, env, .use_last_var, .none);
                             try self.recordInFlightPredeclaredSchemeUse(
                                 referenced_def.annotation.?,
@@ -35912,18 +36028,19 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                             @backingInt(expr_idx),
                             ModuleEnv.varFrom(processing_def.def_idx),
                         );
-                        try self.recordInFlightLookup(.{ .target = processing_def.def_idx, .expr = expr_idx }, expr_idx, frame.binding_pattern);
+                        try self.recordInFlightLookup(.{ .def = processing_def.def_idx }, expr_idx, frame.binding_pattern);
                         break :blk;
                     },
                     .processed => {
                         if (mb_predeclared_scheme) |scheme_var| {
-                            if (self.defInOnStackGroup(processing_def.def_idx)) {
-                                // A previously checked member of this still-
-                                // open recursive group has not reached the
-                                // shared generalization boundary yet. Preserve
-                                // the annotation's polymorphic-recursion rule
-                                // until that boundary publishes the body scheme.
-                                try self.recordInFlightLookup(.{ .target = processing_def.def_idx, .expr = expr_idx }, expr_idx, frame.binding_pattern);
+                            if (self.defIsInFlight(processing_def.def_idx)) {
+                                // A checked definition that shares variables
+                                // with a still-open group has not reached the
+                                // generalization boundary they have in common.
+                                // Preserve the annotation's polymorphic-
+                                // recursion rule until that boundary publishes
+                                // the body scheme.
+                                try self.recordInFlightLookup(.{ .def = processing_def.def_idx }, expr_idx, frame.binding_pattern);
                                 const instantiated = try self.instantiateBindingVar(scheme_var, env, .use_last_var, .none);
                                 try self.recordInFlightPredeclaredSchemeUse(
                                     referenced_def.annotation.?,
@@ -35950,12 +36067,16 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                             }
                         }
                         if (self.defIsInFlight(processing_def.def_idx)) {
-                            try self.recordInFlightLookup(.{ .target = processing_def.def_idx, .expr = expr_idx }, expr_idx, frame.binding_pattern);
+                            try self.recordInFlightLookup(.{ .def = processing_def.def_idx }, expr_idx, frame.binding_pattern);
                         }
                     },
                 }
-            } else if (self.in_flight_aliases.get(lookup.pattern_idx)) |alias| {
-                try self.recordInFlightLookup(alias, expr_idx, frame.binding_pattern);
+            } else if (self.in_flight_locals.contains(lookup.pattern_idx) or
+                self.predeclared_local_annotations.contains(lookup.pattern_idx))
+            {
+                // An annotated local function in its own body can be used at
+                // other types before the body refers to anything in flight.
+                try self.recordInFlightLookup(.{ .local = lookup.pattern_idx }, expr_idx, frame.binding_pattern);
             }
 
             // Record value availability before recursive type-checking paths
@@ -37587,11 +37708,13 @@ fn startStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *S
             } };
             const decl = &statement.kind.decl;
 
-            if (decl_predeclared and is_local_procedure_candidate) {
+            if (decl_predeclared) {
                 try self.scheme_owner_local_procedures.put(self.gpa, ModuleEnv.varFrom(decl_stmt.expr), decl_stmt.pattern);
                 if (self.cir.store.exprAs(decl_stmt.expr, .e_closure)) |closure| {
                     try self.scheme_owner_local_procedures.put(self.gpa, ModuleEnv.varFrom(closure.lambda_idx), decl_stmt.pattern);
                 }
+            } else if (decl_is_fn) {
+                try self.scheme_owner_local_procedures.put(self.gpa, ModuleEnv.varFrom(decl_stmt.pattern), decl_stmt.pattern);
             }
 
             if (decl_predeclared) {
@@ -37972,6 +38095,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
                 self.active_scheme_root = decl.saved_active_scheme_root;
             }
             try self.recordCheckedPolymorphicBinding(decl_stmt.anno, decl_stmt.pattern);
+            try self.recordInFlightLocalQuantified(decl_stmt.pattern);
 
             _ = try self.unify(stmt_var, decl_pattern_var, env);
             try self.bindTypeSchemeVar(decl_expr_var, stmt_var);
@@ -49714,10 +49838,10 @@ const LiteralDefaultUniverse = union(enum) {
 ///      receiver. A selected method target records the exact parent edge that
 ///      derived each child; repeating the same canonical receiver/callable
 ///      state with the same binding is rejected as recursive dispatch, so a genuinely
-///      finite chain is never truncated. `is_numeric_default_pass = true`:
-///      any receiver that became concrete since the previous pass did so because
-///      we just defaulted it, so error reporting must treat it as
-///      defaulted-from-a-literal.
+///      finite chain is never truncated. At finalization the pass is the last
+///      one (`is_numeric_default_pass`), so a derived codec that is still
+///      undecided is settled or rejected; at a generalization boundary it
+///      stays queued, because the scheme can own it and each use decide it.
 ///
 /// ORDER-INDEPENDENCE: the gathered SET of literal roots, each literal's
 /// constraint SET, and therefore which literals reach which depend only on the
@@ -49885,9 +50009,13 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
         std.debug.assert(committed_any);
 
         // --- 4. Cascade the constraints the commits unblocked. ---
-        try self.quiesceConstraints(env, true);
-        try self.checkInstantiatedStaticDispatchConstraints(env, true, .ordinary);
-        try self.quiesceConstraints(env, true);
+        // A type variable a boundary leaves open can still be decided by the
+        // definition's uses, so a codec that needs one waits for its scheme.
+        // Only at finalization can nothing further arrive.
+        const is_last_pass = universe == .finalize;
+        try self.quiesceConstraints(env, is_last_pass);
+        try self.checkInstantiatedStaticDispatchConstraints(env, is_last_pass, .ordinary);
+        try self.quiesceConstraints(env, is_last_pass);
 
         try self.retractUndecidedDefaultRecords(round_records_start);
     }
@@ -51874,11 +52002,11 @@ fn enclosingSchemeDef(self: *const Self, scheme_root: ?Var) ?CIR.Def.Idx {
 fn recordInFlightReference(
     self: *Self,
     owner: ?Var,
-    target: CIR.Def.Idx,
+    target: InFlightTarget,
     expr: ?CIR.Expr.Idx,
     use: InFlightReference.Use,
 ) Allocator.Error!void {
-    try self.in_flight_references.append(self.gpa, .{
+    try self.appendInFlightReference(.{
         .user = .of(self.enclosingSchemeDef(owner)),
         .target = target,
         .owner = .of(owner),
@@ -51887,24 +52015,68 @@ fn recordInFlightReference(
     });
 }
 
-/// Record a lookup of an in-flight definition, by its own name or through a
-/// local alias. A lookup that is the whole right-hand side of a local binding
-/// uses the definition only where the binding's name is looked up, and one
-/// bound to `_` never does.
+/// Record a lookup of an in-flight definition or local binding. A lookup that
+/// is the whole right-hand side of a local binding uses the definition only
+/// where the binding's name is looked up, and one bound to `_` never does.
 fn recordInFlightLookup(
     self: *Self,
-    named: InFlightAlias,
+    target: InFlightTarget,
     expr_idx: CIR.Expr.Idx,
     binding_pattern: ?CIR.Pattern.Idx,
 ) Allocator.Error!void {
+    var binding: ?CIR.Pattern.Idx = null;
     if (binding_pattern) |pattern| {
         if (!self.patternIsTopLevel(pattern)) switch (self.cir.store.patternKind(pattern)) {
-            .assign => return self.in_flight_aliases.put(self.gpa, pattern, named),
+            .assign => {
+                try self.in_flight_locals.put(self.gpa, pattern, .{ .kind = .alias });
+                binding = pattern;
+            },
             .underscore => return,
             else => {},
         };
     }
-    try self.recordInFlightReference(self.active_scheme_root, named.target, expr_idx, .{ .value = named.expr });
+    try self.appendInFlightReference(.{
+        .user = .of(self.enclosingSchemeDef(self.active_scheme_root)),
+        .target = target,
+        .owner = .of(self.active_scheme_root),
+        .binding = .of(binding),
+        .expr = .some(expr_idx),
+        .use = .{ .value = expr_idx },
+    });
+}
+
+fn appendInFlightReference(self: *Self, reference: InFlightReference) Allocator.Error!void {
+    try self.in_flight_references.append(self.gpa, reference);
+    switch (reference.target) {
+        .def => {},
+        .local => |pattern| if (!self.in_flight_locals.contains(pattern)) return,
+    }
+    // Every local function around the reference holds it.
+    var current = reference.owner.get();
+    while (current) |owner| {
+        if (self.scheme_owner_defs.contains(owner)) return;
+        if (self.scheme_owner_local_procedures.get(owner)) |pattern| {
+            const entry = try self.in_flight_locals.getOrPut(self.gpa, pattern);
+            if (!entry.found_existing) entry.value_ptr.* = .{ .kind = .function };
+        }
+        current = (self.scheme_owner_parents.get(owner) orelse return).get();
+    }
+}
+
+/// Record what a finished local binding quantifies, when lookups of it are
+/// in-flight references.
+fn recordInFlightLocalQuantified(self: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!void {
+    const local = self.in_flight_locals.getPtr(pattern) orelse return;
+    var reached = self.reach_sets.acquire();
+    defer self.reach_sets.release(&reached);
+    try self.collectReachableVars(ModuleEnv.varFrom(pattern), &reached);
+    const start: u32 = @intCast(self.in_flight_local_vars.items.len);
+    var iter = reached.constKeyIterator();
+    while (iter.next()) |var_| {
+        const desc = self.types.resolveVar(var_).desc;
+        if (desc.rank == .generalized and canonical_type_keys.isIdentityVariable(desc)) try self.in_flight_local_vars.append(self.gpa, var_);
+    }
+    local.quantified = .{ .start = start, .len = @as(u32, @intCast(self.in_flight_local_vars.items.len)) - start };
 }
 
 /// Drop the in-flight references a finished group's frame owned, unless one of
@@ -51913,8 +52085,18 @@ fn recordInFlightLookup(
 /// share variables with that group, and its boundary generalizes them.
 fn releaseInFlightReferences(self: *Self, top: usize) Allocator.Error!void {
     const references = self.in_flight_references.items[top..];
+    // A finished user of these references is in flight only because of them,
+    // so whether they lead out is asked of the targets with those users set
+    // aside.
+    for (references) |reference| {
+        const user = reference.user.get() orelse continue;
+        _ = self.in_flight_group_members.remove(user);
+    }
     const leads_out = for (references) |reference| {
-        if (self.defIsInFlight(reference.target)) break true;
+        switch (reference.target) {
+            .def => |target| if (self.defIsInFlight(target)) break true,
+            .local => {},
+        }
     } else false;
     if (leads_out) {
         for (references) |reference| {
@@ -51926,7 +52108,8 @@ fn releaseInFlightReferences(self: *Self, top: usize) Allocator.Error!void {
     self.in_flight_references.shrinkRetainingCapacity(top);
     if (top == 0) {
         self.in_flight_group_members.clearRetainingCapacity();
-        self.in_flight_aliases.clearRetainingCapacity();
+        self.in_flight_locals.clearRetainingCapacity();
+        self.in_flight_local_vars.clearRetainingCapacity();
     }
 }
 
@@ -51971,6 +52154,9 @@ const SharedRequirement = struct {
         /// The requirement needs the type of a variable the member's type does
         /// not reach and nothing decides.
         undetermined,
+        /// The member is a local binding that quantifies none of the
+        /// requirement's variables, so what is around it holds the requirement.
+        enclosing,
         /// Nothing dispatches the requirement before a value of the variable's
         /// type exists, and in the member none does.
         vacuous,
@@ -51979,8 +52165,9 @@ const SharedRequirement = struct {
 
 /// The working state of one `shareInFlightRequirements`.
 const RequirementSharing = struct {
-    /// The definitions that generalize at this boundary.
-    members: std.AutoArrayHashMapUnmanaged(CIR.Def.Idx, void) = .empty,
+    /// The definitions that generalize at this boundary, and the local
+    /// bindings in their bodies that hold in-flight references.
+    members: std.AutoArrayHashMapUnmanaged(InFlightTarget, void) = .empty,
     references: []const InFlightReference,
     /// Each reference's scheme-use record, if checking wrote one.
     records: []?u32 = &.{},
@@ -51992,6 +52179,8 @@ const RequirementSharing = struct {
     /// The references to each member, as chains through `next_to_target`.
     first_to_target: []u32 = &.{},
     next_to_target: []u32 = &.{},
+    /// The reference each local name stands for (`InFlightReference.binding`).
+    named_references: std.AutoHashMapUnmanaged(CIR.Pattern.Idx, u32) = .empty,
 
     shared: std.ArrayListUnmanaged(SharedRequirement) = .empty,
     relation_vars: std.ArrayListUnmanaged(Var) = .empty,
@@ -52022,6 +52211,7 @@ const RequirementSharing = struct {
         self.images.deinit(gpa);
         gpa.free(self.first_to_target);
         gpa.free(self.next_to_target);
+        self.named_references.deinit(gpa);
         self.shared.deinit(gpa);
         self.relation_vars.deinit(gpa);
         self.standings.deinit(gpa);
@@ -52036,7 +52226,23 @@ const RequirementSharing = struct {
     }
 
     fn isMember(self: *const RequirementSharing, def_idx: ?CIR.Def.Idx) bool {
-        return self.members.contains(def_idx orelse return false);
+        return self.members.contains(.{ .def = def_idx orelse return false });
+    }
+
+    /// The reference whose record supplies `requirement` where
+    /// `reference_index` is made. A name that does not quantify any of the
+    /// requirement's variables is the very function its own reference named.
+    fn suppliedAt(self: *const RequirementSharing, requirement: u32, reference_index: u32) u32 {
+        var current = reference_index;
+        while (true) {
+            const target = self.references[current].target;
+            const pattern = switch (target) {
+                .def => return current,
+                .local => |pattern| pattern,
+            };
+            if (self.standings.items[self.cell(requirement, self.members.getIndex(target).?)] == .held) return current;
+            current = self.named_references.get(pattern) orelse return current;
+        }
     }
 
     fn cell(self: *const RequirementSharing, requirement: usize, member: usize) usize {
@@ -52052,6 +52258,9 @@ const RequirementSharing = struct {
 
     fn leaveToReference(self: *RequirementSharing, gpa: Allocator, reference: u32, requirement: SchemeDispatchRequirement) Allocator.Error!void {
         const slot = try self.own_copies.getOrPutValue(gpa, reference, .empty);
+        for (slot.value_ptr.items) |existing| {
+            if (existing.constraint.fn_var == requirement.constraint.fn_var) return;
+        }
         try slot.value_ptr.append(gpa, requirement);
     }
 
@@ -52083,35 +52292,58 @@ const RequirementSharing = struct {
 /// the target's. A reference from code that does not generalize here shares
 /// nothing: it is checked as a use of a finished definition is.
 ///
+/// A local binding with a type of its own, such as a generic local function,
+/// instantiates its own variables at each use. A requirement on one of them is
+/// the local binding's, and each use of the binding needs it at the types the
+/// use gives them.
+///
 /// `group_defs` are the boundary's own definitions. Definitions of finished
 /// groups that refer back to them generalize here too.
 fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: *Env) Allocator.Error!void {
     if (self.group_stack.items.len == 0) return;
     const frame = self.group_stack.items[self.group_stack.items.len - 1];
     const references = self.in_flight_references.items[frame.in_flight_references_top..];
-    // A definition that refers only to itself shares nothing with another.
+    // A definition whose own body is all that refers to it, always at its own
+    // types, has every requirement its references need. A reference to an
+    // annotated definition can be at other types.
     for (references) |reference| {
-        if (reference.user.get() != reference.target) break;
+        const target = switch (reference.target) {
+            .def => |def_idx| def_idx,
+            .local => continue,
+        };
+        if (reference.user.get() != target or reference.binding != .none or self.predeclaredSchemeVar(target) != null) break;
+        if (!self.scheme_owner_defs.contains(reference.owner.get() orelse break)) break;
     } else return;
 
     var sharing: RequirementSharing = .{ .references = references };
     defer sharing.deinit(self.gpa);
     for (group_defs) |def_idx| {
-        if (self.defRhsGeneralizes(def_idx)) try sharing.members.put(self.gpa, def_idx, {});
+        if (self.defRhsGeneralizes(def_idx)) try sharing.members.put(self.gpa, .{ .def = def_idx }, {});
     }
-    var grew = true;
-    while (grew) {
-        grew = false;
+    var known: usize = std.math.maxInt(usize);
+    while (known != sharing.members.count()) {
+        known = sharing.members.count();
         for (references) |reference| {
             const user = reference.user.get() orelse continue;
-            if (!sharing.members.contains(reference.target) or sharing.members.contains(user)) continue;
+            if (!sharing.members.contains(reference.target)) continue;
             // An open definition generalizes at a boundary of its own.
-            if (self.defInOnStackGroup(user) or !self.defRhsGeneralizes(user)) continue;
-            try sharing.members.put(self.gpa, user, {});
-            grew = true;
+            if (!sharing.isMember(user) and (self.defInOnStackGroup(user) or !self.defRhsGeneralizes(user))) continue;
+            if (reference.binding.get()) |name| {
+                try sharing.members.put(self.gpa, .{ .local = name }, {});
+                continue;
+            }
+            try sharing.members.put(self.gpa, .{ .def = user }, {});
+            var current = reference.owner.get();
+            while (current) |owner| {
+                if (self.scheme_owner_defs.contains(owner)) break;
+                if (self.scheme_owner_local_procedures.get(owner)) |pattern| {
+                    if (self.in_flight_locals.contains(pattern)) try sharing.members.put(self.gpa, .{ .local = pattern }, {});
+                }
+                current = (self.scheme_owner_parents.get(owner) orelse break).get();
+            }
         }
     }
-    if (sharing.members.count() < 2) return;
+    if (sharing.members.count() == 0) return;
 
     try self.collectSharedRequirements(&sharing);
     if (sharing.shared.items.len == 0) return;
@@ -52127,12 +52359,21 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
     for (sharing.shared.items, 0..) |shared, requirement| {
         for (sharing.members.keys(), 0..) |member, member_index| {
             const cell = sharing.cell(requirement, member_index);
-            switch (sharing.standings.items[cell]) {
-                // The member's type carries an attached relation.
-                .held => if (sharing.needed.items[cell] and shared.kind == .explicit) try self.addSharedRequirement(member, shared.requirement),
-                .decided_per_use => if (sharing.needed.items[cell]) try self.addSharedRequirement(member, shared.requirement),
-                .undetermined => self.removeSharedRequirement(member, shared),
-                .vacuous => {},
+            const needed = sharing.needed.items[cell];
+            switch (member) {
+                .def => |def_idx| switch (sharing.standings.items[cell]) {
+                    // The member's type carries an attached relation.
+                    .held => if (needed and shared.kind == .explicit) try self.addSharedRequirement(def_idx, shared.requirement),
+                    .decided_per_use => if (needed) try self.addSharedRequirement(def_idx, shared.requirement),
+                    .undetermined => self.removeSharedRequirement(def_idx, shared),
+                    .vacuous => {},
+                    .enclosing => unreachable, // only a local binding has a requirement held around it
+                },
+                .local => |pattern| switch (sharing.standings.items[cell]) {
+                    .held => if (needed and shared.kind == .explicit) try self.publishLocalSharedRequirement(pattern, shared.requirement),
+                    .enclosing => {},
+                    .decided_per_use, .undetermined, .vacuous => unreachable, // a local binding holds a requirement or leaves it to what is around it
+                },
             }
         }
     }
@@ -52168,22 +52409,26 @@ fn shareAcrossReference(
     reference_index: u32,
 ) Allocator.Error!void {
     const reference = sharing.references[reference_index];
+    // A name nothing looks up needs nothing.
+    if (reference.binding.get()) |name| {
+        if (sharing.first_to_target[sharing.members.getIndex(.{ .local = name }).?] == RequirementSharing.no_reference) return;
+    }
     const shared = sharing.shared.items[requirement];
+    const supplier = sharing.suppliedAt(requirement, reference_index);
     // The use instantiated the relation itself.
     const key = switch (shared.kind) {
         .explicit => shared.requirement.constraint.fn_var,
         .attached => shared.requirement.receiver_var,
     };
-    if (sharing.images.contains(.{ .reference = reference_index, .root = self.types.resolveVar(key).var_ })) return;
+    if (sharing.images.contains(.{ .reference = supplier, .root = self.types.resolveVar(key).var_ })) return;
     // The target's scheme has parameters its annotation does not state, so the
     // reference has a record even when it pairs nothing.
-    try sharing.gainPairs(self.gpa, reference_index, &.{});
+    if (reference.binding == .none) try sharing.gainPairs(self.gpa, supplier, &.{});
 
-    const user = if (reference.user.get()) |user| sharing.members.getIndex(user) else null;
-    const user_index = user orelse {
+    if (!sharing.isMember(reference.user.get())) {
         try self.noteSharedRequirementForLocalProcedures(reference, shared);
-        return sharing.leaveToReference(self.gpa, reference_index, shared.requirement);
-    };
+        return sharing.leaveToReference(self.gpa, supplier, shared.requirement);
+    }
 
     const needed: SharedImage = if (sharing.changes_types[reference_index])
         try self.sharedRequirementImage(sharing, requirement, reference_index)
@@ -52192,12 +52437,13 @@ fn shareAcrossReference(
     const user_requirement: u32 = switch (needed) {
         .itself => requirement,
         .relation => |relation| relation,
-        .decided => return sharing.leaveToReference(self.gpa, reference_index, shared.requirement),
+        .decided => return sharing.leaveToReference(self.gpa, supplier, shared.requirement),
         .rejected => return sharing.rejected.put(self.gpa, reference_index, {}),
         .grows => return,
     };
+    const user_index = self.requirementUser(sharing, reference, user_requirement);
     switch (sharing.standings.items[sharing.cell(user_requirement, user_index)]) {
-        .held, .decided_per_use => {
+        .held, .decided_per_use, .enclosing => {
             if (needed == .relation) {
                 const relation = sharing.shared.items[user_requirement].requirement;
                 std.debug.assert(self.scratch_evidence_pairs.items.len == 0);
@@ -52211,15 +52457,33 @@ fn shareAcrossReference(
                     .carried_by_receiver = false,
                     .structural_origin = relation.structural_origin,
                 }});
-                try sharing.gainPairs(self.gpa, reference_index, self.scratch_evidence_pairs.items);
+                try sharing.gainPairs(self.gpa, supplier, self.scratch_evidence_pairs.items);
                 self.scratch_evidence_pairs.clearRetainingCapacity();
             }
-            try self.noteSharedRequirementForLocalProcedures(reference, sharing.shared.items[user_requirement]);
+            if (reference.binding == .none) try self.noteSharedRequirementForLocalProcedures(reference, sharing.shared.items[user_requirement]);
             try sharing.need(self.gpa, user_requirement, user_index);
         },
-        .undetermined => try sharing.leaveToReference(self.gpa, reference_index, shared.requirement),
+        .undetermined => try sharing.leaveToReference(self.gpa, supplier, shared.requirement),
         .vacuous => {},
     }
+}
+
+/// The member that needs `requirement` for `reference`: the name it is bound
+/// to, or the innermost local function around it that quantifies one of the
+/// requirement's variables, or else the definition it is in.
+fn requirementUser(self: *const Self, sharing: *const RequirementSharing, reference: InFlightReference, requirement: u32) usize {
+    if (reference.binding.get()) |name| return sharing.members.getIndex(.{ .local = name }).?;
+    var current = reference.owner.get();
+    while (current) |owner| {
+        if (self.scheme_owner_defs.contains(owner)) break;
+        if (self.scheme_owner_local_procedures.get(owner)) |pattern| {
+            if (sharing.members.getIndex(.{ .local = pattern })) |member_index| {
+                if (sharing.standings.items[sharing.cell(requirement, member_index)] == .held) return member_index;
+            }
+        }
+        current = (self.scheme_owner_parents.get(owner) orelse break).get();
+    }
+    return sharing.members.getIndex(.{ .def = reference.user.get().? }).?;
 }
 
 /// A local function whose scheme does not state a requirement that a reference
@@ -52230,8 +52494,7 @@ fn noteSharedRequirementForLocalProcedures(self: *Self, reference: InFlightRefer
     var current = reference.owner.get();
     while (current) |owner| {
         if (self.scheme_owner_defs.contains(owner)) return;
-        const pattern = self.scheme_owner_local_procedures.get(owner) orelse @as(CIR.Pattern.Idx, @fromBackingInt(@backingInt(owner)));
-        if (self.local_procedure_candidates.getPtr(pattern)) |candidate| {
+        if (self.scheme_owner_local_procedures.get(owner)) |pattern| if (self.local_procedure_candidates.getPtr(pattern)) |candidate| {
             const stated = switch (shared.kind) {
                 .explicit => false,
                 .attached => stated: {
@@ -52242,7 +52505,7 @@ fn noteSharedRequirementForLocalProcedures(self: *Self, reference: InFlightRefer
                 },
             };
             if (!stated) candidate.contextual = true;
-        }
+        };
         const parent = self.scheme_owner_parents.get(owner) orelse return;
         current = parent.get();
     }
@@ -52387,6 +52650,7 @@ fn collectReferenceSubstitutions(self: *Self, sharing: *RequirementSharing, sche
     defer by_use.deinit(self.gpa);
     for (references, sharing.next_to_target, 0..) |reference, *next, reference_index| {
         next.* = RequirementSharing.no_reference;
+        if (reference.binding.get()) |name| try sharing.named_references.put(self.gpa, name, @intCast(reference_index));
         const target_index = sharing.members.getIndex(reference.target) orelse continue;
         const use = try by_use.getOrPut(self.gpa, reference.use);
         if (use.found_existing) continue;
@@ -52428,7 +52692,10 @@ fn extendReferenceUse(
         return self.cir.replaceSchemeUsePairs(record_index, gained.items);
     }
     try self.canonicalizeSchemeUsePairs(gained);
-    const scheme_root = ModuleEnv.varFrom(self.cir.store.getDef(reference.target).expr);
+    const scheme_root = switch (reference.target) {
+        .def => |def_idx| ModuleEnv.varFrom(self.cir.store.getDef(def_idx).expr),
+        .local => |pattern| ModuleEnv.varFrom(pattern),
+    };
     switch (reference.use) {
         .value => |expr_idx| try self.cir.recordSchemeUse(@backingInt(expr_idx), .value_use, 0, scheme_root, gained.items),
         .dispatch => |fn_var| try self.cir.recordSchemeUse(
@@ -52448,10 +52715,16 @@ fn rejectInFlightReference(self: *Self, reference: InFlightReference) Allocator.
         .value => |expr_idx| ModuleEnv.varFrom(expr_idx),
         .dispatch => |fn_var| fn_var,
     };
-    const def = self.cir.store.getDef(reference.target);
-    _ = try self.appendTypeMismatch(ModuleEnv.varFrom(def.expr), use_var, .{ .predeclared_use = .{
+    const pattern, const target_var = switch (reference.target) {
+        .def => |def_idx| def: {
+            const def = self.cir.store.getDef(def_idx);
+            break :def .{ def.pattern, ModuleEnv.varFrom(def.expr) };
+        },
+        .local => |pattern| .{ pattern, ModuleEnv.varFrom(pattern) },
+    };
+    _ = try self.appendTypeMismatch(target_var, use_var, .{ .predeclared_use = .{
         .region = self.getRegionAt(use_var),
-        .def_name = self.getPatternIdent(def.pattern),
+        .def_name = self.getPatternIdent(pattern),
     } });
     if (reference.expr.get()) |expr_idx| {
         try self.markErroneousValueExpr(expr_idx);
@@ -52470,7 +52743,11 @@ fn collectSharedRequirements(self: *Self, sharing: *RequirementSharing) Allocato
     var seen: collections.DenseMapUnmanaged(Var, u32) = .empty;
     defer seen.deinit(self.gpa);
     for (members, 0..) |member, member_index| {
-        const scheme_idx = self.defTypeSchemeIndex(member) orelse continue;
+        const def_idx = switch (member) {
+            .def => |def_idx| def_idx,
+            .local => continue,
+        };
+        const scheme_idx = self.defTypeSchemeIndex(def_idx) orelse continue;
         for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
             if (!requirement.deferred_generated_codec) continue;
             const slot = try seen.getOrPut(self.gpa, self.types.resolveVar(requirement.constraint.fn_var).var_);
@@ -52485,7 +52762,10 @@ fn collectSharedRequirements(self: *Self, sharing: *RequirementSharing) Allocato
 
     var reached = self.reach_sets.acquire();
     defer self.reach_sets.release(&reached);
-    for (members) |member| try self.collectReachableVars(ModuleEnv.varFrom(self.cir.store.getDef(member).expr), &reached);
+    for (members) |member| switch (member) {
+        .def => |def_idx| try self.collectReachableVars(ModuleEnv.varFrom(self.cir.store.getDef(def_idx).expr), &reached),
+        .local => {},
+    };
     var iter = reached.constKeyIterator();
     while (iter.next()) |var_| {
         const resolved = self.types.resolveVar(var_);
@@ -52541,9 +52821,19 @@ fn judgeSharedRequirements(self: *Self, sharing: *RequirementSharing, first: usi
     try sharing.standings.resize(self.gpa, shared.len * member_count);
     try sharing.needed.appendNTimes(self.gpa, false, (shared.len - first) * member_count);
     for (sharing.members.keys(), 0..) |member, member_index| {
+        const def_idx = switch (member) {
+            .def => |def_idx| def_idx,
+            .local => |pattern| {
+                for (shared[first..], first..) |entry, index| {
+                    sharing.standings.items[sharing.cell(index, member_index)] =
+                        if (try self.localQuantifiesVarOf(pattern, entry.requirement)) .held else .enclosing;
+                }
+                continue;
+            },
+        };
         var interface = self.reach_marks.acquire();
         defer self.reach_marks.release(&interface);
-        try self.collectReachableVars(ModuleEnv.varFrom(self.cir.store.getDef(member).expr), &interface);
+        try self.collectReachableVars(ModuleEnv.varFrom(self.cir.store.getDef(def_idx).expr), &interface);
         for (shared[first..], first..) |entry, index| {
             sharing.standings.items[sharing.cell(index, member_index)] = switch (entry.kind) {
                 .explicit => |explicit| explicit: {
@@ -52566,6 +52856,21 @@ fn judgeSharedRequirements(self: *Self, sharing: *RequirementSharing, first: usi
             };
         }
     }
+}
+
+/// Whether a use of the local binding `pattern` instantiates a variable of
+/// `requirement`.
+fn localQuantifiesVarOf(self: *Self, pattern: CIR.Pattern.Idx, requirement: SchemeDispatchRequirement) Allocator.Error!bool {
+    const quantified = self.in_flight_locals.get(pattern).?.quantified.slice(self.in_flight_local_vars.items);
+    if (quantified.len == 0) return false;
+    var relation = self.reach_marks.acquire();
+    defer self.reach_marks.release(&relation);
+    try self.collectReachableVars(requirement.receiver_var, &relation);
+    try self.collectReachableVars(requirement.constraint.fn_var, &relation);
+    for (quantified) |var_| {
+        if (relation.contains(self.types.resolveVar(var_).var_)) return true;
+    }
+    return false;
 }
 
 /// Whether a scheme's body dispatches a declared contract on `var_`, which runs
@@ -52664,6 +52969,26 @@ fn addSharedRequirement(self: *Self, member: CIR.Def.Idx, requirement: SchemeDis
     try self.markBindingSchemeVar(scheme_root);
     for (self.defSchemeVars(member)) |scheme_var| {
         if (scheme_var) |alias_var| try self.bindTypeSchemeVar(scheme_root, alias_var);
+    }
+}
+
+/// Publish `requirement` on the finished scheme of the local binding `pattern`,
+/// as its own boundary publishes the ones it captures
+/// (`publishBindingSchemeCodecRequirement`).
+fn publishLocalSharedRequirement(self: *Self, pattern: CIR.Pattern.Idx, requirement: SchemeDispatchRequirement) Allocator.Error!void {
+    const pattern_var = ModuleEnv.varFrom(pattern);
+    const decl_expr = (try self.localDeclExprForPattern(pattern)).?; // an in-flight local binding is a declaration
+    const range = try self.types.appendStaticDispatchConstraints(&.{requirement.constraint});
+    for ([_]Var{ pattern_var, ModuleEnv.varFrom(decl_expr) }) |scheme_var| {
+        if (!self.isBindingSchemeVar(scheme_var)) continue;
+        try self.retired_binding_scheme_codec_requirements.append(self.gpa, .{
+            .node_idx = @backingInt(scheme_var),
+            .scheme_root = @backingInt(pattern_var),
+            .receiver_var = @backingInt(requirement.receiver_var),
+            .constraint_index = @backingInt(range.start),
+            .requires_instantiation = @intFromBool(requirement.pristine_codec_is_scheme_only and !requirement.validates_final_instance),
+            .is_synthetic = @intFromBool(false),
+        });
     }
 }
 
@@ -57976,6 +58301,14 @@ fn rejectRecursiveStaticDispatch(
     try self.markStaticDispatchRejected(constraint);
 }
 
+/// The declaration of a method declared in a function body, or null for any
+/// other method.
+fn localMethodDecl(self: *const Self, method_lookup: StaticDispatchMethodBinding) ?CIR.Statement.Idx {
+    if (!method_lookup.is_this_module) return null;
+    if (self.cir.store.nodes.get(method_lookup.binding.type_node_idx).tag != .statement_decl) return null;
+    return @fromBackingInt(@intCast(@backingInt(method_lookup.binding.type_node_idx)));
+}
+
 /// Whether a selected method binding is an associated value of a type
 /// declared in a function body: one whose value reaches no function. A
 /// function is a lambda or closure, a declaration with no body, or a
@@ -57984,10 +58317,8 @@ fn rejectRecursiveStaticDispatch(
 /// what it reaches. A rejected declaration is a method whose dispatches are
 /// checked errors of their own.
 fn localValueMethodBinding(self: *Self, method_lookup: StaticDispatchMethodBinding) Allocator.Error!bool {
-    if (!method_lookup.is_this_module) return false;
-    if (self.cir.store.nodes.get(method_lookup.binding.type_node_idx).tag != .statement_decl) return false;
-    const decl = self.cir.store.statementView(@fromBackingInt(@intCast(@backingInt(method_lookup.binding.type_node_idx)))).s_decl.decode();
-    var expr = decl.expr;
+    const decl = self.localMethodDecl(method_lookup) orelse return false;
+    var expr = self.cir.store.statementView(decl).s_decl.get(.expr);
     // Each hop follows one local binding, and a chain can visit each at most
     // once before repeating, so the node count bounds the walk.
     var remaining: usize = self.cir.store.nodes.len();
@@ -60447,11 +60778,17 @@ fn resolveDispatchTargetMethodVar(
     // that names it would be. `recordPredeclaredDispatchUse` records a use of
     // an annotated one.
     if (predeclared_scheme_for_method == null and method_lookup.is_this_module) {
-        const target_def = method_lookup.binding.def_idx;
-        if (cycle_method_expr_var != null or self.defIsInFlight(target_def)) {
+        const target: ?InFlightTarget = if (self.localMethodDecl(method_lookup)) |decl| local: {
+            const pattern = self.cir.store.statementView(decl).s_decl.get(.pattern);
+            break :local if (self.in_flight_locals.contains(pattern)) .{ .local = pattern } else null;
+        } else if (cycle_method_expr_var != null or self.defIsInFlight(method_lookup.binding.def_idx))
+            .{ .def = method_lookup.binding.def_idx }
+        else
+            null;
+        if (target) |in_flight| {
             try self.recordInFlightReference(
                 self.dispatchRelationOwner(constraint.fn_var),
-                target_def,
+                in_flight,
                 failure_expr orelse constraintIntroExpr(constraint),
                 .{ .dispatch = constraint.fn_var },
             );
@@ -68439,10 +68776,12 @@ fn instantiateGeneratedCodecMethodTarget(
     region: Region,
 ) Allocator.Error!Var {
     const method_type_var: Var = ModuleEnv.varFrom(method_lookup.binding.type_node_idx);
-    // A method whose group has finished is used through its own scheme, which
+    // A method that has generalized is used through its own scheme, which
     // states requirements its annotation does not.
-    const predeclared_scheme = if (method_lookup.is_this_module and !self.defGroupIsChecked(method_lookup.binding.def_idx))
-        self.predeclaredSchemeVar(method_lookup.binding.def_idx)
+    const method_def = method_lookup.binding.def_idx;
+    const predeclared_scheme = if (method_lookup.is_this_module and
+        (!self.defGroupIsChecked(method_def) or self.defIsInFlight(method_def)))
+        self.predeclaredSchemeVar(method_def)
     else
         null;
     const scheme_var = if (method_lookup.is_this_module)
@@ -68498,6 +68837,9 @@ fn instantiateGeneratedCodecMethodTarget(
             region,
             env,
         );
+    } else if (method_lookup.is_this_module and self.defIsInFlight(method_def)) {
+        // The method's boundary decides what the call has to supply.
+        try self.recordInFlightReference(null, .{ .def = method_def }, null, .{ .dispatch = evidence_var });
     } else if (self.cir.scheme_uses.items().len == records_before and
         try self.schemeHasEvidenceParams(scheme_var))
     {

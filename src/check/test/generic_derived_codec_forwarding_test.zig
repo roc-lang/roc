@@ -94,3 +94,38 @@ test "issue 13007 forwarding: an imported generic function encodes at each impor
     try importer.assertDefType("first", "Str");
     try importer.assertDefType("second", "Str");
 }
+
+test "a literal in a definition's body leaves the codec of its parameter's record to its uses" {
+    var test_env = try TestEnv.init("Test",
+        \\quoted = |x| {
+        \\    _ = "s"
+        \\    Json.to_str({ x: x })
+        \\}
+        \\numeral = |x| {
+        \\    _ = 5
+        \\    Json.to_str([(x, x)])
+        \\}
+        \\dispatched = |x| {
+        \\    _ = "s".to_str()
+        \\    Json.to_str({ x: x })
+        \\}
+        \\main = [quoted(3.U8), quoted("a"), numeral(3.U8), dispatched("b")]
+    );
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+    try test_env.assertDefType("main", "List(Str)");
+}
+
+test "a literal in a definition's body does not excuse a codec no use can decide" {
+    var test_env = try TestEnv.init("Test",
+        \\encode = |n| {
+        \\    _ = 5
+        \\    if n == 0.U64 "" else Json.to_str({ x: [] })
+        \\}
+        \\main = encode(1)
+    );
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeError("Missing Method");
+}

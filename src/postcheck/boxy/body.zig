@@ -6374,15 +6374,17 @@ pub const Builder = struct {
         const own_descs = try self.descWords(own_types);
         const context = try self.scopeParamContext(scope_id, scheme.scheme_vars, own_types);
         const dicts = try self.localSchemeDictionaries(scheme, context, evidence, site);
-        // The procedure's own scheme's literal arguments, then the
-        // declaring scope's.
+        // The procedure's own scheme's literal arguments. The declaring
+        // scope's reach it through that scope's table.
         const literals = try arena.alloc(Word, scheme.literal_requirements.len);
         if (edge) |use_edge| {
             try self.fillLiteralArgs(null, use_edge, literals);
         } else {
             const bound_all = try std.mem.concat(self.allocator, TypeId, &.{ scope.bound, own_types });
             defer self.allocator.free(bound_all);
-            try self.derivedLiteralArgs(callee, bound_all, literals);
+            for (literals, 0..) |*literal, index| {
+                literal.* = try self.composeDictionary(try self.program.literalThunkWorker(callee, bound_all, @intCast(index)), &.{});
+            }
         }
         const inputs = try self.lambdaInputs(callee, scope.table, try std.mem.concat(arena, Word, &.{ own_descs, dicts, literals }));
         // The procedure's type at this use, in this worker's variables.

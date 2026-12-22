@@ -76,6 +76,34 @@ self_nested = |n, v| if n == 0 v.to_str() else {
 	inner(n - 1, v)
 }
 
+# A codec that only a local function's reference back needs.
+encode_nested = |n, v| {
+	back = |k, w| encode_nested(k, w)
+	if n == 0 Json.to_str({ v: v }) else back(n - 1, v)
+}
+
+# Methods of a type declared in the body refer back too.
+encode_method = |n, v| {
+	Local := [Local].{
+		back = |_local, k, w| encode_method(k, w)
+	}
+	if n == 0 Json.to_str({ v: v }) else Local.Local.back(n - 1, v)
+}
+
+encode_method_out = |n, v| {
+	Local := [Local].{
+		out = |_local, k| method_relay(k)
+	}
+	if n == 0 Json.to_str({ v: v }) else Local.Local.out(n - 1)
+}
+method_relay = |n| encode_method_out(n, 41)
+
+# A structural codec calls a method of the group.
+Tree := [Tree(U64)].{
+	encoder_for = |encoding| |Tree.Tree(n), state| Str.encoder_for(encoding)(encode_tree(n, 41), state)
+}
+encode_tree = |n, v| if n == 0 Json.to_str({ v: v }) else Json.to_str({ inner: Tree.Tree(n - 1) })
+
 # A method of the shared type, and one from a where clause.
 show = |n, a| if n == 0 a.to_str() else show_relay(n - 1)
 show_relay = |n| show(n, 41)
@@ -125,6 +153,15 @@ main! = |_| {
 	echo!("${encode_hop(1.U64, 3.U8)}\n")
 	echo!("${encode_hop(0.U64, 3.U8)}\n")
 	echo!("${self_nested(1.U64, 4.U8)}\n")
+	echo!("${encode_nested(1.U64, "s")}\n")
+	echo!("${encode_nested(0.U64, 3.U8)}\n")
+	echo!("${encode_method(1.U64, "s")}\n")
+	echo!("${encode_method(0.U64, 3.U8)}\n")
+	echo!("${encode_method_out(1.U64, 3.U8)}\n")
+	echo!("${encode_method_out(0.U64, 3.U8)}\n")
+	echo!("${method_relay(1.U64)}\n")
+	echo!("${encode_tree(0, 3.U8)}\n")
+	echo!("${encode_tree(1, 3.U8)}\n")
 	echo!("${show_relay(1.U64)}\n")
 	echo!("${show(0.U64, 9.U8)}\n")
 	echo!("${size_relay(1.U64)}\n")
