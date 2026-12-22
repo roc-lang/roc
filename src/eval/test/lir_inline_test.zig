@@ -7349,7 +7349,7 @@ test "iter alloc static: runtime-count map wrapping is a self-containing set beh
 
     var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{ .tag_reachability = true });
     defer optimized.deinit(allocator);
-    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 6);
+    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 8);
     try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "erased_call_count", 0);
     try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "packed_erased_fn_count", 0);
 }
@@ -7389,7 +7389,7 @@ test "iter alloc static: recursive map wrapping is a self-containing set behind 
 
     var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{ .tag_reachability = true });
     defer optimized.deinit(allocator);
-    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 9);
+    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 14);
     try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "erased_call_count", 0);
     try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "packed_erased_fn_count", 0);
 }
@@ -8377,7 +8377,7 @@ test "closed Dict and Set receivers stay hoist roots and their loops call no ite
     }
 }
 
-test "static list iter append loop eliminates public iter adapters but not the record constructor" {
+test "static list iter append loop eliminates public iter adapters and the record constructor" {
     const allocator = std.testing.allocator;
     const iter_source =
         \\Point : { x : I64, y : I64 }
@@ -8449,9 +8449,9 @@ test "static list iter append loop eliminates public iter adapters but not the r
 
     try std.testing.expect(!try reachableProcDebugName(allocator, &iter_optimized.lowered, "Builtin.List.iter"));
     try std.testing.expect(!try reachableProcDebugName(allocator, &iter_optimized.lowered, "Builtin.Iter.append"));
-    // The branch-chosen iterator is built by the record constructor at
-    // runtime; it allocates nothing.
-    try std.testing.expect(try reachableProcDebugName(allocator, &iter_optimized.lowered, "iter_from_step"));
+    // The branch-chosen iterator's record is built inline in each branch; it
+    // allocates nothing.
+    try std.testing.expect(!try reachableProcDebugName(allocator, &iter_optimized.lowered, "iter_from_step"));
     try expectReachableProcShapeFieldEqual(allocator, &iter_optimized.lowered, "box_box_count", 0);
     try std.testing.expect(!try reachableProcDebugName(allocator, &list_optimized.lowered, "Builtin.Iter.append"));
 }

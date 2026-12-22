@@ -7985,7 +7985,7 @@ const Cloner = struct {
         } };
     }
 
-    /// Clone the dispatch into one leaf of the let's value, or rebuild the
+    /// Clone the dispatch into one leaf of the let's value, or re-emit the
     /// control the value is built from around its leaves. `recorded_value` is
     /// the value recorded for `branch_body` when it was emitted; an emitted
     /// expression keeps its statements as they stand and only its tail
