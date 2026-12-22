@@ -9079,7 +9079,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         // The 16-byte prefix ending in the refcount word, then
                         // the payload with room for the slot's capacity.
                         .erased_slot => |slot| {
-                            const size: u32 = @intCast(builtins.erased_callable.payload_alignment + builtins.erased_callable.payloadSize(slot.capacity));
+                            const size: u32 = @intCast(builtins.erased_callable.payload_alignment + builtins.erased_callable.payloadSizeFor(target_ptr_size, slot.capacity));
                             const target = s.target orelse
                                 unreachable; // a slot statement always has a target
                             try self.stack_alloca_slots.put(target, self.codegen.allocStackSlot(size));
@@ -31024,6 +31024,28 @@ test "arm32 plans a frame callable's storage with 4-byte payload words" {
         .next = ret,
     } });
     // The 16-byte prefix, four 4-byte payload words, and the U32 capture.
+    try std.testing.expectEqual(firstArm32Slot(16 + 16 + 4), cg.stack_alloca_slots.get(target).?);
+}
+
+test "arm32 plans a loop step slot's storage with 4-byte payload words" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layout_store = try layout.Store.init(allocator, .u32);
+    defer layout_store.deinit();
+    const target = try addLocal(&store, .opaque_ptr);
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = target } }, .test_fixture);
+    const data = try store.addStmtRow(lir.LIR.DynOp, .{ .erased_slot = .{ .capacity = 4 } });
+    var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+    defer cg.deinit();
+    var plan = StackPlan.init(allocator);
+    defer plan.deinit();
+    try Arm32CodeGen.StackPlanExtra.statement(.{ .owner = &cg }, &plan, 0, .{ .dyn = .{
+        .target = target,
+        .data = data,
+        .next = ret,
+    } });
+    // The 16-byte prefix, four 4-byte payload words, and the capture's room.
     try std.testing.expectEqual(firstArm32Slot(16 + 16 + 4), cg.stack_alloca_slots.get(target).?);
 }
 
