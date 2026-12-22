@@ -30263,6 +30263,18 @@ and moving one that dies. A position that lends a borrowed return, or holds a
 demand hole, keeps its borrowed mode, and a pinned signature is never
 changed.
 
+A borrowed position that a same-SCC tail call reaches with an argument that
+does not outlive frame replacement in its caller's base emission is owned by
+the base signature too. That tail call selects the mandatory owned variant
+(Tail calls, above), and the caller's base always exists, so the owned body
+always exists; a borrowed base would serve only the group's outside callers,
+saving each one a retain at entry, at the price of a second copy of a body
+that loops through the group (a JSON skipper whose entry borrows its input
+but whose recursive steps pass freshly trimmed slices). The tail call then
+reaches the base. Owning a caller's parameter can end the borrowed entry
+lifetime its own tail arguments relied on, so this settles to a fixpoint over
+the component; it obeys the same exclusions as the rule above.
+
 A field a borrowed parameter's read carries to the procedure's borrowed
 return is an owned-only take of that field: the owned variant owns its
 return, so the field leaves a dying argument there instead of being retained
