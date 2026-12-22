@@ -16,8 +16,14 @@ const tar = @import("tar.zig");
 // Constants
 const TAR_EXTENSION = format.TAR_EXTENSION;
 const STREAM_BUFFER_SIZE = format.STREAM_BUFFER_SIZE;
-// Buffer size for stdlib zstd decompressor: window_len + block_size_max for tar extraction
-const DECOMPRESS_BUFFER_SIZE: usize = zstd.default_window_len + zstd.block_size_max;
+/// The most earlier output a zstd frame can refer back to.
+const WINDOW_LEN: u32 = 1 << format.WINDOW_LOG_MAX;
+/// Buffer size for the stdlib zstd decompressor, which decodes each block after
+/// the window it can refer to and slides the window to the front of the buffer
+/// when the next block does not fit. The space for a second window makes that
+/// happen once per window of output. With only one block of space, every block
+/// would copy the whole window.
+const DECOMPRESS_BUFFER_SIZE: usize = 2 * WINDOW_LEN + zstd.block_size_max;
 // Max path bytes - use 4096 on WASM/freestanding, std.Io.Dir.max_path_bytes elsewhere
 const MAX_PATH_BYTES: usize = if (builtin.os.tag == .freestanding) 4096 else std.Io.Dir.max_path_bytes;
 
@@ -606,7 +612,7 @@ const DecompressingHashReader = struct {
         const hashing_buffer = try allocator.alloc(u8, STREAM_BUFFER_SIZE);
         errdefer allocator.free(hashing_buffer);
 
-        // Allocate buffer for decompressor (needs window_len + block_size_max for tar)
+        // Allocate buffer for decompressor
         const decompressor_buffer = try allocator.alloc(u8, DECOMPRESS_BUFFER_SIZE);
         errdefer allocator.free(decompressor_buffer);
 
@@ -635,7 +641,7 @@ const DecompressingHashReader = struct {
         self.decompressor = zstd.Decompress.init(
             &self.hashing_reader.interface,
             decompressor_buffer,
-            .{},
+            .{ .window_len = WINDOW_LEN },
         );
 
         // Count every decompressed byte the consumer reads

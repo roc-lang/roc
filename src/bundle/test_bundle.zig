@@ -1003,6 +1003,42 @@ test "unbundleStream with BufferExtractWriter (WASM simulation)" {
 
 // Test large file unbundle - verifies multi-block zstd streaming works correctly
 // zstd block_size_max is ~128KB, so we test with a 256KB file
+test "a package bundled at any compression level unbundles" {
+    const testing = std.testing;
+    var allocator = testing.allocator;
+    const io = std.testing.io;
+
+    var src_tmp = testing.tmpDir(.{});
+    defer src_tmp.cleanup();
+
+    // Larger than one block, so the compressor does not know the package's
+    // size when it chooses a window. Its second half repeats its first.
+    const half = 150 * 1024;
+    const contents = try allocator.alloc(u8, 2 * half);
+    defer allocator.free(contents);
+    var prng = std.Random.DefaultPrng.init(0);
+    prng.random().bytes(contents[0..half]);
+    @memcpy(contents[half..], contents[0..half]);
+    try src_tmp.dir.writeFile(io, .{ .sub_path = "large.bin", .data = contents });
+
+    for ([_]c_int{ 1, 3, 19, 20, 21, 22 }) |level| {
+        var file_iter = FilePathIterator{ .paths = &.{"large.bin"} };
+        var bundle_writer: std.Io.Writer.Allocating = .init(allocator);
+        defer bundle_writer.deinit();
+        const filename = (try bundle.bundle(&file_iter, level, &allocator, io, &bundle_writer.writer, src_tmp.dir, null)).filename;
+        defer allocator.free(filename);
+        const expected_hash = (try unbundle_mod.validateBase58Hash(filename[0 .. filename.len - ".tar.zst".len])).?;
+
+        var arena = collections.SingleThreadArena.init(allocator);
+        defer arena.deinit();
+        var stream_reader = std.Io.Reader.fixed(bundle_writer.written());
+        var buffer_writer = BufferExtractWriter.init(arena.allocator());
+        defer buffer_writer.deinit();
+        _ = try unbundle_mod.unbundleStream(arena.allocator(), &stream_reader, buffer_writer.extractWriter(), &expected_hash, null, .{});
+        try testing.expectEqualSlices(u8, contents, buffer_writer.files.get("large.bin").?.items);
+    }
+}
+
 test "unbundleStream with large file (multi-block zstd)" {
     const testing = std.testing;
     var allocator = testing.allocator;
