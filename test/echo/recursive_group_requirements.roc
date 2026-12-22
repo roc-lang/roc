@@ -54,6 +54,12 @@ Hop := [Hop].{
 }
 encode_hop = |n, v| if n == 0 Json.to_str({ v }) else Hop.Hop.hop(n - 1)
 
+# A local function that shares its enclosing function's types.
+self_nested = |n, v| if n == 0 v.to_str() else {
+	inner = |k, w| self_nested(k, w)
+	inner(n - 1, v)
+}
+
 # A method of the shared type, and one from a where clause.
 show = |n, a| if n == 0 a.to_str() else show_relay(n - 1)
 show_relay = |n| show(n, 41)
@@ -83,27 +89,28 @@ main! = |_| {
 	echo!("${pick()(1.U64, "x")}\n")
 	echo!("${encode_pair("y", 2.U8)}\n")
 	echo!("${relay(1.U64)}\n")
-	echo!("${encode_v(1.U64, "s")}\n")
-	echo!("${encode_v(0.U64, "s")}\n")
+	echo!("${encode_v(1.U64, 3.U8)}\n")
+	echo!("${encode_v(0.U64, 3.U8)}\n")
 	echo!("${ring_b(1.U64)}\n")
 	echo!("${ring_c(0.U64)}\n")
-	echo!("${ring_a(2.U64, "s")}\n")
+	echo!("${ring_a(2.U64, 3.U8)}\n")
 	echo!("${annotated(1)}\n")
-	echo!("${annotated_show(0, "s")}\n")
+	echo!("${annotated_show(0, 3.U8)}\n")
 	echo!("${local_relay(1.U64)}\n")
-	echo!("${encode_local(1.U64, "s")}\n")
-	echo!("${encode_local(0.U64, "s")}\n")
+	echo!("${encode_local(1.U64, 3.U8)}\n")
+	echo!("${encode_local(0.U64, 3.U8)}\n")
 	echo!("${mention_encode(1.U64, 1.U8)}\n")
 	echo!("${mention_encode(0.U64, 1.U8)}\n")
 	echo!("${mention(3.U64)}\n")
-	echo!("${encode_hop(1.U64, "s")}\n")
-	echo!("${encode_hop(0.U64, "s")}\n")
+	echo!("${encode_hop(1.U64, 3.U8)}\n")
+	echo!("${encode_hop(0.U64, 3.U8)}\n")
+	echo!("${self_nested(1.U64, 4.U8)}\n")
 	echo!("${show_relay(1.U64)}\n")
 	echo!("${show(0.U64, 9.U8)}\n")
 	echo!("${size_relay(1.U64)}\n")
-	echo!("${size(0.U64, "s")}\n")
+	echo!("${size(0.U64, 9.U8)}\n")
 	echo!("${inspected_relay(1.U64)}\n")
-	echo!("${inspected(0.U64, 3.U8)}\n")
+	echo!("${inspected(0.U64, "other")}\n")
 	x : U64
 	x = reload(2, "{\"v\":4}")
 	echo!("${x.to_str()}\n")

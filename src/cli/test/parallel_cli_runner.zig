@@ -3039,6 +3039,14 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "echo platform: issue 12016 lambdas a record stores through a conditional (dev backend)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/echo/issue_12016_stored_branch_lambdas.roc", .stdout_exact = "hi\nmatch\nblock\nlist\n" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: issue 12016 lambdas a record stores through a conditional (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/issue_12016_stored_branch_lambdas.roc", .stdout_exact = "hi\nmatch\nblock\nlist\n" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: issue 12016 lambdas a record stores through a conditional (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/issue_12016_stored_branch_lambdas.roc", .stdout_exact = "hi\nmatch\nblock\nlist\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: recursive definitions share what they require of their types (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/recursive_group_requirements.roc", .exit = .success, .stdout_exact = recursive_group_requirements_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: recursive definitions share what they require of their types (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/recursive_group_requirements.roc", .exit = .success, .stdout_exact = recursive_group_requirements_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: recursive definitions share what they require of their types (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/recursive_group_requirements.roc", .exit = .success, .stdout_exact = recursive_group_requirements_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: recursive definitions share what they require of their types (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/recursive_group_requirements.roc", .exit = .success, .stdout_exact = recursive_group_requirements_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: another module calls recursive definitions that share requirements (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/recursive_group_import.roc", .exit = .success, .stdout_exact = recursive_group_import_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: another module calls recursive definitions that share requirements (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/recursive_group_import.roc", .exit = .success, .stdout_exact = recursive_group_import_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: another module calls recursive definitions that share requirements (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/recursive_group_import.roc", .exit = .success, .stdout_exact = recursive_group_import_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: another module calls recursive definitions that share requirements (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/recursive_group_import.roc", .exit = .success, .stdout_exact = recursive_group_import_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a rejected polymorphic value annotation runs until the binding is reached (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/echo/value_annotation_not_polymorphic.roc", .exit = .{ .code = 1 }, .stdout_exact = "1 1\nreaching empty\n", .contains = &.{ .{ .stream = .stderr, .text = "value is not polymorphic" }, .{ .stream = .stderr, .text = "3 errors and 0 warnings" }, .{ .stream = .stderr, .text = "Roc application crashed" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a rejected polymorphic value annotation runs until the binding is reached (dev backend)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/echo/value_annotation_not_polymorphic.roc", .exit = .{ .code = 1 }, .stdout_exact = "1 1\nreaching empty\n", .contains = &.{ .{ .stream = .stderr, .text = "value is not polymorphic" }, .{ .stream = .stderr, .text = "3 errors and 0 warnings" }, .{ .stream = .stderr, .text = "Roc application crashed" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a rejected polymorphic value annotation runs until the binding is reached (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/value_annotation_not_polymorphic.roc", .exit = .{ .code = 1 }, .stdout_exact = "1 1\nreaching empty\n", .contains = &.{ .{ .stream = .stderr, .text = "value is not polymorphic" }, .{ .stream = .stderr, .text = "3 errors and 0 warnings" }, .{ .stream = .stderr, .text = "Roc application crashed" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
@@ -12416,6 +12424,50 @@ fn customDefaultPlatformBuild(
 
     return null;
 }
+
+/// `test/echo/recursive_group_requirements.roc`'s output.
+const recursive_group_requirements_stdout =
+    \\{"a":1,"b":"x"}
+    \\{"a":"y","b":2}
+    \\other
+    \\[1,"x"]
+    \\["y",2]
+    \\{"v":41.0}
+    \\{"v":41.0}
+    \\{"v":3}
+    \\[12.0,"end"]
+    \\[12.0,"end"]
+    \\[12.0,"end"]
+    \\{"v":7.0}
+    \\{"v":3}
+    \\{"v":3.0}
+    \\{"v":3.0}
+    \\{"v":3}
+    \\mentioned 0
+    \\{"v":1}
+    \\mentioned 3
+    \\{"v":5.0}
+    \\{"v":3}
+    \\4
+    \\41.0
+    \\9
+    \\1
+    \\1
+    \\"text"
+    \\"other"
+    \\7
+    \\
+;
+
+/// `test/echo/recursive_group_import.roc`'s output.
+const recursive_group_import_stdout =
+    \\42.0
+    \\42.0
+    \\{"a":7.0,"b":"x"}
+    \\{"a":7.0,"b":"x"}
+    \\{"a":2,"b":"z"}
+    \\
+;
 
 const default_platform_float_libcalls_app = "test/echo/runtime_float_libcalls.roc";
 const default_platform_float_libcalls_stdout = "rem: 1.5 1.5 -1.5, div_trunc: 3 3, floor: Ok(7) Ok(7), ceiling: Ok(8) Ok(8)";

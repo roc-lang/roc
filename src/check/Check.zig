@@ -51843,7 +51843,14 @@ const SharedRequirement = struct {
     requirement: SchemeDispatchRequirement,
     kind: union(enum) {
         /// A relation some member's scheme already holds explicitly.
-        explicit,
+        explicit: struct {
+            /// The variables whose types it needs and nothing decides: each is
+            /// undetermined in a member whose type does not reach it.
+            undecided: VarRange,
+            /// The variables a use of a scheme whose type reaches one can
+            /// still refine.
+            inputs: VarRange,
+        },
         /// The relation of a quantified variable's own constraints, which a
         /// scheme whose type reaches the variable holds through it.
         attached: struct {
@@ -51889,7 +51896,10 @@ const SharedRequirement = struct {
 fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: *Env) Allocator.Error!void {
     if (self.group_stack.items.len == 0) return;
     const references = self.in_flight_references.items[self.group_stack.items[self.group_stack.items.len - 1].in_flight_references_top..];
-    if (references.len == 0) return;
+    // A definition that refers only to itself shares nothing with another.
+    for (references) |reference| {
+        if (reference.user != reference.target) break;
+    } else return;
 
     var members: std.AutoArrayHashMapUnmanaged(CIR.Def.Idx, void) = .empty;
     defer members.deinit(self.gpa);
@@ -51906,7 +51916,9 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
 
     var shared: std.ArrayListUnmanaged(SharedRequirement) = .empty;
     defer shared.deinit(self.gpa);
-    try self.collectSharedRequirements(members.keys(), &shared);
+    var relation_vars: std.ArrayListUnmanaged(Var) = .empty;
+    defer relation_vars.deinit(self.gpa);
+    try self.collectSharedRequirements(members.keys(), &shared, &relation_vars);
     if (shared.items.len == 0) return;
 
     // The references to each member, as chains through `next_to_target`.
@@ -51926,7 +51938,7 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
     const standings = try self.gpa.alloc(SharedRequirement.Standing, shared.items.len * members.count());
     defer self.gpa.free(standings);
     for (members.keys(), 0..) |member, member_index| {
-        try self.judgeSharedRequirements(member, member_index, shared.items, standings);
+        try self.judgeSharedRequirements(member, member_index, shared.items, relation_vars.items, standings);
     }
 
     // A member needs a requirement its type does not reach when its references
@@ -52004,6 +52016,7 @@ fn collectSharedRequirements(
     self: *Self,
     members: []const CIR.Def.Idx,
     shared: *std.ArrayListUnmanaged(SharedRequirement),
+    relation_vars: *std.ArrayListUnmanaged(Var),
 ) Allocator.Error!void {
     var seen: collections.DenseMapUnmanaged(Var, void) = .empty;
     defer seen.deinit(self.gpa);
@@ -52013,7 +52026,7 @@ fn collectSharedRequirements(
         for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
             if (!requirement.deferred_generated_codec) continue;
             if ((try seen.getOrPut(self.gpa, self.types.resolveVar(requirement.constraint.fn_var).var_)).found_existing) continue;
-            try shared.append(self.gpa, .{ .requirement = requirement, .kind = .explicit });
+            try shared.append(self.gpa, try self.sharedExplicitRequirement(requirement, relation_vars));
         }
     }
 
@@ -52060,6 +52073,7 @@ fn judgeSharedRequirements(
     member: CIR.Def.Idx,
     member_index: usize,
     shared: []const SharedRequirement,
+    relation_vars: []const Var,
     standings: []SharedRequirement.Standing,
 ) Allocator.Error!void {
     const member_count = standings.len / shared.len;
@@ -52072,7 +52086,15 @@ fn judgeSharedRequirements(
     try self.collectReachableVars(root, &interface);
     for (shared, 0..) |entry, index| {
         standings[index * member_count + member_index] = switch (entry.kind) {
-            .explicit => try self.explicitRequirementStanding(entry.requirement, &interface),
+            .explicit => |explicit| explicit: {
+                for (explicit.undecided.slice(relation_vars)) |var_| {
+                    if (!interface.contains(var_)) break :explicit .undetermined;
+                }
+                for (explicit.inputs.slice(relation_vars)) |var_| {
+                    if (interface.contains(var_)) break :explicit .held;
+                }
+                break :explicit .decided_per_use;
+            },
             .attached => |attached| if (interface.contains(entry.requirement.receiver_var))
                 .held
             else if (attached.defaults)
@@ -52095,11 +52117,12 @@ fn varHasBodyRequiredContract(self: *Self, var_: Var) bool {
     return false;
 }
 
-fn explicitRequirementStanding(
+/// `requirement` with the variables that decide its standing in each member.
+fn sharedExplicitRequirement(
     self: *Self,
     requirement: SchemeDispatchRequirement,
-    interface: *const collections.EpochBitSet(Var, .unlisted),
-) Allocator.Error!SharedRequirement.Standing {
+    relation_vars: *std.ArrayListUnmanaged(Var),
+) Allocator.Error!SharedRequirement {
     var relation = self.reach_sets.acquire();
     defer self.reach_sets.release(&relation);
     try self.collectReachableVars(requirement.constraint.openRowValue() orelse requirement.receiver_var, &relation);
@@ -52119,20 +52142,33 @@ fn explicitRequirementStanding(
         };
         try extensions.insert(self.types.resolveVar(extension).var_);
     }
+    const undecided_start: u32 = @intCast(relation_vars.items.len);
     receiver_vars = relation.constKeyIterator();
     while (receiver_vars.next()) |var_| {
-        if (interface.contains(var_) or extensions.contains(var_)) continue;
+        if (extensions.contains(var_)) continue;
         const resolved = self.types.resolveVar(var_);
         if (resolved.desc.rank != .generalized) continue;
-        switch (resolved.desc.content) {
-            .flex => |flex| if (self.specializationDefaultTargetForConstraints(self.types.sliceStaticDispatchConstraints(flex.constraints)) == null) return .undetermined,
-            .rigid => return .undetermined,
-            .structure, .alias, .field_presence, .err => {},
-        }
+        const decided = switch (resolved.desc.content) {
+            .flex => |flex| self.specializationDefaultTargetForConstraints(self.types.sliceStaticDispatchConstraints(flex.constraints)) != null,
+            .rigid => false,
+            .structure, .alias, .field_presence, .err => true,
+        };
+        if (!decided) try relation_vars.append(self.gpa, var_);
     }
 
     try self.collectReachableVars(requirement.constraint.fn_var, &relation);
-    return if (try self.codecRelationVarsIntersect(&relation, interface, requirement.constraint.fn_name)) .held else .decided_per_use;
+    const inputs_start: u32 = @intCast(relation_vars.items.len);
+    var declared = self.reach_marks.acquire();
+    defer self.reach_marks.release(&declared);
+    try self.collectDeclaredCodecSignatures(&relation, requirement.constraint.fn_name, &declared);
+    var iter = relation.constKeyIterator();
+    while (iter.next()) |var_| {
+        if (self.codecRelationVarIsInput(var_, &declared, requirement.constraint.fn_name)) try relation_vars.append(self.gpa, var_);
+    }
+    return .{ .requirement = requirement, .kind = .{ .explicit = .{
+        .undecided = .{ .start = undecided_start, .len = inputs_start - undecided_start },
+        .inputs = .{ .start = inputs_start, .len = @as(u32, @intCast(relation_vars.items.len)) - inputs_start },
+    } } };
 }
 
 fn addSharedRequirement(self: *Self, member: CIR.Def.Idx, requirement: SchemeDispatchRequirement) Allocator.Error!void {
@@ -52282,13 +52318,7 @@ fn laterUseCanRefine(self: *Self, var_: Var) bool {
 }
 
 /// Whether a use can still refine an input of a generated codec relation
-/// that escapes through the definition's interface (`laterUseCanRefine`). A type variable
-/// of the signature whose where clause declares the relation's codec method
-/// is a leaf the derivation reads through that declared requirement
-/// (`validateDerivedCodecVariable`), and each specialization supplies its
-/// evidence, so a use substituting it leaves the derivation as it is. Nor can
-/// a use refine the requirement's own declared signature, which each use
-/// instantiates and checks against the where clause.
+/// that escapes through the definition's interface.
 fn codecRelationVarsIntersect(
     self: *Self,
     relation: *const collections.EpochBitSet(Var, .insertion),
@@ -52297,26 +52327,53 @@ fn codecRelationVarsIntersect(
 ) Allocator.Error!bool {
     var declared = self.reach_marks.acquire();
     defer self.reach_marks.release(&declared);
+    try self.collectDeclaredCodecSignatures(relation, method, &declared);
+    var iter = relation.constKeyIterator();
+    while (iter.next()) |var_| {
+        if (interface.contains(var_) and self.codecRelationVarIsInput(var_, &declared, method)) return true;
+    }
+    return false;
+}
+
+/// Collect, into `declared`, the variables of the signatures that the where
+/// clauses of a generated codec relation's type variables declare for `method`.
+fn collectDeclaredCodecSignatures(
+    self: *Self,
+    relation: *const collections.EpochBitSet(Var, .insertion),
+    method: Ident.Idx,
+    declared: *collections.EpochBitSet(Var, .unlisted),
+) Allocator.Error!void {
     var keys = relation.constKeyIterator();
     while (keys.next()) |var_| {
         switch (self.types.resolveVar(var_).desc.content) {
             .rigid => |rigid| if (self.rigidCodecRequirement(rigid, method)) |requirement| {
-                try self.collectReachableVars(requirement.fn_var, &declared);
+                try self.collectReachableVars(requirement.fn_var, declared);
             },
             .flex, .alias, .structure, .field_presence, .err => {},
         }
     }
-    var iter = relation.constKeyIterator();
-    while (iter.next()) |var_| {
-        if (!interface.contains(var_) or !self.laterUseCanRefine(var_)) continue;
-        switch (self.types.resolveVar(var_).desc.content) {
-            .rigid => |rigid| if (self.rigidCodecRequirement(rigid, method) != null) continue,
-            .flex, .alias, .structure, .field_presence, .err => {},
-        }
-        if (declared.contains(var_)) continue;
-        return true;
-    }
-    return false;
+}
+
+/// Whether a use can still refine `var_`, a variable of a generated codec
+/// relation for `method`, as an input of the relation (`laterUseCanRefine`). A
+/// type variable whose where clause declares the relation's codec method is a
+/// leaf the derivation reads through that declared requirement
+/// (`validateDerivedCodecVariable`), and each specialization supplies its
+/// evidence, so a use substituting it leaves the derivation as it is. Nor can
+/// a use refine the requirement's own declared signature (`declared`,
+/// `collectDeclaredCodecSignatures`), which each use instantiates and checks
+/// against the where clause.
+fn codecRelationVarIsInput(
+    self: *Self,
+    var_: Var,
+    declared: *const collections.EpochBitSet(Var, .unlisted),
+    method: Ident.Idx,
+) bool {
+    if (declared.contains(var_) or !self.laterUseCanRefine(var_)) return false;
+    return switch (self.types.resolveVar(var_).desc.content) {
+        .rigid => |rigid| self.rigidCodecRequirement(rigid, method) == null,
+        .flex, .alias, .structure, .field_presence, .err => true,
+    };
 }
 
 /// Whether any refinable var in `vars` belongs to a definition enclosing the
