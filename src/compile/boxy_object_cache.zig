@@ -24,7 +24,7 @@ const compiler_identity = @import("compiler_identity");
 const Allocator = std.mem.Allocator;
 
 /// The entry format: bumped whenever `encode`'s layout changes.
-pub const format_version: u32 = 32;
+pub const format_version: u32 = 33;
 
 const magic = "RBXO";
 
@@ -269,7 +269,9 @@ pub const Entry = struct {
     /// Module names are semantic; module identities bind locations to the
     /// current compilation's source environments, independent of checkout.
     code_locations: []const u8 = &.{},
-    /// Only compiler-only function-value units carry this table.
+    /// How compile-time evaluation reads a function value whose code or data
+    /// the unit image holds (`StoredFn.encodeMetadata`), which only a native
+    /// library unit's entry carries.
     function_metadata: []const u8 = &.{},
     /// The module's unit image: a `UnitImage` for a target whose
     /// `boxy_unit.imageKind` is native, a `WasmUnitImage` for a wasm
@@ -383,16 +385,6 @@ pub fn piecesKey(image_key: Key) Key {
     var hasher = base.Sha256.init(.{});
     hasher.update("roc-boxy-pieces-unit-v1");
     hasher.update(&image_key.bytes);
-    return .{ .bytes = hasher.finalResult() };
-}
-
-/// A compiler-only variant of precisely the ordinary unit's declared inputs.
-/// Its ABI differs only in explicit descriptor-origin observations; no runtime
-/// object or final executable uses this variant.
-pub fn functionUnitKey(ordinary: Key) Key {
-    var hasher = base.Sha256.init(.{});
-    hasher.update("roc-boxy-function-unit-v2");
-    hasher.update(&ordinary.bytes);
     return .{ .bytes = hasher.finalResult() };
 }
 
@@ -884,21 +876,12 @@ test "an export record with no conditions, outcomes or needs takes exactly its m
     try std.testing.expectEqual(@as(usize, min_export_record_size), one.len - empty.len);
 }
 
-test "function unit variants preserve content addressing and separate ordinary objects" {
-    const first = Key{ .bytes = @splat(3) };
-    const second = Key{ .bytes = @splat(4) };
-    try std.testing.expectEqual(functionUnitKey(first), functionUnitKey(first));
-    try std.testing.expect(!std.mem.eql(u8, &first.bytes, &functionUnitKey(first).bytes));
-    try std.testing.expect(!std.mem.eql(u8, &functionUnitKey(first).bytes, &functionUnitKey(second).bytes));
-}
-
-test "a unit's pieces entry is keyed apart from its image entry and every other variant" {
+test "a unit's pieces entry is keyed apart from its image entry" {
     const first = Key{ .bytes = @splat(3) };
     const second = Key{ .bytes = @splat(4) };
     try std.testing.expectEqual(piecesKey(first), piecesKey(first));
     try std.testing.expect(!std.mem.eql(u8, &first.bytes, &piecesKey(first).bytes));
     try std.testing.expect(!std.mem.eql(u8, &piecesKey(first).bytes, &piecesKey(second).bytes));
-    try std.testing.expect(!std.mem.eql(u8, &piecesKey(first).bytes, &functionUnitKey(first).bytes));
 }
 
 test "an entry encoded in parts is the entry encoded whole, with its image borrowed" {

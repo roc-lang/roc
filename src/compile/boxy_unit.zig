@@ -114,12 +114,16 @@ pub const Image = struct {
     /// the cache entry files it beside the image
     /// (`object_cache.Entry.code_locations`).
     code_locations: []const u8,
+    /// How compile-time evaluation reads a function value whose code or
+    /// data the image holds (`lir.CheckedPipeline.BoxyFunctionMetadata`),
+    /// for a native library unit; empty for any other.
+    function_metadata: []const u8 = &.{},
     owner: union(enum) {
-        /// Both are allocated from the unit's allocator.
+        /// All are allocated from the unit's allocator.
         owned,
-        /// Both are slices of this mapped cache entry.
+        /// All are slices of this mapped cache entry.
         mapped: CacheData,
-        /// Both are slices of an entry the compiler carries in its binary.
+        /// All are slices of an entry the compiler carries in its binary.
         embedded,
     },
 
@@ -128,6 +132,7 @@ pub const Image = struct {
             .owned => {
                 gpa.free(self.bytes);
                 gpa.free(self.code_locations);
+                gpa.free(self.function_metadata);
             },
             .mapped => |data| data.deinit(gpa),
             .embedded => {},
@@ -138,7 +143,6 @@ pub const Image = struct {
 /// A unit's object.
 pub const Built = struct {
     restored: bool,
-    function_metadata: []const u8 = &.{},
     /// The unit's code in pieces, when the unit wanted them and its target
     /// has pieces (every target but wasm). Owned by the unit's `gpa`.
     pieces: ?*backend.dev.UnitPieces.Pieces,
@@ -154,15 +158,10 @@ pub const Built = struct {
     expect_sites: []const object_cache.ExpectSiteRecord = &.{},
     test_roots: []const object_cache.TestRootRecord = &.{},
 
-    /// Take the decoded entry's owned metadata after code restoration succeeds.
-    /// On allocation failure, the caller still owns every input.
-    fn fromRestoredEntry(gpa: Allocator, entry: *object_cache.Entry, pieces: ?*backend.dev.UnitPieces.Pieces, image: ?Image) Allocator.Error!Built {
-        // Metadata borrows the mapped bytes and requires independent ownership.
-        // Complete every fallible operation before transferring the owned data.
-        const function_metadata = try gpa.dupe(u8, entry.function_metadata);
+    /// Take the decoded entry's owned records after code restoration succeeds.
+    fn fromRestoredEntry(entry: *object_cache.Entry, pieces: ?*backend.dev.UnitPieces.Pieces, image: ?Image) Built {
         const built: Built = .{
             .restored = true,
-            .function_metadata = function_metadata,
             .pieces = pieces,
             .image = image,
             .exports = entry.exports,
@@ -190,7 +189,6 @@ pub const Built = struct {
     /// Release everything but the pieces and the image, which the caller
     /// now owns.
     pub fn deinitKeepingCode(self: Built, gpa: Allocator) void {
-        gpa.free(self.function_metadata);
         for (self.exports) |record| {
             gpa.free(record.rc_ret_conditions);
             gpa.free(record.rc_outcomes);
@@ -328,6 +326,12 @@ fn imageReads(entry: object_cache.Entry, kind: ImageKind) bool {
             if (function_metadata) |metadata| {
                 var functions = metadata.functions();
                 const symbols = view.symbols();
+                for ([_]lir.CheckedPipeline.BoxyFunctionMetadata.MetadataView.DataSymbolIterator{ metadata.tableSymbols(), metadata.recordSymbols() }) |data| {
+                    var data_symbols = data;
+                    while (data_symbols.next()) |index| {
+                        if (index >= symbols.len or symbols[index].type == @backingInt(backend.dev.UnitImage.SymbolType.func)) return false;
+                    }
+                }
                 while (functions.next()) |function| {
                     if (function.symbol >= symbols.len) return false;
                     const symbol = symbols[function.symbol];
@@ -350,7 +354,7 @@ fn imageReads(entry: object_cache.Entry, kind: ImageKind) bool {
 /// Restore `key`'s entry like `restore`, serving it from a mapping of the
 /// cache file: the pieces are left undecoded and the image is borrowed from
 /// the mapping, which the returned `Image` keeps alive.
-fn restoreMapped(gpa: Allocator, cache_manager: ?*CacheManager, key: object_cache.Key, target: roc_target.RocTarget, interfaces: *ExportInterfaces, function_metadata: bool) Allocator.Error!?struct { entry: object_cache.Entry, data: CacheData } {
+fn restoreMapped(gpa: Allocator, cache_manager: ?*CacheManager, key: object_cache.Key, target: roc_target.RocTarget, interfaces: *ExportInterfaces) Allocator.Error!?struct { entry: object_cache.Entry, data: CacheData } {
     const manager = cache_manager orelse return null;
     const data = manager.loadFamilyMapped(gpa, .checked, .boxy_object, key.bytes, object_cache.scope) orelse {
         if (dev_diagnostics.isSet(.trace_boxy_work)) std.debug.print("boxy-work: no object cache entry for key {s}\n", .{&std.fmt.bytesToHex(key.bytes[0..8], .lower)});
@@ -364,10 +368,8 @@ fn restoreMapped(gpa: Allocator, cache_manager: ?*CacheManager, key: object_cach
         object_cache.deinitEntryView(gpa, entry);
         data.deinit(gpa);
     }
-    // The key names the target and whether the unit is a function unit, so
-    // the entry holds an image of its kind and function metadata exactly
-    // when the unit is one.
-    if (base.checks_cache_contents and ((entry.function_metadata.len != 0) != function_metadata or !imageReads(entry, imageKind(target)))) {
+    // The key names the target, so the entry holds an image of its kind.
+    if (base.checks_cache_contents and !imageReads(entry, imageKind(target))) {
         base.invariant("the Boxy object cache entry for key {x} holds no image this compiler reads", .{&key.bytes});
     }
     try recordInterfaces(interfaces, entry);
@@ -465,14 +467,13 @@ fn storeEncoded(cache_manager: ?*CacheManager, key: object_cache.Key, encoded: *
 }
 
 /// Whether `unit`'s entry holds its pieces: always for a target without
-/// unit images, whose pieces are all of its code; never for a wasm target or
-/// a compiler-only function-value unit; and for a target with native unit
-/// images only when its caller reads them.
+/// unit images, whose pieces are all of its code; never for a wasm target;
+/// and for a target with native unit images only when its caller reads them.
 fn entryHoldsPieces(unit: Unit) bool {
     return switch (imageKind(unit.target)) {
         .none => true,
         .wasm => false,
-        .native => unit.want_pieces and unit.config.boxy_function_unit == null,
+        .native => unit.want_pieces,
     };
 }
 
@@ -557,7 +558,7 @@ fn restoreOrBuildUnit(unit: Unit) BuildError!Built {
         // The compiler's build wrote these bytes with this compiler's
         // encoder, for an ordinary unit of a target this compiler compiles.
         const entry = try object_cache.decodeView(gpa, bytes);
-        if (base.checks_cache_contents and (entry.function_metadata.len != 0 or unit.config.boxy_function_unit != null or !imageReads(entry, imageKind(unit.target)))) {
+        if (base.checks_cache_contents and !imageReads(entry, imageKind(unit.target))) {
             base.invariant("the embedded entry of module {s} is not an ordinary unit of this target", .{module_name});
         }
         recordInterfaces(unit.interfaces, entry) catch |err| {
@@ -566,7 +567,7 @@ fn restoreOrBuildUnit(unit: Unit) BuildError!Built {
         };
         return try fromEntry(unit, module_name, entry, .embedded);
     }
-    if (try restoreMapped(gpa, unit.cache_manager, entry_key, unit.target, unit.interfaces, unit.config.boxy_function_unit != null)) |restored| {
+    if (try restoreMapped(gpa, unit.cache_manager, entry_key, unit.target, unit.interfaces)) |restored| {
         if (dev_diagnostics.isSet(.trace_boxy_work)) std.debug.print("boxy-work: object cache hit for {s} key {s}\n", .{ module_name, &std.fmt.bytesToHex(unit.key.bytes[0..8], .lower) });
         return try fromEntry(unit, module_name, restored.entry, .{ .mapped = restored.data });
     }
@@ -631,12 +632,14 @@ fn fromEntry(unit: Unit, module_name: []const u8, restored_entry: object_cache.E
         if (!std.mem.eql(u8, &fresh.exports_digest, &entry.exports_digest)) {
             base.invariant("the {s} exports of module {s} differ from a fresh build of them: its key misses an input", .{ @tagName(owner), module_name });
         }
-        if (!std.mem.eql(u8, fresh.function_metadata, entry.function_metadata)) {
-            base.invariant("the {s} function metadata of module {s} differs from a fresh build: its key misses an input", .{ @tagName(owner), module_name });
+        if (fresh.image) |image| {
+            if (!std.mem.eql(u8, image.function_metadata, entry.function_metadata)) {
+                base.invariant("the {s} function metadata of module {s} differs from a fresh build: its key misses an input", .{ @tagName(owner), module_name });
+            }
+            if (!std.mem.eql(u8, image.bytes, entry.image)) {
+                base.invariant("the {s} image of module {s} differs from a fresh build of it: its key misses an input", .{ @tagName(owner), module_name });
+            }
         }
-        if (fresh.image) |image| if (!std.mem.eql(u8, image.bytes, entry.image)) {
-            base.invariant("the {s} image of module {s} differs from a fresh build of it: its key misses an input", .{ @tagName(owner), module_name });
-        };
     }
     const pieces: ?*backend.dev.UnitPieces.Pieces = if (unit.want_pieces and imageKind(unit.target) != .wasm) pieces: {
         const decoded = try gpa.create(backend.dev.UnitPieces.Pieces);
@@ -651,11 +654,10 @@ fn fromEntry(unit: Unit, module_name: []const u8, restored_entry: object_cache.E
         decoded.deinit();
         gpa.destroy(decoded);
     };
-    return try Built.fromRestoredEntry(
-        gpa,
+    return Built.fromRestoredEntry(
         &entry,
         pieces,
-        if (keeps_mapping) .{ .bytes = @alignCast(entry.image), .code_locations = entry.code_locations, .owner = switch (owner) {
+        if (keeps_mapping) .{ .bytes = @alignCast(entry.image), .code_locations = entry.code_locations, .function_metadata = entry.function_metadata, .owner = switch (owner) {
             .mapped => |data| .{ .mapped = data },
             .embedded => .embedded,
         } } else null,
@@ -707,7 +709,7 @@ fn encodeEntry(unit: Unit, built: Built) Allocator.Error!object_cache.Encoded {
         .exports_digest = built.exports_digest,
         .hosted_symbols = built.hosted_symbols,
         .pieces = encoded,
-        .function_metadata = built.function_metadata,
+        .function_metadata = if (built.image) |image| image.function_metadata else &.{},
         .code_locations = if (built.image) |image| image.code_locations else &.{},
         .image = if (built.image) |image| image.bytes else &.{},
         .expect_sites = built.expect_sites,
@@ -777,7 +779,15 @@ fn build(unit: Unit, module_name: []const u8) BuildError!Built {
     defer gpa.free(test_requests);
     const test_metadata = try testPlanMetadata(gpa, test_requests);
     defer gpa.free(test_metadata);
-    var lowered = try eval.CompileTimeFinalization.lowerBoxyRuntime(gpa, modules, .{ .requests = test_requests, .test_plan_metadata = test_metadata }, unit.config);
+    // The image goes into the unit's cache entry, which later fast dev links
+    // read, and to a caller that reads it; a build with neither has no use
+    // for it.
+    const builds_image = producesImage(unit.target) and (unit.cache_manager != null or unit.want_image);
+    var config = unit.config;
+    // Compile-time evaluation loads a library unit's image, and reads the
+    // function values its code and data make.
+    config.boxy_function_metadata = builds_image and !unit.test_unit and !unit.config.boxy_unit.?.root;
+    var lowered = try eval.CompileTimeFinalization.lowerBoxyRuntime(gpa, modules, .{ .requests = test_requests, .test_plan_metadata = test_metadata }, config);
     defer lowered.deinit();
     const module_digest = if (unit.test_unit) unit.config.boxy_unit.?.names.of(&check.CheckedArtifact.importedView(unit.artifact)) else @as([32]u8, @splat(0));
     const test_modules = try gpa.alloc([32]u8, test_requests.len);
@@ -870,10 +880,7 @@ fn build(unit: Unit, module_name: []const u8) BuildError!Built {
     errdefer pieces.deinit();
     PipelineTiming.finishUnitStep(unit.config.timing, codegen_started, .codegen);
     const image_started = PipelineTiming.startDetail(unit.config.timing);
-    // The image goes into the unit's cache entry, which later fast dev links
-    // read, and to a caller that reads it; a build with neither has no use
-    // for it.
-    const image: ?Image = if (producesImage(unit.target) and (unit.cache_manager != null or unit.want_image)) image: {
+    const image: ?Image = if (builds_image) image: {
         var code_locations: []const u8 = &.{};
         const bytes = object_compiler.buildUnitImage(pieces, unit.target, .every_procedure, &code_locations) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -882,7 +889,12 @@ fn build(unit: Unit, module_name: []const u8) BuildError!Built {
                 return error.NativeCompilationFailed;
             },
         };
-        break :image .{ .bytes = bytes, .code_locations = code_locations, .owner = .owned };
+        errdefer {
+            gpa.free(bytes);
+            gpa.free(code_locations);
+        }
+        const function_metadata: []const u8 = if (lowered.boxy_functions) |functions| try functionMetadata(gpa, functions, &lowered.lir_result, pieces, bytes) else &.{};
+        break :image .{ .bytes = bytes, .code_locations = code_locations, .function_metadata = function_metadata, .owner = .owned };
     } else null;
     errdefer if (image) |owned| owned.deinit(gpa);
     PipelineTiming.finishUnitStep(unit.config.timing, image_started, .image);
@@ -901,26 +913,6 @@ fn build(unit: Unit, module_name: []const u8) BuildError!Built {
         });
     }
 
-    const function_metadata: []const u8 = if (unit.config.boxy_function_unit != null) metadata: {
-        var compiled: std.ArrayList(lir.CheckedPipeline.BoxyFunctionMetadata.CompiledFunction) = .empty;
-        defer compiled.deinit(gpa);
-        const view = backend.dev.UnitImage.View.init(image.?.bytes) catch unreachable; // buildUnitImage just emitted these bytes from the compiled pieces
-        var symbols: std.StringHashMapUnmanaged(u32) = .empty;
-        defer symbols.deinit(gpa);
-        for (view.symbols(), 0..) |symbol, index| if (symbol.type == @backingInt(backend.dev.UnitImage.SymbolType.func)) {
-            try symbols.put(gpa, view.name(symbol.name), @intCast(index));
-        };
-        for (pieces.set.excerpts) |excerpt| switch (excerpt.kind) {
-            .proc => |identity| {
-                var name: [lir.LIR.ProcIdentity.symbol_name_len]u8 = undefined;
-                const symbol = symbols.get(identity.writeSymbolName(&name)) orelse unreachable; // every procedure excerpt is emitted as a function symbol by buildUnitImage
-                try compiled.append(gpa, .{ .identity = identity, .symbol = symbol });
-            },
-            .rc_helper, .entrypoint, .message_pool_run, .branch_island => {},
-        };
-        break :metadata try lir.CheckedPipeline.BoxyFunctionMetadata.encodeMetadata(lowered.boxy_functions.?, &lowered.lir_result, compiled.items);
-    } else &.{};
-    errdefer gpa.free(function_metadata);
     const records_started = PipelineTiming.startDetail(unit.config.timing);
     const records = try exportRecords(gpa, &lowered, unit.interfaces);
     defer gpa.free(records);
@@ -940,7 +932,6 @@ fn build(unit: Unit, module_name: []const u8) BuildError!Built {
     if (trace_clock) |io| std.debug.print("boxy-work: built {s} in {d} ms\n", .{ module_name, @divTrunc(std.Io.Timestamp.now(io, .awake).nanoseconds - build_started_ns, std.time.ns_per_ms) });
     return .{
         .restored = false,
-        .function_metadata = function_metadata,
         .pieces = pieces,
         .image = image,
         .hosted_symbols = hosted_symbols,
@@ -949,6 +940,28 @@ fn build(unit: Unit, module_name: []const u8) BuildError!Built {
         .expect_sites = expect_sites,
         .test_roots = test_roots,
     };
+}
+
+/// The function metadata of a unit whose image is `image_bytes`, compiled as
+/// `pieces`. Owned by `gpa`.
+fn functionMetadata(gpa: Allocator, functions: *lir.CheckedPipeline.BoxyStoredFunctions, result: *lir.Program.Result, pieces: *const backend.dev.UnitPieces.Pieces, image_bytes: []align(backend.dev.UnitImage.alignment.toByteUnits()) const u8) Allocator.Error![]const u8 {
+    const Metadata = lir.CheckedPipeline.BoxyFunctionMetadata;
+    var compiled: std.ArrayList(Metadata.CompiledFunction) = .empty;
+    defer compiled.deinit(gpa);
+    const view = backend.dev.UnitImage.View.init(image_bytes) catch unreachable; // buildUnitImage just emitted these bytes from the compiled pieces
+    var symbols: Metadata.ImageSymbols = .empty;
+    defer symbols.deinit(gpa);
+    try symbols.ensureTotalCapacity(gpa, @intCast(view.symbols().len));
+    for (view.symbols(), 0..) |symbol, index| symbols.putAssumeCapacity(view.name(symbol.name), @intCast(index));
+    for (pieces.set.excerpts) |excerpt| switch (excerpt.kind) {
+        .proc => |identity| {
+            var name: [lir.LIR.ProcIdentity.symbol_name_len]u8 = undefined;
+            const symbol = symbols.get(identity.writeSymbolName(&name)) orelse unreachable; // every procedure excerpt is emitted as a function symbol by buildUnitImage
+            try compiled.append(gpa, .{ .identity = identity, .symbol = symbol });
+        },
+        .rc_helper, .entrypoint, .message_pool_run, .branch_island => {},
+    };
+    return try Metadata.encodeMetadata(functions, result, compiled.items, &symbols);
 }
 
 /// A module's top-level expects, in source order: the roots a test unit
@@ -1105,7 +1118,6 @@ fn testRestoredMetadata(gpa: Allocator) (object_cache.DecodeError || error{ Test
             .expect_sites = &.{.{ .module = @splat(4), .region_start = 5, .region_end = 8 }},
             .test_roots = &.{.{ .module = @splat(4), .root_index = 2, .symbol = 6 }},
             .pieces = &.{},
-            .function_metadata = "function metadata",
         };
         input_entry.exports_digest = try object_cache.exportRecordsDigest(gpa, input_entry.exports);
         const bytes = try object_cache.encode(gpa, input_entry);
@@ -1116,7 +1128,7 @@ fn testRestoredMetadata(gpa: Allocator) (object_cache.DecodeError || error{ Test
         const symbols = entry.hosted_symbols;
         const sites = entry.expect_sites;
         const roots = entry.test_roots;
-        const result = try Built.fromRestoredEntry(gpa, &entry, null, null);
+        const result = Built.fromRestoredEntry(&entry, null, null);
         errdefer result.deinit(gpa);
         try std.testing.expectEqual(exports.ptr, result.exports.ptr);
         try std.testing.expectEqual(symbols.ptr, result.hosted_symbols.ptr);
@@ -1134,5 +1146,4 @@ fn testRestoredMetadata(gpa: Allocator) (object_cache.DecodeError || error{ Test
     try std.testing.expectEqualStrings("roc_fx_test", built.hosted_symbols[0]);
     try std.testing.expectEqual(@as(u32, 5), built.expect_sites[0].region_start);
     try std.testing.expectEqual(@as(u32, 6), built.test_roots[0].symbol);
-    try std.testing.expectEqualStrings("function metadata", built.function_metadata);
 }
