@@ -5378,6 +5378,9 @@ const Formatter = struct {
             .ellipsis,
             .match,
             .record_updater,
+            // A pipe target ends before `->`, so a var update call starting
+            // one is written in parentheses.
+            .var_update_call,
             => true,
             .int,
             .frac,
@@ -11145,6 +11148,9 @@ test "a var update call's value keeps the parentheses and return that make it a 
         .{},
     );
     try expectFormatsPreservingAst("x = ($c->next())?\n", "x = ($c->next())?\n", .{});
+    try expectFormatsPreservingAst("x = ($c->next()).g()\n", "x = ($c->next()).g()\n", .{});
+    try expectFormatsPreservingAst("x = y |> ($c->next()).g()\n", "x = y |> ($c->next()).g()\n", .{});
+    try expectFormatsPreservingAst("x = y |> ($c->next())\n", "x = y |> ($c->next())\n", .{});
 }
 
 test "issue 14082: single-line type decl and where alias decide where line break from gap only" {
