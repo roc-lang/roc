@@ -19122,7 +19122,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 try self.pinSlot(plan, local);
                 try metadata.note(self.allocator, self.store, local);
             }
-            for (metadata.locals.keys()) |local| try self.pinSlot(plan, local);
+            var pinned = metadata.locals.constKeyIterator();
+            while (pinned.next()) |local| try self.pinSlot(plan, local);
         }
 
         fn pinSlot(self: *Self, plan: *StackPlan, local: LocalId) Allocator.Error!void {

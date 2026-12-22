@@ -13,6 +13,7 @@
 //! whose positions are listed once however many locals have it.
 
 const std = @import("std");
+const collections = @import("collections");
 const core = @import("lir_core");
 const LIR = core.LIR;
 const LirStore = core.LirStore;
@@ -22,14 +23,16 @@ const GuardedList = LirStore.GuardedList;
 const LocalId = LIR.LocalId;
 const Self = @This();
 
-/// The metadata locals, each once, in the order they were first noted, which
-/// a backend may allocate storage in.
-locals: std.AutoArrayHashMapUnmanaged(LocalId, void) = .empty,
+/// The metadata locals, each once, iterated in the order they were first
+/// noted, which a backend may allocate storage in.
+locals: collections.DenseMapUnmanaged(LocalId, void) = .empty,
 /// The shapes whose positions are already listed.
-shapes: std.AutoHashMapUnmanaged(LIR.StmtRowId(LIR.ProductShape), void) = .empty,
+shapes: collections.DenseMapUnmanaged(LIR.StmtRowId(LIR.ProductShape), void) = .empty,
 
+/// No dynamic local noted.
 pub const empty: Self = .{};
 
+/// Release the noted locals' storage.
 pub fn deinit(self: *Self, allocator: Allocator) void {
     self.locals.deinit(allocator);
     self.shapes.deinit(allocator);
@@ -76,7 +79,9 @@ test "each metadata local is listed once, in the order it is noted" {
     var metadata: Self = .empty;
     defer metadata.deinit(gpa);
     for ([_]LocalId{ closed, first, second, desc }) |local| try metadata.note(gpa, &store, local);
-    try std.testing.expectEqualSlices(LocalId, &.{ desc, position, rest }, metadata.locals.keys());
+    var listed = metadata.locals.constKeyIterator();
+    for ([_]LocalId{ desc, position, rest }) |local| try std.testing.expectEqual(local, listed.next().?);
+    try std.testing.expect(listed.next() == null);
     try std.testing.expect(!metadata.contains(closed) and !metadata.contains(first));
     metadata.clearRetainingCapacity();
     try std.testing.expect(!metadata.contains(desc));
