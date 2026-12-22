@@ -4436,8 +4436,10 @@ const Certifier = struct {
         var successors = std.ArrayList(LIR.CFStmtId).empty;
         defer successors.deinit(self.allocator);
 
-        // A take must be the only observation of the hidden capture address:
-        // on the unique path its bytes no longer own the values they encode.
+        // A take must be the only observation of the captured values at the
+        // hidden capture address: on the unique path its bytes no longer own
+        // the values they encode. A load of capture words that hold nothing
+        // refcounted observes no such value, wherever it is.
         const CaptureReads = struct {
             arg: LIR.LocalId,
             count: usize = 0,
@@ -4469,7 +4471,7 @@ const Certifier = struct {
                 }
             }
             if (first_visit) try self.erased_owners.noteStmt(self.store, self.layouts, current_stmt.*);
-            if (first_visit) if (capture_reads) |*reads| {
+            if (first_visit) if (capture_reads) |*reads| if (!self.loadsOwnerlessCaptureWords(current_stmt.*)) {
                 body_clone.forEachStmtRead(self.store, current_stmt.*, reads, CaptureReads.note);
             };
             switch (current_stmt.*) {
@@ -4657,11 +4659,18 @@ const Certifier = struct {
         if (capture_take) |stmt| {
             if (capture_reads == null or capture_reads.?.count != 1) {
                 self.current_stmt = stmt;
-                return self.fail("erased capture take requires exclusive use of the capture pointer", .{});
+                return self.fail("erased capture take requires exclusive use of the captured values", .{});
             }
         }
         try self.indexRegionsAndMentions();
         try self.certifyErasedCallOwnerUses();
+    }
+
+    /// Whether `stmt` loads bytes of the capture that hold nothing
+    /// refcounted: a dynamic capture record's leading words.
+    fn loadsOwnerlessCaptureWords(self: *const Certifier, stmt: LIR.CFStmt) bool {
+        if (stmt != .assign_low_level or stmt.assign_low_level.op != .erased_capture_load_borrowed) return false;
+        return !self.isRc(stmt.assign_low_level.target);
     }
 
     /// Marks the control-flow convergence points that can be reached more
@@ -8324,6 +8333,52 @@ test "certify rejects a second acquisition from an empty erased shell" {
     proc.erased_call_args = .of(plan);
     try testing.expectError(error.Certification, f.certify());
     try testing.expect(std.mem.find(u8, f.diag.message(), "only be taken once") != null);
+}
+
+/// An erased worker that takes its captured string after loading `words` from
+/// the capture, and returns the string.
+fn captureTakeAfterLoad(f: *CertifyTest, words: LIR.LocalId) Allocator.Error!void {
+    const owner = try f.local(try f.layouts.insertErasedCallable());
+    const capture = try f.local(.opaque_ptr);
+    const args = try f.store.addLocalSpan(&.{ capture, owner });
+    const record = try f.local(.str);
+    const take: LIR.LowLevel = .erased_capture_take;
+    const load: LIR.LowLevel = .erased_capture_load_borrowed;
+    const take_stmt = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = record,
+        .op = take,
+        .args = args,
+        .rc_effect = try f.store.addRcEffect(take.rcEffect()),
+        .next = try f.decrefStmt(owner, f.store.getLocal(owner).layout_idx, try f.ret(record)),
+    } }, .test_fixture);
+    const body = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = words,
+        .op = load,
+        .args = args,
+        .rc_effect = try f.store.addRcEffect(load.rcEffect()),
+        .next = take_stmt,
+    } }, .test_fixture);
+    const plan = try f.store.internErasedCallArgsPlan(&f.layouts, &.{});
+    const proc = f.store.getProcSpecPtr(try f.addProc(&.{ capture, owner }, body, .str));
+    proc.abi = .erased_callable;
+    proc.erased_capture_arg = .of(capture);
+    proc.erased_reuse_arg = .of(owner);
+    proc.erased_call_args = .of(plan);
+}
+
+test "certify accepts a load of capture words that own nothing beside a take" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try captureTakeAfterLoad(&f, try f.local(.opaque_ptr));
+    try f.certify();
+}
+
+test "certify rejects a load of refcounted captures beside a take" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try captureTakeAfterLoad(&f, try f.local(.str));
+    try testing.expectError(error.Certification, f.certify());
+    try testing.expect(std.mem.find(u8, f.diag.message(), "exclusive use of the captured values") != null);
 }
 
 test "certify rejects releasing a transferred deferred call's owner again" {

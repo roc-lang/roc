@@ -2300,7 +2300,7 @@ const Gen = struct {
         // The reuse argument owns this worker's own dynamic capture record,
         // so it exists before the record is read.
         _ = try b.beginReuseArg(.dynamic);
-        const dynamic = try b.beginDynamicCaptures(worker, capture_ptr, @intFromBool(b.program.inputCount(b.worker_id) != 0));
+        const dynamic = try b.beginDynamicCaptures(worker, capture_ptr, b.program.inputCount(b.worker_id) != 0);
         const start: Builder.ErasedStart = .{
             .entry = b.entry_hole,
             .body_start = undefined,

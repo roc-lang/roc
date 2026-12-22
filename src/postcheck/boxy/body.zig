@@ -2794,7 +2794,7 @@ pub const Builder = struct {
         var dynamic_captures: ?DynamicCaptures = null;
         if (!try self.allClosed(worker.capture_types)) {
             _ = try self.beginReuseArg(.dynamic);
-            dynamic_captures = try self.beginDynamicCaptures(worker, capture_ptr, captured_words);
+            dynamic_captures = try self.beginDynamicCaptures(worker, capture_ptr, captured_words != 0);
         } else if (capture_count != 0) {
             const capture_layout = try self.captureLayout(worker.capture_types, captured_words);
             _ = try self.beginReuseArg(.{ .static = capture_layout });
@@ -3208,28 +3208,28 @@ pub const Builder = struct {
     };
 
     /// Read what a dynamic capture record needs before the dynamic frame
-    /// region exists: its descriptor, which is its first word, and its
-    /// `word_count` words after its descriptor and capacity, the worker's
-    /// type table. The words own nothing, so they are read where the record
-    /// is stored.
-    pub fn beginDynamicCaptures(self: *Builder, worker: lower.Worker, capture_ptr: LocalId, word_count: usize) Allocator.Error!DynamicCaptures {
-        const dynamic_layout = try self.program.result.layouts.dynamicLayout();
+    /// region exists: its leading words, which hold its descriptor and, when
+    /// `has_table`, the worker's type table. A capture record keeps declared
+    /// order, so the words are a closed struct at its start whatever its
+    /// values are, and they own nothing.
+    pub fn beginDynamicCaptures(self: *Builder, worker: lower.Worker, capture_ptr: LocalId, has_table: bool) Allocator.Error!DynamicCaptures {
+        const leading: u32 = capture_record_leading_words + @intFromBool(has_table);
+        var fields: [capture_record_leading_words + 1]layout.StructField = undefined;
+        for (fields[0..leading], 0..) |*field, index| field.* = .{ .index = @intCast(index), .layout = .opaque_ptr };
+        const words = try self.closedLocal(try self.program.result.layouts.putNominalStructFields(fields[0..leading]));
+        try self.emitCaptureLoad(words, capture_ptr, .entry);
         const record_desc = try self.closedLocal(.opaque_ptr);
-        try self.emitCaptureLoad(record_desc, capture_ptr, .entry);
-        if (word_count != 0) {
-            if (word_count != 1) invariant("a dynamic capture record holds more words than its type table");
-            const stored = try self.addLocal(.{ .layout_idx = dynamic_layout, .dyn = .{ .desc = record_desc, .storage = .view } });
-            try self.emitEntry(.{ .dyn = .{ .target = stored, .data = try self.store.addStmtRow(LIR.DynOp, .{ .view = .{ .address = capture_ptr, .owner = self.reuse_arg } }), .next = undefined } });
+        try self.emitEntry(.{ .assign_ref = .{ .target = record_desc, .op = LIR.RefOp.field(words, 0), .next = undefined } });
+        if (has_table) {
             const table = try self.closedLocal(.opaque_ptr);
-            try self.emitEntry(.{ .dyn = .{ .target = table, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = stored, .desc = record_desc, .field_index = .{ .immediate = capture_record_leading_words } } }), .next = undefined } });
+            try self.emitEntry(.{ .assign_ref = .{ .target = table, .op = LIR.RefOp.field(words, capture_record_leading_words), .next = undefined } });
             // The captured values' types are read from the table.
             try self.beginTable(table);
         }
-        const leading: u32 = @intCast(capture_record_leading_words + word_count);
         const product = try self.productShapeFields(leading, worker.capture_types, &.{}, &.{});
         return .{
             .capture_ptr = capture_ptr,
-            .record = try self.addLocal(.{ .layout_idx = dynamic_layout, .dyn = .{ .desc = record_desc, .storage = .frame }, .product = product }),
+            .record = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = record_desc, .storage = .frame }, .product = product }),
             .leading = leading,
         };
     }

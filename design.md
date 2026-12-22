@@ -21405,9 +21405,12 @@ afresh. The retain must precede the packing because the packing decides by
 the allocation's count whether to repack in place; a retain after it would
 let the packing release the captures that later reads still borrow.
 
-The entry chain reads two words of a dynamic capture record where it is
-stored, before its body loads it: its descriptor, and the worker's type
-table, which the types of the captured values are read from.
+Before its body loads a dynamic capture record, the entry chain loads the
+record's leading words: its descriptor, which sizes the frame storage, and the
+worker's type table, which the types of the captured values are read from.
+The record keeps declared order, so those words are a closed struct at its
+start whatever its values are. They hold nothing refcounted, so their load is
+the one other read of the capture the certifier permits beside a take.
 
 An erased worker whose reuse argument is still unconsumed hands it on to a
 direct call when three conditions hold: the callee is a local procedure only
@@ -29886,8 +29889,8 @@ generates constraints per statement:
   it does not model transfer of an outer allocation independently from erased
   recursive payload ownership.
   `erased_capture_load` is the same dead-lender read
-  (`LowLevel.deadLenderArg`). An erased procedure reads its capture record
-  from the capture pointer once, at entry, and names its reuse argument as
+  (`LowLevel.deadLenderArg`). An erased procedure reads its captured values
+  from the capture pointer once, before anything else in its body, and names its reuse argument as
   the load's owner: the allocation holding the capture bytes whenever the
   caller transferred it. When a worker needs ownership of a closed-layout,
   refcounted record, ARC's `erased_capture_take` acquires the captures
@@ -29896,8 +29899,8 @@ generates constraints per statement:
   storage carrying the record's product shape, so a take of it moves each
   captured value to its last use as a closed record's does, and the backend
   acquires it through the record's descriptor (`roc_desc_capture_take`).
-  Reading just the descriptor or the type table word of a dynamic capture
-  does not acquire the record: neither word owns anything.
+  Loading just the leading words of a dynamic capture record, its descriptor
+  and type table, does not acquire the record: the words own nothing.
   If the transfer is a unique heap allocation, its child units move directly
   to the body; only a reusable shell remains. The shell still owns any
   interpreter or hot-reload generation reference and must be repacked or
@@ -33289,9 +33292,10 @@ place only when uniqueness permits) or decrefs it. This remains true for a
 runtime tag variant that does not contain a callable. A shared allocation takes
 the fresh allocation path and decrefs the transferred reference; uniqueness
 affects only whether allocation can be avoided, never the ownership contract.
-The procedure's one read of the capture bytes is an `erased_capture_load` at
-entry that names the reuse argument as its owner ("Constraints Per Statement
-Form"), so a repack or release of the transferred allocation follows it.
+The procedure's one read of the captured values is an `erased_capture_load`
+before the rest of its body that names the reuse argument as its owner
+("Constraints Per Statement Form"), so a repack or release of the transferred
+allocation follows it.
 
 Under `.boxy`, an erased worker can also hand its reuse argument on to a
 direct call of a local procedure, or of a top-level procedure this lowering
