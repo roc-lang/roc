@@ -36,7 +36,9 @@ test {
     // scopes deeper than `Rank.deepest` is reported as a problem, and the
     // scopes past it are checked without being generalized
     // (`VarPool.pushRank`).
-    try std.testing.expectEqual(32, @sizeOf(Descriptor));
+    // A decoded descriptor's flags are 17 bits, one per flag; the stored
+    // form below packs them by kind.
+    try std.testing.expectEqual(36, @sizeOf(Descriptor));
     // The stored form: one word of kind, flags and rank, then the payload.
     try std.testing.expectEqual(4, @sizeOf(Descriptor.Word));
     try std.testing.expectEqual(16, @sizeOf(Descriptor.Row));
@@ -2218,6 +2220,7 @@ fn flagDomain(comptime flag: std.meta.FieldEnum(DescriptorFlags)) FlagDomain {
 }
 
 test "a descriptor word keeps each flag alone on every kind it applies to" {
+    @setEvalBranchQuota(10_000);
     inline for (@typeInfo(DescriptorFlags).@"struct".field_names) |field_name| {
         const flag = @field(std.meta.FieldEnum(DescriptorFlags), field_name);
         for (std.enums.values(ContentKind)) |kind| {
@@ -2244,6 +2247,7 @@ test "a descriptor word keeps each flag alone on every kind it applies to" {
 }
 
 test "a descriptor word keeps every flag its kind holds at once" {
+    @setEvalBranchQuota(10_000);
     for (std.enums.values(ContentKind)) |kind| {
         var all: DescriptorFlags = .{};
         inline for (@typeInfo(DescriptorFlags).@"struct".field_names) |field_name| {
