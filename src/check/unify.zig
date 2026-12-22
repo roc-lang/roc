@@ -4172,7 +4172,7 @@ const Unifier = struct {
         const a = self.types_store.resolveVarWord(binder);
         const b = self.types_store.resolveVarWord(payload);
         return a.desc_idx == b.desc_idx or (self.isPlainFlex(a) and !a.word.requiresRowKind() and
-            !a.word.flags().frozen and !b.word.flags().frozen and self.storedContentMerge(a, b) != null);
+            self.storedContentMerge(a, b) != null);
     }
 
     fn GatheredRow(comptime kind: RowKind) type {

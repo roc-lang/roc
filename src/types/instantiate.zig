@@ -1558,6 +1558,18 @@ pub const Instantiator = struct {
             },
             .close, .preserve => {},
         }
+        // An instantiation's root belongs to the use that asked for it, which
+        // may reject or poison it. A frozen class admits neither, so the use
+        // gets an occurrence of its own.
+        if (!force_root_copy and self.opened_closed_exts == null) {
+            const root = self.store.resolveVarWord(initial_var);
+            if (root.word.flags().frozen and !self.var_map.contains(root.var_)) {
+                const occurrence = try self.store.freshFrozenOccurrence(root.var_);
+                try self.var_map.put(root.var_, occurrence);
+                self.shared_any = true;
+                return occurrence;
+            }
+        }
         const machine = self.scratch();
         const frames_base = machine.frames.items.len;
         const values_base = machine.value_stack.items.len;

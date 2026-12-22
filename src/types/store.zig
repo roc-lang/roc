@@ -2693,8 +2693,18 @@ pub const Store = struct {
         }));
     }
 
+    /// Create a new occurrence of the frozen class whose anchor is `anchor`.
+    /// A write aimed at the occurrence detaches it alone, so a use can hold
+    /// one where it would otherwise hold a copy of the type.
+    pub fn freshFrozenOccurrence(self: *Self, anchor: Var) std.mem.Allocator.Error!Var {
+        std.debug.assert(self.frozen_anchors.contains(anchor));
+        // `freezeClass` gave the anchor its union rank, so this only appends a
+        // slot, which discarding a probe truncates.
+        std.debug.assert(self.getUnionRank(anchor) != 0);
+        return self.freshRedirect(anchor);
+    }
+
     /// Create a variable redirecting to the provided var
-    /// Used in tests
     pub fn freshRedirect(self: *Self, var_: Var) std.mem.Allocator.Error!Var {
         self.debugAssertUnsealed();
         try self.slots.ensureUnusedCapacity(self.gpa, 1);
@@ -2789,6 +2799,8 @@ pub const Store = struct {
         word.setFlag(.frozen, true);
         word.rank = .outermost;
         try self.frozen_anchors.put(var_, {});
+        // Occurrences redirect to the anchor (`freshFrozenOccurrence`).
+        if (self.getUnionRank(var_) == 0) try self.setUnionRank(.plain, var_, 1);
         try self.setDescWordUnguarded(.plain, storage.desc_idx, word);
     }
 
