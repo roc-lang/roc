@@ -35,6 +35,8 @@ pub const Ownership = union(enum) {
 pub fn ownership(op: DynOp) Ownership {
     return switch (op) {
         .frame_alloc => .none,
+        // An empty slot reads nothing and is a fresh owned unit.
+        .erased_slot => .borrow_operands,
         // A table's words are static data, which the target holds as a
         // static-data literal read holds its value: a fresh owned unit of
         // image data. The table itself holds no unit.
@@ -81,7 +83,7 @@ pub const Operands = struct {
     pub fn of(op: DynOp) Operands {
         var result: Operands = .{};
         switch (op) {
-            .frame_alloc => {},
+            .frame_alloc, .erased_slot => {},
             .table_entry => |entry| result.single(entry.table),
             .copy => |copy| {
                 result.single(copy.src);
@@ -212,7 +214,7 @@ pub fn constructedValues(store: *const LirStore, allocator: std.mem.Allocator, o
             try out.append(allocator, closure.capture);
             if (closure.reuse) |reuse| try out.append(allocator, reuse);
         },
-        .frame_alloc, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .eq, .hash, .inspect, .call_erased, .view, .adapt => unreachable, // only construct operations consume value operands
+        .frame_alloc, .erased_slot, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .eq, .hash, .inspect, .call_erased, .view, .adapt => unreachable, // only construct operations consume value operands
     }
 }
 
@@ -257,7 +259,7 @@ pub fn remapOperands(store: *LirStore, op: DynOp, context: anytype, comptime map
         }
     };
     return switch (op) {
-        .frame_alloc => op,
+        .frame_alloc, .erased_slot => op,
         .table_entry => |entry| .{ .table_entry = .{ .table = try Remap.one(context, entry.table), .index = entry.index } },
         .copy => |copy| .{ .copy = .{ .src = try Remap.one(context, copy.src), .desc = try Remap.one(context, copy.desc) } },
         .field_addr => |field| .{ .field_addr = .{ .base = try Remap.one(context, field.base), .desc = try Remap.one(context, field.desc), .field_index = try Remap.dynIndex(context, field.field_index) } },

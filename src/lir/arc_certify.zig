@@ -252,6 +252,8 @@ pub fn certifyStore(
 const CertifierWorkStats = struct {
     work_items: usize = 0,
     conditional_payload_splits: usize = 0,
+    /// Values the liveness walks look at.
+    liveness_visits: usize = 0,
 };
 
 fn certifyStoreWithWorkStats(
@@ -1165,6 +1167,13 @@ const State = struct {
     /// names a deferred ownership debt; empty subtrees require no scanning.
     /// It shares path roots like balance, and is private to certification.
     negative_balance: ArcSnapshot(u64, 0),
+    /// Names what this state says about which values are live. A change that
+    /// can end a value's life takes a new id, and a fork shares its source's
+    /// id until then, so a value proven live under an id is live in every
+    /// state that has it. Other changes only add live values and keep the id.
+    liveness: u64,
+    /// The last liveness id taken, shared by every state of one certifier.
+    last_liveness: *u64,
 
     const ConditionalEntry = struct {
         /// The raw presence-condition local, absent for an ordinary value.
@@ -1172,7 +1181,8 @@ const State = struct {
         mask: u64 = 0,
     };
 
-    fn init(allocator: Allocator, local_dense: []const collections.OptionalU32, proc_local_count: usize) Allocator.Error!State {
+    fn init(allocator: Allocator, local_dense: []const collections.OptionalU32, proc_local_count: usize, last_liveness: *u64) Allocator.Error!State {
+        last_liveness.* += 1;
         return .{
             .allocator = allocator,
             .local_dense = local_dense,
@@ -1189,7 +1199,14 @@ const State = struct {
             .maybe_uninitialized_unresolved = ArcSnapshot(bool, false).init(proc_local_count),
             .maybe_uninitialized_released = ArcSnapshot(bool, false).init(proc_local_count),
             .negative_balance = ArcSnapshot(u64, 0).init((proc_local_count + 63) / 64),
+            .liveness = last_liveness.*,
+            .last_liveness = last_liveness,
         };
+    }
+
+    fn mayEndLives(self: *State) void {
+        self.last_liveness.* += 1;
+        self.liveness = self.last_liveness.*;
     }
 
     fn deinit(_: *State) void {}
@@ -1232,6 +1249,7 @@ const State = struct {
     }
 
     fn setClaims(self: *State, value: ValueId, mask: ClaimSet) Allocator.Error!void {
+        self.mayEndLives();
         try self.put(&self.claims, value, mask);
     }
 
@@ -1314,6 +1332,7 @@ const State = struct {
     fn addBalance(self: *State, value: ValueId, delta: i32) Allocator.Error!void {
         const previous = self.balanceOf(value);
         const next = std.math.add(i32, previous, delta) catch return error.OutOfMemory;
+        if (previous > 0 and delta < 0) self.mayEndLives();
         try self.put(&self.balance, value, next);
         if ((previous < 0) != (next < 0)) {
             const word_index = value / 64;
@@ -1324,6 +1343,8 @@ const State = struct {
     }
 
     fn setHolder(self: *State, value: ValueId, holder_value: ValueId) Allocator.Error!void {
+        const previous = self.holderOf(value);
+        if (previous != no_value and previous != holder_value) self.mayEndLives();
         try self.put(&self.holder, value, holder_value);
     }
 
@@ -1374,7 +1395,8 @@ test "forked state preserves independent tag-union variant witnesses" {
     var store = LirStore.init(testing.allocator);
     defer store.deinit();
     const discriminant = try store.addLocal(.{ .layout_idx = .u8 });
-    var source = try State.init(arena.allocator(), &[_]collections.OptionalU32{.some(0)}, 2);
+    var last_liveness: u64 = 0;
+    var source = try State.init(arena.allocator(), &[_]collections.OptionalU32{.some(0)}, 2, &last_liveness);
     const value: ValueId = 1;
     try source.setKnownVariant(value, 1);
     try source.put(&source.variant_discriminants, @backingInt(discriminant), value);
@@ -1392,7 +1414,8 @@ test "forked state shares unchanged maybe-uninitialized facts" {
     var arena = base.SingleThreadArena.init(testing.allocator);
     defer arena.deinit();
 
-    var source = try State.init(arena.allocator(), &.{}, 4);
+    var last_liveness: u64 = 0;
+    var source = try State.init(arena.allocator(), &.{}, 4, &last_liveness);
     try source.setMaybeUninitializedUnresolved(1, true);
     try source.setMaybeUninitializedReleased(2, true);
 
@@ -1410,7 +1433,8 @@ test "forked state shares unchanged maybe-uninitialized facts" {
 test "certifier debt index follows sign changes and isolates branches" {
     var arena = base.SingleThreadArena.init(testing.allocator);
     defer arena.deinit();
-    var state = try State.init(arena.allocator(), &.{}, 0);
+    var last_liveness: u64 = 0;
+    var state = try State.init(arena.allocator(), &.{}, 0, &last_liveness);
     try state.addBalance(7, -2);
     try state.addBalance(99999, 1);
     var fork = try state.clone();
@@ -2137,6 +2161,10 @@ const Certifier = struct {
     /// the set is all zero between top-level calls and only ever needs to
     /// track the value count.
     value_walk_scratch: std.bit_set.DynamicBitSetUnmanaged = .{},
+    /// Per value, the last `State.liveness` it was proven live under; zero,
+    /// which no state has, before any proof.
+    proven_live: std.ArrayList(u64) = .empty,
+    last_liveness: u64 = 0,
     diag: *Diagnostic,
     work_stats: ?*CertifierWorkStats,
     /// Immutable layout claim sets survive per-procedure state-arena resets.
@@ -2263,6 +2291,7 @@ const Certifier = struct {
         self.erased_call_owner_checks.deinit(self.allocator);
         self.seen_outcomes.deinit();
         self.value_walk_scratch.deinit(self.allocator);
+        self.proven_live.deinit(self.allocator);
     }
 
     fn clearRecords(self: *Certifier) void {
@@ -2397,6 +2426,9 @@ const Certifier = struct {
     }
 
     fn valueIsLiveSeen(self: *Certifier, state: *const State, value: ValueId, seen: *std.bit_set.DynamicBitSetUnmanaged) Allocator.Error!bool {
+        if (self.proven_live.items.len < self.values.items.len) {
+            try self.proven_live.appendNTimes(self.allocator, 0, self.values.items.len - self.proven_live.items.len);
+        }
         var liveness = LivenessWalk{ .certifier = self, .state = state, .seen = seen };
         return LivenessWalk.Eval.run(self.allocator, &liveness, value);
     }
@@ -2404,6 +2436,10 @@ const Certifier = struct {
     /// A value is live when it decides so itself, or through any of: its
     /// holder, or all of its (nonempty) lenders. `seen` holds the values on
     /// the current path, so a cycle is not live through itself.
+    ///
+    /// A `false` can rest on `seen`, but a `true` never does, so each value
+    /// found live is recorded for the state's liveness id. A chain of borrows
+    /// each made from the one before is then walked one link per borrow.
     const LivenessWalk = struct {
         certifier: *Certifier,
         state: *const State,
@@ -2417,7 +2453,9 @@ const Certifier = struct {
             const value_index: usize = @intCast(value);
             if (self.seen.isSet(value_index)) return .{ .value = false };
             const info = certifier.values.items[value];
+            if (certifier.work_stats) |stats| stats.liveness_visits += 1;
             if (info.always_live) return .{ .value = true };
+            if (certifier.proven_live.items[value_index] == self.state.liveness) return .{ .value = true };
             self.seen.set(value_index);
             if (self.state.balanceOf(value) > 0 and !(certifier.claimsSpendUnit(self.state, value) catch |err| {
                 self.seen.unset(value_index);
@@ -2440,8 +2478,10 @@ const Certifier = struct {
             return .{ .group = .any };
         }
 
-        pub fn exit(self: *LivenessWalk, value: ValueId, _: ?bool) Allocator.Error!void {
-            self.seen.unset(@intCast(value));
+        pub fn exit(self: *LivenessWalk, value: ValueId, live: ?bool) Allocator.Error!void {
+            const value_index: usize = @intCast(value);
+            self.seen.unset(value_index);
+            if (live orelse false) self.certifier.proven_live.items[value_index] = self.state.liveness;
         }
     };
 
@@ -3790,7 +3830,7 @@ const Certifier = struct {
     /// share one fresh value; borrows are re-linked to the fresh values of the
     /// locals their liveness anchors on.
     fn stateFromSummary(self: *Certifier, summary: Summary) CertifyError!State {
-        var state = try State.init(self.state_arena.allocator(), self.local_dense.items, self.proc_locals.items.len);
+        var state = try State.init(self.state_arena.allocator(), self.local_dense.items, self.proc_locals.items.len, &self.last_liveness);
         errdefer state.deinit();
 
         for (summary.locals) |entry| {
@@ -5794,7 +5834,7 @@ const Certifier = struct {
         self.walks.clearRetainingCapacity();
         try self.walks.append(self.allocator, .{ .join = null, .group = 0, .version = 0 });
 
-        var state = try State.init(self.state_arena.allocator(), self.local_dense.items, self.proc_locals.items.len);
+        var state = try State.init(self.state_arena.allocator(), self.local_dense.items, self.proc_locals.items.len, &self.last_liveness);
         {
             errdefer state.deinit();
             const proc_args = self.store.getLocalSpan(proc.args);
@@ -5922,7 +5962,7 @@ const Certifier = struct {
     /// The entry state restricted to its frame: the relevant locals outside
     /// the summary domain just built, and every value they reach.
     fn buildArrivalFrame(self: *Certifier, state: *const State) Allocator.Error!State {
-        var frame = try State.init(self.state_arena.allocator(), self.local_dense.items, self.proc_locals.items.len);
+        var frame = try State.init(self.state_arena.allocator(), self.local_dense.items, self.proc_locals.items.len, &self.last_liveness);
         self.value_reach_seen.clearRetainingCapacity();
         self.value_reach_stack.clearRetainingCapacity();
         for (self.relevant_bound_scratch.items) |dense| {
@@ -7799,7 +7839,8 @@ test "certifier state indexes explicit proc locals" {
     var arena = base.SingleThreadArena.init(testing.allocator);
     defer arena.deinit();
 
-    var state = try State.init(arena.allocator(), &local_dense, 2);
+    var last_liveness: u64 = 0;
+    var state = try State.init(arena.allocator(), &local_dense, 2, &last_liveness);
     defer state.deinit();
     try state.bindValue(first, 7);
     try state.bindValue(second, 11);
@@ -8562,7 +8603,7 @@ test "certifier terminal checks retain zero-balance claims without a local name"
     certifier.current_proc = proc_id;
     certifier.current_stmt = body;
     try certifier.collectProcLocals(f.store.getProcSpec(proc_id), body);
-    var state = try State.init(certifier.state_arena.allocator(), certifier.local_dense.items, certifier.proc_locals.items.len);
+    var state = try State.init(certifier.state_arena.allocator(), certifier.local_dense.items, certifier.proc_locals.items.len, &certifier.last_liveness);
     const value = try certifier.bindFresh(&state, record, 0, &.{});
     try state.setClaims(value, .{ .low = 1 });
     try state.bindValue(record, no_value);
@@ -10877,7 +10918,7 @@ test "certifier restitution restores a claimed surplus parent unit exactly once"
     certifier.current_proc = proc;
     certifier.current_stmt = body;
     try certifier.collectProcLocals(f.store.getProcSpec(proc), body);
-    var state = try State.init(certifier.state_arena.allocator(), certifier.local_dense.items, certifier.proc_locals.items.len);
+    var state = try State.init(certifier.state_arena.allocator(), certifier.local_dense.items, certifier.proc_locals.items.len, &certifier.last_liveness);
     const parent_value = try certifier.bindFresh(&state, parent, 1, &.{});
     const record_value = try certifier.bindFresh(&state, record, 1, &.{parent_value});
     certifier.values.items[record_value].payload_source = parent_value;
@@ -12304,6 +12345,50 @@ test "certifier keeps consecutive selection work linear" {
     // multiplies the work by 16 here. A 3x bound leaves ample headroom for
     // the structural doubling.
     try testing.expect(wide.work_items <= narrow.work_items * 3);
+}
+
+/// Certifies a chain of `depth` one-field aggregates, each borrowing the one
+/// inside it and the innermost a parameter, whose last link is read either
+/// side of the parameter's release.
+fn borrowedAggregateChainWork(depth: usize, read: enum { before_release, after_release, both }) CertifyError!CertifierWorkStats {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    const wrapper = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = .str }});
+    const param = try f.local(.str);
+    const links = try testing.allocator.alloc(LIR.LocalId, depth);
+    defer testing.allocator.free(links);
+    for (links) |*link| link.* = try f.local(wrapper);
+    const result = try f.local(.i64);
+    const last = links[depth - 1];
+    var body = try f.assignI64(result, try f.ret(result));
+    if (read != .before_release) body = try f.store.addCFStmt(.{ .expect = .{ .condition = last, .next = body } }, .test_fixture);
+    body = try f.decrefStmt(param, .str, body);
+    if (read != .after_release) body = try f.store.addCFStmt(.{ .expect = .{ .condition = last, .next = body } }, .test_fixture);
+    var level = depth;
+    while (level > 0) {
+        level -= 1;
+        body = try f.store.addCFStmt(.{ .assign_struct = .{
+            .target = links[level],
+            .fields = try f.store.addLocalSpan(&.{if (level == 0) param else links[level - 1]}),
+            .borrowed = true,
+            .next = body,
+        } }, .test_fixture);
+    }
+    _ = try f.addProc(&.{param}, body, .i64);
+    return f.certifyAndMeasureWork();
+}
+
+test "certifier walks a chain of borrowed aggregates once" {
+    const small = try borrowedAggregateChainWork(32, .before_release);
+    const large = try borrowedAggregateChainWork(256, .before_release);
+    try testing.expect(small.liveness_visits >= 32);
+    try testing.expect(large.liveness_visits <= small.liveness_visits * 9);
+}
+
+test "certify rejects reading a chain of borrowed aggregates after its lender dies" {
+    try testing.expectError(error.Certification, borrowedAggregateChainWork(4, .after_release));
+    // A value proven live before the release is dead after it.
+    try testing.expectError(error.Certification, borrowedAggregateChainWork(4, .both));
 }
 
 test "lender unions are exact only over lenders with one proof" {
