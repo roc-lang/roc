@@ -185,3 +185,23 @@ test "an inline expect has no captures" {
         \\}
     , .{}, &.{});
 }
+
+test "a module that diagrams only effectful expects leaves a pure expect as written" {
+    try expectCapturesWhen(.effectful,
+        \\foo = 1
+        \\
+        \\expect foo == 1
+    , .{}, &.{});
+}
+
+test "a module that diagrams only effectful expects captures the values of an effectful one" {
+    try expectCapturesWhen(.effectful,
+        \\foo = 1
+        \\
+        \\expect! foo == 1
+    , .{ .value = 2, .root_site = 1 }, &.{
+        .{ .kind = .value, .text = "foo" },
+        .{ .kind = .value, .text = "==" },
+        .{ .kind = .root_site, .text = "foo == 1" },
+    });
+}
