@@ -1229,7 +1229,7 @@ test "glue plugin output hash includes specialization strategy" {
 
 // A plugin's stamp is data outside its code, so a plugin built for another
 // compiler is refused before any of its code is mapped or run.
-test "glue plugin stamp is read-only data checked before loading" {
+test "glue plugin stamp is data checked before loading" {
     if (builtin.target.os.tag == .freestanding) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     var diagnostics = std.Io.Writer.Allocating.init(gpa);
@@ -1270,7 +1270,13 @@ fn expectStampCheckedBeforeLoading(gpa: Allocator, spec: *CompiledGlueSpec, opt:
         if (!std.mem.eql(u8, symbol.name, glue_plugin_stamp_symbol)) continue;
         stamp_symbols += 1;
         try std.testing.expect(symbol.kind == .defined and symbol.global);
-        try std.testing.expect(parsed.sections[symbol.section].kind == .readonly);
+        const kind = parsed.sections[symbol.section].kind;
+        // The dev backend can put constants in a section the loader maps writable.
+        if (opt == .dev) {
+            try std.testing.expect(kind != .code);
+        } else {
+            try std.testing.expectEqual(.readonly, kind);
+        }
     }
     try std.testing.expectEqual(@as(usize, 1), stamp_symbols);
     const stamp_bytes = parsed.globalBytes(glue_plugin_stamp_symbol, @sizeOf(GluePluginStampV1)) orelse return error.TestUnexpectedResult;

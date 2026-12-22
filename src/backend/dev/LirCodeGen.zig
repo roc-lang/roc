@@ -30106,6 +30106,7 @@ test "arm32 crashes when a zero-sized list grows past the target's longest list"
     defer layout_store.deinit();
     var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
     defer cg.deinit();
+    cg.generation_mode = .object_file;
     const free_before = cg.codegen.free_general;
     try cg.emitCrashIfZstLenTooLarge(.r5);
     try std.testing.expectEqual(free_before, cg.codegen.free_general);
@@ -30372,6 +30373,7 @@ test "arm32 reference-count helpers get the shared arm32 frame" {
     defer layout_store.deinit();
     var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
     defer cg.deinit();
+    cg.generation_mode = .object_file;
     const stack_offset_before = cg.codegen.stack_offset;
     const start = try cg.compileRcHelperCallable(.{ .key = .{ .op = .incref, .layout_idx = .str }, .atomicity = .single_thread });
     try std.testing.expectEqual(stack_offset_before, cg.codegen.stack_offset);
@@ -33258,11 +33260,13 @@ test "arm32 reads a string's byte at a U64 index through a builtin" {
     const builtin_fn = LowLevelBuiltins.strOp(.str_get_utf8_byte_unsafe);
     var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
     defer cg.deinit();
+    cg.generation_mode = .object_file;
     const loc = try cg.callStr1U64ToByte(-32, -48, builtin_fn);
     try std.testing.expectEqual(Arm32CodeGen.ValueLocation{ .general_reg = .r0 }, loc);
 
     var want = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
     defer want.deinit();
+    want.generation_mode = .object_file;
     {
         var builder = try Arm32CodeGen.Builder.init(&want.codegen.emit, &want.codegen.stack_offset);
         defer builder.deinit();
@@ -33273,6 +33277,8 @@ test "arm32 reads a string's byte at a U64 index through a builtin" {
     // The callee zero-extends the byte, so it needs no mask, and the result
     // stays in r0, so it needs no move.
     try std.testing.expectEqualSlices(u8, want.codegen.getCode(), cg.codegen.getCode());
+    try std.testing.expectEqualDeep(want.codegen.relocations.items, cg.codegen.relocations.items);
+    try std.testing.expectEqualDeep(want.codegen.symbols.names.items, cg.codegen.symbols.names.items);
 }
 
 test "arm32 keeps both words of a string's UTF-8 byte count" {
@@ -33284,10 +33290,12 @@ test "arm32 keeps both words of a string's UTF-8 byte count" {
     const builtin_fn = LowLevelBuiltins.strOp(.str_count_utf8_bytes);
     var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
     defer cg.deinit();
+    cg.generation_mode = .object_file;
     const loc = try cg.callStr1ToScalar(-32, builtin_fn);
 
     var want = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
     defer want.deinit();
+    want.generation_mode = .object_file;
     {
         var builder = try Arm32CodeGen.Builder.init(&want.codegen.emit, &want.codegen.stack_offset);
         defer builder.deinit();
@@ -33298,6 +33306,8 @@ test "arm32 keeps both words of a string's UTF-8 byte count" {
     try want.codegen.emit.strRegMem(.r0, .fp, slot);
     try want.codegen.emit.strRegMem(.r1, .fp, slot + 4);
     try std.testing.expectEqualSlices(u8, want.codegen.getCode(), cg.codegen.getCode());
+    try std.testing.expectEqualDeep(want.codegen.relocations.items, cg.codegen.relocations.items);
+    try std.testing.expectEqualDeep(want.codegen.symbols.names.items, cg.codegen.symbols.names.items);
     try std.testing.expectEqual(Arm32CodeGen.ValueLocation{ .stack = .{ .offset = slot, .size = .qword, .layout_idx = .u64 } }, loc);
 }
 
@@ -33309,6 +33319,7 @@ test "arm32 skips a small string's reference count by the sign of its length wor
     defer layout_store.deinit();
     var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
     defer cg.deinit();
+    cg.generation_mode = .object_file;
     try cg.emitBuiltinInternalRcHelperStr(LowLevelBuiltins.rcHelper(.data_ptr_incref, .single_thread), BuiltinFn.incref_data_ptr_single_thread.wrapperAddress(), -16, -24);
 
     var want = Arm32CodeGen.EmitType.init(allocator);
@@ -33318,9 +33329,11 @@ test "arm32 skips a small string's reference count by the sign of its length wor
     try want.cmpRegModImm(.r1, arm32.ModImm.of(0));
     const code = cg.codegen.getCode();
     try std.testing.expect(std.mem.startsWith(u8, code, want.buf.items));
-    // Then a forward BMI past the call.
-    const branch = std.mem.readInt(u32, code[want.buf.items.len..][0..4], .little);
+    // Then a BMI past the call, to the end of the code.
+    const branch_at = want.buf.items.len;
+    const branch = std.mem.readInt(u32, code[branch_at..][0..4], .little);
     try std.testing.expectEqual(@as(u32, 0x4A), branch >> 24);
+    try std.testing.expectEqual(code.len, branch_at + 8 + 4 * @as(usize, branch & 0x00FF_FFFF));
 }
 
 test "arm32 writes a small string literal one word at a time" {
