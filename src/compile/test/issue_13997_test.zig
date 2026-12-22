@@ -126,3 +126,51 @@ test "issue 13997: range proving nested while loops does work proportional to th
         try std.testing.expect(within);
     }
 }
+
+/// The loop shape of the issue's second reproducer, a stream cipher's block
+/// loop: an inner loop writes each word of a 64-byte block. Within a block,
+/// the fail arm of every bounds test contradicts the outer loop's margin
+/// test only through a cycle of facts among the offsets (`off + 64 <= n`,
+/// the offset read at or past `n`, and the read below `off + 64`), whose
+/// bounds no relaxation crosses.
+const block_loop =
+    \\xor_blocks : List(U8) -> List(U8)
+    \\xor_blocks = |src| {
+    \\    n = src.len()
+    \\    var $dst = List.repeat(0.U8, n)
+    \\    var $off = 0
+    \\    while $off + 64 <= n {
+    \\        var $k = 0
+    \\        while $k < 16 {
+    \\            b_off = $off + $k * 4
+    \\            b = src.get(b_off + 3) ?? 0.U8
+    \\            $dst = $dst.set(b_off, b) ?? $dst
+    \\            $k = $k + 1
+    \\        }
+    \\        $off = $off + 64
+    \\    }
+    \\    $dst
+    \\}
+    \\
+    \\main! = |args| {
+    \\    _ = xor_blocks(List.repeat(1.U8, args.len()))
+    \\    Ok({})
+    \\}
+;
+
+test "issue 13997: range proving a block loop's contradicted fail arms does work proportional to the statements it models" {
+    const base = try proverWork(one_loop);
+    const blocks = try proverWork(block_loop);
+    try std.testing.expect(blocks.statements != 0);
+    // Relaxations per modeled statement may at most quadruple from the
+    // single loop to the block loop.
+    const within = blocks.closure_relaxations * base.statements <=
+        4 * base.closure_relaxations * blocks.statements;
+    if (!within) std.debug.print(
+        "range prover grew superlinearly on the block loop: one loop modeled {d} statements with {d} " ++
+            "closure relaxations; the block loop modeled {d} statements with {d} closure relaxations " ++
+            "({d} capped refreshes)\n",
+        .{ base.statements, base.closure_relaxations, blocks.statements, blocks.closure_relaxations, blocks.capped_refreshes },
+    );
+    try std.testing.expect(within);
+}

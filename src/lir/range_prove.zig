@@ -266,8 +266,10 @@ pub const WorkStats = struct {
     closure_facts: usize = 0,
     closure_passes: usize = 0,
     closure_relaxations: usize = 0,
-    /// Sum refreshes that stopped at the pass cap with bounds still moving.
+    /// Sum refreshes that stopped at the pass cap with bounds still moving,
+    /// and the ones that stopped on proving their facts contradict.
     capped_refreshes: usize = 0,
+    contradicted_refreshes: usize = 0,
 
     /// Add another procedure's counts to these.
     pub fn add(self: *WorkStats, other: WorkStats) void {
@@ -1485,6 +1487,11 @@ const RootBounds = struct {
     /// The relaxation step of `boundSumRoots` that last moved each bound.
     lo_moved: u32 = 0,
     hi_moved: u32 = 0,
+    /// The closure row whose ceiling, through one fact, last set this
+    /// ceiling, and the row whose floor last set this floor; none while the
+    /// bound is its window's or a sum's relation last set it.
+    hi_from: OptionalU32 = .none,
+    lo_from: OptionalU32 = .none,
 };
 
 /// A path fact `a <= b + c` between two roots of a sum closure, each named
@@ -2140,6 +2147,8 @@ const Pass = struct {
     /// Debug builds only: the closure's bounds relaxed without skipping, to
     /// check `closure_bounds` against.
     closure_check: std.ArrayList(RootBounds) = .empty,
+    /// `closureContradicts` scratch: per closure row, the walk that reached it.
+    closure_marks: std.ArrayList(u32) = .empty,
     /// Per path fact, the `edge_gather_stamp` under which `boundSumRoots`
     /// gathered it.
     edge_gather_marks: std.ArrayList(u32),
@@ -2598,6 +2607,7 @@ const Pass = struct {
         self.closure_facts.deinit(self.allocator);
         self.closure_sums.deinit(self.allocator);
         self.closure_check.deinit(self.allocator);
+        self.closure_marks.deinit(self.allocator);
         self.edge_gather_marks.deinit(self.allocator);
         self.sums.deinit(self.allocator);
         self.path_value_roots.deinit(self.allocator);
@@ -3098,31 +3108,11 @@ const Pass = struct {
         var passes: usize = 0;
         var changed = true;
         while (changed and passes < query_visit_cap) : (passes += 1) {
-            changed = false;
-            for (self.closure_facts.items) |fact| {
-                const a_bounds = bounds[fact.a];
-                const b_bounds = bounds[fact.b];
-                const hi_through = clampSlack(b_bounds.hi + fact.c);
-                if (hi_through < a_bounds.hi) {
-                    bounds[fact.a].hi = hi_through;
-                    bounds[fact.a].hi_assumed = b_bounds.hi_assumed | fact.assumed;
-                    changed = true;
-                }
-                const lo_through = clampSlack(a_bounds.lo - fact.c);
-                if (lo_through > b_bounds.lo) {
-                    bounds[fact.b].lo = lo_through;
-                    bounds[fact.b].lo_assumed = a_bounds.lo_assumed | fact.assumed;
-                    changed = true;
-                }
-            }
-            if (relaxSum(bounds, self.closure_sums.items[0], 0)) changed = true;
-            // A contradiction (an interval with `lo > hi`) marks an
-            // infeasible path, which has no unique finite fixpoint.
-            for (bounds) |row| {
-                if (row.lo > row.hi) return;
-            }
+            changed = relaxClosurePass(bounds, self.closure_facts.items, self.closure_sums.items);
+            // An infeasible path has no unique finite fixpoint.
+            if (changed and try self.closureContradicts(bounds)) return;
         }
-        // A negative cycle hitting the pass cap is a contradiction too.
+        // A contradiction the pass cap ended has none either.
         if (changed) return;
         const a = bounds[pos_a];
         const b = bounds[pos_b];
@@ -3230,14 +3220,13 @@ const Pass = struct {
     /// root ends the closure: its bound is its value, and a fact onward
     /// from it could only tighten that into a contradiction. The sums'
     /// relations relax alongside the facts, and everything repeats until
-    /// nothing moves or a pass leaves some root with a floor above its
-    /// ceiling, at most `query_visit_cap` times. A crossed root proves the
-    /// facts contradict one another: no execution reaches the path, so the
-    /// bounds already reached are as sound as any, and further passes
-    /// would only creep the contradiction's roots apart a few units a pass
-    /// toward `slack_limit`. The cap ends a negative cycle whose bounds
-    /// have not yet crossed. Each bound carries the assumptions of the
-    /// facts that produced it.
+    /// nothing moves or the bounds show the facts contradict one another
+    /// (see `closureContradicts`), at most `query_visit_cap` times. No
+    /// execution reaches a contradictory path, so the bounds already
+    /// reached there are as sound as any, and further passes would only
+    /// creep the contradiction's bounds a few units a pass toward
+    /// `slack_limit`. Each bound carries the assumptions of the facts that
+    /// produced it.
     ///
     /// The closure's roots are numbered as they are gathered, and its facts
     /// and sums name their roots by those numbers, so a relaxation reads and
@@ -3314,8 +3303,8 @@ const Pass = struct {
         var step: u32 = 0;
         var passes: usize = 0;
         var changed = true;
-        var crossed = false;
-        while (changed and !crossed and passes < query_visit_cap) : (passes += 1) {
+        var contradicts = false;
+        while (changed and !contradicts and passes < query_visit_cap) : (passes += 1) {
             changed = false;
             for (self.closure_facts.items) |*fact| {
                 // The ceiling step writes only `a`'s ceiling and the floor
@@ -3331,16 +3320,16 @@ const Pass = struct {
                     a.hi = hi_through;
                     a.hi_assumed = b.hi_assumed | fact.assumed;
                     a.hi_moved = step;
+                    a.hi_from = .some(fact.b);
                     changed = true;
-                    if (a.hi < a.lo) crossed = true;
                 }
                 const lo_through = clampSlack(a.lo - fact.c);
                 if (lo_through > b.lo) {
                     b.lo = lo_through;
                     b.lo_assumed = a.lo_assumed | fact.assumed;
                     b.lo_moved = step;
+                    b.lo_from = .some(fact.a);
                     changed = true;
-                    if (b.lo > b.hi) crossed = true;
                 }
             }
             for (self.closure_sums.items) |*sum| {
@@ -3352,49 +3341,29 @@ const Pass = struct {
                 step += 1;
                 sum.relaxed = step;
                 self.work.closure_relaxations += 1;
-                if (relaxSum(bounds, sum.*, step)) {
-                    changed = true;
-                    if (sumCrossed(bounds, sum.*)) crossed = true;
-                }
+                if (relaxSum(bounds, sum.*, step)) changed = true;
             }
+            if (changed) contradicts = try self.closureContradicts(bounds);
         }
         self.work.closure_passes += passes;
-        if (changed and !crossed) self.work.capped_refreshes += 1;
-        if (builtin.mode == .debug) self.assertClosureBounds();
+        if (contradicts) {
+            self.work.contradicted_refreshes += 1;
+        } else if (changed) {
+            self.work.capped_refreshes += 1;
+        }
+        if (builtin.mode == .debug) try self.assertClosureBounds();
     }
 
     /// Debug builds only: relaxing every fact and every sum on every pass
     /// reaches the bounds, and the assumptions behind them, that skipping
     /// the settled ones reached.
-    fn assertClosureBounds(self: *Pass) void {
+    fn assertClosureBounds(self: *Pass) ResourceError!void {
         const bounds = self.closure_check.items;
         var passes: usize = 0;
         var changed = true;
-        var crossed = false;
-        while (changed and !crossed and passes < query_visit_cap) : (passes += 1) {
-            changed = false;
-            for (self.closure_facts.items) |fact| {
-                const a_bounds = bounds[fact.a];
-                const b_bounds = bounds[fact.b];
-                const hi_through = clampSlack(b_bounds.hi + fact.c);
-                if (hi_through < a_bounds.hi) {
-                    bounds[fact.a].hi = hi_through;
-                    bounds[fact.a].hi_assumed = b_bounds.hi_assumed | fact.assumed;
-                    changed = true;
-                }
-                const lo_through = clampSlack(a_bounds.lo - fact.c);
-                if (lo_through > b_bounds.lo) {
-                    bounds[fact.b].lo = lo_through;
-                    bounds[fact.b].lo_assumed = a_bounds.lo_assumed | fact.assumed;
-                    changed = true;
-                }
-            }
-            for (self.closure_sums.items) |sum| {
-                if (relaxSum(bounds, sum, 0)) changed = true;
-            }
-            for (bounds) |row| {
-                if (row.lo > row.hi) crossed = true;
-            }
+        while (changed and passes < query_visit_cap) : (passes += 1) {
+            changed = relaxClosurePass(bounds, self.closure_facts.items, self.closure_sums.items);
+            if (changed and try self.closureContradicts(bounds)) break;
         }
         for (bounds, self.closure_bounds.items) |expected, actual| {
             std.debug.assert(expected.lo == actual.lo and expected.hi == actual.hi);
@@ -3402,16 +3371,74 @@ const Pass = struct {
         }
     }
 
-    /// Whether a sum's root or either operand has a floor above its ceiling.
-    fn sumCrossed(bounds: []const RootBounds, sum: ClosureSum) bool {
-        for ([_]u32{ sum.root, sum.a, sum.b }) |position| {
-            if (bounds[position].lo > bounds[position].hi) return true;
+    /// One pass over a closure relaxing every fact and then every sum, as
+    /// `boundSumRoots` relaxes them less the ones it skips; whether a bound
+    /// moved.
+    fn relaxClosurePass(bounds: []RootBounds, facts: []const ClosureFact, sums: []const ClosureSum) bool {
+        var changed = false;
+        for (facts) |fact| {
+            const a_bounds = bounds[fact.a];
+            const b_bounds = bounds[fact.b];
+            const hi_through = clampSlack(b_bounds.hi + fact.c);
+            if (hi_through < a_bounds.hi) {
+                bounds[fact.a].hi = hi_through;
+                bounds[fact.a].hi_assumed = b_bounds.hi_assumed | fact.assumed;
+                bounds[fact.a].hi_from = .some(fact.b);
+                changed = true;
+            }
+            const lo_through = clampSlack(a_bounds.lo - fact.c);
+            if (lo_through > b_bounds.lo) {
+                bounds[fact.b].lo = lo_through;
+                bounds[fact.b].lo_assumed = a_bounds.lo_assumed | fact.assumed;
+                bounds[fact.b].lo_from = .some(fact.a);
+                changed = true;
+            }
+        }
+        for (sums) |sum| {
+            if (relaxSum(bounds, sum, 0)) changed = true;
+        }
+        return changed;
+    }
+
+    /// Whether a closure's bounds prove its facts contradict one another,
+    /// so that no execution reaches the path. Two things prove it: a root
+    /// whose floor exceeds its ceiling, and a cycle of rows each of whose
+    /// ceiling (or each of whose floor) the next one's set through a fact.
+    /// Such a cycle is a negative cycle of the facts alone: a fact that set
+    /// a ceiling to `b`'s plus `c` keeps it at least that, since `b`'s only
+    /// falls afterwards, and the row whose bound moved last fell strictly
+    /// below what set the row after it, so the facts' constants around the
+    /// cycle sum below zero. A negative cycle's bounds only creep, a few
+    /// units a pass, and cross only near `slack_limit`, but its rows' links
+    /// close into the cycle once each of its facts has set the next row's
+    /// bound.
+    fn closureContradicts(self: *Pass, bounds: []const RootBounds) ResourceError!bool {
+        for (bounds) |row| {
+            if (row.lo > row.hi) return true;
+        }
+        try self.closure_marks.resize(self.allocator, bounds.len);
+        const marks = self.closure_marks.items;
+        for ([_]bool{ true, false }) |ceilings| {
+            @memset(marks, 0);
+            for (0..bounds.len) |start| {
+                if (marks[start] != 0) continue;
+                const walk: u32 = @intCast(start + 1);
+                var row: u32 = @intCast(start);
+                while (true) {
+                    if (marks[row] == walk) return true;
+                    if (marks[row] != 0) break;
+                    marks[row] = walk;
+                    const from = if (ceilings) bounds[row].hi_from else bounds[row].lo_from;
+                    row = from.get() orelse break;
+                }
+            }
         }
         return false;
     }
 
     /// Relax one sum's relations between its root and operands at
-    /// relaxation step `step`; whether a bound moved.
+    /// relaxation step `step`; whether a bound moved. A bound a sum sets
+    /// rests on no single fact, so it links to no row.
     fn relaxSum(bounds: []RootBounds, sum: ClosureSum, step: u32) bool {
         const a = bounds[sum.a];
         const b = bounds[sum.b];
@@ -3423,6 +3450,7 @@ const Pass = struct {
             r.hi = root_hi;
             r.hi_assumed = a.hi_assumed | b.hi_assumed;
             r.hi_moved = step;
+            r.hi_from = .none;
             moved = true;
         }
         const root_lo = clampSlack(a.lo + b.lo);
@@ -3431,6 +3459,7 @@ const Pass = struct {
             r.lo = root_lo;
             r.lo_assumed = a.lo_assumed | b.lo_assumed;
             r.lo_moved = step;
+            r.lo_from = .none;
             moved = true;
         }
         const after = bounds[sum.root];
@@ -3440,6 +3469,7 @@ const Pass = struct {
             p.hi = a_hi;
             p.hi_assumed = after.hi_assumed | b.lo_assumed;
             p.hi_moved = step;
+            p.hi_from = .none;
             moved = true;
         }
         const b_hi = clampSlack(after.hi - a.lo);
@@ -3448,6 +3478,7 @@ const Pass = struct {
             p.hi = b_hi;
             p.hi_assumed = after.hi_assumed | a.lo_assumed;
             p.hi_moved = step;
+            p.hi_from = .none;
             moved = true;
         }
         const a_lo = clampSlack(after.lo - b.hi);
@@ -3456,6 +3487,7 @@ const Pass = struct {
             p.lo = a_lo;
             p.lo_assumed = after.lo_assumed | b.hi_assumed;
             p.lo_moved = step;
+            p.lo_from = .none;
             moved = true;
         }
         const b_lo = clampSlack(after.lo - a.hi);
@@ -3464,6 +3496,7 @@ const Pass = struct {
             p.lo = b_lo;
             p.lo_assumed = after.lo_assumed | a.hi_assumed;
             p.lo_moved = step;
+            p.lo_from = .none;
             moved = true;
         }
         return moved;
