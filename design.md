@@ -31777,7 +31777,9 @@ its field reads with its slots, each whole use, each result lent from it, and
 any occurrence that disqualifies it, so no further walk over any body runs:
 
 - a field read of the parameter, or of a borrowed same-layout `ref.local`
-  alias of it, reads the slots of that field;
+  alias of it, reads the slots of that field, except that a
+  representation-only list field read copies only the saved descriptor and
+  reads none;
 - passing it at a borrowed position of a direct call reads that position's
   read slots, when the callee has a row for it, the parameter's layout is
   the callee parameter's, and the callee does not lend that position back
@@ -31817,7 +31819,9 @@ the shell holds no unit of the fields it gave away.
 The certifier checks both halves independently. For every procedure it
 recomputes its parameters' reads from the emitted body and rejects a row
 that omits a refcounted slot the body reads, using the callees' rows for
-forwarded positions, so the rows hold by induction over the call graph. At
+forwarded positions, so the rows hold by induction over the call graph. It
+follows each list read out of a field through its descriptor copies, and
+charges the field's slots at every use that needs more than the descriptor. At
 every borrowed call position it rejects a taken slot of the argument's
 container that the callee's row (or every slot, without a row) names. A
 position whose row names none of an inline aggregate argument's refcounted

@@ -9881,6 +9881,21 @@ const ArcTest = struct {
         return try self.store.addCFStmt(.{ .crash = .{ .msg = .{ .literal = try self.store.insertString(message) } } }, .test_fixture);
     }
 
+    /// Reads the first element of `list`, which observes its buffer and not
+    /// only its saved descriptor.
+    fn readFirstElement(self: *ArcTest, list: LIR.LocalId, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
+        const index = try self.local(.i64);
+        const elem = try self.local(.i64);
+        const get = try self.store.addCFStmt(.{ .assign_low_level = .{
+            .target = elem,
+            .op = .list_get_unsafe,
+            .rc_effect = try self.store.addRcEffect(LIR.LowLevel.list_get_unsafe.rcEffect()),
+            .args = try self.span(&.{ list, index }),
+            .next = next,
+        } }, .test_fixture);
+        return try self.assignI64(index, 0, get);
+    }
+
     fn assignI64(self: *ArcTest, target: LIR.LocalId, value: i64, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
         return try self.store.addCFStmt(.{ .assign_literal = .{
             .target = target,
@@ -12132,7 +12147,7 @@ fn retainsBeforeBorrowedCall(helper_reads: u32, forwarded: bool) Allocator.Error
     const read_count = try f.local(.i64);
     const helper_ret = try f.ret(read_count);
     const helper_one = try f.assignI64(read_count, 1, helper_ret);
-    const helper_body = try f.assignRefField(read, param, helper_reads, helper_one);
+    const helper_body = try f.assignRefField(read, param, helper_reads, try f.readFirstElement(read, helper_one));
     var helper = try f.addProc(&.{param}, helper_body, .i64);
     if (forwarded) {
         const outer_param = try f.local(f.pair_list);
@@ -12191,7 +12206,7 @@ test "RC borrowed alias of a parameter names the slots its procedure never reads
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
 
-    // helper(p) = { q = p; r = q.1; 1 } reads only field 1 of the pair, so
+    // helper(p) = { q = p; r = q.1; r[0]; 1 } reads only field 1 of the pair, so
     // its caller may have given field 0 away; the alias shares that shell.
     const param = try f.local(f.pair_list);
     const alias = try f.local(f.pair_list);
@@ -12199,7 +12214,7 @@ test "RC borrowed alias of a parameter names the slots its procedure never reads
     const count = try f.local(.i64);
     const ret = try f.ret(count);
     const one = try f.assignI64(count, 1, ret);
-    const read_field = try f.assignRefField(read, alias, 1, one);
+    const read_field = try f.assignRefField(read, alias, 1, try f.readFirstElement(read, one));
     const body = try f.assignRefLocal(alias, param, read_field);
     const helper = try f.addProc(&.{param}, body, .i64);
 
@@ -12244,13 +12259,13 @@ test "RC field take waits for a borrowed call forwarding to a position dismantli
     const inner = try f.addProc(&.{inner_param}, inner_body, .i64);
     f.store.getProcSpecPtr(inner).exported = true;
 
-    // outer(q) = { n = inner(q); r = q.1; n } borrows the pair, forwards it,
-    // and reads field 1 afterwards.
+    // outer(q) = { n = inner(q); r = q.1; r[0]; n } borrows the pair,
+    // forwards it, and reads field 1 afterwards.
     const outer_param = try f.local(f.pair_list);
     const outer_result = try f.local(.i64);
     const outer_read = try f.local(f.list_i64);
     const outer_ret = try f.ret(outer_result);
-    const outer_after = try f.assignRefField(outer_read, outer_param, 1, outer_ret);
+    const outer_after = try f.assignRefField(outer_read, outer_param, 1, try f.readFirstElement(outer_read, outer_ret));
     const outer_call = try f.store.addCFStmt(.{ .assign_call = .{
         .target = outer_result,
         .proc = inner,

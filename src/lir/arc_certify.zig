@@ -7041,14 +7041,19 @@ const Certifier = struct {
     /// Each read-slot row of the current signature names every refcounted
     /// slot its parameter's body reads: the slots of each field it reads,
     /// and the read slots of each borrowed position it forwards the
-    /// parameter to, which no callee lends back. Any other use of the
-    /// parameter or of an alias of it may read every slot.
+    /// parameter to, which no callee lends back. A list field read copies
+    /// only the field's saved descriptor, so the list it binds reads the
+    /// field's slots wherever it is used for more than that representation.
+    /// Any other use of the parameter or of an alias of it may read every
+    /// slot.
     fn certifyReadSlotRows(self: *Certifier, proc: LIR.LirProcSpec, proc_stmts: []const LIR.CFStmtId) CertifyError!void {
         const rows = self.sigs.readSlotsOf(self.current_proc);
         if (rows.len == 0) return;
         const params = self.store.getLocalSpan(proc.args);
         var aliases = std.AutoHashMapUnmanaged(u32, void).empty;
         defer aliases.deinit(self.allocator);
+        var list_reads = std.AutoHashMapUnmanaged(u32, u64).empty;
+        defer list_reads.deinit(self.allocator);
         for (rows) |row| {
             if (self.current_sig.paramMode(row.position) != .borrowed) continue;
             if (row.position >= GuardedList.borrowLen(params)) return self.fail("read-slot row named absent parameter position {d}", .{row.position});
@@ -7073,48 +7078,102 @@ const Certifier = struct {
                 }
                 if (!added) break;
             }
-            for (proc_stmts) |stmt_id| {
-                self.current_stmt = stmt_id;
-                const stmt = self.store.getCFStmtImmediate(stmt_id).*;
-                const read: u64 = if (stmt == .assign_ref) blk: {
+            // A list field read out of the struct copies only the field's
+            // saved descriptor. The list reads the field's slots where it is
+            // used for more than that representation.
+            list_reads.clearRetainingCapacity();
+            while (true) {
+                var added = false;
+                for (proc_stmts) |stmt_id| {
+                    const stmt = self.store.getCFStmtImmediate(stmt_id);
+                    if (stmt.* != .assign_ref) continue;
                     const assign = stmt.assign_ref;
-                    if (!aliases.contains(@backingInt(assign.op.source))) continue;
-                    break :blk switch (assign.op.kind) {
-                        .local => if (self.store.getLocal(assign.target).layout_idx == param_layout) continue else ~@as(u64, 0),
-                        .field => arc_read_slots.fieldSlots(
+                    if (!self.isListRepresentation(assign.target)) continue;
+                    const slots: u64 = if (aliases.contains(@backingInt(assign.op.source)) and assign.op.kind == .field)
+                        arc_read_slots.fieldSlots(
                             self.layouts,
                             self.store.getLocal(assign.op.source).layout_idx,
                             assign.op.index,
                             self.store.getLocal(assign.target).layout_idx,
-                        ),
-                        .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => ~@as(u64, 0),
-                    };
-                } else if (stmt == .assign_call) blk: {
-                    const call = stmt.assign_call;
-                    const args = self.store.getLocalSpan(call.args);
-                    const callee_sig = self.sigs.get(call.proc);
-                    const callee_params = self.store.getLocalSpan(self.store.getProcSpecImmediate(call.proc).args);
-                    var read: u64 = 0;
-                    for (0..GuardedList.borrowLen(args)) |position| {
-                        const arg = GuardedList.at(args, position);
-                        if (!aliases.contains(@backingInt(arg))) continue;
-                        const bit = arc_sig.paramBit(position) orelse {
-                            read = ~@as(u64, 0);
-                            continue;
+                        )
+                    else if (list_reads.get(@backingInt(assign.op.source))) |source_slots| switch (assign.op.kind) {
+                        .local, .list_reinterpret, .nominal => source_slots,
+                        .field, .discriminant, .tag_payload, .tag_payload_struct => continue,
+                    } else continue;
+                    const entry = try list_reads.getOrPut(self.allocator, @backingInt(assign.target));
+                    if (!entry.found_existing) entry.value_ptr.* = 0;
+                    if (entry.value_ptr.* | slots == entry.value_ptr.*) continue;
+                    entry.value_ptr.* |= slots;
+                    added = true;
+                }
+                if (!added) break;
+            }
+            for (proc_stmts) |stmt_id| {
+                self.current_stmt = stmt_id;
+                const stmt = self.store.getCFStmtImmediate(stmt_id).*;
+                const read: u64 = switch (stmt) {
+                    .assign_ref => |assign| blk: {
+                        if (list_reads.get(@backingInt(assign.op.source))) |slots| {
+                            break :blk switch (assign.op.kind) {
+                                .local, .list_reinterpret, .nominal => if (self.isListRepresentation(assign.target)) 0 else slots,
+                                .field, .discriminant, .tag_payload, .tag_payload_struct => slots,
+                            };
+                        }
+                        if (!aliases.contains(@backingInt(assign.op.source))) continue;
+                        break :blk switch (assign.op.kind) {
+                            .local => if (self.store.getLocal(assign.target).layout_idx == param_layout) continue else ~@as(u64, 0),
+                            .field => if (self.isListRepresentation(assign.target)) 0 else arc_read_slots.fieldSlots(
+                                self.layouts,
+                                self.store.getLocal(assign.op.source).layout_idx,
+                                assign.op.index,
+                                self.store.getLocal(assign.target).layout_idx,
+                            ),
+                            .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => ~@as(u64, 0),
                         };
-                        const lent_back = callee_sig.ret_mode == .borrowed and (callee_sig.ret_lenders & bit) != 0;
-                        const same_layout = position < GuardedList.borrowLen(callee_params) and
-                            self.store.getLocal(GuardedList.at(callee_params, position)).layout_idx == param_layout;
-                        read |= if (lent_back or !same_layout)
-                            ~@as(u64, 0)
-                        else
-                            self.sigs.paramReadSlots(call.proc, position) orelse ~@as(u64, 0);
-                    }
-                    break :blk read;
-                } else blk: {
-                    var probe = AliasMention{ .aliases = &aliases };
-                    body_clone.forEachStmtRead(self.store, stmt, &probe, AliasMention.note);
-                    break :blk if (probe.hit) ~@as(u64, 0) else 0;
+                    },
+                    .assign_call => |call| blk: {
+                        const args = self.store.getLocalSpan(call.args);
+                        const callee_sig = self.sigs.get(call.proc);
+                        const callee_params = self.store.getLocalSpan(self.store.getProcSpecImmediate(call.proc).args);
+                        var read: u64 = 0;
+                        for (0..GuardedList.borrowLen(args)) |position| {
+                            const arg = GuardedList.at(args, position);
+                            if (list_reads.get(@backingInt(arg))) |slots| read |= slots;
+                            if (!aliases.contains(@backingInt(arg))) continue;
+                            const bit = arc_sig.paramBit(position) orelse {
+                                read = ~@as(u64, 0);
+                                continue;
+                            };
+                            const lent_back = callee_sig.ret_mode == .borrowed and (callee_sig.ret_lenders & bit) != 0;
+                            const same_layout = position < GuardedList.borrowLen(callee_params) and
+                                self.store.getLocal(GuardedList.at(callee_params, position)).layout_idx == param_layout;
+                            read |= if (lent_back or !same_layout)
+                                ~@as(u64, 0)
+                            else
+                                self.sigs.paramReadSlots(call.proc, position) orelse ~@as(u64, 0);
+                        }
+                        break :blk read;
+                    },
+                    .assign_low_level => |assign| blk: {
+                        const args = self.store.getLocalSpan(assign.args);
+                        const consumes = self.store.stmtRow(assign.rc_effect).consume_args;
+                        const representation = assign.op.representationArgs() & ~consumes;
+                        var read: u64 = 0;
+                        for (0..GuardedList.borrowLen(args)) |position| {
+                            const arg = GuardedList.at(args, position);
+                            if (aliases.contains(@backingInt(arg))) read = ~@as(u64, 0);
+                            const slots = list_reads.get(@backingInt(arg)) orelse continue;
+                            const representation_only = position < 64 and
+                                (representation & (@as(u64, 1) << @intCast(position))) != 0;
+                            if (!representation_only) read |= slots;
+                        }
+                        break :blk read;
+                    },
+                    else => blk: {
+                        var probe = AliasMention{ .aliases = &aliases, .list_reads = &list_reads };
+                        body_clone.forEachStmtRead(self.store, stmt, &probe, AliasMention.note);
+                        break :blk probe.read;
+                    },
                 };
                 if (read & refcounted & ~row.slots != 0) {
                     return self.fail("parameter position {d} reads refcounted slots its read-slot row omits", .{row.position});
@@ -7123,12 +7182,16 @@ const Certifier = struct {
         }
     }
 
+    /// The slots a statement reads through the aliases of a parameter and
+    /// the lists read out of its fields.
     const AliasMention = struct {
         aliases: *const std.AutoHashMapUnmanaged(u32, void),
-        hit: bool = false,
+        list_reads: *const std.AutoHashMapUnmanaged(u32, u64),
+        read: u64 = 0,
 
         fn note(self: *AliasMention, local: LIR.LocalId) void {
-            if (self.aliases.contains(@backingInt(local))) self.hit = true;
+            if (self.aliases.contains(@backingInt(local))) self.read = ~@as(u64, 0);
+            if (self.list_reads.get(@backingInt(local))) |slots| self.read |= slots;
         }
     };
 
@@ -13161,5 +13224,57 @@ test "certify flags a read-slot row that omits a slot its body reads" {
     var f = try CertifyTest.init(testing.allocator);
     defer f.deinit();
     try testing.expectError(error.Certification, certifyBorrowedCallAfterTake(&f, 0, 0b10));
+    try testing.expect(std.mem.find(u8, f.diag.message(), "read-slot row omits") != null);
+}
+
+/// Certifies `helper(pair) { r = pair.0; s = r; n = op(s); n }`, which borrows
+/// a pair of lists, under a read-slot row naming only slot 1.
+fn certifyListFieldUseOutsideRow(f: *CertifyTest, comptime op: LIR.LowLevel) CertifyError!void {
+    const list = try f.layouts.insertList(.i64);
+    const pair_list = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = list },
+        .{ .index = 1, .layout = list },
+    });
+    const param = try f.local(pair_list);
+    const read = try f.local(list);
+    const copy = try f.local(list);
+    const index = try f.local(.i64);
+    const result = try f.local(.i64);
+    const use = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = result,
+        .op = op,
+        .rc_effect = try f.store.addRcEffect(op.rcEffect()),
+        .args = try f.store.addLocalSpan(if (op == .list_get_unsafe) &.{ copy, index } else &.{copy}),
+        .next = try f.ret(result),
+    } }, .test_fixture);
+    const copy_list = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = copy,
+        .op = .local(read),
+        .next = use,
+    } }, .test_fixture);
+    const body = try f.assignI64(index, try fieldReadStmt(f, read, param, 0, copy_list));
+    const helper = try f.addProc(&.{param}, body, .i64);
+
+    var sigs: [1]arc_sig.RcSig = .{.{}};
+    sigs[@backingInt(helper)] = .{ .borrowed_params = 1 };
+    const rows = [_]arc_sig.ParamReadSlots{.{ .position = 0, .slots = 0b10 }};
+    const spans = [_]arc_sig.ReadSlotSpan{.{ .start = 0, .len = 1 }};
+    return certifyStore(f.allocator, &f.store, &f.layouts, .{
+        .sigs = &sigs,
+        .read_slots = &rows,
+        .read_slot_spans = &spans,
+    }, &.{}, &f.diag);
+}
+
+test "certify accepts a read-slot row that omits a list field its body only measures" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try certifyListFieldUseOutsideRow(&f, .list_len);
+}
+
+test "certify flags a read-slot row that omits a list field whose elements its body reads" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try testing.expectError(error.Certification, certifyListFieldUseOutsideRow(&f, .list_get_unsafe));
     try testing.expect(std.mem.find(u8, f.diag.message(), "read-slot row omits") != null);
 }
