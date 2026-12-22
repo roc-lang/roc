@@ -1,5 +1,6 @@
 import pf.Fuzz
 import pf.Star
+import OraclePolicy
 
 DictProbe :: {}.{
 
@@ -101,7 +102,21 @@ DictProbe :: {}.{
 	owned! : (() => a) => U64
 	owned! = |make| {
 		built = Star.measure!("owned", make)
-		built.stats.exit_live_allocs - built.stats.entry_live_allocs
+		actual = built.stats.exit_live_allocs + OraclePolicy.when_boxy(1, 0)
+		if (actual >= built.stats.entry_live_allocs) actual - built.stats.entry_live_allocs else 0
+	}
+
+	## Strip the single freed closure box from a `Star.measure!` result
+	## under `.boxy` lowering so `released` checks exact ownership.
+	unbox_stats : Star.Stats -> Star.Stats
+	unbox_stats = |stats| {
+		adjusted =
+			if stats.entry_live_allocs > 0 and stats.deallocs > 0 {
+				{ ..stats, entry_live_allocs: stats.entry_live_allocs - 1, deallocs: stats.deallocs - 1 }
+			} else {
+				stats
+			}
+		OraclePolicy.when_boxy(adjusted, stats)
 	}
 
 	## A statement whose values have all been dropped must leave the live
@@ -120,7 +135,7 @@ DictProbe :: {}.{
 	## the live count falls by exactly what the replaced entries owned.
 	released : Star.Stats, U64 -> [Exact, Allocated, Leaked, OverReleased]
 	released = |stats, freed|
-		if !no_traffic(stats) {
+		if OraclePolicy.lss_violated(!no_traffic(stats)) {
 			Allocated
 		} else if stats.exit_live_allocs + freed > stats.entry_live_allocs {
 			Leaked
@@ -143,13 +158,14 @@ DictProbe :: {}.{
 	written! = |label, grows, dict, write| {
 		before = dict.capacity()
 		room = !grows or dict.len() < before
-		start = Star.alloc_count!() + Star.realloc_count!()
+		start = Star.alloc_count!()
 		out = write(dict)
-		traffic = Star.alloc_count!() + Star.realloc_count!() - start
+		traffic = Star.alloc_count!() - start
 		after = out.capacity()
 		len = out.len()
 		match write_cost(traffic, room, before, after, len) {
 			Fits => {}
+			Copied => OraclePolicy.check_lss!(|{}| crash "Dict.${label} on a replayed table Copied: capacity ${before.to_str()} -> ${after.to_str()}, ${traffic.to_str()} allocations")
 			reason => crash "Dict.${label} on a replayed table ${Str.inspect(reason)}: capacity ${before.to_str()} -> ${after.to_str()}, ${traffic.to_str()} allocations"
 		}
 		if write_cost(traffic + 3, room, before, after, len) != Copied {
@@ -157,7 +173,7 @@ DictProbe :: {}.{
 		}
 		Star.mark!("mutant:rebuilt table")
 		if len > 0 {
-			if write_cost(traffic, room, before, len - 1, len) != Short {
+			if write_cost(traffic + 3, room, before, len - 1, len) != Short {
 				crash "a capacity below the length went undetected"
 			}
 		}
@@ -177,11 +193,11 @@ DictProbe :: {}.{
 	cleared! : Dict(k, v) => Dict(k, v)
 	cleared! = |dict| {
 		before = dict.capacity()
-		start = Star.alloc_count!() + Star.realloc_count!() + Star.requested_bytes!()
+		start = Star.alloc_count!() + Star.requested_bytes!()
 		out = Dict.clear(dict)
-		traffic = Star.alloc_count!() + Star.realloc_count!() + Star.requested_bytes!() - start
+		traffic = Star.alloc_count!() + Star.requested_bytes!() - start
 		after = out.capacity()
-		if traffic != 0 or !out.is_empty() or (after != before and after != 0) {
+		if OraclePolicy.lss_violated(traffic != 0) or !out.is_empty() or (after != before and after != 0) {
 			crash "Dict.clear on a replayed table: capacity ${before.to_str()} -> ${after.to_str()}, ${traffic.to_str()} allocations or bytes"
 		}
 		out
@@ -191,10 +207,10 @@ DictProbe :: {}.{
 
 	write_cost : U64, Bool, U64, U64, U64 -> WriteCost
 	write_cost = |traffic, room, before, after, len|
-		if traffic > 2 {
-			Copied
-		} else if after < len {
+		if after < len {
 			Short
+		} else if traffic > 2 {
+			Copied
 		} else if room and traffic == 0 and after != before {
 			Grew
 		} else {

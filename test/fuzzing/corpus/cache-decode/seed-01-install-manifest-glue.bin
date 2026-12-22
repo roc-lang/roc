@@ -1,0 +1,5 @@
+roc-install-manifest 2
+kind glue
+url 39:http://127.0.0.1:8080/ab/pkg.tar.zst
+hash 6:dead00
+compiler_version 12:test-version
