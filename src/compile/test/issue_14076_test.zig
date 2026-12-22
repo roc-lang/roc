@@ -4,7 +4,6 @@
 //! through post-check Monotype under the specializing strategy, as it does
 //! under Boxy.
 
-const std = @import("std");
 const expectLowersToLir = @import("lower_to_lir_harness.zig").expectLowersToLir;
 
 test "issue 14076: dbg of an uncalled lambda matching a numeral pattern lowers" {
