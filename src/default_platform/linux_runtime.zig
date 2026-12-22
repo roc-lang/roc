@@ -19,6 +19,7 @@ const RocList = @import("roc_str_view").RocList;
 const shim_io = @import("shim_io");
 const shim_symbols = @import("shim_symbols");
 const static_pie = @import("static_pie");
+const arm32_floor_check = @import("arm32_floor_check");
 const runtime_shared = @import("runtime_shared.zig");
 const SourceFrame = runtime_shared.SourceFrame;
 const normalizedAlignment = runtime_shared.normalizedAlignment;
@@ -214,16 +215,17 @@ fn linuxStartAarch64() callconv(.naked) noreturn {
     );
 }
 
-/// Realigns the stack to 16 bytes, as the x86_64 entry does: the alignment
-/// every arm32 frame Roc generates keeps.
+/// Checks the CPU floor first, since the rest is built for it. Then realigns
+/// the stack to 16 bytes, as the x86_64 entry does: the alignment every arm32
+/// frame Roc generates keeps.
 fn linuxStartArm() callconv(.naked) noreturn {
-    asm volatile (
-        \\mov r4, sp
-        \\bic sp, sp, #15
-        \\ldr r0, [r4]
-        \\add r1, r4, #4
-        \\bl roc_default_linux_start_main
-        \\udf #0
+    asm volatile (arm32_floor_check.checkAsm(.app) ++
+            \\mov r4, sp
+            \\bic sp, sp, #15
+            \\ldr r0, [r4]
+            \\add r1, r4, #4
+            \\bl roc_default_linux_start_main
+            \\udf #0
     );
 }
 

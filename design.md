@@ -35074,6 +35074,45 @@ machine. An explicit `--opt=size` or `--opt=speed` for arm32 is refused, and
 the message says the dev backend is the default; it is never turned into
 `dev`.
 
+### arm32 CPU Floor Check
+
+A CPU below the floor is a user-facing failure, not a compiler invariant. So
+an arm32 Linux process Roc starts checks the CPU before any code built for the
+floor runs, and on a CPU below it prints why to stderr and exits with status
+1, instead of dying of SIGILL with no message. The check is one piece of A32
+assembly (`src/target/arm32_floor_check.zig`):
+
+- It reads `AT_HWCAP` from the auxiliary vector on the initial stack, and
+  requires `HWCAP_VFPv3` and `HWCAP_NEON`. It does not require
+  `HWCAP_VFPD32`: NEON implies all 32 double registers, and a 64-bit kernel,
+  such as a Raspberry Pi 5's, does not report VFPD32 to a 32-bit process.
+- It uses only ARMv4T instructions, so it runs on an ARMv6 CPU such as the
+  Raspberry Pi 1's, and two raw syscalls, `write` and `exit_group`.
+- Its data is PC-relative and needs no relocation, since it runs before
+  static-PIE relocation.
+- The message names the program, says the floor, says which of VFPv3 and NEON
+  the CPU lacks, and names the Raspberry Pis below the floor.
+
+Two entries run it:
+
+- **`roc`:** `roc` links libc, whose startup code is built for the floor and
+  runs before `main`. So build.zig sets the ELF entry of an arm32 Linux `roc`
+  to `rocEntry`, which runs the check and then libc's `_start` with sp and r0
+  unchanged.
+- **A program on the default platform:** the default platform's `_start` on
+  arm32 (`linuxStartArm`) runs the check first.
+
+The `_start` that `MonoLlvmCodeGen` emits for a `roc` run of a default-platform
+app has no check: it runs only in a process `roc` started on its own machine,
+after `roc` passed its own check.
+
+A program with a platform host starts in the host, before any Roc code, so
+Roc cannot check the CPU there. Its host is built for the floor (for C,
+`-march=armv7-a -mfpu=neon-vfpv3 -mfloat-abi=hard`; for Zig,
+`-Dcpu=generic+v7a+vfp3+neon`), and checks the CPU itself if it wants a
+message. The langref says so to platform authors (`docs/langref/platforms.md`,
+"Program start").
+
 ### arm32 Testing
 
 No arm32 test needs arm32 hardware: the programs run on a Linux host under
@@ -35138,7 +35177,16 @@ out, but qemu's Cortex-A9 has it.
 - `zig build run-check-arm32-programs` (`ci/check_arm32_programs.sh`) builds
   the int app, the SIMD corpus, the stack alignment test, the C ABI call-shape
   test (`test/fx/abi_call_shapes.roc`), the fx greeting and a headerless file
-  that prints its arguments for `arm32musl`, and runs them under qemu.
+  that prints its arguments for `arm32musl`, and runs them under qemu. It
+  also runs the headerless file on CPUs below the floor and checks the CPU
+  floor check's message and exit status.
+- `zig build run-check-arm32-cpu-floor` (`ci/check_arm32_cpu_floor.sh`) runs
+  `roc`'s arm32 entry, in a small program that links libc and starts at the
+  same symbol (`ci/arm32_cpu_floor_entry.zig`), under qemu on the floor and on
+  CPUs below it. `run-check-arm32-linked` runs it too, so CI does without
+  building an arm32 `roc`. The CPUs below the floor are Cortex-A9 without NEON,
+  Cortex-R5F (no NEON), ARM1176 (ARMv6 with neither) and Cortex-A9 without VFP
+  (NEON but no VFPv3, which only qemu offers).
 - `zig build run-test-cli-glue-arm32` runs the five glue platforms' Zig, Rust
   and C hosts, built for `arm32musl`, under qemu.
 - `zig build run-test-cli -- --cross-target=arm32musl --cross-opt=dev` builds

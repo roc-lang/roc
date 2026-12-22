@@ -11,6 +11,7 @@ pub const macos_deployment = @import("roc_target").macos_deployment;
 pub const llvmCpuName = @import("roc_target").llvmCpuName;
 pub const llvmFeatureString = @import("roc_target").llvmFeatureString;
 pub const host_cpu = @import("roc_target").host_cpu;
+pub const arm32_floor_check = @import("roc_target").arm32_floor_check;
 
 // Re-export link configuration types from the compile layer
 pub const TargetsConfig = compile.targets_config.TargetsConfig;

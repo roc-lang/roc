@@ -83,4 +83,30 @@ run_arm32 "$tmp_dir/greeting" | grep -Fx "Hello, World!"
 build_arm32 default-args test/echo/issue_10492_build_args.roc
 run_arm32 "$tmp_dir/default-args" aaa bbb ccc | grep -Fx "[aaa][bbb][ccc]"
 
+# Its startup code checks the CPU floor first: on a CPU below it, the program
+# prints why to stderr and exits with status 1.
+expect_refused() {
+    local cpu="$1" reason="$2" status=0
+    qemu-arm-static -cpu "$cpu" "$tmp_dir/default-args" aaa >"$tmp_dir/refused-stdout.txt" 2>"$tmp_dir/refused-stderr.txt" || status=$?
+    if [ "$status" != 1 ]; then
+        echo "default-args under -cpu $cpu: expected exit status 1, got $status" >&2
+        exit 1
+    fi
+    diff -u /dev/null "$tmp_dir/refused-stdout.txt"
+    printf '%s\n' \
+        "Error: this CPU can't run this program." \
+        "It was built for an ARMv7-A CPU with VFPv3 and NEON." \
+        "$reason" \
+        "Every Raspberry Pi has such a CPU, except the Pi 1, Zero and Zero W." |
+        diff -u - "$tmp_dir/refused-stderr.txt"
+}
+# ARMv7-A without NEON.
+expect_refused cortex-a9,neon=off,vfp-d32=off "This CPU has no NEON."
+# ARMv7-R, VFPv3-D16 without NEON.
+expect_refused cortex-r5f "This CPU has no NEON."
+# ARMv6 with VFPv2 (Raspberry Pi 1): nothing above ARMv6 may run first.
+expect_refused arm1176 "This CPU has neither VFPv3 nor NEON."
+# NEON without VFP, which only qemu offers.
+expect_refused cortex-a9,vfp=off "This CPU has no VFPv3."
+
 echo "arm32 programs check passed"

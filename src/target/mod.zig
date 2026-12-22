@@ -1093,6 +1093,9 @@ pub const host_cpu = @import("host_cpu.zig");
 /// The sizes a WebAssembly module's memory and stack can be configured to.
 pub const wasm_memory = @import("wasm_memory.zig");
 
+/// The startup check that an arm32 Linux process runs on the CPU floor.
+pub const arm32_floor_check = @import("arm32_floor_check.zig");
+
 /// LLVM spelling of a resolved Zig CPU model.
 pub fn llvmCpuName(target: std.Target) []const u8 {
     return target.cpu.model.llvm_name orelse "";

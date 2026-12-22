@@ -115,6 +115,13 @@ comptime {
     // The compiler's `memset` on targets whose libc leaves it to compiler_rt.
     _ = @import("fast_mem");
 }
+
+comptime {
+    // The ELF entry of an arm32 Linux `roc` (see `addMainExe` in build.zig).
+    if (builtin.cpu.arch == .arm and builtin.os.tag == .linux) {
+        @export(&roc_target.arm32_floor_check.rocEntry, .{ .name = roc_target.arm32_floor_check.roc_entry_symbol });
+    }
+}
 const ipc = @import("ipc");
 const fmt = @import("fmt");
 const eval = @import("eval");
