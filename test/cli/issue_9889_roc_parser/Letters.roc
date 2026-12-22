@@ -42,7 +42,7 @@ letter_parser = Parser.build_primitive_parser(
 expect {
 	input = "B"
 	parser = letter_parser
-	result = parser->String.parse_str(input)
+	result = parser |> String.parse_str(input)
 	result == Ok(B)
 }
 
@@ -50,7 +50,7 @@ expect {
 expect {
 	input = "BCXA"
 	parser = letter_parser.many()
-	result = parser->String.parse_str(input)
+	result = parser |> String.parse_str(input)
 	result == Ok([B, C, Other, A])
 }
 

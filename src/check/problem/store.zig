@@ -238,6 +238,27 @@ pub const Store = struct {
         base.invariant("checked artifact invariant violated: empirical exhaustiveness source had no pending diagnostic", .{});
     }
 
+    /// Decide the pending diagnostic a site recorded before its scrutinee's
+    /// type settled: `settled` replaces it when the settled type still leaves
+    /// values uncovered, and `null` withdraws it when it covers every value.
+    /// The site keeps its mode, so a root that runs it still decides it.
+    pub fn settlePendingStaticExhaustiveness(
+        self: *Self,
+        source: ExhaustivenessSiteSource,
+        settled: ?Problem,
+    ) void {
+        for (self.pending_static_exhaustiveness.items, 0..) |*pending, index| {
+            if (!exhaustivenessSourcesEqual(pending.source, source)) continue;
+            if (settled) |problem| {
+                pending.problem = problem;
+            } else {
+                _ = self.pending_static_exhaustiveness.orderedRemove(index);
+            }
+            return;
+        }
+        base.invariant("checked artifact invariant violated: a postponed exhaustiveness site had no pending diagnostic", .{});
+    }
+
     /// Drop the diagnostics evaluation decides at `site`, keeping a match that
     /// misses unlisted tags, which no evaluation decides.
     pub fn discardPendingStaticExhaustiveness(self: *Self, site: CheckedExhaustivenessSiteId) void {

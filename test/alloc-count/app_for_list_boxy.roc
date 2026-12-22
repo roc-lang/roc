@@ -3,12 +3,10 @@ app [run!] { pf: platform "./platform/main.roc" }
 import pf.Host
 
 # Regression test for issue 12854: under `--specialize=no` a `for` loop over a
-# list allocates its first step closure, and every later step repacks the
-# allocation of the step before it, so the loop allocates nothing per element.
-# Both lengths depend on the hosted input so compile-time evaluation cannot
-# remove the loops, and the allocation counts of the short and the long loop
-# must agree: whatever a loop allocates to start, it allocates nothing more per
-# element.
+# list keeps its step closure in the loop's frame, and every step repacks the
+# step closure before it in place, so the loop allocates nothing, on entry or
+# per element. Both lengths depend on the hosted input so compile-time
+# evaluation cannot remove the loops.
 run! : Str => Str
 run! = |input| {
     seed = Str.count_utf8_bytes(input)
