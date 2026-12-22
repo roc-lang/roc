@@ -15881,14 +15881,27 @@ A postponed site is judged again, against its settled scrutinee, by the
 first point that owns it (`Check.judgePostponedExhaustiveness`):
 
 - A value generalization boundary, after its method choices are made and
-  before it generalizes (`judgePendingAccessesAtBoundary`), judges each site
-  at its rank or deeper. A row or payload variable a still-pending choice
-  decides keeps the site waiting when it is at an enclosing rank, which this
-  boundary does not quantify. When this boundary quantifies it, the site is
-  judged now: the choice stays pending into the scheme as a `where`
-  requirement, so a row closes to the patterns' row, as it does for
-  `f = |s| { Ok(n) = s.get() ... }`, and a payload variable the requirement
-  reaches is not free.
+  before it generalizes (`Check.judgePostponedExhaustivenessAtBoundary`),
+  judges each site at its rank or deeper. A row or payload variable a
+  still-pending choice decides keeps the site waiting when it is at an
+  enclosing rank, which this boundary does not quantify. When this boundary
+  quantifies it, the site is judged now: the choice stays pending into the
+  scheme as a `where` requirement, so a row closes to the patterns' row, as
+  it does for `f = |s| { Ok(n) = s.get() ... }`, and a payload variable the
+  requirement reaches is not free.
+  The judgment runs once the boundary's literal defaulting has made its last
+  method choice, and before the boundary decides what its own work queued
+  (`quiesceSchemeRequirementsAtBoundary`). Closing a row hands each
+  requirement the row held to the value it is about (Methods On Open Rows):
+  in `for entry in line { match entry { ... } ... entry == entry }` the
+  match waits for the loop's `next` choice, so `==` is held on the item's
+  open row. Deciding that requirement against the closed union leaves `is_eq`
+  on its payload variable, which the boundary quantifies, so it must be
+  decided before the boundary generalizes to become a requirement of the
+  scheme. Decided after, it lands on an already generalized variable, which
+  the next definition's boundary judges against its own scheme, which cannot
+  reach it, and reports as an `==` on a type that never resolved (issue
+  14280).
 - The module's final pass, once literal defaulting and every method choice
   the module makes are done and before plain-type method decisions, judges
   every site that remains.
@@ -15906,7 +15919,8 @@ the language reference describes, so the example above checks and binds
 `ids`; a runtime value whose settled type has an `Err` gets the
 non-exhaustive report naming `Err(_)`.
 
-Pinned by `src/check/test/issue_13677_test.zig`.
+Pinned by `src/check/test/issue_13677_test.zig` and
+`src/check/test/issue_14280_test.zig`.
 
 ### Hosted Try Question Widening Removed
 
