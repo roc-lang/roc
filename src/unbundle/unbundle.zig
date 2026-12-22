@@ -652,13 +652,16 @@ const DecompressingHashReader = struct {
         return self.counting_reader.total_bytes;
     }
 
-    /// Whether the expanded-size limit was exceeded during reading.
-    pub fn limitExceeded(self: *const Self) bool {
-        return self.counting_reader.limit_exceeded;
+    const Failure = error{ ExpandedSizeLimitExceeded, OutOfMemory };
+
+    /// Why reading failed, when it was not the archive's own bytes.
+    pub fn checkFailure(self: *const Self) Failure!void {
+        if (self.counting_reader.limit_exceeded) return error.ExpandedSizeLimitExceeded;
+        if (self.decompressor.outOfMemory()) return error.OutOfMemory;
     }
 
     /// Verify that the hash matches. This should be called after reading is complete.
-    pub fn verifyComplete(self: *Self) error{ HashMismatch, ExpandedSizeLimitExceeded }!void {
+    pub fn verifyComplete(self: *Self) (error{HashMismatch} || Failure)!void {
         // Drain remaining compressed data through the hashing reader
         // This ensures all compressed bytes are hashed even if tar didn't need them
         while (true) {
@@ -671,9 +674,7 @@ const DecompressingHashReader = struct {
             if (bytes_read == 0) break;
         }
 
-        if (self.limitExceeded()) {
-            return error.ExpandedSizeLimitExceeded;
-        }
+        try self.checkFailure();
 
         if (!self.hash_verified) {
             var actual_hash: [32]u8 = undefined;
@@ -726,7 +727,7 @@ pub fn unbundleStream(
     while (true) {
         const maybe_entry = tar_reader.next() catch |err| switch (err) {
             error.InvalidTarHeader, error.ReadFailed => {
-                if (decompress_reader.limitExceeded()) return error.ExpandedSizeLimitExceeded;
+                try decompress_reader.checkFailure();
                 return error.InvalidTarHeader;
             },
         };
@@ -753,7 +754,7 @@ pub fn unbundleStream(
                 errdefer extract_writer.finishFile() catch {};
 
                 tar_reader.streamContent(entry, file_writer) catch |err| {
-                    if (decompress_reader.limitExceeded()) return error.ExpandedSizeLimitExceeded;
+                    try decompress_reader.checkFailure();
                     return err;
                 };
                 try file_writer.flush();
@@ -783,6 +784,7 @@ pub fn unbundleStream(
     decompress_reader.verifyComplete() catch |err| switch (err) {
         error.HashMismatch => return error.HashMismatch,
         error.ExpandedSizeLimitExceeded => return error.ExpandedSizeLimitExceeded,
+        error.OutOfMemory => return error.OutOfMemory,
     };
 
     if (!data_extracted) {

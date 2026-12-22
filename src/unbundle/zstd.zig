@@ -40,6 +40,12 @@ const StdDecompressor = struct {
     pub fn reader(self: *StdDecompressor) *std.Io.Reader {
         return &self.decompress.reader;
     }
+
+    /// Whether reading failed because the decoder could not allocate. This one
+    /// allocates only in `init`.
+    pub fn outOfMemory(_: *const StdDecompressor) bool {
+        return false;
+    }
 };
 
 /// Decompression by the C library. It allocates the window each frame
@@ -52,6 +58,8 @@ const CDecompressor = struct {
     output_pending: bool,
     /// Whether the input so far ends exactly where a frame does.
     at_frame_end: bool,
+    /// Whether reading failed because the decoder could not allocate.
+    out_of_memory: bool,
     interface: std.Io.Reader,
 
     /// `self` must not move until `deinit`.
@@ -65,6 +73,7 @@ const CDecompressor = struct {
             .input = input,
             .output_pending = false,
             .at_frame_end = true,
+            .out_of_memory = false,
             .interface = .{ .vtable = &.{ .stream = read }, .buffer = &.{}, .seek = 0, .end = 0 },
         };
     }
@@ -75,6 +84,10 @@ const CDecompressor = struct {
 
     pub fn reader(self: *CDecompressor) *std.Io.Reader {
         return &self.interface;
+    }
+
+    pub fn outOfMemory(self: *const CDecompressor) bool {
+        return self.out_of_memory;
     }
 
     fn read(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
@@ -92,7 +105,10 @@ const CDecompressor = struct {
             var in: InBuffer = .{ .src = source.ptr, .size = source.len, .pos = 0 };
             var out: OutBuffer = .{ .dst = destination.ptr, .size = destination.len, .pos = 0 };
             const remaining = ZSTD_decompressStream(self.stream, &out, &in);
-            if (ZSTD_isError(remaining) != 0) return error.ReadFailed;
+            if (ZSTD_isError(remaining) != 0) {
+                self.out_of_memory = ZSTD_getErrorCode(remaining) == ERROR_MEMORY_ALLOCATION;
+                return error.ReadFailed;
+            }
             self.input.toss(in.pos);
             self.output_pending = out.pos == out.size;
             // A call that neither reads nor writes says nothing new about where
@@ -111,10 +127,13 @@ const CDecompressor = struct {
     const OutBuffer = extern struct { dst: ?*anyopaque, size: usize, pos: usize };
     /// `ZSTD_d_windowLogMax`
     const WINDOW_LOG_MAX_PARAMETER: c_uint = 100;
+    /// `ZSTD_error_memory_allocation`
+    const ERROR_MEMORY_ALLOCATION: c_uint = 64;
 
     extern fn ZSTD_createDStream() callconv(.c) ?*DStream;
     extern fn ZSTD_freeDStream(stream: *DStream) callconv(.c) usize;
     extern fn ZSTD_DCtx_setParameter(stream: *DStream, parameter: c_uint, value: c_int) callconv(.c) usize;
     extern fn ZSTD_decompressStream(stream: *DStream, output: *OutBuffer, input: *InBuffer) callconv(.c) usize;
     extern fn ZSTD_isError(code: usize) callconv(.c) c_uint;
+    extern fn ZSTD_getErrorCode(code: usize) callconv(.c) c_uint;
 };

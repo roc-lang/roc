@@ -863,7 +863,7 @@ pub const RocModules = struct {
             self.addModuleDependencies(test_step, module_type);
 
             // `unbundle` calls zstd's C library.
-            if (module_type == .unbundle or module_type == .compile) {
+            if (module_type == .unbundle or module_type == .compile or module_type == .lsp) {
                 if (zstd) |z| test_step.root_module.linkLibrary(z.artifact("zstd"));
             }
 
