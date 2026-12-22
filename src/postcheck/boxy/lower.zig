@@ -5790,12 +5790,14 @@ fn seedUnitWorkers(program: *Program) Allocator.Error!void {
             // "Loop Step Slots").
             if (program.returnsIterator(worker)) _ = try program.reuseVariant(worker, .slot);
         }
+        var seeded_local_procedures: std.AutoHashMapUnmanaged(ExprId, void) = .empty;
+        defer seeded_local_procedures.deinit(program.allocator);
         for (view.view.method_registry.entries.items()) |entry| {
             const target = entry.target orelse continue;
             const template = switch (target.kind) {
                 .procedure => |procedure| procedure.template,
                 .local_proc => |local| {
-                    try seedLocalMethod(program, view, local.expr);
+                    try seedLocalMethod(program, view, local.expr, &seeded_local_procedures);
                     continue;
                 },
                 .structural, .callable_binding => continue,
@@ -5831,16 +5833,16 @@ fn seedUnitWorkers(program: *Program) Allocator.Error!void {
 /// module builds one when a dictionary it passes calls the method, as a
 /// lambda of the function's own worker capturing the instantiation of the
 /// method's scheme (`Builder.localProcDeclaration`), and with it the other
-/// local procedures the method refers to.
-fn seedLocalMethod(program: *Program, view: *const types.ModuleView, method: ExprId) Allocator.Error!void {
+/// local procedures the method refers to. `seeded` holds the local procedures
+/// of `view` already set up, so each is visited once however many methods
+/// refer to it.
+fn seedLocalMethod(program: *Program, view: *const types.ModuleView, method: ExprId, seeded: *std.AutoHashMapUnmanaged(ExprId, void)) Allocator.Error!void {
     const bodies = view.bodies();
-    var seen: std.AutoHashMapUnmanaged(ExprId, void) = .empty;
-    defer seen.deinit(program.allocator);
     var pending: std.ArrayList(ExprId) = .empty;
     defer pending.deinit(program.allocator);
     try pending.append(program.allocator, method);
     while (pending.pop()) |procedure| {
-        if ((try seen.getOrPut(program.allocator, procedure)).found_existing) continue;
+        if ((try seeded.getOrPut(program.allocator, procedure)).found_existing) continue;
         if (try program.hasError(view.index, bodies.exprType(procedure))) continue;
         const site_index = (try program.nestedProcSite(view.index, procedure)) orelse
             invariant("a local procedure has no nested procedure site");
