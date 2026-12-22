@@ -171,32 +171,54 @@ pub const Plan = struct {
     }
 };
 
-/// The first start a search tries: the first position at or after `start`
-/// whose byte begins the needle, and whether the needle matches there.
-/// Ordinary text often contains no false starts, so one scan and one
-/// comparison settle it without a `Plan`. The comparison runs only once:
-/// repeating it for each candidate would make periodic input quadratic.
+/// Where a search's candidate probing stopped: at a match, or at a start
+/// that does not match, from which the Two-Way search continues.
 const Candidate = union(enum) { match: usize, miss: usize };
 
+/// Probe the starts at or after `start` whose byte begins the needle,
+/// comparing the needle at each. Ordinary text has few false starts, so this
+/// usually settles the search without a `Plan`. Comparing at every candidate
+/// would make periodic input quadratic, so probing stops at the first
+/// candidate whose comparison would take the bytes compared past the bytes
+/// scanned plus one needle length. That keeps the work linear, and the
+/// Two-Way search continues from that candidate.
 fn firstCandidate(source: []const u8, start: usize, needle: []const u8) ?Candidate {
     if (needle.len > source.len - start) return null;
-    const last = source.len - needle.len;
-    const first = findByte(source[0 .. last + 1], start, needle[0]) orelse return null;
-    countComparisons(needle.len);
-    if (std.mem.eql(u8, source[first..][0..needle.len], needle)) return .{ .match = first };
-    return .{ .miss = first };
+    const starts = source[0 .. source.len - needle.len + 1];
+    var budget = needle.len;
+    var pos = start;
+    while (true) {
+        const candidate = findByte(starts, pos, needle[0]) orelse return null;
+        budget += candidate - pos;
+        var i: usize = 1;
+        while (i < needle.len and source[candidate + i] == needle[i]) i += 1;
+        countComparisons(i);
+        if (i == needle.len) return .{ .match = candidate };
+        if (i > budget) return .{ .miss = candidate };
+        budget -= i;
+        pos = candidate + 1;
+    }
 }
 
-/// `firstCandidate` for a backward search: the last start whose match would
-/// end with the needle's final byte.
+/// `firstCandidate` for a backward search, probing from the end the starts
+/// whose match would end with the needle's final byte.
 fn lastCandidate(source: []const u8, needle: []const u8) ?Candidate {
     if (needle.len > source.len) return null;
     const m = needle.len;
-    // Byte `i` of `source[m - 1 ..]` ends a match starting at `i`.
-    const start = findByteLast(source[m - 1 ..], needle[m - 1]) orelse return null;
-    countComparisons(m);
-    if (std.mem.eql(u8, source[start..][0..m], needle)) return .{ .match = start };
-    return .{ .miss = start };
+    // Byte `i` of `ends` ends a match starting at `i`.
+    var ends = source[m - 1 ..];
+    var budget = m;
+    while (true) {
+        const candidate = findByteLast(ends, needle[m - 1]) orelse return null;
+        budget += ends.len - 1 - candidate;
+        var i: usize = 1;
+        while (i < m and source[candidate + m - 1 - i] == needle[m - 1 - i]) i += 1;
+        countComparisons(i);
+        if (i == m) return .{ .match = candidate };
+        if (i > budget) return .{ .miss = candidate };
+        budget -= i;
+        ends = ends[0..candidate];
+    }
 }
 
 /// The start of the first occurrence of a nonempty `needle` in `source`.
