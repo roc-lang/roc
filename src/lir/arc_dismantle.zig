@@ -2271,13 +2271,18 @@ const RereadAlias = struct {
 /// only its own definition, so its target may have others, provided it holds
 /// a unit of its own: a borrowed binding's lenders are the solve's, which
 /// the rewrite can retarget only for a binding defined once that no merged
-/// borrow, whose anchors stay the solved ones, reads through. Struct and
+/// borrow, whose anchors stay the solved ones, reads through. Adopting a
+/// borrowed reread moves it into its representative's liveness group and
+/// re-resolves the group it leaves through single lender chains, so its
+/// liveness group must hold no borrow anchored on several lenders
+/// (`multi_anchor_groups`, indexed by leader). Struct and
 /// tag-union reads are views or projections, which canonicalize through
 /// their own representatives.
 fn rereadCandidate(
     store: *const LirStore,
     layouts: *const layout_mod.Store,
     solution: *const arc_solve.Solution,
+    multi_anchor_groups: *const std.bit_set.DynamicBitSetUnmanaged,
     read: Read,
     bit: u64,
     view_demanded: bool,
@@ -2291,6 +2296,8 @@ fn rereadCandidate(
         if (!bound_once or solution.isBorrowed(read.target)) return false;
     } else if (solution.isBorrowed(read.target)) {
         if (!bound_once or solution.isMergeLender(read.target)) return false;
+        const leader = @backingInt(solution.leaderOf(read.target));
+        if (leader < multi_anchor_groups.capacity() and multi_anchor_groups.isSet(leader)) return false;
     }
     return switch (layouts.getLayout(store.getLocal(read.target).layout_idx).tag) {
         .scalar, .box, .box_of_zst, .list, .list_of_zst, .erased_callable => true,
@@ -4599,6 +4606,17 @@ pub fn compute(
     // aliases of their representatives once every component is solved.
     var reread_aliases = std.AutoArrayHashMapUnmanaged(u32, RereadAlias).empty;
     defer reread_aliases.deinit(gpa);
+    // The leaders of liveness groups holding a borrow anchored on several
+    // lenders, which no borrowed reread may leave (see `rereadCandidate`).
+    var multi_anchor_groups: std.bit_set.DynamicBitSetUnmanaged = .{};
+    defer multi_anchor_groups.deinit(gpa);
+    if (solution.extra_anchors.count() != 0) {
+        multi_anchor_groups = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(gpa, store.localCount());
+        var anchored = solution.extra_anchors.keyIterator();
+        while (anchored.next()) |local_index| {
+            multi_anchor_groups.set(@backingInt(solution.leaderOf(@fromBackingInt(local_index.*))));
+        }
+    }
 
     // A projected container's commit marks the reads on its access path, and
     // a deferred read is settled by the candidate its source resolves to: the
@@ -5140,7 +5158,7 @@ pub fn compute(
                 const order: RereadOrder = .{ .store = store, .reads = candidate.reads.items };
                 if (!entry.view and union_root == null) {
                     for (candidate.reads.items, read_masks.items, view_demand.items, 0..) |read, bit, demanded, read_index| {
-                        if (!rereadCandidate(store, layouts, solution, read, bit, demanded, false)) continue;
+                        if (!rereadCandidate(store, layouts, solution, &multi_anchor_groups, read, bit, demanded, false)) continue;
                         try reread_sites.append(gpa, .{ .read_index = @intCast(read_index), .interval = .{ .component = 0, .enter = 0, .leave = 0 } });
                     }
                     std.sort.pdq(RereadSite, reread_sites.items, order, RereadOrder.lessThan);
@@ -5155,7 +5173,7 @@ pub fn compute(
                         var has_representative = false;
                         for (reread_sites.items[group_start..group_end]) |site| {
                             const index = site.read_index;
-                            has_representative = has_representative or rereadCandidate(store, layouts, solution, candidate.reads.items[index], read_masks.items[index], view_demand.items[index], true);
+                            has_representative = has_representative or rereadCandidate(store, layouts, solution, &multi_anchor_groups, candidate.reads.items[index], read_masks.items[index], view_demand.items[index], true);
                         }
                         if (group_end - group_start >= 2 and has_representative) {
                             for (reread_sites.items[group_start..group_end]) |site| {
@@ -5229,7 +5247,7 @@ pub fn compute(
                             for (reread_stack.items) |outer| {
                                 if (declined_reps.contains(outer.read_index)) continue;
                                 const other = candidate.reads.items[outer.read_index];
-                                if (!rereadCandidate(store, layouts, solution, other, read_masks.items[outer.read_index], view_demand.items[outer.read_index], true)) continue;
+                                if (!rereadCandidate(store, layouts, solution, &multi_anchor_groups, other, read_masks.items[outer.read_index], view_demand.items[outer.read_index], true)) continue;
                                 if (try dominance.rebindOnPath(gpa, &rebind_memo, other.stmt, read.stmt, root_writes, &dense_writes)) continue;
                                 reread_rep.items[site.read_index] = .some(outer.read_index);
                                 break;

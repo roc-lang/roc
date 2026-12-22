@@ -31616,7 +31616,10 @@ pure alias exactly as it adopts a projection alias; a reread whose target
 holds its own unit may write a target defined elsewhere too, such as the
 cell of the join that `if` and `match` values meet in. A borrowed read that a
 merged borrow reads through is no reread, because the merged borrow's anchors
-stay the solved ones. So in
+stay the solved ones. Nor is a borrowed read whose liveness group holds a
+borrow anchored on several lenders: adopting the reread moves it into its
+representative's group and re-resolves the group it leaves through single
+lender chains, which such a borrow does not have. So in
 
 ```roc
 p = model.points
