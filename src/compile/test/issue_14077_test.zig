@@ -1,8 +1,10 @@
-//! A record with exactly one refcounted field is updated by passing that field
-//! to a list builtin that returns a `Try`, and the `??` fallback reads the same
-//! field again. Under `--opt=dev --specialize=yes` settings this must lower to
-//! LIR that passes ARC certification, and the program must produce the right
-//! lists on both the `Ok` path and the fallback path without leaking.
+//! A record's list field is updated by passing it to a list builtin that
+//! returns a `Try`, and the `??` fallback reads the same field again. The
+//! record has one refcounted field or several, and the list reaches the
+//! builtin directly, around another read of it, or from one of two sources.
+//! Under `--opt=dev --specialize=yes` settings this must lower to LIR that
+//! passes ARC certification, and the program must produce the right lists on
+//! both the `Ok` path and the fallback path without leaking.
 const std = @import("std");
 const eval = @import("eval");
 const lir = @import("lir");
