@@ -96,7 +96,7 @@ pub const SelectedHoistedRoot = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(SelectedHoistedRoot) == 32);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(SelectedHoistedRoot) == 36);
 }
 
 /// A local function binding the checker promoted to a procedure of its own.
