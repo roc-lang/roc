@@ -11288,33 +11288,143 @@ fn retireCodeReachingRejectedCycles(self: *Self, rejected: []const Var) Allocato
         if (!recorded.found_existing) recorded.value_ptr.* = value;
         // A rejected statement binds nothing, so the erroneous-use sweep
         // retires every use of its binders.
-        const view = self.cir.store.statementView(statement);
-        switch (self.cir.store.statementKind(statement)) {
-            .s_decl => try self.poisonPatternBindings(view.s_decl.get(.pattern)),
-            .s_var => try self.poisonPatternBindings(view.s_var.get(.pattern_idx)),
-            .s_for => try self.poisonPatternBindings(view.s_for.get(.patt)),
-            .s_var_uninitialized,
-            .s_reassign,
-            .s_dbg,
-            .s_expr,
-            .s_expect,
-            .s_while,
-            .s_infinite_loop,
-            .s_breakable_loop,
-            .s_return,
-            .s_crash,
-            .s_break,
-            .s_import,
-            .s_alias_decl,
-            .s_nominal_decl,
-            .s_where_alias_decl,
-            .s_type_anno,
-            .s_type_var_alias,
-            .s_runtime_error,
-            => {},
-        }
+        try self.poisonRejectedStatementBinders(statement);
     }
 }
+
+/// Retire every expression and statement whose checked types still reach an
+/// error once each rejection has retired what it owns. Post-check lowering
+/// instantiates the type of every expression and pattern it lowers, so code
+/// whose types reach an error has no lowering whichever relation made the
+/// error (design.md "Every Rejection Is Explicit Recovery"). A store that has
+/// never held an error does nothing here.
+///
+/// - An expression whose own type, or whose call or dispatch type, reaches an
+///   error is an erroneous value. It evaluates its operands before the first
+///   erroneous one, then crashes.
+/// - A `match` or `for` whose branch or loop pattern reaches one reads a value
+///   of that type, so it is retired the same way.
+/// - A statement binding a pattern whose type reaches one binds nothing.
+fn retireCodeReachingErrors(self: *Self) Allocator.Error!void {
+    if (!self.types.mayContainErrorState()) return;
+    const tags = self.cir.store.nodes.field(.tag);
+    var reach = RejectedCycleReach.init(self);
+    defer reach.deinit();
+    {
+        self.closed_walk_seen.beginTraversal();
+        defer self.closed_walk_seen.endTraversal();
+        for (tags[CIR.Node.first_idx..], CIR.Node.first_idx..) |tag, node_slot| {
+            if (tag == .expr_runtime_error) continue;
+            _ = try self.visitRejectedCycleNodeRoots(tag, node_slot, &reach);
+        }
+    }
+    if (reach.errors.items.len == 0) return;
+    try reach.markReaching(reach.errors.items);
+    reach.mode = .query;
+
+    var reaching = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, @intCast(self.cir.store.nodes.len()));
+    defer reaching.deinit(self.gpa);
+    for (tags[CIR.Node.first_idx..], CIR.Node.first_idx..) |tag, node_slot| {
+        if (tag == .expr_runtime_error) continue;
+        reach.reached = false;
+        _ = try self.visitRejectedCycleNodeRoots(tag, node_slot, &reach);
+        if (reach.reached) reaching.set(node_slot);
+    }
+
+    var retired: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
+    defer retired.deinit(self.gpa);
+    var patterns: ErroneousPatternChild = .{ .reaching = &reaching };
+    for (tags[CIR.Node.first_idx..], CIR.Node.first_idx..) |tag, node_slot| {
+        if (!isExprNodeTag(tag)) continue;
+        const expr_idx: CIR.Expr.Idx = @fromBackingInt(@as(u32, @intCast(node_slot)));
+        const kind = self.cir.store.exprKind(expr_idx);
+        if (kind == .e_runtime_error) continue;
+        if (self.cir.store.exprAs(expr_idx, .e_block)) |block| {
+            for (self.cir.store.sliceStatements(block.stmts)) |statement| {
+                if (self.cir.expectSlotDeclUnit(statement) != null) continue;
+                patterns.found = false;
+                try self.visitStatementChildren(statement, &patterns);
+                if (patterns.found) try self.retireStatementReachingError(statement, &reaching);
+            }
+        }
+        var erroneous = reaching.isSet(node_slot);
+        if (!erroneous and (kind == .e_match or kind == .e_for)) {
+            patterns.found = false;
+            try self.visitExprChildren(expr_idx, &patterns);
+            erroneous = patterns.found;
+        }
+        if (!erroneous) continue;
+        self.call_operand_type_error_exprs.items[nodeSlot(expr_idx)] = true;
+        if (self.cir.blockIsExpectValueCapture(expr_idx)) continue;
+        if (self.erroneous_value_exprs.contains(expr_idx)) continue;
+        try self.markErroneousValueExpr(expr_idx);
+        try retired.append(self.gpa, expr_idx);
+    }
+    // Every reaching operand is marked above.
+    for (retired.items) |expr_idx| try self.recordRejectedCycleOperandSequence(expr_idx, &reaching);
+}
+
+/// Mark every name a rejected statement binds as binding nothing.
+fn poisonRejectedStatementBinders(self: *Self, statement: CIR.Statement.Idx) Allocator.Error!void {
+    const view = self.cir.store.statementView(statement);
+    switch (self.cir.store.statementKind(statement)) {
+        .s_decl => try self.poisonPatternBindings(view.s_decl.get(.pattern)),
+        .s_var => try self.poisonPatternBindings(view.s_var.get(.pattern_idx)),
+        .s_for => try self.poisonPatternBindings(view.s_for.get(.patt)),
+        .s_var_uninitialized,
+        .s_reassign,
+        .s_dbg,
+        .s_expr,
+        .s_expect,
+        .s_while,
+        .s_infinite_loop,
+        .s_breakable_loop,
+        .s_return,
+        .s_crash,
+        .s_break,
+        .s_import,
+        .s_alias_decl,
+        .s_nominal_decl,
+        .s_where_alias_decl,
+        .s_type_anno,
+        .s_type_var_alias,
+        .s_runtime_error,
+        => {},
+    }
+}
+
+/// Reject a statement binding a pattern whose type reaches an error
+/// (`retireCodeReachingErrors`). Its binders bind nothing.
+fn retireStatementReachingError(
+    self: *Self,
+    statement: CIR.Statement.Idx,
+    reaching: *const std.DynamicBitSetUnmanaged,
+) Allocator.Error!void {
+    if (self.erroneous_statements.contains(statement)) return;
+    const value: collections.OptionalId(CIR.Expr.Idx) = if (self.statementValueExpr(statement)) |expr_idx|
+        (if (reaching.isSet(nodeSlot(expr_idx)) or self.cir.store.exprKind(expr_idx) == .e_runtime_error) .some(expr_idx) else .none)
+    else
+        .none;
+    try self.erroneous_statements.put(self.gpa, statement, value);
+    try self.poisonRejectedStatementBinders(statement);
+}
+
+/// Whether a pattern that is a direct child of a node reaches an error
+/// (`retireCodeReachingErrors`).
+const ErroneousPatternChild = struct {
+    reaching: *const std.DynamicBitSetUnmanaged,
+    found: bool = false,
+
+    fn expr(_: *ErroneousPatternChild, _: CIR.Expr.Idx) Allocator.Error!void {}
+
+    fn boundPattern(self: *ErroneousPatternChild, pattern: CIR.Pattern.Idx) Allocator.Error!void {
+        if (self.reaching.isSet(nodeSlot(pattern))) self.found = true;
+    }
+
+    fn reassignTarget(self: *ErroneousPatternChild, pattern: CIR.Pattern.Idx) Allocator.Error!void {
+        if (self.reaching.isSet(nodeSlot(pattern))) self.found = true;
+    }
+};
 
 /// `recordRetiredOperandSequence` for an expression
 /// `retireCodeReachingRejectedCycles` retires. A name whose type reaches a
@@ -11487,6 +11597,9 @@ const RejectedCycleReach = struct {
     edges: std.ArrayListUnmanaged(struct { parent: Var, next: u32 }) = .empty,
     /// The resolved variables that reach a rejected variable.
     reaches: collections.DenseMap(Var, void),
+    /// The collected variables whose own content is an error: `.err`, or an
+    /// application of an invalid nominal declaration.
+    errors: std.ArrayListUnmanaged(Var) = .empty,
 
     const no_edge = std.math.maxInt(u32);
 
@@ -11501,6 +11614,7 @@ const RejectedCycleReach = struct {
     fn deinit(self: *RejectedCycleReach) void {
         self.last_edge.deinit();
         self.edges.deinit(self.checker.gpa);
+        self.errors.deinit(self.checker.gpa);
         self.reaches.deinit();
     }
 
@@ -11529,14 +11643,18 @@ const RejectedCycleReach = struct {
             const parent = stack.pop().?;
             if (try visitOnce(&checker.closed_walk_seen, parent)) continue;
             switch (types.resolveVar(parent).desc.content) {
-                .err, .flex, .rigid, .field_presence => {},
+                .err => try self.errors.append(checker.gpa, parent),
+                .flex, .rigid, .field_presence => {},
                 .alias => |alias| {
                     try self.child(parent, types.getAliasBackingVar(alias));
                     for (types.sliceAliasArgs(alias)) |arg| try self.child(parent, arg);
                 },
                 .structure => |flat_type| switch (flat_type) {
                     .tuple => |tuple| for (types.sliceVars(tuple.elems)) |elem| try self.child(parent, elem),
-                    .nominal_type => |nominal| for (types.sliceNominalArgs(nominal)) |arg| try self.child(parent, arg),
+                    .nominal_type => |nominal| {
+                        if (types.nominalDeclIsInvalid(nominal)) try self.errors.append(checker.gpa, parent);
+                        for (types.sliceNominalArgs(nominal)) |arg| try self.child(parent, arg);
+                    },
                     .fn_pure, .fn_effectful, .fn_unbound => |func| {
                         for (types.sliceVars(func.args)) |arg| try self.child(parent, arg);
                         try self.child(parent, func.ret);
@@ -46838,6 +46956,7 @@ fn retireErroneousExpectCaptures(self: *Self) Allocator.Error!void {
 
 fn poisonErroneousValueExprs(self: *Self) Allocator.Error!void {
     try self.retireErroneousExpectCaptures();
+    try self.retireCodeReachingErrors();
     try self.retireForLoopsOverLateRejectedIterables();
     try self.retireConsumersOfLateErroneousOperands();
     try self.endEvaluatedOperandsAtLateErroneousOperands();
