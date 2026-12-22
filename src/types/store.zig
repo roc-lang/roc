@@ -2779,7 +2779,9 @@ pub const Store = struct {
 
     // setting variables //
 
-    /// Freeze the class `var_` belongs to; `var_` becomes its anchor.
+    /// Freeze the class `var_` belongs to, which holds a ground type; `var_`
+    /// becomes its anchor. No quantified variable is reachable from a ground
+    /// type, so the class settles at `outermost` like every monotype.
     pub fn freezeClass(self: *Self, var_: Var) Allocator.Error!void {
         self.debugAssertUnsealed();
         const storage = self.resolveStorageRoot(var_);
@@ -2787,8 +2789,18 @@ pub const Store = struct {
         std.debug.assert(storage.meta.checked_var == var_);
         var word = self.descs.getWord(storage.desc_idx);
         word.setFlag(.frozen, true);
+        word.rank = .outermost;
         try self.frozen_anchors.put(storage.desc_idx, var_);
         try self.setDescWordUnguarded(.plain, storage.desc_idx, word);
+    }
+
+    /// The variable that stands for the frozen class at `desc_idx` wherever a
+    /// type refers to it: no write ever changes an anchor, while any other
+    /// member may be detached from the class.
+    pub fn frozenAnchor(self: *const Self, desc_idx: DescStore.Idx) Var {
+        std.debug.assert(self.descs.getWord(desc_idx).flags().frozen);
+        return self.frozen_anchors.get(desc_idx) orelse
+            base.invariant("a frozen type class has no anchor", .{});
     }
 
     /// End every class's freeze; afterwards the store holds no frozen class.
@@ -2817,9 +2829,8 @@ pub const Store = struct {
     fn isolateFromFrozenClassSlow(self: *Self, comptime family: WriteFamily, target_var: Var) Allocator.Error!bool {
         var class = self.resolveStorageRoot(target_var);
         if (!class.desc.flags.frozen) return true;
-        if (family == .unifier and self.probe_open) unreachable; // no relation a probe runs reaches a frozen class
-        const anchor = self.frozen_anchors.get(class.desc_idx) orelse
-            base.invariant("a frozen type class has no anchor", .{});
+        if (family == .unifier and self.probe_open) unreachable; // the unifier writes content only to variables, and a frozen class is ground
+        const anchor = self.frozenAnchor(class.desc_idx);
         if (target_var == anchor) return false;
         if (class.meta.checked_var == target_var) {
             try self.setRootMeta(family, class.desc_idx, .{ .checked_var = anchor });

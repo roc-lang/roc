@@ -201,10 +201,10 @@ var_map: collections.EpochMap(Var, Var),
 ground_expected_backups: std.AutoHashMapUnmanaged(u64, Var) = .empty,
 /// Ground instances of type declarations referenced from annotations. See
 /// `instantiateVarPolarized`.
-ground_polarized_instances: std.AutoHashMapUnmanaged(SharedInstanceKey, Var) = .empty,
+ground_polarized_instances: std.AutoHashMapUnmanaged(PolarizedInstanceKey, Var) = .empty,
 /// Ground subtrees of the latest instance of a type declaration at each
 /// position whose instance is not ground. See `instantiateVarPolarized`.
-polarized_instance_subtrees: std.AutoHashMapUnmanaged(SharedInstanceKey, std.ArrayListUnmanaged(Instantiator.SharedSubtree)) = .empty,
+polarized_instance_subtrees: std.AutoHashMapUnmanaged(PolarizedInstanceKey, std.ArrayListUnmanaged(Instantiator.SharedSubtree)) = .empty,
 /// The marker pre-walk outcome of a type declaration at each position it was
 /// instantiated at with a behavior that decides markers per occurrence. See
 /// `polarizedMarkerChoices`.
@@ -216,9 +216,6 @@ polarized_marker_choice_items: std.ArrayListUnmanaged(Instantiator.MarkerChoice)
 /// for the next one. A walk that starts while another is in progress finds it
 /// empty and allocates its own.
 ground_marks_scratch: GroundMarks = .{},
-/// Storage of the most recently finished filtering of shared subtrees, kept
-/// like `ground_marks_scratch`.
-shared_subtrees_scratch: std.ArrayListUnmanaged(Instantiator.SharedSubtree) = .empty,
 /// Variable-free types reached by generated-codec derivation snapshots or by
 /// derivation row closing, each with the copy a snapshot made of it, if one
 /// has. Every copy of a variable-free type is the same, so later snapshots
@@ -756,10 +753,6 @@ retained_annotation_count: u32 = 0,
 /// effect depends on where or when the body generates the annotation
 /// clears it.
 annotation_generation_is_retainable: bool = false,
-/// The instances and ground subtrees that the retainable generation in
-/// progress recorded for later references to read
-/// (`instantiateVarPolarized`).
-retainable_generation_shared_roots: std.ArrayListUnmanaged(Var) = .empty,
 /// Backing storage for `PendingPredeclaredSchemeUse.fresh` and
 /// `WaitingPredeclaredDispatchUse.fresh`: one use's copies of its predeclared
 /// scheme's identity slots, in `appendPredeclaredUseFreshVars` layout. Reclaimed
@@ -1985,7 +1978,6 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .polarized_marker_choices = .keyed,
     .polarized_marker_choice_items = .keyed,
     .ground_marks_scratch = .scratch,
-    .shared_subtrees_scratch = .scratch,
     .snapshot_ground_copies = .keyed,
     .snapshot_ground_epoch = .keyed,
     .type_visit_stack = .scratch,
@@ -2129,7 +2121,6 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .retained_identities = .keyed,
     .retained_annotation_count = .keyed,
     .annotation_generation_is_retainable = .lexical,
-    .retainable_generation_shared_roots = .scratch,
     .predeclared_use_fresh_vars = .keyed,
     .waiting_predeclared_dispatch_uses = .boundary,
     .pending_predeclared_use_relations = .boundary,
@@ -13406,56 +13397,31 @@ fn instantiateVarPolarized(
     // is shared by every later reference at the same position. Instantiating
     // it again would copy the same variable-free structure, and a large record
     // alias referenced from many annotations is copied once per reference.
-    // Annotated structure is committed, so no relation can change it
-    // (design.md "Uncommitted Record Tails"). A shared instance is unified
-    // with every annotation that refers to it, so a mismatch against one of
-    // them can merge it into `.err`; it is then no longer ground and the next
-    // reference instantiates a fresh copy.
-    //
-    // The annotation node that refers to an instance joins its class, so an
-    // instance is shared only among references whose nodes belong to the same
-    // kind of graph (`SharedInstanceOwner`).
+    // The instance is frozen, so a mismatch against one annotation that refers
+    // to it leaves it as it is for the others.
     const instance_key: PolarizedInstanceKey = .{
         .declaration = var_to_instantiate,
         .polarity_behavior = polarity_behavior,
         .polarity = polarity,
         .reach = reach,
     };
-    const shared_key: SharedInstanceKey = .{
-        .position = instance_key,
-        .owner = if (env.rank() == .generalized) .template else .use,
-    };
     if (evidence == .none) {
-        if (self.ground_polarized_instances.get(shared_key)) |cached| {
-            if (try self.varIsGround(cached)) return cached;
-        }
+        if (self.ground_polarized_instances.get(instance_key)) |cached| return cached;
     }
     // An instance that is not ground still has ground subtrees, identical in
     // every instance at this position: the declaration's own ground subtrees,
-    // copied. The latest instance's ground subtrees that are still ground are
-    // read by the next instance instead of being copied again. An instance
-    // that reads all of them, and takes no copy from its context, has exactly
-    // those maximal ground subtrees, so the recorded ones stand for it too.
-    var shared_subtrees = self.shared_subtrees_scratch;
-    self.shared_subtrees_scratch = .empty;
-    defer {
-        shared_subtrees.clearRetainingCapacity();
-        if (self.shared_subtrees_scratch.capacity == 0) {
-            self.shared_subtrees_scratch = shared_subtrees;
-        } else {
-            shared_subtrees.deinit(self.gpa);
-        }
-    }
-    var reads_every_recorded_subtree = false;
-    if (evidence == .none) {
-        if (self.polarized_instance_subtrees.get(shared_key)) |entries| {
-            try self.groundSubtreeEntries(entries.items, &shared_subtrees);
-            reads_every_recorded_subtree = shared_subtrees.items.len == entries.items.len and
-                self.codec_instance_copies.len == 0 and
-                self.method_receiver_context.len == 0 and
-                self.typeDeclTemplateContext(var_to_instantiate).len == 0;
-        }
-    }
+    // copied and frozen. The next instance reads the latest instance's instead
+    // of copying them again. An instance that reads all of them, and takes no
+    // copy from its context, has exactly those maximal ground subtrees, so the
+    // recorded ones stand for it too.
+    const recorded_subtrees: ?[]const Instantiator.SharedSubtree = if (evidence == .none)
+        if (self.polarized_instance_subtrees.get(instance_key)) |entries| entries.items else null
+    else
+        null;
+    const reads_every_recorded_subtree = recorded_subtrees != null and
+        self.codec_instance_copies.len == 0 and
+        self.method_receiver_context.len == 0 and
+        self.typeDeclTemplateContext(var_to_instantiate).len == 0;
     var opened_marker_exts: std.ArrayListUnmanaged(Instantiator.OpenedMarkerExt) = .empty;
     defer opened_marker_exts.deinit(self.gpa);
     var instantiate_ctx = self.baseInstantiator(env.rank(), .fresh_flex);
@@ -13466,32 +13432,26 @@ fn instantiateVarPolarized(
     instantiate_ctx.preserved_marker_exts = self.alias_hidden_exts;
     instantiate_ctx.nominal_argument_position = .{ .context = self, .resolve = nominalArgumentPosition };
     instantiate_ctx.alias_argument_unused = .{ .context = self, .resolve = aliasArgumentUnused };
-    instantiate_ctx.shared_subtrees = shared_subtrees.items;
+    instantiate_ctx.shared_subtrees = recorded_subtrees orelse &.{};
     var marker_choices_memo: Instantiator.MarkerChoicesMemo = .{ .sink = &self.polarized_marker_choice_items };
     self.polarizedMarkerChoices(&instantiate_ctx, instance_key, &marker_choices_memo);
     const instantiated = try self.instantiateVarHelp(var_to_instantiate, &instantiate_ctx, env, region_behavior, false, evidence);
     try self.recordPolarizedMarkerChoices(instance_key, &marker_choices_memo);
     try self.recordOpenedMarkerExts(opened_marker_exts.items, region_behavior);
     if (evidence == .none) {
-        if (opened_marker_exts.items.len == 0 and try self.varIsGround(instantiated)) {
-            try self.ground_polarized_instances.put(self.gpa, shared_key, instantiated);
-            if (self.annotation_generation_is_retainable) {
-                try self.retainable_generation_shared_roots.append(self.gpa, instantiated);
-            }
+        var marks = try self.computeGroundMarksKnowing(&.{instantiated}, null, .any);
+        defer self.releaseGroundMarks(&marks);
+        if (opened_marker_exts.items.len == 0 and marks.isGround(self.types.resolveVar(instantiated).var_)) {
+            try self.freezeGroundClasses(&marks);
+            try self.ground_polarized_instances.put(self.gpa, instance_key, self.sharedOccurrence(instantiated));
+        } else if (reads_every_recorded_subtree) {
+            try self.debugAssertMaximalGroundSubtreeCopies(&marks, recorded_subtrees.?);
         } else {
-            const slot = try self.polarized_instance_subtrees.getOrPut(self.gpa, shared_key);
+            const slot = try self.polarized_instance_subtrees.getOrPut(self.gpa, instance_key);
             if (!slot.found_existing) slot.value_ptr.* = .empty;
-            if (reads_every_recorded_subtree) {
-                try self.debugAssertMaximalGroundSubtreeCopies(instantiated, slot.value_ptr.items);
-            } else {
-                slot.value_ptr.clearRetainingCapacity();
-                try self.maximalGroundSubtreeCopies(instantiated, slot.value_ptr);
-                if (self.annotation_generation_is_retainable) {
-                    for (slot.value_ptr.items) |entry| {
-                        try self.retainable_generation_shared_roots.append(self.gpa, entry.copy);
-                    }
-                }
-            }
+            slot.value_ptr.clearRetainingCapacity();
+            try self.maximalGroundSubtreeCopies(&marks, slot.value_ptr);
+            try self.freezeGroundClasses(&marks);
         }
     }
     return instantiated;
@@ -13609,6 +13569,8 @@ fn walkGroundMarks(
         const index = entry.value_ptr.*;
         if (item.parent) |parent| try marks.edges.append(self.gpa, .{ .child = index, .parent = parent });
         if (entry.found_existing) continue;
+        // A frozen class is ground, and so is everything below it.
+        if (resolved.desc.flags.frozen) continue;
         if (known_ground) |known| if (known.get(resolved.var_)) |copy| switch (stop) {
             .any => continue,
             .copied => if (copy != .none) continue,
@@ -13680,11 +13642,9 @@ fn walkGroundMarks(
 
 /// The copies `instantiateVarPolarized`'s last instantiation made of the
 /// declaration's subtrees that are ground and maximal: their instance var is
-/// ground and reached from a var that is not.
+/// ground and reached from a var that is not. `marks` are the instance's.
 /// Sharing those roots shares everything below them.
-fn maximalGroundSubtreeCopies(self: *Self, instance_root: Var, entries: *std.ArrayListUnmanaged(Instantiator.SharedSubtree)) Allocator.Error!void {
-    var marks = try self.computeGroundMarksKnowing(&.{instance_root}, null, .any);
-    defer self.releaseGroundMarks(&marks);
+fn maximalGroundSubtreeCopies(self: *Self, marks: *const GroundMarks, entries: *std.ArrayListUnmanaged(Instantiator.SharedSubtree)) Allocator.Error!void {
     errdefer entries.clearRetainingCapacity();
     var copies = self.var_map.iterator();
     while (copies.next()) |copy| {
@@ -13702,13 +13662,13 @@ fn maximalGroundSubtreeCopies(self: *Self, instance_root: Var, entries: *std.Arr
 }
 
 /// Debug builds verify that `recorded` is what `maximalGroundSubtreeCopies`
-/// finds for `instance_root`, the instance `instantiateVarPolarized` just made
-/// by reading every one of them.
-fn debugAssertMaximalGroundSubtreeCopies(self: *Self, instance_root: Var, recorded: []const Instantiator.SharedSubtree) Allocator.Error!void {
+/// finds for the instance `instantiateVarPolarized` just made by reading every
+/// one of them, whose ground marks are `marks`.
+fn debugAssertMaximalGroundSubtreeCopies(self: *Self, marks: *const GroundMarks, recorded: []const Instantiator.SharedSubtree) Allocator.Error!void {
     if (builtin.mode != .debug) return;
     var found: std.ArrayListUnmanaged(Instantiator.SharedSubtree) = .empty;
     defer found.deinit(self.gpa);
-    try self.maximalGroundSubtreeCopies(instance_root, &found);
+    try self.maximalGroundSubtreeCopies(marks, &found);
     var matches = found.items.len == recorded.len;
     for (found.items) |entry| {
         if (!matches) break;
@@ -13722,16 +13682,21 @@ fn debugAssertMaximalGroundSubtreeCopies(self: *Self, instance_root: Var, record
     }
 }
 
-/// Append to `kept` the entries whose copies are still ground types.
-fn groundSubtreeEntries(self: *Self, entries: []const Instantiator.SharedSubtree, kept: *std.ArrayListUnmanaged(Instantiator.SharedSubtree)) Allocator.Error!void {
-    var marks = self.takeGroundMarks();
-    defer self.releaseGroundMarks(&marks);
-    try marks.pending.ensureUnusedCapacity(self.gpa, entries.len);
-    for (entries) |entry| marks.pending.appendAssumeCapacity(.{ .var_ = entry.copy, .parent = null });
-    try self.walkGroundMarks(&marks, null, .any);
-    for (entries) |entry| {
-        if (marks.isGround(self.types.resolveVar(entry.copy).var_)) try kept.append(self.gpa, entry);
+/// Freeze every ground class `marks` found, so each later copy of a type that
+/// reaches one shares it (design.md "Shared Ground Types").
+fn freezeGroundClasses(self: *Self, marks: *const GroundMarks) Allocator.Error!void {
+    for (marks.order.items, marks.ground.items) |var_, ground| {
+        if (!ground or self.types.resolveVar(var_).desc.flags.frozen) continue;
+        try self.types.freezeClass(var_);
     }
+}
+
+/// The variable through which a type may refer to `var_`'s class for as long
+/// as the module is checked: the anchor of a frozen class, and `var_` itself
+/// otherwise.
+fn sharedOccurrence(self: *const Self, var_: Var) Var {
+    const resolved = self.types.resolveVar(var_);
+    return if (resolved.desc.flags.frozen) self.types.frozenAnchor(resolved.desc_idx) else var_;
 }
 
 /// Hand an instantiation of a type declaration the marker pre-walk outcome
@@ -13781,26 +13746,6 @@ const PolarizedInstanceKey = struct {
     polarity_behavior: PolarityVarBehavior,
     polarity: Polarity,
     reach: Instantiator.AdapterReach,
-};
-
-/// Which graph the annotation nodes that read a shared instance belong to.
-/// Each such node joins the instance's class, and a merged class holds the
-/// lower of the two ranks.
-const SharedInstanceOwner = enum {
-    /// A reference generated at generalized rank, inside a type declaration:
-    /// the instance is part of that declaration's template, which every use
-    /// of the declaration copies.
-    template,
-    /// A reference generated at a scope's own rank: the instance is a
-    /// monotype, which settles at `outermost` like every ground type and is
-    /// read where it stands.
-    use,
-};
-
-/// The key of an instance that references share (`instantiateVarPolarized`).
-const SharedInstanceKey = struct {
-    position: PolarizedInstanceKey,
-    owner: SharedInstanceOwner,
 };
 
 /// Record alias markers an annotation-position instantiation resolved open,
@@ -13931,6 +13876,10 @@ const ExpectedTypeBackup = struct {
 /// never unify with a shared copy directly (see `AnnoVars.backup_shared`), so
 /// it stays pristine.
 fn expectedTypeBackup(self: *Self, expected_var: Var, env: *Env) std.mem.Allocator.Error!ExpectedTypeBackup {
+    // A frozen class never changes, so its anchor already is the copy.
+    if (self.types.resolveVar(expected_var).desc.flags.frozen) {
+        return .{ .var_ = self.sharedOccurrence(expected_var), .shared = true };
+    }
     const hash = try self.groundTypeHash(expected_var);
     if (hash) |key| {
         if (self.ground_expected_backups.get(key)) |cached| {
@@ -24492,7 +24441,6 @@ fn predeclareAnnotationSchemeHelp(
         env.var_pool.generalizesInnermostScope() and
         self.cir.store.getAnnotation(annotation_idx).where == null and
         !self.host_boundary_annotations.contains(annotation_idx);
-    self.retainable_generation_shared_roots.clearRetainingCapacity();
     const generation_pool_start = env.var_pool.getVarsForRank(env.rank()).len;
     const generation_deferred_start = env.deferred_static_dispatch_constraints.len();
     // An annotation checks no expression or pattern, so it records no field
@@ -24537,16 +24485,15 @@ fn predeclareAnnotationSchemeHelp(
 
     // The scope's pool holds only the generation's classes until the scheme
     // is copied below.
-    const generation_recorded_shared = self.retainable_generation_shared_roots.items.len != 0;
     const retained: ?VarRange = if (generation_only_built_types and shared_vars.items.len == 0)
         try self.retainGenerationVars(env, generation_pool_start)
     else
         null;
     // A retained generation's own classes take their rank from the body
-    // that takes them over, so this scope has nothing to generalize in
-    // them. What the generation recorded for later references to read is
-    // not retained and settles with this scope.
-    if (retained != null and !generation_recorded_shared) {
+    // that takes them over, and the ground types it shares with later
+    // references are already at `outermost`, so this scope has nothing to
+    // generalize in either.
+    if (retained != null) {
         env.var_pool.shrinkRank(env.rank(), generation_pool_start);
     }
 
@@ -24671,13 +24618,10 @@ fn debugAssertNothingToDeduplicate(self: *Self, scheme_var: Var) Allocator.Error
 /// the annotation again would make the former afresh and read the latter.
 fn retainGenerationVars(self: *Self, env: *Env, pool_start: usize) Allocator.Error!VarRange {
     const scope_rank = env.rank();
-    var shared = try self.computeGroundMarksKnowing(self.retainable_generation_shared_roots.items, null, .any);
-    defer self.releaseGroundMarks(&shared);
-    self.retainable_generation_shared_roots.clearRetainingCapacity();
     const start: u32 = @intCast(self.retained_annotation_vars.items.len);
     for (env.var_pool.getVarsForRank(scope_rank)[pool_start..]) |pool_var| {
         const resolved = self.types.resolveVar(pool_var);
-        if (resolved.desc.rank != scope_rank or shared.index_of.contains(resolved.var_)) continue;
+        if (resolved.desc.rank != scope_rank) continue;
         try self.retained_annotation_vars.append(self.gpa, pool_var);
     }
     self.retained_annotation_count += 1;
@@ -44289,6 +44233,8 @@ fn varIsGround(self: *Self, root_var: Var) std.mem.Allocator.Error!bool {
         const var_ = stack.pop().?;
         const resolved = self.types.resolveVar(var_);
         if (try visited.testAndInsert(resolved.var_)) continue;
+        // A frozen class is ground, and so is everything below it.
+        if (resolved.desc.flags.frozen) continue;
 
         switch (resolved.desc.content) {
             .flex, .rigid, .field_presence, .err => return false,
@@ -55285,6 +55231,11 @@ fn importedSchemeFromSourceOwnedBy(
         // copyVar leaves the source-to-destination map intact. Requirements
         // must use it too, preserving every variable shared with the type.
         try self.copyImportedBindingSchemeCodecRequirements(source_env, type_node_idx, scheme_var);
+    }
+    {
+        var marks = try self.computeGroundMarksKnowing(&.{scheme_var}, null, .any);
+        defer self.releaseGroundMarks(&marks);
+        try self.freezeGroundClasses(&marks);
     }
     const index: u32 = @intCast(self.imported_schemes.items.len);
     self.imported_schemes.appendAssumeCapacity(.{

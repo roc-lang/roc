@@ -1641,6 +1641,16 @@ pub const Instantiator = struct {
             }
         }
 
+        // Every copy of a frozen class would be the same ground type, and no
+        // write reaches it through another occurrence, so the class itself
+        // stands for the copy whatever the copy's rank behavior. A copy that
+        // opens closed rows is not the same type.
+        if (!force_root_copy and resolved.word.flags().frozen and self.opened_closed_exts == null) {
+            self.shared_any = true;
+            try machine.value_stack.append(self.store.gpa, self.store.frozenAnchor(desc_idx));
+            return true;
+        }
+
         // Ordinary instantiation shares every non-generalized var. A binding
         // explicitly classified as a scheme instead copies the non-generalized
         // structural nodes from which a generalized leaf is reachable, so
