@@ -1715,6 +1715,10 @@ deciding_plain_rank: ?Rank = null,
 /// Whether a method call on a plain record or tag union is waiting for its
 /// definition's boundary (`deciding_plain_rank`).
 plain_decisions_waiting: bool = false,
+/// The formal parameters of the calls in progress that are not yet related
+/// to their arguments, each call's in reverse order, so the next one to
+/// relate is on top (`heldRelationAwaitsCallArgument`).
+unrelated_call_formals: std.ArrayListUnmanaged(Var) = .empty,
 /// The walk `waitsForPlainDecision` runs over a compared value's data.
 plain_wait_pending: std.ArrayListUnmanaged(Var) = .empty,
 plain_wait_seen: collections.DenseMapUnmanaged(Var, void) = .empty,
@@ -2390,6 +2394,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .reporting_annotated_row_value = .lexical,
     .deciding_plain_rank = .lexical,
     .plain_decisions_waiting = .settled,
+    .unrelated_call_formals = .frame_stack,
     .plain_wait_pending = .scratch,
     .plain_wait_seen = .scratch,
     .reachable_pending = .scratch,
@@ -35392,12 +35397,12 @@ fn abortExprTask(self: *Self, task: *ExprTask, env: *Env) void {
         .expect => |state| self.abortExpectCheck(state),
         .if_ => |state| self.abortIfCheck(state),
         .method_call => |state| self.abortMethodCallCheck(state),
+        .call => |state| self.abortCallCheck(state),
         .str,
         .list,
         .tuple_access,
         .record_update,
         .nominal,
-        .call,
         .binop,
         .unary_minus,
         .field_access,
@@ -38755,7 +38760,34 @@ const CallCheck = struct {
     /// began. Relating an argument to an instantiated callee's parameter
     /// queues each dispatch requirement whose receiver it determines.
     deferred_at_start: u64 = 0,
+    /// Where the call's formals begin in `unrelated_call_formals`, while its
+    /// arguments are being checked and related.
+    formals_top: ?usize = null,
 };
+
+/// Record `formals`, a call's formal parameters, as not yet related to their
+/// arguments (`heldRelationAwaitsCallArgument`); returns where they begin.
+fn pushUnrelatedCallFormals(self: *Self, formals: []const Var) Allocator.Error!usize {
+    const top = self.unrelated_call_formals.items.len;
+    try self.unrelated_call_formals.ensureUnusedCapacity(self.gpa, formals.len);
+    var index = formals.len;
+    while (index > 0) {
+        index -= 1;
+        self.unrelated_call_formals.appendAssumeCapacity(formals[index]);
+    }
+    return top;
+}
+
+/// The next formal of the call whose formals begin at `top` has been
+/// related to its argument.
+fn relatedCallFormal(self: *Self, top: usize) void {
+    std.debug.assert(self.unrelated_call_formals.items.len > top);
+    _ = self.unrelated_call_formals.pop();
+}
+
+fn abortCallCheck(self: *Self, state: CallCheck) void {
+    if (state.formals_top) |top| self.unrelated_call_formals.shrinkRetainingCapacity(top);
+}
 
 /// The diagnostic context of the relation between a call's argument and its
 /// formal slot.
@@ -38913,6 +38945,7 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
             if (state.shape_result.isEstablished() and call_arg_expr_idxs.len != 0) {
                 try self.seedCallResultFromContext(&frame.nested_expected, state.shape_func.ret, env);
             }
+            state.formals_top = try self.pushUnrelatedCallFormals(self.types.sliceVars(state.shape_func.args));
             state.phase = .args;
         },
         .args => {
@@ -38947,6 +38980,7 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
                     }
                 }
             }
+            self.relatedCallFormal(state.formals_top.?);
             state.arg_index += 1;
         },
         .derived_args => {
@@ -38976,6 +39010,10 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
         return .child;
     }
 
+    if (state.formals_top) |top| {
+        std.debug.assert(self.unrelated_call_formals.items.len == top);
+        state.formals_top = null;
+    }
     const func_var = state.func_var;
     const func_name = state.func_name;
     const arg_relation_failed = state.arg_relation_failed;
@@ -39383,6 +39421,9 @@ const MethodCallCheck = struct {
     result_var: Var = undefined,
     eager_constraint_fn_var: ?Var = null,
     index: u32 = 0,
+    /// Where the resolved method's parameters begin in
+    /// `unrelated_call_formals`, until the arguments are related to them.
+    formals_top: ?usize = null,
 };
 
 fn resumeMethodCallCheck(self: *Self, task: *ExprTask, state: *MethodCallCheck, env: *Env, child_done: bool, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
@@ -39454,6 +39495,7 @@ fn resumeMethodCallCheck(self: *Self, task: *ExprTask, state: *MethodCallCheck, 
                 for (arg_expr_idxs) |arg_expr_idx| {
                     try self.scratch_vars.append(try self.fresh(env, self.cir.store.getExprRegion(arg_expr_idx)));
                 }
+                state.formals_top = try self.pushUnrelatedCallFormals(self.scratch_vars.sliceFromStart(arg_vars_top));
                 // The resolved method's result joins the call's own type only
                 // once every argument is accepted, as a plain call's does: a
                 // rejected call is retired to an erroneous value, which must
@@ -39525,6 +39567,10 @@ fn resumeMethodCallCheck(self: *Self, task: *ExprTask, state: *MethodCallCheck, 
         // A method the drain could not find has already retired this call
         // to a runtime error; that node must stay.
         if (self.cir.store.exprKind(expr_idx) == .e_runtime_error) did_err = true;
+        defer if (state.formals_top) |top| {
+            self.unrelated_call_formals.shrinkRetainingCapacity(top);
+            state.formals_top = null;
+        };
         if (!did_err) {
             for (arg_expr_idxs, 0..) |arg_expr_idx, i| {
                 // As for a direct call's arguments, a rejected argument
@@ -39598,6 +39644,7 @@ fn resumeMethodCallCheck(self: *Self, task: *ExprTask, state: *MethodCallCheck, 
 }
 
 fn abortMethodCallCheck(self: *Self, state: MethodCallCheck) void {
+    if (state.formals_top) |top| self.unrelated_call_formals.shrinkRetainingCapacity(top);
     if (state.arg_vars_top) |top| self.scratch_vars.clearFrom(top);
 }
 
@@ -50022,6 +50069,10 @@ fn typeSchemeHasRequirement(
 const GeneralizedSchemeRequirementKey = struct {
     receiver_root: Var,
     fn_name: Ident.Idx,
+    /// For a requirement a row variable holds, the record or tag union it is
+    /// about: each one ending in the row variable has its own (design.md
+    /// "Methods On Open Rows").
+    open_row_value: ?Var,
     origin_tag: std.meta.Tag(StaticDispatchConstraint.Origin),
     origin_flag: bool,
     callable_shape: [32]u8,
@@ -50029,6 +50080,8 @@ const GeneralizedSchemeRequirementKey = struct {
 
 const GeneralizedAttachedConstraintKey = struct {
     fn_name: Ident.Idx,
+    /// As in `GeneralizedSchemeRequirementKey`.
+    open_row_value: ?Var,
     origin_tag: std.meta.Tag(StaticDispatchConstraint.Origin),
     origin_flag: bool,
     callable_shape: [32]u8,
@@ -50292,6 +50345,7 @@ fn deduplicateGeneralizedDispatchRequirements(
             if (constraint.origin == .from_literal) continue;
             const key = GeneralizedAttachedConstraintKey{
                 .fn_name = constraint.fn_name,
+                .open_row_value = self.openRowValueRoot(constraint),
                 .origin_tag = std.meta.activeTag(constraint.origin),
                 .origin_flag = dispatchConstraintOriginFlag(constraint.origin),
                 .callable_shape = try self.generalizedCallableShape(anchors, callable_shapes, constraint.fn_var, value, env),
@@ -50324,6 +50378,7 @@ fn deduplicateGeneralizedDispatchRequirements(
                 if (retained.origin == .from_literal) continue;
                 if (!retained.fn_name.eql(constraint.fn_name)) continue;
                 if (self.types.resolveVar(retained.fn_var).var_ != fn_root) continue;
+                if (self.openRowValueRoot(retained.*) != self.openRowValueRoot(constraint)) continue;
                 // A dot call and a where-clause requirement are both uses of
                 // the one method; operators and literal conversions keep one
                 // relation per semantic origin.
@@ -50382,6 +50437,7 @@ fn deduplicateGeneralizedDispatchRequirements(
         const key = GeneralizedSchemeRequirementKey{
             .receiver_root = self.types.resolveVar(requirement.receiver_var).var_,
             .fn_name = requirement.constraint.fn_name,
+            .open_row_value = self.openRowValueRoot(requirement.constraint),
             .origin_tag = std.meta.activeTag(requirement.constraint.origin),
             .origin_flag = dispatchConstraintOriginFlag(requirement.constraint.origin),
             .callable_shape = try self.generalizedCallableShape(anchors, callable_shapes, requirement.constraint.fn_var, value, env),
@@ -50573,6 +50629,15 @@ const SameMethodRequirement = struct {
     use_expr: ?CIR.Expr.Idx,
 };
 
+/// What makes two requirements a receiver holds one requirement: the
+/// method, and for a requirement a row variable holds, the record or tag
+/// union it is about. Each record or tag union ending in one row variable
+/// has its own method of each name (design.md "Methods On Open Rows").
+const SameMethodKey = struct {
+    fn_name: Ident.Idx,
+    open_row_value: ?Var,
+};
+
 /// A detached requirement on a receiver at the boundary's rank.
 const SameMethodCopy = struct {
     receiver_var: Var,
@@ -50599,7 +50664,8 @@ const NestedTemplateLink = struct {
 
 /// A type has one method of each name, so a type about to be generalized
 /// holds one requirement of each method: relate every type in this boundary's
-/// pool that holds two. Requirements stay separate while the definition is
+/// pool that holds two. A row variable holds one requirement of each method
+/// per record or tag union ending in it (`SameMethodKey`). Requirements stay separate while the definition is
 /// checked, so each is discharged against the type its receiver resolves to;
 /// only a receiver that is still a type variable here becomes one requirement.
 /// The relation runs before literal defaulting, and a receiver that
@@ -50621,8 +50687,8 @@ fn relateSameMethodRequirementsAtBoundary(self: *Self, roots: []const BoundaryRo
     defer snapshot.deinit(self.gpa);
     var copies: std.ArrayListUnmanaged(SameMethodCopy) = .empty;
     defer copies.deinit(self.gpa);
-    var retained_by_name = std.AutoHashMap(Ident.Idx, SameMethodRequirement).init(self.gpa);
-    defer retained_by_name.deinit();
+    var retained_by_method = std.AutoHashMap(SameMethodKey, SameMethodRequirement).init(self.gpa);
+    defer retained_by_method.deinit();
     var visited = std.AutoHashMap(Var, void).init(self.gpa);
     defer visited.deinit();
 
@@ -50660,13 +50726,13 @@ fn relateSameMethodRequirementsAtBoundary(self: *Self, roots: []const BoundaryRo
                 try snapshot.append(self.gpa, copy.requirement);
             }
             if (snapshot.items.len <= 1) continue;
-            retained_by_name.clearRetainingCapacity();
+            retained_by_method.clearRetainingCapacity();
             for (snapshot.items) |requirement| {
                 const constraint = requirement.constraint;
                 // A number or string literal's conversions are already one
                 // relation: they have one callable type per literal kind.
                 if (isFixedLiteralConversion(constraint.origin)) continue;
-                const entry = try retained_by_name.getOrPut(constraint.fn_name);
+                const entry = try retained_by_method.getOrPut(self.sameMethodKey(constraint));
                 if (!entry.found_existing) {
                     entry.value_ptr.* = requirement;
                     continue;
@@ -50991,6 +51057,19 @@ fn appendSameMethodCopy(
 /// (`retireBoundaryDefinition`), since the type is part of what they share.
 /// Unification does not reject a cycle, so a relation that makes the method's
 /// type infinite, which no type can be, is that conflict too.
+fn sameMethodKey(self: *Self, constraint: StaticDispatchConstraint) SameMethodKey {
+    return .{
+        .fn_name = constraint.fn_name,
+        .open_row_value = self.openRowValueRoot(constraint),
+    };
+}
+
+/// The root of the record or tag union a requirement a row variable holds is
+/// about; null for any other requirement.
+fn openRowValueRoot(self: *Self, constraint: StaticDispatchConstraint) ?Var {
+    return self.types.resolveVar(constraint.openRowValue() orelse return null).var_;
+}
+
 fn relateSameMethodRequirements(
     self: *Self,
     retained_requirement: SameMethodRequirement,
@@ -52638,6 +52717,7 @@ fn anyDeferredDispatchReceiverResolved(self: *Self, env: *Env) Allocator.Error!b
         if (self.types.resolveVar(deferred.var_).desc.content == .flex) continue;
         if (deferred.waiting_on_target_def or deferred.waiting_on_repeated_state) continue;
         if (deferred.waiting_on_plain_decision and try self.waitsForPlainDecision(deferred.constraints, deferred.var_)) continue;
+        if (deferred.waiting_on_call_argument and try self.heldRelationsAwaitCallArgument(deferred.constraints)) continue;
         if (try self.deferredConstraintWaitsOnDerivedCodec(.parse, deferred)) continue;
         if (try self.deferredConstraintWaitsOnDerivedCodec(.encode, deferred)) continue;
         return true;
@@ -60392,6 +60472,7 @@ inline fn processDeferredDispatchEntryRelations(
     deferred_constraint.retained = .none;
     deferred_constraint.waiting_on_repeated_state = false;
     deferred_constraint.waiting_on_plain_decision = false;
+    deferred_constraint.waiting_on_call_argument = false;
     // A receiver's relation can be queued once by the unification that
     // grounded it and again through its instantiation dispatcher; when
     // both attribute a failure to the same use, the entry that reaches
@@ -62640,6 +62721,13 @@ fn redispatchOpenRowValueRelations(self: *Self, env: *Env, entry: DeferredConstr
     var constraints = self.types.static_dispatch_constraints.iterRange(entry.constraints);
     while (constraints.next()) |constraint| {
         const at_value = constraint.onItsValue();
+        if (try self.heldRelationAwaitsCallArgument(constraint)) {
+            var waiting = entry;
+            waiting.constraints = if (entry.constraints.len() == 1) entry.constraints else try self.types.appendStaticDispatchConstraints(&.{constraint});
+            waiting.waiting_on_call_argument = true;
+            try self.scratch_deferred_static_dispatch_constraints.append(waiting);
+            continue;
+        }
         var redirected = entry;
         redirected.var_ = self.openRowValueReceiver(constraint) orelse {
             // An erroneous signature was reported where it failed; a
@@ -62653,8 +62741,50 @@ fn redispatchOpenRowValueRelations(self: *Self, env: *Env, entry: DeferredConstr
         if (self.open_row_failure_exprs.get(at_value.fn_var)) |failure_expr| redirected.failure_expr = failure_expr;
         redirected.constraints = try self.types.appendStaticDispatchConstraints(&.{at_value});
         redirected.region = self.queuedReceiverRegion(redirected.var_);
+        // A value whose row still ends in a flex row variable is still some
+        // type a caller supplies: that row holds the requirement, whatever
+        // its method, as the row it came from did. Only a body's own call of
+        // a derived method decides an open row where it is
+        // (`relationsCallMethodsOn`).
+        if (self.openRowOf(redirected.var_)) |row| {
+            if (self.types.resolveVar(row).desc.content == .flex) {
+                try self.holdOnOpenRow(env, redirected, row);
+                continue;
+            }
+        }
         _ = try env.deferred_static_dispatch_constraints.append(self.gpa, redirected);
     }
+}
+
+/// Whether the requirement `constraint`, which a row variable holds, is about
+/// a record or tag union in a formal parameter that a call in progress has
+/// not yet related to its argument. A call relates its arguments in order, so
+/// the row variable of a callee's instantiated requirement can meet its
+/// type through an earlier argument while the record the requirement is
+/// about is still the callee's own: the requirement waits until that
+/// parameter is related, as every requirement a call's arguments determine
+/// settles once they have all related (design.md "Call Arguments Relate In
+/// Order", "Methods On Open Rows").
+fn heldRelationAwaitsCallArgument(self: *Self, constraint: StaticDispatchConstraint) Allocator.Error!bool {
+    if (self.unrelated_call_formals.items.len == 0) return false;
+    const value = self.openRowValueReceiver(constraint) orelse return false;
+    const value_root = self.types.resolveVar(value).var_;
+    var reached = self.reach_marks.acquire();
+    defer self.reach_marks.release(&reached);
+    for (self.unrelated_call_formals.items) |formal| {
+        try self.collectReachableVars(formal, &reached);
+        if (reached.contains(value_root)) return true;
+    }
+    return false;
+}
+
+/// Whether any requirement of a relation that waited for a call's argument
+/// (`waiting_on_call_argument`) still waits.
+fn heldRelationsAwaitCallArgument(self: *Self, range: StaticDispatchConstraint.SafeList.Range) Allocator.Error!bool {
+    for (self.types.sliceStaticDispatchConstraints(range)) |constraint| {
+        if (try self.heldRelationAwaitsCallArgument(constraint)) return true;
+    }
+    return false;
 }
 
 /// The final extension of a record's or tag union's row, followed through
