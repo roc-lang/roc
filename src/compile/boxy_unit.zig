@@ -55,6 +55,11 @@ pub const Unit = struct {
     /// native images whose caller reads them is filed under its pieces key
     /// (`entryKey`).
     want_pieces: bool = true,
+    /// Whether the caller reads the unit's image, on a target with native
+    /// images: a fast dev link places it, and compile-time evaluation on a
+    /// host that loads images runs it. A unit with a cache builds its image
+    /// for its entry whether or not its caller reads it.
+    want_image: bool,
     /// Whether this is a test unit (`roc test`, design.md "Unit-Image Test
     /// Execution"): `config.boxy_unit.expect_sites` is set, so every inline
     /// expect it lowers counts into a site of its expect-site table, and it
@@ -660,13 +665,12 @@ fn fromEntry(unit: Unit, module_name: []const u8, restored_entry: object_cache.E
 /// `unit`'s object, lowered and compiled whatever the cache or the
 /// compiler's embedded entries hold, and its cache entries encoded exactly as
 /// `restoreOrBuild` files them: how the compiler's build makes an embedded
-/// entry (src/build/builtin_unit.zig). The unit wants no pieces, so that
-/// its image is built without a cache; `bytes` is the entry filed under its
-/// key, and for a target with native unit images `pieces_bytes` is the entry
+/// entry (src/build/builtin_unit.zig). The unit wants its image and no
+/// pieces; `bytes` is the entry filed under its key, and for a target with native unit images `pieces_bytes` is the entry
 /// a link that composes pieces files under its pieces key, from the same
 /// build. The caller owns all three.
 pub fn buildEntry(unit: Unit) BuildError!struct { built: Built, bytes: []u8, pieces_bytes: ?[]u8 } {
-    std.debug.assert(!unit.want_pieces);
+    std.debug.assert(unit.want_image and !unit.want_pieces);
     const module_name = unit.artifact.canonical_names.moduleNameText(unit.artifact.module_identity.module_name);
     const built = try build(unit, module_name);
     errdefer built.deinit(unit.gpa);
@@ -867,9 +871,9 @@ fn build(unit: Unit, module_name: []const u8) BuildError!Built {
     PipelineTiming.finishUnitStep(unit.config.timing, codegen_started, .codegen);
     const image_started = PipelineTiming.startDetail(unit.config.timing);
     // The image goes into the unit's cache entry, which later fast dev links
-    // read, and to this build's own link when it wants images rather than
-    // pieces; a build with neither has no use for it.
-    const image: ?Image = if (producesImage(unit.target) and (unit.cache_manager != null or !unit.want_pieces)) image: {
+    // read, and to a caller that reads it; a build with neither has no use
+    // for it.
+    const image: ?Image = if (producesImage(unit.target) and (unit.cache_manager != null or unit.want_image)) image: {
         var code_locations: []const u8 = &.{};
         const bytes = object_compiler.buildUnitImage(pieces, unit.target, .every_procedure, &code_locations) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,

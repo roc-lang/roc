@@ -11078,6 +11078,7 @@ fn buildBoxyLibraryObjects(
             .phase_started_ns = phase_started_ns,
             .ready_ns = detail_started_ns,
             .want_pieces = !want_images,
+            .want_image = want_images,
         };
     }
 
@@ -11464,6 +11465,7 @@ const BoxyUnitTask = struct {
     /// The unit's key, computed by its task (`keyAndBuild`).
     key: compile.boxy_object_cache.Key = undefined,
     want_pieces: bool,
+    want_image: bool,
     outcome: Outcome = .pending,
 
     const Outcome = union(enum) {
@@ -11531,6 +11533,7 @@ const BoxyUnitTask = struct {
             .cache_manager = self.cache_manager,
             .key = self.key,
             .want_pieces = self.want_pieces,
+            .want_image = self.want_image,
             .test_unit = self.policy.test_units,
             .wasm_stack_checks = self.policy.wasm_stack_checks,
             .key_ns = self.key_ns,

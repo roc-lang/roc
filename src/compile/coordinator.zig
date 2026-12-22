@@ -1455,7 +1455,9 @@ const BoxyObjects = struct {
     function_cache: @import("boxy_function_units.zig").Cache,
     function_plans: std.AutoHashMapUnmanaged([32]u8, *@import("boxy_function_units.zig").Plan) = .empty,
     lowering: BoxyObjectLowering,
-    manager: *CacheManager,
+    /// The cache the units are restored from and filed in; null under
+    /// `--no-cache`, where they serve only this compilation.
+    manager: ?*CacheManager,
     digests: boxy_interface.Digests,
     interfaces: *eval.CompileTimeFinalization.ExportInterfaces,
     owned_interfaces: ?eval.CompileTimeFinalization.ExportInterfaces,
@@ -1526,7 +1528,7 @@ const BoxyObjects = struct {
         restored: bool = false,
     };
 
-    fn init(coordinator: *Coordinator, lowering: BoxyObjectLowering, manager: *CacheManager) Error!BoxyObjects {
+    fn init(coordinator: *Coordinator, lowering: BoxyObjectLowering, manager: ?*CacheManager) Error!BoxyObjects {
         // The module objects are built during compile-time evaluation, so
         // their lowering, code generation, and cache writes count toward it.
         var unit_lowering = lowering;
@@ -1848,6 +1850,7 @@ const BoxyObjects = struct {
             .cache_manager = self.manager,
             .key = undefined,
             .want_pieces = want_pieces,
+            .want_image = eval.CompileTimeFinalization.boxy_object_code == .image,
             .embedded = self.lowering.embedded,
         } };
     }
@@ -7076,14 +7079,16 @@ pub const Coordinator = struct {
     }
 
     /// The compilation's Boxy unit scheduler: with `--specialize=no`, a
-    /// cache to file the objects in, and a host that runs native code.
+    /// host that runs native code, and a reader for the objects beyond the
+    /// evaluation they are built for: a cache to file them in, or this
+    /// compilation's own link.
     fn boxyObjects(self: *Coordinator) CoordinatorError!?*BoxyObjects {
         if (self.boxy_objects) |*objects| return objects;
         if (comptime eval.CompileTimeFinalization.compilerHostMustUseInterpreterForCtfe()) return null;
         if (self.specialization_strategy != .boxy) return null;
         const lowering = self.boxy_object_lowering orelse return null;
-        const manager = self.cache_manager orelse return null;
-        if (!manager.config.enabled) return null;
+        const manager = if (self.cacheEnabled()) self.cache_manager else null;
+        if (manager == null and !lowering.links) return null;
         self.boxy_objects = try BoxyObjects.init(self, lowering, manager);
         self.boxy_objects.?.bindOwnedInterfaces();
         const box: *SessionBox = @ptrCast(@alignCast(self.boxy_objects.?.session.handle));
@@ -14764,6 +14769,73 @@ fn runCheckOnly(
         if (testStoredI64(app, root.payload.const_node)) |answer| result.answer = answer;
     }
     return result;
+}
+
+/// Compile the `writeCheckOnlyFixture` app at `path` without a cache, for a
+/// link that reads the compilation's units when `links`, and return the
+/// app's value and whether `Helper`'s object was kept for the link.
+fn runWithoutCache(allocator: Allocator, mode: Mode, max_threads: usize, path: []const u8, links: bool) CheckOnlyError!struct { answer: ?i64, scheduled: bool, helper_kept: bool } {
+    const core = CoreCtx.os(allocator, allocator, std.testing.io);
+    var coord = try Coordinator.init(allocator, mode, max_threads, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), compiler_identity.compiler_compatibility_id, null, core, .boxy);
+    defer coord.deinit();
+    coord.enable_hosted_transform = true;
+    coord.boxy_object_lowering = .{
+        .target = roc_target.RocTarget.detectNative(),
+        .config = .{
+            .specialization_strategy = .boxy,
+            .erased_capture_prefix = @import("builtins").erased_callable.hot_reload_capture_prefix_size,
+            .owned_proc_signatures = true,
+        },
+        .opt = "dev",
+        .inline_expects = false,
+        .links = links,
+    };
+    var arena = base.SingleThreadArena.init(allocator);
+    defer arena.deinit();
+    try coord.start();
+    try coord.discoverAppFromPath(arena.allocator(), .{ .entry_path = path });
+    try coord.coordinatorLoop();
+    try coord.finishCheckedProgram(.executable_artifacts);
+    try std.testing.expect(!coord.hasUserErrors());
+    var answer: ?i64 = null;
+    var helper_kept = false;
+    var modules = coord.checked_artifact_index.valueIterator();
+    while (modules.next()) |location| {
+        const artifact = location.module().checkedArtifact().?;
+        try std.testing.expect(!artifact.hasUnevaluatedRequests(.boxy));
+        const name = artifact.moduleEnvConst().module_name;
+        if (std.mem.eql(u8, name, "Helper")) if (coord.boxy_objects) |*objects| if (objects.records.get(artifact.key.bytes)) |known| {
+            helper_kept = known.object != null and !known.restored;
+        };
+        if (!std.mem.eql(u8, name, "app")) continue;
+        for (artifact.compile_time_roots.roots.items()) |root| {
+            if (root.payload != .const_node) continue;
+            if (testStoredI64(artifact, root.payload.const_node)) |value| answer = value;
+        }
+    }
+    return .{ .answer = answer, .scheduled = coord.boxy_objects != null, .helper_kept = helper_kept };
+}
+
+test "without a cache, a compilation builds module objects exactly when its link reads them" {
+    if (comptime eval.CompileTimeFinalization.compilerHostMustUseInterpreterForCtfe()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeCheckOnlyFixture(&tmp);
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "app.roc", allocator);
+    defer allocator.free(path);
+    for ([_]struct { Mode, usize }{ .{ .single_threaded, 1 }, .{ .multi_threaded, 4 } }) |threads| {
+        const mode, const max_threads = threads;
+        const linking = try runWithoutCache(allocator, mode, max_threads, path, true);
+        try std.testing.expectEqual(@as(?i64, 129), linking.answer);
+        try std.testing.expect(linking.scheduled);
+        try std.testing.expect(linking.helper_kept);
+        // Nothing but the evaluation would read the objects, so it runs as
+        // the whole program.
+        const checking = try runWithoutCache(allocator, mode, max_threads, path, false);
+        try std.testing.expectEqual(@as(?i64, 129), checking.answer);
+        try std.testing.expect(!checking.scheduled);
+    }
 }
 
 /// The `I64` a test's stored constant `node` of `artifact` holds, or null
