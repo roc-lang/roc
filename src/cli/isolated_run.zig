@@ -47,6 +47,9 @@ pub const Outcome = struct {
     events: []Event,
     /// Whether the slot ran out of room and dropped events.
     events_truncated: bool,
+    /// How often each `expect` site of the program ran, indexed by site.
+    /// Empty when the process could not be run.
+    expect_counts: []isolated.ExpectCounts,
     /// What the process wrote to its standard output and error.
     stdout: []u8,
     stderr: []u8,
@@ -60,6 +63,7 @@ pub const Outcome = struct {
         }
         for (self.events) |event| gpa.free(event.payload);
         gpa.free(self.events);
+        gpa.free(self.expect_counts);
         gpa.free(self.stdout);
         gpa.free(self.stderr);
         self.* = undefined;
@@ -265,8 +269,9 @@ pub const Session = struct {
 
     fn runOne(self: *Session, slot_index: u32, ordinal: u32, stdio: Stdio) Allocator.Error!Outcome {
         const slot = isolated.slotAt(self.control, slot_index);
-        const capacity = self.control.event_capacity;
-        slot.assign(capacity, ordinal);
+        const layout = self.control.layout();
+        const capacity = layout.event_capacity;
+        slot.assign(layout, ordinal);
 
         const exe_path = self.exe_paths[slot_index];
         const run_result = self.runProcess(exe_path, stdio) catch |err| switch (err) {
@@ -276,6 +281,7 @@ pub const Session = struct {
                 // Zero-length allocations take no memory and cannot fail.
                 .events = try self.gpa.alloc(Event, 0),
                 .events_truncated = false,
+                .expect_counts = try self.gpa.alloc(isolated.ExpectCounts, 0),
                 .stdout = try self.gpa.alloc(u8, 0),
                 .stderr = try self.gpa.alloc(u8, 0),
             },
@@ -347,10 +353,14 @@ pub const Session = struct {
             .checked_error => {},
         };
 
+        const expect_counts = try self.gpa.dupe(isolated.ExpectCounts, slot.expectCounts(layout));
+        errdefer self.gpa.free(expect_counts);
+
         return .{
             .verdict = verdict,
             .events = try events.toOwnedSlice(self.gpa),
             .events_truncated = slot.events_truncated != 0,
+            .expect_counts = expect_counts,
             .stdout = run_result.stdout,
             .stderr = run_result.stderr,
         };

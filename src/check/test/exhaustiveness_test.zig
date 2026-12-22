@@ -1815,7 +1815,8 @@ test "exhaustive - a wildcard covering an inferred tail keeps it open" {
 //
 // A nominal declaration whose tag list ends with `..` may gain tags later, so
 // every match on it needs a default branch, a destructure of it is refutable,
-// and its default branch is never redundant. The type itself is unchanged.
+// and its default branch is never redundant. Where its values may go is pinned
+// in non_exhaustive_nominal_rows_test.zig.
 
 test "non-exhaustive nominal - a match listing every declared tag still needs a default branch" {
     const source =

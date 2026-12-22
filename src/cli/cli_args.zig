@@ -161,7 +161,7 @@ pub const ReplaceDepArgs = struct {
 };
 
 /// The file a command reads when no path is given.
-const default_roc_file = "main.roc";
+pub const default_roc_file = "main.roc";
 
 /// Arguments for the default `roc` command
 pub const RunArgs = struct {
@@ -291,7 +291,38 @@ pub const TestArgs = struct {
     resolve_limits: ResolveLimitArgs = .{}, // package download size limits
     root_source_url: ?[]const u8 = null, // internal: bundle URL provenance when the source was a URL or installed shorthand
     main_source_url: ?[]const u8 = null, // internal: bundle URL provenance when --main was a URL or installed shorthand
-    repl_effect_source_dir: ?[]const u8 = null, // internal: the file is one effectful `roc repl` input; resolve its sibling imports from this directory
+    repl: ?ReplInput = null, // internal: the file is one program of a `roc repl` session
+};
+
+/// One program of a `roc repl` session, run through the `roc test` pipeline
+/// (design.md "Isolated Effects").
+pub const ReplInput = struct {
+    /// The directory the program's sibling imports and relative package
+    /// paths resolve from.
+    source_dir: []const u8,
+    /// The program's source, which is what the file at `TestArgs.path` holds.
+    source: []const u8,
+    /// Where in `source` the input's own top-level expect begins. Only
+    /// expects of the program's module from there on run.
+    input_offset: usize,
+    kind: Kind,
+    /// The name problems in the text of `source` from `shown_offset` on are
+    /// reported under, with lines counted from there.
+    shown_name: []const u8,
+    shown_offset: usize,
+    /// Set when a `pure` program is rejected only because its input performs
+    /// effects, in which case nothing is reported.
+    performs_effects: *bool,
+
+    pub const Kind = enum {
+        /// Check the program and run nothing.
+        definitions,
+        /// The input is in an `expect`.
+        pure,
+        /// The input is in an `expect!`, whose process shares the REPL's
+        /// terminal.
+        effectful,
+    };
 };
 
 /// Arguments for `roc fmt`
@@ -366,6 +397,7 @@ pub const ExperimentalLspArgs = struct {
 
 /// Arguments for `roc repl`
 pub const ReplArgs = struct {
+    path: ?[]const u8 = null, // the root module the session loads; `main.roc` when there is one, otherwise none
     opt: OptLevel = default_dev_opt,
     specialization_strategy: ?SpecializationStrategy = null, // accepted so one command line serves every command; REPL evaluation ignores it
 };
@@ -1022,17 +1054,19 @@ const commands = [_]Command{
         .resolve = .limits_and_replace_deps,
         .min_column = 38,
         .positionals = &.{.{ .field = "path" }},
-        .derived = &.{ "root_source_url", "main_source_url", "repl_effect_source_dir" },
+        .derived = &.{ "root_source_url", "main_source_url", "repl" },
     },
     .{
         .name = "repl",
         .tag = .repl,
         .summary = "Launch the interactive Read Eval Print Loop (REPL)",
-        .usage = " [OPTIONS]",
+        .usage = " [OPTIONS] [ROC_FILE]",
+        .arguments = "  [ROC_FILE] The .roc file to load as the session's root module [default: " ++ default_roc_file ++ " if it exists]",
         .flags = &.{
             .{ .name = "--opt", .form = .attached, .field = "opt", .value_name = "<opt>", .help = "Execution mode:" },
             specialize_flag,
         },
+        .positionals = &.{.{ .field = "path" }},
     },
     .{
         .name = "fmt",
@@ -2195,12 +2229,17 @@ test "roc repl" {
     {
         const result = try parse(gpa, testing.io, &[_][]const u8{"repl"});
         defer result.deinit(gpa);
-        try testing.expectEqual(.repl, std.meta.activeTag(result));
+        try testing.expectEqual(@as(?[]const u8, null), result.repl.path);
     }
     {
         const result = try parse(gpa, testing.io, &[_][]const u8{ "repl", "foo.roc" });
         defer result.deinit(gpa);
-        try testing.expectEqualStrings("foo.roc", result.problem.unexpected_argument.arg);
+        try testing.expectEqualStrings("foo.roc", result.repl.path.?);
+    }
+    {
+        const result = try parse(gpa, testing.io, &[_][]const u8{ "repl", "foo.roc", "bar.roc" });
+        defer result.deinit(gpa);
+        try testing.expectEqualStrings("bar.roc", result.problem.unexpected_argument.arg);
     }
     {
         const result = try parse(gpa, testing.io, &[_][]const u8{ "repl", "-h" });
@@ -3135,8 +3174,8 @@ test "numeric flag values report what they must be" {
         .{ .args = &.{ "bundle", "--compression", "0" }, .flag = "--compression", .stated = "The value must be an integer between 1 and 22." },
         .{ .args = &.{ "bundle", "--compression", "x" }, .flag = "--compression", .stated = "The value must be an integer between 1 and 22." },
         .{ .args = &.{ "bundle", "--compression", "99999999999" }, .flag = "--compression", .stated = "The value must be an integer between 1 and 22." },
-        .{ .args = &.{ "build", "--wasm-memory=x" }, .flag = "--wasm-memory", .stated = "The value must be a multiple of 65536 between 65536 and 4294967296 bytes." },
-        .{ .args = &.{ "build", "--wasm-memory=0" }, .flag = "--wasm-memory", .stated = "The value must be a multiple of 65536 between 65536 and 4294967296 bytes." },
+        .{ .args = &.{ "build", "--wasm-memory=x" }, .flag = "--wasm-memory", .stated = "The value must be a multiple of 65536 between 65536 and 4294901760 bytes." },
+        .{ .args = &.{ "build", "--wasm-memory=0" }, .flag = "--wasm-memory", .stated = "The value must be a multiple of 65536 between 65536 and 4294901760 bytes." },
         .{ .args = &.{ "build", "--wasm-stack-size=-1" }, .flag = "--wasm-stack-size", .stated = "The value must be a multiple of 16 between 16 and 4294967280 bytes." },
         .{ .args = &.{ "build", "--wasm-stack-size=0" }, .flag = "--wasm-stack-size", .stated = "The value must be a multiple of 16 between 16 and 4294967280 bytes." },
         .{ .args = &.{ "check", "--max-package-mb=x" }, .flag = "--max-package-mb", .stated = "The value must be a non-negative integer number of MB (0 for unlimited)." },
@@ -3173,6 +3212,7 @@ test "issue 13368: integer flags reject every value their stated requirement exc
         .{ .args = &.{ "build", "--wasm-memory=0" }, .flag = "--wasm-memory" },
         .{ .args = &.{ "build", "--wasm-memory=1" }, .flag = "--wasm-memory" },
         .{ .args = &.{ "build", "--wasm-memory=65537" }, .flag = "--wasm-memory" },
+        .{ .args = &.{ "build", "--wasm-memory=4294967296" }, .flag = "--wasm-memory" },
         .{ .args = &.{ "build", "--wasm-memory=4295032832" }, .flag = "--wasm-memory" },
         .{ .args = &.{ "build", "--wasm-stack-size=0" }, .flag = "--wasm-stack-size" },
         .{ .args = &.{ "build", "--wasm-stack-size=1" }, .flag = "--wasm-stack-size" },
@@ -3197,9 +3237,9 @@ test "issue 13368: integer flags reject every value their stated requirement exc
         try testing.expectEqual(@as(?u64, 16), result.build.wasm_stack_size);
     }
     {
-        const result = try parse(gpa, testing.io, &.{ "build", "--wasm-memory=4294967296", "--wasm-stack-size=4294967280" });
+        const result = try parse(gpa, testing.io, &.{ "build", "--wasm-memory=4294901760", "--wasm-stack-size=4294967280" });
         defer result.deinit(gpa);
-        try testing.expectEqual(@as(?u64, 4294967296), result.build.wasm_memory);
+        try testing.expectEqual(@as(?u64, 4294901760), result.build.wasm_memory);
         try testing.expectEqual(@as(?u64, 4294967280), result.build.wasm_stack_size);
     }
     {
@@ -3464,7 +3504,10 @@ test "golden help: roc repl --help" {
     try expectHelp(&.{ "repl", "--help" },
         \\Launch the interactive Read Eval Print Loop (REPL)
         \\
-        \\Usage: roc repl [OPTIONS]
+        \\Usage: roc repl [OPTIONS] [ROC_FILE]
+        \\
+        \\Arguments:
+        \\  [ROC_FILE] The .roc file to load as the session's root module [default: main.roc if it exists]
         \\
         \\Options:
         \\      --opt=<opt>            Execution mode: dev (native dev backend, fast compilation), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: dev]

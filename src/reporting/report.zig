@@ -259,7 +259,25 @@ pub const Report = struct {
     /// The 1-based position in `file` the report is about, for a report that
     /// shows the source there itself instead of through a source region.
     file_position: ?FilePosition = null,
+    /// Whether the report says that a top-level `expect` performs effects.
+    /// Set where the report is created. `roc repl` holds each input in an
+    /// `expect` and runs the input in an `expect!` instead when this is all
+    /// that checking found wrong with it.
+    expect_performs_effects: bool = false,
+    /// Set when the report says that an `expect!` cannot run because its
+    /// platform has no isolated-effects host. Set where the report is
+    /// created; `roc repl` says the same of the input it held in that
+    /// `expect!`.
+    lacks_isolated_effects_host: ?IsolatedEffectsHostLack = null,
     allocator: Allocator,
+
+    /// What `lacks_isolated_effects_host` records.
+    pub const IsolatedEffectsHostLack = struct {
+        /// The platform's root file. Owned by `owned_strings`.
+        platform_path: []const u8,
+        /// Where in its module's source the `expect!` begins.
+        expect_offset: u32,
+    };
 
     pub const FilePosition = struct { line: u32, column: u32 };
 
