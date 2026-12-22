@@ -51336,9 +51336,11 @@ const BodyContext = struct {
         evidence.entered_by = entry;
         const scope = self.view.templates.dispatch_scopes.items()[@backingInt(scope_id)];
         const saved = try self.allocator.create(SchemeAliasSavedScope);
+        errdefer if (task.saved == null) self.allocator.destroy(saved);
+        const instantiation = try TypeInstantiationContext.initPooled(self.builder, self.builder.allocateInstantiationScope(), self.view.key.bytes);
         saved.* = .{ .instantiation = self.instantiation, .evidence = self.evidence };
         task.saved = saved;
-        self.instantiation = try TypeInstantiationContext.initPooled(self.builder, self.builder.allocateInstantiationScope(), self.view.key.bytes);
+        self.instantiation = instantiation;
         self.evidence = evidence;
         try self.seedSubstitution(evidence.schema.?, edge.subst);
         try relateFunctionRequestInterface(self.graph, try self.instNode(scope.scheme_root), task.expected_node);
@@ -54701,6 +54703,11 @@ const BodyContext = struct {
             self.instantiation = try TypeInstantiationContext.initPooled(self.builder, self.builder.allocateInstantiationScope(), self.view.key.bytes);
             const previous_in_default_expr = self.in_default_expr;
             self.in_default_expr = true;
+            defer {
+                self.in_default_expr = previous_in_default_expr;
+                self.instantiation.deinit();
+                self.instantiation = previous_instantiation;
+            }
             // The default is a closed expression: it binds nothing from the
             // consuming body, so it gets fresh binder state even in its own
             // module.
@@ -54713,9 +54720,6 @@ const BodyContext = struct {
             defer {
                 self.evidence = previous_evidence;
                 self.restoreBinderEnvironment(saved_binders);
-                self.in_default_expr = previous_in_default_expr;
-                self.instantiation.deinit();
-                self.instantiation = previous_instantiation;
             }
             return try self.lowerExprAtTypeCell(ExprSite.read(default_expr), field_cell);
         }
@@ -54727,12 +54731,12 @@ const BodyContext = struct {
         const previous_view = self.view;
         const previous_source_file_id = self.source_file_id;
         const previous_instantiation = self.instantiation;
-        self.view = declaring_view;
-        self.source_file_id = self.builder.sourceFileId(declaring_view);
         // Checked-type lookups validate instantiation-context ownership, so
         // the foreign expression gets its own context, exactly like a
         // foreign nominal backing instantiation.
         self.instantiation = try TypeInstantiationContext.initPooled(self.builder, self.builder.allocateInstantiationScope(), declaring_view.key.bytes);
+        self.view = declaring_view;
+        self.source_file_id = self.builder.sourceFileId(declaring_view);
         defer {
             self.instantiation.deinit();
             self.instantiation = previous_instantiation;
