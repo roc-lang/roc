@@ -11749,9 +11749,7 @@ fn scheduleVarUpdateMethodCall(
     }
 
     const call = syntax.call;
-    // The parser makes a var update call's method token a lowercase
-    // identifier, which is always interned.
-    const method_name = self.parse_ir.tokens.resolveIdentifier(call.method_token) orelse unreachable;
+    const method_name = self.parse_ir.tokens.resolveIdentifier(call.method_token) orelse unreachable; // the parser makes a var update call's method token a lowercase identifier, which is always interned
     const method_name_region = self.parse_ir.tokens.resolve(call.method_token);
     const args_slice = self.parse_ir.store.exprSlice(call.args);
     try stacks.pushChild(.finish_method_call, frame_allocator, .{

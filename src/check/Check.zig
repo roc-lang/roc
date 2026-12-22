@@ -38093,19 +38093,17 @@ fn reassignContext(self: *const Self, pattern_idx: CIR.Pattern.Idx, form: CIR.St
     const store = &self.cir.store;
     return switch (form) {
         .assignment => .none,
-        .var_update_statement => .{ .var_update_call = .{
-            .form = .statement,
-            .var_ident = (store.patternAs(pattern_idx, .var_assign) orelse unreachable).ident, // a var update statement reassigns its `var` pattern itself
-        } },
+        .var_update_statement => blk: {
+            const var_pattern = store.patternAs(pattern_idx, .var_assign) orelse unreachable; // a var update statement reassigns its `var` pattern itself
+            break :blk .{ .var_update_call = .{ .form = .statement, .var_ident = var_pattern.ident } };
+        },
         .var_update_expression => blk: {
             // A var update call used as a value reassigns the pair
             // `(returned, $x)`.
             const pair = store.patternAs(pattern_idx, .tuple) orelse unreachable; // a var update expression's pattern is its result pair
             const updated = store.slicePatterns(pair.patterns)[1];
-            break :blk .{ .var_update_call = .{
-                .form = .expression,
-                .var_ident = (store.patternAs(updated, .var_assign) orelse unreachable).ident, // the pair's second element is the updated `var`
-            } };
+            const var_pattern = store.patternAs(updated, .var_assign) orelse unreachable; // the pair's second element is the updated `var`
+            break :blk .{ .var_update_call = .{ .form = .expression, .var_ident = var_pattern.ident } };
         },
     };
 }
