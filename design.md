@@ -31238,11 +31238,17 @@ aggregate resource is still present as a residual shell, a restituting edge
 refills exactly that field in the root residual mask. When the aggregate
 resource has already ended after its last take, the field-read binding is the
 unit's carrier instead, so the restituting edge restores that standalone
-binding for ordinary path-local release. A structurally ownership-complete
-field or tag-payload read transfers only the root unit; dismantle analysis must
-not record a partial-field receipt for the same call position. Thus absent root,
-empty residual shell, and spent field remain distinct without manufacturing an
-aggregate value after its lifetime.
+binding for ordinary path-local release. An ownership-complete read of a
+container with one refcounted field can have both a root-unit move and a
+committed take of that field available. Emission chooses exactly one transfer at
+the read: it moves the root's unit when nothing reads the root again or the
+read's own checked call is proven to restore the root, and otherwise it takes
+the field and leaves the root's empty residual shell. The call's receipt names
+the unit that transfer moved: the root unit after a root move, the field place
+after a field take. The two are never both active, because a root move leaves
+the root absent and a field take leaves it present without the field. Thus
+absent root, empty residual shell, and spent field remain distinct without
+manufacturing an aggregate value after its lifetime.
 
 Each result-refinement switch carries at most one active receipt per call
 argument position. The structured ownership fixed point replaces or clears

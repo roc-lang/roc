@@ -2257,6 +2257,10 @@ const OperandSite = struct {
     bit: u64,
 };
 
+/// A direct call that returns the unit `projection` takes out of a field, on
+/// the outcomes that restitute the argument. The solve ends the field's
+/// observations at the restoring edges of every receipt, so a solve commits
+/// only when each receipt's projection is the take its edges undo.
 const FieldRestitution = struct {
     call_arg: CallArg,
     projection: LIR.CFStmtId,
@@ -4478,6 +4482,11 @@ pub fn compute(
     defer deferred_takes.deinit(gpa);
     var declined_takes = std.AutoHashMapUnmanaged(u32, void).empty;
     defer declined_takes.deinit(gpa);
+    // The reads of the container being solved whose call's receipt was
+    // declined because the read retains (see `FieldRestitution`), keyed by
+    // the read's statement.
+    var declined_receipts = std.AutoHashMapUnmanaged(LIR.CFStmtId, void).empty;
+    defer declined_receipts.deinit(gpa);
     var held_views = std.AutoHashMapUnmanaged(u32, void).empty;
     defer held_views.deinit(gpa);
 
@@ -5014,6 +5023,7 @@ pub fn compute(
                     try view_demand.append(gpa, demanded);
                 }
                 declined_takes.clearRetainingCapacity();
+                declined_receipts.clearRetainingCapacity();
                 // An owned call position or owned same-value binding that
                 // receives the container whole while it is read again
                 // afterwards leaves the container holding a unit of every
@@ -5086,7 +5096,12 @@ pub fn compute(
                         // result is refined by the explicit alias/discriminant/switch
                         // continuation. This is a total syntactic/metadata boundary:
                         // unsupported continuations simply keep the ordinary schedule.
+                        // The binding must also have exactly one definition: a
+                        // binding defined elsewhere too can reach the call holding
+                        // another value, which must not refill this field.
                         if (!consuming or operand_read_counts[@backingInt(read.target)] != 1) continue;
+                        if (solution.multiple_definitions.isSet(@backingInt(read.target)) or solution.isJoinParam(read.target)) continue;
+                        if (declined_receipts.contains(read.stmt)) continue;
                         const call_stmt_index = direct_call_stmt_by_arg[@backingInt(read.target)].get() orelse continue;
                         const position = direct_call_position_by_arg.get(@backingInt(read.target));
                         const call_stmt_id: LIR.CFStmtId = @fromBackingInt(call_stmt_index);
@@ -5466,6 +5481,19 @@ pub fn compute(
                         try declined_takes.put(gpa, @backingInt(read.target), {});
                         declined_any = true;
                     }
+                    // A read that retains leaves the field in the container, so
+                    // its call returns nothing to it. Anything solved to empty
+                    // the field may have counted on that return: solve again
+                    // with every observation past the call visible.
+                    var emptied_mask = solved_mask;
+                    for (whole_move_sites.items) |site| emptied_mask |= site.mask;
+                    for (field_restitutions.items) |receipt| {
+                        if ((receipt.field_mask & emptied_mask) == 0) continue;
+                        const kind = read_kinds.get(receipt.projection) orelse dismantleInvariant("ARC dismantle lost a receipt's projection");
+                        if (kind.consuming) continue;
+                        try declined_receipts.put(gpa, receipt.projection, {});
+                        declined_any = true;
+                    }
                     if (!declined_any) break :attempt solved_mask;
                 };
                 var whole_move_mask: u64 = 0;
@@ -5603,7 +5631,8 @@ pub fn compute(
                 }
                 for (field_restitutions.items) |receipt| {
                     if ((receipt.field_mask & taken_mask) == 0) continue;
-                    if (!(read_kinds.get(receipt.projection) orelse continue).consuming) continue;
+                    const kind = read_kinds.get(receipt.projection) orelse dismantleInvariant("ARC dismantle lost a receipt's projection");
+                    if (!kind.consuming) dismantleInvariant("ARC dismantle committed a receipt whose read retains");
                     const slot = try result.field_restitution_args.getOrPut(gpa, receipt.call_arg);
                     if (slot.found_existing) {
                         if (slot.value_ptr.place.root != local or

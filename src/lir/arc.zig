@@ -5697,6 +5697,7 @@ const Inserter = struct {
         else
             null;
         const move_root = has_unit and (!root_used or restitution != null);
+        if (move_root and !self.ownsUnit(owned, unit)) arcInvariant("ARC complete projection moved a root whose field was already taken");
         if (restitution) |claim| try self.setOutcomeRestoration(claim, move_root);
         if (move_root) try owned.unset(unit);
         try self.placeUnit(owned, target);
@@ -7560,7 +7561,7 @@ const Inserter = struct {
             }
             const owner = self.unitOf(local);
             const field_receipt = if (call_stmt) |stmt_id|
-                self.fieldRestitutionForEmission(stmt_id, position)
+                self.fieldRestitutionForEmission(owned, stmt_id, position)
             else
                 null;
             const root_receipt = root_receipts[position];
@@ -7687,7 +7688,7 @@ const Inserter = struct {
 
             const owner = self.unitOf(local);
             const field_receipt = if (call_stmt) |stmt_id|
-                self.fieldRestitutionForEmission(stmt_id, position)
+                self.fieldRestitutionForEmission(owned, stmt_id, position)
             else
                 null;
             const root_receipt = if (position < arc_sig.tracked_param_count) root_receipts[position] else null;
@@ -8562,12 +8563,10 @@ const Inserter = struct {
         return .{ .root = holder, .base = view.base - view.holder_base };
     }
 
-    fn fieldRestitutionForEmission(self: *const Inserter, stmt: LIR.CFStmtId, position: usize) ?arc_dismantle.FieldRestitutionArg {
+    /// The field place a call's refinement refills for this argument, when
+    /// the argument's projection took that field out of its container.
+    fn fieldRestitutionForEmission(self: *const Inserter, owned: *const OwnedSet, stmt: LIR.CFStmtId, position: usize) ?arc_dismantle.FieldRestitutionArg {
         const receipt = self.dismantles.fieldRestitutionArg(stmt, position) orelse return null;
-        // An ownership-complete projection transfers the root unit. Treating
-        // that same read as a partial field take would publish two receipts
-        // for one call position and restore the same committed place twice.
-        if (self.dismantles.completeTakeRoot(receipt.projection) != null) return null;
         if (self.dismantles.ownedOnlyContainerOf(receipt.place.root) != null and
             !self.ownership.overridesOwned(receipt.place.root)) return null;
         // A tag-union container's fields are numbered in its payload view,
@@ -8575,6 +8574,15 @@ const Inserter = struct {
         // mask a restituting edge refills.
         var resolved = receipt;
         resolved.place.root = self.unitOf(receipt.place.root);
+        // An ownership-complete projection moves its root's whole unit, takes
+        // only the field, or retains (`transferForCompleteProjectionBind`).
+        // Only the field take leaves a root shell without the field, which is
+        // the one place this receipt can refill: a moved root has a root
+        // receipt of its own, and a retained root never lost the field.
+        if (self.dismantles.completeTakeRoot(receipt.projection) != null) {
+            const root = resolved.place.root;
+            if (!owned.contains(root) or (owned.residualMask(root) & resolved.place.field_mask) != 0) return null;
+        }
         return resolved;
     }
 
@@ -18573,6 +18581,87 @@ test "RC outcome restitution moves an argument alias's source unit through a mat
         try testing.expectEqual(!success_reads_input, outcome_call);
         try testing.expectEqual(base_proc_count + @intFromBool(!success_reads_input), f.store.procSpecCount());
         try testing.expectEqual(@as(usize, @intFromBool(success_reads_input)), f.countRc(input, .incref) + f.countRc(argument, .incref));
+    }
+}
+
+test "RC outcome restitution returns a record's only refcounted field to the record or its shell" {
+    // The first read of a one-list record feeds a checked call, and only the
+    // restoring arm reads the list again. Without a statement between the
+    // read and the call that ends the root transfer's walk, the read moves
+    // the record's whole unit; with one, it takes the list out of the
+    // record. Either way the call returns the unit to where it came from, so
+    // no path retains the list.
+    for ([_]bool{ false, true }) |takes_field| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const try_list = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+            try f.layouts.ensureZstLayout(),
+            f.list_str,
+        });
+        const record_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+            .{ .index = 0, .layout = f.list_str },
+            .{ .index = 1, .layout = .i64 },
+        });
+        const scalars_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+            .{ .index = 0, .layout = .i64 },
+            .{ .index = 1, .layout = .i64 },
+        });
+
+        const param = try f.local(f.list_str);
+        const choose_success = try f.local(.i64);
+        const changed = try f.local(f.list_str);
+        const callee_result = try f.local(try_list);
+        const success_ret = try f.ret(callee_result);
+        const success_tag = try f.assignTag(callee_result, 1, changed, success_ret);
+        const mutate = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = changed,
+            .op = .list_reverse,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.RcEffect.runtimeUniqueness(1)),
+            .args = try f.span(&.{param}),
+            .next = success_tag,
+        } }, .test_fixture);
+        const failure_ret = try f.ret(callee_result);
+        const failure_tag = try f.assignTag(callee_result, 0, null, failure_ret);
+        const callee_body = try f.switchStmt(choose_success, mutate, failure_tag, null);
+        const callee = try f.addProc(&.{ param, choose_success }, callee_body, try_list);
+
+        const item = try f.local(.str);
+        const list = try f.local(f.list_str);
+        const count = try f.local(.i64);
+        const record = try f.local(record_layout);
+        const first = try f.local(f.list_str);
+        const scalars = try f.local(scalars_layout);
+        const call_result = try f.local(try_list);
+        const discriminant = try f.local(.u8);
+        const fresh = try f.local(f.list_str);
+        const again = try f.local(f.list_str);
+        const caller_success_ret = try f.ret(fresh);
+        const success_body = try f.assignList(fresh, &.{}, caller_success_ret);
+        const caller_failure_ret = try f.ret(again);
+        const failure_body = try f.assignRefField(again, record, 0, caller_failure_ret);
+        const refine = try f.switchStmt(discriminant, success_body, failure_body, null);
+        const read_discriminant = try f.assignDiscriminant(discriminant, call_result, refine);
+        const call = try f.store.addCFStmt(.{ .assign_call = .{
+            .target = call_result,
+            .proc = callee,
+            .args = try f.span(&.{ first, count }),
+            .next = read_discriminant,
+        } }, .test_fixture);
+        const before_call = if (takes_field) try f.assignStruct(scalars, &.{ count, count }, call) else call;
+        const read_first = try f.assignRefField(first, record, 0, before_call);
+        const make_record = try f.assignStruct(record, &.{ list, count }, read_first);
+        const make_count = try f.assignI64(count, 1, make_record);
+        const make_list = try f.assignList(list, &.{item}, make_count);
+        const caller_body = try f.assignFreshStr(item, make_list);
+        _ = try f.addProc(&.{}, caller_body, f.list_str);
+
+        const base_proc_count = f.store.procSpecCount();
+        _ = try insert(&f.store, &f.layouts, .{ .specialize = false });
+
+        try testing.expectEqual(base_proc_count + 1, f.store.procSpecCount());
+        for ([_]LIR.LocalId{ list, record, first, again }) |local| {
+            try testing.expectEqual(@as(usize, 0), f.countRc(local, .incref));
+        }
     }
 }
 

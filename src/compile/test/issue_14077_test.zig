@@ -115,3 +115,62 @@ test "issue 14077: List.set of a record's only refcounted field falls back to th
         \\}
     , dev_options, expectAppRunsSuccessfully);
 }
+
+test "issue 14077: List.set falls back to a field that a List.get of the same record read in between" {
+    try harness.runLoweredInspection(
+        \\State : { xs : List(U64), names : List(Str) }
+        \\
+        \\step : State -> State
+        \\step = |st| { ..st, xs: st.xs.set(2, (st.xs.get(2) ?? 0) + 1) ?? st.xs }
+        \\
+        \\main! = |args| {
+        \\    n = args.len()
+        \\    updated = step({ xs: [1, 2, n + 3], names: ["a"] })
+        \\    fallback = step({ xs: [1, n + 2], names: ["b"] })
+        \\    if updated.xs != [1, 2, 4] or updated.names != ["a"] {
+        \\        Err(Exit(1))
+        \\    } else if fallback.xs != [1, 2] or fallback.names != ["b"] {
+        \\        Err(Exit(2))
+        \\    } else {
+        \\        Ok({})
+        \\    }
+        \\}
+    , dev_options, expectAppRunsSuccessfully);
+}
+
+test "issue 14077: List.set of either a given list or a record's field falls back to that field" {
+    // The updated list reaches the call from two definitions, so a failed
+    // call hands back the record's own list on one path only.
+    inline for (.{ "", ", names : List(Str)" }, .{ "", ", names: [\"a\"]" }) |extra_type, extra_field| {
+        try harness.runLoweredInspection("State : { xs : List(U64), n : U64" ++ extra_type ++ " }\n" ++
+            \\
+            \\pick : State, Try(List(U64), [Nope]) -> State
+            \\pick = |st, given| { ..st, xs: (given ?? st.xs).set(2, 7) ?? st.xs }
+            \\
+            \\maybe : Bool, List(U64) -> Try(List(U64), [Nope])
+            \\maybe = |keep, list| if keep { Ok(list) } else { Err(Nope) }
+            \\
+            \\main! = |args| {
+            \\    n = args.len()
+            \\    given = pick(make([1, 2, n], n), maybe(n < 9, [5, 5, 5, n]))
+            \\    own = pick(make([1, 2, n], n), maybe(n > 9, [5, 5, 5, n]))
+            \\    given_short = pick(make([1, n], n), maybe(n < 9, [6, n]))
+            \\    own_short = pick(make([1, n], n), maybe(n > 9, [6, n]))
+            \\    if given.xs != [5, 5, 7, 0] {
+            \\        Err(Exit(1))
+            \\    } else if own.xs != [1, 2, 7] {
+            \\        Err(Exit(2))
+            \\    } else if given_short.xs != [1, 0] {
+            \\        Err(Exit(3))
+            \\    } else if own_short.xs != [1, 0] {
+            \\        Err(Exit(4))
+            \\    } else {
+            \\        Ok({})
+            \\    }
+            \\}
+            \\
+            \\make : List(U64), U64 -> State
+            \\make = |xs, n| { xs, n
+        ++ extra_field ++ " }\n", dev_options, expectAppRunsSuccessfully);
+    }
+}
