@@ -8806,6 +8806,8 @@ later requests share that work. Publication ends by freeing both writers
 (`releaseWriter`): the module keeps every key they computed, and a request made
 after publication starts a fresh writer under the same lock. The writers'
 descriptions therefore never outlive publication alongside the module.
+Publication also frees the scratch of its reachability walks, whose position
+column has a word for every solver variable of the module.
 
 There is no scheduling edge between modules. A module's analyses are never
 ordered after its importers, nothing waits for demand to flow top-down, and
