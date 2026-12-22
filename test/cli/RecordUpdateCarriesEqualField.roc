@@ -27,7 +27,7 @@ View :: [].{
 	}
 
 	ahead : View.Ground -> Try(View.GroundAhead, [Behind])
-	ahead = |point| if point.forward == Meters.zero Err(Behind) else Ok(View.GroundAhead.(point))
+	ahead = |point| if (point.forward == Meters.zero) Err(Behind) else Ok(View.GroundAhead.(point))
 }
 
 sample : View.Point
