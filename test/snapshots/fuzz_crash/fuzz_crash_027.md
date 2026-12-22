@@ -2754,30 +2754,7 @@ EndOfFile,
 			(ty-rigid-var-lookup (ty-rigid-var (name "a")))
 			(ty-malformed)))
 	(s-expect
-		(e-block
-			(s-var
-				(p-var-assign (ident "#expect_slot_0"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(e-if
-				(if-branches
-					(if-branch
-						(e-runtime-error (tag "erroneous_value_expr"))
-						(e-nominal-external
-							(builtin)
-							(e-tag (name "True")))))
-				(if-else
-					(e-expect-err (snippet "expect # Commeneyword
-	blah == 1")
-						(e-list
-							(elems
-								(e-call (constraint-fn-var 944)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_0"))))))))))))
+		(e-runtime-error (tag "erroneous_value_expr"))))
 ~~~
 # TYPES
 ~~~clojure

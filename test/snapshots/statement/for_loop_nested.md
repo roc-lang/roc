@@ -132,12 +132,12 @@ NO CHANGE
 						(e-block
 							(s-reassign
 								(p-var-assign (ident "result_"))
-								(e-dispatch-call (method "plus") (constraint-fn-var 328)
+								(e-dispatch-call (method "plus") (constraint-fn-var 289)
 									(receiver
 										(e-lookup-local
 											(p-var-assign (ident "result_"))))
 									(args
-										(e-dispatch-call (method "times") (constraint-fn-var 327)
+										(e-dispatch-call (method "times") (constraint-fn-var 288)
 											(receiver
 												(e-lookup-local
 													(p-assign (ident "i"))))
@@ -151,71 +151,12 @@ NO CHANGE
 		(annotation
 			(ty-lookup (name "U64") (builtin))))
 	(s-expect
-		(e-block
-			(s-var
-				(p-var-assign (ident "#expect_slot_0"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_1"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(e-if
-				(if-branches
-					(if-branch
-						(e-block
-							(s-let
-								(p-assign (ident "#expect_value_1"))
-								(e-method-eq (negated "false")
-									(lhs
-										(e-block
-											(s-let
-												(p-assign (ident "#expect_value_0"))
-												(e-lookup-local
-													(p-assign (ident "product"))))
-											(s-reassign
-												(p-var-assign (ident "#expect_slot_0"))
-												(e-nominal-external
-													(builtin)
-													(e-tag (name "Ok")
-														(args
-															(e-lookup-local
-																(p-assign (ident "#expect_value_0")))))))
-											(e-lookup-local
-												(p-assign (ident "#expect_value_0")))))
-									(rhs
-										(e-num (value "180")))))
-							(s-reassign
-								(p-var-assign (ident "#expect_slot_1"))
-								(e-nominal-external
-									(builtin)
-									(e-tag (name "Ok")
-										(args
-											(e-lookup-local
-												(p-assign (ident "#expect_value_1")))))))
-							(e-lookup-local
-								(p-assign (ident "#expect_value_1"))))
-						(e-nominal-external
-							(builtin)
-							(e-tag (name "True")))))
-				(if-else
-					(e-expect-err (snippet "expect product == 180")
-						(e-list
-							(elems
-								(e-call (constraint-fn-var 363)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 367)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_1"))))))))))))
+		(e-method-eq (negated "false")
+			(lhs
+				(e-lookup-local
+					(p-assign (ident "product"))))
+			(rhs
+				(e-num (value "180"))))))
 ~~~
 # TYPES
 ~~~clojure

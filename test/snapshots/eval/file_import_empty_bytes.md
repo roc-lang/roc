@@ -46,98 +46,15 @@ NO CHANGE
 		(p-assign (ident "data"))
 		(e-bytes-literal (len "0")))
 	(s-expect
-		(e-block
-			(s-var
-				(p-var-assign (ident "#expect_slot_0"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_1"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_2"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(e-if
-				(if-branches
-					(if-branch
-						(e-block
-							(s-let
-								(p-assign (ident "#expect_value_2"))
-								(e-method-eq (negated "false")
-									(lhs
-										(e-block
-											(s-let
-												(p-assign (ident "#expect_value_1"))
-												(e-call (constraint-fn-var 294)
-													(e-lookup-external
-														(builtin))
-													(e-block
-														(s-let
-															(p-assign (ident "#expect_value_0"))
-															(e-lookup-local
-																(p-assign (ident "data"))))
-														(s-reassign
-															(p-var-assign (ident "#expect_slot_0"))
-															(e-nominal-external
-																(builtin)
-																(e-tag (name "Ok")
-																	(args
-																		(e-lookup-local
-																			(p-assign (ident "#expect_value_0")))))))
-														(e-lookup-local
-															(p-assign (ident "#expect_value_0"))))))
-											(s-reassign
-												(p-var-assign (ident "#expect_slot_1"))
-												(e-nominal-external
-													(builtin)
-													(e-tag (name "Ok")
-														(args
-															(e-lookup-local
-																(p-assign (ident "#expect_value_1")))))))
-											(e-lookup-local
-												(p-assign (ident "#expect_value_1")))))
-									(rhs
-										(e-num (value "0")))))
-							(s-reassign
-								(p-var-assign (ident "#expect_slot_2"))
-								(e-nominal-external
-									(builtin)
-									(e-tag (name "Ok")
-										(args
-											(e-lookup-local
-												(p-assign (ident "#expect_value_2")))))))
-							(e-lookup-local
-								(p-assign (ident "#expect_value_2"))))
-						(e-nominal-external
-							(builtin)
-							(e-tag (name "True")))))
-				(if-else
-					(e-expect-err (snippet "expect List.len(data) == 0")
-						(e-list
-							(elems
-								(e-call (constraint-fn-var 316)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 319)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_1"))))
-								(e-call (constraint-fn-var 323)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_2"))))))))))))
+		(e-method-eq (negated "false")
+			(lhs
+				(e-call (constraint-fn-var 226)
+					(e-lookup-external
+						(builtin))
+					(e-lookup-local
+						(p-assign (ident "data")))))
+			(rhs
+				(e-num (value "0"))))))
 ~~~
 # TYPES
 ~~~clojure
