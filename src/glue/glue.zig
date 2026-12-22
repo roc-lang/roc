@@ -496,8 +496,9 @@ fn checkGlueSpec(
         _ = try build_env.renderDiagnostics(stderr, report_config);
         return error.CompilationFailed;
     };
-    _ = try build_env.renderDiagnostics(stderr, report_config);
-    if (!build_env.executable_artifacts_finalized) {
+    // A spec with errors does not say what files it means to generate.
+    const diagnostics = try build_env.renderDiagnostics(stderr, report_config);
+    if (diagnostics.errors > 0 or !build_env.executable_artifacts_finalized) {
         return error.CompilationFailed;
     }
 

@@ -396,6 +396,7 @@ pub const WriteError = std.Io.Dir.WriteFileError || error{
 
 /// Errors that can occur when querying file metadata.
 pub const StatError = error{
+    /// Nothing is at the path, including when a parent of it is a file.
     FileNotFound,
     AccessDenied,
     IoError,
@@ -887,7 +888,6 @@ fn osStat(_: ?*anyopaque, std_io: std.Io, path: []const u8) StatError!FileInfo {
         error.NetworkNotFound,
         error.NoDevice,
         error.NoSpaceLeft,
-        error.NotDir,
         error.PathAlreadyExists,
         error.PermissionDenied,
         error.PipeBusy,
@@ -900,7 +900,8 @@ fn osStat(_: ?*anyopaque, std_io: std.Io, path: []const u8) StatError!FileInfo {
         error.Unexpected,
         error.WouldBlock,
         => error.IoError,
-        error.FileNotFound => error.FileNotFound,
+        // A path that descends through a file names nothing.
+        error.FileNotFound, error.NotDir => error.FileNotFound,
         error.AccessDenied => error.AccessDenied,
     };
     return FileInfo{
@@ -1696,6 +1697,20 @@ test "default() returns an Io" {
     const fs = default(std.testing.allocator, std.testing.allocator, std.Io.Threaded.global_single_threaded.io());
     try std.testing.expect(fs.dirName("a/b") != null);
     try std.testing.expectEqualStrings("b", fs.baseName("a/b"));
+}
+
+test "OS stat finds nothing at a path whose parent is a file" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const fs = os(allocator, allocator, io);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "" });
+    const path = try std.fs.path.join(allocator, &.{ root, "file", "child" });
+    defer allocator.free(path);
+    try std.testing.expectError(error.FileNotFound, fs.stat(path));
 }
 
 test "OS filesystem mutations preserve NotDir" {

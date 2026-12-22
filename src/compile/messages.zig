@@ -273,6 +273,16 @@ pub const ParsedResult = struct {
     canonicalized_cache_key: [32]u8,
 };
 
+/// A module's source text, borrowed from the environment that owns it.
+pub const SourceText = struct {
+    text: []const u8,
+    line_starts: []const u32,
+
+    pub fn of(common: *const base.CommonEnv) SourceText {
+        return .{ .text = common.source, .line_starts = common.line_starts.items() };
+    }
+};
+
 /// The parse stage of a canonicalized-module cache hit: the reports and
 /// discovered imports the entry's parse-stage record holds. The parse task
 /// delivers it as soon as the record is read, before it relocates the
@@ -295,6 +305,11 @@ pub const CachedParseResult = struct {
     /// The reports the parse stage produced, rendered from the entry's
     /// recorded tokenizer and parser diagnostics, then its rejected imports.
     reports: std.ArrayList(Report),
+    /// The module's source, for reports about its imports. The task's own
+    /// result owns the memory: the environment of a `canonicalized_cached`
+    /// result, or the `UnfinishedLoad` of a `worker_oom` one. That result is
+    /// always handled after this one.
+    source: SourceText,
 };
 
 /// Result of a canonicalized-module cache hit: the parse task loaded this
@@ -449,6 +464,36 @@ pub const WorkerOom = struct {
     module_id: ModuleId,
     /// Module name
     module_name: []const u8,
+    /// Set when the task had already delivered a `cached_parse` result, which
+    /// borrows this memory.
+    unfinished_load: ?UnfinishedLoad = null,
+};
+
+/// The memory of a canonicalized-module cache hit whose environment could not
+/// be completed.
+pub const UnfinishedLoad = struct {
+    /// Allocated everything here.
+    allocator: Allocator,
+    source: []const u8,
+    entry: Entry,
+
+    pub const Entry = union(enum) {
+        /// The loaded cache entry, which no environment owns.
+        bytes: ModuleEnv.LoadedEntry,
+        /// The environment that owns the loaded cache entry.
+        env: *ModuleEnv,
+    };
+
+    pub fn deinit(self: UnfinishedLoad) void {
+        switch (self.entry) {
+            .bytes => |entry| entry.release(entry.bytes, self.allocator),
+            .env => |env| {
+                env.deinit();
+                self.allocator.destroy(env);
+            },
+        }
+        if (self.source.len > 0) self.allocator.free(self.source);
+    }
 };
 
 /// Result sent from workers - contains ALL outputs from the operation
@@ -526,7 +571,7 @@ pub const WorkerResult = union(enum) {
                 r.reports.deinit(gpa);
             },
             .operation_failed => {},
-            .worker_oom => {},
+            .worker_oom => |r| if (r.unfinished_load) |load| load.deinit(),
             .wake => {},
         }
     }

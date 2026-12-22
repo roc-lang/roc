@@ -20300,6 +20300,8 @@ const UnitImageGlueGenerator = struct {
         try discoverRunDependencies(ctx, build_env, self.glue_spec, self.glue_spec, &reporter);
         self.units = try lowerRunUnits(ctx, build_env, tables, target, self.glue_spec, &reporter, false);
         const units = &self.units.?;
+        // A spec with errors does not say what files it means to generate.
+        if (units.counts.errors != 0) return error.TypeCheckingFailed;
         const root_artifact = units.root_artifact;
 
         const selected_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(ctx.gpa, root_artifact.root_requests.runtimeRequests());

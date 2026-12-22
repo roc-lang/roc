@@ -134,6 +134,19 @@ test "a missing import is reported at each import of it, beside every other erro
     try expectContains(text, "type mismatch", 2);
 }
 
+test "an import through a file that is not a directory is a missing import" {
+    var workspace = try Workspace.init();
+    defer workspace.deinit();
+    try workspace.write("App.roc", "import Foo/Bar\n\nApp := [].{\n    number : U64\n    number = \"app error\"\n}\n");
+    try workspace.write("Foo", "not a directory\n");
+
+    const text = try workspace.reports("App.roc", .uncached);
+    defer std.testing.allocator.free(text);
+    try expectContains(text, "module not found", 1);
+    try expectContains(text, "import Foo/Bar", 1);
+    try expectContains(text, "\"app error\"", 1);
+}
+
 test "a public module whose file is missing is reported at the package header and at an import of it" {
     var workspace = try Workspace.init();
     defer workspace.deinit();
