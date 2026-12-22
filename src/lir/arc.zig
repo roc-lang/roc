@@ -5811,7 +5811,11 @@ const Inserter = struct {
         value: LIR.LocalId,
         next: LIR.CFStmtId,
     ) ResourceError!AliasBindTransfer {
-        if (target == value) return .{ .retain_target = false, .release_old_target = false };
+        // A value that is the target itself, or a borrowed alias or complete
+        // projection keyed to the target's own unit, hands the target the unit
+        // it already holds: releasing the old binding would free the value
+        // being written.
+        if (target == value or self.unitOf(value) == target) return .{ .retain_target = false, .release_old_target = false };
         // A borrowed join parameter carries no unit, so rebinding it
         // transfers none: one holding a demand hole
         // (`arc_solve.joinParamCarriesUnit`), or one the solve borrowed from
