@@ -5178,8 +5178,8 @@ fn ScratchSlot(comptime T: type) type {
 /// See `Builder.task_storage`. Every body context of a builder allocates with
 /// the builder's allocator, so any context may release what another took.
 const TaskStorage = struct {
-    inst_frames: std.ArrayList(std.ArrayList(BodyContext.InstFrame)) = .empty,
-    evidence_frames: std.ArrayList(std.ArrayList(BodyContext.EvidenceFrame)) = .empty,
+    inst_frames: solve.ListPool(BodyContext.InstFrame) = .{},
+    evidence_frames: solve.ListPool(BodyContext.EvidenceFrame) = .{},
     contexts: BoxPool(BodyContext) = .{},
     blocks: BoxPool(BodyContext.BlockTask) = .{},
     nested_fns: BoxPool(BodyContext.NestedFnTask) = .{},
@@ -5215,15 +5215,7 @@ const TaskStorage = struct {
     }
 
     fn deinit(self: *TaskStorage, allocator: Allocator) void {
-        for (self.inst_frames.items) |*frames| frames.deinit(allocator);
-        self.inst_frames.deinit(allocator);
-        for (self.evidence_frames.items) |*frames| frames.deinit(allocator);
-        self.evidence_frames.deinit(allocator);
-        inline for (info.field_names, info.field_types) |name, FieldType| {
-            if (FieldType != @TypeOf(self.inst_frames) and FieldType != @TypeOf(self.evidence_frames)) {
-                @field(self, name).deinit(allocator);
-            }
-        }
+        inline for (info.field_names) |name| @field(self, name).deinit(allocator);
     }
 };
 
@@ -6759,7 +6751,7 @@ const Builder = struct {
     /// capacity for the next run. Each run takes its own stack, so a nested
     /// run never moves the frame an outer step is still working on, and a
     /// body's lowering does not grow a stack from empty per nested run.
-    lower_frame_pool: std.ArrayList(std.ArrayList(BodyContext.LowerFrame)) = .empty,
+    lower_frame_pool: solve.ListPool(BodyContext.LowerFrame) = .{},
     /// Declaration-backing scope maps of finished nominal backings, emptied
     /// with their capacity kept for the next backing. Scope maps are never
     /// forked.
@@ -7311,7 +7303,6 @@ const Builder = struct {
     fn deinit(self: *Builder) void {
         self.resolution_profile.report();
         deinitSpecJobLanes(self.allocator, self.spec_job_lanes);
-        for (self.lower_frame_pool.items) |*frames| frames.deinit(self.allocator);
         self.lower_frame_pool.deinit(self.allocator);
         for (self.decl_scope_pool.items) |scope| {
             scope.deinit();
@@ -30929,14 +30920,9 @@ const BodyContext = struct {
     }
 
     fn runInst(self: *BodyContext, root: InstTask) Allocator.Error!InstResult {
-        // Reserve the slot this run's stack returns to before taking one.
         const spare = &self.builder.task_storage.inst_frames;
-        try spare.ensureUnusedCapacity(self.allocator, 1);
-        var frames: std.ArrayList(InstFrame) = spare.pop() orelse .empty;
-        defer {
-            frames.clearRetainingCapacity();
-            spare.appendAssumeCapacity(frames);
-        }
+        var frames = spare.take();
+        defer spare.give(self.allocator, &frames);
         errdefer {
             // Scopes nest, so the innermost frame releases first.
             var index = frames.items.len;
@@ -34819,8 +34805,7 @@ const BodyContext = struct {
 
     fn stepHostedEvidence(self: *BodyContext, task: *HostedEvidenceTask) Allocator.Error!LowerStep {
         if (!task.started) {
-            const spare = &self.builder.task_storage.evidence_frames;
-            task.frames = spare.pop() orelse .empty;
+            task.frames = self.builder.task_storage.evidence_frames.take();
             try task.frames.append(self.allocator, .{ .ctx = self, .task = task.root });
             task.started = true;
         }
@@ -35246,16 +35231,8 @@ const BodyContext = struct {
     /// drafting each nested callable it needs in place.
     fn runEvidence(self: *BodyContext, root: EvidenceTask) Allocator.Error!EvidenceResult {
         const spare = &self.builder.task_storage.evidence_frames;
-        spare.ensureUnusedCapacity(self.allocator, 1) catch |err| {
-            var unstarted: EvidenceFrame = .{ .ctx = self, .task = root };
-            self.releaseEvidenceFrame(&unstarted);
-            return err;
-        };
-        var frames: std.ArrayList(EvidenceFrame) = spare.pop() orelse .empty;
-        defer {
-            frames.clearRetainingCapacity();
-            spare.appendAssumeCapacity(frames);
-        }
+        var frames = spare.take();
+        defer spare.give(self.allocator, &frames);
         errdefer releaseEvidenceFrames(&frames);
         frames.append(self.allocator, .{ .ctx = self, .task = root }) catch |err| {
             var unstarted: EvidenceFrame = .{ .ctx = self, .task = root };
@@ -39437,11 +39414,8 @@ const BodyContext = struct {
     /// Run a lowering computation to completion on an explicit frame stack.
     fn runLower(self: *BodyContext, root: LowerTask) Allocator.Error!LowerResult {
         const frames_allocator = self.builder.allocator;
-        var frames = self.builder.lower_frame_pool.pop() orelse std.ArrayList(LowerFrame).empty;
-        defer {
-            frames.clearRetainingCapacity();
-            self.builder.lower_frame_pool.append(frames_allocator, frames) catch frames.deinit(frames_allocator);
-        }
+        var frames = self.builder.lower_frame_pool.take();
+        defer self.builder.lower_frame_pool.give(frames_allocator, &frames);
         errdefer {
             while (frames.pop()) |frame| {
                 var owned = frame;
@@ -39889,10 +39863,7 @@ const BodyContext = struct {
                     self.releaseEvidenceFrame(&unstarted);
                 }
                 releaseEvidenceFrames(&task.frames);
-                const spare = &self.builder.task_storage.evidence_frames;
-                task.frames.clearRetainingCapacity();
-                spare.append(self.allocator, task.frames) catch task.frames.deinit(self.allocator);
-                task.frames = .empty;
+                self.builder.task_storage.evidence_frames.give(self.allocator, &task.frames);
                 self.destroyLowerTaskBox(task);
             },
             .draft_callables => |task| {

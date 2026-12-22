@@ -1871,27 +1871,28 @@ const NominalBackingOccurrence = struct {
     arg_index: u32,
 };
 
-/// Emptied lists kept with their capacity for the graph's next per-node list
-/// of the same element type, so a graph reset and the next specialization
-/// reuse the previous one's lists.
-fn ListPool(comptime T: type) type {
+/// Emptied lists kept with their capacity for the next list of the same
+/// element type, so a graph reset and the next specialization reuse the
+/// previous one's lists. Any number of taken lists may be out at once, and
+/// they may come back in any order.
+pub fn ListPool(comptime T: type) type {
     return struct {
         const Self = @This();
         spare: std.ArrayList(std.ArrayList(T)) = .empty,
 
-        fn take(self: *Self) std.ArrayList(T) {
+        pub fn take(self: *Self) std.ArrayList(T) {
             return self.spare.pop() orelse .empty;
         }
 
         /// Keep `list` for reuse; a pool whose growth fails frees it.
-        fn give(self: *Self, allocator: Allocator, list: *std.ArrayList(T)) void {
+        pub fn give(self: *Self, allocator: Allocator, list: *std.ArrayList(T)) void {
             defer list.* = .empty;
             if (list.capacity == 0) return;
             list.clearRetainingCapacity();
             self.spare.append(allocator, list.*) catch list.deinit(allocator);
         }
 
-        fn deinit(self: *Self, allocator: Allocator) void {
+        pub fn deinit(self: *Self, allocator: Allocator) void {
             for (self.spare.items) |*list| list.deinit(allocator);
             self.spare.deinit(allocator);
         }
@@ -9594,6 +9595,25 @@ fn backingEql(left: ?InstBacking, right: ?InstBacking) bool {
 
 test "monotype solve declarations are referenced" {
     std.testing.refAllDecls(@This());
+}
+
+test "a list pool takes back every list that was out at once" {
+    const allocator = std.testing.allocator;
+    var pool: ListPool(u64) = .{};
+    defer pool.deinit(allocator);
+
+    var lists: [40]std.ArrayList(u64) = undefined;
+    for (&lists, 0..) |*list, index| {
+        list.* = pool.take();
+        try list.append(allocator, index);
+    }
+    for (&lists) |*list| pool.give(allocator, list);
+    try std.testing.expectEqual(lists.len, pool.spare.items.len);
+
+    var reused = pool.take();
+    defer pool.give(allocator, &reused);
+    try std.testing.expectEqual(@as(usize, 0), reused.items.len);
+    try std.testing.expect(reused.capacity != 0);
 }
 
 test "graph diagnostics count authoritative operations" {
