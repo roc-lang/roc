@@ -3469,12 +3469,12 @@ pub const StmtPlaceFacts = struct {
 
 /// The locals whose ownership places `stmt_id` uses, for an emission
 /// described by `ctx`: `placeBindingBorrowed(local)` says whether the
-/// emission binds a local borrowed, `placeContainsRefcounted(local)` whether
-/// its layout holds a refcounted value, and
+/// emission binds a local borrowed, `placeReadUsesUnit(target)` whether a
+/// projection into `target` uses the stored unit it reads, and
 /// `appendRestitutionBoundaryUses(stmt, uses)` names the parameters a
 /// restitution boundary hands back. Borrowed pure aliases, discriminant
-/// reads, and non-RC field reads only touch the inline representation and
-/// do not use the stored unit; whole-value operands and RC-bearing
+/// reads, non-RC field reads, and representation-only list field reads only
+/// touch the inline representation and do not use the stored unit; whole-value operands and RC-bearing
 /// projections of any place member do. An owned pure alias of a member
 /// retains through the place at its bind, so that bind is a use even though
 /// the alias itself then carries its own unit. String matches use only their
@@ -3494,7 +3494,7 @@ pub fn stmtPlaceUses(
         .assign_ref => |assign| switch (assign.op.kind) {
             .local => if (assign.op.source != assign.target and !ctx.placeBindingBorrowed(assign.target)) try uses.append(gpa, assign.op.source),
             .discriminant => {},
-            inline .field, .tag_payload, .tag_payload_struct => if (ctx.placeContainsRefcounted(assign.target)) try uses.append(gpa, assign.op.source),
+            inline .field, .tag_payload, .tag_payload_struct => if (ctx.placeReadUsesUnit(assign.target)) try uses.append(gpa, assign.op.source),
             inline .list_reinterpret, .nominal => if (!ctx.placeBindingBorrowed(assign.target)) try uses.append(gpa, assign.op.source),
         },
         inline .assign_call, .assign_low_level => |assign| try appendSpanLocals(store, gpa, uses, assign.args),
@@ -3602,8 +3602,8 @@ const ParamEmissionPlaces = struct {
         return self.solution.isBorrowed(local) and !self.overridden(local);
     }
 
-    pub fn placeContainsRefcounted(self: *const ParamEmissionPlaces, local: LIR.LocalId) bool {
-        return self.rc_local[@backingInt(local)];
+    pub fn placeReadUsesUnit(self: *const ParamEmissionPlaces, target: LIR.LocalId) bool {
+        return self.rc_local[@backingInt(target)] and !self.solution.isRepresentationListField(target);
     }
 
     pub fn appendRestitutionBoundaryUses(self: *const ParamEmissionPlaces, stmt: LIR.CFStmtId, uses: *std.ArrayList(LIR.LocalId)) Allocator.Error!void {

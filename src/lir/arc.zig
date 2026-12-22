@@ -6944,9 +6944,10 @@ const Inserter = struct {
         return self.isBindingBorrowed(local);
     }
 
-    /// Whether `local`'s layout holds a refcounted value, for `stmtPlaceUses`.
-    pub fn placeContainsRefcounted(self: *const Inserter, local: LIR.LocalId) bool {
-        return self.localContainsRefcounted(local);
+    /// Whether a projection into `target` uses the stored unit it reads, for
+    /// `stmtPlaceUses`.
+    pub fn placeReadUsesUnit(self: *const Inserter, target: LIR.LocalId) bool {
+        return self.localContainsRefcounted(target) and !self.solution.isRepresentationListField(target);
     }
 
     /// An emission with an outcome convention hands each restituted
@@ -20170,10 +20171,10 @@ test "RC specialization: owned-only field take demands an owned variant" {
     try testing.expectEqual(@as(usize, 1), f.countRc(field, .incref));
 }
 
-const ForwardAfter = enum { nothing, taken_field, other_field };
+const ForwardAfter = enum { nothing, taken_field, taken_field_length, other_field };
 
 test "RC specialization: a forward passes on an owned-variant benefit only where its callee can take the field uniquely" {
-    for ([_]ForwardAfter{ .nothing, .taken_field, .other_field }) |after| {
+    for ([_]ForwardAfter{ .nothing, .taken_field, .taken_field_length, .other_field }) |after| {
         try expectForwardBenefit(after);
     }
 }
@@ -20183,7 +20184,10 @@ test "RC specialization: a forward passes on an owned-variant benefit only where
 /// pair's last use, so a caller passing a dying pair demands owned variants
 /// of both. With `.taken_field`, `fwd` reads field 0 afterwards: an owned
 /// `fwd` must keep that field, so `leaf` would receive a shared unit of it,
-/// no variant gains anything, and none is emitted. With `.other_field`,
+/// no variant gains anything, and none is emitted. With
+/// `.taken_field_length`, `fwd` only measures field 0 afterwards, which reads
+/// the pair's saved bytes and not the field's unit, so the call is still the
+/// pair's last use and both variants are emitted. With `.other_field`,
 /// `fwd` reads field 1 afterwards: an owned `fwd` releases its unit of
 /// field 0 before the call (a whole move), so `leaf`'s owned variant takes
 /// the only unit and both variants are emitted.
@@ -20217,14 +20221,19 @@ fn expectForwardBenefit(after: ForwardAfter) (Allocator.Error || ResourceError |
     const fwd_after = if (after == .nothing)
         try f.ret(fwd_result)
     else blk: {
-        const fwd_ret = try f.ret(fwd_read_result);
-        const fwd_read_call = try f.store.addCFStmt(.{ .assign_call = .{
+        const fwd_use = if (after == .taken_field_length) try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = try f.local(.u64),
+            .op = .list_len,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_len.rcEffect()),
+            .args = try f.span(&.{fwd_field}),
+            .next = try f.ret(fwd_result),
+        } }, .test_fixture) else try f.store.addCFStmt(.{ .assign_call = .{
             .target = fwd_read_result,
             .proc = read,
             .args = try f.span(&.{fwd_field}),
-            .next = fwd_ret,
+            .next = try f.ret(fwd_read_result),
         } }, .test_fixture);
-        break :blk try f.assignRefField(fwd_field, fwd_param, if (after == .taken_field) 0 else 1, fwd_read_call);
+        break :blk try f.assignRefField(fwd_field, fwd_param, if (after == .other_field) 1 else 0, fwd_use);
     };
     const fwd_call = try f.store.addCFStmt(.{ .assign_call = .{
         .target = fwd_result,
