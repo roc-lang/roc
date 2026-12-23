@@ -17105,6 +17105,10 @@ bindings, the plain value: a dispatch edge checking instantiated no callable
 for (`EvidenceTargetInstantiation.monomorphic`), whose use is the target's
 own checked type, and a root, which its wrapper calls at the root's own
 type.
+Relating a signature to a use, and substituting a use's bindings into a type,
+visit only the parts from which a variable, a kind variable or a closed row
+node is reachable: the type store records of each interned type whether one is
+(`Store.isBindingFree`), and a type without any is its own instantiation.
 Every descriptor the body takes of a type containing such a node reads that
 input, so the position of a field or tag (`field_index`, `tag_index`) comes
 from the whole value's closed type through its nominal wrapper, and `dyn_eq`,

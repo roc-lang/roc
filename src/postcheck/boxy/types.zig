@@ -1355,7 +1355,15 @@ pub const Store = struct {
         try self.closed_flags.append(self.allocator, closed);
         const variable_free = self.inputVariableFree(node);
         try self.variable_free_flags.append(self.allocator, variable_free);
-        try self.binding_free_flags.append(self.allocator, variable_free and self.inputBindingFree(node));
+        const binding_free = variable_free and self.inputBindingFree(node);
+        // A closed remainder's fields or tags are the row's own, so
+        // instantiating a binding-free type leaves it as it is.
+        if (std.debug.runtime_safety and binding_free) switch (node) {
+            .record => |record| std.debug.assert(record.ext == null),
+            .tag_union => |tag_union| std.debug.assert(tag_union.ext == null),
+            .primitive, .empty_record, .tuple, .list, .box, .nominal, .function, .variable => {},
+        };
+        try self.binding_free_flags.append(self.allocator, binding_free);
         switch (node) {
             .tag_union => |tag_union| if (tag_union.ext == null and tag_union.tags.len == 2 and
                 std.mem.eql(u8, self.nameText(tag_union.tags[0].name), missing_label) and
@@ -2687,7 +2695,7 @@ test "a type is binding free when no variable or closed row node is reachable fr
     defer store.deinit();
     const number = try store.primitive(.u64);
     const name = try store.internName("a");
-    const fields = [_]Field{.{ .name = name, .ty = number, .kind = .required }};
+    const fields = [_]Field{.{ .name = name, .ty = number, .kind = .inline_slot }};
     const plain = try store.intern(.{ .record = .{ .fields = &fields, .ext = null } });
     const row_node = try store.intern(.{ .record = .{ .fields = &fields, .ext = null, .tail_node = 0 } });
     const open = try store.intern(.{ .record = .{ .fields = &fields, .ext = try store.variable(0) } });
