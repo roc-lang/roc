@@ -2081,16 +2081,22 @@ checker recovery. The recovery rules:
   (`hoist_roots.Body.valueless_binding`, output as a `hoisted_validation`
   root): the root evaluates the right-hand side for its effects up to where
   it crashes and archives nothing, so its result is unit-valued like any
-  validation root's, and no erroneous type is lowered. The binding's own
-  constant root has no concrete type and is never requested; nothing reads
-  it. Its `dbg` and other effects therefore run exactly once, at compile
-  time, in every lowering mode, and a crash with a message is reported as a
-  compile-time crash. The constant root's entry wrapper holds none of the
-  right-hand side's instantiation edges (Literal Arguments): the
-  valueless-binding root's wrapper holds them at that root's closed
-  instance, so a polymorphic constant the right-hand side reads is a root
-  there, never forwarded to the constant wrapper's scheme, which no caller
-  instantiates. A value whose annotation is erroneous is unannotated
+  validation root's, and no erroneous type is lowered. The binding's own root
+  is marked where it is published (`CompileTimeRootCompletion.valueless`) and
+  is never requested; nothing reads it. The right-hand side's `dbg` and other
+  effects therefore run exactly once, at compile time, in every lowering mode,
+  and a crash with a message is reported as a compile-time crash. Both roots'
+  entry wrappers hold the one right-hand side, and only the valueless-binding
+  root's runs, with no dictionary parameters, so the right-hand side's method
+  evidence never names a parameter of the binding's scheme: in
+  `handlers = { on_click: send, on_key: sned }` with `send = |x| x.dispatch()`
+  and `sned` undeclared, the requirement of the read of `send` resolves as one
+  no use fixes. The binding's own entry wrapper also holds none of the right-hand
+  side's instantiation edges (Literal Arguments): the valueless-binding root's
+  wrapper holds them at that root's closed instance, so a polymorphic constant
+  the right-hand side reads is a root there, never forwarded to the binding
+  wrapper's scheme, which no caller instantiates.
+  A value whose annotation is erroneous is unannotated
   here, because the annotation declares no type: its right-hand side is the
   runtime error and every use is erroneous at the use, so it binds nothing
   the same way, and no instance of it is ever evaluated at the annotation's
