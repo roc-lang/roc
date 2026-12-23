@@ -19153,12 +19153,24 @@ that a sibling reaches, including when the sibling re-defers. A flex receiver
 that only waits has nothing to restore. No snapshot survives from one attempt
 to the next; once the receiver grounds, its relations see the current graph.
 
-Repeated drains can leave an unchanged prefix of flex waits in queue order.
-The queue remains visible to diagnostics and boundary judgments. Skipping a
-visit requires that it would neither link nor settle a use, neither consume a
-settled callable nor resolve a receiver. A receiver changing class or kind,
-a rollback, a callable changing use owner, or a newly settled callable can
-invalidate that proof; it is not a test of whether the flex is quantified.
+Every checked expression drains the queue, so a drain leaves the entries that
+would wait exactly as before where they are: an unchanged prefix of the queue,
+in order, is parked. The queue remains visible to diagnostics and boundary
+judgments. Two kinds of entry park. One waits for a flex receiver to resolve.
+The other waits for a plain decision (Methods On Open Rows), such as `==` on a
+value whose data holds an uncommitted tail; without parking, each expression
+of a definition would walk the type of every value it compared so far.
+Skipping a visit requires that it would neither link nor settle a use, neither
+consume a settled callable nor resolve a receiver, and that an entry waiting
+for a plain decision would find the same undecided tail. The classes that
+proof reads are watched: the receiver, and for a plain decision also the end
+of the receiver's row and the classes leading from the receiver to the tail. A
+watched class changing kind or losing an occurrence, a watched tail being
+committed or quantified, a rollback, a callable changing use owner, or a newly
+settled callable invalidates it; whether a flex receiver is quantified does
+not. An entry whose row ends in a variable an annotation names is never
+parked on a plain decision, since that annotation may answer it. While a
+boundary decides plain methods, it visits every entry waiting for one.
 
 The accepted side is pinned by `issue 12970: returned callback preserves
 captured method requirements across a where use` and `issue 12970: an

@@ -1404,8 +1404,12 @@ dispatch_replayed_edges: std.ArrayListUnmanaged(u32) = .empty,
 use_instances: std.ArrayListUnmanaged(UseInstance) = .empty,
 use_owned_fns: std.ArrayListUnmanaged(Var) = .empty,
 use_instance_by_fn_var: collections.DenseMap(Var, u32),
-/// A previously owned callable changes which use would link or settle it.
+/// Counts the callables that changed owner, or gained one while a parked
+/// entry may hold them: which use would link or settle them changed.
 use_owner_changes: u64 = 0,
+/// One past the highest callable variable that a parked deferred entry has
+/// and no use owns. A callable below it that gains an owner may be parked.
+parked_unowned_end: u32 = 0,
 /// Scheme roots none of whose monomorphic structural nodes reaches a
 /// generalized variable; instantiating them needs no reachability walk.
 reach_free_schemes: collections.DenseMap(Var, void),
@@ -1725,7 +1729,10 @@ deciding_plain_rank: ?Rank = null,
 /// definition's boundary (`deciding_plain_rank`).
 plain_decisions_waiting: bool = false,
 /// The walk `waitsForPlainDecision` runs over a compared value's data.
-plain_wait_pending: std.ArrayListUnmanaged(Var) = .empty,
+plain_wait_pending: std.ArrayListUnmanaged(PlainWaitStep) = .empty,
+/// The classes the walk visited, in order. When it found an undecided tail,
+/// that is the last of them.
+plain_wait_visited: std.ArrayListUnmanaged(PlainWaitStep) = .empty,
 plain_wait_seen: collections.DenseMapUnmanaged(Var, void) = .empty,
 /// The variables `collectReachableVarsExcluding` has yet to visit.
 reachable_pending: std.ArrayListUnmanaged(Var) = .empty,
@@ -2288,6 +2295,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .use_owned_fns = .keyed,
     .use_instance_by_fn_var = .keyed,
     .use_owner_changes = .keyed,
+    .parked_unowned_end = .keyed,
     .own_dispatch_exprs = .keyed,
     .callee_use_calls = .keyed,
     .loop_dispatch_iterables = .keyed,
@@ -2402,6 +2410,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .deciding_plain_rank = .lexical,
     .plain_decisions_waiting = .settled,
     .plain_wait_pending = .scratch,
+    .plain_wait_visited = .scratch,
     .plain_wait_seen = .scratch,
     .reachable_pending = .scratch,
     .reach_sets = .scratch,
@@ -9199,6 +9208,10 @@ const PendingTupleAccess = struct {
 
 const TupleAccessResolution = enum { resolved, pending, rejected };
 
+/// A type `waitsForPlainDecision` reaches, and the visited class that holds
+/// it, by position in `plain_wait_visited`; none for the compared value.
+const PlainWaitStep = struct { var_: Var, from: collections.OptionalU32 };
+
 // env //
 
 /// Solver env
@@ -9219,12 +9232,19 @@ const Env = struct {
     /// env's clean prefix has accounted for.
     clean_log_cursor: usize = 0,
     clean_generation: u64 = 0,
-    /// A prefix left in place while its receivers are still flexible and
-    /// its already-linked, settled uses still own the same callables.
-    flex_len: usize = 0,
-    flex_generation: u64 = 0,
-    flex_use_changes: u64 = 0,
-    flex_settled_count: usize = 0,
+    /// How many leading deferred entries are parked: each waits for its
+    /// receiver to stop being flexible, or for a plain decision, and the
+    /// types that say so are watched, so a drain leaves the prefix in place
+    /// until one changes. No entry's use has linking or settling left, and
+    /// each callable keeps the owner it was parked with.
+    parked_len: usize = 0,
+    parked_generation: u64 = 0,
+    parked_use_changes: u64 = 0,
+    parked_settled_count: usize = 0,
+    /// The first parked entry that waits for a plain decision, and one past
+    /// the last. Both are meaningful below `parked_len` alone.
+    parked_plain_start: usize = std.math.maxInt(usize),
+    parked_plain_end: usize = 0,
     /// Clean-prefix positions by the triggers that may change their entries:
     /// `clean_index` holds the first link of each trigger's chain through
     /// `clean_links`, so forgetting the prefix clears two flat tables rather
@@ -9271,7 +9291,7 @@ const Env = struct {
     /// Entries at `len` and beyond moved or left the queue.
     fn truncateClean(self: *Env, len: usize) void {
         if (len < self.clean_len) self.clean_len = len;
-        self.flex_len = @min(self.flex_len, len);
+        self.parked_len = @min(self.parked_len, len);
     }
 
     /// Resets internal state of env and set rank to generalized
@@ -9284,7 +9304,7 @@ const Env = struct {
         try self.var_pool.ensureRanksThrough(to);
         self.deferred_static_dispatch_constraints.clearRetainingCapacity();
         self.clearClean();
-        self.flex_len = 0;
+        self.parked_len = 0;
     }
 
     fn rank(self: *const Env) Rank {
@@ -52228,7 +52248,7 @@ fn settleBoundaryLocalDerivedCodecRecords(
     defer open_in_interface.deinit(self.gpa);
 
     // A flex receiver contains no record fields or extensions to settle.
-    for (env.deferred_static_dispatch_constraints.items()[self.unchangedFlexPrefix(env)..]) |deferred| {
+    for (env.deferred_static_dispatch_constraints.items()[self.parkedFlexPrefix(env)..]) |deferred| {
         const codec_constraint = for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |constraint| {
             if (self.staticDispatchConstraintIsInactive(constraint)) continue;
             if (constraint.fn_name.eql(self.cir.idents.parser_for) or
@@ -52796,7 +52816,7 @@ fn dischargedDispatchRelationCount(
 /// `checkStaticDispatchConstraints` pass can make progress (it re-defers only
 /// still-flex receivers; every other receiver is consumed: fired or errored).
 fn anyDeferredDispatchReceiverResolved(self: *Self, env: *Env) Allocator.Error!bool {
-    for (env.deferred_static_dispatch_constraints.items()[self.unchangedFlexPrefix(env)..]) |deferred| {
+    for (env.deferred_static_dispatch_constraints.items()[self.parkedPrefix(env)..]) |deferred| {
         if (self.types.resolveVar(deferred.var_).desc.content == .flex) continue;
         if (deferred.waiting_on_target_def or deferred.waiting_on_repeated_state) continue;
         if (deferred.waiting_on_plain_decision and try self.waitsForPlainDecision(deferred.constraints, deferred.var_)) continue;
@@ -57988,7 +58008,8 @@ fn dispatchReplaySourceOwnsDerivation(self: *const Self, source: DispatchTargetI
 
 fn setUseOwner(self: *Self, fn_var: Var, use_idx: u32) Allocator.Error!void {
     const gop = try self.use_instance_by_fn_var.getOrPut(fn_var);
-    if (gop.found_existing and gop.value_ptr.* != use_idx) self.use_owner_changes += 1;
+    const changed = if (gop.found_existing) gop.value_ptr.* != use_idx else @backingInt(fn_var) < self.parked_unowned_end;
+    if (changed) self.use_owner_changes += 1;
     gop.value_ptr.* = use_idx;
 }
 
@@ -60254,10 +60275,10 @@ test "issue 13308: a retained flex dispatch wakes for its own receiver or callab
         .constraints = range,
     }, .current_group);
     try checker.checkStaticDispatchConstraintsFrom(&env, false, 0);
-    try std.testing.expectEqual(1, checker.unchangedFlexPrefix(&env));
+    try std.testing.expectEqual(1, checker.parkedPrefix(&env));
     // Quantifying a receiver does not itself select a method.
     try checker.types.setDescRank(checker.types.resolveDescIdx(receiver), .generalized);
-    try std.testing.expectEqual(1, checker.unchangedFlexPrefix(&env));
+    try std.testing.expectEqual(1, checker.parkedPrefix(&env));
 
     // A discarded probe must not leave a stale answer in either direction.
     const shape = try checker.types.freshFromContent(.{ .structure = .empty_record });
@@ -60269,7 +60290,7 @@ test "issue 13308: a retained flex dispatch wakes for its own receiver or callab
     checker.types.endProbeNo(&mark);
     try std.testing.expect(!try checker.anyDeferredDispatchReceiverResolved(&env));
     try checker.checkStaticDispatchConstraintsFrom(&env, false, 0);
-    try std.testing.expectEqual(1, checker.unchangedFlexPrefix(&env));
+    try std.testing.expectEqual(1, checker.parkedPrefix(&env));
 
     // A newly owning use must run its own replay/link checks before another
     // flex wait can be skipped. No receiver changed this time.
@@ -60277,54 +60298,167 @@ test "issue 13308: a retained flex dispatch wakes for its own receiver or callab
     next_use.state = .pending;
     try checker.use_instances.append(checker.gpa, next_use);
     try checker.setUseOwner(fn_var, use_idx + 1);
-    try std.testing.expectEqual(0, checker.unchangedFlexPrefix(&env));
-    try checker.extendFlexPrefix(&env);
-    try std.testing.expectEqual(0, checker.unchangedFlexPrefix(&env));
+    try std.testing.expectEqual(0, checker.parkedPrefix(&env));
+    try checker.extendParkedPrefix(&env);
+    try std.testing.expectEqual(0, checker.parkedPrefix(&env));
 
     // Settling the same callable in a sibling entry consumes this entry,
     // even though its receiver never left the flex class.
     checker.use_instances.items[use_idx + 1].state = .settled;
-    try checker.extendFlexPrefix(&env);
-    try std.testing.expectEqual(1, checker.unchangedFlexPrefix(&env));
+    try checker.extendParkedPrefix(&env);
+    try std.testing.expectEqual(1, checker.parkedPrefix(&env));
     try checker.settled_static_dispatch_failure_exprs.put(checker.gpa, fn_var, .none);
     try checker.checkStaticDispatchConstraintsFrom(&env, false, 0);
     try std.testing.expectEqual(0, env.deferred_static_dispatch_constraints.items().len);
 }
 
-fn unchangedFlexPrefix(self: *const Self, env: *const Env) usize {
-    return if (env.flex_generation == self.types.watchedClassGeneration() and
-        env.flex_use_changes == self.use_owner_changes and
-        env.flex_settled_count == self.settled_static_dispatch_failure_exprs.count())
-        env.flex_len
+test "a comparison waiting for a plain decision is parked until what it waits for changes" {
+    const TestEnv = @import("test/TestEnv.zig");
+    const Change = enum { none, unrelated, quantify_tail, commit_tail, fill_tail, end_row, own_callable };
+    for (std.enums.values(Change)) |change| {
+        var module = try TestEnv.initOpen("Parked", "value = {}");
+        defer module.deinit();
+        const checker = &module.checker;
+        checker.deciding_plain_rank = null;
+        var env = try Env.init(checker.gpa, .outermost);
+        defer env.deinit(checker.gpa);
+        // A pair of a plain row variable and a tag union that ends in an
+        // uncommitted tail: the comparison waits for the tail alone.
+        const unrelated = try checker.fresh(&env, Region.zero());
+        const row = try checker.fresh(&env, Region.zero());
+        const tail = try checker.freshFromContent(.{ .structure = .empty_tag_union }, &env, Region.zero());
+        try checker.types.markUncommittedTagTail(tail);
+        const elems = try checker.types.appendVars(&.{ row, tail });
+        const receiver = try checker.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = elems } } }, &env, Region.zero());
+        const fn_var = try checker.fresh(&env, Region.zero());
+        const range = try checker.types.appendStaticDispatchConstraints(&.{.{
+            .fn_var = fn_var,
+            .fn_name = checker.cir.idents.is_eq,
+            .origin = .method_call,
+        }});
+        try checker.enqueueDeferredDispatchConstraint(&env, .{ .var_ = receiver, .constraints = range }, .current_group);
+        try checker.checkStaticDispatchConstraintsFrom(&env, false, 0);
+        try std.testing.expectEqual(1, checker.parkedPrefix(&env));
+        // Its receiver holds data, so a consumer of flexible waits visits it.
+        try std.testing.expectEqual(0, checker.parkedFlexPrefix(&env));
+
+        // Leaving it in place still tells the boundary it has a decision.
+        checker.plain_decisions_waiting = false;
+        try checker.checkStaticDispatchConstraintsFrom(&env, false, 0);
+        try std.testing.expect(checker.plain_decisions_waiting);
+
+        switch (change) {
+            .none => {},
+            .unrelated => try checker.types.setVarContent(unrelated, .{ .structure = .empty_record }),
+            .quantify_tail => try checker.types.setDescRank(checker.types.resolveDescIdx(tail), .generalized),
+            .commit_tail => try checker.types.commitUncommittedTagTail(tail),
+            .fill_tail => try checker.types.setVarContent(tail, .{ .structure = .empty_record }),
+            .end_row => try checker.types.setVarContent(receiver, .err),
+            .own_callable => try checker.setUseOwner(fn_var, 0),
+        }
+        try std.testing.expectEqual(@as(usize, switch (change) {
+            .none, .unrelated => 1,
+            .quantify_tail, .commit_tail, .fill_tail, .end_row, .own_callable => 0,
+        }), checker.parkedPrefix(&env));
+
+        // A boundary deciding plain methods visits every entry that waits.
+        checker.deciding_plain_rank = .outermost;
+        try std.testing.expectEqual(0, checker.parkedPrefix(&env));
+    }
+}
+
+/// How many leading deferred entries of `env` a drain would retain again
+/// exactly as they are (design.md "Frozen Scheme Relations Keep Enclosing
+/// Variables Monomorphic").
+fn parkedPrefix(self: *const Self, env: *const Env) usize {
+    // While a boundary decides plain methods, whether an entry waits for a
+    // plain decision depends on that boundary's rank.
+    if (self.deciding_plain_rank != null) return self.parkedFlexPrefix(env);
+    return if (env.parked_generation == self.types.watchedClassGeneration() and
+        env.parked_use_changes == self.use_owner_changes and
+        env.parked_settled_count == self.settled_static_dispatch_failure_exprs.count())
+        env.parked_len
     else
         0;
 }
 
-/// A stable prefix must need no use linking, whole-use settling or dispatch.
-/// Every indexed relation still has its exact position and ownership, so all
-/// other queue consumers (including failure attribution) see the live queue.
-fn extendFlexPrefix(self: *Self, env: *Env) Allocator.Error!void {
+/// How many leading deferred entries of `env` are parked on a flexible
+/// receiver.
+fn parkedFlexPrefix(self: *const Self, env: *const Env) usize {
+    return if (env.parked_generation == self.types.watchedClassGeneration() and
+        env.parked_use_changes == self.use_owner_changes and
+        env.parked_settled_count == self.settled_static_dispatch_failure_exprs.count())
+        @min(env.parked_len, env.parked_plain_start)
+    else
+        0;
+}
+
+/// Park the entries that continue `env`'s parked prefix. A parked entry must
+/// need no use linking, whole-use settling or dispatch. Every indexed relation
+/// still has its exact position and ownership, so all other queue consumers
+/// (including failure attribution) see the live queue.
+fn extendParkedPrefix(self: *Self, env: *Env) Allocator.Error!void {
     if (self.settling_use != null or self.probe_depth != 0) return;
-    env.flex_len = self.unchangedFlexPrefix(env);
-    env.flex_generation = self.types.watchedClassGeneration();
-    env.flex_use_changes = self.use_owner_changes;
-    env.flex_settled_count = self.settled_static_dispatch_failure_exprs.count();
-    for (env.deferred_static_dispatch_constraints.items()[env.flex_len..]) |entry| {
-        if (entry.retained != .flex or entry.waiting_on_target_def) break;
-        const receiver = self.types.resolveVarWord(entry.var_);
-        if (receiver.word.kind != .flex) break;
+    env.parked_len = self.parkedPrefix(env);
+    if (env.parked_plain_start >= env.parked_len) {
+        env.parked_plain_start = std.math.maxInt(usize);
+        env.parked_plain_end = 0;
+    }
+    env.parked_generation = self.types.watchedClassGeneration();
+    env.parked_use_changes = self.use_owner_changes;
+    env.parked_settled_count = self.settled_static_dispatch_failure_exprs.count();
+    for (env.deferred_static_dispatch_constraints.items()[env.parked_len..]) |entry| {
+        if (entry.waiting_on_target_def) return;
+        const constraints = self.types.sliceStaticDispatchConstraints(entry.constraints);
         var owner: ?u32 = null;
-        for (self.types.sliceStaticDispatchConstraints(entry.constraints)) |constraint| {
+        var unowned_end: u32 = 0;
+        for (constraints) |constraint| {
             if (self.settled_static_dispatch_failure_exprs.contains(constraint.fn_var)) return;
-            const idx = self.use_instance_by_fn_var.get(constraint.fn_var) orelse return;
+            const idx = self.use_instance_by_fn_var.get(constraint.fn_var) orelse {
+                unowned_end = @max(unowned_end, @backingInt(constraint.fn_var) + 1);
+                continue;
+            };
             if (owner != null and owner != idx) return;
             owner = idx;
         }
-        const use = self.use_instances.items[owner.?];
-        if (use.state != .settled or !use.deferred_linked) break;
-        try self.types.watchClassKind(receiver.desc_idx);
-        env.flex_len += 1;
+        if (owner) |idx| {
+            const use = self.use_instances.items[idx];
+            if (unowned_end != 0 or use.state != .settled or !use.deferred_linked) return;
+        }
+        if (entry.retained == .flex) {
+            const receiver = self.types.resolveVarWord(entry.var_);
+            if (receiver.word.kind != .flex) return;
+            try self.types.watchClass(receiver.desc_idx);
+        } else {
+            if (!entry.waiting_on_plain_decision or self.deciding_plain_rank != null) return;
+            if (!try self.watchPlainDecision(entry)) return;
+            env.parked_plain_start = @min(env.parked_plain_start, env.parked_len);
+            env.parked_plain_end = env.parked_len + 1;
+        }
+        self.parked_unowned_end = @max(self.parked_unowned_end, unowned_end);
+        env.parked_len += 1;
     }
+}
+
+/// Watch every class that `entry`'s wait for a plain decision depends on,
+/// and return whether it waits for one: its receiver, the end of the
+/// receiver's row, and the classes that lead from the receiver to the
+/// undecided tail.
+fn watchPlainDecision(self: *Self, entry: DeferredConstraintCheck) Allocator.Error!bool {
+    // Whether a row an annotation names answers the entry depends on its
+    // callables too, which are not watched.
+    if (self.annotatedOpenRowOf(entry.var_) != null) return false;
+    const receiver = self.types.resolveThroughAliases(entry.var_);
+    if (!try self.waitsForPlainDecision(entry.constraints, receiver.var_)) return false;
+    try self.types.watchClass(self.types.resolveVar(entry.var_).desc_idx);
+    if (self.rowFinalExt(receiver.var_)) |ext| try self.types.watchClass(self.types.resolveVar(ext).desc_idx);
+    const visited = self.plain_wait_visited.items;
+    var step: collections.OptionalU32 = .some(@intCast(visited.len - 1));
+    while (step.get()) |index| {
+        try self.types.watchClass(self.types.resolveVar(visited[index].var_).desc_idx);
+        step = visited[index].from;
+    }
+    return true;
 }
 
 fn beginStaticDispatchDrain(self: *Self, is_numeric_default_pass: bool, start: usize) StaticDispatchDrain {
@@ -60370,13 +60504,16 @@ fn resumeStaticDispatchDrain(
     var initial_owner: problem.RelationOwner = .none;
     if (drain.index == drain.start and drain.stopped_children == null and !self.commit_probe_active) {
         self.syncCleanDeferredPrefix(env);
-        const flex = if (self.settling_use == null and self.probe_depth == 0 and self.use_settled_entries.count() == 0) self.unchangedFlexPrefix(env) else 0;
-        const clean = @max(flex, env.clean_len);
+        const parked = if (self.settling_use == null and self.probe_depth == 0 and self.use_settled_entries.count() == 0) self.parkedPrefix(env) else 0;
+        const clean = @max(parked, env.clean_len);
         if (drain.start < clean) {
             // Linking or replaying the first actual entry occurs before it
-            // takes over the relation. Preserve the last skipped flex wait's
+            // takes over the relation. Preserve the last parked entry's
             // attribution just as processing it would.
-            if (flex > env.clean_len) initial_owner = env.deferred_static_dispatch_constraints.items()[flex - 1].relation_owner;
+            if (parked > env.clean_len) initial_owner = env.deferred_static_dispatch_constraints.items()[parked - 1].relation_owner;
+            // The boundary that decides plain methods has these entries to
+            // decide, as visiting them would tell it.
+            if (env.parked_plain_start < parked and env.parked_plain_end > drain.start) self.plain_decisions_waiting = true;
             drain.start = clean;
             drain.index = clean;
         }
@@ -60489,7 +60626,7 @@ fn resumeStaticDispatchDrain(
     self.scratch_deferred_static_dispatch_constraints.clearFrom(scratch_deferred_top);
     if (!self.commit_probe_active) {
         try self.extendCleanDeferredPrefix(env, start);
-        try self.extendFlexPrefix(env);
+        try self.extendParkedPrefix(env);
     }
 
     // A discarded instantiating probe must leave checker side tables untouched
@@ -63044,6 +63181,7 @@ fn decideOpenRowAsPlain(self: *Self, row: Var, env: *Env) Allocator.Error!bool {
 /// boundary decides them, once everything inside it, its annotation
 /// included, has said what the value is (design.md "Methods On Open Rows").
 fn waitsForPlainDecision(self: *Self, constraints_range: StaticDispatchConstraint.SafeList.Range, receiver: Var) Allocator.Error!bool {
+    const visited = &self.plain_wait_visited;
     const resolved = self.types.resolveVar(receiver);
     if (resolved.desc.content != .structure) return false;
     var compares = false;
@@ -63058,7 +63196,14 @@ fn waitsForPlainDecision(self: *Self, constraints_range: StaticDispatchConstrain
     switch (resolved.desc.content.structure) {
         .record, .tag_union => if (other) {
             if (self.rowFinalExt(resolved.var_)) |ext| {
-                if (self.plainTailUndecided(ext)) return true;
+                if (self.plainTailUndecided(ext)) {
+                    visited.clearRetainingCapacity();
+                    try visited.appendSlice(self.gpa, &.{
+                        .{ .var_ = resolved.var_, .from = .none },
+                        .{ .var_ = ext, .from = .some(0) },
+                    });
+                    return true;
+                }
             }
         },
         .empty_record, .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => {},
@@ -63068,25 +63213,30 @@ fn waitsForPlainDecision(self: *Self, constraints_range: StaticDispatchConstrain
     seen.clearRetainingCapacity();
     const pending = &self.plain_wait_pending;
     pending.clearRetainingCapacity();
-    try pending.append(self.gpa, resolved.var_);
-    while (pending.pop()) |var_| {
-        const current = self.types.resolveVar(var_);
+    visited.clearRetainingCapacity();
+    try pending.append(self.gpa, .{ .var_ = resolved.var_, .from = .none });
+    while (pending.pop()) |step| {
+        const current = self.types.resolveVar(step.var_);
         if ((try seen.getOrPut(self.gpa, current.var_)).found_existing) continue;
+        const from: collections.OptionalU32 = .some(@intCast(visited.items.len));
+        try visited.append(self.gpa, .{ .var_ = current.var_, .from = step.from });
         if (self.plainTailUndecided(current.var_)) return true;
         switch (current.desc.content) {
             .flex, .rigid, .field_presence, .err => {},
-            .alias => |alias| try pending.append(self.gpa, self.types.getAliasBackingVar(alias)),
+            .alias => |alias| try pending.append(self.gpa, .{ .var_ = self.types.getAliasBackingVar(alias), .from = from }),
             .structure => |flat| switch (flat) {
                 .record => |record| {
-                    for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| try pending.append(self.gpa, presence.typeVar());
-                    try pending.append(self.gpa, record.ext);
+                    for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| try pending.append(self.gpa, .{ .var_ = presence.typeVar(), .from = from });
+                    try pending.append(self.gpa, .{ .var_ = record.ext, .from = from });
                 },
-                .tuple => |tuple| try pending.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
+                .tuple => |tuple| for (self.types.sliceVars(tuple.elems)) |elem| try pending.append(self.gpa, .{ .var_ = elem, .from = from }),
                 .tag_union => |tag_union| {
-                    for (self.types.getTagsSlice(tag_union.tags).items(.args)) |args| try pending.appendSlice(self.gpa, self.types.sliceVars(args));
-                    try pending.append(self.gpa, tag_union.ext);
+                    for (self.types.getTagsSlice(tag_union.tags).items(.args)) |args| {
+                        for (self.types.sliceVars(args)) |arg| try pending.append(self.gpa, .{ .var_ = arg, .from = from });
+                    }
+                    try pending.append(self.gpa, .{ .var_ = tag_union.ext, .from = from });
                 },
-                .nominal_type => |nominal| try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal)),
+                .nominal_type => |nominal| for (self.types.sliceNominalArgs(nominal)) |arg| try pending.append(self.gpa, .{ .var_ = arg, .from = from }),
                 .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => {},
             },
         }

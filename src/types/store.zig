@@ -150,8 +150,16 @@ const TagTailClosingEntry = struct {
     closing: TagTailClosing,
 };
 
-/// Watched class kinds. Changing one or relinking one of its slots advances
-/// the generation for every consumer; a rank or flag write changes no kind.
+/// Whether a class is an uncommitted record or tag tail that no boundary has
+/// quantified.
+fn openUncommittedTail(word: Desc.Word) bool {
+    const flags = word.flags();
+    return (flags.uncommitted_record_tail or flags.uncommitted_tag_tail) and word.rank != .generalized;
+}
+
+/// Watched classes. Changing one's kind, relinking one of its slots, or
+/// deciding or quantifying one that is an uncommitted tail advances the
+/// generation for every consumer. No other rank or flag write does.
 const ClassWatch = struct {
     watched: std.DynamicBitSetUnmanaged = .{},
     watched_list: std.ArrayListUnmanaged(u32) = .empty,
@@ -2034,7 +2042,8 @@ pub const Store = struct {
         // whole row that keeps the class an empty tag union must carry it.
         std.debug.assert(!self.descs.getWord(idx).unlistedTagsTail() or row.word.kind != .empty_tag_union or row.word.unlistedTagsTail());
         try self.journalDescWrite(family, idx);
-        if (self.descs.getWord(idx).kind != row.word.kind) self.class_watch.noteWrite(idx);
+        const old_word = self.descs.getWord(idx);
+        if (old_word.kind != row.word.kind or openUncommittedTail(old_word) != openUncommittedTail(row.word)) self.class_watch.noteWrite(idx);
         if ((self.settled_descs.contains(idx) or self.function_free_descs.contains(idx)) and
             !DescStore.sameContent(self.descs.getRow(idx), row))
         {
@@ -2054,7 +2063,9 @@ pub const Store = struct {
 
     /// `setDescWord` without the frozen-class guard, for freezing and thawing.
     inline fn setDescWordUnguarded(self: *Self, comptime family: WriteFamily, idx: DescStore.Idx, word: Desc.Word) Allocator.Error!void {
-        std.debug.assert(word.kind == self.descs.getWord(idx).kind and word.literal() == self.descs.getWord(idx).literal());
+        const old_word = self.descs.getWord(idx);
+        std.debug.assert(word.kind == old_word.kind and word.literal() == old_word.literal());
+        if (openUncommittedTail(old_word) != openUncommittedTail(word)) self.class_watch.noteWrite(idx);
         try self.journalDescWrite(family, idx);
         self.descs.setWord(idx, word);
     }
@@ -2084,13 +2095,15 @@ pub const Store = struct {
         for (vars) |var_| try self.settled_descs.insert(self.gpa, self.resolveVar(var_).desc_idx);
     }
 
-    /// A change of content kind, an occurrence leaving its class, or rollback
-    /// invalidates every kind read made under the previous generation.
-    pub fn watchClassKind(self: *Self, class: DescStore.Idx) Allocator.Error!void {
+    /// Watch a class's kind and, for an uncommitted tail, whether it is still
+    /// neither committed nor quantified. A change of either, an occurrence
+    /// leaving the class, or rollback invalidates every such read made under
+    /// the previous generation.
+    pub fn watchClass(self: *Self, class: DescStore.Idx) Allocator.Error!void {
         try self.class_watch.watch(self.gpa, class);
     }
 
-    /// The generation under which the watched kinds are still valid.
+    /// The generation under which reads of the watched classes are still valid.
     pub fn watchedClassGeneration(self: *const Self) u64 {
         return self.class_watch.generation;
     }
