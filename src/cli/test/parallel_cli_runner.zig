@@ -6565,7 +6565,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 11995: roc build --opt=dev default-platform executable for a glibc target runs", .body = .{ .custom = .issue_11995_build_default_app_glibc_dev } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default-platform executable receives args (interpreter)", .backend = .interpreter, .body = .{ .custom = .build_default_app_interpreter_args } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build writes intermediates only to its own scratch directory (interpreter)", .backend = .interpreter, .body = .{ .custom = .build_interpreter_owns_intermediates } },
-    .{ .id = 0, .suite = .subcommands, .name = "roc build --opt=speed objects call only private runtime routines and leave only roc_ symbols for every native target", .timeout_ms = 600_000, .body = .{ .custom = .llvm_objects_leave_only_roc_symbols } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc build --opt=speed and --opt=size objects call only private runtime routines and leave only roc_ symbols for every native target", .timeout_ms = 600_000, .body = .{ .custom = .llvm_objects_leave_only_roc_symbols } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build fails with file not found error", .body = .{ .command = .{ .args = &.{"build"}, .roc_file = "nonexistent_file.roc", .exit = .failure, .contains_any = &.{.{ .needles = &.{ .{ .stream = .stderr, .text = "FileNotFound" }, .{ .stream = .stderr, .text = "not found" }, .{ .stream = .stderr, .text = "not found" }, .{ .stream = .stderr, .text = "Failed" } } }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build fails with invalid target error", .body = .{ .command = .{ .args = &.{ "build", "--target=invalid_target_name" }, .roc_file = "test/int/app.roc", .exit = .failure, .contains_any = &.{.{ .needles = &.{ .{ .stream = .stderr, .text = "Invalid target" }, .{ .stream = .stderr, .text = "invalid" } } }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build wasm32 shared module succeeds for list builtins", .body = .{ .command = .{ .args = &.{ "build", "--target=wasm32", "--no-cache" }, .roc_file = "test/wasm/list_builtin_static_lib_app.roc", .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "FunctionTypeMismatch" }, .{ .stream = .stderr, .text = "panic" } } } } },
@@ -18602,11 +18602,14 @@ fn customBuildInterpreterOwnsIntermediates(
     return null;
 }
 
-/// A native target `roc build --opt=speed` builds for, and the routines LLVM's
+/// A native target an optimized `roc build` builds for, and the routines LLVM's
 /// code generator calls from the test program's code on that target.
 const LlvmRuntimeTarget = struct {
     name: []const u8,
+    /// Routines an `--opt=speed` object calls.
     called: []const []const u8,
+    /// Routines an `--opt=size` object calls.
+    called_for_size: []const []const u8 = &.{},
     /// Routines the object must define although no relocation refers to them.
     defined: []const []const u8 = &.{},
     /// A glibc target links dynamically against libc, so roc builds for it
@@ -18618,25 +18621,29 @@ const llvm_runtime_base = [_][]const u8{ "memcpy", "memmove", "memset", "fmod", 
 const llvm_runtime_base_v1 = llvm_runtime_base ++ [_][]const u8{ "floor", "floorf", "ceil", "ceilf", "trunc", "truncf" };
 const llvm_runtime_base_chkstk = llvm_runtime_base ++ [_][]const u8{"__chkstk"};
 
+/// Except on Windows and arm64 macOS, LLVM shifts a 128-bit integer by a
+/// runtime amount through a call when it optimizes for size.
+const llvm_runtime_wide_shifts = [_][]const u8{ "__ashlti3", "__lshrti3", "__ashrti3" };
+
 const llvm_runtime_targets = [_]LlvmRuntimeTarget{
-    .{ .name = "x64musl", .called = &llvm_runtime_base },
-    .{ .name = "x64v1musl", .called = &llvm_runtime_base_v1 },
-    .{ .name = "x64glibc", .called = &llvm_runtime_base, .glibc = true },
-    .{ .name = "x64v1glibc", .called = &llvm_runtime_base_v1, .glibc = true },
-    .{ .name = "x64freebsd", .called = &llvm_runtime_base },
-    .{ .name = "x64v1freebsd", .called = &llvm_runtime_base_v1 },
-    .{ .name = "x64netbsd", .called = &llvm_runtime_base },
-    .{ .name = "x64v1netbsd", .called = &llvm_runtime_base_v1 },
-    .{ .name = "x64mac", .called = &llvm_runtime_base },
-    .{ .name = "x64v1mac", .called = &llvm_runtime_base_v1 },
+    .{ .name = "x64musl", .called = &llvm_runtime_base, .called_for_size = &llvm_runtime_wide_shifts },
+    .{ .name = "x64v1musl", .called = &llvm_runtime_base_v1, .called_for_size = &llvm_runtime_wide_shifts },
+    .{ .name = "x64glibc", .called = &llvm_runtime_base, .called_for_size = &llvm_runtime_wide_shifts, .glibc = true },
+    .{ .name = "x64v1glibc", .called = &llvm_runtime_base_v1, .called_for_size = &llvm_runtime_wide_shifts, .glibc = true },
+    .{ .name = "x64freebsd", .called = &llvm_runtime_base, .called_for_size = &llvm_runtime_wide_shifts },
+    .{ .name = "x64v1freebsd", .called = &llvm_runtime_base_v1, .called_for_size = &llvm_runtime_wide_shifts },
+    .{ .name = "x64netbsd", .called = &llvm_runtime_base, .called_for_size = &llvm_runtime_wide_shifts },
+    .{ .name = "x64v1netbsd", .called = &llvm_runtime_base_v1, .called_for_size = &llvm_runtime_wide_shifts },
+    .{ .name = "x64mac", .called = &llvm_runtime_base, .called_for_size = &llvm_runtime_wide_shifts },
+    .{ .name = "x64v1mac", .called = &llvm_runtime_base_v1, .called_for_size = &llvm_runtime_wide_shifts },
     .{ .name = "x64win", .called = &llvm_runtime_base_chkstk, .defined = &.{"_fltused"} },
     .{ .name = "x64v1win", .called = &(llvm_runtime_base_v1 ++ [_][]const u8{"__chkstk"}), .defined = &.{"_fltused"} },
     .{ .name = "x64mingw", .called = &(llvm_runtime_base ++ [_][]const u8{"___chkstk_ms"}) },
     .{ .name = "x64v1mingw", .called = &(llvm_runtime_base_v1 ++ [_][]const u8{"___chkstk_ms"}) },
-    .{ .name = "arm64musl", .called = &llvm_runtime_base },
-    .{ .name = "arm64v1musl", .called = &llvm_runtime_base },
-    .{ .name = "arm64glibc", .called = &llvm_runtime_base, .glibc = true },
-    .{ .name = "arm64v1glibc", .called = &llvm_runtime_base, .glibc = true },
+    .{ .name = "arm64musl", .called = &llvm_runtime_base, .called_for_size = &llvm_runtime_wide_shifts },
+    .{ .name = "arm64v1musl", .called = &llvm_runtime_base, .called_for_size = &llvm_runtime_wide_shifts },
+    .{ .name = "arm64glibc", .called = &llvm_runtime_base, .called_for_size = &llvm_runtime_wide_shifts, .glibc = true },
+    .{ .name = "arm64v1glibc", .called = &llvm_runtime_base, .called_for_size = &llvm_runtime_wide_shifts, .glibc = true },
     .{ .name = "arm64mac", .called = &(llvm_runtime_base ++ [_][]const u8{"bzero"}) },
     .{ .name = "arm64win", .called = &llvm_runtime_base_chkstk },
     .{ .name = "arm64v1win", .called = &llvm_runtime_base_chkstk },
@@ -18646,7 +18653,7 @@ const llvm_runtime_targets = [_]LlvmRuntimeTarget{
 
 const llvm_private_runtime_expected_stdout =
     "0.5 0.5 3 4 4 3 4 4 1.8708286933869707 1.8708287 7\n" ++
-    "7999999999999999999972 399999999999999999998 3 400000000000000000001 2 0 7999999999999999999972 500000000000000000001 2e21 2e21 3 3\n" ++
+    "7999999999999999999972 399999999999999999998 3 400000000000000000001 2 0 7999999999999999999972 499999999999999999998 500000000000000000001 2e21 2e21 3 3\n" ++
     "1199999999 0 0 6000000005 6000000000 3 3\n" ++
     "9.0 0.6 3\n" ++
     "3998 1999 2003 2001 8192 134217728 1026.5";
@@ -18673,9 +18680,12 @@ fn isPrivateRuntimeCode(name: []const u8) bool {
     return std.mem.startsWith(u8, name, "compiler_rt.") or std.mem.startsWith(u8, name, "llvm_private_runtime.");
 }
 
-/// The single kept app object a `--keep-temp` build for `target` left under `cache_path`.
-fn findKeptLlvmAppObject(io: std.Io, allocator: Allocator, cache_path: []const u8, target: []const u8) CliRunnerError!?[]const u8 {
-    const prefix = try std.fmt.allocPrint(allocator, "roc_app_llvm_{s}_speed_", .{target});
+/// An optimization mode that builds through LLVM.
+const LlvmOpt = enum { speed, size };
+
+/// The single kept app object a `--keep-temp` build for `target` and `opt` left under `cache_path`.
+fn findKeptLlvmAppObject(io: std.Io, allocator: Allocator, cache_path: []const u8, target: []const u8, opt: LlvmOpt) CliRunnerError!?[]const u8 {
+    const prefix = try std.fmt.allocPrint(allocator, "roc_app_llvm_{s}_{s}_", .{ target, @tagName(opt) });
     var cache_dir = try std.Io.Dir.cwd().openDir(io, cache_path, .{ .iterate = true });
     defer cache_dir.close(io);
     var walker = try cache_dir.walk(allocator);
@@ -18693,10 +18703,11 @@ fn findKeptLlvmAppObject(io: std.Io, allocator: Allocator, cache_path: []const u
 
 /// LLVM's code generator lowers some operations to calls (block copies and
 /// fills, float remainders, rounding on a CPU without rounding instructions,
-/// stack probes on Windows). For every native target, the test program's
-/// object must call each of those routines from its own code, define each
-/// one locally, and leave no symbol but a `roc_*` one undefined. The program
-/// built for this host must also print the right results.
+/// stack probes on Windows, 128-bit shifts when optimizing for size). For every
+/// native target and both optimized modes, the test program's object must call
+/// each of those routines from its own code, define each one locally, and leave
+/// no symbol but a `roc_*` one undefined. The program built for this host must
+/// also print the right results.
 fn customLlvmObjectsLeaveOnlyRocSymbols(
     io: std.Io,
     allocator: Allocator,
@@ -18707,58 +18718,68 @@ fn customLlvmObjectsLeaveOnlyRocSymbols(
     const roc_file = "test/cli/LlvmPrivateRuntimeRoutines.roc";
     for (llvm_runtime_targets) |target| {
         if (target.glibc and builtin.os.tag != .linux) continue;
-        const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, target.name }) catch |err|
-            return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
-        const out_arg = outputArg(allocator, output_path) catch |err|
-            return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
-        const target_arg = std.fmt.allocPrint(allocator, "--target={s}", .{target.name}) catch |err|
-            return customInfraFailure(allocator, timer, "failed to allocate target arg: {}", .{err});
+        for (std.enums.values(LlvmOpt)) |opt| {
+            const output_name = std.fmt.allocPrint(allocator, "{s}_{t}", .{ target.name, opt }) catch |err|
+                return customInfraFailure(allocator, timer, "failed to allocate output name: {}", .{err});
+            const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, output_name }) catch |err|
+                return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
+            const out_arg = outputArg(allocator, output_path) catch |err|
+                return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
+            const opt_arg = std.fmt.allocPrint(allocator, "--opt={s}", .{@tagName(opt)}) catch |err|
+                return customInfraFailure(allocator, timer, "failed to allocate opt arg: {}", .{err});
+            const target_arg = std.fmt.allocPrint(allocator, "--target={s}", .{target.name}) catch |err|
+                return customInfraFailure(allocator, timer, "failed to allocate target arg: {}", .{err});
 
-        if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
-            .args = &.{ "build", "--opt=speed", "--no-cache", "--keep-temp", target_arg, out_arg },
-            .roc_file = roc_file,
-            .contains = &.{.{ .stream = .stdout, .text = "successfully building" }},
-        })) |failure| return failure;
+            if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+                .args = &.{ "build", opt_arg, "--no-cache", "--keep-temp", target_arg, out_arg },
+                .roc_file = roc_file,
+                .contains = &.{.{ .stream = .stdout, .text = "successfully building" }},
+            })) |failure| return failure;
 
-        const object_path = (findKeptLlvmAppObject(io, allocator, env.dirs.roc_cache_dir, target.name) catch |err|
-            return customInfraFailure(allocator, timer, "failed to search the compiler cache: {}", .{err})) orelse
-            return customFailure(allocator, timer, "{s}: expected exactly one kept LLVM app object in {s}", .{ target.name, env.dirs.roc_cache_dir });
-        const bytes = std.Io.Dir.cwd().readFileAlloc(io, object_path, allocator, .unlimited) catch |err|
-            return customInfraFailure(allocator, timer, "failed to read {s}: {}", .{ object_path, err });
-        const object = object_symbols.read(allocator, bytes) catch |err|
-            return customFailure(allocator, timer, "{s}: failed to read {s}: {}", .{ target.name, object_path, err });
+            const object_path = (findKeptLlvmAppObject(io, allocator, env.dirs.roc_cache_dir, target.name, opt) catch |err|
+                return customInfraFailure(allocator, timer, "failed to search the compiler cache: {}", .{err})) orelse
+                return customFailure(allocator, timer, "{s} {t}: expected exactly one kept LLVM app object in {s}", .{ target.name, opt, env.dirs.roc_cache_dir });
+            const bytes = std.Io.Dir.cwd().readFileAlloc(io, object_path, allocator, .unlimited) catch |err|
+                return customInfraFailure(allocator, timer, "failed to read {s}: {}", .{ object_path, err });
+            const object = object_symbols.read(allocator, bytes) catch |err|
+                return customFailure(allocator, timer, "{s} {t}: failed to read {s}: {}", .{ target.name, opt, object_path, err });
 
-        for (object.undefined) |name| {
-            if (!std.mem.startsWith(u8, name, "roc_")) {
-                return customFailure(allocator, timer, "{s}: {s} leaves {s} for its platform to supply", .{ target.name, object_path, name });
+            for (object.undefined) |name| {
+                if (!std.mem.startsWith(u8, name, "roc_")) {
+                    return customFailure(allocator, timer, "{s} {t}: {s} leaves {s} for its platform to supply", .{ target.name, opt, object_path, name });
+                }
             }
+            const called_routines = switch (opt) {
+                .speed => target.called,
+                .size => target.called_for_size,
+            };
+            for (called_routines) |routine| {
+                if (!object.definesLocally(routine)) {
+                    return customFailure(allocator, timer, "{s} {t}: {s} does not define {s} locally", .{ target.name, opt, object_path, routine });
+                }
+                const called = for (object.references) |reference| {
+                    if (std.mem.eql(u8, reference.target, routine) and !isPrivateRuntimeCode(reference.source)) break true;
+                } else false;
+                if (!called) {
+                    return customFailure(allocator, timer, "{s} {t}: no code generated for the program in {s} calls {s}", .{ target.name, opt, object_path, routine });
+                }
+            }
+            for (target.defined) |routine| {
+                if (!object.defines(routine)) {
+                    return customFailure(allocator, timer, "{s} {t}: {s} does not define {s}", .{ target.name, opt, object_path, routine });
+                }
+            }
+
+            const host_target = llvmRuntimeHostTarget() orelse continue;
+            if (!std.mem.eql(u8, host_target, target.name)) continue;
+            const executable_path = runnableOutputPath(io, allocator, output_path) catch |err|
+                return customInfraFailure(allocator, timer, "failed to find built executable: {}", .{err});
+            if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{ executable_path, "a", "b" }, env.dirs.work_dir, .{
+                .args = &.{},
+                .stdout_exact = llvm_private_runtime_expected_stdout,
+                .stderr_exact = "",
+            })) |failure| return failure;
         }
-        for (target.called) |routine| {
-            if (!object.definesLocally(routine)) {
-                return customFailure(allocator, timer, "{s}: {s} does not define {s} locally", .{ target.name, object_path, routine });
-            }
-            const called = for (object.references) |reference| {
-                if (std.mem.eql(u8, reference.target, routine) and !isPrivateRuntimeCode(reference.source)) break true;
-            } else false;
-            if (!called) {
-                return customFailure(allocator, timer, "{s}: no code generated for the program in {s} calls {s}", .{ target.name, object_path, routine });
-            }
-        }
-        for (target.defined) |routine| {
-            if (!object.defines(routine)) {
-                return customFailure(allocator, timer, "{s}: {s} does not define {s}", .{ target.name, object_path, routine });
-            }
-        }
-
-        const host_target = llvmRuntimeHostTarget() orelse continue;
-        if (!std.mem.eql(u8, host_target, target.name)) continue;
-        const executable_path = runnableOutputPath(io, allocator, output_path) catch |err|
-            return customInfraFailure(allocator, timer, "failed to find built executable: {}", .{err});
-        if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{ executable_path, "a", "b" }, env.dirs.work_dir, .{
-            .args = &.{},
-            .stdout_exact = llvm_private_runtime_expected_stdout,
-            .stderr_exact = "",
-        })) |failure| return failure;
     }
     return null;
 }
