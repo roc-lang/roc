@@ -364,7 +364,7 @@ pub const RcReason = enum(u8) {
     /// signature (`RcSig` param mode owned) demands ownership of an argument
     /// that stays live after the call.
     owned_param_demand,
-    /// `ArcPlanStep.pre_retain` of a whole-move site (`wholeMoveSite`): the
+    /// `ArcPlanStep.pre_retain` of a whole-move site (`wholeMoveRetain`): the
     /// fields an aggregate keeps across the call, struct, or binding its
     /// original unit moves into, raised through supply reads.
     moved_aggregate_kept_fields,

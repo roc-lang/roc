@@ -11141,7 +11141,7 @@ const KeptFieldShape = enum {
 /// `holder = { pair }` while `pair.0` is read afterwards: a whole-move site
 /// that keeps field 0 and gives field 1 up (design.md "Field Takes From
 /// Dying Aggregates").
-fn keptFieldSite(shape: KeptFieldShape) !void {
+fn keptFieldSite(shape: KeptFieldShape) (CertifyError || error{ TestExpectedError, TestUnexpectedError, TestUnexpectedResult })!void {
     var f = try CertifyTest.init(testing.allocator);
     defer f.deinit();
     const holder_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
@@ -11170,14 +11170,19 @@ fn keptFieldSite(shape: KeptFieldShape) !void {
     body = try f.increfStmt(kept, .str, body);
     body = if (shape == .unstamped) try fieldReadStmt(&f, kept, pair, 0, body) else try supplyFieldStmt(&f, kept, pair, 0, body);
     if (shape == .supplied_twice) {
-        body = try f.increfStmt(kept, .str, body);
-        body = try supplyFieldStmt(&f, kept, pair, 0, body);
+        const kept_again = try f.local(.str);
+        body = try f.increfStmt(kept_again, .str, body);
+        body = try supplyFieldStmt(&f, kept_again, pair, 0, body);
     }
     _ = try f.addProc(&.{pair}, body, holder_layout);
 
     switch (shape) {
         .sound => try f.certify(),
-        .releases_given_up, .supplied_twice, .unstamped => try testing.expectError(error.Certification, f.certify()),
+        .releases_given_up, .unstamped => try testing.expectError(error.Certification, f.certify()),
+        .supplied_twice => {
+            try testing.expectError(error.Certification, f.certify());
+            try testing.expect(std.mem.find(u8, f.diag.message(), "refilled") != null);
+        },
     }
 }
 

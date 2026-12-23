@@ -2738,8 +2738,8 @@ const Inserter = struct {
 
     const CallArgOwnership = struct {
         retain_args: []const LIR.LocalId = &.{},
-        /// Fields of retained aggregate arguments that nothing reads after
-        /// the call, released from the caller's unit before it.
+        /// Whole-move arguments: each passes the caller's unit to the callee,
+        /// and the caller raises only the fields it reads after the call.
         kept_retains: []const PreRetain = &.{},
         /// Ownership vector the call site demands; differs from the callee's
         /// solved signature only when borrowed positions upgrade to moves.
@@ -21039,12 +21039,16 @@ test "RC a record stored whole in a fresh record raises only the field it keeps"
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
 
-    // `holder = { pair }` while the pair's second list is read afterwards:
-    // the holder takes the pair's unit without a retain, and the pair raises
-    // its second list alone for itself, so the holder owns the only unit of
-    // the first.
+    // `holder = { pair }` while the pair's second list is read afterwards,
+    // and both the holder and the appended list are returned: the holder
+    // takes the pair's unit without a retain, and the pair raises its second
+    // list alone for itself, so the holder owns the only unit of the first.
     const holder_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
         .{ .index = 0, .layout = f.pair_list },
+    });
+    const result_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = holder_layout },
+        .{ .index = 1, .layout = f.list_i64 },
     });
     const a = try f.local(f.list_i64);
     const b = try f.local(f.list_i64);
@@ -21053,15 +21057,17 @@ test "RC a record stored whole in a fresh record raises only the field it keeps"
     const kept = try f.local(f.list_i64);
     const elem = try f.local(.i64);
     const appended = try f.local(f.list_i64);
-    const ret = try f.ret(appended);
-    const append = try f.assignLowLevel(appended, &.{ kept, elem }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), ret);
+    const result = try f.local(result_layout);
+    const ret = try f.ret(result);
+    const build_result = try f.assignStruct(result, &.{ holder, appended }, ret);
+    const append = try f.assignLowLevel(appended, &.{ kept, elem }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), build_result);
     const elem_assign = try f.assignI64(elem, 5, append);
     const read_kept = try f.assignRefField(kept, pair, 1, elem_assign);
     const store_pair = try f.assignStruct(holder, &.{pair}, read_kept);
     const pair_assign = try f.assignStruct(pair, &.{ a, b }, store_pair);
     const b_assign = try f.assignList(b, &.{}, pair_assign);
     const body = try f.assignList(a, &.{}, b_assign);
-    _ = try f.addProc(&.{}, body, f.list_i64);
+    _ = try f.addProc(&.{}, body, result_layout);
     try f.run();
 
     try f.expectRc(pair, 0, 0, 0);

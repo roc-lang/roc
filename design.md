@@ -32005,35 +32005,35 @@ A whole use can give fields up too. An owned direct-call position, or an owned
 same-value binding, that receives the container while the container is read
 again afterwards needs a unit while the container keeps one. Retaining the
 whole container would give the receiver and the container a unit of every
-field, so a field nothing observes after that statement would stay shared
-until the container's last read, and the receiver would copy a list only it
-uses: `a2 = push_a(s, 3)` followed by a read of `s.b` would append to a copy of
-`s.a`. Each such statement is a whole-move site, and its mask is the container's fields with no later observation on any
-path: no field read, no mention of a borrowed read's forest or of a lent
-result, no other whole use. The mask also leaves out every field another
-operand of the same statement reads through such a borrow: `build(s, s.a, 0)`
-lends `s.a` to the callee beside `s`, so the container keeps its own unit of
-`s.a` while the callee runs, and the callee's unit is never the only one that
-borrow relies on, while `s.b`, which nothing else reads, is still given up. The mask comes from the same backward observation
-solution that demotes takes, so a site in a loop that does not re-run the
-container's definition observes itself and gives nothing up, and a field read
-again after the call stays shared, as it must. A container with no
+field, so a field nothing observes after that statement would stay shared until
+the container's last read, and the receiver would copy a list only it uses:
+`a2 = push_a(s, 3)` followed by a read of `s.b` would append to a copy of
+`s.a`. Each such statement is a whole-move site, and its mask is the
+container's fields with no later observation on any path: no field read, no
+mention of a borrowed read's forest or of a lent result, no other whole use.
+The mask also leaves out every field another operand of the same statement
+reads through such a borrow: `build(s, s.a, 0)` lends `s.a` to the callee
+beside `s`, so the container keeps its own unit of `s.a` while the callee runs,
+and the callee's unit is never the only one that borrow relies on, while `s.b`,
+which nothing else reads, is still given up. The mask comes from the same
+backward observation solution that demotes takes, so a site in a loop that does
+not re-run the container's definition observes itself and gives nothing up, and
+a field read again after the call stays shared, as it must. A container with no
 observation after the site is not retained for it and has no site. A read of
 the container's scalar bytes observes no stored unit, but it does keep the
 container read; such reads are observed under one spare mask bit, so a
-container read only for a number afterwards still gives up every stored
-field, and a container whose pieces fill the mask treats every site as read
-again. Sites are solved for struct containers, held views and projected
-containers alike. A tag union's payload view has none. A container nothing
-takes from commits a plan for its sites alone only when it holds its unit in
-every emission: a borrowed parameter would otherwise earn an owned variant
-whose one difference is where a retained unit is released. A fresh struct
-that stores the container whole is a site too, at the field holding it: the
-aggregate owns what it stores, so the field is an owned position, whether
-lowering stores the container itself or an owned binding of it. Low-level
-operands reach this rule through the owned binding lowering gives them; a
-borrowed operand retained directly at a low-level position keeps its whole
-retain.
+container read only for a number afterwards still gives up every stored field,
+and a container whose pieces fill the mask treats every site as read again.
+Sites are solved for struct containers, held views and projected containers
+alike. A tag union's payload view has none. A container nothing takes from
+commits a plan for its sites alone only when it holds its unit in every
+emission: a borrowed parameter would otherwise earn an owned variant whose one
+difference is where a retained unit is released. A fresh struct that stores the
+container whole is a site too, at the field holding it: the aggregate owns what
+it stores, so the field is an owned position, whether lowering stores the
+container itself or an owned binding of it. Low-level operands reach this rule
+through the owned binding lowering gives them; a borrowed operand retained
+directly at a low-level position keeps its whole retain.
 
 Emission applies a site only where it would otherwise retain: the container is
 in the path state with every field, the call does not replace the frame, no
