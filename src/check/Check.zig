@@ -5410,11 +5410,21 @@ fn rigidVarCandidateDepth(self: *const Self, rigid: CIR.TypeAnno.Idx) u32 {
 }
 
 /// Record the binding an annotation is written on when the annotation
-/// introduces a type variable, which only such a binding's own body can name.
+/// can declare a type variable, which only such a binding's own body can name.
 fn recordPolymorphicAnnotationOwner(self: *Self, annotation: ?CIR.Annotation.Idx, pattern: CIR.Pattern.Idx) Allocator.Error!void {
     const annotation_idx = annotation orelse return;
-    if (!self.cir.store.getAnnotation(annotation_idx).introduces_type_var) return;
+    if (!self.annotationCanDeclareTypeVar(annotation_idx)) return;
     try self.polymorphic_annotation_owners.put(self.gpa, annotation_idx, pattern);
+}
+
+/// Whether an annotation can declare a type variable: its type introduces
+/// one, or it has a where clause, which declares each receiver the type does
+/// not introduce. Such a receiver is rejected
+/// (`where_clause_receiver_not_introduced`), but it is still a variable of
+/// the annotation that the binding's body can name.
+fn annotationCanDeclareTypeVar(self: *const Self, annotation_idx: CIR.Annotation.Idx) bool {
+    const annotation = self.cir.store.getAnnotation(annotation_idx);
+    return annotation.introduces_type_var or annotation.where != null;
 }
 
 /// Record the candidate depth at which a pattern is bound.
@@ -6347,7 +6357,7 @@ fn probeContextVariable(ctx: *const anyopaque, var_: Var) ?Var {
 fn recordCheckedPolymorphicBinding(self: *Self, annotation: ?CIR.Annotation.Idx, pattern: CIR.Pattern.Idx) Allocator.Error!void {
     if (self.local_type_context_rigids.items.len == 0) return;
     const annotation_idx = annotation orelse return;
-    if (!self.cir.store.getAnnotation(annotation_idx).introduces_type_var) return;
+    if (!self.annotationCanDeclareTypeVar(annotation_idx)) return;
     try self.checked_polymorphic_bindings.put(self.gpa, pattern, {});
 }
 
@@ -10149,6 +10159,10 @@ const SettledWalk = struct {
     /// One entry per edge that closed a cycle through structure, which no
     /// type may have. Empty for a program without an infinite type.
     cycles: std.ArrayListUnmanaged(SettledCycle) = .empty,
+    /// Every nominal application the walk reached that has arguments, with
+    /// the published root whose walk reached it. Its backing, opened with
+    /// those arguments, is a type the checked module can publish too.
+    nominal_applications: std.ArrayListUnmanaged(SettledNominalApplication) = .empty,
 
     fn init(gpa: Allocator, types: *const types_mod.Store) Allocator.Error!SettledWalk {
         const var_count: usize = @intCast(types.len());
@@ -10167,6 +10181,7 @@ const SettledWalk = struct {
         self.stack.deinit(gpa);
         self.cut_roots.deinit(gpa);
         self.cycles.deinit(gpa);
+        self.nominal_applications.deinit(gpa);
     }
 
     /// Finish the variables on the path deeper than `depth`.
@@ -10175,6 +10190,13 @@ const SettledWalk = struct {
             self.in_progress.unset(@backingInt(self.path.pop().?));
         }
     }
+};
+
+/// A nominal application the settled walk reached: `application` is the
+/// nominal type, and `origin` is the published root whose walk reached it.
+const SettledNominalApplication = struct {
+    application: Var,
+    origin: Var,
 };
 
 /// A cycle the settled walk found: `head` is on it, and `origin` is the
@@ -10264,7 +10286,11 @@ fn walkSettledRoot(
             },
             .structure => |flat_type| switch (flat_type) {
                 .tuple => |tuple| try self.appendSettledTypeReachVars(walk_stack, self.types.sliceVars(tuple.elems), true, depth),
-                .nominal_type => |nominal| try self.appendSettledTypeReachVars(walk_stack, self.types.sliceNominalArgs(nominal), true, depth),
+                .nominal_type => |nominal| {
+                    const args = self.types.sliceNominalArgs(nominal);
+                    if (args.len != 0) try walk.nominal_applications.append(self.gpa, .{ .application = resolved.var_, .origin = origin });
+                    try self.appendSettledTypeReachVars(walk_stack, args, true, depth);
+                },
                 .fn_pure, .fn_effectful, .fn_unbound => |func| {
                     try walk_stack.ensureUnusedCapacity(self.gpa, 1);
                     walk_stack.appendAssumeCapacity(.{ .var_ = func.ret, .at = .{ .starts_row = true, .depth = depth } });
@@ -10710,12 +10736,17 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
 
     // Row roots are in ascending var order, so normalization order, and
     // therefore every diagnostic, is independent of traversal order.
+    var reported_inner_parts: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer reported_inner_parts.deinit(self.gpa);
     for (repeating_rows.items) |row_root| {
         if (try self.normalizeRowUnion(row_root, env)) |conflict| {
             try self.reportRowUnionConflict(row_root, conflict, semantic_row_roots.get(row_root), env);
+            try reported_inner_parts.put(self.gpa, self.types.resolveVar(conflict.inner.part_var).var_, {});
             try invalid_rows.append(self.gpa, row_root);
         }
     }
+
+    try self.validateSettledNominalBackings(env, walk.nominal_applications.items, &reported_inner_parts, &invalid_rows);
 
     // Delay recovery until every diagnostic has snapshotted the settled graph;
     // poisoning a shared suffix earlier would make the result depend on root
@@ -10723,6 +10754,422 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
     for (invalid_rows.items) |row_root| {
         try self.types.setVarContent(row_root, .err);
     }
+}
+
+/// design.md "Row Union Normalization", for the rows a nominal application
+/// builds. An application keeps its declaration's backing closed, so
+/// `T([B(U8)])` with `T(r) := [A([B, ..r])]` holds no row that repeats `B`:
+/// only its backing opened with `[B(U8)]` does, and publication opens the
+/// backing of every application it publishes. Each application the settled
+/// walk reached is opened here exactly as checking opens one for a
+/// constructor, and every row the opening built is normalized like any other
+/// settled row. A conflict or a row with invalid content is reported, and the
+/// application the walk reached becomes `err` with the other invalid rows,
+/// since no backing it could publish is valid. Applications the opening
+/// builds are opened in turn; regular recursion (Polymorphic Recursion) makes
+/// their argument lists, and so the openings, finite. Only a declaration
+/// whose backing, or a backing it names, has a row ending at a type variable
+/// can build such a row, and only from an argument that is no row of that
+/// kind or that holds one of that row's labels, so no other application is
+/// opened.
+fn validateSettledNominalBackings(
+    self: *Self,
+    env: *Env,
+    applications: []const SettledNominalApplication,
+    reported_inner_parts: *const collections.DenseMapUnmanaged(Var, void),
+    invalid_rows: *std.ArrayListUnmanaged(Var),
+) std.mem.Allocator.Error!void {
+    if (applications.len == 0) return;
+
+    const Pending = struct {
+        application: Var,
+        /// The application the settled walk reached, which a conflict in
+        /// this opening makes invalid.
+        owner: Var,
+        origin: Var,
+    };
+    const FreshReach = struct { var_: Var, starts_row: bool };
+
+    var extended_labels: ExtendedLabels = .{};
+    defer extended_labels.deinit(self.gpa);
+    // Each opening, keyed by its declaration and resolved arguments, maps to
+    // the owner whose processing made it.
+    var key_arena = std.heap.ArenaAllocator.init(self.gpa);
+    defer key_arena.deinit();
+    var openings: std.StringHashMapUnmanaged(Var) = .empty;
+    defer openings.deinit(self.gpa);
+    var key: std.ArrayListUnmanaged(u8) = .empty;
+    defer key.deinit(self.gpa);
+    var poisoned: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer poisoned.deinit(self.gpa);
+    var pending: std.ArrayListUnmanaged(Pending) = .empty;
+    defer pending.deinit(self.gpa);
+    var fresh_stack: std.ArrayListUnmanaged(FreshReach) = .empty;
+    defer fresh_stack.deinit(self.gpa);
+    var fresh_seen: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer fresh_seen.deinit(self.gpa);
+    var rows: std.ArrayListUnmanaged(Var) = .empty;
+    defer rows.deinit(self.gpa);
+    var seen_names: std.AutoHashMapUnmanaged(Ident.Idx, void) = .empty;
+    defer seen_names.deinit(self.gpa);
+
+    for (applications) |reached| {
+        if (poisoned.contains(reached.application)) continue;
+        try pending.append(self.gpa, .{ .application = reached.application, .owner = reached.application, .origin = reached.origin });
+        // Every opening an owner's application leads to finishes before the
+        // next owner starts, so an owner found poisoned stays poisoned.
+        while (pending.pop()) |entry| {
+            if (poisoned.contains(entry.owner)) continue;
+            const nominal = switch (self.types.resolveVar(entry.application).desc.content) {
+                .structure => |flat_type| switch (flat_type) {
+                    .nominal_type => |nominal| nominal,
+                    .tuple, .fn_pure, .fn_effectful, .fn_unbound, .record, .tag_union, .empty_record, .empty_tag_union => continue,
+                },
+                .alias, .flex, .rigid, .field_presence, .err => continue,
+            };
+            // Only an argument the opening can put at the end of a row with
+            // a label of its own, or that is no row of the kind that row
+            // extends, can make the opened rows invalid.
+            const decl_idx = self.types.lookupNominalDecl(nominal) orelse continue;
+            const extension = try self.nominalBackingExtension(decl_idx, &extended_labels);
+            if (!extension.tag_rows and !extension.record_rows) continue;
+            const labels = extended_labels.slice(extension);
+            const args_can_conflict = for (self.types.sliceNominalArgs(nominal)) |arg| {
+                if (!self.argumentExtendsCleanly(arg, extension, labels)) break true;
+            } else false;
+            if (!args_can_conflict) continue;
+
+            key.clearRetainingCapacity();
+            try key.appendSlice(self.gpa, std.mem.asBytes(&@as(u32, @backingInt(decl_idx))));
+            for (self.types.sliceNominalArgs(nominal)) |arg| {
+                try key.appendSlice(self.gpa, std.mem.asBytes(&@as(u32, @backingInt(self.types.resolveVar(arg).var_))));
+            }
+            const known = try openings.getOrPut(self.gpa, key.items);
+            if (known.found_existing) {
+                const earlier_owner = known.value_ptr.*;
+                if (earlier_owner != entry.owner and poisoned.contains(earlier_owner)) {
+                    try poisoned.put(self.gpa, entry.owner, {});
+                    try invalid_rows.append(self.gpa, entry.owner);
+                }
+                continue;
+            }
+            known.key_ptr.* = try key_arena.allocator().dupe(u8, key.items);
+            known.value_ptr.* = entry.owner;
+
+            // A conflict shows the opened rows at the declaration's backing,
+            // which is in this module's source only when declared here.
+            const decl = self.types.getNominalDecl(decl_idx);
+            const opening_region = if (decl.origin_module == self.cir.selfModuleIdentity())
+                self.getRegionAt(decl.backing)
+            else
+                self.getRegionAt(entry.owner);
+            const minted_start: u32 = @intCast(self.types.len());
+            const opened = (try self.openNominalBackingForApp(nominal, env, opening_region)) orelse continue;
+
+            // The rows the opening minted, at the positions that start a row,
+            // and the applications it built. Everything else it reaches is an
+            // argument, which the settled walk already validated.
+            rows.clearRetainingCapacity();
+            fresh_seen.clearRetainingCapacity();
+            try fresh_stack.append(self.gpa, .{ .var_ = opened, .starts_row = true });
+            while (fresh_stack.pop()) |reach| {
+                const resolved = self.types.resolveVar(reach.var_);
+                if (@backingInt(resolved.var_) < minted_start) continue;
+                if ((try fresh_seen.getOrPut(self.gpa, resolved.var_)).found_existing) continue;
+                switch (resolved.desc.content) {
+                    .alias => |alias| {
+                        try fresh_stack.append(self.gpa, .{ .var_ = self.types.getAliasBackingVar(alias), .starts_row = reach.starts_row });
+                        for (self.types.sliceAliasArgs(alias)) |arg| try fresh_stack.append(self.gpa, .{ .var_ = arg, .starts_row = true });
+                    },
+                    .structure => |flat_type| switch (flat_type) {
+                        .tuple => |tuple| for (self.types.sliceVars(tuple.elems)) |elem| try fresh_stack.append(self.gpa, .{ .var_ = elem, .starts_row = true }),
+                        .nominal_type => |nested| {
+                            const args = self.types.sliceNominalArgs(nested);
+                            if (args.len != 0) try pending.append(self.gpa, .{ .application = resolved.var_, .owner = entry.owner, .origin = entry.origin });
+                            for (args) |arg| try fresh_stack.append(self.gpa, .{ .var_ = arg, .starts_row = true });
+                        },
+                        .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                            try fresh_stack.append(self.gpa, .{ .var_ = func.ret, .starts_row = true });
+                            for (self.types.sliceVars(func.args)) |arg| try fresh_stack.append(self.gpa, .{ .var_ = arg, .starts_row = true });
+                        },
+                        .record => |record| {
+                            if (reach.starts_row) try rows.append(self.gpa, resolved.var_);
+                            try fresh_stack.append(self.gpa, .{ .var_ = record.ext, .starts_row = false });
+                            for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
+                                try fresh_stack.append(self.gpa, .{ .var_ = presence.typeVar(), .starts_row = true });
+                                if (presence.presenceVar()) |presence_var| try fresh_stack.append(self.gpa, .{ .var_ = presence_var, .starts_row = true });
+                            }
+                        },
+                        .tag_union => |tag_union| {
+                            if (reach.starts_row) try rows.append(self.gpa, resolved.var_);
+                            try fresh_stack.append(self.gpa, .{ .var_ = tag_union.ext, .starts_row = false });
+                            for (self.types.getTagsSlice(tag_union.tags).items(.args)) |args| {
+                                for (self.types.sliceVars(args)) |arg| try fresh_stack.append(self.gpa, .{ .var_ = arg, .starts_row = true });
+                            }
+                        },
+                        .empty_record, .empty_tag_union => {},
+                    },
+                    .flex, .rigid, .field_presence, .err => {},
+                }
+            }
+            // Ascending var order, so the diagnostic is independent of
+            // traversal order.
+            std.mem.sort(Var, rows.items, {}, struct {
+                fn lessThan(_: void, a: Var, b: Var) bool {
+                    return @backingInt(a) < @backingInt(b);
+                }
+            }.lessThan);
+
+            for (rows.items) |row| {
+                seen_names.clearRetainingCapacity();
+                const is_tag_row = self.types.resolveVar(row).desc.content.structure == .tag_union;
+                var current = row;
+                var invalid_at: ?Var = null;
+                var repeats = false;
+                var guard = types_mod.debug.IterationGuard.init("validateSettledNominalBackings");
+                while (true) {
+                    guard.tick();
+                    const resolved = self.types.resolveVar(current);
+                    switch (resolved.desc.content) {
+                        .alias => |alias| current = self.types.getAliasBackingVar(alias),
+                        .structure => |flat_type| switch (flat_type) {
+                            .tag_union => |tag_union| {
+                                if (!is_tag_row) break;
+                                for (self.types.getTagsSlice(tag_union.tags).items(.name)) |name| {
+                                    if ((try seen_names.getOrPut(self.gpa, name)).found_existing) repeats = true;
+                                }
+                                current = tag_union.ext;
+                            },
+                            .record => |record| {
+                                if (is_tag_row) {
+                                    invalid_at = resolved.var_;
+                                    break;
+                                }
+                                for (self.types.getRecordFieldsSlice(record.fields).items(.name)) |name| {
+                                    if ((try seen_names.getOrPut(self.gpa, name)).found_existing) repeats = true;
+                                }
+                                current = record.ext;
+                            },
+                            .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record => {
+                                if (is_tag_row) invalid_at = resolved.var_;
+                                break;
+                            },
+                            .empty_tag_union => break,
+                        },
+                        .flex, .rigid, .err => break,
+                        .field_presence => {
+                            invalid_at = resolved.var_;
+                            break;
+                        },
+                    }
+                }
+
+                if (invalid_at) |bad_var| {
+                    const problem_idx = try self.reportInvalidRow(.tag_union, bad_var, env, self.getRegionAt(row), .none);
+                    self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.types.actual_var = row;
+                    self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.actual_region = self.getRegionAt(row);
+                } else if (!repeats) {
+                    continue;
+                } else if (try self.normalizeRowUnion(row, env)) |conflict| {
+                    // A conflict another settled row already reported, as the
+                    // row a constructor opened from this same application,
+                    // is reported once.
+                    if (!reported_inner_parts.contains(self.types.resolveVar(conflict.inner.part_var).var_)) {
+                        try self.reportRowUnionConflict(row, conflict, entry.origin, env);
+                    }
+                } else continue;
+                try poisoned.put(self.gpa, entry.owner, {});
+                try invalid_rows.append(self.gpa, entry.owner);
+                break;
+            }
+        }
+    }
+}
+
+/// Whether `labels` holds `name`.
+fn identIn(labels: []const Ident.Idx, name: Ident.Idx) bool {
+    for (labels) |label| {
+        if (label == name) return true;
+    }
+    return false;
+}
+
+/// Whether `arg`, put wherever the opening of a declaration with `extension`
+/// puts its arguments, leaves every row it ends valid and without a repeated
+/// label: a type variable, or a row of each kind those rows extend whose
+/// labels are none of `labels`.
+fn argumentExtendsCleanly(self: *Self, arg: Var, extension: ExtendedLabels.Range, labels: []const Ident.Idx) bool {
+    var current = arg;
+    var kind: ?enum { tags, fields } = null;
+    var guard = types_mod.debug.IterationGuard.init("argumentExtendsCleanly");
+    while (true) {
+        guard.tick();
+        switch (self.types.resolveVar(current).desc.content) {
+            .alias => |alias| current = self.types.getAliasBackingVar(alias),
+            .structure => |flat_type| switch (flat_type) {
+                .tag_union => |tag_union| {
+                    if (extension.record_rows or kind == .fields) return false;
+                    kind = .tags;
+                    for (self.types.getTagsSlice(tag_union.tags).items(.name)) |name| {
+                        if (identIn(labels, name)) return false;
+                    }
+                    current = tag_union.ext;
+                },
+                .record => |record| {
+                    if (extension.tag_rows or kind == .tags) return false;
+                    kind = .fields;
+                    for (self.types.getRecordFieldsSlice(record.fields).items(.name)) |name| {
+                        if (identIn(labels, name)) return false;
+                    }
+                    current = record.ext;
+                },
+                .empty_tag_union => return !extension.record_rows and kind != .fields,
+                .empty_record => return !extension.tag_rows and kind != .tags,
+                .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => return false,
+            },
+            .flex, .rigid, .err => return true,
+            .field_presence => return false,
+        }
+    }
+}
+
+/// For each nominal declaration, the labels opening its backing can put in
+/// front of a row an argument supplies, and the kinds of those rows.
+const ExtendedLabels = struct {
+    ranges: collections.DenseMapUnmanaged(types_mod.NominalDecl.Idx, Range) = .empty,
+    labels: std.ArrayListUnmanaged(Ident.Idx) = .empty,
+
+    /// A declaration's labels, and the kinds of the rows its opening ends at
+    /// a type variable.
+    const Range = struct { start: u32, len: u32, tag_rows: bool, record_rows: bool };
+
+    fn deinit(self: *ExtendedLabels, gpa: Allocator) void {
+        self.ranges.deinit(gpa);
+        self.labels.deinit(gpa);
+    }
+
+    fn slice(self: *const ExtendedLabels, range: Range) []const Ident.Idx {
+        return self.labels.items[range.start..][0..range.len];
+    }
+};
+
+/// The rows opening `decl_idx`'s backing can end at a row an argument
+/// supplies: every row, in its backing or in the backing of a declaration it
+/// names, whose extension is a type variable, with their labels and kinds. A
+/// declaration found to have none is cached with every declaration its
+/// search reached, since none of those has any either.
+fn nominalBackingExtension(
+    self: *Self,
+    decl_idx: types_mod.NominalDecl.Idx,
+    cache: *ExtendedLabels,
+) std.mem.Allocator.Error!ExtendedLabels.Range {
+    if (cache.ranges.get(decl_idx)) |known| return known;
+    var tag_rows = false;
+    var record_rows = false;
+
+    var decls: std.ArrayListUnmanaged(types_mod.NominalDecl.Idx) = .empty;
+    defer decls.deinit(self.gpa);
+    var seen_decls: collections.DenseMapUnmanaged(types_mod.NominalDecl.Idx, void) = .empty;
+    defer seen_decls.deinit(self.gpa);
+    var stack: std.ArrayListUnmanaged(Var) = .empty;
+    defer stack.deinit(self.gpa);
+    var seen: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer seen.deinit(self.gpa);
+    var found: std.AutoHashMapUnmanaged(Ident.Idx, void) = .empty;
+    defer found.deinit(self.gpa);
+    var chain_labels: std.ArrayListUnmanaged(Ident.Idx) = .empty;
+    defer chain_labels.deinit(self.gpa);
+
+    try seen_decls.put(self.gpa, decl_idx, {});
+    try decls.append(self.gpa, decl_idx);
+    while (decls.pop()) |idx| {
+        if (cache.ranges.get(idx)) |known| {
+            for (cache.slice(known)) |label| try found.put(self.gpa, label, {});
+            tag_rows = tag_rows or known.tag_rows;
+            record_rows = record_rows or known.record_rows;
+            continue;
+        }
+        const decl = self.types.getNominalDecl(idx);
+        if (!decl.isValid()) continue;
+        try stack.append(self.gpa, decl.backing);
+        while (stack.pop()) |var_| {
+            const resolved = self.types.resolveVar(var_);
+            if ((try seen.getOrPut(self.gpa, resolved.var_)).found_existing) continue;
+            switch (resolved.desc.content) {
+                .alias => |alias| {
+                    try stack.append(self.gpa, self.types.getAliasBackingVar(alias));
+                    try stack.appendSlice(self.gpa, self.types.sliceAliasArgs(alias));
+                },
+                .structure => |flat_type| switch (flat_type) {
+                    .tuple => |tuple| try stack.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
+                    .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                        try stack.append(self.gpa, func.ret);
+                        try stack.appendSlice(self.gpa, self.types.sliceVars(func.args));
+                    },
+                    .nominal_type => |nominal| {
+                        try stack.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal));
+                        if (self.types.lookupNominalDecl(nominal)) |named| {
+                            if (!(try seen_decls.getOrPut(self.gpa, named)).found_existing) try decls.append(self.gpa, named);
+                        }
+                    },
+                    .record, .tag_union => {
+                        // Walk this row's whole chain: its labels, then the
+                        // part its extension ends at.
+                        chain_labels.clearRetainingCapacity();
+                        const is_tag_row = flat_type == .tag_union;
+                        var current = resolved.var_;
+                        var guard = types_mod.debug.IterationGuard.init("nominalBackingExtendedLabels");
+                        while (true) {
+                            guard.tick();
+                            const part = self.types.resolveVar(current);
+                            switch (part.desc.content) {
+                                .alias => |alias| current = self.types.getAliasBackingVar(alias),
+                                .structure => |part_type| switch (part_type) {
+                                    .tag_union => |tag_union| {
+                                        const tags = self.types.getTagsSlice(tag_union.tags);
+                                        try chain_labels.appendSlice(self.gpa, tags.items(.name));
+                                        for (tags.items(.args)) |args| try stack.appendSlice(self.gpa, self.types.sliceVars(args));
+                                        current = tag_union.ext;
+                                    },
+                                    .record => |record| {
+                                        const fields = self.types.getRecordFieldsSlice(record.fields);
+                                        try chain_labels.appendSlice(self.gpa, fields.items(.name));
+                                        for (fields.items(.presence)) |presence| try stack.append(self.gpa, presence.typeVar());
+                                        current = record.ext;
+                                    },
+                                    .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => break,
+                                },
+                                .flex, .rigid => {
+                                    for (chain_labels.items) |label| try found.put(self.gpa, label, {});
+                                    if (is_tag_row) tag_rows = true else record_rows = true;
+                                    break;
+                                },
+                                .field_presence, .err => break,
+                            }
+                        }
+                    },
+                    .empty_record, .empty_tag_union => {},
+                },
+                .flex, .rigid, .field_presence, .err => {},
+            }
+        }
+    }
+
+    const range: ExtendedLabels.Range = .{
+        .start = @intCast(cache.labels.items.len),
+        .len = @intCast(found.count()),
+        .tag_rows = tag_rows,
+        .record_rows = record_rows,
+    };
+    var found_labels = found.keyIterator();
+    while (found_labels.next()) |label| try cache.labels.append(self.gpa, label.*);
+    if (!tag_rows and !record_rows) {
+        var reached = seen_decls.keyIterator();
+        while (reached.next()) |idx| try cache.ranges.put(self.gpa, idx.*, range);
+    } else {
+        try cache.ranges.put(self.gpa, decl_idx, range);
+    }
+    return range;
 }
 
 /// Two occurrences of one label along a row's extension chain that cannot be
@@ -23056,7 +23503,7 @@ fn checkPlatformHostedSection(self: *Self) std.mem.Allocator.Error!void {
                     } });
                 }
             }
-        } else {
+        } else if (entry.target_status != .source_not_found) {
             const display_name = try hostedEntryDisplayName(self.gpa, self.cir, entry);
             defer self.gpa.free(display_name);
             const name_idx = try self.problems.putExtraString(display_name);
@@ -25415,12 +25862,16 @@ fn collectAnnotationTypeAnnos(
                     try pending.append(allocator, method.anno);
                 },
                 // A where alias reference's arguments are generated in place
-                // (`stepRigidAnnoGen`), so its node tree must be
-                // reset like any other. This matters when an argument's rigid
-                // var occurs nowhere else in the annotation: its node is the
-                // primary occurrence, and a stale rigid left behind here fails
-                // to re-unify on the body pass.
-                .w_alias => |alias| try pending.append(allocator, alias.alias),
+                // (`stepRigidAnnoGen`), and a rejected receiver is generated
+                // where it is written (`nextRejectedOwnerPart`), so their node
+                // trees must be reset like any other. This matters when a
+                // rigid var occurs nowhere else in the annotation: its node is
+                // the primary occurrence, and a stale rigid left behind here
+                // fails to re-unify on the body pass.
+                .w_alias => |alias| {
+                    try pending.append(allocator, alias.var_);
+                    try pending.append(allocator, alias.alias);
+                },
                 .w_malformed => {},
             }
         }
@@ -30308,6 +30759,16 @@ const OwnersGenFrame = struct {
     ctx: GenTypeAnnoCtx,
     index: u32 = 0,
     invalid_receiver: bool = false,
+    /// Set while generating the parts of the rejected owner `index - 1`.
+    rejected: ?RejectedOwnerParts = null,
+
+    /// The next part of a rejected owner's clauses to generate: in clause
+    /// `clause`, its receiver (`part` 0), then its method signature or the
+    /// where alias reference's arguments (`part` 1 onward).
+    const RejectedOwnerParts = struct {
+        clause: u32 = 0,
+        part: u32 = 0,
+    };
 };
 
 fn runTypeGen(self: *Self, root: TypeGenRequest, env: *Env) std.mem.Allocator.Error!TypeGenResult {
@@ -30550,7 +31011,12 @@ fn restoreDeclGenScope(self: *Self, frame: *DeclGenFrame) void {
 
 fn stepOwnersGen(self: *Self, frame: *OwnersGenFrame) std.mem.Allocator.Error!TypeGenStep {
     const owners = self.cir.store.sliceWhereClauseOwners(frame.where_span);
-    while (frame.index < owners.len) {
+    while (true) {
+        if (frame.rejected) |*rejected| {
+            if (try self.nextRejectedOwnerPart(owners[frame.index - 1], rejected, frame.ctx)) |step| return step;
+            frame.rejected = null;
+        }
+        if (frame.index >= owners.len) break;
         const owner = owners[frame.index];
         frame.index += 1;
         if (owner.owned_by_annotation) {
@@ -30559,6 +31025,11 @@ fn stepOwnersGen(self: *Self, frame: *OwnersGenFrame) std.mem.Allocator.Error!Ty
         }
 
         frame.invalid_receiver = true;
+        // The rejected clauses declare no constraint, but the type variables
+        // they declare are still in scope in the binding's body, where a type
+        // declaration can name them (design.md "Body-Local Type Context"), so
+        // they are introduced like every other variable of the annotation.
+        frame.rejected = .{};
         const rigid_anno = self.cir.store.typeAnnoAs(@fromBackingInt(@intCast(owner.rigid_var)), .rigid_var);
         std.debug.assert(rigid_anno != null);
         const type_var_name = rigid_anno.?.name;
@@ -30567,15 +31038,72 @@ fn stepOwnersGen(self: *Self, frame: *OwnersGenFrame) std.mem.Allocator.Error!Ty
                 .w_method => |method| {
                     _ = try self.problems.appendProblem(.{ .where_clause_receiver_not_introduced = .{
                         .type_var_name = type_var_name,
-                        .method_name = method.method_name,
+                        .requirement = .{ .method = method.method_name },
                         .region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(where_idx)),
                     } });
                 },
-                .w_alias, .w_malformed => {},
+                .w_alias => |alias| {
+                    const alias_name = switch (self.cir.store.getTypeAnno(alias.alias)) {
+                        .lookup => |lookup| lookup.name,
+                        .apply => |apply| apply.name,
+                        // Canonicalization already reported why this name has
+                        // no referent.
+                        .malformed => continue,
+                        .rigid_var,
+                        .rigid_var_lookup,
+                        .underscore,
+                        .tag_union,
+                        .tag,
+                        .tuple,
+                        .record,
+                        .@"fn",
+                        .parens,
+                        => unreachable, // canonicalization only builds a name reference here
+                    };
+                    _ = try self.problems.appendProblem(.{ .where_clause_receiver_not_introduced = .{
+                        .type_var_name = type_var_name,
+                        .requirement = .{ .where_alias = alias_name },
+                        .region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(where_idx)),
+                    } });
+                },
+                .w_malformed => {},
             }
         }
     }
     return .{ .done = .{ .owners = frame.invalid_receiver } };
+}
+
+/// The next part of a rejected where-clause owner's clauses to generate, or
+/// null once every part is generated. Generating each written part declares
+/// the type variables the clauses introduce and looks up the rest, so a
+/// receiver declared by an enclosing annotation is never declared again.
+fn nextRejectedOwnerPart(
+    self: *Self,
+    owner: can.NodeStore.WhereClauseOwnerData,
+    rejected: *OwnersGenFrame.RejectedOwnerParts,
+    ctx: GenTypeAnnoCtx,
+) std.mem.Allocator.Error!?TypeGenStep {
+    const clauses = self.cir.store.sliceWhereClausesForOwner(owner);
+    while (rejected.clause < clauses.len) {
+        const part = rejected.part;
+        rejected.part += 1;
+        switch (self.cir.store.getWhereClause(clauses[rejected.clause])) {
+            .w_method => |method| switch (part) {
+                0 => return annoGenChild(method.var_, ctx, .neg),
+                1 => return annoGenChild(method.anno, ctx, .neg),
+                else => {},
+            },
+            .w_alias => |alias| {
+                if (part == 0) return annoGenChild(alias.var_, ctx, .neg);
+                const args = self.whereAliasReferenceArgs(alias);
+                if (part - 1 < args.len) return annoGenChild(args[part - 1], ctx.withReach(.nested), .neg);
+            },
+            .w_malformed => {},
+        }
+        rejected.clause += 1;
+        rejected.part = 0;
+    }
+    return null;
 }
 
 fn stepDeclGen(self: *Self, frame: *DeclGenFrame, input: ?TypeGenResult, env: *Env) std.mem.Allocator.Error!TypeGenStep {
@@ -30959,9 +31487,14 @@ fn stepAnnoGen(self: *Self, frame: *AnnoGenFrame, input: ?TypeGenResult, env: *E
                     .annotation => |anno_ctx| blk: {
                         const where_span = anno_ctx.where orelse break :blk &.{};
                         for (self.cir.store.sliceWhereClauseOwners(where_span)) |owner| {
-                            if (owner.rigid_var == @backingInt(anno_idx) and owner.owned_by_annotation) {
-                                break :blk self.cir.store.sliceWhereClausesForOwner(owner);
-                            }
+                            if (owner.rigid_var != @backingInt(anno_idx)) continue;
+                            if (owner.owned_by_annotation) break :blk self.cir.store.sliceWhereClausesForOwner(owner);
+                            // A receiver this where clause declares but the
+                            // annotation does not connect is reported
+                            // (`stepOwnersGen`) and has no type, so nothing
+                            // that names it reports again.
+                            try self.markErroneous(anno_var);
+                            return anno_gen_done;
                         }
                         break :blk &.{};
                     },
@@ -62588,14 +63121,17 @@ const DerivedParseQuery = union(enum) {
 /// Whether a derived parser can read every position reachable from `root`.
 /// Each position answers on its own or names the positions it needs, and the
 /// answer is their `combineDerivedSupport`, so a first unsupported position
-/// decides it.
+/// decides it. `expanded` holds the shapes already expanded: a type reached
+/// again contributes the same answer, which combining twice cannot change.
 fn derivedParseSupport(self: *Self, root: DerivedParseQuery) Allocator.Error!DerivedSupport {
     var pending: std.ArrayListUnmanaged(DerivedParseQuery) = .empty;
     defer pending.deinit(self.gpa);
+    var expanded = self.reach_marks.acquire();
+    defer self.reach_marks.release(&expanded);
     try pending.append(self.gpa, root);
     var support: DerivedSupport = .supported;
     while (pending.pop()) |query| {
-        support = combineDerivedSupport(support, try self.expandDerivedParseQuery(query, &pending));
+        support = combineDerivedSupport(support, try self.expandDerivedParseQuery(query, &pending, &expanded));
         if (support == .unsupported) return .unsupported;
     }
     return support;
@@ -62622,20 +63158,27 @@ fn expandDerivedParseQuery(
     self: *Self,
     query: DerivedParseQuery,
     pending: *std.ArrayListUnmanaged(DerivedParseQuery),
+    expanded: *collections.EpochBitSet(Var, .unlisted),
 ) Allocator.Error!DerivedSupport {
     switch (query) {
-        .shape => |var_| return switch (self.types.resolveThroughAliases(var_).desc.content) {
-            .structure => |structure| try self.expandDerivedParseQuery(.{ .flat = structure }, pending),
-            .alias => unreachable, // resolveThroughAliases follows alias backings until the content is not an alias
-            .err => .supported,
-            .flex => .unresolved,
-            .rigid => |rigid| if (self.rigidCodecRequirement(rigid, self.cir.idents.parser_for) != null) .supported else .unsupported,
-            .field_presence => .unsupported,
+        .shape => |var_| {
+            const resolved = self.types.resolveThroughAliases(var_);
+            return switch (resolved.desc.content) {
+                .structure => |structure| if (try expanded.testAndInsert(resolved.var_))
+                    .supported
+                else
+                    try self.expandDerivedParseQuery(.{ .flat = structure }, pending, expanded),
+                .alias => unreachable, // resolveThroughAliases follows alias backings until the content is not an alias
+                .err => .supported,
+                .flex => .unresolved,
+                .rigid => |rigid| if (self.rigidCodecRequirement(rigid, self.cir.idents.parser_for) != null) .supported else .unsupported,
+                .field_presence => .unsupported,
+            };
         },
         .field => |var_| return switch (self.types.resolveThroughAliases(var_).desc.content) {
             .structure => |structure| switch (structure) {
-                .nominal_type => |nominal| try self.expandDerivedParseQuery(.{ .nominal_field = nominal }, pending),
-                .record, .tag_union, .tuple => try self.expandDerivedParseQuery(.{ .flat = structure }, pending),
+                .nominal_type => |nominal| try self.expandDerivedParseQuery(.{ .nominal_field = nominal }, pending, expanded),
+                .record, .tag_union, .tuple => try self.expandDerivedParseQuery(.{ .shape = var_ }, pending, expanded),
                 .empty_record => .supported,
                 .empty_tag_union => .unsupported,
                 .fn_pure, .fn_effectful, .fn_unbound => .unsupported,
@@ -62653,7 +63196,7 @@ fn expandDerivedParseQuery(
         .record_ext => |var_| return switch (self.types.resolveThroughAliases(var_).desc.content) {
             .structure => |structure| switch (structure) {
                 .empty_record => .supported,
-                .record => try self.expandDerivedParseQuery(.{ .flat = structure }, pending),
+                .record => try self.expandDerivedParseQuery(.{ .flat = structure }, pending, expanded),
                 .tag_union,
                 .empty_tag_union,
                 .tuple,
@@ -62718,7 +63261,7 @@ fn expandDerivedParseQuery(
             },
             .empty_record => return .supported,
             .empty_tag_union => return .unsupported,
-            .nominal_type => |nominal| return try self.expandDerivedParseQuery(.{ .nominal_shape = nominal }, pending),
+            .nominal_type => |nominal| return try self.expandDerivedParseQuery(.{ .nominal_shape = nominal }, pending, expanded),
             .fn_pure, .fn_effectful, .fn_unbound => return .unsupported,
         },
         .nominal_shape, .nominal_field => |nominal| {
@@ -63430,12 +63973,15 @@ fn derivedCodecUncheckedTarget(self: *Self, direction: DerivedCodecDirection, ro
     };
     var pending = std.ArrayListUnmanaged(Var).empty;
     defer pending.deinit(self.gpa);
-    // Only a nominal's backing can lead back to a type already queued.
-    var walked_backings = std.AutoHashMapUnmanaged(types_mod.NominalDecl.Idx, void).empty;
-    defer walked_backings.deinit(self.gpa);
+    // Each type is walked once, however many fields, payloads, and backings
+    // lead to it.
+    var walked = self.reach_marks.acquire();
+    defer self.reach_marks.release(&walked);
     try pending.append(self.gpa, root);
     while (pending.pop()) |var_| {
-        switch (self.types.resolveVar(var_).desc.content) {
+        const resolved = self.types.resolveVar(var_);
+        if (try walked.testAndInsert(resolved.var_)) continue;
+        switch (resolved.desc.content) {
             .alias => |alias| try pending.append(self.gpa, self.types.getAliasBackingVar(alias)),
             .structure => |structure| switch (structure) {
                 .record => |record| {
@@ -63483,7 +64029,6 @@ fn derivedCodecUncheckedTarget(self: *Self, direction: DerivedCodecDirection, ro
                     try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal));
                     if (!owner_is_this_module) continue;
                     const decl_idx = self.types.lookupNominalDecl(nominal) orelse continue;
-                    if ((try walked_backings.getOrPut(self.gpa, decl_idx)).found_existing) continue;
                     try pending.append(self.gpa, self.types.getNominalDecl(decl_idx).backing);
                 },
                 .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => {},
@@ -63634,10 +64179,12 @@ const DerivedEncodeQuery = union(enum) {
 fn derivedEncodeSupport(self: *Self, root: DerivedEncodeQuery) Allocator.Error!DerivedSupport {
     var pending: std.ArrayListUnmanaged(DerivedEncodeQuery) = .empty;
     defer pending.deinit(self.gpa);
+    var expanded = self.reach_marks.acquire();
+    defer self.reach_marks.release(&expanded);
     try pending.append(self.gpa, root);
     var support: DerivedSupport = .supported;
     while (pending.pop()) |query| {
-        support = combineDerivedSupport(support, try self.expandDerivedEncodeQuery(query, &pending));
+        support = combineDerivedSupport(support, try self.expandDerivedEncodeQuery(query, &pending, &expanded));
         if (support == .unsupported) return .unsupported;
     }
     return support;
@@ -63664,25 +64211,29 @@ fn expandDerivedEncodeQuery(
     self: *Self,
     query: DerivedEncodeQuery,
     pending: *std.ArrayListUnmanaged(DerivedEncodeQuery),
+    expanded: *collections.EpochBitSet(Var, .unlisted),
 ) Allocator.Error!DerivedSupport {
     switch (query) {
-        .shape => |var_| return switch (self.types.resolveThroughAliases(var_).desc.content) {
-            .structure => |structure| switch (structure) {
-                .nominal_type => |nominal| try self.expandDerivedEncodeQuery(.{ .nominal_shape = nominal }, pending),
-                .record, .tag_union, .tuple => try self.expandDerivedEncodeQuery(.{ .flat = structure }, pending),
-                .empty_record => .supported,
-                .empty_tag_union => .unsupported,
-                .fn_pure, .fn_effectful, .fn_unbound => .unsupported,
-            },
-            .alias => unreachable, // resolveThroughAliases follows alias backings until the content is not an alias
-            .err => .supported,
-            .flex => .unresolved,
-            .rigid => |rigid| if (self.rigidCodecRequirement(rigid, self.cir.idents.encoder_for) != null) .supported else .unsupported,
-            .field_presence => .unsupported,
+        .shape => |var_| {
+            const resolved = self.types.resolveThroughAliases(var_);
+            return switch (resolved.desc.content) {
+                .structure => |structure| if (try expanded.testAndInsert(resolved.var_)) .supported else switch (structure) {
+                    .nominal_type => |nominal| try self.expandDerivedEncodeQuery(.{ .nominal_shape = nominal }, pending, expanded),
+                    .record, .tag_union, .tuple => try self.expandDerivedEncodeQuery(.{ .flat = structure }, pending, expanded),
+                    .empty_record => .supported,
+                    .empty_tag_union => .unsupported,
+                    .fn_pure, .fn_effectful, .fn_unbound => .unsupported,
+                },
+                .alias => unreachable, // resolveThroughAliases follows alias backings until the content is not an alias
+                .err => .supported,
+                .flex => .unresolved,
+                .rigid => |rigid| if (self.rigidCodecRequirement(rigid, self.cir.idents.encoder_for) != null) .supported else .unsupported,
+                .field_presence => .unsupported,
+            };
         },
         .record_field => |var_| {
             const written = if (try self.missingTryInfoForVar(var_)) |info| info.ok_var else var_;
-            return try self.expandDerivedEncodeQuery(.{ .shape = written }, pending);
+            return try self.expandDerivedEncodeQuery(.{ .shape = written }, pending, expanded);
         },
         // A row still open on a flex var can gain fields, and the encoder
         // derivation needs the exact field set, so report it unresolved and
@@ -63691,7 +64242,7 @@ fn expandDerivedEncodeQuery(
         .record_ext => |var_| return switch (self.types.resolveThroughAliases(var_).desc.content) {
             .structure => |structure| switch (structure) {
                 .empty_record => .supported,
-                .record => try self.expandDerivedEncodeQuery(.{ .flat = structure }, pending),
+                .record => try self.expandDerivedEncodeQuery(.{ .flat = structure }, pending, expanded),
                 .tag_union,
                 .empty_tag_union,
                 .tuple,
@@ -64384,6 +64935,21 @@ fn finalizeLiteralDispatchResolutions(self: *Self) Allocator.Error!void {
                     self.dispatchDerivationHasRejectedAncestor(fn_var))
                 {
                     break :resolution .checked_error;
+                }
+            }
+
+            // A literal pattern also compares through its type's `is_eq`, so a
+            // rejected comparison rejects the pattern whatever its conversion
+            // resolved to.
+            if (plan.patternContext(&self.cir.store)) |context| {
+                if (context.equality_fn_var.get()) |equality_fn| {
+                    visited.clearRetainingCapacity();
+                    if (self.types.varStaticDispatchRejected(equality_fn) or
+                        self.dispatchDerivationHasRejectedAncestor(equality_fn) or
+                        try self.varContainsError(equality_fn, &visited))
+                    {
+                        break :resolution .checked_error;
+                    }
                 }
             }
 
