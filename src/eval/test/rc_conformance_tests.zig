@@ -228,9 +228,10 @@ const cases = [_]Case{
         ,
     },
     .{
-        // An interpolated literal writes its parts once into a fresh string
-        // and borrows every part: a shared heap part keeps its count, and a
-        // part used again after the literal is still live.
+        // An interpolated literal consumes its first part and borrows the
+        // others: a first part nothing else holds becomes the result, a
+        // shared one keeps its bytes and its count, and a part used again
+        // after the literal is still live.
         .name = "interpolated literals write their parts once",
         .source =
         \\{
@@ -239,8 +240,19 @@ const cases = [_]Case{
         \\    small = Str.concat("ab", "c")
         \\    joined = "<${shared}|${small}>${shared}"
         \\    tiny = "${small}${small}"
+        \\    nothing = Str.repeat("x", 0)
+        \\    unique_first = "${Str.concat("another string long enough for the heap ", small)}, ${shared}"
+        \\    unique_unchanged = "${Str.concat("one more string long enough for the heap ", small)}${nothing}"
+        \\    shared_first = "${shared}, ${small}"
+        \\    shared_twice = "${shared}${shared}"
+        \\    shared_unchanged = "${shared}${nothing}"
         \\    Str.count_utf8_bytes(joined)
         \\        + Str.count_utf8_bytes(tiny)
+        \\        + Str.count_utf8_bytes(unique_first)
+        \\        + Str.count_utf8_bytes(unique_unchanged)
+        \\        + Str.count_utf8_bytes(shared_first)
+        \\        + Str.count_utf8_bytes(shared_twice)
+        \\        + Str.count_utf8_bytes(shared_unchanged)
         \\        + Str.count_utf8_bytes(shared)
         \\        + Str.count_utf8_bytes(small)
         \\        + List.len(holder)
