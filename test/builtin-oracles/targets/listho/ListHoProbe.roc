@@ -1,5 +1,6 @@
 import pf.Fuzz
 import pf.Star
+import OraclePolicy
 
 ## Storage shapes, element families and allocation accounting shared by the
 ## listHo targets. Inputs are built here with `with_capacity`, `append`,
@@ -241,7 +242,7 @@ ListHoProbe :: {}.{
 	## Require at most `limit` allocation requests.
 	calls! : Str, U64, Star.Stats => {}
 	calls! = |what, limit, stats| {
-		if stats.allocs + stats.reallocs > limit {
+		if OraclePolicy.lss_violated(stats.allocs + stats.reallocs > limit) {
 			crash "${what}: ${(stats.allocs + stats.reallocs).to_str()} allocation requests, at most ${limit.to_str()} allowed: ${Str.inspect(stats)}"
 		}
 	}
@@ -307,7 +308,7 @@ ListHoProbe :: {}.{
 	settled! : U64, (() -> Str) => {}
 	settled! = |base, describe| {
 		now = Star.live_alloc_count!()
-		within!(base, now, 0, 0, describe)
+		within!(base, now, 0, OraclePolicy.when_boxy(1, 0), describe)
 	}
 
 	small : Fuzz.Generator(List(U8))

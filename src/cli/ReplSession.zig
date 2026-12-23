@@ -1375,7 +1375,6 @@ pub fn programFailureKind(err: eval.Inspected.Error) ProgramFailureKind {
         error.Canceled,
         error.CompilationFailed,
         error.ConnectionResetByPeer,
-        error.CorruptEmbeddedBuiltins,
         error.Crash,
         error.CreateFileMappingFailed,
         error.DevBackendUnavailable,

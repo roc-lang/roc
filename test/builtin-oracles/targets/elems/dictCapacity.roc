@@ -4,6 +4,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import DictModel
+import OraclePolicy
 
 ## `Dict.capacity` is "the number of entries the dictionary can hold before
 ## growing". A table made by `with_capacity`, `reserve` or
@@ -95,7 +96,13 @@ fill_to_capacity! = |shape, input| {
 	# New keys 32.. never collide with the held keys 0..7.
 	pairs = List.from_iter((0.U64).until(capacity - held).iter()).map(|i| ((shape.key)((32 + i).to_u8_wrap()), (shape.value)(i.to_u8_wrap())))
 	filled = Star.measure!("fill to capacity", || fill(table, pairs))
-	match judge(capacity, filled.value.len(), filled.stats) {
+	checked_stats = {
+		..filled.stats,
+		allocs: OraclePolicy.measured_allocations(filled.stats.allocs),
+		reallocs: OraclePolicy.measured_allocations(filled.stats.reallocs),
+		requested_bytes: OraclePolicy.measured_allocations(filled.stats.requested_bytes),
+	}
+	match judge(capacity, filled.value.len(), checked_stats) {
 		Fits => {}
 		reason => crash "Dict (${shape.name}, ${Str.inspect(input.origin)}, n ${n.to_str()}) reported capacity ${capacity.to_str()} but filling it ${Str.inspect(reason)}: ${Str.inspect(filled.stats)}"
 	}

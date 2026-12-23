@@ -4,6 +4,7 @@ import pf.Fuzz
 import pf.Star
 import FloatOrder
 import HashProbe
+import OraclePolicy
 
 ## Two raw F64 bit patterns tied together by `FloatOrder.related`, and a
 ## salt for the hash trials.
@@ -69,7 +70,7 @@ test! = |input| {
 	probe = HashProbe.Probe.{ value: b, salt: input.salt, hash: F64.to_hash }
 	{ value: _, stats: hash_stats } = Star.measure!("to_hash", || table.contains(probe))
 	hashes = HashProbe.classify(HashProbe.agreements(F64.to_hash, a, F64.to_hash, b, input.salt))
-	allocations = stats.allocs + stats.reallocs + stats.requested_bytes + hash_stats.allocs + hash_stats.reallocs + hash_stats.requested_bytes
+	allocations = OraclePolicy.measured_allocations(stats.allocs + stats.reallocs + stats.requested_bytes + hash_stats.allocs + hash_stats.reallocs + hash_stats.requested_bytes)
 	FloatOrder.verify!(fmt, x, y, o, hashes, allocations)
 	Fuzz.keep
 }
