@@ -5814,14 +5814,13 @@ const Inserter = struct {
                     }
                 }
                 if (carrier_position) |position| {
-                    // An argument bound before the carrier can also name the
-                    // root's value, or read its place without a unit.
-                    const origin = self.outcomeArgumentOrigin(carrier);
+                    // An argument bound before the carrier can read the
+                    // root's place without holding a unit of its own.
                     const place = self.ownershipPlaceLeader(root);
                     for (0..GuardedList.borrowLen(args)) |other| {
                         const arg = GuardedList.at(args, other);
                         if (other == position or !self.localContainsRefcounted(arg)) continue;
-                        if (self.outcomeArgumentOrigin(arg) == origin or self.localInOwnershipPlace(arg, place)) return null;
+                        if (self.localInOwnershipPlace(arg, place)) return null;
                     }
                     if (self.operandTakeForEmission(cursor, position) != null) return null;
                     var sig = self.solution.sigOf(stmt.assign_call.proc);
@@ -6728,23 +6727,6 @@ const Inserter = struct {
         return mask;
     }
 
-    /// Representation-transparent producer root used only to reject duplicate
-    /// restitutable call arguments in the initial closed capability. Emission's
-    /// must-owned set has one bit per ownership place, so two positions rooted
-    /// at the same source value cannot be restored independently yet.
-    fn outcomeArgumentOrigin(self: *const Inserter, local: LIR.LocalId) LIR.LocalId {
-        var cursor = @backingInt(local);
-        var steps: usize = 0;
-        while (cursor < self.solution.alias_source.len) {
-            cursor = self.solution.alias_source[cursor].get() orelse break;
-            steps += 1;
-            if (steps > self.solution.alias_source.len) {
-                arcInvariant("ARC outcome argument alias chain contained a cycle");
-            }
-        }
-        return @fromBackingInt(@intCast(cursor));
-    }
-
     /// The restitutable positions of a call to `sig` that need a receipt: every
     /// one except those whose argument carries no refcounted state at this
     /// call. A procedure's rows name each owned parameter its body may hand
@@ -7589,7 +7571,7 @@ const Inserter = struct {
         // Restitution").
         var outcome_required = false;
         var receipts = @as([arc_sig.tracked_param_count]?RestoredResource, @splat(null));
-        var receipt_origins = @as([arc_sig.tracked_param_count]?LIR.LocalId, @splat(null));
+        var receipt_units = @as([arc_sig.tracked_param_count]?LIR.LocalId, @splat(null));
         // A complete projection read whose root stays live may already have
         // moved the root's unit into one of these arguments, registering that
         // root unit as the resource this refinement returns on its restoring
@@ -7620,14 +7602,14 @@ const Inserter = struct {
                     continue;
                 }
             }
-            // The must-owned set has one bit per ownership place, so only
-            // the first position naming a place can hand its unit back there.
-            const origin = self.outcomeArgumentOrigin(local);
-            receipt_origins[position] = origin;
-            const duplicate_place = for (receipt_origins[0..position]) |earlier| {
-                if (earlier == origin) break true;
-            } else false;
+            // The must-owned set has one bit per unit local, so only the
+            // first position naming one can hand its unit back there. An
+            // owned alias is its own unit local.
             const owner = self.unitOf(local);
+            receipt_units[position] = owner;
+            const duplicate_unit = for (receipt_units[0..position]) |earlier| {
+                if (earlier == owner) break true;
+            } else false;
             const field_receipt = if (call_stmt) |stmt_id|
                 self.fieldRestitutionForEmission(stmt_id, position)
             else
@@ -7660,7 +7642,7 @@ const Inserter = struct {
                 next,
                 outcome_sig,
             );
-            const can_transfer = !duplicate_place and owned.contains(owner) and
+            const can_transfer = !duplicate_unit and owned.contains(owner) and
                 (!used_after_call or restitution != null) and
                 !try self.ownedOperandPlaceStaysRead(span, position, callee_sig);
             if (restitution != null and can_transfer) {
@@ -18756,10 +18738,10 @@ test "RC outcome restitution carries a live value's unit into a call that hands 
     };
 }
 
-test "RC outcome restitution retains a live value whose argument shares the call with another name for it" {
+test "RC outcome restitution retains a live value once for a call that takes it twice" {
     // `match f(list, list) { Ok(_) => ..., Err(_) => list }`: the callee gets
-    // two units of one list, so neither argument can carry the caller's only
-    // unit while the other still names the list.
+    // two units of one list. One argument carries the caller's unit, which
+    // failure hands back, and the other needs the only retain.
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
     const outcome_layout = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), f.list_str });
@@ -18808,9 +18790,8 @@ test "RC outcome restitution retains a live value whose argument shares the call
     const caller_body = try f.assignList(list, &.{}, bind_first);
     const caller = try f.addProc(&.{caller_choose}, caller_body, .i64);
 
-    // Certification rejects a caller that ends the list's only unit early.
     _ = try insert(&f.store, &f.layouts, .{ .roots = &.{caller}, .specialize = false });
-    try testing.expect(f.countRc(first_argument, .incref) + f.countRc(second_argument, .incref) + f.countRc(list, .incref) >= 1);
+    try testing.expectEqual(@as(usize, 1), f.countRc(first_argument, .incref) + f.countRc(second_argument, .incref) + f.countRc(list, .incref));
 }
 
 test "RC outcome restitution refuses an arm whose outcomes disagree on returning the argument" {

@@ -31148,11 +31148,11 @@ refcounted item argument still needs its own receipt.
 
 A position's receipt either restores or releases. A restoring receipt moves
 the argument's exact unit into the call and places it back in its ownership
-place on the restoring arms. The must-owned set has one bit per ownership
-place, so only one position can restore into a place: when several positions
-name the same representation-transparent ownership place (the same local
-twice, or a local together with a same-value alias), only the first can
-restore, and the rest release. A releasing receipt hands the callee the argument's own unit when the
+place on the restoring arms. The must-owned set has one bit per unit local, so
+only one position can restore a unit local: when several positions name one (the
+same local twice, or a local together with a borrowed alias), only the first can
+restore, and the rest release. An owned alias holds a unit of its own and
+restores that. A releasing receipt hands the callee the argument's own unit when the
 argument dies at the call and a retained unit otherwise, and each restoring arm
 releases the unit the callee hands back at its first statement. A position whose
 operand carries a container's taken field unit also releases, since no receipt
@@ -31233,7 +31233,7 @@ as an ownership-complete field read registers its root, so the call's outcome
 admission sees the root receipt and selects the outcome convention. A moved
 unit cannot be taken back once the alias is bound or the field is read, so both
 binds prove first that the call admits the convention and that the carrying
-position restores: no other argument names the moved unit's value or reads its
+position restores: no other argument names the moved unit's local or reads its
 place, and the position takes nothing out of a container. The call's other
 positions impose no condition, since each restores or releases a receipt of its
 own. Thus `List.set(strs, i, fresh) ?? strs` moves `strs` into an out-of-line
