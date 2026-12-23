@@ -52243,7 +52243,7 @@ fn activateSchemeDeferredCodecConstraints(
         for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |*requirement| {
             const parked = !requirement.pristine_codec_is_scheme_only and
                 self.final_codec_dispatch_constraint_fns.get(requirement.constraint.fn_var) == .final;
-            if (parked or requirement.pristine_codec_is_scheme_only) {
+            if (parked or (requirement.pristine_codec_is_scheme_only and hasEnclosingDefinition(env.rank()))) {
                 if (try self.typeHasGeneralizedVar(requirement.constraint.fn_var)) {
                     // A relation still parked for finalization that reaches
                     // this scheme's quantified variables is a template too:
