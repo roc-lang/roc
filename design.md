@@ -9777,7 +9777,11 @@ self-reference, so every such reference is delayed through a function in the
 value. Checking records each one as a recursive reference and sets
 `recursive` on the checked `decl` statement. Monotype lowering consumes that
 flag and emits a recursive `let`, so a function's capture of the value closes
-over the value itself. A single binder is that `let`'s local directly. A
+over the value itself. The declaration's binders are in scope before anything
+reads the value's type: typing a call drafts the functions among its
+arguments, and those functions capture the binders. A value proven uninhabited
+still binds them, by a recursive `let` whose value never completes, and ends
+its block. A single binder is that `let`'s local directly. A
 destructuring declaration, or one whose `if`/`match`/`for` value also
 reassigns `var`s, binds a tuple of every local the statement brings into scope:
 the declaration's binders are bound to the tuple's recursive locals while the
@@ -9800,7 +9804,12 @@ storage (a dynamic value or a callable). The declaring block reserves a slot
 for each captured binder, allocates it zeroed before lowering the value
 (`dyn_slot_alloc`), and stores the built value into it (`dyn_slot_store`). A worker reads the value from its captured slot
 once on entry, before any of its code runs, and keeps the slot in scope for the
-callables it builds that capture the binder too.
+callables it builds that capture the binder too. A stored function value
+captures the slot too, so a stored recursive value is a cycle, and every such
+cycle passes through a slot. Restoring a stored box therefore reserves its
+static data slot before restoring its payload, and the static data writer
+gives a box its allocation before writing its payload, so a function restored
+inside the payload names the box it is in.
 
 The settled infinite-type check rejects an anonymous-recursive or infinite type
 at a local binding root. The root's initializer has the rejected type and its
@@ -29984,7 +29993,12 @@ generates constraints per statement:
   whole record is loaded the same way as a closed one, into a `frame`
   dynamic local whose product shape names its leading words and its
   captures, so the worker's reads of its captures are field reads of an
-  owned record, which ARC turns into takes when the record dies there. Its
+  owned record, which ARC turns into takes when the record dies there. The
+  entry chain thus has two stages (`EntryStage`), before and after the region
+  is placed, and each local it defines records its stage. A function value
+  rebuilt from its captures is built in the stage that defines the last of
+  them, and always in the second when its own capture record is dynamic, since
+  that record is built in the region. The record's
   dynamic layout may hold refcounted data, so ARC selects the take for it
   as for a refcounted closed layout, and the runtime's
   `roc_desc_capture_load` retains it through its descriptor, which does
@@ -35308,7 +35322,8 @@ Roc source cannot define an eager recursive non-function value; checking
 reports those definitions as errors and records `Malformed` source nodes
 instead. Recursive values delayed through a function are valid. Accordingly,
 every cycle in a completed `ConstStore` graph must cross at least one
-`ConstFn -> ConstCapture.value` edge. A cycle made only from eager value edges
+function capture: a `ConstFn -> ConstCapture.value` edge, or a `boxy_fn`
+capture edge. A cycle made only from eager value edges
 is a compiler bug. `Malformed` source nodes are never output as valid
 `ConstStore` values.
 
@@ -35692,9 +35707,8 @@ materialization that reached it. Its specialization belongs to the outermost
 owner of the body draft rather than to the restoring site, so every restore of
 that stored function at one type in the draft, including the one that a read of
 its own constant performs inside its body, reuses one specialization. A
-constant whose closure reads the constant materializes without a cycle, and its
-stable static-data representation is decided by its `ConstStore` nodes alone,
-the same as for any other constant.
+constant whose closure reads the constant materializes without a cycle, and is
+static data the same as any other constant.
 
 When `.boxy` runtime lowering restores a cached non-function const, it does not
 create Monotype expressions. It reads the stored `ConstStore` node, interprets

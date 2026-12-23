@@ -6435,12 +6435,6 @@ fn inlineLiteralStorage(view: ModuleView, expr: CIR.Expr.Idx) Common.StaticDataS
     };
 }
 
-/// What is known of a property of each stored node of one module
-/// (`Builder.ConstNodeProperty`), by node.
-const ConstNodeAnswers = std.ArrayList(ConstNodeAnswer);
-
-const ConstNodeAnswer = enum(u8) { unknown, holds, fails };
-
 /// Key for a memoized structural-derivation helper def. `value_ty` is the type
 /// being derived over; `result_ty` is the derivation's auxiliary type (the
 /// produced Str for inspect, the Bool for equality, the Hasher for hashing).
@@ -6955,11 +6949,6 @@ const Builder = struct {
     /// ordered commit boundary; raw ids are only a fast exact-key path, while
     /// structural equality remains the reuse authority across instantiations.
     static_data_uses: std.ArrayList(StaticDataUse),
-    /// Whether each stored node's value has a stable static data
-    /// representation (`constNodeHasStableStaticDataRepresentation`), by
-    /// lowering module.
-    static_data_eligibility: collections.DenseMap(Common.LoweringModuleId, ConstNodeAnswers),
-    /// Whether each stored node's value is data alone
     hosted_catalog: []HostedCatalogEntry = &.{},
     /// Exact `(owner, method)` -> target map over every reachable module's
     /// method registry, for compiler-generated component lookups (structural
@@ -7123,7 +7112,6 @@ const Builder = struct {
             .nested_site_cache = std.AutoHashMap(NestedSiteAddress, names.ProcSiteId).init(allocator),
             .static_data_ids = std.AutoHashMap(StaticDataUse, Common.StaticDataId).init(allocator),
             .static_data_uses = .empty,
-            .static_data_eligibility = collections.DenseMap(Common.LoweringModuleId, ConstNodeAnswers).init(allocator),
             .evidence_arena = base.SingleThreadArena.init(allocator),
             .const_evidence_memo = std.AutoHashMap(ConstEvidenceMemoKey, StoredConstFnEvidence).init(allocator),
             .const_evidence_by_content = std.AutoHashMap(u64, StoredConstFnEvidence).init(allocator),
@@ -7381,11 +7369,6 @@ const Builder = struct {
         self.method_targets.deinit(self.allocator);
         self.inspect_overrides.deinit(self.allocator);
         self.allocator.free(self.hosted_catalog);
-        for ([_]*collections.DenseMap(Common.LoweringModuleId, ConstNodeAnswers){&self.static_data_eligibility}) |tables| {
-            var answers = tables.valueIterator();
-            while (answers.next()) |table| table.deinit(self.allocator);
-            tables.deinit();
-        }
         self.static_data_uses.deinit(self.allocator);
         self.static_data_ids.deinit();
         self.nested_site_cache.deinit();
@@ -13793,126 +13776,6 @@ const Builder = struct {
         const image = view.const_store.imageOf(node) orelse return null;
         return view.const_store.imageLiteral(image);
     }
-
-    /// Whether a ConstStore node and everything it contains has a stable
-    /// static data representation, memoized per node and evaluated on
-    /// explicit stacks.
-    fn constNodeHasStableStaticDataRepresentation(
-        self: *Builder,
-        view: ModuleView,
-        node: checked.ConstNodeId,
-    ) Allocator.Error!bool {
-        var walk = try ConstNodeProperty.init(self, view, .stable_static_data);
-        return try ConstNodeProperty.Eval.run(self.allocator, &walk, node);
-    }
-
-    /// A property of a stored value that holds when it holds for every node
-    /// the value reaches, memoized per node over explicit `ConstStore` edges.
-    const ConstNodeProperty = struct {
-        builder: *Builder,
-        view: ModuleView,
-        property: Property,
-        /// The property's answers for the nodes of `view`'s store.
-        answers: []ConstNodeAnswer,
-
-        const Property = enum {
-            /// The value has a static data representation that post-check
-            /// specialization cannot change (`constNodeHasStableStaticDataRepresentation`).
-            stable_static_data,
-        };
-
-        const Eval = collections.AnyAll.Evaluation(checked.ConstNodeId, ConstNodeProperty);
-
-        /// A walk of `property` over `view`'s stored nodes, sharing the
-        /// answers earlier walks of it found there.
-        fn init(builder: *Builder, view: ModuleView, property: Property) Allocator.Error!ConstNodeProperty {
-            const tables = switch (property) {
-                .stable_static_data => &builder.static_data_eligibility,
-            };
-            const entry = try tables.getOrPut(view.lowering_module orelse
-                Common.invariant("checked module view was read before its lowering module id was seeded"));
-            if (!entry.found_existing) entry.value_ptr.* = .empty;
-            const table = entry.value_ptr;
-            const known = table.items.len;
-            if (known < view.const_store.nodeCount()) {
-                try table.resize(builder.allocator, view.const_store.nodeCount());
-                @memset(table.items[known..], .unknown);
-            }
-            return .{ .builder = builder, .view = view, .property = property, .answers = table.items };
-        }
-
-        pub fn enter(self: *ConstNodeProperty, items: Eval.Items, node: checked.ConstNodeId) Allocator.Error!Eval.Expansion {
-            switch (self.answers[@backingInt(node)]) {
-                .holds => return .{ .value = true },
-                .fails => return .{ .value = false },
-                .unknown => {},
-            }
-            // The producer stored a value that is data alone as an image,
-            // which is one stable static datum.
-            if (self.view.const_store.imageOf(node) != null) return .{ .value = true };
-            const leaf: ?bool = switch (self.view.const_store.get(node)) {
-                .boxy_fn => Common.invariant("a function value a `.boxy` compilation stored reached Monotype"),
-                .image => Common.invariant("a stored image reached a ConstStore node restore"),
-                .pending => Common.invariant("pending ConstStore node reached a stored value property"),
-                .fn_value => |fn_id| switch (self.property) {
-                    // Static data emits an erased callable as one allocation
-                    // naming its procedure through a relocation, with its
-                    // capture record written at the capture offset, so a
-                    // function value is stable when each capture slot's
-                    // stored value is.
-                    .stable_static_data => blk: {
-                        for (self.view.const_store.getFn(fn_id).captures) |capture| {
-                            if (constCaptureFillsSlot(capture)) try items.add(capture.value);
-                        }
-                        break :blk null;
-                    },
-                },
-                .crash, .checked_error => switch (self.property) {
-                    .stable_static_data => true,
-                },
-                .box => |child| blk: {
-                    try items.add(child);
-                    break :blk null;
-                },
-                .list => |list| blk: {
-                    // An item stored as the item before it adds nothing
-                    // to the conjunction: a list of copies of one value
-                    // names it once per item.
-                    var previous: ?checked.ConstNodeId = null;
-                    for (list.items) |child| {
-                        if (previous == child) continue;
-                        previous = child;
-                        try items.add(child);
-                    }
-                    break :blk null;
-                },
-                .tuple,
-                .record,
-                => |children| blk: {
-                    for (children) |child| try items.add(child);
-                    break :blk null;
-                },
-                .tag => |tag| blk: {
-                    for (tag.payloads) |child| try items.add(child);
-                    break :blk null;
-                },
-                .nominal => |nominal| blk: {
-                    try items.add(nominal.backing);
-                    break :blk null;
-                },
-            };
-            if (leaf) |holds| {
-                self.answers[@backingInt(node)] = if (holds) .holds else .fails;
-                return .{ .value = holds };
-            }
-            return .{ .group = .all };
-        }
-
-        pub fn exit(self: *ConstNodeProperty, node: checked.ConstNodeId, result: ?bool) Allocator.Error!void {
-            const holds = result orelse return;
-            self.answers[@backingInt(node)] = if (holds) .holds else .fails;
-        }
-    };
 
     /// Whether static data freezes `node`'s value straight from the store:
     /// a value stored as an image, which is data alone (design.md "Stored
@@ -52417,7 +52280,6 @@ const BodyContext = struct {
             Common.invariant("static-data const context referenced a different ConstStore module");
         }
         if (self.constRestorationIsClosed() and
-            try self.builder.constNodeHasStableStaticDataRepresentation(store_view, node) and
             try self.builder.constNodeMayUseStaticDataCandidate(store_view, node))
         {
             const id = try self.draftStaticDataRequest(
@@ -52550,7 +52412,6 @@ const BodyContext = struct {
             Common.invariant("static-data const context referenced a different ConstStore module");
         }
         const candidate = self.constRestorationIsClosed() and
-            try self.builder.constNodeHasStableStaticDataRepresentation(store_view, node) and
             try self.builder.constNodeMayUseStaticDataCandidate(store_view, node);
         const value: DraftStaticDataCandidateValue = if (candidate and self.builder.storedAsImage(store_view, node))
             .stored
