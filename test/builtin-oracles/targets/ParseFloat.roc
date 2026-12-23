@@ -2,6 +2,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import pf.Target
+import OraclePolicy
 import WholeNumber
 import numFromStrPrefix/FloatOracle as FloatOracle
 
@@ -56,7 +57,7 @@ ParseFloat :: {}.{
 				}
 				snapshot = text.to_utf8().map(|b| b)
 				{ value, stats } = Star.measure!("parse", || parse(text))
-				if stats.allocs + stats.reallocs != 0 or stats.requested_bytes != 0 {
+				if OraclePolicy.lss_violated(stats.allocs + stats.reallocs != 0 or stats.requested_bytes != 0) {
 					crash "float parser allocated a temporary buffer"
 				}
 				if text.to_utf8() != snapshot {
@@ -65,7 +66,7 @@ ParseFloat :: {}.{
 				observed = value.map_ok(bits)
 				copy = Str.from_utf8(snapshot.map(|b| b)) ?? crash "snapshot is not UTF-8"
 				duplicate = Star.measure!("parse copy", || parse(copy))
-				if duplicate.value.map_ok(bits) != observed or duplicate.stats.allocs + duplicate.stats.reallocs != 0 or duplicate.stats.requested_bytes != 0 {
+				if duplicate.value.map_ok(bits) != observed or OraclePolicy.lss_violated(duplicate.stats.allocs + duplicate.stats.reallocs != 0 or duplicate.stats.requested_bytes != 0) {
 					crash "${name} changed result or allocated on a fresh input"
 				}
 				verdict = FloatOracle.judge(fmt, snapshot, observed)

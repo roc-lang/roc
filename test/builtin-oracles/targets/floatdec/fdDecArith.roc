@@ -3,6 +3,7 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 import pf.Fuzz
 import pf.Star
 import DecModel
+import OraclePolicy
 
 ## Two composed values and a relation that often ties the second to the
 ## first (see `DecModel.related`).
@@ -290,7 +291,7 @@ test! = |input| {
 	if Star.live_alloc_count!() != live {
 		crash "Dec arithmetic left a live allocation"
 	}
-	failure = judge(x, y, e, o, stats.allocs + stats.reallocs + stats.requested_bytes)
+	failure = judge(x, y, e, o, OraclePolicy.measured_allocations(stats.allocs + stats.reallocs + stats.requested_bytes))
 	if failure != Correct {
 		crash "Dec arithmetic ${Str.inspect(failure)} for ${Str.inspect((a, b))}: ${Str.inspect(o)}"
 	}

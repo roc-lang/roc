@@ -1465,6 +1465,9 @@ pub const HostedEntry = struct {
         resolved,
         missing_module,
         missing_value,
+        /// The target's module has no source file, which the import that names
+        /// the module reports.
+        source_not_found,
     };
 
     /// The type module name (e.g., "Stdout"); null for unqualified functions
@@ -2222,9 +2225,8 @@ pub fn replaceExprWithRuntimeError(self: *Self, expr_idx: CIR.Expr.Idx, reason: 
 }
 
 /// Settles a deferred import reference expression that resolves to nothing
-/// as a runtime error and records the diagnostic.
-pub fn settleDeferredExprAsRuntimeError(self: *Self, expr_idx: CIR.Expr.Idx, reason: CIR.Diagnostic) std.mem.Allocator.Error!void {
-    const diag_idx = try self.addDiagnostic(reason);
+/// as a runtime error whose recovery reason is `diag_idx`.
+pub fn settleDeferredExprAsRuntimeError(self: *Self, expr_idx: CIR.Expr.Idx, diag_idx: CIR.Diagnostic.Idx) void {
     self.store.settleDeferredExprAsRuntimeError(expr_idx, diag_idx);
     self.debugAssertArraysInSync();
 }
@@ -3146,14 +3148,86 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
 
             break :blk report;
         },
-        .var_across_function_boundary => blk: {
+        .var_across_function_boundary => |data| blk: {
+            const region_info = self.calcRegionInfo(data.region);
+
             var report = try Report.init(allocator, "Var Reassignment Error", "", .runtime_error, .source);
             try report.headline.addReflowingText("Cannot reassign a ");
             try report.headline.addKeyword("var");
             try report.headline.addReflowingText(" from outside the function where it was declared.");
+            try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
+            try report.document.addLineBreak();
             try report.document.addReflowingText("Variables declared with ");
             try report.document.addKeyword("var");
             try report.document.addReflowingText(" can only be reassigned within the same function scope.");
+
+            break :blk report;
+        },
+        .var_update_call_target_immutable => |data| blk: {
+            const region_info = self.calcRegionInfo(data.region);
+            const ident_name = self.getIdent(data.ident);
+
+            var report = try Report.init(allocator, "Var Update Of Immutable Binding", "", .runtime_error, .source);
+            const owned_ident = try report.addOwnedString(ident_name);
+            try report.headline.addUnqualifiedSymbol(owned_ident);
+            try report.headline.addReflowingText(" is not a ");
+            try report.headline.addKeyword("var");
+            try report.headline.addReflowingText(", so ");
+            try report.headline.addInlineCode("->");
+            try report.headline.addReflowingText(" cannot update it.");
+
+            try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
+            try report.document.addLineBreak();
+            try report.document.addReflowingText("A var update call stores the method's result back into the binding on the left of ");
+            try report.document.addInlineCode("->");
+            try report.document.addReflowingText(", so that binding must be declared with ");
+            try report.document.addKeyword("var");
+            try report.document.addReflowingText(". To call a method without storing its result, use ");
+            try report.document.addInlineCode(".");
+            try report.document.addReflowingText(" instead of ");
+            try report.document.addInlineCode("->");
+            try report.document.addReflowingText(". To pass a value to a function, use ");
+            try report.document.addInlineCode("|>");
+            try report.document.addReflowingText(".");
+
+            break :blk report;
+        },
+        .var_update_call_target_field => |data| blk: {
+            const region_info = self.calcRegionInfo(data.region);
+
+            var report = try Report.init(allocator, "Var Update Of A Field", "", .runtime_error, .source);
+            try report.headline.addReflowingText("A var update call cannot update a record field.");
+
+            try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
+            try report.document.addLineBreak();
+            try report.document.addInlineCode("->");
+            try report.document.addReflowingText(" stores the method's result back into a ");
+            try report.document.addKeyword("var");
+            try report.document.addReflowingText(" binding, and a field is part of a record rather than a binding of its own. Update the whole record instead:");
+            try report.document.addLineBreaks(2);
+            try report.document.addCodeBlock("$record = { ..$record, field: $record.field.method(args) }");
+
+            break :blk report;
+        },
+        .var_update_call_target_not_binding => |data| blk: {
+            const region_info = self.calcRegionInfo(data.region);
+
+            var report = try Report.init(allocator, "Invalid Var Update Target", "", .runtime_error, .source);
+            try report.headline.addReflowingText("The left side of ");
+            try report.headline.addInlineCode("->");
+            try report.headline.addReflowingText(" must be a ");
+            try report.headline.addKeyword("var");
+            try report.headline.addReflowingText(" binding.");
+
+            try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
+            try report.document.addLineBreak();
+            try report.document.addReflowingText("A var update call, like ");
+            try report.document.addInlineCode("$items->append(item)");
+            try report.document.addReflowingText(", calls a method on a ");
+            try report.document.addKeyword("var");
+            try report.document.addReflowingText(" binding and stores the result back into that binding. To pass a value to a function, use ");
+            try report.document.addInlineCode("|>");
+            try report.document.addReflowingText(".");
 
             break :blk report;
         },
@@ -4660,11 +4734,13 @@ pub const Serialized = extern struct {
         gpa: std.mem.Allocator,
         source: []const u8,
         module_basename: []const u8,
-    ) (std.mem.Allocator.Error || error{CorruptSerializedModuleEnv})!Self {
+    ) std.mem.Allocator.Error!Self {
         std.debug.assert(@intFromPtr(self) == @intFromPtr(backing.ptr));
-        if (self.imports.imports.len != 0) return error.CorruptSerializedModuleEnv;
-        if (self.imports.import_idents.len != 0) return error.CorruptSerializedModuleEnv;
-        if (self.imports.resolved_modules.len != 0) return error.CorruptSerializedModuleEnv;
+        if (base.checks_cache_contents and
+            (self.imports.imports.len != 0 or self.imports.import_idents.len != 0 or self.imports.resolved_modules.len != 0))
+        {
+            base.invariant("the embedded Builtin module records imports", .{});
+        }
         // The view's lists hold mutable item pointers, so this is where the
         // bytes' constness is dropped. Nothing writes through a static view;
         // an optimized native build keeps the bytes in read-only data, where a
@@ -5648,6 +5724,14 @@ pub fn addDiagnostic(self: *Self, reason: CIR.Diagnostic) std.mem.Allocator.Erro
     std.debug.assert(@backingInt(expr_idx) != 0);
     self.debugAssertArraysInSync();
     return expr_idx;
+}
+
+/// Creates a diagnostic that is a node's recovery reason without being one of
+/// the module's reported diagnostics.
+pub fn addUnreportedDiagnostic(self: *Self, reason: CIR.Diagnostic) std.mem.Allocator.Error!CIR.Diagnostic.Idx {
+    const diag_idx = try self.store.addDiagnosticUnregistered(reason);
+    self.debugAssertArraysInSync();
+    return diag_idx;
 }
 
 /// Add a new malformed node to the node store.

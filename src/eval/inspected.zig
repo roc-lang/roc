@@ -43,7 +43,6 @@ pub const Error = Allocator.Error || lir.CheckedPipeline.LowerResourceError || s
     WasmExecFailed,
     TypeCheckError,
     ParseError,
-    CorruptEmbeddedBuiltins,
     Crash,
     RuntimeError,
     DivisionByZero,
@@ -1732,7 +1731,9 @@ fn lowerCheckedRootWithViews(
         .root = check.CheckedArtifact.loweringView(root_module),
         .imports = import_views,
     };
-    const roots: lir.CheckedPipeline.RootRequestSet = .{ .requests = root_module.root_requests.runtime_requests.items() };
+    const runtime_requests = try root_module.root_requests.runtimeRequests().toOwnedSlice(allocator);
+    defer allocator.free(runtime_requests);
+    const roots: lir.CheckedPipeline.RootRequestSet = .{ .requests = runtime_requests };
     const target = lowerToLirTarget(target_usize, options);
     // The modules were published under the strategy they are lowered under,
     // so every value the program restores, a function value included, is

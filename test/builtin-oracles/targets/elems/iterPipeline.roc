@@ -4,6 +4,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import IterModel
+import OraclePolicy
 
 ## Differential checker for lazy `Iter` pipelines. A generated case picks a
 ## source (an owned or shared list, a custom producer with an exact or unknown
@@ -108,6 +109,12 @@ apply = |shape, it, stage| {
 			items = more.map(|c| make(c.to_u64()))
 			it.concat(if (unknown) custom(items, Err(Unknown)) else items.iter())
 		}
+		JoinMap(t, unknown) => it.join_map(
+			|x| {
+				items = IterModel.joined(code(x), t).map(make)
+				if (unknown) custom(items, Err(Unknown)) else items.iter()
+			},
+		)
 		Lift => it.iter()
 	}
 }
@@ -124,7 +131,7 @@ work = |case| source_codes(case).len() + IterModel.layers(case).fold(1, |n, laye
 over_budget : Case, Star.Stats -> Bool
 over_budget = |case, stats| {
 	w = work(case)
-	stats.allocs + stats.reallocs > 20 * w + 64 or stats.requested_bytes > 2048 * w + 4096
+	OraclePolicy.lss_violated(stats.allocs + stats.reallocs > 20 * w + 64 or stats.requested_bytes > 2048 * w + 4096)
 }
 
 expect_budget! : Str, Case, Star.Stats => {}
@@ -470,6 +477,11 @@ extra_cases = [
 	("oks alone", { codes: IterModel.heap, source: Exact, stages: [KeepOks(1), Map(2)], stop: 4, nested: Bool.True }),
 	("errs alone", { codes: IterModel.heap, source: Spare, stages: [KeepErrs(0)], stop: 40, nested: Bool.False }),
 	("leading skip", { codes: [0, 1, 2], source: Listed, stages: [Keep(0)], stop: 1, nested: Bool.False }),
+	("join map", { codes: IterModel.heap, source: Shared, stages: [JoinMap(1, Bool.False), Index], stop: 7, nested: Bool.False }),
+	("join map unknown", { codes: IterModel.heap, source: Exact, stages: [Keep(0), JoinMap(2, Bool.True), Take(9)], stop: 5, nested: Bool.True }),
+	("join map to nothing", { codes: [0, 3, 6, 9], source: Listed, stages: [JoinMap(0, Bool.False), Append(4)], stop: 2, nested: Bool.False }),
+	("join map of empty", { codes: [], source: Empty, stages: [JoinMap(1, Bool.True), Prepend(4)], stop: 2, nested: Bool.True }),
+	("join map twice", { codes: IterModel.heap, source: Unknown, stages: [JoinMap(1, Bool.False), JoinMap(2, Bool.True), DropFirst(3)], stop: 20, nested: Bool.False }),
 	("nested ties", { codes: [9, 1, 9, 1], source: Exact, stages: [Map(0)], stop: 9, nested: Bool.True }),
 ]
 
@@ -521,6 +533,8 @@ property = Fuzz.target_with!({
 	"append",
 	"concat",
 	"concat unknown",
+	"join map",
+	"join map unknown",
 	"lift",
 	"mutant:lost tail",
 	"mutant:repeated item",
@@ -567,6 +581,13 @@ target = Star.suite([
 		setup: bench_iter,
 		run: |it| List.from_iter(it.take_first(1)),
 		max_growth: Constant,
+	}),
+	Bench.workload({
+		name: "Iter.join_map over many pieces",
+		cases: [64.U64, 128, 256, 512, 1024, 2048],
+		setup: |n| (0.U64).until(n).join_map(|i| (i..<(i + 8)).iter()),
+		run: List.from_iter,
+		max_growth: Linear,
 	}),
 	Bench.workload({
 		name: "left-nested Iter.concat",
