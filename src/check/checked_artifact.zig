@@ -39277,6 +39277,9 @@ fn scanLoweringVisibleNames(module_env: *const ModuleEnv, visitor: anytype) Allo
             .diag_redundant_expose_main_type,
             .diag_invalid_main_type_rename_in_exposing,
             .diag_var_across_function_boundary,
+            .diag_var_update_call_target_immutable,
+            .diag_var_update_call_target_field,
+            .diag_var_update_call_target_not_binding,
             .diag_shadowing_warning,
             .diag_binding_name_does_not_match_mutability,
             .diag_var_in_binder_pattern,
@@ -39449,6 +39452,7 @@ pub fn typingCacheKeyFromModuleEnv(
     validation: can.Can.Validation,
     source_pin_validation: [32]u8,
     missing_public_types: []const []const u8,
+    missing_import_sources: []const []const u8,
 ) [32]u8 {
     var hasher = base.Sha256.init(.{});
     hasher.update("roc-combined-typing-inputs-v1");
@@ -39468,6 +39472,10 @@ pub fn typingCacheKeyFromModuleEnv(
     // Source inputs name imports; scope_hash names resolution and owner equality.
     hashU32(&hasher, @intCast(missing_public_types.len));
     for (missing_public_types) |name| hashByteSlice(&hasher, name);
+    // `scope_hash` holds only the imports that resolved, so it does not say
+    // which import names a file that does not exist.
+    hashU32(&hasher, @intCast(missing_import_sources.len));
+    for (missing_import_sources) |name| hashByteSlice(&hasher, name);
     return hasher.finalResult();
 }
 
@@ -42409,7 +42417,7 @@ test "module identity and keys read the source through the stored digest, never 
 
             const source_inputs = hashModuleSourceInputs(&env);
             try env.ensureContentIdentity(&.{});
-            const typing_key = typingCacheKeyFromModuleEnv(&env, @splat(0), null, &.{}, .checking, @splat(0), &.{});
+            const typing_key = typingCacheKeyFromModuleEnv(&env, @splat(0), null, &.{}, .checking, @splat(0), &.{}, &.{});
 
             const dep = try env.recordFileDependency("data.txt", 0, 0);
             env.setFileDependencyContentHash(dep, @as([32]u8, @splat(9)));
