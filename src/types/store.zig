@@ -5082,13 +5082,13 @@ pub const Store = struct {
     /// A merged class also carries what either side recorded about itself
     /// (`mergedFlags`), such as a default having chosen it, and so does each
     /// class inside it. A frozen class stands for every use, so it takes no
-    /// such mark: when the merge would give one to it, or the other side
-    /// holds a part that itself stayed out of the frozen type, the two classes
-    /// stay apart, as equal types. The other class then takes the marks, and,
-    /// unless it has parts of its own, the frozen type. The type of a deferred
-    /// literal stays apart the same way. Relating a frozen
-    /// class to an error leaves the two apart too: the error side is already
-    /// poisoned.
+    /// such mark. The two classes stay apart, as equal types, when the merge
+    /// would give one to it, when the other side holds a part that itself
+    /// stayed out of the frozen type, and when only the other side names a
+    /// part by an alias. The other class then takes the marks, and, unless it
+    /// has parts of its own, the frozen type. The type of a deferred literal
+    /// stays apart the same way. Relating a frozen class to an error leaves
+    /// the two apart too: the error side is already poisoned.
     fn unionWithFrozen(
         self: *Self,
         comptime family: WriteFamily,
@@ -5122,7 +5122,9 @@ pub const Store = struct {
         // A deferred literal's conversion is found through its type's class
         // (design.md "Deferred Literal Conversion"), which unrelated literals
         // of one type must not share.
-        if (other_word.literal() == .none and self.partsJoinedFrozen(other)) {
+        if (other_word.literal() == .none and self.partsJoinedFrozen(other) and
+            self.namesNoMoreParts(other.storage_var, if (b_frozen) b.storage_var else a.storage_var))
+        {
             if (b_frozen and b_word.flags() == kept_flags) {
                 try self.linkStorageRoots(family, a, b, b.desc_idx, b.meta.checked_var);
                 return self.freeDesc(family, a.desc_idx, a.storage_var);
@@ -5278,6 +5280,56 @@ pub const Store = struct {
             .record, .tag_union => word.flags() == types.DescriptorFlags{} and self.partsJoinedFrozen(root),
             .flex, .rigid, .alias, .field_presence, .err, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => false,
         };
+    }
+
+    /// Whether the frozen class `frozen` names by an alias every part that the
+    /// class `own` does. Where it does not, `own` joining it would drop a name
+    /// `own` was written with (design.md "Type Alias Invariant").
+    fn namesNoMoreParts(self: *const Self, own: Var, frozen: Var) bool {
+        const own_content = self.resolveVar(own).desc.content;
+        const frozen_content = self.resolveVar(frozen).desc.content;
+        switch (own_content) {
+            .flex, .rigid, .field_presence, .err => return true,
+            .alias => |alias| return frozen_content != .alias or
+                self.partsNameNoMore(alias.vars.nonempty, frozen_content.alias.vars.nonempty),
+            .structure => |flat| switch (flat) {
+                .empty_record, .empty_tag_union => return true,
+                .tuple => |tuple| return self.partsNameNoMore(tuple.elems, frozen_content.structure.tuple.elems),
+                .nominal_type => |nominal| return self.partsNameNoMore(nominal.args, frozen_content.structure.nominal_type.args),
+                .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                    const frozen_func = frozen_content.unwrapFunc() orelse unreachable; // the two classes are one type
+                    return self.partNamesNoMore(func.ret, frozen_func.ret) and self.partsNameNoMore(func.args, frozen_func.args);
+                },
+                .record => |record| {
+                    const fields = self.getRecordFieldsSlice(record.fields);
+                    for (fields.items(.name), fields.items(.presence)) |name, presence| {
+                        const frozen_part = self.rowFieldVar(frozen, name) orelse continue;
+                        if (!self.partNamesNoMore(presence.typeVar(), frozen_part)) return false;
+                    }
+                    return self.kindOf(record.ext) != .record or self.namesNoMoreParts(record.ext, frozen);
+                },
+                .tag_union => |tag_union| {
+                    const tags = self.getTagsSlice(tag_union.tags);
+                    for (tags.items(.name), tags.items(.args)) |name, args| {
+                        const frozen_args = self.rowTagArgs(frozen, name) orelse continue;
+                        if (!self.partsNameNoMore(args, frozen_args)) return false;
+                    }
+                    return self.kindOf(tag_union.ext) != .tag_union or self.namesNoMoreParts(tag_union.ext, frozen);
+                },
+            },
+        }
+    }
+
+    fn partsNameNoMore(self: *const Self, own: Var.SafeList.Range, frozen: Var.SafeList.Range) bool {
+        std.debug.assert(own.len() == frozen.len());
+        for (self.sliceVars(own), self.sliceVars(frozen)) |own_part, frozen_part| {
+            if (!self.partNamesNoMore(own_part, frozen_part)) return false;
+        }
+        return true;
+    }
+
+    fn partNamesNoMore(self: *const Self, own: Var, frozen: Var) bool {
+        return !self.aliasNamesWholeType(own) or self.kindOf(frozen) == .alias;
     }
 
     /// The merged row `merged` of the row `own` and a frozen row, with each

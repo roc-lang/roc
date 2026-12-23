@@ -13329,7 +13329,14 @@ fn resolvePendingTupleAccess(
                 const elems = self.types.sliceVars(tuple.elems);
                 if (pending.elem_index < elems.len) {
                     const result = try self.unifyOwnedRelation(pending.result_var, elems[pending.elem_index], env, .none, .construction);
-                    return if (result.isEstablished()) .resolved else .rejected;
+                    if (result.isEstablished()) return .resolved;
+                    // The element is a part of the tuple's type, which other
+                    // values can share, so its region is no place in this
+                    // access.
+                    if (result == .problem) {
+                        self.problems.problems.items[@backingInt(result.problem)].type_mismatch.actual_region = self.cir.store.getExprRegion(pending.expr);
+                    }
+                    return .rejected;
                 } else {
                     _ = try self.problems.appendProblem(.{ .invalid_tuple_access = .{
                         .region = self.cir.store.getExprRegion(pending.expr),

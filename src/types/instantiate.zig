@@ -2448,7 +2448,7 @@ pub const Instantiator = struct {
         const source = self.store.resolveVar(source_kind);
         if (source.desc.content != .flex) return;
         const fresh = self.store.resolveVar(fresh_kind);
-        if (fresh.var_ == source.var_) return;
+        if (self.store.sameVariable(source_kind, fresh_kind)) return;
         try sink.append(self.store.gpa, fresh.var_);
     }
 

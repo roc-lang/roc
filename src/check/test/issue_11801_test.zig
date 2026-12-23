@@ -552,18 +552,18 @@ test "issue 11801: whole-use replay never shares a row that may lift into a nomi
     const source =
         \\Port := { name : Str, kind : U8, bound : U32 }
         \\
-        \\names = |ports| ports.map(|port| port.name)
+        \\names = |ports| ports.map(|p| p.name)
         \\
-        \\port : Port
-        \\port = { name: "a", kind: 1, bound: 2 }
+        \\web : Port
+        \\web = { name: "a", kind: 1, bound: 2 }
         \\
-        \\first = names([port])
+        \\first = names([web])
         \\
-        \\second = names([port])
+        \\second = names([web])
         \\
-        \\third = names([port])
+        \\third = names([web])
         \\
-        \\fourth = names([port])
+        \\fourth = names([web])
     ;
     var env = try TestEnv.init("Test", source);
     defer env.deinit();

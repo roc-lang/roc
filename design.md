@@ -5451,8 +5451,12 @@ type, the merged composite holds the name of the side whose content it keeps.
 An alias whose hidden row parameters are not all closed is no such name
 (`Store.aliasNamesWholeType`): a use has widened its row, or still can, so a
 type annotated `[E1, E2, E3]` is never presented as an alias of `[E1, E2]`.
-A class that stays apart from a frozen one (Shared Ground Types) keeps its own
-parts, which hold the marks that keep it apart. Where the frozen class names
+A class that names a part by an alias where a frozen class (Shared Ground
+Types) does not stays apart from it (`Store.namesNoMoreParts`): in `a + b` over
+two `Scalar : F32`, the callable is `Scalar, Scalar -> Scalar` although every
+use of `F32.plus` shares one `F32, F32 -> F32`.
+A class that stays apart from a frozen one keeps its own parts, which hold the
+marks or names that keep it apart. Where the frozen class names
 such a part by an alias, the class holds a view of its own part under that name
 (`Store.namedOwnPart`): the same alias and arguments over the class's own part.
 
@@ -17925,6 +17929,11 @@ A use of a type that is frozen at its root therefore receives an occurrence of
 its own (`Store.freshFrozenOccurrence`), so an error in the use has a variable
 to poison.
 
+A variable's region says where that variable came from. A part of a shared type
+has the region of whatever froze it, so a relation between a use and a part
+reports at the use: a rejected tuple access is reported at the access
+(`Check.resolvePendingTupleAccess`), not at the element of the tuple's type.
+
 A merge with a frozen class (`Store.unionWithFrozen`) keeps the frozen
 descriptor, which already holds the type both sides agreed on. The merge also
 decides what the merged class records about itself, such as that a default
@@ -17932,8 +17941,9 @@ chose it or that its dispatch was rejected. A frozen class stands for every
 use and takes no such mark, so when the merge would give it one, the two
 classes stay apart as equal types and the other class takes the marks. A
 class with a part that stayed apart stays apart too, because joining would
-replace that part with the unmarked one; it keeps its own parts, and a row
-otherwise takes the merged row's entries, so it has the field kinds and tag
+replace that part with the unmarked one, and so does a class that names a part
+the frozen one does not (Type Alias Invariant); it keeps its own parts, and a
+row otherwise takes the merged row's entries, so it has the field kinds and tag
 marks the two sides came to agree on. A row that lists some of a frozen row's
 entries has the others in a new row as its tail, and the tail's own parts
 decide whether it joins. Relating a frozen class to an error leaves the two
@@ -17965,9 +17975,8 @@ serialized store, or import sees the mark.
 
 Builds with runtime safety record what each class holds when it is frozen, by
 whichever mechanism (`Store.FrozenRecord`), after checking that it is no row
-that may lift, and compare before two frozen
-classes are related and again before thawing: every anchor must still root its
-class, at `outermost` rank, with the content it was frozen with, over parts
+that may lift, and compare before two frozen classes are related and again
+before thawing: every anchor must still root its class, at `outermost` rank, with the content it was frozen with, over parts
 that are frozen themselves and rows that may not lift. A write that goes
 around the occurrence-directed functions is found there. Release builds store
 no record and do no comparison.
@@ -17979,8 +17988,9 @@ class is ever frozen, no declaration instance or expected-type copy is kept,
 nothing is replayed, and no requirement callable is deferred, so each use
 makes a whole copy at once. `test/fuzzing/ground_sharing_differential.zig`
 checks every snapshot program, the programs directly in `test/cli`, `test/fx`
-and `test/fx-open`, and a fixed set of generated multi-module programs, whose unannotated functions infer closed rows that values of several
-nominal types are passed to, both ways (`zig build run-test-ground-sharing-differential`) and
+and `test/fx-open`, and a fixed set of generated multi-module programs, whose
+unannotated functions infer closed rows that values of several nominal types
+are passed to, both ways (`zig build run-test-ground-sharing-differential`) and
 requires equal reports and structurally equal types at every node. Full CI
 runs (`ci_zig.yml` with `full-run`) run it; pull request CI does not.
 
@@ -18028,9 +18038,12 @@ expression decides the literal's type again.
 One use of a scheme can be instantiated twice: the platform's use of an
 annotated definition is related to the platform's requirement as the
 definition is checked, and instantiated again, once the module is solved, for
-the invocation. When the first instance has a rejected requirement, the
-definition does not satisfy the platform, so it becomes a runtime error and is
-not instantiated again (`Check.instantiatePlatformRequirementUses`).
+the invocation. The two instances hold separate callables for each requirement
+of the scheme, and the pair is one requirement of the platform's use. The
+checker keeps the first instance's substitution, so when one callable of a pair
+is rejected, the failure of the other is recorded without a second report
+(`Check.rejectedInPlatformUse`). Different requirements of the scheme are
+different pairs, and each is reported.
 
 The type-checker-patterns lint rejects `==` and `!=` on resolved classes in
 `src/check/` and `src/types/`.

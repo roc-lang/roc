@@ -3985,16 +3985,59 @@ test "a type error reported beside a discarded speculative import leaves every s
         \\    send = |_| Ok({ status: 200, body: [] })
         \\}
         \\
+        \\main : {} -> Try(Str, [Exit(I32), ..])
         \\main = |_| {
         \\    response = Send.send({})?
         \\    if response.status == 200 {
         \\        Ok("OK")
         \\    } else {
-        \\        Err(Exit("HTTP status: ${response.status}"))
+        \\        Ok("HTTP status: ${response.status}")
         \\    }
         \\}
     ;
     try checkTypesModule(source, .fail, "Type Mismatch");
+}
+
+test "a tuple access settled after its tuple is reported at the access" {
+    const source =
+        \\pair : (Str, U64)
+        \\pair = ("hello", 44)
+        \\
+        \\bad : Bool -> U64
+        \\bad = |run| if run (|t| t.0)(pair) else pair.1
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertOneTypeErrorHighlightsWithin("Type Mismatch", .{ .line = 5, .start_column = 25, .end_column = 28 });
+}
+
+test "an operator's callable keeps the alias names of its operands" {
+    const source =
+        \\Scalar : F32
+        \\
+        \\first : Scalar, Scalar -> Scalar
+        \\first = |a, b| a + b
+        \\
+        \\second : Scalar, Scalar -> Scalar
+        \\second = |a, b| a + b
+        \\
+        \\plain : F32, F32 -> F32
+        \\plain = |a, b| a + b
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+    const store = test_env.module_env.store;
+    var type_writer = try test_env.module_env.initTypeWriter();
+    defer type_writer.deinit();
+    for ([_][]const u8{ "first", "second", "plain" }, [_][]const u8{
+        "Scalar, Scalar -> Scalar",
+        "Scalar, Scalar -> Scalar",
+        "F32, F32 -> F32",
+    }) |name, expected| {
+        const sum = store.getExpr(store.getExpr(try test_env.defExpr(name)).e_lambda.body);
+        try testing.expectEqualStrings(expected, try type_writer.writeGet(sum.e_dispatch_call.constraint_fn_var, .one_line));
+    }
 }
 
 test "using an annotated value keeps the alias names inside its type" {

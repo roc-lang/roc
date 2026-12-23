@@ -195,6 +195,9 @@ fn fail(comptime message: []const u8, args: anytype) error{GroundSharingDifferen
 }
 
 fn runWorker(shared: *Shared, worker: usize) void {
+    // Building a program evaluates its constants, and one that recurses
+    // without end is reported, not a crash.
+    _ = base.stack_overflow.installForCurrentThread();
     while (true) {
         const index = shared.next.fetchAdd(1, .monotonic);
         if (index >= shared.programs.len) return;
