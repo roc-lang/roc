@@ -14546,6 +14546,7 @@ fn instantiateVarHelpFromScheme(
     // requirements. Copy both under this one var_map so generalized variables
     // shared between the root and a requirement remain shared in the copy,
     // while every use receives an independent callable relation.
+    const effect_copies: Instantiator.EffectCopies = if (force_type_scheme_root) instantiator.effect_copies else .{};
     const requirements_start = self.instantiated_requirements_stack.items.len;
     defer self.instantiated_requirements_stack.shrinkRetainingCapacity(requirements_start);
     if (mb_scheme_idx) |scheme_idx| {
@@ -14585,7 +14586,9 @@ fn instantiateVarHelpFromScheme(
     // Give the copies their regions, which error reporting reads.
     const copy_origins = try self.setInstantiatedCopyRegions(first_copy, region_behavior, var_to_instantiate);
     self.scratch_evidence_pairs.clearRetainingCapacity();
-    const var_context: InstantiatedVarContext = .{
+    var stated_vars: ?collections.EpochBitSet(Var, .unlisted) = null;
+    defer if (stated_vars) |*stated| self.reach_marks.release(stated);
+    var var_context: InstantiatedVarContext = .{
         .records_scheme_use = evidence.recordsSchemeUse(),
         .target_fn_var = if (target) |site| site.constraint_fn_var else null,
         .registers_use = registers_use,
@@ -14597,6 +14600,18 @@ fn instantiateVarHelpFromScheme(
     if (instantiator.var_map.count() > 0) {
         var iterator = instantiator.var_map.iterator();
         while (iterator.next()) |x| {
+            var_context.states_dispatches = true;
+            if (effect_copies.contains(x.value_ptr.*) and self.varHasNonLiteralConstraint(x.value_ptr.*)) {
+                if (stated_vars == null) {
+                    stated_vars = self.reach_marks.acquire();
+                    try self.collectReachableVars(var_to_instantiate, &stated_vars.?);
+                    for (self.instantiated_requirements_stack.items[requirements_start..]) |requirement| {
+                        try self.collectReachableVars(requirement.scheme_receiver_var, &stated_vars.?);
+                        try self.collectReachableVars(requirement.scheme_fn_var, &stated_vars.?);
+                    }
+                }
+                var_context.states_dispatches = stated_vars.?.contains(self.types.resolveVar(x.key_ptr.*).var_);
+            }
             try self.registerInstantiatedVar(
                 x.key_ptr.*,
                 x.value_ptr.*,
@@ -14742,7 +14757,17 @@ const InstantiatedVarContext = struct {
     /// The placeholders of the callables the instantiation deferred, by
     /// callable.
     deferred: ?*const collections.DenseMap(Var, Var),
+    /// Whether the scheme states the methods its variable carries, through its
+    /// type or its requirements. A variable only its effects reach belongs to
+    /// a function its body calls, and the definition that function's instance
+    /// is in answers for the variable's methods, not each use of the scheme.
+    states_dispatches: bool = true,
 };
+
+fn varHasNonLiteralConstraint(self: *Self, var_: Var) bool {
+    const range = contentConstraintRange(self.types.resolveVar(var_).desc.content) orelse return false;
+    return self.rangeHasNonLiteralConstraint(range);
+}
 
 /// Where an instantiation placed a variable it copied: a row tail when the
 /// instantiator recorded the copy in a row's extension position
@@ -14893,7 +14918,7 @@ inline fn registerInstantiatedVar(
                     }
                 }
             }
-            if (has_other_constraint) {
+            if (has_other_constraint and ctx.states_dispatches) {
                 try self.registerInstantiatedAttachedDispatch(
                     fresh_var,
                     fresh_constraints,
@@ -17318,7 +17343,7 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
         try self.checkAllConstraints(&env);
         // Defaults enqueue their attached relations. Drain the use/codec work
         // those relations create, without rescanning every stored scheme.
-        try self.finalizeGeneratedCodecConstraintsToQuiescence(&env, .instantiated);
+        try self.finalizeGeneratedCodecConstraintsToQuiescence(&env, .instantiated, !skip_numeric_defaults);
     }
     try self.freezeBoundaryCodecDerivations(&env);
     try self.reportPolymorphicTopLevelValues();
@@ -47799,7 +47824,8 @@ fn unifyIfRelates(self: *Self, site: SpeculationSite, a: Var, b: Var, env: *Env,
 /// are intentionally outside the snapshot.
 fn finalizeLiteralDefaults(self: *Self, env: *Env) std.mem.Allocator.Error!void {
     try self.runLiteralDefaultingRounds(env, .{ .finalize = .{
-        .literal_count = self.open_literal_vars.items.len,
+        .start = 0,
+        .end = self.open_literal_vars.items.len,
     } });
 }
 
@@ -49551,8 +49577,8 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
             _ = try self.checkFlexVarConstraintCompatibility(ModuleEnv.varFrom(expr_idx), env, .{});
         },
     }
-    try self.validateResolvedOpenNumeralLiterals(env);
-    try self.finalizeGeneratedCodecConstraintsToQuiescence(env, if (scope == .module) .all else .none);
+    try self.validateResolvedOpenNumeralLiterals(0, env);
+    try self.finalizeGeneratedCodecConstraintsToQuiescence(env, if (scope == .module) .all else .none, run_defaults);
     try self.liftPendingWidenedSources(env, self.first_pending_widened_lift, .finalize);
     try self.settleUnwidenedResults();
     try self.resolvePendingTupleAccesses(env, true);
@@ -49812,10 +49838,10 @@ fn isNominalOverDistinctUnconstrainedVars(self: *Self, func: types_mod.Func) boo
 /// the same worklist / pool entry, and those must never be rescanned by a later
 /// round.
 const LiteralDefaultUniverse = union(enum) {
-    /// `finalizeLiteralDefaults`: the first `literal_count` entries of the
-    /// open-literal worklist; a candidate is still flex, not generalized
+    /// `finalizeLiteralDefaults`: the entries of the open-literal worklist from
+    /// `start` up to `end`; a candidate is still flex, not generalized
     /// (let-polymorphism preserved), with literal-conversion provenance.
-    finalize: struct { literal_count: usize },
+    finalize: struct { start: usize, end: usize },
     /// `defaultLiteralsAtGeneralizationBoundary`: the first `pool_len` entries of
     /// the var-pool rank the boundary's generalize call will promote; a candidate
     /// is still flex AT that rank with literal-conversion provenance AND not
@@ -49901,7 +49927,7 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
         self.literal_candidate_scanned_roots.clearRetainingCapacity();
         switch (universe) {
             .finalize => |finalize| {
-                for (self.open_literal_vars.items[0..finalize.literal_count]) |literal_var| {
+                for (self.open_literal_vars.items[finalize.start..finalize.end]) |literal_var| {
                     const resolved = self.types.resolveVar(literal_var);
                     if (resolved.desc.content != .flex) continue;
                     if (resolved.desc.rank == .generalized) continue;
@@ -65420,10 +65446,11 @@ fn validateFromNumeralLiteralForBuiltinNominal(
 
 fn validateResolvedOpenNumeralLiterals(
     self: *Self,
+    first_literal: usize,
     env: *Env,
 ) Allocator.Error!void {
     const literal_count = self.open_numeral_literals.items.len;
-    var i: usize = 0;
+    var i: usize = first_literal;
     while (i < literal_count) : (i += 1) {
         const entry = self.open_numeral_literals.items[i];
         const resolved = self.types.resolveVar(entry.var_);
@@ -68382,11 +68409,19 @@ fn freezeBoundaryCodecDerivations(self: *Self, env: *Env) Allocator.Error!void {
 /// requirements its method instantiations can create, whose concrete receivers
 /// can add another final codec obligation. The queue is monotone, so an
 /// iteration that finds it empty is the exact stopping condition.
+///
+/// A codec that selects a method copies the method's requirements, literals
+/// its body passes on included. No use pins a literal such a copy makes, so it
+/// takes its default here, and the relations the default grounds are drained
+/// in turn.
 fn finalizeGeneratedCodecConstraintsToQuiescence(
     self: *Self,
     env: *Env,
     requirement_work: enum { none, instantiated, all },
+    run_defaults: bool,
 ) Allocator.Error!void {
+    var literals_start = self.open_literal_vars.items.len;
+    var numerals_start = self.open_numeral_literals.items.len;
     while (true) {
         if (requirement_work != .none) {
             try self.checkInstantiatedStaticDispatchConstraints(env, true, .ordinary);
@@ -68395,8 +68430,17 @@ fn finalizeGeneratedCodecConstraintsToQuiescence(
             try self.checkGroundedStoredTypeSchemeRequirementsAtFinalization(env, true);
         }
 
-        if (self.final_codec_dispatch_constraints.items.len == 0) break;
-        try self.checkFinalGeneratedCodecConstraints(env);
+        if (self.final_codec_dispatch_constraints.items.len != 0) {
+            try self.checkFinalGeneratedCodecConstraints(env);
+            continue;
+        }
+
+        const literals_end = self.open_literal_vars.items.len;
+        if (!run_defaults or literals_end == literals_start) break;
+        try self.runLiteralDefaultingRounds(env, .{ .finalize = .{ .start = literals_start, .end = literals_end } });
+        literals_start = literals_end;
+        try self.validateResolvedOpenNumeralLiterals(numerals_start, env);
+        numerals_start = self.open_numeral_literals.items.len;
     }
 }
 

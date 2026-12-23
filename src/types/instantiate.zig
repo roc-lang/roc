@@ -829,6 +829,10 @@ pub const Instantiator = struct {
     /// is not quantified, so each use must see the same node, including a
     /// function node's effect kind and effect dependencies.
     copy_scheme_structure: bool = false,
+    /// What the last `instantiateTypeScheme` copied for its root's effects.
+    effect_copies: EffectCopies = .{},
+    /// The frame that copies the root of the scheme being instantiated.
+    scheme_root_frame: ?usize = null,
     /// Set by a caller that knows the next scheme root it instantiates has no
     /// monomorphic structural node from which a generalized variable is
     /// reachable, so that root's reachability walk can be skipped. It
@@ -1088,6 +1092,21 @@ pub const Instantiator = struct {
         defer_open,
     };
 
+    /// The variables an instantiation of a type scheme created while it copied
+    /// the effect dependencies of the scheme's own function type: those from
+    /// `start` up to `end`. The scheme's arguments and result were copied
+    /// before them.
+    pub const EffectCopies = struct {
+        start: ?u32 = null,
+        end: u32 = 0,
+
+        pub fn contains(self: EffectCopies, var_: Var) bool {
+            const start = self.start orelse return false;
+            const raw = @backingInt(var_);
+            return raw >= start and raw < self.end;
+        }
+    };
+
     /// A closed tag row's extension that a copy replaced with `fresh`
     /// (`opened_closed_exts`).
     pub const OpenedClosedExt = struct {
@@ -1149,7 +1168,12 @@ pub const Instantiator = struct {
         const previous = self.copy_scheme_structure;
         self.copy_scheme_structure = true;
         defer self.copy_scheme_structure = previous;
-        return self.instantiateVarHelp(initial_var, true);
+        self.effect_copies = .{};
+        self.scheme_root_frame = self.scratch().frames.items.len;
+        defer self.scheme_root_frame = null;
+        const copy = try self.instantiateVarHelp(initial_var, true);
+        if (self.effect_copies.start != null) self.effect_copies.end = @intCast(self.store.len());
+        return copy;
     }
 
     /// Copy a requirement callable that an instantiation of a type scheme
@@ -2333,6 +2357,9 @@ pub const Instantiator = struct {
                 continue;
             }
             if (arrived < args_count + 1 + deps_count) {
+                if (arrived == args_count + 1 and self.scheme_root_frame == machine.frames.items.len - 1) {
+                    self.effect_copies.start = @intCast(self.store.len());
+                }
                 const dep_var = self.store.vars.items[@backingInt(frame.func.effect_deps.start) + (arrived - args_count - 1)];
                 self.current_polarity = frame.saved_polarity;
                 self.current_reach = .nested;
