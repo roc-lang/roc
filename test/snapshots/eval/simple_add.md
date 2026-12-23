@@ -70,7 +70,7 @@ NO CHANGE
 			(args
 				(p-assign (ident "a"))
 				(p-assign (ident "b")))
-			(e-dispatch-call (method "plus") (constraint-fn-var 322)
+			(e-dispatch-call (method "plus") (constraint-fn-var 311)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "a"))))
@@ -109,7 +109,7 @@ NO CHANGE
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 332)
+												(e-call (constraint-fn-var 316)
 													(e-lookup-local
 														(p-assign (ident "addU8")))
 													(e-num (value "1"))
@@ -143,11 +143,11 @@ NO CHANGE
 					(e-expect-err (snippet "expect addU8(1, 2) == 3")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 354)
+								(e-call (constraint-fn-var 333)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 358)
+								(e-call (constraint-fn-var 337)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1")))))))))))
@@ -178,7 +178,7 @@ NO CHANGE
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 364)
+												(e-call (constraint-fn-var 341)
 													(e-lookup-local
 														(p-assign (ident "addU8")))
 													(e-num (value "0"))
@@ -212,11 +212,11 @@ NO CHANGE
 					(e-expect-err (snippet "expect addU8(0, 10) == 10")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 378)
+								(e-call (constraint-fn-var 352)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_2"))))
-								(e-call (constraint-fn-var 382)
+								(e-call (constraint-fn-var 356)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_3"))))))))))))
