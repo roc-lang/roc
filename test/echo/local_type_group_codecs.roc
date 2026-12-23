@@ -35,7 +35,7 @@ parsing = |n, v, input| {
 	Local := [L(Str)].{
 		parser_for = |encoding| |state| {
 			text = Str.parser_for(encoding)(state)?
-			Ok({ value: Local.L("${text.value} ${parsing(0, 7, input)}"), rest: text.rest })
+			Ok({ value: Local.L("${text.value} ${parsing(0, 7, "")}"), rest: text.rest })
 		}
 	}
 	if (n == 0) {

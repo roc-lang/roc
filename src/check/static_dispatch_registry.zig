@@ -419,6 +419,12 @@ pub const MethodRegistryEntry = struct {
     /// The evidence of inspection's use of this override at
     /// `inspect_override`, published with the module's dispatch evidence.
     inspect_evidence: collections.OptionalId(EvidenceNodeId) = .none,
+    /// The literals inspection's use leaves open in the owner's type
+    /// arguments, a range of `CheckedProcedureTemplateTable.literal_requirements_pool`
+    /// (design.md "Literal Arguments"): each inspected type gives the use one
+    /// literal argument per entry. Empty where the owner takes no type
+    /// argument.
+    inspect_literal_requirements: artifact_serialize.Span = .{},
 };
 
 /// The `to_inspect` method generic inspection calls for an owner, the checked
@@ -428,6 +434,9 @@ pub const InspectOverride = struct {
     target: MethodTarget,
     callable_ty: CheckedTypeId,
     evidence: EvidenceNodeId,
+    literal_requirements: artifact_serialize.Span,
+    /// The override's position in `MethodRegistry.entries`.
+    entry: u32,
 };
 
 /// Public `MethodRegistry` declaration.
@@ -469,14 +478,22 @@ pub const MethodRegistry = struct {
     pub fn inspectOverride(self: *const MethodRegistry, key: MethodKey) ?InspectOverride {
         var normalized = key;
         collections.CompactWriter.zeroValuePadding(MethodKey, @ptrCast(&normalized));
-        const found = artifact_serialize.binarySearchByKey(MethodRegistryEntry, MethodKey, self.entries.items(), normalized, methodEntryOrder) orelse return null;
+        const index = artifact_serialize.binarySearchIndexByKey(MethodRegistryEntry, MethodKey, self.entries.items(), normalized, methodEntryOrder) orelse return null;
+        return self.inspectOverrideAt(@intCast(index));
+    }
+
+    /// The inspect override entry `index` holds, or null when it holds none.
+    pub fn inspectOverrideAt(self: *const MethodRegistry, index: u32) ?InspectOverride {
+        const found = self.entries.items()[index];
         const callable_ty = found.inspect_override.get() orelse return null;
         return .{
-            .target = self.entryTarget(found.*) orelse
+            .target = self.entryTarget(found) orelse
                 base.invariant("checked static dispatch registry invariant violated: rejected declaration was recorded as an inspect override", .{}),
             .callable_ty = callable_ty,
             .evidence = found.inspect_evidence.get() orelse
                 base.invariant("checked static dispatch registry invariant violated: inspect override had no published use evidence", .{}),
+            .literal_requirements = found.inspect_literal_requirements,
+            .entry = index,
         };
     }
 
@@ -1571,7 +1588,7 @@ comptime {
     std.debug.assert(@sizeOf(StaticDispatchCallPlan) == 88);
     std.debug.assert(@sizeOf(StoredEvidenceNode) == 136);
     std.debug.assert(@sizeOf(EvidenceParamRecord) == 56);
-    std.debug.assert(@sizeOf(MethodRegistryEntry) == 128);
+    std.debug.assert(@sizeOf(MethodRegistryEntry) == 136);
 }
 
 /// Public `StaticDispatchPlanId` declaration.

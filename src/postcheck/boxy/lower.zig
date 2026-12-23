@@ -933,9 +933,9 @@ pub const NominalOverride = union(enum) {
 /// binding whose compile-time root evaluates its callable.
 pub const CallableEvalBinding = struct { module: ModuleIndex, template: checked.CallableEvalTemplateId };
 
-/// Inspection's use of a `to_inspect` method of module `module`, whose plan
-/// table holds the use's evidence (`InspectOverride.evidence`).
-pub const InspectUse = struct { module: ModuleIndex, evidence: static_dispatch.EvidenceNodeId };
+/// Inspection's use of the `to_inspect` method that entry `entry` of module
+/// `module`'s method registry holds (`MethodRegistry.inspectOverrideAt`).
+pub const InspectUse = struct { module: ModuleIndex, entry: u32 };
 
 /// A dispatch requirement resolved from its dispatcher's type: the method
 /// named `method` (of module `module`'s names) on `dispatcher`, at the
@@ -1369,7 +1369,12 @@ pub const Program = struct {
                 hasher.update(&self.worker(target).identityBytes(self));
             },
             .default => |default| return self.defaultIdentity(default.module, self.defaultOrdinal(default.module, default.expr)),
-            .adapter, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => invariant("a worker no module's object exports has no content identity"),
+            .inspect_use => |use| {
+                hasher.update("inspect_use");
+                hasher.update(&self.modules.linkName(use.module));
+                hashWord(&hasher, use.entry);
+            },
+            .adapter, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => invariant("a worker no module's object exports has no content identity"),
         }
         return .{ .bytes = hasher.finalResult() };
     }
@@ -1515,8 +1520,8 @@ pub const Program = struct {
     /// defines for other objects, named by content identity.
     pub fn exportableKind(key: WorkerKey) bool {
         return switch (key) {
-            .template, .lambda, .method_entry, .default => true,
-            .adapter, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => false,
+            .template, .lambda, .method_entry, .default, .inspect_use => true,
+            .adapter, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => false,
         };
     }
 
@@ -1534,9 +1539,10 @@ pub const Program = struct {
     /// The identity of `key`'s worker, of a kind the lowering that reaches it
     /// defines rather than a module's object (an adapter, a structural
     /// method or map, a crash dictionary, a literal thunk, a codec piece,
-    /// a computed-callable entry, an inspection use, or a row conversion). In
-    /// a module unit it is a digest of what the worker's code is a function
-    /// of: its role, its types by content, the workers it calls by identity, and, for a kind a program has one of
+    /// a computed-callable entry, or a row conversion). In a module unit it
+    /// is a digest of what the worker's code is a function of: its role, its
+    /// types by content, the
+    /// workers it calls by identity, and, for a kind a program has one of
     /// per module, its module by link name. Every unit lowering the same
     /// worker therefore defines one procedure, which a link keeps once. In a
     /// program it is local to the program, as `raw` names it there.
@@ -1552,9 +1558,8 @@ pub const Program = struct {
             .codec => "boxy.codec",
             .convert => "boxy.convert",
             .callable_eval_entry => "boxy.callable_eval_entry",
-            .inspect_use => "boxy.inspect_use",
             .root_restore => "boxy.root_restore",
-            .template, .lambda, .default, .method_entry, .root, .static_data, .inline_literal, .root_slot => invariant("a worker a module's object defines has no generated identity"),
+            .template, .lambda, .default, .method_entry, .inspect_use, .root, .static_data, .inline_literal, .root_slot => invariant("a worker a module's object defines has no generated identity"),
         };
         if (self.moduleUnit() == null) return LIR.ProcIdentity.programLocal(role, raw);
         var hasher = base.TypeDigestHasher.init();
@@ -1595,14 +1600,10 @@ pub const Program = struct {
                 hasher.update(&self.modules.linkName(binding.module));
                 hashWord(&hasher, @backingInt(binding.template));
             },
-            .inspect_use => |use| {
-                hasher.update(&self.modules.linkName(use.module));
-                hashWord(&hasher, @backingInt(use.evidence));
-            },
             // The value it restores, by content: the code restoring one
             // stored value at one type is the same wherever it is lowered.
             .root_restore => |value| try self.hashRootValue(&hasher, value.module, value.root),
-            .template, .lambda, .default, .method_entry, .root, .static_data, .inline_literal, .root_slot => unreachable, // rejected above
+            .template, .lambda, .default, .method_entry, .inspect_use, .root, .static_data, .inline_literal, .root_slot => unreachable, // rejected above
         }
         try self.hashTypes(&hasher, signature);
         return .{ .bytes = hasher.finalResult() };
@@ -3720,8 +3721,8 @@ pub const Program = struct {
                 const target_worker = self.worker(worker_id).*;
                 // Checking recorded the evidence of inspection's use, which
                 // the method's dictionaries and literal arguments come from.
-                if (inspection) |use| if (target_worker.dictionary_params.len != 0 or target_worker.literal_params != 0) {
-                    const entry = try self.inspectUseWorker(.{ .module = nominal.decl.module, .evidence = use.evidence });
+                if (inspection) |use| if (self.inspectedThroughUse(worker_id)) {
+                    const entry = try self.inspectUseWorker(.{ .module = nominal.decl.module, .entry = use.entry });
                     const instance = try self.instantiateTarget(entry, try self.entryFormal(entry), try self.overrideInterface(method_index, nominal_ty));
                     slot.* = .{ .procedure = .{ .entry = entry, .target = entry, .bound = instance.bound, .dicts = instance.requirements } };
                     continue;
@@ -4619,15 +4620,44 @@ pub const Program = struct {
         return id;
     }
 
+    /// An erased worker that the object of module `module_index` defines
+    /// under `identity`.
+    fn addImportedErasedWorker(self: *Program, key: WorkerKey, module_index: ModuleIndex, scheme_vars: []const checked.CheckedTypeId, params: []const TypeId, ret: TypeId, identity: LIR.ProcIdentity) Allocator.Error!WorkerId {
+        const id: WorkerId = @fromBackingInt(@intCast(self.workers.items.len));
+        const proc = try self.addImportedProc(identity, module_index, .erased_record);
+        try self.workers.append(self.allocator, .{
+            .key = key,
+            .proc = proc,
+            .module = module_index,
+            .scheme_vars = scheme_vars,
+            .dictionary_params = &.{},
+            .params = params,
+            .ret = ret,
+            .imported = true,
+            .lowered = true,
+            .queued = true,
+        });
+        try self.worker_ids.put(self.allocator, key, id);
+        return id;
+    }
+
+    /// Whether inspection calls the `to_inspect` method `method` through its
+    /// use's entry (`WorkerKey.inspect_use`): the method takes a dictionary or
+    /// a literal argument, which only the use's evidence names.
+    fn inspectedThroughUse(self: *Program, method: WorkerId) bool {
+        const target = self.worker(method);
+        return target.dictionary_params.len != 0 or target.literal_params != 0;
+    }
+
     /// The erased entry of inspection's use `use`, a `T -> Str` over the
-    /// owner's type variables (`WorkerKey.inspect_use`).
+    /// owner's type variables and the literals they leave open
+    /// (`WorkerKey.inspect_use`).
     pub fn inspectUseWorker(self: *Program, use: InspectUse) Allocator.Error!WorkerId {
         const key: WorkerKey = .{ .inspect_use = use };
         if (self.worker_ids.get(key)) |existing| return existing;
-        const callable_ty = switch (self.module(use.module).view.static_dispatch_plans.evidenceNode(use.evidence).instantiation) {
-            .callable, .alias, .derived_from_callable => |callable| callable,
-            .monomorphic => invariant("inspection's use of a method that takes evidence instantiates no scheme"),
-        };
+        const view = self.module(use.module).view;
+        const override = inspectOverrideOf(view, use);
+        const callable_ty = override.callable_ty;
         const arena = self.arena.allocator();
         const scheme_vars = try self.converter().typeVariables(arena, use.module, callable_ty);
         const bound = try arena.alloc(TypeId, scheme_vars.len);
@@ -4637,7 +4667,26 @@ pub const Program = struct {
             .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .variable => invariant("inspection's use of a method is no function"),
         };
         const params = try arena.dupe(TypeId, self.store.span(function.args));
-        return try self.addErasedWorker(key, use.module, scheme_vars, params, function.ret, "boxy.inspect_use");
+        const identity = try self.workerIdentity(key);
+        // The use reads its module's evidence and literal roots, so that
+        // module's object defines the entry, and any other unit imports it.
+        const id = if (self.ownsModule(use.module))
+            try self.addErasedWorkerWithIdentity(key, use.module, scheme_vars, params, function.ret, identity, LIR.EmissionUnit.module(@backingInt(use.module)))
+        else
+            try self.addImportedErasedWorker(key, use.module, scheme_vars, params, function.ret, identity);
+        // The use's own scope holds the literals the owner's type arguments
+        // leave open (design.md "Literal Arguments").
+        const literal_requirements = poolSlice(checked.LiteralRequirement, view.checked_procedure_templates.literal_requirements_pool.items(), override.literal_requirements);
+        const entry = self.worker(id);
+        entry.literal_params = @intCast(literal_requirements.len);
+        entry.literal_scopes = try arena.dupe([]const checked.LiteralRequirement, &.{literal_requirements});
+        return id;
+    }
+
+    /// The override whose use by inspection `use` names, in its module `view`.
+    pub fn inspectOverrideOf(view: checked.ImportedModuleView, use: InspectUse) static_dispatch.InspectOverride {
+        return view.method_registry.inspectOverrideAt(use.entry) orelse
+            invariant("inspection's use of a method names a registry entry that holds no override");
     }
 
     /// The dictionary entry of template worker `target`.
@@ -4646,25 +4695,8 @@ pub const Program = struct {
         if (self.worker_ids.get(key)) |existing| return existing;
         const target_worker = self.worker(target).*;
         const identity = try self.workerIdentity(key);
-        if (target_worker.imported) {
-            // The entry of an imported template is its object's.
-            const id: WorkerId = @fromBackingInt(@intCast(self.workers.items.len));
-            const proc = try self.addImportedProc(identity, target_worker.module, .erased_record);
-            try self.workers.append(self.allocator, .{
-                .key = key,
-                .proc = proc,
-                .module = target_worker.module,
-                .scheme_vars = target_worker.scheme_vars,
-                .dictionary_params = &.{},
-                .params = target_worker.params,
-                .ret = target_worker.ret,
-                .imported = true,
-                .lowered = true,
-                .queued = true,
-            });
-            try self.worker_ids.put(self.allocator, key, id);
-            return id;
-        }
+        // The entry of an imported template is its object's.
+        if (target_worker.imported) return try self.addImportedErasedWorker(key, target_worker.module, target_worker.scheme_vars, target_worker.params, target_worker.ret, identity);
         // The entry is its target module's own, emitted with the target, so
         // it shares that module's emission unit and its call demands the
         // target's ownership variants as any call inside the module does.
@@ -4807,8 +4839,8 @@ pub const Program = struct {
             // Only a compile-time program reads a root's slot.
             .root_slot => self.programLocalIdentity(role, @backingInt(id)),
             .root_restore => invariant("a root restore thunk names its identity by its value's type (`rootValueWorker`)"),
-            .adapter, .structural, .structural_map, .crash_dictionary, .literal_thunk, .codec, .convert, .callable_eval_entry, .inspect_use => try self.generatedWorkerIdentity(key, module_index, @backingInt(id), &.{}),
-            .template, .lambda, .default, .method_entry, .root, .static_data, .inline_literal => invariant("a worker a module's object defines is no generated erased worker"),
+            .adapter, .structural, .structural_map, .crash_dictionary, .literal_thunk, .codec, .convert, .callable_eval_entry => try self.generatedWorkerIdentity(key, module_index, @backingInt(id), &.{}),
+            .template, .lambda, .default, .method_entry, .inspect_use, .root, .static_data, .inline_literal => invariant("a worker a module's object defines is no generated erased worker"),
         };
         return try self.addErasedWorkerWithIdentity(key, module_index, scheme_vars, params, ret, identity, .isolated);
     }
@@ -5413,7 +5445,8 @@ pub const Program = struct {
                 .descs = @intCast(target.scheme_vars.len),
                 .dicts = Codec.pieceDictCount(self, piece),
             }),
-            .adapter, .default, .inspect_use => Tables.InputLayout.flat(.{ .descs = @intCast(target.scheme_vars.len) }),
+            .adapter, .default => Tables.InputLayout.flat(.{ .descs = @intCast(target.scheme_vars.len) }),
+            .inspect_use => Tables.InputLayout.flat(.{ .descs = @intCast(target.scheme_vars.len), .literals = target.literal_params }),
             .method_entry => |entry_target| self.inputLayout(entry_target),
             .structural, .structural_map => Tables.InputLayout.flat(.{ .descs = target.structural_descs }),
             // The entry's table is its binding's entry wrapper's
@@ -5543,7 +5576,7 @@ fn perfNameOf(program: *Program, a: Allocator, names: []?[]const u8, id: WorkerI
             const owner = program.module(binding.module);
             break :blk .{ .module = owner.nameStore().moduleNameText(owner.view.module_identity.module_name), .text = "callable_eval_entry", .number = @backingInt(binding.template) };
         },
-        .inspect_use => |use| .{ .module = module_name, .text = "inspect_use", .number = @backingInt(use.evidence) },
+        .inspect_use => |use| .{ .module = module_name, .text = "inspect_use", .number = use.entry },
         .root => |index| .{ .text = "root", .number = index },
         .static_data => |index| .{ .text = "static_data", .number = index },
         .inline_literal => |key| .{ .module = module_name, .text = "inline_literal", .number = @backingInt(key.expr) },
@@ -5916,8 +5949,8 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
 /// Queue every worker a module unit's modules define for other objects:
 /// each template and its dictionary entry (a template is a function value
 /// wherever another module names it, and a method wherever one dispatches
-/// to it), and each `??` default expression (design.md "Per-Module
-/// Output"). Finish this closure and publish its exports before lowering
+/// to it), each `??` default expression, and the entry of inspection's use
+/// of each override that takes evidence (design.md "Per-Module Output"). Finish this closure and publish its exports before lowering
 /// command roots, whose private helpers are not an interface for importers.
 fn seedUnitWorkers(program: *Program) Allocator.Error!void {
     var stored_value_workers: std.ArrayList(WorkerId) = .empty;
@@ -5966,7 +5999,7 @@ fn seedUnitWorkers(program: *Program) Allocator.Error!void {
             // "Loop Step Slots").
             if (program.returnsIterator(worker)) _ = try program.reuseVariant(worker, .slot);
         }
-        for (view.view.method_registry.entries.items()) |entry| {
+        for (view.view.method_registry.entries.items(), 0..) |entry, entry_index| {
             const target = entry.target orelse continue;
             const template = switch (target.kind) {
                 .procedure => |procedure| procedure.template,
@@ -5975,6 +6008,10 @@ fn seedUnitWorkers(program: *Program) Allocator.Error!void {
             const owner = program.moduleByKey(.{ .bytes = template.artifact.bytes });
             if (try templateRejected(program, owner, owner.view.checked_procedure_templates.get(template.template))) continue;
             const worker = try program.templateRefWorker(template);
+            // Every importer's descriptor of the owner names the entry of
+            // inspection's use.
+            if (view.view.method_registry.inspectOverrideAt(@intCast(entry_index)) != null and program.inspectedThroughUse(worker))
+                _ = try program.inspectUseWorker(.{ .module = view.index, .entry = @intCast(entry_index) });
             if (program.worker(worker).imported) continue;
             _ = try program.methodEntryWorker(worker);
         }
@@ -6065,6 +6102,8 @@ fn rootValueRestoredByReaders(root: checked.CompileTimeRoot) bool {
 /// - every worker a stored function value of a compile-time root names,
 ///   which a reader restoring the value names (`seedStoredValueWorkers`);
 /// - every default, which a construction omitting its field calls;
+/// - every entry of inspection's use of an override, which an importer's
+///   descriptor of the owner holds;
 /// - every lambda and dictionary entry that takes a type table: a function
 ///   value an importer's compile-time evaluation stored can be any of them,
 ///   and restoring it fills its table;
@@ -6191,9 +6230,9 @@ fn recordExports(program: *Program, stored_value_workers: []const WorkerId) Allo
     // the workers its recipe names.
     for (stored_value_workers) |id| try visit.worker(id);
     for (program.workers.items, 0..) |worker, index| switch (worker.key) {
-        .default => try visit.worker(@fromBackingInt(@intCast(index))),
+        .default, .inspect_use => try visit.worker(@fromBackingInt(@intCast(index))),
         .lambda, .method_entry => if (worker.needs != null) try visit.worker(@fromBackingInt(@intCast(index))),
-        .template, .adapter, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => {},
+        .template, .adapter, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => {},
     };
     while (pending.pop()) |id| {
         const needs = program.worker(id).needs orelse continue;

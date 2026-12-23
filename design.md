@@ -8258,6 +8258,11 @@ Inspection's call of a `to_inspect` override is a dispatch edge too, held by
 no template: checking records the override's instance at `T -> Str`
 (Inspect Overrides), and where `T` takes no type argument that instance is
 closed, so a polymorphic binding the override is bound to has a root there.
+Where `T` takes type arguments, the use is a scheme of its own over their
+variables: a literal requirement whose type names none of them has its root at
+the use, and any other is one of the use's own literal requirements
+(`MethodRegistryEntry.inspect_literal_requirements`), which the owner's
+descriptor supplies at the type arguments it describes.
 A use whose instance no edge names (a frame that derives its literal
 arguments from its types, a dictionary entry) reads the root of some module
 holding that constant at that closed type (`Program.constantInstance`,
@@ -17516,8 +17521,9 @@ literal arguments is called through an erased entry for inspection's use
 (`WorkerKey.inspect_use`): a `T -> Str` over the owner's type variables, whose
 body supplies the method's descriptors, dictionaries, and literal arguments from
 the use's evidence, as a resolved dispatch does. The owner's descriptor holds
-that entry over the descriptors of its own type arguments, so no requirement of
-the method is resolved from a type alone, which could not name a derived codec.
+that entry over the descriptors of its own type arguments and the literals those
+leave open ("Literal Arguments"), so no requirement of the method is resolved
+from a type alone, which could not name a derived codec.
 Any other override needs only descriptors, which the inspected type determines.
 
 This is deliberately the simplest rule, adopted to see how it works in
@@ -22225,7 +22231,8 @@ and Per-Module Output is the invariant that makes it possible:
   templates and the templates exposed procedure aliases forward to,
   registered methods, exposed constants' entry procedures, and the entry
   wrappers of callable bindings, each with its integer list workers), every
-  default, every lambda and dictionary entry that takes a type table (a function value an importer's compile-time evaluation stored
+  default, every entry of inspection's use of an inspect override (an
+  importer's descriptor of the owner holds it), every lambda and dictionary entry that takes a type table (a function value an importer's compile-time evaluation stored
   can be any of them, and restoring it fills its table), every worker a
   visible worker's needs list names, and the outcome-restitution variant a
   visible worker publishes, whose identity a call of the worker demands

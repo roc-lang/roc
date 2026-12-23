@@ -3613,7 +3613,8 @@ pub const Builder = struct {
 
     /// The erased entry of inspection's use of a `to_inspect` method that
     /// takes evidence (`WorkerKey.inspect_use`). It captures its type table,
-    /// whose inputs are the descriptors of the owner's type variables.
+    /// whose inputs are the descriptors of the owner's type variables and the
+    /// literals they leave open.
     pub fn lowerInspectUse(self: *Builder, use: lower.InspectUse) Allocator.Error!void {
         const worker = self.currentWorker().*;
         const has_table = self.program.inputCount(self.worker_id) != 0;
@@ -3667,10 +3668,11 @@ pub const Builder = struct {
             },
             .inspect_use => |use| blk: {
                 const fn_ty = try self.program.store.intern(.{ .function = .{ .args = params, .ret = ret, .effectful = false } });
-                const node = self.view.view.static_dispatch_plans.evidenceNode(use.evidence);
+                const evidence = lower.Program.inspectOverrideOf(self.view.view, use).evidence;
+                const node = self.view.view.static_dispatch_plans.evidenceNode(evidence);
                 const method = try self.dictionaryOfAt(.{
                     .dispatcher_ty = node.dispatcher_ty.get() orelse invariant("inspection's use of a method names no owner"),
-                    .resolution = .{ .direct = use.evidence },
+                    .resolution = .{ .direct = evidence },
                 }, fn_ty);
                 break :blk try self.emitErasedCall(try self.materialize(method), fn_ty, values, ret);
             },

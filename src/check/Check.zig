@@ -52719,6 +52719,8 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
         }
     }
 
+    var substitution: std.ArrayListUnmanaged(ModuleEnv.SchemeUsePair) = .empty;
+    defer substitution.deinit(self.gpa);
     for (sharing.own_copies.keys(), sharing.own_copies.values()) |reference_index, requirements| {
         const reference = references[reference_index];
         const expr = reference.expr.get() orelse requirements.items[0].failure_expr.get();
@@ -52726,8 +52728,13 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
         const saved_active_scheme_root = self.active_scheme_root;
         defer self.active_scheme_root = saved_active_scheme_root;
         if (!sharing.isMember(reference.user.get())) self.active_scheme_root = reference.owner.get();
-        const substitution: []const ModuleEnv.SchemeUsePair = if (sharing.records[reference_index]) |record| self.cir.schemeUsePairs(record) else &.{};
-        try self.copyRelationsOutward(requirements.items, substitution, expr, region, env);
+        // What the use instantiated at a variable the members share is
+        // instantiated again with the relations.
+        substitution.clearRetainingCapacity();
+        if (sharing.records[reference_index]) |record| for (self.cir.schemeUsePairs(record)) |pair| {
+            if (!try self.reachesGeneralizedIdentity(@fromBackingInt(pair.fresh_var))) try substitution.append(self.gpa, pair);
+        };
+        try self.copyRelationsOutward(requirements.items, substitution.items, expr, region, env);
         try sharing.gainPairs(self.gpa, reference_index, self.scratch_evidence_pairs.items);
         self.scratch_evidence_pairs.clearRetainingCapacity();
     }
@@ -52737,7 +52744,7 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
     }
     for (sharing.rejected.keys()) |reference_index| try self.rejectInFlightReference(references[reference_index]);
     for (sharing.gained_pairs.keys(), sharing.gained_pairs.values()) |reference_index, *gained| {
-        try self.extendReferenceUse(references[reference_index], sharing.records[reference_index], gained);
+        try self.extendReferenceUse(references[reference_index], sharing.records[reference_index], gained, sharing.own_copies.contains(reference_index));
     }
 }
 
@@ -52843,12 +52850,21 @@ fn shareAcrossReference(
     }
     const shared = sharing.shared.items[requirement];
     const supplier = sharing.suppliedAt(requirement, reference_index);
-    // The use instantiated the relation itself.
     const key = switch (shared.kind) {
         .explicit => shared.requirement.constraint.fn_var,
         .attached => shared.requirement.receiver_var,
     };
-    if (sharing.images.contains(.{ .reference = supplier, .root = self.types.resolveVar(key).var_ })) return;
+    const key_root = self.types.resolveVar(key).var_;
+    if (sharing.images.get(.{ .reference = supplier, .root = key_root })) |image| if (image != key_root) {
+        // The use instantiated the relation itself. In a member the instance
+        // is the member's own.
+        if (sharing.isMember(reference.user.get()) or !try self.reachesGeneralizedIdentity(image)) return;
+        // Elsewhere, an instance that reaches a variable the members share
+        // was made while that variable was open. It is generalized now, so
+        // the use decides an instance at types of its own instead.
+        if (shared.kind == .explicit) try self.scheme_deferred_codec_constraint_fns.put(self.gpa, image, {});
+        return sharing.leaveToReference(self.gpa, supplier, shared.requirement);
+    };
     // The target's scheme has parameters its annotation does not state, so the
     // reference has a record even when it pairs nothing.
     if (reference.binding == .none) try sharing.gainPairs(self.gpa, supplier, &.{});
@@ -53059,6 +53075,14 @@ fn generalizedIdentityCount(self: *const Self, vars: *const collections.EpochBit
     return count;
 }
 
+/// Whether `var_` reaches a quantified type variable.
+fn reachesGeneralizedIdentity(self: *Self, var_: Var) Allocator.Error!bool {
+    var reached = self.reach_sets.acquire();
+    defer self.reach_sets.release(&reached);
+    try self.collectReachableVars(var_, &reached);
+    return self.generalizedIdentityCount(&reached) != 0;
+}
+
 /// A key two explicit relations of one method share exactly when they are the
 /// same relation of the same variables.
 fn sharedRequirementShape(self: *Self, requirement: SchemeDispatchRequirement) Allocator.Error![32]u8 {
@@ -53118,16 +53142,29 @@ fn collectReferenceSubstitutions(self: *Self, sharing: *RequirementSharing, sche
     }
 }
 
-/// Add the pairs a boundary gave a reference to its scheme-use record.
+/// Add the pairs a boundary gave a reference to its scheme-use record. When the
+/// reference made copies of its own, a pair for a variable it had instantiated
+/// at one the members share replaces the pair the record held.
 fn extendReferenceUse(
     self: *Self,
     reference: InFlightReference,
     record: ?u32,
     gained: *std.ArrayListUnmanaged(ModuleEnv.SchemeUsePair),
+    made_copies: bool,
 ) Allocator.Error!void {
     if (record) |record_index| {
         if (gained.items.len == 0) return;
-        try gained.insertSlice(self.gpa, 0, self.cir.schemeUsePairs(record_index));
+        const gained_len = gained.items.len;
+        for (self.cir.schemeUsePairs(record_index)) |pair| {
+            if (made_copies and try self.reachesGeneralizedIdentity(@fromBackingInt(pair.fresh_var))) {
+                const old_root = self.types.resolveVar(@fromBackingInt(pair.old_var)).var_;
+                const replaced = for (gained.items[0..gained_len]) |new_pair| {
+                    if (self.types.resolveVar(@fromBackingInt(new_pair.old_var)).var_ == old_root) break true;
+                } else false;
+                if (replaced) continue;
+            }
+            try gained.append(self.gpa, pair);
+        }
         try self.canonicalizeSchemeUsePairs(gained);
         return self.cir.replaceSchemeUsePairs(record_index, gained.items);
     }

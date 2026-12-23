@@ -23886,8 +23886,8 @@ fn typeRootForIdentity(
     return slot.value_ptr.*;
 }
 
-/// Whether the scheme `key` names (a template's own, or a generalized local
-/// scope's) or one enclosing it quantifies the variable whose identity origin
+/// Whether the scheme `key` names (a template's own, a generalized local
+/// scope's, or that of an inspection use) or one enclosing it quantifies the variable whose identity origin
 /// is `origin`.
 fn literalRequirementVariableIsBound(
     store: *const CheckedTypeStore,
@@ -23902,6 +23902,11 @@ fn literalRequirementVariableIsBound(
             if (store.identityOrigin(bound) == origin) return true;
         }
         current = if (dispatch_scope.parent.get()) |parent| @backingInt(parent) else null;
+    }
+    if (key.inspect_use) |use| {
+        for (use.vars) |bound| {
+            if (store.identityOrigin(bound) == origin) return true;
+        }
     }
     if (key.template) |template_index| {
         const template = templates.templates.items()[template_index];
@@ -24137,7 +24142,7 @@ fn publishLiteralArgumentRoots(
     requirement_solutions: []const ModuleEnv.PlatformRequirementSolution,
     requirement_root_substs: []const artifact_serialize.Span,
     platform_identities: []const CheckedTypeId,
-    method_registry: *const static_dispatch.MethodRegistry,
+    method_registry: *static_dispatch.MethodRegistry,
 ) Allocator.Error!void {
     const store = &checked_types.store;
     const template_count = templates.templates.items().len;
@@ -24147,19 +24152,25 @@ fn publishLiteralArgumentRoots(
     // its innermost generalized local scope (`scope == null` at the
     // template's root). The schemes around it quantify the variables its
     // instantiations leave open. A scope inside a defaulted field
-    // expression has no template.
-    const ScopeKey = struct { template: ?u32, scope: ?u32 };
+    // expression has no template. Inspection's use of an override whose owner
+    // takes type arguments is in no body: it is a scheme of its own, over the
+    // variables of the owner (design.md "Inspect Overrides").
+    const InspectScope = struct { entry: u32, vars: []const CheckedTypeId };
+    const ScopeKey = struct { template: ?u32, scope: ?u32, inspect_use: ?InspectScope = null };
     // A scheme whose literal requirements are collected: a template's own,
-    // or a generalized local scope's. A scope's requirements are one list
+    // a generalized local scope's, or that of inspection's use of the
+    // override a method registry entry holds. A scope's requirements are one list
     // whichever template's body reaches it: a hoisted root's entry wrapper
     // reaches the scopes of the template it was hoisted from, and lowering
     // reads the scope's one `literal_requirements` in both.
     const SchemeKey = union(enum) {
         template: u32,
         scope: u32,
+        inspect_use: u32,
 
         fn of(key: ScopeKey) @This() {
             if (key.scope) |scope| return .{ .scope = scope };
+            if (key.inspect_use) |use| return .{ .inspect_use = use.entry };
             return .{ .template = key.template orelse checkedArtifactInvariant("a scheme key names neither a template nor a scope", .{}) };
         }
     };
@@ -24935,14 +24946,23 @@ fn publishLiteralArgumentRoots(
     // argument the instance is closed, and a polymorphic binding the
     // override is bound to has its instance there as a root. Where `T` takes
     // type arguments, inspection reaches the owner at whatever arguments the
-    // inspected value has, in generic code too, so no edge names that
-    // instance (design.md "Polymorphic Constants").
-    for (method_registry.entries.items()) |entry| {
+    // inspected value has, in generic code too: a literal whose type names
+    // one is the use's own requirement, and each inspected type supplies it.
+    var inspect_vars = std.heap.ArenaAllocator.init(allocator);
+    defer inspect_vars.deinit();
+    for (method_registry.entries.items(), 0..) |entry, entry_index| {
         const node = entry.inspect_evidence.get() orelse continue;
         const callable_ty = entry.inspect_override.get() orelse continue;
-        if (try store.rootContainsIdentityVariables(callable_ty)) continue;
         const target = entry.target orelse checkedArtifactInvariant("an inspect override has no method target", .{});
-        try collector.nodes(node, null, module.def(target.def_idx).expr.idx);
+        const scope: ?ScopeKey = if (try store.rootContainsIdentityVariables(callable_ty)) .{
+            .template = null,
+            .scope = null,
+            .inspect_use = .{
+                .entry = @intCast(entry_index),
+                .vars = try inspect_vars.allocator().dupe(CheckedTypeId, try identity_orderer.identityRoots(callable_ty)),
+            },
+        } else null;
+        try collector.nodes(node, scope, module.def(target.def_idx).expr.idx);
     }
 
     // The platform's invocation of each app procedure that satisfies a
@@ -25259,6 +25279,11 @@ fn publishLiteralArgumentRoots(
             const start: u32 = @intCast(pool.items.len);
             if (scope_states.getPtr(.{ .scope = @intCast(scope_index) })) |state| try pool.appendSlice(allocator, state.list.items);
             scope.literal_requirements = .{ .start = start, .len = @intCast(pool.items.len - start) };
+        }
+        for (method_registry.entries.items(), 0..) |*entry, entry_index| {
+            const state = scope_states.getPtr(.{ .inspect_use = @intCast(entry_index) }) orelse continue;
+            entry.inspect_literal_requirements = .{ .start = @intCast(pool.items.len), .len = @intCast(state.list.items.len) };
+            try pool.appendSlice(allocator, state.list.items);
         }
         templates.literal_requirements_pool.deinit(allocator);
         templates.literal_requirements_pool = .fromOwnedSlice(try pool.toOwnedSlice(allocator));
@@ -42549,8 +42574,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0x88, 0xAC, 0xF4, 0x0B, 0x49, 0x3A, 0xDC, 0x68, 0xBC, 0x52, 0x30, 0xC5, 0xD6, 0x48, 0xE9, 0xDD,
-        0x3A, 0xC8, 0xFA, 0x17, 0xA4, 0x9B, 0xEF, 0xB9, 0xEC, 0xC7, 0x80, 0x86, 0x91, 0x05, 0x1B, 0x6D,
+        0x72, 0x2F, 0xDD, 0xCC, 0x78, 0xBF, 0x0D, 0xFF, 0xC6, 0xDD, 0x9F, 0x55, 0xB1, 0x20, 0x49, 0xBA,
+        0x5C, 0x77, 0x8A, 0x0B, 0x3B, 0x2A, 0xE5, 0x9C, 0xC7, 0xA0, 0x38, 0x69, 0x20, 0x68, 0xF9, 0x16,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }
@@ -43384,7 +43409,7 @@ test "a literal requirement's instantiation is closed exactly when every variabl
         .dispatch_scopes = .fromBorrowedSlice(&scopes),
     };
 
-    const Key = struct { template: ?u32, scope: ?u32 };
+    const Key = struct { template: ?u32, scope: ?u32, inspect_use: ?struct { entry: u32, vars: []const CheckedTypeId } = null };
     const in_scope: ?Key = .{ .template = null, .scope = 0 };
     const no_scheme: ?Key = null;
 

@@ -1208,7 +1208,7 @@ const Tag = enum(u8) {
     /// (`lower.WorkerKey.root_restore`): the module, the root, the type.
     root_restore,
     /// Inspection's use of a method (`lower.WorkerKey.inspect_use`): the
-    /// module, then the use's evidence node.
+    /// module, then the method's entry in its method registry.
     inspect_use,
 };
 
@@ -1671,7 +1671,7 @@ const Encoder = struct {
             .inspect_use => |use| {
                 try self.tag(.inspect_use);
                 try self.module(use.module);
-                try self.word(@backingInt(use.evidence));
+                try self.word(use.entry);
             },
             .codec => |index| {
                 try self.tag(.codec);
@@ -2014,7 +2014,7 @@ const Decoder = struct {
             },
             .inspect_use => {
                 const module_index = self.module();
-                return try program.inspectUseWorker(.{ .module = module_index, .evidence = @fromBackingInt(self.word()) });
+                return try program.inspectUseWorker(.{ .module = module_index, .entry = self.word() });
             },
             .codec => {
                 const module_index = self.module();
