@@ -218,7 +218,7 @@ UNUSED VARIABLE - fuzz_crash_028.md:70:38:70:42
 NOT IMPLEMENTED - fuzz_crash_028.md:72:7:72:12
 UNUSED VARIABLE - fuzz_crash_028.md:72:23:72:27
 NOT IMPLEMENTED - fuzz_crash_028.md:77:7:77:12
-NAME NOT IN SCOPE - fuzz_crash_028.md:78:37:78:40
+INVALID VAR UPDATE TARGET - fuzz_crash_028.md:78:33:78:35
 UNUSED VARIABLE - fuzz_crash_028.md:78:21:78:27
 NOT IMPLEMENTED - fuzz_crash_028.md:85:18:85:23
 UNUSED VARIABLE - fuzz_crash_028.md:62:2:62:3
@@ -1482,17 +1482,24 @@ DECLARATION HAS NO VALUE - fuzz_crash_028.md:144:1:144:13
 			(line-break)))
 	(report
 		(severity runtime_error)
-		(title "Name Not In Scope")
-		(region (start 78 37) (end 78 40))
+		(title "Invalid Var Update Target")
+		(region (start 78 33) (end 78 35))
 		(headline
-			(reflow "Nothing is named ")
-			(annotated symbol-unqualified "add")
-			(reflow " in this scope."))
+			(reflow "The left side of ")
+			(annotated code "->")
+			(reflow " must be a ")
+			(annotated keyword "var")
+			(reflow " binding."))
 		(document
-			(reflow "Is it misspelled, or is there an import missing?")
+			(source-region (file "fuzz_crash_028.md") (start 78 33) (end 78 35) (annotation error) (line-text "\t\t{ foo: 1, bar: 2, ..rest } => 12->add(34)"))
 			(line-break)
-			(line-break)
-			(source-region (file "fuzz_crash_028.md") (start 78 37) (end 78 40) (annotation error) (line-text "\t\t{ foo: 1, bar: 2, ..rest } => 12->add(34)"))))
+			(reflow "A var update call, like ")
+			(annotated code "$items->append(item)")
+			(reflow ", calls a method on a ")
+			(annotated keyword "var")
+			(reflow " binding and stores the result back into that binding. To pass a value to a function, use ")
+			(annotated code "|>")
+			(reflow ".")))
 	(report
 		(severity warning)
 		(title "Unused Variable")
@@ -2617,10 +2624,10 @@ EndOfFile,
 								(field (name "bar") (rest false)
 									(p-int (raw "2")))
 								(field (name "rest") (rest true)))
-							(e-arrow-call
-								(e-int (raw "12"))
-								(e-apply
-									(e-ident (raw "add"))
+							(e-var-update-call (method "add")
+								(target
+									(e-int (raw "12")))
+								(args
 									(e-int (raw "34")))))
 						(branch
 							(p-record
@@ -2965,7 +2972,7 @@ EndOfFile,
 							(p-assign (ident "#interp_0"))
 							(e-lookup-local
 								(p-assign (ident "world"))))
-						(e-interpolation (constraint-fn-var 1122) (dispatcher-var 305)
+						(e-interpolation (constraint-fn-var 960) (dispatcher-var 304)
 							(first
 								(e-literal (string "H, ")))
 							(parts
@@ -3033,18 +3040,18 @@ EndOfFile,
 										(e-if
 											(if-branches
 												(if-branch
-													(e-dispatch-call (method "is_lt") (constraint-fn-var 1193)
+													(e-dispatch-call (method "is_lt") (constraint-fn-var 1005)
 														(receiver
-															(e-dispatch-call (method "plus") (constraint-fn-var 1191)
+															(e-dispatch-call (method "plus") (constraint-fn-var 1003)
 																(receiver
 																	(e-num (value "13")))
 																(args
 																	(e-num (value "2")))))
 														(args
 															(e-num (value "5"))))
-													(e-dispatch-call (method "is_gte") (constraint-fn-var 1196)
+													(e-dispatch-call (method "is_gte") (constraint-fn-var 1008)
 														(receiver
-															(e-dispatch-call (method "minus") (constraint-fn-var 1194)
+															(e-dispatch-call (method "minus") (constraint-fn-var 1006)
 																(receiver
 																	(e-num (value "10")))
 																(args
@@ -3059,11 +3066,11 @@ EndOfFile,
 											(builtin)
 											(e-tag (name "True")))))
 								(if-else
-									(e-dispatch-call (method "is_lte") (constraint-fn-var 1206)
+									(e-dispatch-call (method "is_lte") (constraint-fn-var 1016)
 										(receiver
 											(e-num (value "12")))
 										(args
-											(e-dispatch-call (method "div_by") (constraint-fn-var 1204)
+											(e-dispatch-call (method "div_by") (constraint-fn-var 1014)
 												(receiver
 													(e-num (value "3")))
 												(args
@@ -3143,7 +3150,7 @@ EndOfFile,
 	blah == 1")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 1487)
+								(e-call (constraint-fn-var 1177)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0")))))))))))
@@ -3174,7 +3181,7 @@ h == foo
 }")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 1503)
+								(e-call (constraint-fn-var 1190)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))
