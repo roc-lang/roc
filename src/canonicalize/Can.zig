@@ -14538,8 +14538,9 @@ fn runExprKernel(
                         .region = state.region,
                         .context = .return_expr,
                     } });
+                // A rejected return keeps no operand, so it reads no variables.
                 const diverges = self.env.store.exprKind(return_expr_idx) == .e_return;
-                const block_expr = try self.finishBlockState(state.block, CanonicalizedExpr{ .idx = return_expr_idx, .free_vars = expr.free_vars, .diverges = diverges });
+                const block_expr = try self.finishBlockState(state.block, CanonicalizedExpr{ .idx = return_expr_idx, .free_vars = if (diverges) expr.free_vars else DataSpan.empty(), .diverges = diverges });
                 try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, block_expr);
             } else {
                 const stmt_idx = if (self.expect_context != .none)
@@ -14557,8 +14558,9 @@ fn runExprKernel(
                         .region = state.region,
                         .context = .return_statement,
                     } });
+                // A rejected return keeps no operand, so it reads no variables.
                 const diverges = self.env.store.statementKind(stmt_idx) == .s_return;
-                try self.addOwnBlockStatement(state.block, CanonicalizedStatement{ .idx = stmt_idx, .free_vars = expr.free_vars, .diverges = diverges });
+                try self.addOwnBlockStatement(state.block, CanonicalizedStatement{ .idx = stmt_idx, .free_vars = if (diverges) expr.free_vars else DataSpan.empty(), .diverges = diverges });
                 try stacks.push(.block_next, frame_allocator, .{ .block = state.block, .next = state.next });
             }
 
@@ -14982,7 +14984,10 @@ fn runExprKernel(
                 const suffix_target = if (state.type_suffix) |suffix| switch (try self.resolveLiteralTypeSuffix(suffix, state.region)) {
                     .resolved => |resolved| resolved.target,
                     .malformed => |diagnostic| {
+                        // The rejected literal keeps no interpolated
+                        // expression, so it reads no variables.
                         diverges = false;
+                        self.scratch_free_vars.clearFrom(state.free_vars_start);
                         break :blk try self.env.pushMalformed(Expr.Idx, diagnostic);
                     },
                 } else null;
@@ -15116,9 +15121,10 @@ fn runExprKernel(
                     .context = .return_expr,
                 } });
 
+            // A rejected return keeps no operand, so it reads no variables.
             const diverges = self.env.store.exprKind(return_expr) == .e_return;
             child_slots.shrinkRetainingCapacity(result_start);
-            try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = return_expr, .free_vars = can_inner.free_vars, .diverges = diverges });
+            try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = return_expr, .free_vars = if (diverges) can_inner.free_vars else DataSpan.empty(), .diverges = diverges });
 
             continue :expr_kernel_loop .dispatch;
         },
