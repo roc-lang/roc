@@ -16966,6 +16966,9 @@ its own quantified variables fresh, the enclosing scope's shared. The enclosing
 scheme then validates it at each of its own uses, so a function whose dead
 local parser captures its argument is rejected at a `Str` call exactly as it
 would be if the local were called.
+A relation that names none of the definition's own quantified variables is the
+enclosing scope's already, and joins that scope's scheme unchanged
+(`Check.activateSchemeDeferredCodecConstraints`).
 A variable the definition's annotation declares (`b` in a local
 `middle : b -> Str where [b.encoder_for : ...]`) is not one the enclosing
 scheme's uses can choose: only a use of the definition does. The boundary's

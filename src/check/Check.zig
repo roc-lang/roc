@@ -52238,16 +52238,29 @@ fn activateSchemeDeferredCodecConstraints(
     for (roots) |root| {
         const scheme_idx = self.typeSchemeIndexForRoot(root.owner) orelse continue;
         for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |*requirement| {
-            // A relation still parked for finalization that reaches this
-            // scheme's quantified variables is a template too: validating it
-            // in place would rewrite variables its uses already copied.
             if (!requirement.pristine_codec_is_scheme_only and
-                self.final_codec_dispatch_constraint_fns.get(requirement.constraint.fn_var) == .final and
-                try self.typeHasGeneralizedVar(requirement.constraint.fn_var))
+                self.final_codec_dispatch_constraint_fns.get(requirement.constraint.fn_var) == .final)
             {
-                requirement.pristine_codec_is_scheme_only = true;
-                requirement.validates_final_instance = true;
-                try self.copyRelationToEnclosingScope(requirement.*, env);
+                if (try self.typeHasGeneralizedVar(requirement.constraint.fn_var)) {
+                    // A relation still parked for finalization that reaches
+                    // this scheme's quantified variables is a template too:
+                    // validating it in place would rewrite variables its uses
+                    // already copied.
+                    requirement.pristine_codec_is_scheme_only = true;
+                    requirement.validates_final_instance = true;
+                    try self.copyRelationToEnclosingScope(requirement.*, env);
+                } else if (try self.relationAwaitsEnclosingInference(requirement.*, env.rank())) {
+                    // One that names no variable of this scheme is the
+                    // enclosing scope's own relation, which its scheme
+                    // carries whether or not anything uses this definition.
+                    try self.recordSchemeRequirementCandidate(
+                        requirement.receiver_var,
+                        requirement.constraint,
+                        .{ .scheme_copy = requirement.failure_expr.get() },
+                        requirement.structural_origin,
+                        requirement.deferred_generated_codec,
+                    );
+                }
             }
             if (!requirement.pristine_codec_is_scheme_only) continue;
             std.debug.assert(requirement.deferred_generated_codec);
@@ -52255,6 +52268,17 @@ fn activateSchemeDeferredCodecConstraints(
             try self.scheme_deferred_codec_constraint_fns.put(self.gpa, fn_root, {});
         }
     }
+}
+
+/// Whether `requirement`'s relation reaches a variable of a scope enclosing
+/// the boundary at `rank` that inference can still determine
+/// (`enclosingVarsAwaitInference`).
+fn relationAwaitsEnclosingInference(self: *Self, requirement: SchemeDispatchRequirement, rank: Rank) Allocator.Error!bool {
+    var relation_vars = self.reach_sets.acquire();
+    defer self.reach_sets.release(&relation_vars);
+    try self.collectReachableVars(requirement.receiver_var, &relation_vars);
+    try self.collectReachableVars(requirement.constraint.fn_var, &relation_vars);
+    return self.enclosingVarsAwaitInference(&relation_vars, rank);
 }
 
 /// What a template relation says about a variable of an enclosing scope holds

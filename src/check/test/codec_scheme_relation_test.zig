@@ -186,3 +186,70 @@ test "a local nothing calls accepts the enclosing variable at the format's state
     defer env.deinit();
     try env.assertNoErrors();
 }
+
+const forwarding_prelude =
+    \\
+    \\Fields := [Default].{
+    \\    rename_field : Fields, Str -> Str
+    \\    rename_field = |_, name| name
+    \\
+    \\    encode_record = |state, _, write_fields| write_fields(state, |field_state, _name, write_value| write_value(field_state))
+    \\
+    \\    encode_str : Str, s -> Try(s, []) where [s.add : s, Str -> s]
+    \\    encode_str = |value, state| Ok(state.add(value))
+    \\}
+    \\
+    \\Log := [Log(Str)].{
+    \\    add : Log, Str -> Log
+    \\    add = |log, _| log
+    \\}
+    \\
+    \\encode : v, s -> Try(s, []) where [v.encoder_for : Fields -> (v, s -> Try(s, []))]
+    \\encode = |v, st| {
+    \\    V : v
+    \\    V.encoder_for(Fields.Default)(v, st)
+    \\}
+    \\
+    \\unused_encoder = |start| {
+    \\    _inner = |_| encode({ z: "k" }, start)
+    \\    3.U64
+    \\}
+    \\
+    \\nested_unused_encoder = |start| {
+    \\    middle : b -> U64 where [b.encoder_for : Fields -> (b, Log -> Try(Log, []))]
+    \\    middle = |y| {
+    \\        _inner = |_| encode({ y, z: "k" }, start)
+    \\        3
+    \\    }
+    \\    middle("a")
+    \\}
+    \\
+;
+
+test "a local nothing calls relates the enclosing variable through a helper's requirement" {
+    var accepted = try TestEnv.init("Test", forwarding_prelude ++
+        \\main = unused_encoder(Log.Log("s"))
+    );
+    defer accepted.deinit();
+    try accepted.assertNoErrors();
+
+    var rejected = try TestEnv.init("Test", forwarding_prelude ++
+        \\main = unused_encoder(5.U64)
+    );
+    defer rejected.deinit();
+    try rejected.assertOneTypeError("Missing Method");
+}
+
+test "a local nothing calls relates an enclosing variable around an annotated function" {
+    var accepted = try TestEnv.init("Test", forwarding_prelude ++
+        \\main = nested_unused_encoder(Log.Log("s"))
+    );
+    defer accepted.deinit();
+    try accepted.assertNoErrors();
+
+    var rejected = try TestEnv.init("Test", forwarding_prelude ++
+        \\main = nested_unused_encoder(5.U64)
+    );
+    defer rejected.deinit();
+    try rejected.assertTypeErrorTitles(&.{"Missing Method"});
+}
