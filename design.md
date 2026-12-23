@@ -9809,7 +9809,10 @@ captures the slot too, so a stored recursive value is a cycle, and every such
 cycle passes through a slot. Restoring a stored box therefore reserves its
 static data slot before restoring its payload, and the static data writer
 gives a box its allocation before writing its payload, so a function restored
-inside the payload names the box it is in.
+inside the payload names the box it is in. Under `--specialize=yes` a
+recursive `let` in a static data initializer allocates its slot, stores the
+value into it, and reads it, and the writer evaluates each of those as
+construction.
 
 The settled infinite-type check rejects an anonymous-recursive or infinite type
 at a local binding root. The root's initializer has the rejected type and its
@@ -35655,8 +35658,8 @@ recursive binding that owns it. Acyclic nodes allocate no such local. This is
 graph materialization, not recovery of a discarded source binding: the checked
 module data already contains every value edge needed by the operation.
 
-A `ConstStore` value is a DAG, and its restore keeps it one without breaking
-the Monotype sharing invariant. Each restore owns a binding scope that
+Nodes of a `ConstStore` value can be shared, and its restore keeps them shared
+without breaking the Monotype sharing invariant. Each restore owns a binding scope that
 memoizes the nodes it completed, keyed by `(module, ConstNodeId,
 representation, static-data constant)`. A restore nested in another one in the
 same owner joins the enclosing scope: a restored function's captures and a
@@ -35674,6 +35677,10 @@ expression is read outside its owner.
   parent holds, becomes a read of that local. Each later read is a fresh read
   of the local. Static-data candidates and parts reached again in one restore
   are promoted the same way.
+- A completed node whose expression carries statements, as one in a cycle
+  carries its recursive binding, is promoted before its first read. An operand
+  gives its statements to its consumer (Operand Sequencing), so a node promoted
+  after that would bind them twice.
 - A leaf (an image, an empty list, a crash) is
   never bound. Each read restores its own literal or static datum, which costs nothing where
   a shared local would cost a reference count.

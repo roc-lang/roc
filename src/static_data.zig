@@ -611,14 +611,9 @@ const StaticInitializerMachine = struct {
                     // The box's value is its allocation's address, which its
                     // payload can hold: a function a recursive value holds
                     // captures the box holding that value.
-                    if (self.layoutValue(definition.layout_idx).tag == .box_of_zst) {
-                        self.static_roots[raw] = try self.newValue(definition.layout_idx);
-                    } else {
-                        const abi = self.layouts().builtinBoxAbi(definition.layout_idx);
-                        const allocation = try self.addAllocation(abi.elem_layout_idx orelse .zst, abi.elem_size, abi.elem_alignment, abi.contains_refcounted, null);
-                        frame.box_payload = allocation.payload;
-                        self.static_roots[raw] = try self.pointerValue(definition.layout_idx, allocation.id, 0);
-                    }
+                    const reserved = try self.reserveBox(definition.layout_idx);
+                    frame.box_payload = reserved.payload;
+                    self.static_roots[raw] = reserved.value;
                 }
                 const dependency = while (frame.ready_children < parts.children.len) : (frame.ready_children += 1) {
                     countWork(&work_counts.static_dependency_checks);
@@ -2296,24 +2291,64 @@ const StaticInitializerMachine = struct {
             const spare = self.readU64(local(locals, GuardedList.at(args, 1)));
             return self.storedStr(bytes, std.math.add(u64, bytes.len, spare) catch return error.OutOfMemory, target_layout);
         }
+        // A recursive value's slot is allocated before the value that captures
+        // it is built, stored into once the value is, and read from there.
+        if (op == .box_alloc_zeroed) {
+            if (args.len != 0) staticDataInvariant("static initializer box_alloc_zeroed had arguments");
+            return (try self.reserveBox(target_layout)).value;
+        }
+        if (op == .ptr_store) {
+            if (args.len != 2) staticDataInvariant("static initializer ptr_store arity differed from two");
+            if (self.boxPayload(local(locals, GuardedList.at(args, 0)))) |payload| {
+                const value = try self.cloneValueAs(local(locals, GuardedList.at(args, 1)), payload.layout_idx);
+                try self.copyInto(payload, 0, value, @intCast(payload.bytes.len));
+            }
+            return self.newValue(target_layout);
+        }
+        if (op == .box_unbox or op == .box_unbox_borrowed) {
+            if (args.len != 1) staticDataInvariant("static initializer box_unbox arity differed from one");
+            const payload = self.boxPayload(local(locals, GuardedList.at(args, 0))) orelse return self.newValue(target_layout);
+            return self.cloneValueAs(payload, target_layout);
+        }
         if (op != .box_box) {
             staticDataInvariant("non-construction low-level operation reached static initializer materialization");
         }
         if (args.len != 1) staticDataInvariant("static initializer box_box arity differed from one");
-        if (target.tag == .box_of_zst) return self.newValue(target_layout);
-        if (target.tag != .box) staticDataInvariant("static initializer box_box had non-box target layout");
-        const abi = self.layouts().builtinBoxAbi(target_layout);
-        const elem_layout = abi.elem_layout_idx orelse .zst;
-        const allocation = try self.addAllocation(
-            elem_layout,
-            abi.elem_size,
-            abi.elem_alignment,
-            abi.contains_refcounted,
-            null,
-        );
-        const arg = try self.cloneValueAs(local(locals, GuardedList.at(args, 0)), elem_layout);
-        try self.copyInto(allocation.payload, 0, arg, abi.elem_size);
-        return self.pointerValue(target_layout, allocation.id, 0);
+        const reserved = try self.reserveBox(target_layout);
+        if (reserved.payload) |payload| {
+            const arg = try self.cloneValueAs(local(locals, GuardedList.at(args, 0)), payload.layout_idx);
+            try self.copyInto(payload, 0, arg, @intCast(payload.bytes.len));
+        }
+        return reserved.value;
+    }
+
+    const ReservedBox = struct {
+        value: *SymbolicValue,
+        /// The allocation's payload, zeroed; null when it holds no bytes.
+        payload: ?*SymbolicValue,
+    };
+
+    /// A box of `box_layout` whose payload is yet to be written.
+    fn reserveBox(self: *StaticInitializerMachine, box_layout: layout.Idx) MaterializationError!ReservedBox {
+        const tag = self.layoutValue(box_layout).tag;
+        if (tag == .box_of_zst) return .{ .value = try self.newValue(box_layout), .payload = null };
+        if (tag != .box) staticDataInvariant("static initializer box had non-box layout");
+        const abi = self.layouts().builtinBoxAbi(box_layout);
+        const allocation = try self.addAllocation(abi.elem_layout_idx orelse .zst, abi.elem_size, abi.elem_alignment, abi.contains_refcounted, null);
+        return .{ .value = try self.pointerValue(box_layout, allocation.id, 0), .payload = allocation.payload };
+    }
+
+    /// The payload `box`, built by this materialization, points to; null for
+    /// a box of a zero-sized value, which has no allocation.
+    fn boxPayload(self: *const StaticInitializerMachine, box: *const SymbolicValue) ?*SymbolicValue {
+        const tag = self.layoutValue(box.layout_idx).tag;
+        if (tag == .box_of_zst) return null;
+        if (tag != .box) staticDataInvariant("static initializer read the payload of a non-box value");
+        if (box.relocations.items.len != 1) staticDataInvariant("a static box did not hold one pointer");
+        return switch (box.relocations.items[0].target) {
+            .allocation => |id| &self.allocations.items[@backingInt(id)].payload,
+            .image_block, .frozen_symbol, .procedure, .rc_helper => staticDataInvariant("a static box slot did not point into an allocation"),
+        };
     }
 
     fn evalPackedErasedFn(

@@ -43425,8 +43425,8 @@ const BodyContext = struct {
 
     /// The local a materialized node reached again is read through. The
     /// first time, the node's expression moves to a new row bound to a
-    /// fresh local, and its original row, which its first parent holds,
-    /// becomes a read of that local. The let goes around the restore's
+    /// fresh local, with the statements it carries, and its original row,
+    /// which its first parent holds, becomes a read of that local. The let goes around the restore's
     /// result, or around the expression of the node binding the node reads,
     /// where every read of the node is in scope. Null for a node whose
     /// expression is a reservation another phase fills.
@@ -43439,6 +43439,7 @@ const BodyContext = struct {
         const local = try self.addLocalWithBinderCell(self.builder.symbols.fresh(), row.ty, null);
         const moved = try self.draft.addExprWithSource(row, self.draft.expr_locs.items[raw], self.draft.expr_regions.items[raw]);
         self.draft.expr_impossibility_proofs.set(@backingInt(moved), self.draft.expr_impossibility_proofs.get(raw));
+        if (self.draft.takeLeading(entry.expr)) |statements| try self.draft.setLeading(moved, statements);
         self.draft.exprs.items[raw] = .{ .ty = row.ty, .data = .{ .local = local } };
 
         const scope = self.currentConstRestoreScope();
@@ -43588,6 +43589,11 @@ const BodyContext = struct {
             .previous_same_address = previous,
             .free_read = self.draft.delivered_const_free_read,
         });
+        // An expression using `expr` as an operand takes the statements it
+        // carries (design.md "Operand Sequencing"), after which a second
+        // read could not bind them. A node that is part of a cycle carries
+        // the statement binding it, so it is bound before anything uses it.
+        if (self.exprCarriesStatements(expr)) _ = try self.bindMaterializedConstNode(@intCast(index));
     }
 
     /// The static-data candidate for `id` this restore already built, read
