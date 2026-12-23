@@ -86,18 +86,6 @@ test "a comparison stays a dispatch only while its components need evidence" {
         };
         try forms.print(std.testing.allocator, "{s}: {s}\n", .{ env.getIdent(pattern.assign.ident), form });
     }
-    for (env.scheme_uses.items(), 0..) |record, i| { // TEMP
-        std.debug.print("REC kind={d} root={d} data={d} pairs={d}\n", .{ record.slot_kind, record.scheme_root, record.slot_data, env.schemeUsePairs(@intCast(i)).len });
-    }
-    for (test_env.checker.type_schemes.items) |scheme| for (scheme.dispatch_requirements.items) |req| {
-        const r = env.types.resolveVar(req.receiver_var);
-        std.debug.print("SCH root={d} method={s} origin={s} codec={any} so={any} content={s} rank={d} recv={d}\n", .{ @backingInt(scheme.root_var), env.getIdent(req.constraint.fn_name), @tagName(req.constraint.origin), req.deferred_generated_codec, req.structural_origin, @tagName(r.desc.content), @backingInt(r.desc.rank), @backingInt(r.var_) });
-    };
-    for (env.store.sliceDefs(env.all_defs)) |d| {
-        const def = env.store.getDef(d);
-        const pat = env.store.getPattern(def.pattern);
-        std.debug.print("DEF pat={d} expr={d} name={s}\n", .{ @backingInt(def.pattern), @backingInt(def.expr), if (pat == .assign) env.getIdent(pat.assign.ident) else "?" });
-    }
     try std.testing.expectEqualStrings(
         \\plain: structural
         \\closed: structural
