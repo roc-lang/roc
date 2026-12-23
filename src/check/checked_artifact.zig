@@ -5540,13 +5540,16 @@ fn checkedTypePairEqlStep(
         .tuple => |left_items| return try appendCheckedTypePairs(allocator, pending, left_items, right_payload.tuple),
         .nominal => |left_nominal| {
             const right_nominal = right_payload.nominal;
+            // A nominal type is its declaration applied to its arguments.
+            // `representation` says where one occurrence's layout data is
+            // published: occurrences whose equal arguments have different ids
+            // name different box payload capabilities.
             return left_nominal.name == right_nominal.name and
                 left_nominal.origin_module == right_nominal.origin_module and
                 std.meta.eql(left_nominal.owner_module.*, right_nominal.owner_module.*) and
                 left_nominal.source_decl == right_nominal.source_decl and
                 left_nominal.builtin == right_nominal.builtin and
                 left_nominal.is_opaque == right_nominal.is_opaque and
-                std.meta.eql(left_nominal.representation, right_nominal.representation) and
                 checkedDeclaredFieldsExactEql(left_nominal.declared_fields, right_nominal.declared_fields) and
                 try appendCheckedTypePairs(allocator, pending, left_nominal.args, right_nominal.args) and
                 try appendCheckedTypePairs(allocator, pending, left_nominal.padding_field_types, right_nominal.padding_field_types);
@@ -39274,6 +39277,9 @@ fn scanLoweringVisibleNames(module_env: *const ModuleEnv, visitor: anytype) Allo
             .diag_redundant_expose_main_type,
             .diag_invalid_main_type_rename_in_exposing,
             .diag_var_across_function_boundary,
+            .diag_var_update_call_target_immutable,
+            .diag_var_update_call_target_field,
+            .diag_var_update_call_target_not_binding,
             .diag_shadowing_warning,
             .diag_binding_name_does_not_match_mutability,
             .diag_var_in_binder_pattern,
@@ -39446,6 +39452,7 @@ pub fn typingCacheKeyFromModuleEnv(
     validation: can.Can.Validation,
     source_pin_validation: [32]u8,
     missing_public_types: []const []const u8,
+    missing_import_sources: []const []const u8,
 ) [32]u8 {
     var hasher = base.Sha256.init(.{});
     hasher.update("roc-combined-typing-inputs-v1");
@@ -39465,6 +39472,10 @@ pub fn typingCacheKeyFromModuleEnv(
     // Source inputs name imports; scope_hash names resolution and owner equality.
     hashU32(&hasher, @intCast(missing_public_types.len));
     for (missing_public_types) |name| hashByteSlice(&hasher, name);
+    // `scope_hash` holds only the imports that resolved, so it does not say
+    // which import names a file that does not exist.
+    hashU32(&hasher, @intCast(missing_import_sources.len));
+    for (missing_import_sources) |name| hashByteSlice(&hasher, name);
     return hasher.finalResult();
 }
 
@@ -41005,6 +41016,49 @@ test "checked type exact equality compares recursive payloads instead of root ke
     try std.testing.expect(!try view.rootExactEql(&scratch, first, different));
 }
 
+test "nominal occurrences with separate box payload capabilities are one type" {
+    const allocator = std.testing.allocator;
+
+    var names = canonical.CanonicalNameStore.init(allocator);
+    defer names.deinit();
+
+    var store = CheckedTypeStore{};
+    defer store.deinit(allocator);
+
+    try attachTestSynthesizedKeys(allocator, &store, &names);
+
+    const empty = try appendExplicitCheckedTypePayload(allocator, &store, .empty_record);
+    const empty_union = try appendExplicitCheckedTypePayload(allocator, &store, .empty_tag_union);
+    const owner = testCheckedModuleKey(92);
+    const origin = try names.internModuleIdentity(&owner.bytes);
+    const holder = try names.internTypeName("Holder");
+    // Equal arguments under different ids, then a different argument.
+    const elements = [_]CheckedTypeId{ empty, empty, empty_union };
+    var occurrences: [elements.len]CheckedTypeId = undefined;
+    for (&occurrences, elements, 0..) |*occurrence, element, index| {
+        const arg = try store.reserveSyntheticTypeRoot(allocator);
+        try store.fillSyntheticTypeRoot(allocator, arg, .{ .tuple = try allocator.dupe(CheckedTypeId, &.{ element, element }) });
+        occurrence.* = try store.reserveSyntheticTypeRoot(allocator);
+        try store.fillSyntheticTypeRoot(allocator, occurrence.*, .{ .nominal = .{
+            .name = holder,
+            .origin_module = origin,
+            .owner_module = owner.digest(),
+            .source_decl = 1,
+            .is_opaque = false,
+            .representation = .{ .local_box_payload_capability = .{ .capability = @fromBackingInt(@intCast(index)) } },
+            .args = try allocator.dupe(CheckedTypeId, &.{arg}),
+        } });
+    }
+
+    const view = store.view();
+    var scratch = CheckedTypeStoreView.EqualityScratch.init(allocator);
+    defer scratch.deinit();
+    try std.testing.expect(try view.rootExactEql(&scratch, occurrences[0], occurrences[1]));
+    try std.testing.expect(try view.rootAliasTransparentEql(&scratch, occurrences[0], occurrences[1]));
+    try std.testing.expect(try view.rootAlphaExactEql(&scratch, occurrences[0], occurrences[1]));
+    try std.testing.expect(!try view.rootAliasTransparentEql(&scratch, occurrences[0], occurrences[2]));
+}
+
 test "checked type alpha-exact equality renames variables and preserves sharing" {
     const allocator = std.testing.allocator;
 
@@ -42363,7 +42417,7 @@ test "module identity and keys read the source through the stored digest, never 
 
             const source_inputs = hashModuleSourceInputs(&env);
             try env.ensureContentIdentity(&.{});
-            const typing_key = typingCacheKeyFromModuleEnv(&env, @splat(0), null, &.{}, .checking, @splat(0), &.{});
+            const typing_key = typingCacheKeyFromModuleEnv(&env, @splat(0), null, &.{}, .checking, @splat(0), &.{}, &.{});
 
             const dep = try env.recordFileDependency("data.txt", 0, 0);
             env.setFileDependencyContentHash(dep, @as([32]u8, @splat(9)));

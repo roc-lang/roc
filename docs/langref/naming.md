@@ -136,7 +136,8 @@ for item in items {
 ### `var` keyword
 
 Variables are declared by writing `var` before their first assignment. After that,
-the variable can be [reassigned](statements#reassignment) with an ordinary `=`, without writing `var` again.
+the variable can be [reassigned](statements#reassignment) with an ordinary `=` (or a
+[var update call](statements#var-update-calls)), without writing `var` again.
 
 Variables may only be declared inside a function body or block, not at the top level of a module:
 
