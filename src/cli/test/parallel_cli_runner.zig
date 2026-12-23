@@ -3107,6 +3107,10 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "echo platform: a comparison method shares what its recursive group requires (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/comparison_needs_from_group.roc", .exit = .success, .stdout_exact = comparison_needs_from_group_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a comparison method shares what its recursive group requires (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/comparison_needs_from_group.roc", .exit = .success, .stdout_exact = comparison_needs_from_group_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a comparison method shares what its recursive group requires (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/comparison_needs_from_group.roc", .exit = .success, .stdout_exact = comparison_needs_from_group_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: recursive methods pass on what their recursion needs (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/recursive_method_evidence.roc", .exit = .success, .stdout_exact = recursive_method_evidence_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: recursive methods pass on what their recursion needs (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/recursive_method_evidence.roc", .exit = .success, .stdout_exact = recursive_method_evidence_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: recursive methods pass on what their recursion needs (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/recursive_method_evidence.roc", .exit = .success, .stdout_exact = recursive_method_evidence_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: recursive methods pass on what their recursion needs (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/recursive_method_evidence.roc", .exit = .success, .stdout_exact = recursive_method_evidence_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a rejected polymorphic value annotation runs until the binding is reached (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/echo/value_annotation_not_polymorphic.roc", .exit = .{ .code = 1 }, .stdout_exact = "1 1\nreaching empty\n", .contains = &.{ .{ .stream = .stderr, .text = "value is not polymorphic" }, .{ .stream = .stderr, .text = "3 errors and 0 warnings" }, .{ .stream = .stderr, .text = "Roc application crashed" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a rejected polymorphic value annotation runs until the binding is reached (dev backend)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/echo/value_annotation_not_polymorphic.roc", .exit = .{ .code = 1 }, .stdout_exact = "1 1\nreaching empty\n", .contains = &.{ .{ .stream = .stderr, .text = "value is not polymorphic" }, .{ .stream = .stderr, .text = "3 errors and 0 warnings" }, .{ .stream = .stderr, .text = "Roc application crashed" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a rejected polymorphic value annotation runs until the binding is reached (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/value_annotation_not_polymorphic.roc", .exit = .{ .code = 1 }, .stdout_exact = "1 1\nreaching empty\n", .contains = &.{ .{ .stream = .stderr, .text = "value is not polymorphic" }, .{ .stream = .stderr, .text = "3 errors and 0 warnings" }, .{ .stream = .stderr, .text = "Roc application crashed" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
@@ -12715,6 +12719,17 @@ const comparison_needs_from_group_stdout =
     \\differs True True
     \\differs
     \\1
+    \\
+;
+
+/// `test/echo/recursive_method_evidence.roc`'s output.
+const recursive_method_evidence_stdout =
+    \\1 1.5
+    \\3 4.5
+    \\pong ping
+    \\{"a":1,"b":"x"} [1.5,"y"]
+    \\{"a":1,"b":"x"} [1.5,"y"]
+    \\False False False, True True True
     \\
 ;
 
