@@ -7247,7 +7247,7 @@ pub const CheckedTypeStore = struct {
         // variable reaches a later instantiation under another root, as a
         // literal requirement of a nested local function forwarded through
         // its enclosing generalized local does.
-        if (substitution.boundActual(self, source)) |actual| return .{ .done = actual };
+        if (try substitution.boundActual(self, source)) |actual| return .{ .done = actual };
         if (substitution.images.get(source)) |existing| return .{ .done = existing };
         if (substitution.independent) |reaches| if (!reaches.contains(source)) return .{ .done = source };
 
@@ -7450,7 +7450,7 @@ fn cloneCheckedTypeBuildPayload(
             // introduced by substituting its extension can repeat a head
             // label. Keep the shared suffix intact and omit the outer copy.
             const ext: CheckedTypeId = @fromBackingInt(cloned.items[cloned.items.len - 1]);
-            const suffix = if (substitution.boundActual(store, tag_union.ext)) |actual|
+            const suffix = if (try substitution.boundActual(store, tag_union.ext)) |actual|
                 if (store.payloadTag(actual) == .tag_union) actual else null
             else
                 substitution.added_suffixes.get(ext);
@@ -9609,6 +9609,8 @@ pub const CheckedTypeSubstitution = struct {
     images: collections.DenseMap(CheckedTypeId, CheckedTypeId),
     formals: []const CheckedTypeId,
     actuals: []const CheckedTypeId,
+    /// The identity origin of each formal, filled by the first `boundActual`.
+    formal_origins: std.ArrayListUnmanaged(CheckedTypeId) = .empty,
     /// When set, every root outside it reaches no formal and is its own
     /// image.
     independent: ?*const CheckedTypeSet = null,
@@ -9631,6 +9633,7 @@ pub const CheckedTypeSubstitution = struct {
 
     pub fn deinit(self: *CheckedTypeSubstitution) void {
         const allocator = self.images.allocator;
+        self.formal_origins.deinit(allocator);
         self.payload_pairs.deinit(allocator);
         var indexes = self.suffix_indexes.valueIterator();
         while (indexes.next()) |labels| labels.deinit(allocator);
@@ -9639,12 +9642,16 @@ pub const CheckedTypeSubstitution = struct {
         self.images.deinit();
     }
 
-    fn boundActual(self: *const CheckedTypeSubstitution, store: *const CheckedTypeStore, source: CheckedTypeId) ?CheckedTypeId {
-        const origin = store.identityOrigin(source);
-        for (self.formals, self.actuals) |formal, actual| {
-            if (source == formal or origin == store.identityOrigin(formal)) return actual;
+    /// The actual of the formal that stands for the same identity as
+    /// `source`, if any. `store` is the one store the substitution clones
+    /// into.
+    fn boundActual(self: *CheckedTypeSubstitution, store: *const CheckedTypeStore, source: CheckedTypeId) Allocator.Error!?CheckedTypeId {
+        if (self.formal_origins.items.len != self.formals.len) {
+            try self.formal_origins.ensureTotalCapacityPrecise(self.images.allocator, self.formals.len);
+            for (self.formals) |formal| self.formal_origins.appendAssumeCapacity(store.identityOrigin(formal));
         }
-        return null;
+        const index = std.mem.indexOfScalar(CheckedTypeId, self.formal_origins.items, store.identityOrigin(source)) orelse return null;
+        return self.actuals[index];
     }
 
     fn suffixLabels(self: *CheckedTypeSubstitution, store: *const CheckedTypeStore, actual: CheckedTypeId, allocator: Allocator) Allocator.Error!*const Labels {
@@ -16923,6 +16930,22 @@ const EvidencePass = struct {
         if (self.schemas_by_root.get(owner)) |schema| return schema;
         const env = self.module.moduleEnvConst();
         const requirements = env.bindingSchemeCodecRequirementsForNode(@fromBackingInt(@intCast(@backingInt(root))));
+        if (requirements.len == 0) {
+            // A type that reaches no variable quantifies nothing and carries
+            // no dispatch requirement.
+            if (self.checked_types.store.sealedSourceView().closedSchemeTagTail(owner)) |holds_uncommitted_tag_tail| {
+                try self.debugAssertClosedScheme(root, holds_uncommitted_tag_tail);
+                const schema = SchemeSchema{
+                    .params = &.{},
+                    .by_dispatcher = .{ .rows = &.{} },
+                    .path_nodes = &.{},
+                    .identity_vars = &.{},
+                    .holds_uncommitted_tag_tail = holds_uncommitted_tag_tail,
+                };
+                try self.schemas_by_root.put(owner, schema);
+                return schema;
+            }
+        }
         var explicit = std.ArrayListUnmanaged(dispatch_evidence.SchemeRequirement).empty;
         defer explicit.deinit(self.allocator);
         var relation_roots = std.ArrayListUnmanaged(Var).empty;
@@ -16985,6 +17008,20 @@ const EvidencePass = struct {
         };
         try self.schemas_by_root.put(owner, schema);
         return schema;
+    }
+
+    /// Debug builds verify that walking the scheme rooted at `root` finds
+    /// what its type's published facts say: no variable, no evidence
+    /// parameter, and exactly the uncommitted tag tail they name.
+    fn debugAssertClosedScheme(self: *EvidencePass, root: Var, holds_uncommitted_tag_tail: bool) Allocator.Error!void {
+        if (builtin.mode != .debug) return;
+        var params = std.ArrayListUnmanaged(EvidenceParam).empty;
+        defer params.deinit(self.allocator);
+        try dispatch_evidence.enumerateEvidenceParams(self.allocator, self.types, root, &self.enum_scratch, &params);
+        const identity_vars = try self.identity_writer.identityVarsFromScheme(root, &.{});
+        defer self.allocator.free(identity_vars);
+        std.debug.assert(params.items.len == 0 and identity_vars.len == 0);
+        std.debug.assert(self.identity_writer.lastSchemeHeldUncommittedTagTail() == holds_uncommitted_tag_tail);
     }
 
     fn enumerateParams(self: *EvidencePass, root: Var, out: *std.ArrayListUnmanaged(EvidenceParam)) Allocator.Error!void {

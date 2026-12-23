@@ -8610,6 +8610,10 @@ through its key: publication marks it on each source type when it first
 reaches that type (`SealedVarFacts.identity_variables`), and a synthesized
 type settles it from its children once its payload is filled
 (`CheckedTypeRoot.identity`).
+Publication marks in the same pass whether a source type reaches an
+uncommitted tag tail (`SealedVarFacts.uncommitted_tag_tail`). A scheme whose
+type reaches no variable quantifies nothing and carries no dispatch
+requirement, so evidence publication reads both facts instead of walking it.
 
 A synthesized type's key is computed on first demand through its own key
 slot, like a source type's. A synthesized function type records that its key
