@@ -1906,6 +1906,8 @@ lambda_effect_dependencies: std.ArrayListUnmanaged(LambdaEffectDependency) = .em
 pending_function_effect_dependencies: std.ArrayListUnmanaged(Var) = .empty,
 /// The call each entry of `pending_function_effect_dependencies` comes from.
 pending_function_effect_dependency_calls: std.ArrayListUnmanaged(Region) = .empty,
+/// Where `mergeRepeatedEffectDependencies` kept each dependency.
+scratch_effect_dependency_positions: collections.DenseMapUnmanaged(Var, usize) = .empty,
 function_effect_dependency_frame_starts: std.ArrayListUnmanaged(usize) = .empty,
 /// Active function frames below this offset belong to a forcing definition.
 function_effect_dependency_scope_start: usize = 0,
@@ -2440,6 +2442,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .lambda_effect_dependencies = .settled,
     .pending_function_effect_dependencies = .frame_partitioned,
     .pending_function_effect_dependency_calls = .frame_partitioned,
+    .scratch_effect_dependency_positions = .scratch,
     .function_effect_dependency_frame_starts = .frame_stack,
     .function_effect_dependency_scope_start = .lexical,
     .function_effect_resolution = .scratch,
@@ -22581,10 +22584,39 @@ fn recordCurrentFunctionEffectDependency(self: *Self, function_var: Var, call_re
     // demands it, which needs the dependency to already have a function shape.
     std.debug.assert(self.varIsFunctionType(function_var) or self.types.resolveVar(function_var).desc.content == .err);
     const root = self.types.resolveVar(function_var).var_;
-    // Each call contributes one edge. Repeated calls may share a target; keeping
-    // those edges is linear in source calls and needs no mutable-root index.
+    // Calls that share a target repeat it here until the body is checked
+    // (`mergeRepeatedEffectDependencies`).
     try self.pending_function_effect_dependencies.append(self.gpa, root);
     try self.pending_function_effect_dependency_calls.append(self.gpa, call_region);
+}
+
+/// Keep one entry, for its earliest call, of each function the pending
+/// dependencies from `start` name. A call of a function its scheme was
+/// instantiated for contributes each of that function's dependencies, so
+/// repeats kept in a function's type would multiply at every level of
+/// functions that each call the one before them more than once.
+fn mergeRepeatedEffectDependencies(self: *Self, start: usize) Allocator.Error!void {
+    const dependencies = self.pending_function_effect_dependencies.items[start..];
+    if (dependencies.len < 2) return;
+    const calls = self.pending_function_effect_dependency_calls.items[start..];
+    const positions = &self.scratch_effect_dependency_positions;
+    positions.clearRetainingCapacity();
+    var kept: usize = 0;
+    for (dependencies, calls) |dependency, call_region| {
+        const root = self.types.resolveVar(dependency).var_;
+        const entry = try positions.getOrPut(self.gpa, root);
+        if (entry.found_existing) {
+            const first = &calls[entry.value_ptr.*];
+            first.* = Fx.effectfulCall(first.*).with(.effectfulCall(call_region)).cause.?.region;
+            continue;
+        }
+        entry.value_ptr.* = kept;
+        dependencies[kept] = root;
+        calls[kept] = call_region;
+        kept += 1;
+    }
+    self.pending_function_effect_dependencies.shrinkRetainingCapacity(start + kept);
+    self.pending_function_effect_dependency_calls.shrinkRetainingCapacity(start + kept);
 }
 
 /// A dispatch can be evaluated as one module-level constant only when checking
@@ -38412,6 +38444,7 @@ fn resumeLambdaCheck(self: *Self, task: *ExprTask, state: *LambdaCheck, env: *En
         // unifying with an annotation; only genuinely unresolved formulas
         // remain attached to an unbound function type.
         const effect_dependencies_start = state.effect_dependencies_start.?;
+        try self.mergeRepeatedEffectDependencies(effect_dependencies_start);
         const dependencies = self.pending_function_effect_dependencies.items[effect_dependencies_start..];
         const dependency_calls = self.pending_function_effect_dependency_calls.items[effect_dependencies_start..];
         var body_fx = body_does_fx;

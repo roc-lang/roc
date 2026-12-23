@@ -1554,7 +1554,11 @@ Function-type `effect_deps` are the explicit scheme representation of those
 slots and directed edges. An unresolved method dispatch contributes its callable
 variable to the active function body, just as an unresolved ordinary call does.
 The edge is recorded after checking the call's operands; constructing a callback
-never connects the callback body to its enclosing function. Generalization,
+never connects the callback body to its enclosing function. A call of a function
+its scheme was instantiated for contributes that function's own dependencies, and
+a finished body's formula names each dependency once, for its earliest call, so
+functions that each call the one before them several times keep formulas no
+larger than the functions they depend on. Generalization,
 instantiation, and imported-type copying preserve this formula, so a generic
 method helper can have independent pure and effectful uses. A pure annotation
 requires each dependency to be pure through ordinary unification; a dispatch
