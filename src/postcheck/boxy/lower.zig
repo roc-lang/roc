@@ -3103,6 +3103,9 @@ pub const Program = struct {
         return try self.relateVariablesAgreeing(allocator, roots, count, row_vars, row_nodes, captured, null);
     }
 
+    /// Two types a walk over types in step visits together.
+    const TypePairKey = struct { left: TypeId, right: TypeId };
+
     /// `relateVariablesCapturing`, also recording in `agreements` each
     /// variable the types relate at a second position to a different type:
     /// the pair of the two types it is related to, which a well-typed
@@ -3120,7 +3123,7 @@ pub const Program = struct {
         var pending: std.ArrayList([2]TypeId) = .empty;
         defer pending.deinit(allocator);
         // The pairs related so far whose formal type has components.
-        var seen: std.AutoHashMapUnmanaged([2]TypeId, void) = .empty;
+        var seen: std.AutoHashMapUnmanaged(TypePairKey, void) = .empty;
         defer seen.deinit(allocator);
         try pending.appendSlice(allocator, roots);
         std.mem.reverse([2]TypeId, pending.items);
@@ -3138,7 +3141,7 @@ pub const Program = struct {
                 } else bound[formal.variable] = .some(pair[1]);
                 continue;
             }
-            if ((try seen.getOrPut(allocator, pair)).found_existing) continue;
+            if ((try seen.getOrPut(allocator, .{ .left = pair[0], .right = pair[1] })).found_existing) continue;
             if (@import("builtin").is_test) self.test_type_pairs += 1;
             const start = pending.items.len;
             // The stack pops the last pair pushed first.
@@ -4111,12 +4114,12 @@ pub const Program = struct {
         var pending: std.ArrayList([2]TypeId) = .empty;
         defer pending.deinit(self.allocator);
         // Comparing one pair again fills nothing further.
-        var seen: std.AutoHashMapUnmanaged([2]TypeId, void) = .empty;
+        var seen: std.AutoHashMapUnmanaged(TypePairKey, void) = .empty;
         defer seen.deinit(self.allocator);
         try pending.appendSlice(self.allocator, pairs);
         while (pending.pop()) |pair| {
             if (pair[0] == pair[1]) continue;
-            if ((try seen.getOrPut(self.allocator, pair)).found_existing) continue;
+            if ((try seen.getOrPut(self.allocator, .{ .left = pair[0], .right = pair[1] })).found_existing) continue;
             if (@import("builtin").is_test) self.test_type_pairs += 1;
             const lhs = store.get(pair[0]);
             const rhs = store.get(pair[1]);
