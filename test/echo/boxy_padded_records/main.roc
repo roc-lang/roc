@@ -177,7 +177,7 @@ stored_adder = adder({ z: 1, a: 20 })
 
 main! = |args| {
 	suffix = Str.join_with(args.drop_first(1), "")
-	long = "a string that is too long to be stored inline"
+	long = "a string that is too long to be stored inline${suffix}"
 	p = Padded.new(1, long)
 	q = Padded.bump(p)
 	direct : Padded
