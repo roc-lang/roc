@@ -40,7 +40,7 @@ const DeclIndex = AST.DeclIndex;
 
 /// Version of the layout below. Folded into the cache entry's version hash,
 /// so a format change invalidates every stored entry.
-pub const format_version: u32 = 7;
+pub const format_version: u32 = 8;
 
 /// A readable source pin was checked against this version. Null means the
 /// caller did not report a recognized release/nightly version, which skips
@@ -98,11 +98,18 @@ pub const LocalImport = struct {
     region: base.Region,
 };
 
+/// A package-qualified import exactly as the parser recorded it.
+pub const ExternalImport = struct {
+    import_name: []const u8,
+    /// Source span of the import, for reports about it.
+    region: base.Region,
+};
+
 /// The parse-stage facts one cache entry carries.
 pub const ParseStageRecord = struct {
     diagnostics: []const AST.ResolvedDiagnostic,
     local_imports: []const LocalImport,
-    external_imports: []const []const u8,
+    external_imports: []const ExternalImport,
     pin_validation: ?PinValidation = null,
 };
 
@@ -132,6 +139,13 @@ pub const StoredLocalImport = extern struct {
     region_end: u32,
 };
 
+/// One parser-recorded package-qualified import.
+pub const StoredExternalImport = extern struct {
+    name: StoredName,
+    region_start: u32,
+    region_end: u32,
+};
+
 /// Whether the source declared a version pin, and whether the pin was checked
 /// against a recognized compiler version.
 pub const PinState = enum(u32) { unpinned = 0, pinned_unrecognized = 1, pinned = 2 };
@@ -140,7 +154,7 @@ pub const PinState = enum(u32) { unpinned = 0, pinned_unrecognized = 1, pinned =
 pub const Serialized = extern struct {
     diagnostics: SafeList(StoredDiagnostic).Serialized,
     local_imports: SafeList(StoredLocalImport).Serialized,
-    external_imports: SafeList(StoredName).Serialized,
+    external_imports: SafeList(StoredExternalImport).Serialized,
     names: SafeList(u8).Serialized,
     pin_version: StoredName,
     pin_state: u32,
@@ -184,8 +198,12 @@ pub fn write(record: ParseStageRecord, gpa: Allocator, writer: *CompactWriter) A
         .region_start = local_import.region.start.offset,
         .region_end = local_import.region.end.offset,
     });
-    var external_imports = try SafeList(StoredName).initCapacity(gpa, record.external_imports.len);
-    for (record.external_imports) |name| _ = external_imports.appendAssumeCapacity(try names.add(gpa, name));
+    var external_imports = try SafeList(StoredExternalImport).initCapacity(gpa, record.external_imports.len);
+    for (record.external_imports) |external_import| _ = external_imports.appendAssumeCapacity(.{
+        .name = try names.add(gpa, external_import.import_name),
+        .region_start = external_import.region.start.offset,
+        .region_end = external_import.region.end.offset,
+    });
 
     var pin_state: PinState = .unpinned;
     var pin_version: StoredName = .{ .start = 0, .len = 0 };
@@ -211,7 +229,7 @@ pub fn write(record: ParseStageRecord, gpa: Allocator, writer: *CompactWriter) A
 pub const View = struct {
     diagnostics: []const StoredDiagnostic,
     local_imports: []const StoredLocalImport,
-    external_imports: []const StoredName,
+    external_imports: []const StoredExternalImport,
     names: []const u8,
     pin_validation: ?PinValidation,
 
@@ -284,9 +302,14 @@ pub const View = struct {
         };
     }
 
-    /// The `index`th package-qualified import name. It borrows from the record.
-    pub fn externalImport(self: View, index: usize) []const u8 {
-        return self.name(self.external_imports[index]);
+    /// The `index`th package-qualified import. Its name borrows from the record.
+    pub fn externalImport(self: View, index: usize) ExternalImport {
+        const stored = self.external_imports[index];
+        if (base.checks_cache_contents and stored.region_start > stored.region_end) corrupt();
+        return .{
+            .import_name = self.name(stored.name),
+            .region = .{ .start = .{ .offset = stored.region_start }, .end = .{ .offset = stored.region_end } },
+        };
     }
 };
 
@@ -341,7 +364,10 @@ test "parse-stage record round-trips every field" {
         .{ .import_name = "Shared/Foo", .base = .importer, .parent_count = 0, .region = .{ .start = .{ .offset = 0 }, .end = .{ .offset = 17 } } },
         .{ .import_name = "../Up", .base = .parent, .parent_count = 2, .region = .{ .start = .{ .offset = 18 }, .end = .{ .offset = 30 } } },
     };
-    const external_imports = [_][]const u8{ "pf.Stdout", "json.Json" };
+    const external_imports = [_]ExternalImport{
+        .{ .import_name = "pf.Stdout", .region = .{ .start = .{ .offset = 31 }, .end = .{ .offset = 47 } } },
+        .{ .import_name = "json.Json", .region = .{ .start = .{ .offset = 48 }, .end = .{ .offset = 64 } } },
+    };
 
     const record = ParseStageRecord{
         .diagnostics = &diagnostics,
@@ -377,7 +403,10 @@ test "parse-stage record round-trips every field" {
 
     try std.testing.expectEqual(external_imports.len, view.external_imports.len);
     for (external_imports, 0..) |expected, i| {
-        try std.testing.expectEqualStrings(expected, view.externalImport(i));
+        const actual = view.externalImport(i);
+        try std.testing.expectEqualStrings(expected.import_name, actual.import_name);
+        try std.testing.expectEqual(expected.region.start.offset, actual.region.start.offset);
+        try std.testing.expectEqual(expected.region.end.offset, actual.region.end.offset);
     }
 
     try std.testing.expectEqualStrings(record.pin_validation.?.compiler_version.?, view.pin_validation.?.compiler_version.?);
