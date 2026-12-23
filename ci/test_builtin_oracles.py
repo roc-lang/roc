@@ -1,12 +1,14 @@
 """Negative controls for the PR smoke gate and the coverage listing check."""
 
 import argparse
+import io
 import json
 import shutil
 import stat
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -210,6 +212,101 @@ class GateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "SHA-256"):
                 runner.dependencies(roc_star=platform_main)
 
+    def test_select_targets_deep_filtering(self):
+        (self.root / "targets/fast.roc").write_text("app [target] {}\nBench.workload({})\n")
+        (self.root / "targets/stressDeep.roc").write_text("app [target] {}\nBench.workload({})\n")
+        targets = {
+            "fast": (self.root / "targets/fast.roc", b"\x00"),
+            "stressDeep": (self.root / "targets/stressDeep.roc", b"\x01"),
+        }
+        for mode_flags in [
+            {"fuzz": False, "bench": False},
+            {"fuzz": True, "bench": False},
+            {"fuzz": False, "bench": True},
+        ]:
+            with self.subTest(mode=mode_flags):
+                default_args = argparse.Namespace(targets=[], **mode_flags)
+                self.assertEqual(runner.select_targets(targets, default_args, root=self.root), ["fast"])
+
+                false_deep = argparse.Namespace(targets=[], deep=False, **mode_flags)
+                self.assertEqual(runner.select_targets(targets, false_deep, root=self.root), ["fast"])
+
+                true_deep = argparse.Namespace(targets=[], deep=True, **mode_flags)
+                self.assertEqual(
+                    runner.select_targets(targets, true_deep, root=self.root),
+                    ["fast", "stressDeep"],
+                )
+
+        explicit_args = argparse.Namespace(targets=["stressDeep"], deep=False, fuzz=False, bench=False)
+        self.assertEqual(runner.select_targets(targets, explicit_args, root=self.root), ["stressDeep"])
+
+    def test_repro_command_with_deep(self):
+        crash = self.root / "explore" / "failures" / "crash-1"
+        crash.parent.mkdir(parents=True)
+        crash.write_bytes(b"123")
+        fuzz_deep_args = argparse.Namespace(
+            opt="speed", specialize=None, fuzz=True, bench=False, replay=None,
+            time=None, fail_on=None, scale=None, sizes=None, crash_probes=None,
+            deep=True,
+        )
+        fuzz_repro = runner.repro_command(Path("roc"), "stressDeep", fuzz_deep_args, self.root)
+        lines = fuzz_repro.splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn("--deep", lines[0])
+        self.assertIn("--deep", lines[1])
+
+        smoke_no_deep = argparse.Namespace(
+            opt="speed", specialize=None, fuzz=False, bench=False, replay=None,
+            time=None, fail_on=None, scale=None, sizes=None, crash_probes=None,
+            deep=False,
+        )
+        self.assertNotIn("--deep", runner.repro_command(Path("roc"), "control", smoke_no_deep, self.root))
+
+    def test_main_writes_timings_tsv_quietly(self):
+        roc = self.root / "roc"
+        roc.write_text("#!/bin/sh\necho 'Roc compiler version test-0'\n")
+        roc.chmod(roc.stat().st_mode | stat.S_IXUSR)
+        (self.root / "targets/stressDeep.roc").write_text("app [target] {}")
+        self.inventory.write_text(
+            "control targets/control.roc ff\n"
+            "stressDeep targets/stressDeep.roc ee\n"
+        )
+        out_dir = self.root / "out"
+
+        def fake_run_target(roc_bin, flags, name, source, seed, directory, args, staged_root=None, timings=None):
+            if timings is not None:
+                timings.update({"build_s": 0.125, "check_s": 0.250, "replay_s": 0.050, "total_s": 0.425})
+            return "passed"
+
+        stdout = io.StringIO()
+        argv = [
+            "builtin_oracles.py",
+            "--roc", str(roc),
+            "--out", str(out_dir),
+            "--smoke",
+            "--jobs", "1",
+        ]
+        with (
+            patch.object(runner, "ROOT", self.root),
+            patch.object(runner, "dependencies", return_value=[]),
+            patch.object(runner, "run_target", side_effect=fake_run_target),
+            patch.object(sys, "argv", argv),
+            redirect_stdout(stdout),
+        ):
+            runner.main()
+
+        report_dirs = [p for p in out_dir.iterdir() if p.is_dir()]
+        self.assertEqual(len(report_dirs), 1)
+        report_dir = report_dirs[0]
+        timings_text = (report_dir / "timings.tsv").read_text()
+        lines = timings_text.splitlines()
+        self.assertEqual(lines, [
+            "target\tstatus\tbuild_s\tcheck_s\treplay_s\ttotal_s",
+            "control\tpassed\t0.125\t0.250\t0.050\t0.425",
+        ])
+        self.assertNotIn("build_s", stdout.getvalue())
+        self.assertNotIn("timings.tsv", stdout.getvalue())
+
 
 class PolicyStagingTests(unittest.TestCase):
     def setUp(self):
@@ -288,8 +385,11 @@ class PolicyStagingTests(unittest.TestCase):
                 (report_dir / "report.json").write_text(json.dumps(report))
 
         with patch.object(runner, "ROOT", self.root), patch.object(runner.subprocess, "run", side_effect=fake_run):
-            status = runner.run_target(Path("/bin/roc"), [], "foo", self.source, b"\x00", self.run_dir, args)
+            timings = {}
+            status = runner.run_target(Path("/bin/roc"), [], "foo", self.source, b"\x00", self.run_dir, args, timings=timings)
         self.assertEqual(status, "passed")
+        self.assertEqual(set(timings), {"build_s", "check_s", "replay_s", "total_s"})
+        self.assertTrue(all(v >= 0.0 for v in timings.values()))
         self.assertIn(str(self.source), seen_builds[0])
         self.assertFalse((self.run_dir / "src").exists())
         self.assertEqual(len(seen_runs), 2)

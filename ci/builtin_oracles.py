@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path("test/builtin-oracles")
 CACHE = Path(".zig-cache/builtin-oracles")
@@ -331,6 +332,9 @@ def repro_command(roc, name, args, directory):
     roc_star = getattr(args, "roc_star", None)
     if roc_star is not None:
         cmd.extend(["--roc-star", str(roc_star)])
+    deep = getattr(args, "deep", False)
+    if deep:
+        cmd.append("--deep")
     if args.opt != "speed":
         cmd.extend(["--opt", args.opt])
     if args.specialize is not None:
@@ -366,6 +370,8 @@ def repro_command(roc, name, args, directory):
                 replay_cmd = ["python3", "ci/builtin_oracles.py", "--roc", str(roc)]
                 if roc_star is not None:
                     replay_cmd.extend(["--roc-star", str(roc_star)])
+                if deep:
+                    replay_cmd.append("--deep")
                 if args.opt != "speed":
                     replay_cmd.extend(["--opt", args.opt])
                 if args.specialize is not None:
@@ -377,67 +383,92 @@ def repro_command(roc, name, args, directory):
     return "\n".join(lines)
 
 
-def run_target(roc, flags, name, source, seed, directory, args, staged_root=None):
-    directory.mkdir()
-    binary = directory / name
-    build_source = resolve_build_source(source, directory, args, staged_root=staged_root)
-    build = build_command(roc, flags, build_source, binary, args)
-    (directory / "build.txt").write_text(shlex.join(build) + "\n")
-    with (directory / "build.log").open("w") as log:
-        subprocess.run(build, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=240)
-    if args.bench:
-        listed = subprocess.run([f"./{name}", "--list-targets"], cwd=directory, check=True,
-                                capture_output=True, text=True, timeout=30)
-        if not any("\tbench " in line for line in listed.stdout.splitlines()):
-            return "skipped (no Bench workloads)"
-        bench_out = (args.output / name) if args.output else (directory / "bench")
-        bench_out.mkdir(parents=True, exist_ok=True)
-        cmd = [f"./{name}", "bench", f"--output={bench_out.resolve()}", "--agent"]
-        if args.fail_on:
-            cmd.append(f"--fail-on={args.fail_on}")
-        if args.scale:
-            cmd.append(f"--scale={args.scale}")
-        if args.sizes:
-            cmd.append(f"--sizes={args.sizes}")
-        if args.time is not None:
-            cmd.append(f"--time={args.time}")
-        log_dir = directory / "bench"
-        log_dir.mkdir(exist_ok=True)
-        with (log_dir / "run.log").open("w") as log:
-            subprocess.run(cmd, cwd=directory, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=1800)
+def select_targets(targets, args, root=ROOT):
+    if args.targets:
+        return list(args.targets)
+    candidates = bench_targets(root, targets) if args.bench else list(targets)
+    if getattr(args, "deep", False):
+        return candidates
+    return [name for name in candidates if not name.endswith("Deep")]
+
+
+def run_target(roc, flags, name, source, seed, directory, args, staged_root=None, timings=None):
+    total_start = time.monotonic()
+    if timings is not None:
+        timings.setdefault("build_s", 0.0)
+        timings.setdefault("check_s", 0.0)
+        timings.setdefault("replay_s", 0.0)
+        timings.setdefault("total_s", 0.0)
+    try:
+        directory.mkdir()
+        binary = directory / name
+        build_source = resolve_build_source(source, directory, args, staged_root=staged_root)
+        build = build_command(roc, flags, build_source, binary, args)
+        (directory / "build.txt").write_text(shlex.join(build) + "\n")
+        build_start = time.monotonic()
+        with (directory / "build.log").open("w") as log:
+            subprocess.run(build, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=240)
+        if timings is not None:
+            timings["build_s"] = time.monotonic() - build_start
+        if args.bench:
+            listed = subprocess.run([f"./{name}", "--list-targets"], cwd=directory, check=True,
+                                    capture_output=True, text=True, timeout=30)
+            if not any("\tbench " in line for line in listed.stdout.splitlines()):
+                return "skipped (no Bench workloads)"
+            bench_out = (args.output / name) if args.output else (directory / "bench")
+            bench_out.mkdir(parents=True, exist_ok=True)
+            cmd = [f"./{name}", "bench", f"--output={bench_out.resolve()}", "--agent"]
+            if args.fail_on:
+                cmd.append(f"--fail-on={args.fail_on}")
+            if args.scale:
+                cmd.append(f"--scale={args.scale}")
+            if args.sizes:
+                cmd.append(f"--sizes={args.sizes}")
+            if args.time is not None:
+                cmd.append(f"--time={args.time}")
+            log_dir = directory / "bench"
+            log_dir.mkdir(exist_ok=True)
+            with (log_dir / "run.log").open("w") as log:
+                subprocess.run(cmd, cwd=directory, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=1800)
+            return "passed"
+        if args.fuzz:
+            corpus = directory / "corpus"
+            corpus.mkdir()
+            (corpus / "seed.bin").write_bytes(seed)
+            seconds = args.time if args.time is not None else 60
+            cmd = [
+                f"./{name}",
+                f"--target={name}",
+                "explore",
+                "corpus",
+                f"--time={seconds}",
+                "--timeout=10",
+                "--memory-limit=2048",
+                "--report-dir=explore",
+                "--agent",
+            ]
+            subprocess.run(cmd, cwd=directory, check=True, timeout=max(seconds + 120, 300))
+            validate(json.loads((directory / "explore" / "report.json").read_text()), name, "explore")
+            return "passed"
+        (directory / "seed.bin").write_bytes(seed)
+        commands = [["check"], ["replay", "seed.bin"]]
+        if args.replay:
+            commands = [["replay", str(args.replay.resolve(strict=True))]]
+        probe_flags = ["--require-crash-probes", "--max-crash-probes=256"]
+        if args.crash_probes is not None:
+            probe_flags.append(f"--crash-probes={args.crash_probes}")
+        for command in commands:
+            mode = command[0]
+            cmd_start = time.monotonic()
+            subprocess.run([f"./{name}", f"--target={name}", *probe_flags, *command, f"--report-dir={mode}"],
+                           cwd=directory, check=True, timeout=180)
+            validate(json.loads((directory / mode / "report.json").read_text()), name, mode)
+            if timings is not None:
+                timings[f"{mode}_s"] = time.monotonic() - cmd_start
         return "passed"
-    if args.fuzz:
-        corpus = directory / "corpus"
-        corpus.mkdir()
-        (corpus / "seed.bin").write_bytes(seed)
-        seconds = args.time if args.time is not None else 60
-        cmd = [
-            f"./{name}",
-            f"--target={name}",
-            "explore",
-            "corpus",
-            f"--time={seconds}",
-            "--timeout=10",
-            "--memory-limit=2048",
-            "--report-dir=explore",
-            "--agent",
-        ]
-        subprocess.run(cmd, cwd=directory, check=True, timeout=max(seconds + 120, 300))
-        validate(json.loads((directory / "explore" / "report.json").read_text()), name, "explore")
-        return "passed"
-    (directory / "seed.bin").write_bytes(seed)
-    commands = [["check"], ["replay", "seed.bin"]]
-    if args.replay:
-        commands = [["replay", str(args.replay.resolve(strict=True))]]
-    probe_flags = ["--require-crash-probes", "--max-crash-probes=256"]
-    if args.crash_probes is not None:
-        probe_flags.append(f"--crash-probes={args.crash_probes}")
-    for command in commands:
-        mode = command[0]
-        subprocess.run([f"./{name}", f"--target={name}", *probe_flags, *command, f"--report-dir={mode}"],
-                       cwd=directory, check=True, timeout=180)
-        validate(json.loads((directory / mode / "report.json").read_text()), name, mode)
-    return "passed"
+    finally:
+        if timings is not None:
+            timings["total_s"] = time.monotonic() - total_start
 
 
 def main():
@@ -465,6 +496,8 @@ def main():
     parser.add_argument("--sizes", default=None, help="bench sizes override passed to roc-star bench")
     parser.add_argument("--output", type=Path, default=None, help="bench output root directory")
     parser.add_argument("--keep-binaries", action="store_true", help="retain compiled target binaries in report directory")
+    parser.add_argument("--deep", action="store_true", default=False,
+                        help="include *Deep stress targets when selecting targets automatically")
     parser.add_argument("--jobs", type=int, default=os.cpu_count(), help="targets to run concurrently")
     parser.add_argument("targets", nargs="*")
     args = parser.parse_args()
@@ -478,12 +511,7 @@ def main():
         parser.error("specify exactly one target for --replay")
     if args.time is not None and args.time < 0:
         parser.error("--time must be non-negative")
-    if args.targets:
-        selected = args.targets
-    elif args.bench:
-        selected = bench_targets(ROOT, targets)
-    else:
-        selected = list(targets)
+    selected = select_targets(targets, args, root=ROOT)
     if len(set(selected)) != len(selected) or set(selected) - targets.keys():
         parser.error("duplicate or unknown target")
     if args.jobs < 1:
@@ -500,8 +528,9 @@ def main():
     mode_name = "fuzz" if args.fuzz else "bench" if args.bench else "replay" if args.replay else "smoke"
     spec_text = args.specialize if args.specialize is not None else "default"
     roc_star_text = str(roc_star) if roc_star is not None else "vendored"
+    deep_text = "true" if getattr(args, "deep", False) else "false"
     (results / "build.txt").write_text(
-        f"{revision}\n{roc}\n{version}\nmode={mode_name}\n--opt={args.opt}\n--specialize={spec_text}\nroc_star={roc_star_text}\n{PACKAGES}\n"
+        f"{revision}\n{roc}\n{version}\nmode={mode_name}\n--opt={args.opt}\n--specialize={spec_text}\ndeep={deep_text}\nroc_star={roc_star_text}\n{PACKAGES}\n"
     )
     staged_root = None
     if needs_policy_staging(args.opt, args.specialize):
@@ -510,14 +539,16 @@ def main():
 
     def attempt(name):
         directory = results / name
+        timings = {}
         try:
-            status = run_target(roc, flags, name, *targets[name], directory, args, staged_root=staged_root)
-            return name, status, None
+            status = run_target(roc, flags, name, *targets[name], directory, args,
+                                staged_root=staged_root, timings=timings)
+            return name, status, None, timings
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as err:
             logs = [path.read_text(errors="replace")[-4000:]
                     for path in [directory / "build.log", *sorted(directory.glob("*/run.log"))] if path.exists()]
             repro = repro_command(roc, name, args, directory)
-            return name, "failed", "\n".join([f"{name}: {err}", *logs, repro])
+            return name, "failed", "\n".join([f"{name}: {err}", *logs, repro]), timings
         finally:
             if not args.keep_binaries:
                 (directory / name).unlink(missing_ok=True)
@@ -529,11 +560,18 @@ def main():
         f"mode: {mode_name}",
         f"opt: {args.opt}",
         f"specialize: {spec_text}",
+        f"deep: {deep_text}",
         f"selected: {len(selected)}",
         "",
     ]
+    timing_lines = ["target\tstatus\tbuild_s\tcheck_s\treplay_s\ttotal_s"]
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        for name, status, failure in pool.map(attempt, selected):
+        for name, status, failure, timings in pool.map(attempt, selected):
+            timing_lines.append(
+                f"{name}\t{status}\t{timings.get('build_s', 0.0):.3f}\t"
+                f"{timings.get('check_s', 0.0):.3f}\t{timings.get('replay_s', 0.0):.3f}\t"
+                f"{timings.get('total_s', 0.0):.3f}"
+            )
             if failure:
                 print(failure, file=sys.stderr, flush=True)
                 failed.append(name)
@@ -544,6 +582,7 @@ def main():
                 summary_lines.append(f"PASS {name} ({status})")
     summary_lines.append("")
     summary_lines.append(f"{len(selected) - len(failed)}/{len(selected)} passed")
+    (results / "timings.tsv").write_text("\n".join(timing_lines) + "\n")
     (results / "summary.txt").write_text("\n".join(summary_lines) + "\n")
     print(f"{len(selected) - len(failed)}/{len(selected)} passed")
     if failed:
