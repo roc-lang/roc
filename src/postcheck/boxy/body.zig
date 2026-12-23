@@ -592,8 +592,8 @@ const Declaration = struct {
     /// callee's captured requirements on, by parameter (`forwardedDeclaration`).
     forwards: std.ArrayListUnmanaged(Forward) = .empty,
     /// The contexts of generalized locals of the callee's body that nothing
-    /// reached from this context instantiates, by scope (`unreadScope`).
-    unread: UnreadScopes = .empty,
+    /// reached from this context instantiates, by scope (`unenteredScope`).
+    unentered: UnenteredScopes = .empty,
     /// Whose scope the dictionaries are: `worker`'s own, or the scope of
     /// the first alias of the alias chain a use enters, which reaches
     /// `worker` and has a slot for each of the alias's requirements.
@@ -674,7 +674,7 @@ const ReadingScope = struct {
 /// whose words it composes.
 const LexicalScope = union(enum) { worker: WorkerId, declaration: *Declaration };
 
-const UnreadScopes = std.AutoArrayHashMapUnmanaged(checked.DispatchScopeId, *Declaration);
+const UnenteredScopes = std.AutoArrayHashMapUnmanaged(checked.DispatchScopeId, *Declaration);
 
 /// The scope declaring a generalized local of a template's body: another
 /// generalized local of it, or the template itself.
@@ -834,8 +834,8 @@ pub const Builder = struct {
     declaration: ?*Declaration = null,
     /// The contexts of generalized locals this body is not nested in that
     /// nothing it builds instantiates, by scope, for those a worker of this
-    /// worker's chain encloses (`unreadScope`).
-    unread_scopes: UnreadScopes = .empty,
+    /// worker's chain encloses (`unenteredScope`).
+    unentered_scopes: UnenteredScopes = .empty,
     /// The emission states the immortal restores being lowered replaced,
     /// innermost last.
     type_descs: collections.DenseMapUnmanaged(TypeId, LocalId) = .empty,
@@ -1162,7 +1162,7 @@ pub const Builder = struct {
         self.recursive_slots.deinit(self.allocator);
         self.declared_captures.deinit(self.allocator);
         self.root_thunks.deinit(self.allocator);
-        self.unread_scopes.deinit(self.allocator);
+        self.unentered_scopes.deinit(self.allocator);
         self.type_descs.deinit(self.allocator);
         self.product_shapes.deinit(self.allocator);
         self.constant_slots.deinit(self.allocator);
@@ -5141,13 +5141,18 @@ pub const Builder = struct {
         }
         const aliases = self.alias_scopes.count();
         if (index.depth < aliases) return try self.frameLiteral(self.alias_scopes.inReach(index.depth), index.index);
-        const depth = index.depth - aliases;
+        return try self.workerLiteral(index.depth - aliases, index.index);
+    }
+
+    /// Literal argument `index` of the worker's own scope `depth` scopes out
+    /// from its innermost.
+    fn workerLiteral(self: *Builder, depth: usize, index: u32) Allocator.Error!Word {
         const scopes = self.currentWorker().literal_scopes;
         if (depth >= scopes.len) invariant("an edge named a literal argument outside its worker's scopes");
         var offset: usize = 0;
         for (scopes[0..depth]) |scope| offset += scope.len;
-        if (index.index >= scopes[depth].len) invariant("an edge named a literal argument its scope does not have");
-        return try self.literalInputWord(offset + index.index);
+        if (index >= scopes[depth].len) invariant("an edge named a literal argument its scope does not have");
+        return try self.literalInputWord(offset + index);
     }
 
     /// Literal argument `index` of the frame at `position` of `alias_scopes`.
@@ -6637,13 +6642,13 @@ pub const Builder = struct {
     /// enclosing functions whose variables it depends on (design.md
     /// "Body-Local Type Context"), and a value or a requirement naming the
     /// type goes wherever those are in scope. So `wanted` can be a local
-    /// that nothing found instantiates, when nothing read in it names its
-    /// variables. Each such local is entered unread (`unreadScope`) inside
-    /// the innermost scope that is found.
+    /// that nothing found instantiates, when nothing read in it names a
+    /// variable of its own. Each such local gets a context (`unenteredScope`)
+    /// inside the innermost scope that is found.
     fn lexicalScope(self: *Builder, search: ScopeSearch, wanted: EnclosingLocal) Allocator.Error!LexicalScope {
         const scopes = self.view.view.checked_procedure_templates.dispatch_scopes.items();
-        var unread: std.ArrayList(checked.DispatchScopeId) = .empty;
-        defer unread.deinit(self.allocator);
+        var unentered: std.ArrayList(checked.DispatchScopeId) = .empty;
+        defer unentered.deinit(self.allocator);
         var at = wanted;
         var scope = while (true) {
             const found = switch (search) {
@@ -6652,10 +6657,13 @@ pub const Builder = struct {
             };
             if (found) |reached| break reached;
             const scope_id = at.get() orelse invariant("a local procedure's function value is built outside its declaring body with no declaration context");
-            try unread.append(self.allocator, scope_id);
+            try unentered.append(self.allocator, scope_id);
             at = scopes[@backingInt(scope_id)].parent;
         };
-        while (unread.pop()) |scope_id| scope = .{ .declaration = try self.unreadScope(scope, scope_id) };
+        while (unentered.pop()) |scope_id| {
+            const declaration = try self.unenteredScope(scope, scope_id);
+            scope = .{ .declaration = declaration };
+        }
         return scope;
     }
 
@@ -6708,37 +6716,104 @@ pub const Builder = struct {
     }
 
     /// The scope of generalized local `scope_id`, declared in `outer`, where
-    /// nothing instantiates it: its variables are sealed, and its
-    /// dictionaries and literal arguments are ones nothing reads.
-    fn unreadScope(self: *Builder, outer: LexicalScope, scope_id: checked.DispatchScopeId) Allocator.Error!*Declaration {
+    /// nothing instantiates it. The local's scheme quantifies its own
+    /// variables, which are sealed here and whose dictionaries and literal
+    /// arguments nothing reads, and any variable of an enclosing function its
+    /// type names, which keeps the type, dictionaries and literal arguments
+    /// it has in `outer`.
+    fn unenteredScope(self: *Builder, outer: LexicalScope, scope_id: checked.DispatchScopeId) Allocator.Error!*Declaration {
         const known = switch (outer) {
-            .worker => self.unread_scopes.get(scope_id),
-            .declaration => |declaration| declaration.unread.get(scope_id),
+            .worker => self.unentered_scopes.get(scope_id),
+            .declaration => |declaration| declaration.unentered.get(scope_id),
         };
         if (known) |declaration| return declaration;
         const arena = self.program.arena.allocator();
         const saved = self.readingScope();
         defer self.setReadingScope(saved);
-        const expr = self.view.view.checked_procedure_templates.dispatch_scopes.items()[@backingInt(scope_id)].checked_expr;
+        const templates = self.view.view.checked_procedure_templates;
+        const record = &templates.dispatch_scopes.items()[@backingInt(scope_id)];
+        const expr = record.checked_expr;
         const lambda_expr = self.localProcLambda(expr);
+        const owner = (try self.localProcOwnerTemplate(lambda_expr)) orelse invariant("a generalized local is declared in no template");
+        const template = &templates.templates.items()[@backingInt(owner.template)];
         const scheme = try self.localScheme(scope_id);
         const outer_worker = lexicalWorker(outer);
         const outer_bound = try self.lexicalBound(outer);
         self.env = .{ .module = self.module, .vars = self.program.worker(outer_worker).scheme_vars, .bound = outer_bound };
         const own_types = try self.allocator.alloc(TypeId, scheme.scheme_vars.len);
         defer self.allocator.free(own_types);
-        for (own_types, scheme.scheme_vars) |*own_ty, variable| own_ty.* = try self.program.converter().sealedScheme(self.module, variable);
+        for (own_types, scheme.scheme_vars) |*own_ty, variable| {
+            own_ty.* = self.env.lookup(self.module, variable) orelse try self.program.converter().sealedScheme(self.module, variable);
+        }
         try self.resolveOwnKinds(self.bodies().exprType(lambda_expr), scheme, own_types);
         const literals = try arena.alloc(Word, scheme.literal_requirements.len);
-        for (literals) |*literal| literal.* = try self.unreadLiteralArg();
+        for (scheme.literal_requirements, literals) |*requirement, *literal| {
+            literal.* = if (templates.enclosingLiteralRequirement(template, record, requirement)) |index|
+                try self.lexicalLiteral(outer, index)
+            else
+                try self.unreadLiteralArg();
+        }
         const worker = try self.declaredLambdaWorker(outer_worker, lambda_expr, self.bodies().exprType(expr), try self.program.siteCaptures(self.module, expr));
         const declaration = try self.localDeclaration(.{ .id = scope_id, .scheme = scheme, .outer = outer }, worker, outer_bound, own_types, .{ .descs = try self.descWords(own_types), .literals = literals }, .forwarded);
-        for (declaration.dicts) |*dict| dict.* = try self.composeDictionary(try self.program.crashDictionaryWorker(self.module, .unreachable_value), &.{});
+        for (scheme.dictionaries, declaration.dicts) |param, *dict| {
+            dict.* = if (templates.enclosingEvidenceParam(template, record, &scheme.params[param])) |index|
+                try self.lexicalDictionary(outer, index)
+            else
+                try self.composeDictionary(try self.program.crashDictionaryWorker(self.module, .unreachable_value), &.{});
+        }
         switch (outer) {
-            .worker => try self.unread_scopes.put(self.allocator, scope_id, declaration),
-            .declaration => |enclosing| try enclosing.unread.put(arena, scope_id, declaration),
+            .worker => try self.unentered_scopes.put(self.allocator, scope_id, declaration),
+            .declaration => |enclosing| try enclosing.unentered.put(arena, scope_id, declaration),
         }
         return declaration;
+    }
+
+    /// The dictionary of evidence parameter `index`, whose depth counts from
+    /// `scope` outward.
+    fn lexicalDictionary(self: *Builder, scope: LexicalScope, index: static_dispatch.EvidenceChainIndex) Allocator.Error!Word {
+        var at = scope;
+        var depth = index.depth;
+        while (true) switch (at) {
+            .worker => |id| {
+                const own: static_dispatch.EvidenceChainIndex = .{ .depth = @intCast(self.currentWorker().dict_scopes.len - self.program.worker(id).dict_scopes.len + depth), .index = index.index };
+                return (try self.workerDictionaryIfAny(own)) orelse try self.sealedWorkerDictionary(own);
+            },
+            .declaration => |declaration| switch (declaration.scope) {
+                .procedure => {
+                    if (depth != 0) invariant("a requirement names a scope outside its template");
+                    const worker = self.program.worker(declaration.worker);
+                    if (std.mem.findScalar(u32, worker.dictionary_params, index.index)) |slot| return try self.declarationDictionary(declaration, slot);
+                    const param = worker.dict_scope_params[0][index.index];
+                    try self.materializeDeclarationTypes(declaration);
+                    return try self.paramDictionaryFromType(param, .{ .module = worker.module, .vars = worker.scheme_vars, .bound = declaration.bound });
+                },
+                .local => |local| {
+                    if (depth == 0) return try self.declarationDictionary(declaration, index.index);
+                    depth -= 1;
+                    at = local.outer;
+                },
+                .alias => invariant("an alias's scope declares a local procedure"),
+            },
+        };
+    }
+
+    /// The literal argument of literal requirement `index`, whose depth
+    /// counts from `scope` outward.
+    fn lexicalLiteral(self: *Builder, scope: LexicalScope, index: static_dispatch.EvidenceChainIndex) Allocator.Error!Word {
+        var at = scope;
+        var depth = index.depth;
+        while (true) switch (at) {
+            .worker => |id| return try self.workerLiteral(self.currentWorker().literal_scopes.len - self.program.worker(id).literal_scopes.len + depth, index.index),
+            .declaration => |declaration| {
+                if (depth == 0) return (try self.declarationWords(declaration)).literals[index.index];
+                depth -= 1;
+                at = switch (declaration.scope) {
+                    .procedure => invariant("a literal requirement names a scope outside its template"),
+                    .local => |local| local.outer,
+                    .alias => invariant("an alias's scope declares a local procedure"),
+                };
+            },
+        };
     }
 
     fn lexicalWorker(scope: LexicalScope) WorkerId {
@@ -6973,8 +7048,8 @@ pub const Builder = struct {
         // The instance is composed in full, whatever frame reads it.
         self.module = self.program.worker(declaration.worker).module;
         self.view = self.program.module(self.module);
-        // A local between the scheme that captured the requirement and the
-        // edge is unread: the requirement names none of its variables.
+        // The requirement names no variable of a local between the scheme that
+        // captured it and the edge.
         const holder = try self.lexicalScope(.{ .within = .{ .declaration = declaration } }, forwarded.scope);
         try self.enterLexicalScope(holder);
         const reached: ForwardingTarget = switch (forwarded.edge) {
@@ -8974,15 +9049,7 @@ pub const Builder = struct {
     /// its instantiation `context` binds its requirement at.
     fn derivedParamDictionary(self: *Builder, index: u32, context: ParamContext) Allocator.Error!Word {
         if (index >= context.params.len) invariant("a dictionary parameter names a requirement its scheme does not have");
-        const param = context.params[index];
-        const converter = self.program.converter();
-        return try self.dictionaryFromType(.{
-            .module = context.module,
-            .method = param.method,
-            .structural = param.structural.get(),
-            .dispatcher = try converter.convert(context.module, param.dispatcher_ty, context.env),
-            .callable = try converter.convert(context.module, param.callable_ty, context.env),
-        });
+        return try self.paramDictionaryFromType(context.params[index], context.env);
     }
 
     /// The dictionary of `root`, resolved from its dispatcher's type
@@ -9780,7 +9847,13 @@ pub const Builder = struct {
         if (self.foreign_scopes != null) return try self.scopeDictionary(index);
         const aliases = self.alias_scopes.count();
         if (index.depth < aliases) return try self.scopeDictionary(index);
-        const depth = index.depth - aliases;
+        return try self.workerDictionaryIfAny(.{ .depth = @intCast(index.depth - aliases), .index = index.index });
+    }
+
+    /// `scopeDictionaryIfAny` for a parameter of the worker's own scopes,
+    /// whose depth counts from its innermost.
+    fn workerDictionaryIfAny(self: *Builder, index: static_dispatch.EvidenceChainIndex) Allocator.Error!?Word {
+        const depth = index.depth;
         const scopes = self.currentWorker().dict_scopes;
         if (depth >= scopes.len) invariant("evidence named a generalized scope outside its worker's scopes");
         var offset: usize = 0;
@@ -9797,19 +9870,29 @@ pub const Builder = struct {
     fn sealedScopeDictionary(self: *Builder, index: static_dispatch.EvidenceChainIndex) Allocator.Error!Word {
         const aliases = self.alias_scopes.count();
         if (index.depth < aliases) invariant("a scheme alias scope's requirement has no dictionary");
-        const depth = index.depth - aliases;
-        const worker = self.currentWorker().*;
-        if (depth >= worker.dict_scope_params.len) invariant("evidence named a generalized scope outside its worker's scopes");
-        const params = worker.dict_scope_params[depth];
+        return try self.sealedWorkerDictionary(.{ .depth = @intCast(index.depth - aliases), .index = index.index });
+    }
+
+    /// `sealedScopeDictionary` for a parameter of the worker's own scopes,
+    /// whose depth counts from its innermost.
+    fn sealedWorkerDictionary(self: *Builder, index: static_dispatch.EvidenceChainIndex) Allocator.Error!Word {
+        const worker = self.currentWorker();
+        if (index.depth >= worker.dict_scope_params.len) invariant("evidence named a generalized scope outside its worker's scopes");
+        const params = worker.dict_scope_params[index.depth];
         if (index.index >= params.len) invariant("evidence named a parameter its scope does not have");
-        const param = params[index.index];
+        return try self.paramDictionaryFromType(params[index.index], self.env);
+    }
+
+    /// The dictionary of requirement `param`, resolved from the types `env`
+    /// binds its scheme's variables to.
+    fn paramDictionaryFromType(self: *Builder, param: static_dispatch.EvidenceParamRecord, env: types.Env) Allocator.Error!Word {
         const converter = self.program.converter();
         return try self.dictionaryFromType(.{
-            .module = self.module,
+            .module = env.module,
             .method = param.method,
             .structural = param.structural.get(),
-            .dispatcher = try converter.convert(self.module, param.dispatcher_ty, self.env),
-            .callable = try converter.convert(self.module, param.callable_ty, self.env),
+            .dispatcher = try converter.convert(env.module, param.dispatcher_ty, env),
+            .callable = try converter.convert(env.module, param.callable_ty, env),
         });
     }
 

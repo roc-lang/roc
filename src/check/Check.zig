@@ -52263,6 +52263,11 @@ fn activateSchemeDeferredCodecConstraints(
 /// variables quantified here are fresh, the enclosing scope's stay shared. A
 /// definition nothing uses has no other way to reach the enclosing scheme,
 /// whose uses validate the copy at their own types.
+///
+/// A relation that reaches only rigid variables of the enclosing scopes says
+/// nothing about them that their annotations do not: the definition's private
+/// final instance keeps them rigid (`finalCodecRelationInstance`), so it
+/// proves the relation at every type a use of those scopes can choose.
 fn copyRelationToEnclosingScope(
     self: *Self,
     requirement: SchemeDispatchRequirement,
@@ -52273,7 +52278,7 @@ fn copyRelationToEnclosingScope(
     defer self.reach_sets.release(&relation_vars);
     try self.collectReachableVars(requirement.receiver_var, &relation_vars);
     try self.collectReachableVars(requirement.constraint.fn_var, &relation_vars);
-    if (!self.refinableVarsEscapeRank(&relation_vars, rank)) return;
+    if (!self.enclosingVarsAwaitInference(&relation_vars, rank)) return;
 
     self.var_map.clearRetainingCapacity();
     var instantiator = self.baseInstantiator(@fromBackingInt(@backingInt(rank) - 1), .fresh_flex);
@@ -52453,6 +52458,20 @@ fn refinableVarsEscapeRank(self: *Self, vars: *const collections.EpochBitSet(Var
     while (iter.next()) |var_| {
         if (!self.laterUseCanRefine(var_)) continue;
         const var_rank = @backingInt(self.types.resolveVar(var_).desc.rank);
+        if (var_rank > @backingInt(Rank.outermost) and var_rank < @backingInt(rank)) return true;
+    }
+    return false;
+}
+
+/// Whether any var in `vars` belongs to a definition enclosing the boundary at
+/// `rank` and is one inference can still determine, rather than a rigid
+/// variable that definition's annotation declares.
+fn enclosingVarsAwaitInference(self: *Self, vars: *const collections.EpochBitSet(Var, .insertion), rank: Rank) bool {
+    var iter = vars.constKeyIterator();
+    while (iter.next()) |var_| {
+        const resolved = self.types.resolveVar(var_);
+        if (resolved.desc.content == .rigid or !self.laterUseCanRefine(var_)) continue;
+        const var_rank = @backingInt(resolved.desc.rank);
         if (var_rank > @backingInt(Rank.outermost) and var_rank < @backingInt(rank)) return true;
     }
     return false;

@@ -9761,11 +9761,24 @@ of `inner`, so its values can leave `inner` for the rest of `describe`, and a
 requirement naming it belongs to `describe`'s scheme rather than `inner`'s.
 Its methods are still local procedures of `inner`'s scope, and evidence
 depths in them count that scope. A body or a dictionary that reaches such a
-method with no instance of `inner` therefore enters `inner`'s scope *unread*:
-its variables take types of their own, and its evidence and literal arguments
-are ones nothing reads. That is exact rather than a guess at an instance,
-since a method that read any of them would have put `b` in the type's
-context. Boxy enters it in `lexicalScope`, and Monotype in
+method with no instance of `inner` therefore enters `inner`'s scope without
+one. `inner`'s scheme quantifies `b`, and it also quantifies any variable of
+an enclosing function that `inner`'s type names: `inner` returns the type
+that reads `a`, so its scheme lists `a` and `a`'s requirements. A local
+function of `inner` that the method calls reads those from `inner`'s scope,
+the innermost that states them. The two kinds are told apart by checked
+identity, because a variable of an enclosing function is one checked type in
+both schemes (`CheckedProcedureTemplateTable.enclosingSchemeVar`,
+`enclosingEvidenceParam`, `enclosingLiteralRequirement`):
+
+- An enclosing function's variable keeps the type, evidence and literal
+  arguments it has in the scope around `inner`.
+- A variable of `inner`'s own takes a type of its own, and evidence and
+  literal arguments nothing reads. That is exact rather than a guess at an
+  instance, since a method that read any of them would have put `b` in the
+  type's context.
+
+Boxy enters the scope in `lexicalScope`, and Monotype in
 `evidenceAtDeclaringScope`; both first look for an instance, in the chain of
 bodies being lowered and in the declaration contexts of the dictionaries
 being built. A Monotype body that uses a method outside the body declaring it
@@ -16951,6 +16964,11 @@ its own quantified variables fresh, the enclosing scope's shared. The enclosing
 scheme then validates it at each of its own uses, so a function whose dead
 local parser captures its argument is rejected at a `Str` call exactly as it
 would be if the local were called.
+The boundary makes no copy of a relation that reaches only rigid variables of
+the enclosing scopes. The definition's private instance keeps those rigid, so
+validating it proves the relation at every type the enclosing annotations let a
+use choose, and an enclosing use could answer no requirement of the copy's own
+quantified variables: only a use of the definition chooses their types.
 
 A relation whose state is known at the boundary is unaffected: it is validated
 there, before generalization, so its constraints enter the definition's type

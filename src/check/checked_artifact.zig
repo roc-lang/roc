@@ -20836,6 +20836,61 @@ pub const CheckedProcedureTemplateTable = struct {
         return self.literal_requirements_pool.items()[scope.literal_requirements.start .. scope.literal_requirements.start + scope.literal_requirements.len];
     }
 
+    /// The quantified variables of `template`'s generalized-local scope
+    /// `enclosing`, or its own for none.
+    fn enclosingSchemeVars(self: *const CheckedProcedureTemplateTable, template: *const CheckedProcedureTemplate, enclosing: collections.OptionalId(DispatchScopeId)) []const CheckedTypeId {
+        const scope_id = enclosing.get() orelse return self.templateSchemeVars(template);
+        return self.scopeSchemeVars(&self.dispatch_scopes.items()[@backingInt(scope_id)]);
+    }
+
+    /// Where a scope of `template` that encloses `scope` quantifies
+    /// `variable`, one of `scope`'s own quantified variables; null when none
+    /// does, so the variable is `scope`'s alone. A local's scheme quantifies
+    /// every variable its type names, and a variable of an enclosing
+    /// function is one variable in both schemes. Depth 0 is the innermost
+    /// enclosing scope.
+    pub fn enclosingSchemeVar(self: *const CheckedProcedureTemplateTable, template: *const CheckedProcedureTemplate, scope: *const DispatchRefScope, variable: CheckedTypeId) ?static_dispatch.EvidenceChainIndex {
+        var enclosing = scope.parent;
+        var depth: u32 = 0;
+        while (true) : (depth += 1) {
+            for (self.enclosingSchemeVars(template, enclosing), 0..) |candidate, index| {
+                if (candidate == variable) return .{ .depth = depth, .index = @intCast(index) };
+            }
+            enclosing = self.dispatch_scopes.items()[@backingInt(enclosing.get() orelse return null)].parent;
+        }
+    }
+
+    /// The evidence parameter of a scope of `template` that encloses `scope`
+    /// stating the requirement that `param`, one of `scope`'s own, states:
+    /// one method of one enclosing variable (`enclosingSchemeVar`). Null
+    /// when the requirement is `scope`'s alone.
+    pub fn enclosingEvidenceParam(self: *const CheckedProcedureTemplateTable, template: *const CheckedProcedureTemplate, scope: *const DispatchRefScope, param: *const static_dispatch.EvidenceParamRecord) ?static_dispatch.EvidenceChainIndex {
+        var enclosing = scope.parent;
+        var depth: u32 = 0;
+        while (true) : (depth += 1) {
+            const span = if (enclosing.get()) |scope_id| self.dispatch_scopes.items()[@backingInt(scope_id)].evidence_params else template.evidence_params;
+            for (self.evidence_params_pool.items()[span.start .. span.start + span.len], 0..) |*candidate, index| {
+                if (candidate.method == param.method and candidate.dispatcher_ty == param.dispatcher_ty and candidate.callable_ty == param.callable_ty) return .{ .depth = depth, .index = @intCast(index) };
+            }
+            enclosing = self.dispatch_scopes.items()[@backingInt(enclosing.get() orelse return null)].parent;
+        }
+    }
+
+    /// The literal requirement of a scope of `template` that encloses `scope`
+    /// which converts the literal `requirement`, one of `scope`'s own,
+    /// converts, at the same type.
+    pub fn enclosingLiteralRequirement(self: *const CheckedProcedureTemplateTable, template: *const CheckedProcedureTemplate, scope: *const DispatchRefScope, requirement: *const LiteralRequirement) ?static_dispatch.EvidenceChainIndex {
+        var enclosing = scope.parent;
+        var depth: u32 = 0;
+        while (true) : (depth += 1) {
+            const span = if (enclosing.get()) |scope_id| self.dispatch_scopes.items()[@backingInt(scope_id)].literal_requirements else template.literal_requirements;
+            for (self.literal_requirements_pool.items()[span.start .. span.start + span.len], 0..) |*candidate, index| {
+                if (candidate.ty == requirement.ty and candidate.site.eql(requirement.site)) return .{ .depth = depth, .index = @intCast(index) };
+            }
+            enclosing = self.dispatch_scopes.items()[@backingInt(enclosing.get() orelse return null)].parent;
+        }
+    }
+
     /// The `literal_argument` roots the template's edges read.
     pub fn templateLiteralArgumentDemand(self: *const CheckedProcedureTemplateTable, template: *const CheckedProcedureTemplate) []const ComptimeRootId {
         return self.literal_argument_demand_pool.items()[template.literal_argument_demand.start .. template.literal_argument_demand.start + template.literal_argument_demand.len];
@@ -42534,8 +42589,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0x88, 0xAC, 0xF4, 0x0B, 0x49, 0x3A, 0xDC, 0x68, 0xBC, 0x52, 0x30, 0xC5, 0xD6, 0x48, 0xE9, 0xDD,
-        0x3A, 0xC8, 0xFA, 0x17, 0xA4, 0x9B, 0xEF, 0xB9, 0xEC, 0xC7, 0x80, 0x86, 0x91, 0x05, 0x1B, 0x6D,
+        0x05, 0xF1, 0xE0, 0x72, 0xBC, 0xF2, 0x5A, 0x82, 0x32, 0x60, 0xB5, 0x64, 0xCB, 0x34, 0x80, 0x97,
+        0xDF, 0xB0, 0x62, 0xDB, 0xD8, 0xA3, 0xAF, 0xED, 0x2D, 0x58, 0x2E, 0x4B, 0x2D, 0x8F, 0xA6, 0xA2,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }

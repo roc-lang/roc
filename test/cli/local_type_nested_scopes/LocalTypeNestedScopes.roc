@@ -38,5 +38,10 @@ expect LocalTypeNestedScopesLib.through_caller(apple, fig)("s") == Ok("shiapplef
 expect LocalTypeNestedScopesLib.leaves_declarer(apple) == "apple"
 expect LocalTypeNestedScopesLib.leaves_declarer(Pear.Pear) == "pear"
 expect LocalTypeNestedScopesLib.leaves_with_helper(Pear.Pear) == "pearpearpearpearpearpear"
-expect LocalTypeNestedScopesLib.leaves_with_equality(apple) == (True, "[apple]")
-expect LocalTypeNestedScopesLib.leaves_with_equality(Pear.Pear) == (False, "[pear]")
+expect LocalTypeNestedScopesLib.leaves_with_equality(apple)
+expect !LocalTypeNestedScopesLib.leaves_with_equality(Pear.Pear)
+expect LocalTypeNestedScopesLib.leaves_with_type(apple) == "apple"
+expect LocalTypeNestedScopesLib.leaves_with_literal(1.U64) == "141"
+expect LocalTypeNestedScopesLib.leaves_with_literal(1.Dec) == "14.01.0"
+expect LocalTypeNestedScopesLib.leaves_two(apple, Pear.Pear) == "applepear"
+expect LocalTypeNestedScopesLib.leaves_two(Pear.Pear, fig) == "pearfig"

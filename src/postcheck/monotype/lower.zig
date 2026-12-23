@@ -3336,6 +3336,20 @@ const EvidenceChain = struct {
         if (ref.index >= chain.vector.len) return null;
         return chain.vector[ref.index];
     }
+
+    /// What the frame `ref` names substitutes for the quantified variable at
+    /// that index of its scheme; null for a frame that carries no
+    /// substitution, a restored compile-time function's.
+    fn slotAt(self: *const EvidenceChain, ref: static_dispatch.EvidenceChainIndex) ?SubstSlot {
+        var chain: *const EvidenceChain = self;
+        var depth = ref.depth;
+        while (depth > 0) : (depth -= 1) {
+            chain = chain.parent orelse return null;
+        }
+        if (chain.schema == null) return null;
+        if (ref.index >= chain.subst.len) Common.invariant("an enclosing scope's variable was absent from its evidence frame's substitution");
+        return chain.subst[ref.index];
+    }
 };
 
 /// A destructuring scheme alias's lookup and the use of a name it binds that
@@ -71983,9 +71997,12 @@ const BodyContext = struct {
     /// The body can be outside a generalized local that encloses the
     /// declaration: a type declared in a function body goes wherever the
     /// variables its context names are in scope (design.md "Body-Local Type
-    /// Context"). `chain` then has no frame for that local, and nothing the
-    /// procedure reads names the local's variables, so its frame here gives
-    /// them types of their own and evidence nothing reads.
+    /// Context"). `chain` then has no frame for that local. The local's
+    /// scheme quantifies its own variables, which nothing the procedure reads
+    /// names, and any variable of an enclosing function its type names, which
+    /// the procedure can read. So its frame here takes the enclosing
+    /// variables and their requirements from the frames around it, and gives
+    /// its own variables types of their own and evidence nothing reads.
     fn evidenceAtDeclaringScope(
         self: *BodyContext,
         view: ModuleView,
@@ -71994,8 +72011,8 @@ const BodyContext = struct {
         declaring: LexicalDispatchScope,
     ) Allocator.Error!EvidenceChain {
         const scopes = view.templates.dispatch_scopes.items();
-        var unread = std.ArrayList(checked.DispatchScopeId).empty;
-        defer unread.deinit(self.allocator);
+        var unentered = std.ArrayList(checked.DispatchScopeId).empty;
+        defer unentered.deinit(self.allocator);
         var wanted = declaring;
         var reached = while (true) {
             if (chain.atScope(.{ .owner = owner, .lexical = wanted })) |frame| break frame;
@@ -72003,19 +72020,31 @@ const BodyContext = struct {
                 .root => Common.invariant("local procedure use reached a body its declaring template does not enclose"),
                 .generalized => |scope_id| scope_id,
             };
-            try unread.append(self.allocator, scope_id);
+            try unentered.append(self.allocator, scope_id);
             wanted = if (scopes[@backingInt(scope_id)].parent.get()) |parent| .{ .generalized = parent } else .root;
         };
-        while (unread.pop()) |scope_id| {
+        const template = view.templates.get(owner.template);
+        const arena = self.builder.evidence_arena.allocator();
+        while (unentered.pop()) |scope_id| {
             const scope = scopes[@backingInt(scope_id)];
             var scheme_ctx = try BodyContext.init(self.allocator, self.builder, view, owner, self.graph, self.draft);
             defer scheme_ctx.deinit();
-            const vector = try self.builder.evidence_arena.allocator().alloc(SpecEvidence, scope.evidence_params.len);
-            @memset(vector, .unreachable_value);
-            reached = try enterEvidenceScope(self.builder, reached, scope_id, scope.checked_expr, .{
-                .subst = try self.substitutionFromSchemeVars(&scheme_ctx, view.templates.scopeSchemeVars(&scope)),
-                .vector = vector,
-            });
+            const scheme_vars = view.templates.scopeSchemeVars(&scope);
+            const subst = try arena.alloc(SubstSlot, scheme_vars.len);
+            for (scheme_vars, subst) |scheme_var, *slot| {
+                const enclosing = if (view.templates.enclosingSchemeVar(&template, &scope, scheme_var)) |index| reached.slotAt(index) else null;
+                slot.* = enclosing orelse .{ .node = try scheme_ctx.instNode(scheme_var) };
+            }
+            const params = view.templates.evidence_params_pool.items()[scope.evidence_params.start..][0..scope.evidence_params.len];
+            const vector = try arena.alloc(SpecEvidence, params.len);
+            for (params, vector) |*param, *entry| {
+                const enclosing = view.templates.enclosingEvidenceParam(&template, &scope, param) orelse {
+                    entry.* = .unreachable_value;
+                    continue;
+                };
+                entry.* = reached.at(enclosing) orelse Common.invariant("an enclosing scope's requirement was absent from its lexical evidence chain");
+            }
+            reached = try enterEvidenceScope(self.builder, reached, scope_id, scope.checked_expr, .{ .subst = subst, .vector = vector });
         }
         return reached;
     }

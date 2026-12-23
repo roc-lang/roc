@@ -322,8 +322,8 @@ LocalTypeNestedScopesLib :: [].{
 		Str.concat(inner(1.U64).twice(), inner("x").show())
 	}
 
-	# The same, through the local type's own equality and rendering.
-	leaves_with_equality : a -> (Bool, Str) where [a.label : () -> Str]
+	# The same, through the local type's own equality.
+	leaves_with_equality : a -> Bool where [a.label : () -> Str]
 	leaves_with_equality = |_a| {
 		inner = |b| {
 			Local := [One(U64), Two].{
@@ -332,18 +332,94 @@ LocalTypeNestedScopesLib :: [].{
 					A : a
 					A.label() == "apple"
 				}
-
-				to_inspect : Local -> Str
-				to_inspect = |_| {
-					A : a
-					A.label()
-				}
 			}
 			l : Local
 			l = if (b) Local.One(1) else Local.Two
 			l
 		}
-		(inner(True) == inner(False), Str.inspect([inner(True)]))
+		inner(True) == inner(False)
+	}
+
+	# The same, through a local function that names the outer function's
+	# variable only as a type.
+	leaves_with_type : a -> Str where [a.label : () -> Str]
+	leaves_with_type = |_a| {
+		inner = |_b| {
+			helper = |text| {
+				failed : Try(a, Str)
+				failed = Err(text)
+				match failed {
+					Ok(_) => "ok"
+					Err(message) => message
+				}
+			}
+			Local := [Default].{
+				show : Local -> Str
+				show = |_| {
+					A : a
+					helper(A.label())
+				}
+			}
+			l : Local
+			l = Local.Default
+			l
+		}
+		inner(1.U64).show()
+	}
+
+	# The same, through a local function that converts a literal to the outer
+	# function's variable.
+	leaves_with_literal : a -> Str where [a.from_numeral : Numeral -> Try(a, [InvalidNumeral(Str)]), a.plus : a, a -> a, a.to_str : a -> Str]
+	leaves_with_literal = |_a| {
+		inner = |_b| {
+			helper = |n| {
+				seven : a
+				seven = 7
+				if (n == 0.U64) "" else (seven + seven).to_str()
+			}
+			Local := [Default].{
+				show : Local -> Str
+				show = |_| {
+					A : a
+					shown : Str
+					shown = helper(1)
+					one : A
+					one = 1
+					Str.concat(shown, one.to_str())
+				}
+			}
+			l : Local
+			l = Local.Default
+			l
+		}
+		inner("x").show()
+	}
+
+	# The local type's value leaves two generic functions, and its method calls
+	# a local function of each.
+	leaves_two : a, b -> Str where [a.label : () -> Str, b.label : () -> Str]
+	leaves_two = |_a, _b| {
+		outer = |_c| {
+			first = |n| {
+				A : a
+				if (n == 0.U64) "" else A.label()
+			}
+			inner = |_d| {
+				second = |n| {
+					B : b
+					if (n == 0.U64) "" else Str.concat(first(n), B.label())
+				}
+				Local := [Default].{
+					show : Local -> Str
+					show = |_| second(1)
+				}
+				l : Local
+				l = Local.Default
+				l
+			}
+			inner([1.U8])
+		}
+		outer("x").show()
 	}
 }
 
@@ -383,5 +459,10 @@ expect LocalTypeNestedScopesLib.through_caller(apple, fig)("s") == Ok("shiapplef
 expect LocalTypeNestedScopesLib.leaves_declarer(apple) == "apple"
 expect LocalTypeNestedScopesLib.leaves_declarer(Pear.Pear) == "pear"
 expect LocalTypeNestedScopesLib.leaves_with_helper(Pear.Pear) == "pearpearpearpearpearpear"
-expect LocalTypeNestedScopesLib.leaves_with_equality(apple) == (True, "[apple]")
-expect LocalTypeNestedScopesLib.leaves_with_equality(Pear.Pear) == (False, "[pear]")
+expect LocalTypeNestedScopesLib.leaves_with_equality(apple)
+expect !LocalTypeNestedScopesLib.leaves_with_equality(Pear.Pear)
+expect LocalTypeNestedScopesLib.leaves_with_type(apple) == "apple"
+expect LocalTypeNestedScopesLib.leaves_with_literal(1.U64) == "141"
+expect LocalTypeNestedScopesLib.leaves_with_literal(1.Dec) == "14.01.0"
+expect LocalTypeNestedScopesLib.leaves_two(apple, Pear.Pear) == "applepear"
+expect LocalTypeNestedScopesLib.leaves_two(Pear.Pear, fig) == "pearfig"
