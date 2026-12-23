@@ -1310,6 +1310,7 @@ const cases = [_]Case{
 const exemptions = [_]Exemption{
     .{ .op = .box_unbox, .reason = "allocation-consuming compiled variant is pinned by focused LIR and runtime-helper tests" },
     .{ .op = .erased_capture_load, .reason = "ARC normalizes the neutral capture load into a borrowing read or an owned capture take" },
+    .{ .op = .str_from_parts_borrowed, .reason = "ARC selects it when str_from_parts would consume a value still in use; the sweep's lowering copies each operand into a binding of its own, and focused ARC and builtin tests pin it" },
     .{ .op = .list_prefetched, .reason = "no LIR producer: lowering splits List.prefetched into an alias of its list and list_prefetch" },
 };
 

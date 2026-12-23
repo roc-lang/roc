@@ -20126,6 +20126,45 @@ test "RC outcome restitution follows an exact result through a terminal join" {
     try testing.expectEqual(@as(usize, 0), f.countRc(input, .incref));
 }
 
+test "RC interpolated literal borrows a first part still in use and consumes a dying one" {
+    for ([_]bool{ false, true }) |used_after| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const first = try f.local(.str);
+        const second = try f.local(.str);
+        const joined = try f.local(.str);
+        const result = try f.local(.i64);
+        const finish = try f.assignI64(result, 1, try f.ret(result));
+        const after = try f.expectStmt(joined, if (used_after) try f.expectStmt(first, finish) else finish);
+        const join_parts = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = joined,
+            .op = .str_from_parts,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_from_parts.rcEffect()),
+            .args = try f.span(&.{ first, second }),
+            .next = after,
+        } }, .test_fixture);
+        const body = try f.assignFreshStr(first, try f.assignFreshStr(second, join_parts));
+        _ = try f.addProc(&.{}, body, .i64);
+        _ = try insert(&f.store, &f.layouts, .{});
+
+        var consuming: usize = 0;
+        var borrowing: usize = 0;
+        for (0..f.store.cfStmtCount()) |index| {
+            const stmt = f.store.getCFStmt(@fromBackingInt(@intCast(index)));
+            if (stmt != .assign_low_level) continue;
+            switch (stmt.assign_low_level.op) {
+                .str_from_parts => consuming += 1,
+                .str_from_parts_borrowed => borrowing += 1,
+                else => {},
+            }
+        }
+        try testing.expectEqual(@as(usize, if (used_after) 0 else 1), consuming);
+        try testing.expectEqual(@as(usize, if (used_after) 1 else 0), borrowing);
+        try testing.expectEqual(@as(usize, 0), f.countRc(first, .incref));
+        try testing.expectEqual(@as(usize, if (used_after) 1 else 0), f.countRc(first, .decref));
+    }
+}
+
 test "RC specialization: borrowed final argument does not clone for release-only moves" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
