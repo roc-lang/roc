@@ -48,7 +48,7 @@ annotated = |v, w| {
 
 # A bound function that calls the method bound to it
 countdown : a, U8 -> Str where [a.go : a, U8 -> Str]
-countdown = |x, n| if n == 0 "done" else "${n.to_str()} ${x.go(n - 1)}"
+countdown = |x, n| if (n == 0) "done" else "${n.to_str()} ${x.go(n - 1)}"
 
 Top := { v : U8 }.{
 	go = countdown

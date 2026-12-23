@@ -76,7 +76,9 @@ option : a -> [Some(Coded(a)), None]
 option = |a| Some(Coded.L(a))
 
 left = { x: Coded.L(1.U8), y: "s" }
+
 other = { x: Coded.L(2.U8), y: "s" }
+
 known = [left == left, left == other]
 
 line! = |label, bools| echo!("${label}: ${Str.join_with(bools.map(Str.inspect), " ")}\n")

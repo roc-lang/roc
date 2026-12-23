@@ -3,9 +3,9 @@
 # requires, which its type does not say.
 
 show = |n, v| {
-	if n == 0
+	if (n == 0)
 		Json.to_str({ v: v })
-	else if { a: Foo.L(1), b: n } == { a: Foo.L(2), b: n }
+	else if ({ a: Foo.L(1), b: n } == { a: Foo.L(2), b: n })
 		"same ${Json.to_str({ v: v })}"
 	else
 		"differs"
@@ -21,20 +21,20 @@ Never := [L(U8)].{
 	is_eq = |Never.L(_), Never.L(_)| tell(0, 7) == "{\"v\":7}"
 }
 
-tell = |n, v| if n == 0 Json.to_str({ v: v }) else if (Never.L(1), 1.U8) == (Never.L(1), 1.U8) "same" else "differs"
+tell = |n, v| if (n == 0) Json.to_str({ v: v }) else if ((Never.L(1), 1.U8) == (Never.L(1), 1.U8)) "same" else "differs"
 
 # Compared only from outside its group
 Outer := [L(U8)].{
 	is_eq = |Outer.L(_), Outer.L(_)| say(0, 7) == "{\"v\":7.0}"
 }
 
-say = |n, v| if n == 0 Json.to_str({ v: v }) else if Outer.L(1) == Outer.L(2) "same" else "differs"
+say = |n, v| if (n == 0) Json.to_str({ v: v }) else if (Outer.L(1) == Outer.L(2)) "same" else "differs"
 
 local = |n, v| {
 	Local := [L(U8)].{
 		is_eq = |Local.L(_), Local.L(_)| local(0, 7) == "{\"v\":7.0}"
 	}
-	if n == 0 Json.to_str({ v: v }) else if { a: Local.L(1), b: n } == { a: Local.L(2), b: n } "same" else "differs"
+	if (n == 0) Json.to_str({ v: v }) else if ({ a: Local.L(1), b: n } == { a: Local.L(2), b: n }) "same" else "differs"
 }
 
 main! = |_| {
