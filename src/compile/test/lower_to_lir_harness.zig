@@ -188,6 +188,7 @@ pub const LirLoweringOptions = struct {
     target_usize: base.target.TargetUsize = base.target.TargetUsize.native,
     inline_mode: lir.CheckedPipeline.InlineMode = .none,
     spec_constr_clone_inlining: lir.CheckedPipeline.SpecConstrCloneInlining = .all_calls,
+    spec_constr_call_pattern_copies: lir.CheckedPipeline.SpecConstrCallPatternCopies = .beside_original,
     consume_dead_boxes: bool = false,
     /// Restore eligible stored constants as internal readonly static values,
     /// the way a linked output does.
@@ -1276,6 +1277,7 @@ fn loweringTarget(opts: LirLoweringOptions) lir.CheckedPipeline.TargetConfig {
         .target_usize = opts.target_usize,
         .inline_mode = opts.inline_mode,
         .spec_constr_clone_inlining = opts.spec_constr_clone_inlining,
+        .spec_constr_call_pattern_copies = opts.spec_constr_call_pattern_copies,
         .prove_uniqueness = true,
         .specialize_arc_modes = opts.optimized_lir,
         .scoped_gvn = opts.optimized_lir,

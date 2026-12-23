@@ -260,6 +260,10 @@ pub const TargetConfig = struct {
     /// runs SpecConstr; `.wrappers_and_source_single_use` requires
     /// `.no_calls` (`specConstrCloneInlining`).
     spec_constr_clone_inlining: SpecConstrCloneInlining = .all_calls,
+    /// Whether a SpecConstr call-pattern worker may stay beside the function
+    /// it copies (`SpecConstrCallPatternCopies`). Consulted only when
+    /// `inline_mode` runs SpecConstr.
+    spec_constr_call_pattern_copies: SpecConstrCallPatternCopies = .beside_original,
     inline_expects: InlineExpectMode = .run,
     /// Whether ARC may consume a dead Box lender while unboxing.
     consume_dead_boxes: bool = false,
@@ -1478,6 +1482,7 @@ pub const RuntimeTagSchema = postcheck.SolvedLirLower.RuntimeTagSchema;
 pub const RuntimeTagUnionSchema = postcheck.SolvedLirLower.RuntimeTagUnionSchema;
 pub const InlineMode = postcheck.SolvedInline.Mode;
 pub const SpecConstrCloneInlining = postcheck.MonotypeLifted.SpecConstr.CloneInlining;
+pub const SpecConstrCallPatternCopies = postcheck.MonotypeLifted.SpecConstr.CallPatternCopies;
 pub const InlineExpectMode = postcheck.SolvedLirLower.InlineExpectMode;
 
 /// SpecConstr's clone-inlining scope under `target`'s inline mode, or null
@@ -1541,6 +1546,7 @@ pub const Observers = struct {
 pub const SolvedPolicy = struct {
     inline_mode: InlineMode,
     spec_constr_clone_inlining: SpecConstrCloneInlining,
+    spec_constr_call_pattern_copies: SpecConstrCallPatternCopies,
 
     pub fn fromTarget(target: TargetConfig) SolvedPolicy {
         var policy: SolvedPolicy = undefined;
@@ -2028,7 +2034,7 @@ pub fn prepareMonotypeToSolved(prepared: PreparedMonotype) Allocator.Error!Prepa
     var procedure_usage = if (specConstrCloneInlining(target)) |clone_inlining| blk: {
         var spec_constr_timing_scope = PipelineStageScope.begin(target.timing, .spec_constr);
         defer spec_constr_timing_scope.end();
-        const usage = try postcheck.MonotypeLifted.SpecConstr.runAndCollectProcedureUsageWithOptions(allocator, &lifted, clone_inlining, spec_constr_options);
+        const usage = try postcheck.MonotypeLifted.SpecConstr.runAndCollectProcedureUsageWithOptions(allocator, &lifted, clone_inlining, target.spec_constr_call_pattern_copies, spec_constr_options);
         spec_constr_timing_scope.end();
         break :blk usage;
     } else postcheck.MonotypeLifted.SpecConstr.OwnedProcedureUsage.empty(allocator);

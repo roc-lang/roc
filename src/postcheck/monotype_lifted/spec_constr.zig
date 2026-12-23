@@ -353,6 +353,31 @@ pub const CloneInlining = enum {
     }
 };
 
+/// Whether a call-pattern worker may stay in the program beside the
+/// function it copies.
+///
+/// `.beside_original` keeps every admitted worker: calls with the worker's
+/// pattern run the specialized copy, and the original stays for every other
+/// use. Speed builds select this.
+///
+/// `.replacing_original` keeps a worker only when it replaces its function:
+/// each function gets at most one worker, and once every rewrite is done, a
+/// worker whose function the program's roots still reach has each call to it
+/// turned back into a call to the function, so the program holds one copy of
+/// every body. Size builds select this.
+pub const CallPatternCopies = enum {
+    beside_original,
+    replacing_original,
+
+    /// The most call-pattern workers one source function may hold.
+    fn workerBudget(self: CallPatternCopies) usize {
+        return switch (self) {
+            .beside_original => spec_constr_specialization_count,
+            .replacing_original => 1,
+        };
+    }
+};
+
 /// Independent work separated by coordinator-owned graph mutation barriers.
 pub const Phase = enum { discovery, unused_loop_results };
 
@@ -412,16 +437,17 @@ pub fn run(allocator: Allocator, program: *Ast.Program, clone_inlining: CloneInl
 
 /// Run SpecConstr and retain the exact use inventory from its final graph.
 pub fn runAndCollectProcedureUsage(allocator: Allocator, program: *Ast.Program, clone_inlining: CloneInlining) Common.LowerError!OwnedProcedureUsage {
-    return runAndCollectProcedureUsageWithOptions(allocator, program, clone_inlining, .{});
+    return runAndCollectProcedureUsageWithOptions(allocator, program, clone_inlining, .beside_original, .{});
 }
 
 /// Run with optional independent-body scheduling and retain final graph usage.
-pub fn runAndCollectProcedureUsageWithOptions(allocator: Allocator, program: *Ast.Program, clone_inlining: CloneInlining, options: Options) Common.LowerError!OwnedProcedureUsage {
+pub fn runAndCollectProcedureUsageWithOptions(allocator: Allocator, program: *Ast.Program, clone_inlining: CloneInlining, call_pattern_copies: CallPatternCopies, options: Options) Common.LowerError!OwnedProcedureUsage {
     if (options.metrics_out) |metrics| metrics.* = .{};
     var pass = try Pass.init(allocator, program);
     defer pass.deinit();
     pass.options = options;
     pass.clone_inlining = clone_inlining;
+    pass.call_pattern_copies = call_pattern_copies;
     return try pass.run();
 }
 
@@ -1395,6 +1421,9 @@ const Pass = struct {
     /// Direct-call inlining scope for this pass's value-aware clones. See
     /// `CloneInlining`.
     clone_inlining: CloneInlining = .all_calls,
+    /// Whether a call-pattern worker may stay beside its function. See
+    /// `CallPatternCopies`.
+    call_pattern_copies: CallPatternCopies = .beside_original,
     /// Direct callers recorded per function while the first argument-use walk
     /// runs; null outside `collectArgUses`.
     arg_use_callers: ?[]std.ArrayList(Ast.FnId) = null,
@@ -1500,6 +1529,7 @@ const Pass = struct {
                 .plans = self.source.plans,
                 .symbols = self.source.symbols,
                 .clone_inlining = self.source.clone_inlining,
+                .call_pattern_copies = self.source.call_pattern_copies,
                 .whole_body_cloned = self.source.whole_body_cloned,
                 .callable_workers = std.AutoHashMap(CallableWorkerIdentity, Ast.FnId).init(scratch),
                 .callable_sources = self.source.callable_sources,
@@ -2091,7 +2121,13 @@ const Pass = struct {
         try self.createSpecializations(original_fn_count);
         try self.renormalizeSplitBodies(original_fn_count);
         try self.projectUnusedLoopResults();
-        var procedure_usage = try self.localizeSingleUseTailRecursiveWorkers(original_fn_count);
+        var program_usage = try ProgramProcedureUsage.collect(self.allocator, self.program);
+        defer program_usage.deinit();
+        switch (self.call_pattern_copies) {
+            .beside_original => {},
+            .replacing_original => try self.callOriginalsInsteadOfWorkersBeside(&program_usage),
+        }
+        var procedure_usage = try self.localizeSingleUseTailRecursiveWorkers(original_fn_count, &program_usage);
         errdefer procedure_usage.deinit();
         try Lift.recomputeCaptures(self.allocator, self.program);
         self.verifyRewrittenCaptureGain(capture_snapshot);
@@ -2117,10 +2153,8 @@ const Pass = struct {
     /// exposed the worker's constructor leaves as scalar arguments here, so
     /// moving that exact ABI into the caller preserves the specialized loop
     /// without paying an out-of-line call or duplicating any code.
-    fn localizeSingleUseTailRecursiveWorkers(self: *Pass, original_fn_count: usize) Common.LowerError!OwnedProcedureUsage {
+    fn localizeSingleUseTailRecursiveWorkers(self: *Pass, original_fn_count: usize, program_usage: *ProgramProcedureUsage) Common.LowerError!OwnedProcedureUsage {
         const fn_count = self.program.fnCount();
-        var program_usage = try ProgramProcedureUsage.collect(self.allocator, self.program);
-        defer program_usage.deinit();
 
         for (original_fn_count..fn_count) |worker_index| {
             const worker_id: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(worker_index))));
@@ -2576,7 +2610,7 @@ const Pass = struct {
         // Each worker is a copy of its source body.
         for (0..self.plans.len) |source_index| {
             const fn_id: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(source_index))));
-            for (0..self.plans[source_index].specs.items.len) |_| try self.notePrefixCopy(fn_id);
+            for (0..self.plans[source_index].specs.items.len) |_| try self.noteWorkerCopy(fn_id);
         }
     }
 
@@ -2639,6 +2673,16 @@ const Pass = struct {
     // same thing in every copy of the body, so once the body exists in two
     // copies the run moves into one prefix function that every copy calls
     // (design.md "SpecConstr And Loop Scalarization").
+
+    /// Record that a call-pattern worker copies `fn_id`'s body. A worker that
+    /// may only replace its function never runs beside the body it copies,
+    /// so there is no second copy to share runs with.
+    fn noteWorkerCopy(self: *Pass, fn_id: Ast.FnId) Common.LowerError!void {
+        switch (self.call_pattern_copies) {
+            .beside_original => try self.notePrefixCopy(fn_id),
+            .replacing_original => {},
+        }
+    }
 
     /// Record that a clone copies `fn_id`'s body: an inline admitted only
     /// because it is productive, or a call-pattern worker. A copy of a body
@@ -3269,7 +3313,7 @@ const Pass = struct {
     fn newSpecAdmission(self: *const Pass, raw: usize) SpecAdmission {
         if (self.discovery_admission) |snapshot| return snapshot[raw];
         if (!self.plans[raw].source.size.admits()) return .denied_body_size;
-        if (self.plans[raw].specs.items.len >= spec_constr_specialization_count) return .denied_spec_count;
+        if (self.plans[raw].specs.items.len >= self.call_pattern_copies.workerBudget()) return .denied_spec_count;
         return .admitted;
     }
 
@@ -3436,7 +3480,7 @@ const Pass = struct {
             .fn_id = fn_id_reserved,
         });
         try self.copyProcDebugName(source_fn.symbol, symbol);
-        try self.notePrefixCopy(fn_id);
+        try self.noteWorkerCopy(fn_id);
     }
 
     fn callPatternForValues(self: *Pass, fn_id: Ast.FnId, values: []const Value) Common.LowerError!?CallPattern {
@@ -3520,7 +3564,7 @@ const Pass = struct {
         if (self.options.metrics_out) |metrics| metrics.workers_written +|= 1;
     }
 
-    fn rewriteExistingCalls(self: *Pass) Allocator.Error!void {
+    fn rewriteExistingCalls(self: *Pass) Common.LowerError!void {
         const done = try self.allocator.alloc(bool, self.program.exprCount());
         defer self.allocator.free(done);
         @memset(done, false);
@@ -3539,7 +3583,7 @@ const Pass = struct {
             // A redirected call names the specialization it now targets, which
             // may be this very body; its shapes are recorded against this owner.
             const outer_shapes = self.program.beginFnShapes(fn_id);
-            try self.rewriteCallsInExpr(body, done);
+            try self.rewriteCallsInExpr(body, done, .{ .to_workers = {} });
             fn_.shapes = self.program.finishFnShapes(outer_shapes).merged(fn_.shapes);
             self.program.setFn(fn_id, fn_);
         }
@@ -3717,10 +3761,25 @@ const Pass = struct {
     /// specialization, children before the call that uses them. `done`
     /// marks expressions already visited, so a shared subtree is rewritten
     /// once.
-    fn rewriteCallsInExpr(self: *Pass, expr_id: Ast.ExprId, done: []bool) Allocator.Error!void {
+    /// Where `rewriteCallsInExpr` sends the direct calls it rewrites.
+    const CallRewrite = union(enum) {
+        /// A call that matches a worker's pattern calls the worker.
+        to_workers,
+        /// A call to a worker that has an entry here calls that worker's
+        /// source function. Indexed by function.
+        to_sources: []const ?WorkerSource,
+    };
+
+    const WorkerSource = struct {
+        fn_id: Ast.FnId,
+        pattern: CallPattern,
+    };
+
+    fn rewriteCallsInExpr(self: *Pass, expr_id: Ast.ExprId, done: []bool, rewrite: CallRewrite) Common.LowerError!void {
         const Visitor = struct {
             pass: *Pass,
             done: []bool,
+            rewrite: CallRewrite,
 
             pub fn enterExpr(visitor: @This(), id: Ast.ExprId) Allocator.Error!Ast.ExprWalk {
                 const index = @backingInt(id);
@@ -3740,11 +3799,105 @@ const Pass = struct {
                 };
             }
 
-            pub fn exitExpr(visitor: @This(), id: Ast.ExprId) Allocator.Error!void {
-                try visitor.pass.rewriteCallProc(id, visitor.pass.program.getExpr(id).data.call_proc);
+            pub fn exitExpr(visitor: @This(), id: Ast.ExprId) Common.LowerError!void {
+                const call = visitor.pass.program.getExpr(id).data.call_proc;
+                switch (visitor.rewrite) {
+                    .to_workers => try visitor.pass.rewriteCallProc(id, call),
+                    .to_sources => |sources| try visitor.pass.callWorkerSource(id, call, sources),
+                }
             }
         };
-        try Ast.walkExprs(self.allocator, self.program, .{ .expr = expr_id }, Visitor{ .pass = self, .done = done });
+        try Ast.walkExprs(self.allocator, self.program, .{ .expr = expr_id }, Visitor{ .pass = self, .done = done, .rewrite = rewrite });
+    }
+
+    /// Keep only the workers that replace their functions
+    /// (`CallPatternCopies.replacing_original`), keeping `usage` the use
+    /// inventory of the program as it is. A
+    /// worker whose source function the program's roots still reach would
+    /// leave two copies of the body in the program, so each call to it
+    /// becomes a call to the source function, passing the pattern's
+    /// constructors rebuilt around the worker's arguments, and the worker is
+    /// left unreached. Each redirected call targets a function the roots
+    /// already reach, so a kept worker's function stays unreached. Only
+    /// reached bodies can hold a call that lowering follows, so only they
+    /// are rewritten.
+    fn callOriginalsInsteadOfWorkersBeside(self: *Pass, usage: *ProgramProcedureUsage) Common.LowerError!void {
+        const fn_count = self.program.fnCount();
+        const sources = try self.allocator.alloc(?WorkerSource, fn_count);
+        defer self.allocator.free(sources);
+        @memset(sources, null);
+        var redirects = false;
+        for (self.plans, 0..) |plan, source_index| {
+            if (!usage.reached.isSet(source_index)) continue;
+            for (plan.specs.items) |spec| {
+                const worker = spec.fn_id orelse Common.invariant("call-pattern worker id was not assigned before its calls were redirected");
+                if (!usage.reached.isSet(@backingInt(worker))) continue;
+                sources[@backingInt(worker)] = .{ .fn_id = @fromBackingInt(@intCast(source_index)), .pattern = spec.pattern };
+                redirects = true;
+            }
+        }
+        if (!redirects) return;
+
+        const done = try self.allocator.alloc(bool, self.program.exprCount());
+        defer self.allocator.free(done);
+        @memset(done, false);
+        var reached = usage.reached.iterator(.{});
+        while (reached.next()) |index| {
+            if (sources[index] != null) continue;
+            const fn_id: Ast.FnId = @fromBackingInt(@as(u32, @intCast(index)));
+            var fn_ = self.program.getFn(fn_id);
+            const body = switch (fn_.body) {
+                .roc => |body| body,
+                .hosted => continue,
+            };
+            // A redirected call may make a worker's source function call
+            // itself; its shapes are recorded against this owner.
+            const outer_shapes = self.program.beginFnShapes(fn_id);
+            try self.rewriteCallsInExpr(body, done, .{ .to_sources = sources });
+            fn_.shapes = self.program.finishFnShapes(outer_shapes).merged(fn_.shapes);
+            self.program.setFn(fn_id, fn_);
+        }
+
+        const fresh = try ProgramProcedureUsage.collect(self.allocator, self.program);
+        usage.deinit();
+        usage.* = fresh;
+        if (builtin.mode == .debug) {
+            for (sources, 0..) |source, index| {
+                if (source != null and usage.reached.isSet(index)) {
+                    invariant("call-pattern worker {d} stayed reached after its calls were redirected to its source function", .{index});
+                }
+            }
+        }
+    }
+
+    /// Turn a call to a worker listed in `sources` into a call to the
+    /// worker's source function with the arguments the worker's pattern
+    /// describes. The pattern's leaves are the worker's arguments, in order.
+    fn callWorkerSource(self: *Pass, expr_id: Ast.ExprId, call: @import("../monotype/ast.zig").CallProc, sources: []const ?WorkerSource) Common.LowerError!void {
+        const callee = Ast.localDirectCallee(call) orelse return;
+        const source = sources[@backingInt(callee)] orelse return;
+
+        const leaves_rows = try ownedWalkRows(self.program, self.allocator, Ast.ExprId, call.args);
+        defer leaves_rows.deinit(self.allocator);
+        var cloner = Cloner.initForRewrite(self);
+        defer cloner.deinit();
+        cloner.inline_calls = .none;
+        cloner.rewrite_call_patterns = false;
+        cloner.emit_callable_workers = false;
+        const args = try self.allocator.alloc(Ast.ExprId, source.pattern.args.len);
+        defer self.allocator.free(args);
+        var next_leaf: usize = 0;
+        for (source.pattern.args, args) |shape, *arg| {
+            const value = try cloner.valueFromShape(shape, .{ .exprs = .{ .items = leaves_rows.items, .next = &next_leaf } });
+            arg.* = try cloner.materialize(value);
+        }
+        if (next_leaf != leaves_rows.items.len) Common.invariant("worker call passed more arguments than its pattern's leaves");
+        try self.program.setExprData(expr_id, .{ .call_proc = .{
+            .callee = .{ .lifted = source.fn_id },
+            .args = try self.program.addExprSpan(args),
+            .captures = call.captures,
+            .is_cold = call.is_cold,
+        } });
     }
 
     fn rewriteCallProc(self: *Pass, expr_id: Ast.ExprId, call: @import("../monotype/ast.zig").CallProc) Allocator.Error!void {
@@ -8314,7 +8467,7 @@ const Cloner = struct {
         const param = task.params[index];
         const shape = task.shapes[index];
         const leaf_start = task.new_params.items.len;
-        const param_value = try self.valueFromShapeArgs(shape, task.new_params);
+        const param_value = try self.valueFromShape(shape, .{ .fresh_args = task.new_params });
         try self.subst.put(self.pass.program, param.local, param_value);
         if (task.carried_identities[index]) |identity| try self.subst.putLoopCarried(identity, param_value);
         // An `.any` slot keeps its whole value in one param, so a
@@ -9064,7 +9217,7 @@ const Cloner = struct {
     }
 
     /// Supply a loop slot's entry-shape leaves from a back edge's value,
-    /// appending one expr per leaf to `out` in the order `valueFromShapeArgs`
+    /// appending one expr per leaf to `out` in the order `valueFromShape`
     /// created the leaf params. Where the value structurally matches the shape,
     /// the split leaves are emitted directly (or read from an opaque expr via
     /// field access). Where a sub-path of the value cannot supply the shape's
@@ -11718,21 +11871,30 @@ const Cloner = struct {
         defer args.deinit(self.pass.allocator);
 
         for (source_args, self.pattern.args) |source_arg, shape| {
-            const value = try self.valueFromShapeArgs(shape, &args);
+            const value = try self.valueFromShape(shape, .{ .fresh_args = &args });
             try self.subst.put(self.pass.program, source_arg.local, value);
         }
 
         return try self.pass.program.addTypedLocalSpan(args.items);
     }
 
-    /// The value a shape describes, with a fresh argument local for each
-    /// `.any` position, appended to `args` in shape order. Shapes nest as
+    /// Where `valueFromShape` gets the value of each `.any` position.
+    const ShapeLeaves = union(enum) {
+        /// A fresh argument local for each position, appended in shape order.
+        fresh_args: *std.ArrayList(Ast.TypedLocal),
+        /// The expressions a call passes a worker for those positions, in
+        /// shape order, read from `next` on.
+        exprs: struct { items: []const Ast.ExprId, next: *usize },
+    };
+
+    /// The value a shape describes, with each `.any` position's value taken
+    /// from `leaves` in shape order. Shapes nest as
     /// deeply as their constructors, so positions are filled from a
     /// worklist, last-first so the first is filled next. Every leaf is one of
     /// those locals, so every node is substitutable. A node is filled before
     /// its children, so expanded sizes are recorded afterwards, in reverse
     /// fill order, once each node's children are final.
-    fn valueFromShapeArgs(self: *Cloner, root_shape: Shape, args: *std.ArrayList(Ast.TypedLocal)) Allocator.Error!Value {
+    fn valueFromShape(self: *Cloner, root_shape: Shape, leaves: ShapeLeaves) Allocator.Error!Value {
         const Pending = struct { shape: Shape, target: *Value };
         var result: Value = undefined;
         var pending = std.ArrayList(Pending).empty;
@@ -11745,13 +11907,22 @@ const Cloner = struct {
             const mark = pending.items.len;
             try filled.append(self.pass.allocator, item.target);
             item.target.* = switch (item.shape) {
-                .any => |ty| blk: {
-                    const local = try self.pass.program.addLocal(self.pass.symbols.fresh(), ty);
-                    try args.append(self.pass.allocator, .{ .local = local, .ty = ty });
-                    break :blk .{ .expr = try self.addExpr(.{
-                        .ty = ty,
-                        .data = .{ .local = local },
-                    }) };
+                .any => |ty| switch (leaves) {
+                    .fresh_args => |args| blk: {
+                        const local = try self.pass.program.addLocal(self.pass.symbols.fresh(), ty);
+                        try args.append(self.pass.allocator, .{ .local = local, .ty = ty });
+                        break :blk .{ .expr = try self.addExpr(.{
+                            .ty = ty,
+                            .data = .{ .local = local },
+                        }) };
+                    },
+                    .exprs => |exprs| blk: {
+                        if (exprs.next.* >= exprs.items.len) Common.invariant("worker call passed fewer arguments than its pattern's leaves");
+                        const expr = exprs.items[exprs.next.*];
+                        exprs.next.* += 1;
+                        if (!sameType(self.pass.program, self.pass.program.getExpr(expr).ty, ty)) Common.invariant("worker call argument type differed from its pattern leaf");
+                        break :blk .{ .expr = expr };
+                    },
                 },
                 .tag => |tag| blk: {
                     const payloads = try arena.alloc(Value, tag.payloads.len);
