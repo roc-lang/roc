@@ -8,6 +8,7 @@
 //!   zig build run-test-ground-sharing-differential
 //!   zig build run-test-ground-sharing-differential -- --filter record
 //!   zig build run-test-ground-sharing-differential -- path/to/app.roc
+//!   zig build run-test-ground-sharing-differential -- --filter "well-typed program 7" --show
 //!
 //! `types.ground_sharing` says what "off" means.
 
@@ -80,6 +81,8 @@ const Shared = struct {
     scratch_dir: []const u8,
     builtin_modules: *const eval.BuiltinModules,
     programs: []const Program,
+    /// Print every program's sources and reports, not only a differing one's.
+    show: bool,
     next: std.atomic.Value(usize) = .init(0),
     modules_compared: std.atomic.Value(usize) = .init(0),
     failures: std.atomic.Value(usize) = .init(0),
@@ -104,6 +107,7 @@ pub fn main(init: std.process.Init) anyerror!void {
 
     var filter: ?[]const u8 = null;
     var scratch_dir: ?[]const u8 = null;
+    var show = false;
     var thread_count: usize = @min(std.Thread.getCpuCount() catch 1, 8);
     var programs: std.ArrayList(Program) = .empty;
 
@@ -117,6 +121,8 @@ pub fn main(init: std.process.Init) anyerror!void {
         } else if (std.mem.eql(u8, arg, "--threads")) {
             index += 1;
             thread_count = try std.fmt.parseInt(usize, args[index], 10);
+        } else if (std.mem.eql(u8, arg, "--show")) {
+            show = true;
         } else if (std.mem.eql(u8, arg, "--scratch-dir")) {
             index += 1;
             scratch_dir = args[index];
@@ -158,6 +164,7 @@ pub fn main(init: std.process.Init) anyerror!void {
         .cwd = cwd,
         .scratch_dir = try std.Io.Dir.cwd().realPathFileAlloc(io, scratch, arena),
         .builtin_modules = &builtin_modules,
+        .show = show,
         .programs = programs.items,
     };
 
@@ -213,15 +220,17 @@ fn compareProgram(shared: *Shared, worker: usize, program: Program) anyerror!voi
 
     var differences: std.Io.Writer.Allocating = .init(arena);
     try compareOutcomes(shared, &differences.writer, with_sharing, without_sharing);
-    if (differences.written().len == 0) return;
+    const differs = differences.written().len != 0;
+    if (!differs and !shared.show) return;
 
-    _ = shared.failures.fetchAdd(1, .monotonic);
+    if (differs) _ = shared.failures.fetchAdd(1, .monotonic);
     shared.output.lockUncancelable(shared.io);
     defer shared.output.unlock(shared.io);
     std.debug.print("\n=== {s} ===\n{s}", .{ program.name, differences.written() });
-    if (staged) |files| if (program.work == .generated) {
+    if (staged) |files| if (shared.show or program.work == .generated) {
         for (files.files) |file| std.debug.print("\n--- {s}\n{s}\n", .{ file.name, file.source });
     };
+    if (shared.show) std.debug.print("\n--- reports\n{s}\n", .{with_sharing.reports});
 }
 
 /// A program's files, written out where both checks read them.
