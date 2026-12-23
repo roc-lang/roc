@@ -101,8 +101,6 @@ fn checkHostErrorDiagnostic(wrapper: []const u8, expected: Expected) DiagnosticT
     try checkHostErrorDiagnosticAgainst(wrapper, "[Exit(I32), StdoutErr(Str)]", expected);
 }
 
-/// The hosted `Host.stdout_line! : Str => Try({}, [StdoutErr(Str)])`, with its
-/// error row written inline and named through an alias.
 test "an ordinary value whose type names a hosted function's error alias is widened" {
     try checkHostErrorDiagnosticWithHost(
         \\Host := [].{
@@ -123,6 +121,8 @@ test "an ordinary value whose type names a hosted function's error alias is wide
     , "[Exit(I32), StdoutErr(Str)]", .accepted);
 }
 
+/// The hosted `Host.stdout_line! : Str => Try({}, [StdoutErr(Str)])`, with its
+/// error row written inline and named through an alias.
 const host_sources = [_][]const u8{
     \\Host := [].{
     \\    stdout_line! : Str => Try({}, [StdoutErr(Str)])
