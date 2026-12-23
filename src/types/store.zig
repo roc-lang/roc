@@ -157,13 +157,21 @@ fn openUncommittedTail(word: Desc.Word) bool {
     return (flags.uncommitted_record_tail or flags.uncommitted_tag_tail) and word.rank != .generalized;
 }
 
+/// Whether writing `new` over `old`, a word of the same kind, changes
+/// `openUncommittedTail`. Most writes only move a rank between scopes, which
+/// the first test answers without reading the flags.
+inline fn changesOpenUncommittedTail(old: Desc.Word, new: Desc.Word) bool {
+    if (std.meta.eql(old.bits, new.bits) and (old.rank == .generalized) == (new.rank == .generalized)) return false;
+    return openUncommittedTail(old) != openUncommittedTail(new);
+}
+
 /// Watched classes. Changing one's kind, relinking one of its slots, or
 /// deciding or quantifying one that is an uncommitted tail advances the
 /// generation for every consumer. No other rank or flag write does.
 const ClassWatch = struct {
     watched: std.DynamicBitSetUnmanaged = .{},
     watched_list: std.ArrayListUnmanaged(u32) = .empty,
-    generation: u64 = 0,
+    generation: u64 = 1,
     /// Whether the watches belong to an earlier generation.
     stale: bool = false,
 
@@ -2043,7 +2051,7 @@ pub const Store = struct {
         std.debug.assert(!self.descs.getWord(idx).unlistedTagsTail() or row.word.kind != .empty_tag_union or row.word.unlistedTagsTail());
         try self.journalDescWrite(family, idx);
         const old_word = self.descs.getWord(idx);
-        if (old_word.kind != row.word.kind or openUncommittedTail(old_word) != openUncommittedTail(row.word)) self.class_watch.noteWrite(idx);
+        if (old_word.kind != row.word.kind or changesOpenUncommittedTail(old_word, row.word)) self.class_watch.noteWrite(idx);
         if ((self.settled_descs.contains(idx) or self.function_free_descs.contains(idx)) and
             !DescStore.sameContent(self.descs.getRow(idx), row))
         {
@@ -2065,7 +2073,7 @@ pub const Store = struct {
     inline fn setDescWordUnguarded(self: *Self, comptime family: WriteFamily, idx: DescStore.Idx, word: Desc.Word) Allocator.Error!void {
         const old_word = self.descs.getWord(idx);
         std.debug.assert(word.kind == old_word.kind and word.literal() == old_word.literal());
-        if (openUncommittedTail(old_word) != openUncommittedTail(word)) self.class_watch.noteWrite(idx);
+        if (changesOpenUncommittedTail(old_word, word)) self.class_watch.noteWrite(idx);
         try self.journalDescWrite(family, idx);
         self.descs.setWord(idx, word);
     }

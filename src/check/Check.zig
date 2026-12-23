@@ -53256,6 +53256,7 @@ fn anyDeferredDispatchReceiverResolved(self: *Self, env: *Env) Allocator.Error!b
     for (env.deferred_static_dispatch_constraints.items()[self.parkedPrefix(env)..]) |deferred| {
         if (self.types.resolveVar(deferred.var_).desc.content == .flex) continue;
         if (deferred.waiting_on_target_def or deferred.waiting_on_repeated_state) continue;
+        if (try self.plainWaitUnchanged(deferred)) continue;
         if (deferred.waiting_on_plain_decision and try self.waitsForPlainDecision(deferred.constraints, deferred.var_)) continue;
         if (try self.deferredConstraintWaitsOnDerivedCodec(.parse, deferred)) continue;
         if (try self.deferredConstraintWaitsOnDerivedCodec(.encode, deferred)) continue;
@@ -60867,8 +60868,7 @@ fn extendParkedPrefix(self: *Self, env: *Env) Allocator.Error!void {
             if (receiver.word.kind != .flex) return;
             try self.types.watchClass(receiver.desc_idx);
         } else {
-            if (!entry.waiting_on_plain_decision or self.deciding_plain_rank != null) return;
-            if (!try self.watchPlainDecision(entry)) return;
+            if (!try self.plainWaitUnchanged(entry)) return;
             env.parked_plain_start = @min(env.parked_plain_start, env.parked_len);
             env.parked_plain_end = env.parked_len + 1;
         }
@@ -60882,34 +60882,43 @@ fn extendParkedPrefix(self: *Self, env: *Env) Allocator.Error!void {
 fn debugAssertStillParked(self: *Self, env: *const Env, start: usize, end: usize) Allocator.Error!void {
     if (start >= end) return;
     for (env.deferred_static_dispatch_constraints.items()[start..end]) |entry| {
-        const receiver = self.types.resolveThroughAliases(entry.var_);
         const waits = if (entry.waiting_on_plain_decision)
-            self.annotatedOpenRowOf(entry.var_) == null and try self.waitsForPlainDecision(entry.constraints, receiver.var_)
+            try self.plainWaitUnchanged(entry)
         else
-            receiver.desc.content == .flex;
+            self.types.resolveVar(entry.var_).desc.content == .flex;
         if (!waits) base.invariant("a parked method call no longer waits", .{});
     }
 }
 
-/// Watch every class that `entry`'s wait for a plain decision depends on,
-/// and return whether it waits for one: its receiver, the end of the
-/// receiver's row, and the classes that lead from the receiver to the
-/// undecided tail.
-fn watchPlainDecision(self: *Self, entry: DeferredConstraintCheck) Allocator.Error!bool {
-    // Whether a row an annotation names answers the entry depends on its
-    // callables too, which are not watched.
-    if (self.annotatedOpenRowOf(entry.var_) != null) return false;
-    const receiver = self.types.resolveThroughAliases(entry.var_);
-    if (!try self.waitsForPlainDecision(entry.constraints, receiver.var_)) return false;
-    try self.types.watchClass(self.types.resolveVar(entry.var_).desc_idx);
-    if (self.rowFinalExt(receiver.var_)) |ext| try self.types.watchClass(self.types.resolveVar(ext).desc_idx);
+/// Whether `entry` waits for a plain decision and every class that says so
+/// is as it was when the entry was last found waiting.
+fn plainWaitUnchanged(self: *Self, entry: DeferredConstraintCheck) Allocator.Error!bool {
+    // While a boundary decides plain methods, whether an entry waits depends
+    // on that boundary's rank.
+    if (!entry.waiting_on_plain_decision or self.deciding_plain_rank != null) return false;
+    if (entry.plain_wait_generation == 0 or entry.plain_wait_generation != self.types.watchedClassGeneration()) return false;
+    if (std.debug.runtime_safety) {
+        const receiver = self.types.resolveThroughAliases(entry.var_).var_;
+        if (self.annotatedOpenRowOf(entry.var_) != null or !try self.waitsForPlainDecision(entry.constraints, receiver))
+            base.invariant("a method call's wait for a plain decision ended unwatched", .{});
+    }
+    return true;
+}
+
+/// Watch every class that `entry`'s wait for a plain decision depends on:
+/// its receiver, the end of the receiver's row, and the classes that lead
+/// from the receiver to the undecided tail. `waitsForPlainDecision` just
+/// found that tail. Returns the generation the watches belong to.
+fn watchPlainWait(self: *Self, entry: DeferredConstraintCheck) Allocator.Error!u64 {
     const visited = self.plain_wait_visited.items;
+    try self.types.watchClass(self.types.resolveVar(entry.var_).desc_idx);
+    if (self.rowFinalExt(visited[0].var_)) |ext| try self.types.watchClass(self.types.resolveVar(ext).desc_idx);
     var step: collections.OptionalU32 = .some(@intCast(visited.len - 1));
     while (step.get()) |index| {
         try self.types.watchClass(self.types.resolveVar(visited[index].var_).desc_idx);
         step = visited[index].from;
     }
-    return true;
+    return self.types.watchedClassGeneration();
 }
 
 fn beginStaticDispatchDrain(self: *Self, is_numeric_default_pass: bool, start: usize) StaticDispatchDrain {
@@ -61211,6 +61220,11 @@ inline fn processDeferredDispatchEntryRelations(
         try self.scratch_deferred_static_dispatch_constraints.append(retained);
         return .next;
     }
+    if (!self.commit_probe_active and try self.plainWaitUnchanged(queued_entry)) {
+        self.plain_decisions_waiting = true;
+        try self.scratch_deferred_static_dispatch_constraints.append(queued_entry);
+        return .next;
+    }
     try self.claimRecordedProblems();
     self.relation_owner = deferred_constraint.relation_owner;
     // Each relation resolves under the scheme that created it, never under
@@ -61257,7 +61271,8 @@ inline fn processDeferredDispatchEntryRelations(
     // states, so the relation is checked against them as for any annotated
     // type variable.
     var annotated_row_value: ?Var = null;
-    if (self.annotatedOpenRowOf(deferred_constraint.var_)) |rigid_row| {
+    const annotated_row = self.annotatedOpenRowOf(deferred_constraint.var_);
+    if (annotated_row) |rigid_row| {
         if (self.relationsCallMethodsOn(deferred_constraint.constraints, deferred_constraint.var_) or
             self.annotatedRowStatesRelations(rigid_row, deferred_constraint.constraints, deferred_constraint.var_))
         {
@@ -61274,6 +61289,9 @@ inline fn processDeferredDispatchEntryRelations(
         self.plain_decisions_waiting = true;
         var waiting = deferred_constraint;
         waiting.waiting_on_plain_decision = true;
+        // Whether a row an annotation names answers the entry depends on its
+        // callables too, which are not watched.
+        waiting.plain_wait_generation = if (annotated_row == null) try self.watchPlainWait(waiting) else 0;
         try self.scratch_deferred_static_dispatch_constraints.append(waiting);
         return .next;
     }

@@ -5842,6 +5842,11 @@ pub const DeferredConstraintCheck = struct {
     /// Set on an obligation waiting for the boundary of the definition that
     /// built the plain record or tag union it calls a method on.
     waiting_on_plain_decision: bool = false,
+    /// For an obligation waiting on a plain decision, the generation of the
+    /// type store's watched classes (`Store.watchedClassGeneration`) under
+    /// which every class its wait depends on is watched, or zero when they
+    /// are not. While the generation is unchanged it would wait again.
+    plain_wait_generation: u64 = 0,
     /// The checker relation that queued this obligation; the problems its
     /// resolution records belong to that relation (`problem.RelationOwner`).
     relation_owner: problem_mod.RelationOwner = .none,
