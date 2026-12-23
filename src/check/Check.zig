@@ -13550,13 +13550,39 @@ fn computeGroundMarksKnowing(
     return marks;
 }
 
-/// Whether a row that ends in the empty row `end` may still lift into a
-/// nominal type (`unify.tagRowLiftable`, `unify.recordRowLiftable`). Each use
-/// decides that for itself, so a type holding such a row is not ground.
-fn emptyRowMayLift(self: *const Self, end: types_mod.ResolvedVarDesc) bool {
-    return end.desc.flags.uncommitted_tag_tail or
-        end.desc.flags.nominal_backing_structure or
-        self.types.isUnlistedTagsTail(end.var_);
+/// Whether `class`, a class that is no variable, may still lift into a
+/// nominal type, or ends a row that may (`unify.tagRowLiftable`,
+/// `unify.recordRowLiftable`). Each use decides that for itself, so a type
+/// holding such a class is not ground.
+fn mayStillLift(self: *const Self, class: types_mod.ResolvedVarDesc) bool {
+    var row = class;
+    var remaining = self.types.len();
+    while (remaining > 0) : (remaining -= 1) {
+        const flat = switch (row.desc.content) {
+            .structure => |flat| flat,
+            .alias => |alias| {
+                if (row.var_ == class.var_) return false;
+                row = self.types.resolveVar(self.types.getAliasBackingVar(alias));
+                continue;
+            },
+            .flex, .rigid, .field_presence, .err => return false,
+        };
+        switch (flat) {
+            .empty_record, .empty_tag_union => {
+                if (row.desc.flags.uncommitted_tag_tail or self.types.isUnlistedTagsTail(row.var_)) return true;
+                return row.var_ != class.var_ and row.desc.flags.nominal_backing_structure;
+            },
+            .record, .tag_union => {
+                // Structure a declaration's backing wrote never lifts, nor
+                // does a tag union an annotation wrote any part of.
+                if (row.var_ == class.var_ and row.desc.flags.nominal_backing_structure) return false;
+                if (row.desc.flags.annotation_tag_union) return false;
+                row = self.types.resolveVar(if (flat == .record) flat.record.ext else flat.tag_union.ext);
+            },
+            .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => return false,
+        }
+    }
+    base.invariant("checker invariant violated: a row's extension chain is cyclic", .{});
 }
 
 /// Mark every var reachable from the walk's pending roots.
@@ -13584,6 +13610,7 @@ fn walkGroundMarks(
             .any => continue,
             .copied => if (copy != .none) continue,
         };
+        if (self.mayStillLift(resolved)) marks.ground.items[index] = false;
         switch (resolved.desc.content) {
             .flex, .rigid, .field_presence, .err => marks.ground.items[index] = false,
             .alias => |alias| {
@@ -13618,9 +13645,7 @@ fn walkGroundMarks(
                     }
                     try pending.append(self.gpa, .{ .var_ = tag_union.ext, .parent = index });
                 },
-                .empty_record, .empty_tag_union => if (self.emptyRowMayLift(resolved)) {
-                    marks.ground.items[index] = false;
-                },
+                .empty_record, .empty_tag_union => {},
             },
         }
     }
@@ -13911,9 +13936,8 @@ fn retainedAnnotationBackup(self: *Self, annotation_idx: CIR.Annotation.Idx) ?Ex
 }
 
 /// A structural hash of a ground type, or null when any variable leaf or a
-/// row that may still lift (`emptyRowMayLift`) is reachable. Equal ground
-/// types hash equally; `groundTypesIdentical`
-/// decides equality.
+/// row that may still lift (`mayStillLift`) is reachable. Equal ground
+/// types hash equally; `groundTypesIdentical` decides equality.
 fn groundTypeHash(self: *Self, var_: Var) std.mem.Allocator.Error!?u64 {
     var hasher = std.hash.Wyhash.init(0);
     const pending = &self.ground_hash_pending;
@@ -13930,6 +13954,7 @@ fn groundTypeHash(self: *Self, var_: Var) std.mem.Allocator.Error!?u64 {
             continue;
         }
         visit.value_ptr.* = @intCast(seen.count() - 1);
+        if (self.mayStillLift(resolved)) return null;
         std.hash.autoHash(&hasher, @as(u16, @bitCast(resolved.desc.flags.copied())));
         std.hash.autoHash(&hasher, self.types.isUnlistedTagsTail(resolved.var_));
         std.hash.autoHash(&hasher, std.meta.activeTag(resolved.desc.content));
@@ -13945,7 +13970,7 @@ fn groundTypeHash(self: *Self, var_: Var) std.mem.Allocator.Error!?u64 {
             .structure => |flat| {
                 std.hash.autoHash(&hasher, std.meta.activeTag(flat));
                 switch (flat) {
-                    .empty_record, .empty_tag_union => if (self.emptyRowMayLift(resolved)) return null,
+                    .empty_record, .empty_tag_union => {},
                     .tuple => |tuple| {
                         const elems = self.types.sliceVars(tuple.elems);
                         std.hash.autoHash(&hasher, elems.len);
@@ -57329,7 +57354,7 @@ fn findDispatchReplaySource(self: *const Self, hash: u64, shape: []const u8) ?u3
 /// Whether `var_`'s type contains no variable of any kind, so no later
 /// relation can refine it: no flex or rigid, no unbound effect (a later
 /// relation can still fix it), no row that may still lift
-/// (`emptyRowMayLift`), no error, and no invalid declaration. The roots it
+/// (`mayStillLift`), no error, and no invalid declaration. The roots it
 /// visits stay in `closed_walk_seen` until the next walk.
 fn varIsReplayGround(self: *Self, var_: Var) Allocator.Error!bool {
     return self.varIsGroundWith(var_, .ground);
@@ -57367,6 +57392,7 @@ fn varIsGroundWith(self: *Self, var_: Var, functions: FreezeFunctions) Allocator
     while (self.scratch_ground_vars.pop()) |next| {
         const resolved = self.types.resolveVar(next);
         if (try self.closed_walk_seen.testAndInsert(resolved.var_)) continue;
+        if (self.mayStillLift(resolved)) return false;
         switch (resolved.desc.content) {
             .flex, .rigid, .err => return false,
             .field_presence => {},
@@ -57375,7 +57401,7 @@ fn varIsGroundWith(self: *Self, var_: Var, functions: FreezeFunctions) Allocator
                 try self.scratch_ground_vars.append(self.gpa, self.types.getAliasBackingVar(alias));
             },
             .structure => |flat| switch (flat) {
-                .empty_record, .empty_tag_union => if (self.emptyRowMayLift(resolved)) return false,
+                .empty_record, .empty_tag_union => {},
                 .fn_unbound => |func| {
                     switch (functions) {
                         .ground => return false,
