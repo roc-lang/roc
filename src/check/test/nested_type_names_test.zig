@@ -410,3 +410,25 @@ test "a recursive type can name itself by its qualified name" {
         \\l = B.L.Cons(B.L.Nil)
     );
 }
+
+test "a type's definition can name its own nested type by its qualified name" {
+    try expectNoErrors(
+        \\Test := [A]
+        \\
+        \\T := [W(T.I)].{
+        \\    I := [Foo]
+        \\}
+        \\
+        \\B := [].{
+        \\    U := [W(U.I)].{
+        \\        I := [Foo]
+        \\    }
+        \\
+        \\    u : U
+        \\    u = U.W(U.I.Foo)
+        \\}
+        \\
+        \\t : T
+        \\t = T.W(T.I.Foo)
+    );
+}

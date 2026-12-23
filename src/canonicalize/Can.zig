@@ -2228,10 +2228,8 @@ fn visibleParserTypePathForSegments(
         null;
     if (visible_root) |root_path| return self.parserTypePathFromRoot(root_path, segments[1..]);
 
-    if (self.currentTypeAnnoOwnerPath()) |owner_path| {
-        if (self.parse_ir.decl_index.findTypePathRelative(owner_path, segments)) |path| {
-            return path;
-        }
+    if (self.nestedTypePathOfDefinition(root_ident)) |root_path| {
+        if (self.parserTypePathFromRoot(root_path, segments[1..])) |path| return path;
     }
 
     return self.moduleParserTypePathForSegments(segments);
@@ -2785,6 +2783,7 @@ fn registerTypeDecl(
         prepared_stmt_idx
     else blk: {
         const stmt_idx = try self.env.addStatement(placeholderTypeDeclStatement(type_decl, final_header_idx), region);
+        if (ast_stmt_idx) |idx| try self.recordTypeDeclPath(stmt_idx, self.parserTypePathForAstStatement(idx));
         if (self.priorParserTypeDeclStatementForPath(ast_stmt_idx)) |existing_stmt_idx| {
             is_redeclaration = true;
             try self.pushTypeRedeclaredDiagnostic(existing_stmt_idx, region, qualified_name_idx);
@@ -2940,7 +2939,6 @@ fn registerTypeDecl(
             else
                 ParserTypeDeclState{ .registered = type_decl_stmt_idx },
         );
-        try self.recordTypeDeclPath(type_decl_stmt_idx, self.parserTypePathForAstStatement(idx));
     }
     try self.type_decl_statements.append(self.env.gpa, type_decl_stmt_idx);
     if (append_statement_now) {
@@ -3344,21 +3342,19 @@ fn prepareNestedTypeDeclForPath(
     return try self.prepareParserTypeDecl(decl_idx);
 }
 
-/// The nested type a type's own definition names by its plain name. The name is
-/// visible to the definition wherever plain names of types nested in its
-/// surroundings are: inside another block, and at the top level for the
-/// module's main type.
-fn prepareNestedTypeOfDefinition(
-    self: *Self,
-    ident_idx: Ident.Idx,
-) std.mem.Allocator.Error!?Statement.Idx {
+/// The path of the nested type that the type definition being canonicalized
+/// names by its plain name. The name is visible to the definition wherever
+/// plain names of types nested in its surroundings are: inside another block,
+/// and at the top level for the module's main type.
+fn nestedTypePathOfDefinition(self: *Self, name: Ident.Idx) ?AST.DeclIndex.TypePathIdx {
     const owner_path = self.currentTypeAnnoOwnerPath() orelse return null;
-    const path = self.parse_ir.decl_index.findTypePathRelative(owner_path, &.{ident_idx}) orelse return null;
-    const decl_idx = self.firstUsableParserTypeDecl(self.parse_ir.decl_index.typeDeclsForPath(path)) orelse return null;
-    const decl = self.parse_ir.decl_index.decls.items[@backingInt(decl_idx)];
+    const decl_index = &self.parse_ir.decl_index;
+    const path = decl_index.findTypePath(owner_path, name) orelse return null;
+    const decl_idx = self.firstUsableParserTypeDecl(decl_index.typeDeclsForPath(path)) orelse return null;
+    const decl = decl_index.decls.items[@backingInt(decl_idx)];
     const binding = self.activeWholeScopeBindingForDeclScope(decl.scope) orelse return null;
     if (binding.canonical_scope == 0 and !self.typePathIsNestedInMainType(path)) return null;
-    return try self.prepareNestedTypeDeclForPath(path);
+    return path;
 }
 
 /// Bind the plain name of a declaration referenced ahead of it, in the scope
@@ -22559,7 +22555,9 @@ fn scopeLookupOrPrepareTypeBinding(self: *Self, ident_idx: Ident.Idx) std.mem.Al
     if (bound) |location| {
         if (!typeBindingIsAutoImportedBuiltin(location.binding.*)) return location.binding.*;
     }
-    if (try self.prepareNestedTypeOfDefinition(ident_idx)) |stmt_idx| return .{ .associated_nominal = stmt_idx };
+    if (self.nestedTypePathOfDefinition(ident_idx)) |path| {
+        if (try self.prepareNestedTypeDeclForPath(path)) |stmt_idx| return .{ .associated_nominal = stmt_idx };
+    }
     if (bound) |location| return location.binding.*;
 
     // A platform or package header's own signatures may name a module the
