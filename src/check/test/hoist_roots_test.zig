@@ -1059,16 +1059,12 @@ test "refutable destructure needing its enclosing function's evidence selects no
     }
 }
 
-test "refutable destructure whose constrained variable no enclosing scheme quantifies selects a validation root" {
+test "refutable destructure inside a function whose value needs no evidence selects a validation root" {
+    // `f`'s type does not mention the list item's numeral, so `f` supplies
+    // no evidence for it and every call sees the same value.
     var test_env = try TestEnv.init("Test",
-        \\mk : List(a) -> Try(List(a), [Bad]) where [a.to_str : a -> Str]
-        \\mk = |xs| {
-        \\    _ = List.map(xs, |x| x.to_str())
-        \\    Ok(xs)
-        \\}
-        \\
         \\f = |_x| {
-        \\    Ok(_) = mk([])
+        \\    Ok(_) = List.get([1], 0)
         \\    0
         \\}
     );
