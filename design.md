@@ -17605,9 +17605,9 @@ descriptor slots, none of which hold that context, so such a method is not an
 inspect override, and neither is one that requires such a method: a
 `to_inspect` bound to a top-level function that calls the owner's `label`, where
 `label` is a local procedure (`EvidencePass.retireBodyBoundInspectOverrides`
-decides this from the use's evidence). A top-level method bound to a computed callable (see
-"Procedure Aliases") has no such context: its stored value is restored
-wherever inspection calls it, so it is an override when its instance
+decides this from the use's evidence). A top-level method bound to a computed
+callable (see "Procedure Aliases") has no such context: its stored value is
+restored wherever inspection calls it, so it is an override when its instance
 qualifies. `Wrap(a) -> Str` qualifies, and so do an unconstrained `a -> Str`, whose
 instance at `T -> Str` takes the owner, an unannotated method
 whose argument is a record its owner's backing matches (`|c| "N(${c.count.to_str()})"`
