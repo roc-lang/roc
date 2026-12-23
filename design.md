@@ -1569,6 +1569,22 @@ Effect dependencies do not broaden signature reachability for literal defaulting
 they encode invoked effects, not additional parameters of the enclosing function.
 Existing instantiation substitutions take precedence over ordinary rank-based
 sharing, so the formula and its dispatch requirements use one copied graph.
+A formula can name variables of functions the definition refers to, which its
+own type and requirements do not reach. In
+
+```roc
+show = |items, v| if List.is_empty(items) Json.to_str({ v: v }) else count(items)
+
+count = |items| show(items, 41)
+```
+
+each formula names the callables the other one's body dispatches. An
+instantiation copies such a variable to keep the formula whole, and copies its
+dispatch constraints with it, but the use does not run them: whatever it does
+run, its scheme's type or requirements state. So a copy only the formula
+reaches registers no obligation of the use
+(`InstantiatedVarContext.states_dispatches`), and an undetermined variable is
+reported once, where the program leaves it undetermined.
 Independent definitions checked on demand suspend the forcing body's effect
 context; lexical callbacks establish their own body context.
 Literal-defaulting rounds drain both deferred and newly instantiated dispatch
@@ -7759,8 +7775,9 @@ text = Json.to_str(make({}))
 `encoder_for` holds the relation that encodes a `Str` with any `encoding`, and
 the dispatch that selects it is resolved for `text`, after `make` generalized.
 The closing boundary therefore leaves the generated-codec requirements of a
-local method on its scheme (`isLocalMethodScheme`), and each dispatch copies
-them as it copies a top-level method's.
+local method on its scheme (`isLocalMethodScheme`), along with those that reach
+a variable only the scheme quantifies, and each dispatch copies them as it
+copies a top-level method's.
 
 ### Requirements Of A Recursive Group
 
@@ -7843,6 +7860,32 @@ the definition around it, as one that names an enclosing type variable does, so
 it is never a promoted local procedure (`Check.LocalProcedureCandidate`), and
 its evidence comes from the enclosing scheme.
 
+A method of a type declared in a function body is the exception, because a
+dispatch outside the function can select it, where there is no enclosing scheme
+to ask. In
+
+```roc
+show = |n, v| {
+	Local := [L].{
+		encoder_for = |encoding| |_local, state| Str.encoder_for(encoding)(relay(0), state)
+	}
+	if n == 0 Json.to_str({ v: v }) else Json.to_str({ inner: Local.L, v: v })
+}
+
+relay = |n| show(n, 41)
+```
+
+the codec of `{ inner : Local, v : v }` is built by `show`'s callers, which know
+`v`, and `Local` names none of `show`'s type variables (Body-Local Type
+Context), so its encoder is one procedure wherever it is selected. The boundary
+answers for such a method as it does for a definition: the `0` that `relay`
+takes is on a variable the encoder's type does not reach, so it is decided at
+each use of the encoder. The local bindings around the type that its methods
+reach are answered for the same way, since they run wherever the methods do
+(`RequirementSharing.local_type_parts`). A type variable an annotation of the
+enclosing function introduces is the one thing they take from around them: the
+type depends on it, and lists it.
+
 A local binding with a type of its own is a step of the propagation between the
 definitions, because each use of it instantiates it separately. In
 
@@ -7873,6 +7916,12 @@ where `g` itself is looked up. Its evidence still states every requirement of
 choose (`BindingSchemeCodecRequirement.requires_instantiation`). Nothing
 reached from the definition runs that codec, so the evidence is `unreachable`.
 The same is true of a mention of a finished definition.
+
+A finished group that refers back to an open one captured its own requirements
+while the variables it shares with the open group were still open. The open
+group's boundary quantifies them, so it retires the finished definitions' copies
+of attached relations as it retires its own (`retireFinishedMemberRequirements`)
+before it shares anything.
 
 Every definition of the group takes the requirements in the order the boundary
 collected them, so evidence parameters do not depend on which reference was
@@ -17878,7 +17927,12 @@ If an outer receiver grounds only during module finalization, after its
 definition's group-local deferred queue is gone, the durable TypeScheme
 relation is explicitly re-enqueued and the ordinary plus instantiated dispatch
 worklists run to quiescence. Only their exact consumed/rejected record permits
-retirement; the receiver's concrete shape alone never does.
+retirement; the receiver's concrete shape alone never does. A codec validated
+there can select a method whose scheme states requirements on a literal its body
+passes on, and copies the literal after the module's literal defaulting ran. No
+use can pin such a copy, so the same loop gives the literals it created their
+defaults and drains what the defaults ground, until neither adds work
+(`finalizeGeneratedCodecConstraintsToQuiescence`).
 
 Selected method-target instantiation explicitly records which parent dispatch
 edge produced each copied child constraint—literal-conversion children copied
