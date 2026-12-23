@@ -37414,7 +37414,11 @@ large the values are is part of the host's key, so nothing is ever too large.
 A procedure's window has one size, so when every provide is a procedure the
 checked platform module, which completes before the app is checked, tells the
 layouts (`Coordinator.platform_checked_observer`). Otherwise the program's
-images do, and the host's lookup waits for them.
+images do, and the host's lookup waits for them. A build goes on after an
+error, so the checked platform may leave a provided name undefined: no
+declaration defines it, or its type holds an error. The platform's checked
+exports tell which, and the link step reports them and ends, so every name
+the link reaches from has an export.
 The object also reserves what the patch link appends: in an ELF host room
 in the host's first segment for a program header table with spare entries, on macOS
 a header pad for the app's segment load commands; on Windows the prelink's

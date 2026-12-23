@@ -12386,6 +12386,9 @@ const FastDevLink = struct {
     support: []align(backend.dev.UnitImage.alignment.toByteUnits()) u8,
     /// Each provide's layout when all are procedures (`platformChecked`).
     procedure_provides: []const host_prelink.Provide,
+    /// The provided names the checked platform does not define, which the
+    /// host cannot be linked with.
+    undefined_provides: std.ArrayList([]const u8),
     /// Holds what the host job allocates and keeps while it runs beside the
     /// build.
     job_arena: base.SingleThreadArena,
@@ -12483,6 +12486,7 @@ const FastDevLink = struct {
             .job = undefined,
             .support = support,
             .procedure_provides = procedure_provides,
+            .undefined_provides = try .initCapacity(ctx.arena, sorted_provides.len),
             .job_arena = self.job_arena,
         };
         self.job = .{
@@ -12512,12 +12516,31 @@ const FastDevLink = struct {
     /// (`link`).
     fn platformChecked(context: *anyopaque, platform: *const check.CheckedArtifact.CheckedModuleArtifact) void {
         const self: *FastDevLink = @ptrCast(@alignCast(context));
-        if (!self.spec.windowsNeedLayouts()) return;
+        for (self.spec.provides) |name| {
+            if (!platformDefines(platform, name)) self.undefined_provides.appendAssumeCapacity(name);
+        }
+        if (self.undefined_provides.items.len != 0 or !self.spec.windowsNeedLayouts()) return;
         for (platform.provided_exports.exports.items()) |provided| switch (provided) {
             .procedure => {},
             .data, .checked_error => return,
         };
         self.job.giveProvides(self.procedure_provides);
+    }
+
+    /// Whether the checked `platform` defines the provided symbol `name`.
+    /// Checking reported each it does not: a name no declaration defines is
+    /// absent from its provided exports, and one whose type holds an error
+    /// has no host ABI.
+    fn platformDefines(platform: *const check.CheckedArtifact.CheckedModuleArtifact, name: []const u8) bool {
+        for (platform.provided_exports.exports.items()) |provided| {
+            const ffi_symbol = switch (provided) {
+                .procedure => |procedure| procedure.ffi_symbol,
+                .data => |data| data.ffi_symbol,
+                .checked_error => continue,
+            };
+            if (std.mem.eql(u8, platform.canonical_names.externalSymbolNameText(ffi_symbol), name)) return true;
+        }
+        return false;
     }
 
     /// Write the import library of the published DLL beside it: the DLL's
@@ -12569,8 +12592,7 @@ const FastDevLink = struct {
         defer exports.deinit(ctx.gpa);
         const out = try ctx.arena.alloc(host_prelink.Provide, self.spec.provides.len);
         for (self.spec.provides, out) |name, *provide| {
-            // The checked program defines every `provides` symbol (the
-            // checker rejects an app that lacks one).
+            // `link` rejected a program that lacks one.
             const found = exports.get(name) orelse base.invariant("roc build invariant violated: no unit image defines the provided symbol {s}", .{name});
             const symbol = images.items[found.image].view.symbols()[found.symbol];
             const procedure = @as(backend.dev.UnitImage.SymbolType, @fromBackingInt(symbol.type)) == .func;
@@ -12647,6 +12669,10 @@ const FastDevLink = struct {
     ) CliMainError!void {
         reporter.begin("Fast Dev Link");
         const target_name = @tagName(self.spec.target);
+        if (self.undefined_provides.items.len != 0) {
+            reporter.fail();
+            return ctx.fail(.{ .provides_undefined = .{ .symbols = self.undefined_provides.items, .target = target_name } });
+        }
         const units = try ctx.gpa.alloc(patch_link.ImageInput, library.images.len + 1);
         defer ctx.gpa.free(units);
         for (library.images, units[0..library.images.len]) |image, *unit| {

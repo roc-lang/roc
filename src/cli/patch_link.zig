@@ -149,8 +149,8 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     var walk: unit_walk.Walk = .{ .gpa = gpa, .images = images.items, .resolver = .{ .exports = &exports, .host = .{ .context = &host_view, .find = findHostSymbol }, .host_required = inputs.host_required, .pool = &pool } };
     defer walk.deinit();
     try walk.init();
-    // The checked program defines every `provides` symbol (the checker
-    // rejects an app that lacks one), so each resolves to an export.
+    // The link step rejects a program that lacks a `provides` symbol, so
+    // each resolves to an export.
     for (0..inputs.host.provideCount()) |index| {
         const found = exports.get(inputs.host.provideName(index)) orelse base.invariant("fast dev link invariant violated: no unit image defines the provided symbol {s}", .{inputs.host.provideName(index)});
         try walk.reachSymbol(found.image, found.symbol);

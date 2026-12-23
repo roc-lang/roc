@@ -57,7 +57,6 @@ extern fn LLVMSetTarget() void;
 extern fn LLVMSetVisibility() void;
 extern fn LLVMVerifyModule() void;
 extern fn ZigLLDFreeDiagnostics() void;
-extern fn ZigLLDReleaseFreedMemory() void;
 extern fn ZigLLDLinkCOFF() void;
 extern fn ZigLLDLinkELF() void;
 extern fn ZigLLDLinkMachO() void;
@@ -123,7 +122,6 @@ export const roc_llvm_deps_anchors = [_]*const anyopaque{
     @ptrCast(&LLVMSetVisibility),
     @ptrCast(&LLVMVerifyModule),
     @ptrCast(&ZigLLDFreeDiagnostics),
-    @ptrCast(&ZigLLDReleaseFreedMemory),
     @ptrCast(&ZigLLDLinkCOFF),
     @ptrCast(&ZigLLDLinkELF),
     @ptrCast(&ZigLLDLinkMachO),

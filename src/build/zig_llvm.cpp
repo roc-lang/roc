@@ -8,12 +8,6 @@
  * 3. Prevent C++ from infecting the rest of the project.
  */
 
-#if defined(__APPLE__)
-#include <malloc/malloc.h>
-#elif defined(__linux__)
-#include <malloc.h>
-#endif
-
 #include "zig_llvm.h"
 
 #if __GNUC__ >= 9
@@ -1040,14 +1034,6 @@ static bool runLldDriver(lld::Driver driver, int argc, const char **argv,
 
 void ZigLLDFreeDiagnostics(const char *diagnostics) {
     free(const_cast<char *>(diagnostics));
-}
-
-void ZigLLDReleaseFreedMemory(void) {
-#if defined(__APPLE__)
-    malloc_zone_pressure_relief(nullptr, 0);
-#elif defined(__GLIBC__)
-    malloc_trim(0);
-#endif
 }
 
 bool ZigLLDLinkCOFF(int argc, const char **argv, bool can_exit_early, bool disable_output,

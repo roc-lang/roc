@@ -28,7 +28,7 @@ const link_artifacts = @import("link_artifacts.zig");
 const suppress_linker_warnings = !build_options.linker_warnings;
 
 /// The embedded LLD entrypoints are only linked into LLVM-enabled CLI builds.
-pub const llvm_available = if (@import("builtin").is_test) false else @import("config").llvm;
+const llvm_available = if (@import("builtin").is_test) false else @import("config").llvm;
 const binaryen_available = if (@import("builtin").is_test) false else @import("config").binaryen;
 const host_only_targets = if (@import("builtin").is_test) false else @import("config").host_only;
 

@@ -250,11 +250,8 @@ pub const HostJob = struct {
     /// build holds none of it in memory while the program compiles.
     fn linkRecord(self: *HostJob, path: []const u8) PrelinkError!Record {
         {
-            // The program compiles on while and after the host is linked, so
-            // the link's memory goes back to the system when it ends.
-            defer if (comptime linker.llvm_available) embedded_lld.releaseFreedMemory();
             const bytes = try prelink(&self.ctx, self.spec, self.scratch_dir, self.provides, self.unwind_class, &self.linker_outcome);
-            defer std.heap.page_allocator.free(bytes);
+            defer self.gpa.free(bytes);
             if (self.manager) |manager| manager.storeFamilyBytes(.prelinked_host, self.key, bytes, host_scope, "prelinked host");
             std.Io.Dir.cwd().writeFile(self.std_io, .{ .sub_path = path, .data = bytes }) catch return error.LinkFailed;
         }
@@ -458,14 +455,14 @@ fn prelink(ctx: *CliCtx, spec: *const HostSpec, scratch_dir: []const u8, provide
         // `finish` moves the program header table in these bytes.
         const exe = std.Io.Dir.cwd().readFileAlloc(ctx.io.std_io, exe_path, ctx.gpa, .unlimited) catch return error.ReadFailed;
         defer ctx.gpa.free(exe);
-        return host_prelink.finish(std.heap.page_allocator, exe, spec.provides, spec.keep, elf_kind, provides);
+        return host_prelink.finish(ctx.gpa, exe, spec.provides, spec.keep, elf_kind, provides);
     }
     const exe = try mapLinkedHost(ctx.io.std_io, exe_path);
     defer link_output.unmapReadOnly(exe);
     return switch (spec.format) {
         .elf => unreachable, // returned above
-        .macho => try HostPrelink.finish(std.heap.page_allocator, exe, provides, spec.keep, unwind_class),
-        .coff => try CoffHostPrelink.finish(std.heap.page_allocator, exe, provides, spec.keep),
+        .macho => try HostPrelink.finish(ctx.gpa, exe, provides, spec.keep, unwind_class),
+        .coff => try CoffHostPrelink.finish(ctx.gpa, exe, provides, spec.keep),
     };
 }
 
