@@ -715,16 +715,16 @@ fn buildModuleTypes(self: *Self, reader: *FuzzReader, syms: *SymbolGen, module: 
 
     // A nominal type over each row shape an unannotated method can infer.
     for (row_shapes) |shape| {
+        const row = self.types.get(try self.rowShapeType(shape));
         const row_nominal = try self.types.addNominalDef(.{
             .module = module,
             .owner_root = info.root_symbol,
             .name = syms.fresh(.type),
             .is_root = false,
             .type_param_count = 0,
-            .kind = switch (self.types.get(try self.rowShapeType(shape))) {
-                .tag_union => |row| .{ .tag_union = row.tags },
-                .record => |row| .{ .record = row.fields },
-                else => unreachable, // `rowShapeType` makes one of these two
+            .kind = switch (shape) {
+                .tag_union => .{ .tag_union = row.tag_union.tags },
+                .record => .{ .record = row.record.fields },
             },
         });
         info.nested_nominals[info.nested_count] = row_nominal;
@@ -1562,20 +1562,22 @@ fn writeInferredRowMethod(self: *Self, reader: *FuzzReader, syms: *SymbolGen) st
         .result_type = self.types.str_id,
     };
     var params: [max_method_arity]Symbol = undefined;
+    var shapes: [max_method_arity]RowShape = undefined;
     try self.writeIndent(1);
     try self.writeMethodSymbol(method);
     try self.write(" = |");
     for (0..arity) |i| {
         if (i > 0) try self.write(", ");
         params[i] = syms.fresh(.value);
-        method.param_types[i] = try self.rowShapeType(row_shapes[reader.intRangeLessThan(usize, 0, row_shapes.len)]);
+        shapes[i] = row_shapes[reader.intRangeLessThan(usize, 0, row_shapes.len)];
+        method.param_types[i] = try self.rowShapeType(shapes[i]);
         try self.writeSymbol(params[i]);
     }
     try self.write("| ");
     if (arity == 2) try self.write("Str.concat(");
     for (0..arity) |i| {
         if (i > 0) try self.write(", ");
-        try self.writeInferredRowMatch(params[i], method.param_types[i], reader, syms);
+        try self.writeInferredRowMatch(params[i], shapes[i], reader, syms);
     }
     if (arity == 2) try self.write(")");
     try self.write("\n");
@@ -1584,21 +1586,22 @@ fn writeInferredRowMethod(self: *Self, reader: *FuzzReader, syms: *SymbolGen) st
     self.method_count += 1;
 }
 
-/// A `Str` match on `param` that determines the whole row `row_type`.
-fn writeInferredRowMatch(self: *Self, param: Symbol, row_type: TypeId, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
+/// A `Str` match on `param` that determines the whole row of `shape`.
+fn writeInferredRowMatch(self: *Self, param: Symbol, shape: RowShape, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
     try self.write("match ");
     try self.writeSymbol(param);
     try self.write(" {\n");
-    switch (self.types.get(row_type)) {
-        .tag_union => |row| for (0..row.tags.len) |i| {
+    const row = self.types.get(try self.rowShapeType(shape));
+    switch (shape) {
+        .tag_union => for (self.types.tagsOf(row.tag_union.tags)) |tag| {
             try self.writeIndent(2);
-            try self.writeSymbol(self.types.tags.items[row.tags.start + i].name);
+            try self.writeSymbol(tag.name);
             try self.write(" => ");
             try Literals.writePrimitiveLiteral(&self.types, self.currentOutput(), self.allocator, reader, self.types.str_id);
             try self.write("\n");
         },
-        .record => |row| {
-            const fields = self.types.fieldsOf(row.fields);
+        .record => {
+            const fields = self.types.fieldsOf(row.record.fields);
             var names: [Types.max_record_fields]Symbol = undefined;
             try self.writeIndent(2);
             try self.write("{ ");
@@ -1609,8 +1612,7 @@ fn writeInferredRowMatch(self: *Self, param: Symbol, row_type: TypeId, reader: *
                 try self.write(": ");
                 try self.writeSymbol(names[i]);
             }
-            // The body fixes each field's type: the row's fields are a `U64`
-            // and a `Str` in either order.
+            // The body fixes each field's type, `U64` or `Str`.
             try self.write(" } => Str.concat(");
             for (fields, 0..) |field, i| {
                 if (i > 0) try self.write(", ");
@@ -1624,7 +1626,6 @@ fn writeInferredRowMatch(self: *Self, param: Symbol, row_type: TypeId, reader: *
             }
             try self.write(")\n");
         },
-        else => unreachable, // `rowShapeType` makes one of these two
     }
     try self.writeIndent(1);
     try self.write("}");
