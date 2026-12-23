@@ -12606,6 +12606,9 @@ const derived_component_evidence_stdout =
     \\no payload: False True True True False
     \\changing list: True False
     \\compile time: True False
+    \\named: True False True
+    \\named locally: True False True
+    \\named in a module: True False True
     \\keys: 2 Ok("uno")
     \\own keys: 2 1
     \\sizes: 2 2 2

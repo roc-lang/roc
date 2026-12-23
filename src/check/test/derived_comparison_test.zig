@@ -51,7 +51,7 @@ test "a function comparing a derived marker requires what its component requires
     try test_env.assertOneTypeError("Missing Method");
 }
 
-test "a comparison stays a dispatch only while its components need evidence" {
+test "a comparison stays a dispatch while a component's method can need evidence" {
     var test_env = try TestEnv.init("Test",
         \\Foo(a) := [L(a)].{
         \\    is_eq = |Foo.L(x), Foo.L(y)| x.to_str() == y.to_str()
@@ -88,7 +88,7 @@ test "a comparison stays a dispatch only while its components need evidence" {
     }
     try std.testing.expectEqualStrings(
         \\plain: structural
-        \\closed: structural
+        \\closed: dispatch
         \\grouped: dispatch
         \\needs: dispatch
         \\payload_free: structural

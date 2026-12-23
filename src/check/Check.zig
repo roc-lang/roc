@@ -67218,17 +67218,20 @@ fn publishDispatchRelationMerges(self: *Self) Allocator.Error!void {
 /// Evidence"): a component whose type is a variable or an open row, which its
 /// caller answers, a nominal with arguments, whose method can have
 /// requirements of its own, an application with components of its own, and a
-/// nominal without arguments whose method has requirements its type does not
-/// mention, which a method in a recursive group shares from the group. Any
-/// other nominal without arguments names one closed method, which its type
-/// selects. Then decide the form of each comparison and hash expression.
+/// nominal without arguments whose method checking recorded an instantiation
+/// of. That is a method of this module, which can share requirements of its
+/// recursive group, be a local function, or name a generic one, and an imported
+/// one whose scheme has requirements. Any other nominal without arguments
+/// names one closed method, which its type selects. Checked publication drops
+/// the components whose evidence their type determines. Then decide the form
+/// of each comparison and hash expression.
 fn publishStructuralComponents(self: *Self) Allocator.Error!void {
     var published = collections.DenseMap(Var, void).init(self.gpa);
     defer published.deinit();
-    // The dispatches whose target's scheme has requirements or variables, read
-    // once the first nominal without arguments needs them.
-    var needing_evidence: ?collections.DenseMap(Var, void) = null;
-    defer if (needing_evidence) |*map| map.deinit();
+    // The dispatches checking recorded an instantiation for, read once the
+    // first nominal without arguments needs them.
+    var instantiated: ?collections.DenseMap(Var, void) = null;
+    defer if (instantiated) |*map| map.deinit();
     for (self.component_derivations.items) |derivation| {
         const holds_components = switch (derivation.kind) {
             .dispatch => false,
@@ -67243,8 +67246,8 @@ fn publishStructuralComponents(self: *Self) Allocator.Error!void {
             .structure => |flat_type| switch (flat_type) {
                 .nominal_type => |nominal| if (!holds_components and self.types.sliceNominalArgs(nominal).len == 0) {
                     if (nominal.originIsBuiltin()) continue;
-                    if (needing_evidence == null) needing_evidence = try self.dispatchesNeedingEvidence();
-                    if (!needing_evidence.?.contains(self.types.resolveVar(derivation.child_fn_var).var_)) continue;
+                    if (instantiated == null) instantiated = try self.instantiatedDispatches();
+                    if (!instantiated.?.contains(self.types.resolveVar(derivation.child_fn_var).var_)) continue;
                 },
                 .record,
                 .tuple,
@@ -67270,18 +67273,13 @@ fn publishStructuralComponents(self: *Self) Allocator.Error!void {
     self.finalizeDerivedComparisonExprs(&published);
 }
 
-/// The settled callable of every dispatch whose target's scheme has a variable
-/// the dispatch gave a type, or a published requirement. A dispatch in the
-/// target's own recursive group shares the group's variables, so it gives them
-/// no type, and any use of a closed method of this module records none either:
-/// the scheme's requirements tell the two apart.
-fn dispatchesNeedingEvidence(self: *Self) Allocator.Error!collections.DenseMap(Var, void) {
+/// The settled callable of every dispatch checking recorded an instantiation
+/// of its target's scheme for.
+fn instantiatedDispatches(self: *Self) Allocator.Error!collections.DenseMap(Var, void) {
     var result = collections.DenseMap(Var, void).init(self.gpa);
     errdefer result.deinit();
     for (self.cir.scheme_uses.items()) |record| {
         if (record.slot_kind != @backingInt(ModuleEnv.SchemeUseRecord.Slot.dispatch_target)) continue;
-        if (record.pairs_len == 0 and
-            self.cir.bindingSchemeCodecRequirementsForNode(@fromBackingInt(record.scheme_root)).len == 0) continue;
         try result.put(self.types.resolveVar(@fromBackingInt(record.slot_data)).var_, {});
     }
     return result;

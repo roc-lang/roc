@@ -11563,8 +11563,12 @@ evidence, and no later stage selects its method again.
   has, so a recursive type's derivation is a cyclic graph as finite as the
   type's applications.
   A component whose type is a nominal without arguments is recorded only when
-  its method's scheme has requirements, as a method in a recursive group shares
-  the group's.
+  checking recorded an instantiation of its method, which it does for every
+  method of the module being checked and for an imported one whose scheme has
+  requirements. The type of such a component can leave its method's evidence
+  open: a method in a recursive group shares the group's requirements, and one
+  that is a local function or another name for a generic function has the
+  evidence of its declaration.
 - **Publication** gives each derived comparison with components a derivation
   contract, of the same form a generated codec has
   (`GeneratedCodecDerivation` with the kind `equality` or `hash`), whose calls

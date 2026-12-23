@@ -1,5 +1,7 @@
 # Derived equality and hashing whose components' own methods need more than their types say
 
+import LocalMethodAliasLib
+
 # Equality that encodes its payload
 Coded(a) := [L(a)].{
 	is_eq = |Coded.L(x), Coded.L(y)| Json.to_str({ v: x }) == Json.to_str({ v: y })
@@ -81,6 +83,27 @@ other = { x: Coded.L(2.U8), y: "s" }
 
 known = [left == left, left == other]
 
+# Methods that are other names for generic functions
+Named := [N(U8)].{
+	is_eq = same_text
+	to_hash = hash_text
+	to_str = |Named.N(n)| n.to_str()
+}
+
+same_text = |x, y| Json.to_str({ v: x.to_str() }) == Json.to_str({ v: y.to_str() })
+
+hash_text = |x, hasher| Json.to_str({ v: x.to_str() }).to_hash(hasher)
+
+named_locally = |n| {
+	Local := [L(U8)].{
+		is_eq = same_text
+		to_hash = hash_text
+		to_str = |Local.L(k)| k.to_str()
+	}
+	same = |a, b| { v: Local.L(a), n } == { v: Local.L(b), n }
+	[same(1, 1), same(1, 2), Set.from_list([{ k: Local.L(1) }, { k: Local.L(1) }]).len() == 1]
+}
+
 line! = |label, bools| echo!("${label}: ${Str.join_with(bools.map(Str.inspect), " ")}\n")
 
 main! = |_| {
@@ -114,6 +137,11 @@ main! = |_| {
 	steps = |n| Steps.X([Steps.X([Steps.E], Coded.L(n))], Coded.L("s"))
 	line!("changing list", [steps(3) == steps(3), steps(3) == steps(4)])
 	line!("compile time", known)
+
+	line!("named", [{ v: Named.N(1), n: 1.U8 } == { v: Named.N(1), n: 1 }, { v: Named.N(1), n: 1.U8 } == { v: Named.N(2), n: 1 }, Set.from_list([{ k: Named.N(1) }, { k: Named.N(1) }]).len() == 1])
+	line!("named locally", named_locally(1.U8))
+	imported = LocalMethodAliasLib.closed
+	line!("named in a module", [(imported(1), 1.U8) == (imported(1), 1), (imported(1), 1.U8) == (imported(2), 1), Set.from_list([{ k: imported(1) }, { k: imported(1) }]).len() == 1])
 
 	keyed = Dict.empty().insert({ k: Coded.L(1.U8) }, "one").insert({ k: Coded.L(2) }, "two").insert({ k: Coded.L(1) }, "uno")
 	echo!("keys: ${keyed.len().to_str()} ${Str.inspect(keyed.get({ k: Coded.L(1) }))}\n")
