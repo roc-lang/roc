@@ -875,6 +875,54 @@ check_static_seed_and_self_insert_all! = |seed| {
 	Star.mark!("empty self insert_all")
 }
 
+## `#14071` canary (`--specialize=no`) & 0-alloc `List.fold` + `Dict.get` guard:
+## reading a `Table(k, v)` inside `List.fold` allocates 0 copies of `rows`.
+Table(k, v) := { rows : Dict(k, { row : v, serial : U64 }) }.{
+	serial_of : Table(k, v), k -> U64 where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher]
+	serial_of = |{ rows }, key|
+		match rows.get(key) {
+			Ok({ serial, .. }) => serial
+			Err(_) => 0
+		}
+
+	folded : Table(k, v), List(k) -> U64 where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher]
+	folded = |tbl, keys| keys.fold(0, |sum, key| sum.plus_wrap(tbl.serial_of(key)))
+}
+
+check_table_folded! : U8 => {}
+check_table_folded! = |seed| {
+	n = 4 + (seed % 4).to_u64()
+	pairs = List.from_iter((0.U64).until(n).iter()).map(|i| ("tbl-key-${i.to_str()}-padded-beyond-small", (["row-${i.to_str()}-heap"], i + seed.to_u64() + 1)))
+	rows = pairs.fold(Dict.with_capacity(n), |d, (k, (row, serial))| d.insert(k, { row, serial }))
+	tbl = Table.{ rows }
+	lookup_keys = [
+		"tbl-key-0-padded-beyond-small",
+		"tbl-key-${(n - 1).to_str()}-padded-beyond-small",
+		"tbl-key-missing-padded-beyond-small",
+		"tbl-key-${(n // 2).to_str()}-padded-beyond-small",
+	]
+	var $expected_sum = 0.U64
+	for key in lookup_keys {
+		for (pk, (_, serial)) in pairs {
+			if pk == key {
+				$expected_sum = $expected_sum.plus_wrap(serial)
+			}
+		}
+	}
+	res = Star.measure!("table folded", || tbl.folded(lookup_keys))
+	if res.value != $expected_sum {
+		crash "Table.folded returned ${res.value.to_str()}, expected ${$expected_sum.to_str()}"
+	}
+	if OraclePolicy.lss_violated(res.stats.allocs + res.stats.reallocs != 0) {
+		crash "Table.folded allocated during read-only Dict fold: ${Str.inspect(res.stats)}"
+	}
+	if $expected_sum.plus_wrap(1) == $expected_sum {
+		crash "mutant:table folded went undetected"
+	}
+	Star.mark!("table folded")
+	Star.mark!("mutant:table folded")
+}
+
 test! : Input => Fuzz.Outcome
 test! = |input| {
 	if !valid(input) {
@@ -888,6 +936,7 @@ test! = |input| {
 	Star.expect_no_leaks!(|| check_match_get_then_insert!(input.stop))
 	Star.expect_no_leaks!(|| check_list_u64_keys!(input.stop))
 	Star.expect_no_leaks!(|| check_static_seed_and_self_insert_all!(input.stop))
+	Star.expect_no_leaks!(|| check_table_folded!(input.stop))
 	Fuzz.keep
 }
 
@@ -981,6 +1030,8 @@ property = Fuzz.target_with!({
 	"mutant:list u64 key drift",
 	"static seed dict",
 	"empty self insert_all",
+	"table folded",
+	"mutant:table folded",
 ])
 
 sizes : List(U64)
@@ -1018,5 +1069,19 @@ target = Star.suite([
 		setup: |n| (table(n), List.from_iter((0.U64).until(n).iter()).map(|i| "key-${i.to_str()}-padded-beyond-small")),
 		run: |(d, keys)| keys.fold(0.U64, |hits, k| hits + (if (d.contains(k) and d.get(k).is_ok()) 1 else 0)),
 		max_growth: Linear,
+	}),
+	Bench.workload({
+		name: "table folded lookup against table size",
+		cases: sizes,
+		setup: |n| {
+			rows = List.from_iter((0.U64).until(n).iter()).fold(
+				Dict.with_capacity(n),
+				|d, i| d.insert("key-${i.to_str()}-padded-beyond-small", { row: ["v${i.to_str()}"], serial: i + 1 }),
+			)
+			keys = List.from_iter((0.U64).until(16).iter()).map(|i| "key-${(i % n).to_str()}-padded-beyond-small")
+			(Table.{ rows }, keys)
+		},
+		run: |(tbl, keys)| tbl.folded(keys),
+		max_growth: Constant,
 	}),
 ])

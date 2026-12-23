@@ -701,6 +701,34 @@ check_json_hardening! = |doc| {
 	}
 	Star.mark!("null for missing field rejected")
 	Star.mark!("mutant:accept null for missing field")
+
+	# 8. Record-list JSON encoding/round-trip (`record-list-codec` / #13667 guard).
+	rec_list : List({ name : Str, note : Str })
+	rec_list = [
+		{ name: "alpha-${doc.small.to_str()}", note: "note-zero" },
+		{ name: "beta", note: if (doc.flag) "quoted-\"x\"" else "plain-y" },
+	]
+	rec_expected = JsonRef.compact(
+		JArr(
+			rec_list.map(
+				|r| JObj([("name", JStr(r.name)), ("note", JStr(r.note))]),
+			),
+		),
+	)
+	rec_encoded = Star.measure!("encode record list", || Json.to_str(rec_list))
+	if rec_encoded.value.to_utf8() != rec_expected or OraclePolicy.lss_violated(over(encode_budget(rec_expected.len()), rec_encoded.stats)) {
+		crash "record list Json.to_str failed: ${Str.inspect(rec_encoded.value)}, stats=${Str.inspect(rec_encoded.stats)}"
+	}
+	rec_back : Try(List({ name : Str, note : Str }), [InvalidJson(Str)])
+	rec_back = Json.parse(rec_encoded.value)
+	if rec_back != Ok(rec_list) {
+		crash "record list JSON roundtrip failed: ${Str.inspect(rec_back)}"
+	}
+	if rec_back == Ok(rec_list.drop_last(1)) {
+		crash "mutant:record list codec went undetected"
+	}
+	Star.mark!("record list codec")
+	Star.mark!("mutant:record list codec")
 }
 
 parse_with : JsonDoc.Mode, Str -> Try(Doc, [InvalidJson(Str)])
@@ -1021,12 +1049,14 @@ property = Fuzz.target_with!({
 	"256+ tag union",
 	"skipped deep json array",
 	"null for missing field rejected",
+	"record list codec",
 	"quadratic control",
 	"mutant:accept invalid syntax",
 	"mutant:wrong missing field",
 	"mutant:wrong type error",
 	"mutant:generic invalid json on typed mismatch",
 	"mutant:accept null for missing field",
+	"mutant:record list codec",
 	"mutant:reject unknown members",
 	"mutant:dropped dict entry",
 	"mutant:dropped control byte",
@@ -1055,4 +1085,12 @@ decoding = Bench.workload({
 	max_growth: Linear,
 })
 
-target = Star.suite([property, encoding, decoding])
+record_list_encoding = Bench.workload({
+	name: "encode record list",
+	cases: [128, 256, 512, 1024, 2048, 4096],
+	setup: |n| List.from_iter((0.U64).until(n).iter()).map(|i| { name: "item-${i.to_str()}", note: "note-\"quoted\"-${i.to_str()}" }),
+	run: |items| Json.to_str(items).count_utf8_bytes(),
+	max_growth: Linear,
+})
+
+target = Star.suite([property, encoding, decoding, record_list_encoding])

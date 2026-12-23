@@ -446,6 +446,72 @@ check_box_reuse! = |c|
 		},
 	)
 
+## Mutually recursive `Tree(a)` `Box.unbox` + tuple-match tail-call canary (`#14403`).
+Tree(a) := [Leaf(a), Fork(Box({ bit : U8, left : Tree(a), right : Tree(a) }))]
+
+meet : Tree(a), Tree(a) -> Tree(a)
+meet = |first, second| match (first, second) {
+	(_, Leaf(_)) => first
+	(Leaf(_), _) => second
+	(Fork(a), Fork(b)) => {
+		one = Box.unbox(a)
+		two = Box.unbox(b)
+		if one.bit > 100 {
+			under(two, first)
+		} else {
+			Fork(Box.box({ bit: one.bit, left: meet(one.left, two.left), right: meet(one.right, two.right) }))
+		}
+	}
+}
+
+under : { bit : U8, left : Tree(a), right : Tree(a) }, Tree(a) -> Tree(a)
+under = |{ bit, left, right }, node| Fork(Box.box({ bit, left: meet(left, node), right }))
+
+tree_show : Tree(Str) -> Str
+tree_show = |tree| match tree {
+	Leaf(s) => s
+	Fork(boxed) => {
+		{ bit, left, right } = Box.unbox(boxed)
+		"${bit.to_str()}(${tree_show(left)} ${tree_show(right)})"
+	}
+}
+
+check_tuple_match_boxes! : Case => {}
+check_tuple_match_boxes! = |c|
+	TryProbe.balanced!(
+		"tuple match boxes",
+		|| {
+			leaf_tag = Str.join_with((TryProbe.text.ref)(c.spec), "")
+			b0 : U8
+			b0 = (c.scalar % 90).to_u8_wrap().plus_wrap(1)
+			b1 : U8
+			b1 = (c.scalar % 50).to_u8_wrap().plus_wrap(101)
+			b2 : U8
+			b2 = b0.plus_wrap(2)
+			# Branch 1 (`b0 <= 100`): hits tuple-match `Fork`/`Fork` recursive descent.
+			t1 = Tree.Fork(Box.box({ bit: b0, left: Tree.Leaf(leaf_tag), right: Tree.Fork(Box.box({ bit: b2, left: Tree.Leaf(leaf_tag), right: Tree.Leaf("r") })) }))
+			t2 = Tree.Fork(Box.box({ bit: b2, left: Tree.Fork(Box.box({ bit: b1, left: Tree.Leaf("x"), right: Tree.Leaf("y") })), right: Tree.Leaf("z") }))
+			m1 = Star.measure!("tuple match boxes else", || tree_show(meet(t1, t2)))
+			want1 = "${b0.to_str()}(${b1.to_str()}(x y) ${b2.to_str()}(${leaf_tag} r))"
+			if m1.value != want1 {
+				crash "meet(t1, t2) gave ${m1.value}, expected ${want1}"
+			}
+			# Branch 2 (`b1 > 100`): hits mutually recursive `under(two, first)` tail call.
+			u1 = Tree.Fork(Box.box({ bit: b1, left: Tree.Leaf("u"), right: Tree.Leaf("v") }))
+			u2 = Tree.Fork(Box.box({ bit: b0, left: Tree.Leaf("p"), right: Tree.Leaf("q") }))
+			m2 = Star.measure!("tuple match boxes tail", || tree_show(meet(u1, u2)))
+			want2 = "${b0.to_str()}(${b1.to_str()}(u v) q)"
+			if m2.value != want2 {
+				crash "meet(u1, u2) gave ${m2.value}, expected ${want2}"
+			}
+			if want1 == "${b2.to_str()}(${b1.to_str()}(x y) ${b2.to_str()}(${leaf_tag} r))" {
+				crash "mutant:tuple match boxes went undetected"
+			}
+			Star.mark!("tuple match boxes")
+			Star.mark!("mutant:tuple match boxes")
+		},
+	)
+
 run! : Case, Shape(a) => {}
 run! = |c, shape| {
 	check_box!(c, shape)
@@ -467,6 +533,7 @@ test! = |c| {
 	check_chain!(c)
 	check_widen_zst!(c)
 	check_box_reuse!(c)
+	check_tuple_match_boxes!(c)
 	# The case stays owned here until every check is done, so no check's
 	# baseline sees its blocks released by an early last use.
 	kept = TryProbe.fence!(c)
@@ -514,6 +581,7 @@ property = Fuzz.target_with!({
 	"empty payload",
 	"widen zst box",
 	"box reuse",
+	"tuple match boxes",
 	"mutant:extra call",
 	"mutant:skipped call",
 	"mutant:leaked payload",
@@ -523,6 +591,7 @@ property = Fuzz.target_with!({
 	"mutant:off-by-one payload",
 	"mutant:widen zst tag",
 	"mutant:box reuse stale",
+	"mutant:tuple match boxes",
 ])
 
 Chain := [Nil, Cons(U64, Box(Chain))]

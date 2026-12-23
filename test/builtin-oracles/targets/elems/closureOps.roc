@@ -20,6 +20,10 @@ case_gen = {
 	spec: TryProbe.spec_gen,
 }.Fuzz
 
+# `generic-record-write`: updating one field of a generic pair allocates 0 blocks across modes.
+open_pair : (a, b), (a -> a) -> (a, b)
+open_pair = |(a, b), f| (f(a), b)
+
 # #13740 / #13735 / #13800 / #13750: multi-binder top-level destructuring.
 top_empty_list = []
 
@@ -355,6 +359,25 @@ check_step_slots! = |c| {
 	Star.mark!("mutant:step slot alloc")
 }
 
+check_open_pair! : Case => {}
+check_open_pair! = |c| {
+	s_b = TryProbe.fence!((TryProbe.text.make)(c.spec).concat("-open-pair-heap-pad-012345"))
+	xs_a = TryProbe.fence!(List.with_capacity(8).append(c.n.to_u64()))
+	p_scalar = Star.measure!("open_pair scalar", || open_pair((c.n, s_b), |x| x.plus_wrap(1)))
+	if p_scalar.value != (c.n.plus_wrap(1), s_b) or p_scalar.stats.allocs + p_scalar.stats.reallocs != 0 {
+		crash "open_pair scalar failed or allocated: ${Str.inspect(p_scalar.stats)}"
+	}
+	p_list = Star.measure!("open_pair list", || open_pair((xs_a, s_b), |xs| xs.set(0, 99) ?? xs))
+	if p_list.value != ([99], s_b) or p_list.stats.allocs + p_list.stats.reallocs != 0 {
+		crash "open_pair list failed or allocated: ${Str.inspect(p_list.stats)}"
+	}
+	if p_scalar.value == (c.n, s_b) {
+		crash "mutant:generic pair write went undetected"
+	}
+	Star.mark!("generic pair write")
+	Star.mark!("mutant:generic pair write")
+}
+
 test! : Case => Fuzz.Outcome
 test! = |c| {
 	if c.spec.len() > 5 {
@@ -366,6 +389,7 @@ test! = |c| {
 			check_swap_and_match!(c)
 			check_erased_repack!(c)
 			check_step_slots!(c)
+			check_open_pair!(c)
 			{}
 		},
 	)
@@ -395,8 +419,10 @@ target = Fuzz.target_with!({
 	"swap and match",
 	"erased repack",
 	"loop step slots",
+	"generic pair write",
 	"mutant:swap eq",
 	"mutant:match capture",
 	"mutant:repack count",
 	"mutant:step slot alloc",
+	"mutant:generic pair write",
 ])
