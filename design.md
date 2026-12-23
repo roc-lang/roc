@@ -9980,14 +9980,15 @@ evidence selects methods of the type, which are local procedures of the
 declaring module. Method lookup across checked views therefore returns a
 local procedure target of an imported module like any other target
 (`lookupCheckedMethodTarget`); the target names its declaring module
-(`MethodTarget.module_idx`, `LocalProcedureMethodTarget.module`). Publication
+(`LocalProcedureMethodTarget.module`). Publication
 reads the target's callable type and its scheme's literal requirements in that
 module, and both backends build the procedure in that module, from the
 declaration context of the call instance of the declaring function whose
 dictionaries the caller is building, or of the instance a scheme handing the
 requirement on instantiates it at (Sealed Result Rows), while reading the
-dispatch's evidence and substitution in the caller's view. Monotype resolves
-the target's view by that module index (`moduleForModuleIdx`); Boxy lowers
+dispatch's evidence and substitution in the caller's view. Both find
+that module by its digest, because a `module_idx` belongs to its own checking
+environment and two modules of one lowering can share it. Boxy lowers
 the procedure's value with its declaring module's view and switches back to
 the caller's view to read the evidence (`localMethodValue`,
 `localProcInstanceValue`). The instantiated context arguments give the

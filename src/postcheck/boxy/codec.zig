@@ -938,7 +938,7 @@ fn nodeParamInfo(
             },
             .local_proc => |local| {
                 const scope_id = local.dispatch_scope orelse return null;
-                const local_module = program.moduleByIdx(node.target.module_idx).index;
+                const local_module = program.moduleByKey(local.module).index;
                 const templates = program.module(local_module).view.checked_procedure_templates;
                 const scope = templates.dispatch_scopes.items()[@backingInt(scope_id)];
                 const vars = lower.poolSlice(checked.CheckedTypeId, templates.scheme_vars_pool.items(), scope.scheme_vars);

@@ -6903,10 +6903,9 @@ pub const Builder = struct {
     /// in a function body is a local procedure of that body, which this
     /// body is, or is nested in.
     pub fn localMethodValue(self: *Builder, node_id: static_dispatch.EvidenceNodeId, fn_ty: TypeId) Allocator.Error!LocalId {
-        const node = self.view.view.static_dispatch_plans.evidenceNode(node_id);
         const method = try self.localMethod(node_id);
         const site = self.view;
-        const declaring = self.program.moduleByIdx(node.target.module_idx);
+        const declaring = self.program.moduleByKey(method.module);
         self.enterSiteView(declaring);
         defer self.leaveSiteView(site.index, site);
         return try self.localProcInstanceValue(method.local, fn_ty, method.evidence, method.edge, method.subst, site);
@@ -6914,18 +6913,17 @@ pub const Builder = struct {
 
     /// `localMethodValue` as an immortal callable, which a dictionary holds.
     pub fn localMethodWord(self: *Builder, node_id: static_dispatch.EvidenceNodeId, fn_ty: TypeId) Allocator.Error!Word {
-        const node = self.view.view.static_dispatch_plans.evidenceNode(node_id);
         const method = try self.localMethod(node_id);
         const site = self.view;
-        const declaring = self.program.moduleByIdx(node.target.module_idx);
+        const declaring = self.program.moduleByKey(method.module);
         self.enterSiteView(declaring);
         defer self.leaveSiteView(site.index, site);
         return try self.localProcWord(method.local, fn_ty, method.evidence, method.edge, method.subst, site);
     }
 
-    /// The local procedure the dispatch edge `node_id` selected, and the
-    /// edge's evidence, literal arguments, and substitution of its scheme.
-    fn localMethod(self: *Builder, node_id: static_dispatch.EvidenceNodeId) Allocator.Error!struct { local: checked.LocalProcedureBinding, evidence: ?[]const static_dispatch.CheckedEvidence, edge: ?checked.LiteralEdge, subst: []const checked.CheckedTypeId } {
+    /// The local procedure the dispatch edge `node_id` selected, the module
+    /// declaring it, and the edge's evidence, literal arguments, and substitution of its scheme.
+    fn localMethod(self: *Builder, node_id: static_dispatch.EvidenceNodeId) Allocator.Error!struct { module: checked.ModuleId, local: checked.LocalProcedureBinding, evidence: ?[]const static_dispatch.CheckedEvidence, edge: ?checked.LiteralEdge, subst: []const checked.CheckedTypeId } {
         const table = self.view.view.static_dispatch_plans;
         const node = table.evidenceNode(node_id);
         const target = switch (node.target.kind) {
@@ -6933,6 +6931,7 @@ pub const Builder = struct {
             .procedure, .structural, .callable_binding => invariant("a local method value names a procedure that is not local"),
         };
         return .{
+            .module = target.module,
             .local = .{ .binder = target.binder, .expr = target.expr, .dispatch_scope = target.dispatch_scope },
             .evidence = switch (node.nested) {
                 .resolved => table.nestedEvidence(node),
