@@ -19170,12 +19170,12 @@ of the receiver's row and the classes leading from the receiver to the tail. A
 watched class changing kind or losing an occurrence, a watched tail being
 committed or quantified, a rollback, a callable changing use owner, or a newly
 settled callable invalidates it; whether a flex receiver is quantified does
-not. An entry waiting for a plain decision also keeps
-the watch generation its proof holds under, so a drain that visits it, because
-an entry before it could not park, retains it without repeating the walk. An
-entry whose row ends in a variable an annotation names has no such proof, since
-that annotation may answer it. While a
-boundary decides plain methods, it visits every entry waiting for one.
+not. An entry waiting for a plain decision also keeps the watch generation its
+proof holds under, so a drain that visits it, because an entry before it could
+not park, retains it without repeating the walk. An entry whose row ends in a
+variable an annotation names has no such proof, since that annotation may
+answer it. While a boundary decides plain methods, it visits every entry
+waiting for one.
 
 The accepted side is pinned by `issue 12970: returned callback preserves
 captured method requirements across a where use` and `issue 12970: an
