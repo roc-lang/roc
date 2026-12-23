@@ -60440,6 +60440,20 @@ fn extendParkedPrefix(self: *Self, env: *Env) Allocator.Error!void {
     }
 }
 
+/// Debug check that each parked entry from `start` up to `end` would still
+/// wait if a drain visited it.
+fn debugAssertStillParked(self: *Self, env: *const Env, start: usize, end: usize) Allocator.Error!void {
+    if (start >= end) return;
+    for (env.deferred_static_dispatch_constraints.items()[start..end]) |entry| {
+        const receiver = self.types.resolveThroughAliases(entry.var_);
+        const waits = if (entry.waiting_on_plain_decision)
+            self.annotatedOpenRowOf(entry.var_) == null and try self.waitsForPlainDecision(entry.constraints, receiver.var_)
+        else
+            receiver.desc.content == .flex;
+        if (!waits) base.invariant("a parked method call no longer waits", .{});
+    }
+}
+
 /// Watch every class that `entry`'s wait for a plain decision depends on,
 /// and return whether it waits for one: its receiver, the end of the
 /// receiver's row, and the classes that lead from the receiver to the
@@ -60514,6 +60528,7 @@ fn resumeStaticDispatchDrain(
             // The boundary that decides plain methods has these entries to
             // decide, as visiting them would tell it.
             if (env.parked_plain_start < parked and env.parked_plain_end > drain.start) self.plain_decisions_waiting = true;
+            if (std.debug.runtime_safety) try self.debugAssertStillParked(env, drain.start, parked);
             drain.start = clean;
             drain.index = clean;
         }
