@@ -845,7 +845,7 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
     step_started = timingNow(timing);
     defer _ = timingLap(timing, step_started, .certify);
 
-    if (builtin.mode == .debug or @import("base").dev_diagnostics.isSet(.verify_arc)) {
+    if (certifiesOutput()) {
         const all_sigs = try store.allocator.alloc(arc_sig.RcSig, store.procSpecCount());
         defer store.allocator.free(all_sigs);
         for (all_sigs, 0..) |*sig, proc_index| {
@@ -2626,6 +2626,19 @@ const ArcPlans = struct {
     positions: std.ArrayList(u32) = .empty,
 };
 
+/// Whether ARC checks its own output with the borrow certifier.
+inline fn certifiesOutput() bool {
+    return builtin.mode == .debug or @import("base").dev_diagnostics.isSet(.verify_arc);
+}
+
+/// Whether anything reads the residual shells ARC records on a copy. Only
+/// checks do: the borrow certifier and the interpreter's debug walk of a
+/// value. No backend reads them, so a compiler that runs neither check records
+/// none.
+inline fn residualShellsAreRead() bool {
+    return builtin.is_test or certifiesOutput();
+}
+
 const Inserter = struct {
     store: *LirStore,
     layouts: *const layout_mod.Store,
@@ -3097,27 +3110,30 @@ const Inserter = struct {
             .dynamic,
             => arcInvariant("ARC representation shell did not have struct or tag union layout"),
         }
-        var absent = std.ArrayList(u32).empty;
-        defer absent.deinit(self.emission_allocator);
         if (all_rc_fields_absent) {
             if (absent_mask != 0) arcInvariant("ARC representation-shell alias mixed full and residual absent-field domains");
-            var slots = std.ArrayList(layout_mod.Store.RcSlot).empty;
-            defer slots.deinit(self.emission_allocator);
-            try self.layouts.appendRcSlots(self.emission_allocator, target_layout, 0, &slots);
-            for (slots.items) |slot| try absent.append(self.emission_allocator, slot.slot);
-            return try self.store.addU32Span(absent.items);
+            return try self.everyRcSlot(target_layout);
         }
 
         // The absent pieces' stored units, in the shell's own slots.
-        const container_unit, const first: u32 = if (shell_view) |view| blk: {
-            const placement = self.viewForEmission(view) orelse arcInvariant("ARC view shell named a local that is no view");
-            break :blk .{ self.unitOf(placement.root), placement.base };
-        } else .{ self.unitOf(assign.op.source), 0 };
+        const placement = if (shell_view) |view|
+            self.viewForEmission(view) orelse arcInvariant("ARC view shell named a local that is no view")
+        else
+            null;
+        const container_unit = self.unitOf(if (placement) |view| view.root else self.solution.representationSourceOf(assign.op.source));
         const container = self.dismantleFor(container_unit) orelse
             arcInvariant("ARC residual representation-shell alias has no committed field domain");
         if ((absent_mask & ~container.full_mask) != 0) {
             arcInvariant("ARC representation-shell alias exceeded its committed field domain");
         }
+        const first: u32 = if (placement) |view| view.base else switch (self.completeProjectionPlace(container, target_layout)) {
+            .fields_from => |slot| slot,
+            .within => |slot| {
+                const piece = container.pieceOf(slot) orelse arcInvariant("ARC container pieces missed a projection's slot");
+                if ((absent_mask & (@as(u64, 1) << piece)) == 0) return .empty();
+                return try self.everyRcSlot(target_layout);
+            },
+        };
         if (self.layouts.getLayout(target_layout).tag == .tag_union) {
             const piece = container.pieceOf(first) orelse arcInvariant("ARC container pieces missed a tag union slot");
             return if ((absent_mask & (@as(u64, 1) << piece)) != 0)
@@ -3125,8 +3141,55 @@ const Inserter = struct {
             else
                 .empty();
         }
+        var absent = std.ArrayList(u32).empty;
+        defer absent.deinit(self.emission_allocator);
         try self.appendAbsentSlots(container, ~absent_mask, target_layout, first, first, &absent);
         return try self.store.addU32Span(absent.items);
+    }
+
+    /// Every slot of a struct of `layout_idx` that holds a stored unit.
+    fn everyRcSlot(self: *Inserter, layout_idx: layout_mod.Idx) ResourceError!LIR.U32Span {
+        var rc_slots = std.ArrayList(layout_mod.Store.RcSlot).empty;
+        defer rc_slots.deinit(self.emission_allocator);
+        try self.layouts.appendRcSlots(self.emission_allocator, layout_idx, 0, &rc_slots);
+        const slots = try self.emission_allocator.alloc(u32, rc_slots.items.len);
+        defer self.emission_allocator.free(slots);
+        for (slots, rc_slots.items) |*slot, rc_slot| slot.* = rc_slot.slot;
+        return try self.store.addU32Span(slots);
+    }
+
+    const ProjectionPlace = union(enum) {
+        /// The projection is the container or a record nested in it, and its
+        /// slots start at this one of the container's.
+        fields_from: u32,
+        /// The projection is read out of the value in this one slot, so it
+        /// holds its stored units exactly when the container holds the slot.
+        within: u32,
+    };
+
+    /// Where a struct of `layout_idx` sits in `container`, when it is the
+    /// container or a complete projection of it. A complete projection covers
+    /// every stored unit of its root, so it lies along the one refcounted
+    /// field of each struct on the way to it.
+    fn completeProjectionPlace(self: *const Inserter, container: arc_dismantle.Container, layout_idx: layout_mod.Idx) ProjectionPlace {
+        var slot: u32 = 0;
+        var cursor = container.layout_idx;
+        while (cursor != layout_idx) {
+            const cursor_layout = self.layouts.getLayout(cursor);
+            if (cursor_layout.tag != .struct_) return .{ .within = slot };
+            const info = self.layouts.getStructInfo(cursor_layout);
+            var only: ?u32 = null;
+            for (0..info.fields.len) |index| {
+                const field = info.fields.get(@intCast(index));
+                if (field.is_padding or !self.layouts.layoutContainsRefcounted(self.layouts.getLayout(field.layout))) continue;
+                if (only != null) arcInvariant("ARC complete projection skipped a refcounted field of its root");
+                only = @intCast(index);
+            }
+            const position = only orelse arcInvariant("ARC complete projection's root holds no refcounted field");
+            slot += self.layouts.ownershipSlotBaseAt(cursor, position);
+            cursor = info.fields.get(position).layout;
+        }
+        return .{ .fields_from = slot };
     }
 
     const ViewShellShape = struct {
@@ -3579,6 +3642,57 @@ const Inserter = struct {
         }
     }
 
+    /// Record on `step` which stored units a struct or tag union copy's bytes
+    /// no longer hold, because the path gave them away before the copy.
+    fn planResidualShell(self: *Inserter, step: *ArcPlanStep, owned: *const OwnedSet, assign: @FieldType(LIR.CFStmt, "assign_ref")) ResourceError!void {
+        const any_views = self.dismantles.views.count() != 0;
+        // A representation alias carries its source's bytes, so
+        // an alias of it records the shell of that source.
+        const shell_source = if (assign.op.kind == .local) self.solution.representationSourceOf(assign.op.source) else assign.op.source;
+        if (any_views and assign.op.kind == .field and self.viewForEmission(assign.target) != null and self.isBindingBorrowed(assign.target)) {
+            // A view copies its container's representation,
+            // including slots already given away on this path.
+            step.residual_shell_absent_mask = try self.viewShellAbsentMask(owned, assign.target);
+            step.residual_shell_view = .some(assign.target);
+        } else if (any_views and assign.op.kind == .local and self.viewForEmission(shell_source) != null and self.isBindingBorrowed(shell_source) and
+            self.store.getLocal(shell_source).layout_idx == self.store.getLocal(assign.target).layout_idx)
+        {
+            step.residual_shell_absent_mask = try self.viewShellAbsentMask(owned, shell_source);
+            step.residual_shell_view = .some(shell_source);
+        } else if (assign.op.kind == .local and
+            self.store.getLocal(shell_source).layout_idx == self.store.getLocal(assign.target).layout_idx and
+            self.layouts.getLayout(self.store.getLocal(shell_source).layout_idx).tag == .struct_ and
+            self.localContainsRefcounted(shell_source))
+        {
+            const source_unit = self.unitOf(shell_source);
+            if (self.dismantleFor(source_unit)) |container| {
+                if (owned.contains(source_unit)) {
+                    step.residual_shell_absent_mask = container.full_mask & ~owned.residualMask(source_unit);
+                } else {
+                    // A dismantlable unit that is no longer in
+                    // the path state leaves only its inline
+                    // representation. Every committed RC field
+                    // is absent from that shell.
+                    step.residual_shell_absent_mask = container.full_mask;
+                }
+            } else if (!owned.contains(source_unit) and !self.isBindingBorrowed(source_unit)) {
+                // Complete-root transfer or whole release leaves
+                // a representation-only struct even when no
+                // partial-field container domain was needed.
+                step.residual_shell_all_rc_fields_absent = true;
+            } else if (self.isBindingBorrowed(shell_source)) {
+                // A borrowed struct lives only as long as the
+                // ownership place it borrows from. Once that
+                // place's unit has left the path state, the
+                // borrow keeps only its inline representation.
+                const place_unit = self.unitOf(self.ownershipPlaceLeader(shell_source));
+                if (!owned.contains(place_unit) and !self.isBindingBorrowed(place_unit)) {
+                    step.residual_shell_all_rc_fields_absent = true;
+                }
+            }
+        }
+    }
+
     fn processSolveSegment(self: *Inserter, tasks: *std.ArrayList(SolveTask), segment: *SolveSegment) ResourceError!void {
         if (!self.beginArcPlanUpdate(segment)) return;
         if (segment.branch) try self.releaseUnreadAtBranchEntry(segment) else try self.releaseDeadFieldsAtEntry(segment);
@@ -3599,52 +3713,7 @@ const Inserter = struct {
             switch (stmt) {
                 .assign_ref => |assign| {
                     const step = try self.nextArcPlanStep(segment.plan_index, segment.cursor);
-                    const any_views = self.dismantles.views.count() != 0;
-                    // A representation alias carries its source's bytes, so
-                    // an alias of it records the shell of that source.
-                    const shell_source = if (assign.op.kind == .local) self.solution.representationSourceOf(assign.op.source) else assign.op.source;
-                    if (any_views and assign.op.kind == .field and self.viewForEmission(assign.target) != null and self.isBindingBorrowed(assign.target)) {
-                        // A view copies its container's representation,
-                        // including slots already given away on this path.
-                        step.residual_shell_absent_mask = try self.viewShellAbsentMask(&segment.owned, assign.target);
-                        step.residual_shell_view = .some(assign.target);
-                    } else if (any_views and assign.op.kind == .local and self.viewForEmission(shell_source) != null and self.isBindingBorrowed(shell_source) and
-                        self.store.getLocal(shell_source).layout_idx == self.store.getLocal(assign.target).layout_idx)
-                    {
-                        step.residual_shell_absent_mask = try self.viewShellAbsentMask(&segment.owned, shell_source);
-                        step.residual_shell_view = .some(shell_source);
-                    } else if (assign.op.kind == .local and
-                        self.store.getLocal(shell_source).layout_idx == self.store.getLocal(assign.target).layout_idx and
-                        self.layouts.getLayout(self.store.getLocal(shell_source).layout_idx).tag == .struct_ and
-                        self.localContainsRefcounted(shell_source))
-                    {
-                        const source_unit = self.unitOf(shell_source);
-                        if (self.dismantleFor(source_unit)) |container| {
-                            if (segment.owned.contains(source_unit)) {
-                                step.residual_shell_absent_mask = container.full_mask & ~segment.owned.residualMask(source_unit);
-                            } else {
-                                // A dismantlable unit that is no longer in
-                                // the path state leaves only its inline
-                                // representation. Every committed RC field
-                                // is absent from that shell.
-                                step.residual_shell_absent_mask = container.full_mask;
-                            }
-                        } else if (!segment.owned.contains(source_unit) and !self.isBindingBorrowed(source_unit)) {
-                            // Complete-root transfer or whole release leaves
-                            // a representation-only struct even when no
-                            // partial-field container domain was needed.
-                            step.residual_shell_all_rc_fields_absent = true;
-                        } else if (self.isBindingBorrowed(shell_source)) {
-                            // A borrowed struct lives only as long as the
-                            // ownership place it borrows from. Once that
-                            // place's unit has left the path state, the
-                            // borrow keeps only its inline representation.
-                            const place_unit = self.unitOf(self.ownershipPlaceLeader(shell_source));
-                            if (!segment.owned.contains(place_unit) and !self.isBindingBorrowed(place_unit)) {
-                                step.residual_shell_all_rc_fields_absent = true;
-                            }
-                        }
-                    }
+                    if (residualShellsAreRead()) try self.planResidualShell(step, &segment.owned, assign);
                     var transfer = AliasBindTransfer{ .retain_target = true, .release_old_target = false };
                     const complete_take_root = self.dismantles.completeTakeRoot(segment.cursor);
                     var complete_moved_root = false;
@@ -6674,6 +6743,21 @@ const Inserter = struct {
         return shared[position];
     }
 
+    /// Whether another operand of `span` borrows from the place of the
+    /// operand at `position` through an extra anchor of a borrow with several
+    /// lenders (design.md "Borrows Beyond One Lender").
+    fn otherOperandBorrowsThroughExtraAnchor(self: *Inserter, span: LIR.LocalSpan, position: usize) bool {
+        const locals = self.store.getLocalSpan(span);
+        const place = self.ownershipPlaceLeader(GuardedList.at(locals, position));
+        for (0..GuardedList.borrowLen(locals)) |i| {
+            if (i == position) continue;
+            for (self.solution.extraAnchorsOf(GuardedList.at(locals, i))) |anchor| {
+                if (self.ownershipPlaceLeader(anchor) == place) return true;
+            }
+        }
+        return false;
+    }
+
     /// True when an owned call argument's place is still read by the call
     /// after the callee takes this argument's unit, so the caller's unit
     /// cannot move into it: a borrowed parameter of the same call lends from
@@ -8607,10 +8691,14 @@ const Inserter = struct {
         // in the same step that records the site, and an owned-only
         // container is in the owned set only in emissions that own it.
         const container = self.dismantleFor(root) orelse arcInvariant("ARC whole-move residual had no committed container");
-        // Another position lending the same value reads the callee's unit
-        // of these fields, which the callee may release first.
+        // The site's mask leaves out every field another operand reads
+        // through a borrow the container lends, so the container keeps its
+        // own unit of those while the receiver runs. A borrow with several
+        // lenders reaches the container through an extra anchor, outside the
+        // lender chains dismantle analysis follows, so the fields it reads
+        // are unknown there.
         if (span) |operands| {
-            if (try self.groupSharesOtherOperand(operands, position)) return null;
+            if (self.otherOperandBorrowsThroughExtraAnchor(operands, position)) return null;
         }
         if (owned.residualMask(root) != container.full_mask) return null;
         try owned.takeResidualField(root, plan.field_mask);
@@ -8859,7 +8947,7 @@ const Inserter = struct {
                 tail = try self.releaseResidualSlots(local, temp, field.layout, first, container, residual_mask, cause, tail);
                 var absent = std.ArrayList(u32).empty;
                 defer absent.deinit(self.emission_allocator);
-                try self.appendAbsentSlots(container, residual_mask, field.layout, first, first, &absent);
+                if (residualShellsAreRead()) try self.appendAbsentSlots(container, residual_mask, field.layout, first, first, &absent);
                 tail = try self.store.addCFStmt(.{ .assign_ref = .{
                     .target = temp,
                     .op = read_op,
@@ -12619,6 +12707,59 @@ fn residualShellOf(f: *const ArcTest, target: LIR.LocalId) Allocator.Error!?[]co
         return out;
     }
     return null;
+}
+
+test "RC residual shell of a projection through a tag names the projection's own slots" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    // outer = { n: I64, tag: [A, B({ a: Str, b: Str, count: I64 })] }: the
+    // tag is one slot of `outer`, and the payload holds two of its own.
+    const payload_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = .str },
+        .{ .index = 1, .layout = .str },
+        .{ .index = 2, .layout = .i64 },
+    });
+    const tag_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{ .zst, payload_layout });
+    const outer_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = .i64 },
+        .{ .index = 1, .layout = tag_layout },
+    });
+    const a = try f.local(.str);
+    const b = try f.local(.str);
+    const count = try f.local(.i64);
+    const payload = try f.local(payload_layout);
+    const tag = try f.local(tag_layout);
+    const outer = try f.local(outer_layout);
+    const tag_view = try f.local(tag_layout);
+    const payload_view = try f.local(payload_layout);
+    const taken = try f.local(tag_layout);
+    const call_result = try f.local(.i64);
+    const shell = try f.local(payload_layout);
+    const result = try f.local(.i64);
+
+    const ret = try f.ret(result);
+    const read_count = try f.assignRefField(result, shell, 2, ret);
+    const alias_shell = try f.assignRefLocal(shell, payload_view, read_count);
+    const consume_tag = try f.assignCall(call_result, &.{taken}, alias_shell);
+    const take_tag = try f.assignRefField(taken, outer, 1, consume_tag);
+    const read_payload = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = payload_view,
+        .op = .tagPayloadStruct(tag_view, 1, 1),
+        .next = take_tag,
+    } }, .test_fixture);
+    const read_tag = try f.assignRefField(tag_view, outer, 1, read_payload);
+    const make_outer = try f.assignStruct(outer, &.{ count, tag }, read_tag);
+    const make_tag = try f.assignTag(tag, 1, payload, make_outer);
+    const make_payload = try f.assignStruct(payload, &.{ a, b, count }, make_tag);
+    const make_count = try f.assignI64(count, 1, make_payload);
+    const make_b = try f.assignFreshStr(b, make_count);
+    const body = try f.assignFreshStr(a, make_b);
+    _ = try f.addProc(&.{}, body, .i64);
+    try f.run();
+
+    const absent = (try residualShellOf(&f, shell)).?;
+    defer testing.allocator.free(absent);
+    try testing.expectEqualSlices(u32, &.{ 0, 1 }, absent);
 }
 
 test "RC field takes reach a record nested in a dying record through repeated views" {
@@ -23961,6 +24102,66 @@ test "RC field death: a borrowed view of a nested record read after its dead slo
     const start = try f.assignList(a, &.{}, b_assign);
     _ = try f.addProc(&.{}, start, .i64);
     try f.run();
+}
+
+test "RC field take: a list borrowed from a tag union's payload through two tags across a join before a sibling is taken" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const union_layout = try f.layouts.putTagUnion(&.{ .zst, f.pair_list });
+    const tagged_list = try f.layouts.putTagUnion(&.{ .zst, f.list_i64 });
+    const twice_tagged_list = try f.layouts.putTagUnion(&.{ .zst, tagged_list });
+    const a = try f.local(f.list_i64);
+    const b = try f.local(f.list_i64);
+    const made_pair = try f.local(f.pair_list);
+    const made = try f.local(union_layout);
+    const build = try f.assignTag(made, 1, made_pair, try f.ret(made));
+    const make_pair = try f.assignStruct(made_pair, &.{ a, b }, build);
+    const b_assign = try f.assignList(b, &.{}, make_pair);
+    const make = try f.addProc(&.{}, try f.assignList(a, &.{}, b_assign), union_layout);
+
+    const n = try f.local(.i64);
+    const value = try f.local(union_layout);
+    const d = try f.local(.u32);
+    const payload = try f.local(f.pair_list);
+    const list = try f.local(f.list_i64);
+    const tagged = try f.local(tagged_list);
+    const twice_tagged = try f.local(twice_tagged_list);
+    const carried = try f.local(twice_tagged_list);
+    const sibling = try f.local(f.list_i64);
+    const appended = try f.local(f.list_i64);
+    const other = try f.local(.i64);
+    const join_id = f.freshJoinPointId();
+
+    const use_carried = try f.expectStmt(carried, try f.ret(n));
+    const append = try f.assignLowLevel(appended, &.{ sibling, n }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), use_carried);
+    const body = try f.assignRefField(sibling, payload, 1, append);
+    const enter = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const bind = try f.setLocal(carried, twice_tagged, .initialize_join_param, enter);
+    const tag_again = try f.assignTag(twice_tagged, 1, tagged, bind);
+    const tag_list = try f.assignTag(tagged, 1, list, tag_again);
+    const read_list = try f.assignRefField(list, payload, 0, tag_list);
+    const join = try f.store.addCFStmt(.{ .join = .{ .id = join_id, .params = try f.span(&.{carried}), .body = body, .remainder = read_list } }, .test_fixture);
+    const read_payload = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = payload,
+        .op = .tagPayloadStruct(value, 1, 1),
+        .next = join,
+    } }, .test_fixture);
+    const other_arm = try f.assignI64(other, 0, try f.ret(other));
+    const dispatch = try f.switchStmt(d, read_payload, other_arm, null);
+    const read_d = try f.assignDiscriminant(d, value, dispatch);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = value,
+        .proc = make,
+        .args = try f.span(&.{}),
+        .next = read_d,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{}, try f.assignI64(n, 7, call), .i64);
+    try f.run();
+
+    // The append spends the payload's stored list while the other list stays
+    // lent to the join parameter.
+    try testing.expectEqual(@as(usize, 0), f.countRc(sibling, .incref));
+    try testing.expectEqual(@as(usize, 0), f.countRc(list, .incref));
 }
 
 /// A record's number is read, then a wrapper around the whole record is lent
