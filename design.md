@@ -1576,8 +1576,9 @@ relations before choosing defaults and after each commitment. A receiver's
 commitment can ground a copied relation held outside the deferred queue; that
 relation must constrain its arguments before the next literal round.
 
-A call of a function whose scheme is instantiated for that call depends on
-the instance's dependencies rather than on the instance
+A call of a function whose type is copied for that call, by instantiating its
+scheme or by copying the ground type of a checked top-level definition, depends
+on the copy's dependencies rather than on the copy
 (`recordFreshCalleeEffectDependencies`). Nothing but the call holds the fresh
 copy, so its own effect-polymorphic kind is never related to anything and
 never becomes effectful: the call is effectful exactly when one of the copy's

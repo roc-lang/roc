@@ -826,7 +826,8 @@ checking_immediate_callee: bool = false,
 checking_forwarded_result: bool = false,
 /// The callee expression of the call whose callee is being checked.
 direct_callee_expr: ?CIR.Expr.Idx = null,
-/// The scheme that callee's own value use instantiated, when it is such a use.
+/// The scheme, or the definition of ground type, that callee's own value use
+/// copied, when it is such a use.
 direct_callee_scheme: ?Var = null,
 /// Set when that callee names a compiler-derived associated method; the call
 /// then dispatches the method on the method's owner type.
@@ -22575,10 +22576,10 @@ fn recordCallEffect(self: *Self, function_var: Var, call_region: Region) Allocat
     }
 }
 
-/// A call of a function its scheme was instantiated for at this call depends
-/// on the copy's effect dependencies, not on the copy: nothing else holds
-/// the copy, so its own effect-polymorphic kind is never made effectful,
-/// and calling it is effectful exactly when a dependency is.
+/// A call of a function whose type was copied for this call depends on the
+/// copy's effect dependencies, not on the copy: nothing else holds the copy,
+/// so its own effect-polymorphic kind is never made effectful, and calling it
+/// is effectful exactly when a dependency is.
 fn recordFreshCalleeEffectDependencies(self: *Self, function_var: Var, call_region: Region) Allocator.Error!void {
     switch (self.types.resolveVar(function_var).desc.content) {
         .structure => |flat| switch (flat) {
@@ -36043,10 +36044,10 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                     processing_def.status == .processed and try self.varIsGround(pat_var)
                 else
                     false;
-                const use_var = if (checked_ground_def)
-                    try self.instantiateVarOrphan(pat_var, env, env.rank(), .use_last_var)
-                else
-                    pat_var;
+                const use_var = if (checked_ground_def) copy: {
+                    self.noteDirectCalleeScheme(pat_var, .{ .value_use = expr_idx });
+                    break :copy try self.instantiateVarOrphan(pat_var, env, env.rank(), .use_last_var);
+                } else pat_var;
                 // A use of a top-level value relates to the value's own type
                 // (design.md "Value Rows: Uses Share One Row"): an
                 // unannotated value's still-open rows are shared by every use
