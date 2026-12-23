@@ -50,7 +50,7 @@ test "issue 14091: a tag union passed to a parameter whose only use was rejected
         \\Mid : Bad([B])
         \\Wrap(a) : { x : Bad(a) }
         \\Wrapped : Wrap([C])
-        \\Use : (U8 -> Mid, U8 -> Wrapped)
+        \\Use : { mid : Mid, wrapped : Wrapped }
     ;
     var test_env = try TestEnv.init("Test", source);
     defer test_env.deinit();
