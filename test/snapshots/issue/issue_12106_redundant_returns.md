@@ -326,7 +326,7 @@ expect fizz_buzz(1) == "other"
 					(e-if
 						(if-branches
 							(if-branch
-								(e-dispatch-call (method "is_lt") (constraint-fn-var 622)
+								(e-dispatch-call (method "is_lt") (constraint-fn-var 619)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "n"))))
@@ -355,7 +355,7 @@ expect fizz_buzz(1) == "other"
 						(if-branch
 							(e-method-eq (negated "false")
 								(lhs
-									(e-dispatch-call (method "rem_by") (constraint-fn-var 627)
+									(e-dispatch-call (method "rem_by") (constraint-fn-var 624)
 										(receiver
 											(e-lookup-local
 												(p-assign (ident "n"))))
@@ -369,7 +369,7 @@ expect fizz_buzz(1) == "other"
 						(if-branch
 							(e-method-eq (negated "false")
 								(lhs
-									(e-dispatch-call (method "rem_by") (constraint-fn-var 627)
+									(e-dispatch-call (method "rem_by") (constraint-fn-var 624)
 										(receiver
 											(e-lookup-local
 												(p-assign (ident "n"))))
@@ -383,7 +383,7 @@ expect fizz_buzz(1) == "other"
 						(if-branch
 							(e-method-eq (negated "false")
 								(lhs
-									(e-dispatch-call (method "rem_by") (constraint-fn-var 627)
+									(e-dispatch-call (method "rem_by") (constraint-fn-var 624)
 										(receiver
 											(e-lookup-local
 												(p-assign (ident "n"))))
@@ -442,7 +442,7 @@ expect fizz_buzz(1) == "other"
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 644)
+												(e-call (constraint-fn-var 641)
 													(e-lookup-local
 														(p-assign (ident "identity")))
 													(e-num (value "42"))))
@@ -475,11 +475,11 @@ expect fizz_buzz(1) == "other"
 					(e-expect-err (snippet "expect identity(42) == 42")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 662)
+								(e-call (constraint-fn-var 658)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 666)
+								(e-call (constraint-fn-var 661)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1")))))))))))
@@ -510,7 +510,7 @@ expect fizz_buzz(1) == "other"
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 672)
+												(e-call (constraint-fn-var 667)
 													(e-lookup-local
 														(p-assign (ident "sign_label")))
 													(e-num (value "-1"))))
@@ -544,11 +544,11 @@ expect fizz_buzz(1) == "other"
 					(e-expect-err (snippet "expect sign_label(-1) == "negative"")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 689)
+								(e-call (constraint-fn-var 683)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_2"))))
-								(e-call (constraint-fn-var 693)
+								(e-call (constraint-fn-var 686)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_3")))))))))))
@@ -579,7 +579,7 @@ expect fizz_buzz(1) == "other"
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 699)
+												(e-call (constraint-fn-var 692)
 													(e-lookup-local
 														(p-assign (ident "sign_label")))
 													(e-num (value "1"))))
@@ -613,11 +613,11 @@ expect fizz_buzz(1) == "other"
 					(e-expect-err (snippet "expect sign_label(1) == "non-negative"")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 713)
+								(e-call (constraint-fn-var 705)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_4"))))
-								(e-call (constraint-fn-var 717)
+								(e-call (constraint-fn-var 708)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_5")))))))))))
@@ -648,7 +648,7 @@ expect fizz_buzz(1) == "other"
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 723)
+												(e-call (constraint-fn-var 714)
 													(e-lookup-local
 														(p-assign (ident "fizz_buzz")))
 													(e-num (value "15"))))
@@ -682,11 +682,11 @@ expect fizz_buzz(1) == "other"
 					(e-expect-err (snippet "expect fizz_buzz(15) == "fizzbuzz"")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 737)
+								(e-call (constraint-fn-var 727)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_6"))))
-								(e-call (constraint-fn-var 741)
+								(e-call (constraint-fn-var 730)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_7")))))))))))
@@ -717,7 +717,7 @@ expect fizz_buzz(1) == "other"
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 747)
+												(e-call (constraint-fn-var 736)
 													(e-lookup-local
 														(p-assign (ident "fizz_buzz")))
 													(e-num (value "3"))))
@@ -751,11 +751,11 @@ expect fizz_buzz(1) == "other"
 					(e-expect-err (snippet "expect fizz_buzz(3) == "fizz"")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 761)
+								(e-call (constraint-fn-var 749)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_8"))))
-								(e-call (constraint-fn-var 765)
+								(e-call (constraint-fn-var 752)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_9")))))))))))
@@ -786,7 +786,7 @@ expect fizz_buzz(1) == "other"
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 771)
+												(e-call (constraint-fn-var 758)
 													(e-lookup-local
 														(p-assign (ident "fizz_buzz")))
 													(e-num (value "5"))))
@@ -820,11 +820,11 @@ expect fizz_buzz(1) == "other"
 					(e-expect-err (snippet "expect fizz_buzz(5) == "buzz"")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 785)
+								(e-call (constraint-fn-var 771)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_10"))))
-								(e-call (constraint-fn-var 789)
+								(e-call (constraint-fn-var 774)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_11")))))))))))
@@ -855,7 +855,7 @@ expect fizz_buzz(1) == "other"
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 795)
+												(e-call (constraint-fn-var 780)
 													(e-lookup-local
 														(p-assign (ident "fizz_buzz")))
 													(e-num (value "1"))))
@@ -889,11 +889,11 @@ expect fizz_buzz(1) == "other"
 					(e-expect-err (snippet "expect fizz_buzz(1) == "other"")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 809)
+								(e-call (constraint-fn-var 793)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_12"))))
-								(e-call (constraint-fn-var 813)
+								(e-call (constraint-fn-var 796)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_13"))))))))))))

@@ -126,15 +126,15 @@ NO CHANGE
 					(e-expect-err (snippet "expect List.len(data) == 0")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 316)
+								(e-call (constraint-fn-var 315)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 319)
+								(e-call (constraint-fn-var 318)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))
-								(e-call (constraint-fn-var 323)
+								(e-call (constraint-fn-var 321)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_2"))))))))))))

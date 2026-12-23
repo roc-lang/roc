@@ -296,11 +296,11 @@ NO CHANGE
 					(e-expect-err (snippet "expect result == "text"")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 375)
+								(e-call (constraint-fn-var 368)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 379)
+								(e-call (constraint-fn-var 371)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))

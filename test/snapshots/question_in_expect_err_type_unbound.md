@@ -148,7 +148,7 @@ expect parse("5")? == 5
 													(e-block
 														(s-let
 															(p-assign (ident "#expect_value_0"))
-															(e-call (constraint-fn-var 327)
+															(e-call (constraint-fn-var 326)
 																(e-lookup-local
 																	(p-assign (ident "parse")))
 																(e-string
@@ -181,11 +181,11 @@ expect parse("5")? == 5
 															(e-expect-err (snippet "parse("5")?")
 																(e-list
 																	(elems
-																		(e-call (constraint-fn-var 345)
+																		(e-call (constraint-fn-var 344)
 																			(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 																			(e-lookup-local
 																				(p-var-assign (ident "#expect_slot_0"))))
-																		(e-call (constraint-fn-var 349)
+																		(e-call (constraint-fn-var 347)
 																			(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 																			(e-lookup-local
 																				(p-assign (ident "#err")))))))))))))
@@ -208,11 +208,11 @@ expect parse("5")? == 5
 					(e-expect-err (snippet "expect parse("5")? == 5")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 363)
+								(e-call (constraint-fn-var 360)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 367)
+								(e-call (constraint-fn-var 363)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))

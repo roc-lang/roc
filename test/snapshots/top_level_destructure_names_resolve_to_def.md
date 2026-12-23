@@ -107,7 +107,7 @@ greeting = f("hello ")
 		(e-lambda
 			(args
 				(p-assign (ident "v")))
-			(e-call (constraint-fn-var 244)
+			(e-call (constraint-fn-var 243)
 				(e-lookup-external
 					(builtin))
 				(e-lookup-local
@@ -120,7 +120,7 @@ greeting = f("hello ")
 			(e-literal (string "s"))))
 	(d-let
 		(p-assign (ident "greeting"))
-		(e-call (constraint-fn-var 246)
+		(e-call (constraint-fn-var 245)
 			(e-lookup-local
 				(p-assign (ident "f")))
 			(e-string

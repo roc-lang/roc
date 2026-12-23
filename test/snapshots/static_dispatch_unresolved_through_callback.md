@@ -197,9 +197,9 @@ NO CHANGE
 		(e-lambda
 			(args
 				(p-assign (ident "text")))
-			(e-dispatch-call (method "map_ok") (constraint-fn-var 333)
+			(e-dispatch-call (method "map_ok") (constraint-fn-var 327)
 				(receiver
-					(e-call (constraint-fn-var 331)
+					(e-call (constraint-fn-var 325)
 						(e-runtime-error (tag "erroneous_value_expr"))
 						(e-lookup-local
 							(p-assign (ident "text")))))
@@ -207,7 +207,7 @@ NO CHANGE
 					(e-lambda
 						(args
 							(p-assign (ident "l")))
-						(e-dispatch-call (method "drop_last") (constraint-fn-var 344)
+						(e-dispatch-call (method "drop_last") (constraint-fn-var 338)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "l"))))
@@ -227,9 +227,9 @@ NO CHANGE
 		(e-lambda
 			(args
 				(p-assign (ident "text")))
-			(e-dispatch-call (method "map_ok") (constraint-fn-var 362)
+			(e-dispatch-call (method "map_ok") (constraint-fn-var 356)
 				(receiver
-					(e-call (constraint-fn-var 360)
+					(e-call (constraint-fn-var 354)
 						(e-lookup-external
 							(builtin))
 						(e-lookup-local
@@ -238,7 +238,7 @@ NO CHANGE
 					(e-lambda
 						(args
 							(p-assign (ident "l")))
-						(e-call (constraint-fn-var 381)
+						(e-call (constraint-fn-var 374)
 							(e-lookup-external
 								(builtin))
 							(e-lookup-local
@@ -261,26 +261,26 @@ NO CHANGE
 			(e-num (value "0"))))
 	(d-let
 		(p-assign (ident "never_called"))
-		(e-call (constraint-fn-var 476)
+		(e-call (constraint-fn-var 455)
 			(e-lookup-local
 				(p-assign (ident "ignore")))
 			(e-lambda
 				(args
 					(p-assign (ident "x")))
-				(e-dispatch-call (method "to_str") (constraint-fn-var 475)
+				(e-dispatch-call (method "to_str") (constraint-fn-var 454)
 					(receiver
 						(e-lookup-local
 							(p-assign (ident "x"))))
 					(args)))))
 	(d-let
 		(p-assign (ident "never_called_contract"))
-		(e-call (constraint-fn-var 504)
+		(e-call (constraint-fn-var 482)
 			(e-lookup-local
 				(p-assign (ident "ignore")))
 			(e-lambda
 				(args
 					(p-assign (ident "v")))
-				(e-call (constraint-fn-var 503)
+				(e-call (constraint-fn-var 481)
 					(e-runtime-error (tag "erroneous_value_expr"))
 					(e-lookup-local
 						(p-assign (ident "v"))))))))

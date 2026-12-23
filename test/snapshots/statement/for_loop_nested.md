@@ -132,12 +132,12 @@ NO CHANGE
 						(e-block
 							(s-reassign
 								(p-var-assign (ident "result_"))
-								(e-dispatch-call (method "plus") (constraint-fn-var 328)
+								(e-dispatch-call (method "plus") (constraint-fn-var 324)
 									(receiver
 										(e-lookup-local
 											(p-var-assign (ident "result_"))))
 									(args
-										(e-dispatch-call (method "times") (constraint-fn-var 327)
+										(e-dispatch-call (method "times") (constraint-fn-var 323)
 											(receiver
 												(e-lookup-local
 													(p-assign (ident "i"))))
@@ -208,11 +208,11 @@ NO CHANGE
 					(e-expect-err (snippet "expect product == 180")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 363)
+								(e-call (constraint-fn-var 357)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 367)
+								(e-call (constraint-fn-var 360)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))

@@ -310,9 +310,9 @@ NO CHANGE
 								(p-assign (ident "state")))))))
 			(e-tuple
 				(elems
-					(e-dispatch-call (method "to_u8_wrap") (constraint-fn-var 493)
+					(e-dispatch-call (method "to_u8_wrap") (constraint-fn-var 483)
 						(receiver
-							(e-dispatch-call (method "rem_by") (constraint-fn-var 492)
+							(e-dispatch-call (method "rem_by") (constraint-fn-var 482)
 								(receiver
 									(e-lookup-local
 										(p-assign (ident "state"))))
@@ -322,7 +322,7 @@ NO CHANGE
 					(e-record
 						(fields
 							(field (name "state")
-								(e-dispatch-call (method "plus") (constraint-fn-var 494)
+								(e-dispatch-call (method "plus") (constraint-fn-var 484)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "state"))))
@@ -342,7 +342,7 @@ NO CHANGE
 			(e-if
 				(if-branches
 					(if-branch
-						(e-dispatch-call (method "is_gt") (constraint-fn-var 507)
+						(e-dispatch-call (method "is_gt") (constraint-fn-var 494)
 							(receiver
 								(e-field-access
 									(receiver
@@ -358,7 +358,7 @@ NO CHANGE
 				(if-else
 					(e-tag (name "Ok")
 						(args
-							(e-dispatch-call (method "u8") (constraint-fn-var 513)
+							(e-dispatch-call (method "u8") (constraint-fn-var 500)
 								(receiver
 									(e-lookup-local
 										(p-assign (ident "seed"))))
@@ -385,7 +385,7 @@ NO CHANGE
 			(e-if
 				(if-branches
 					(if-branch
-						(e-dispatch-call (method "is_gt") (constraint-fn-var 522)
+						(e-dispatch-call (method "is_gt") (constraint-fn-var 508)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "state"))))
@@ -400,7 +400,7 @@ NO CHANGE
 							(e-record
 								(fields
 									(field (name "state")
-										(e-dispatch-call (method "plus") (constraint-fn-var 497)
+										(e-dispatch-call (method "plus") (constraint-fn-var 487)
 											(receiver
 												(e-lookup-local
 													(p-assign (ident "state"))))
@@ -431,7 +431,7 @@ NO CHANGE
 					(e-block
 						(s-reassign (form "var-update-statement")
 							(p-var-assign (ident "$kept"))
-							(e-dispatch-call (method "append") (constraint-fn-var 565)
+							(e-dispatch-call (method "append") (constraint-fn-var 549)
 								(receiver
 									(e-lookup-local
 										(p-var-assign (ident "$kept"))))
@@ -443,9 +443,9 @@ NO CHANGE
 					(e-if
 						(if-branches
 							(if-branch
-								(e-dispatch-call (method "is_gt") (constraint-fn-var 507)
+								(e-dispatch-call (method "is_gt") (constraint-fn-var 494)
 									(receiver
-										(e-call (constraint-fn-var 578)
+										(e-call (constraint-fn-var 562)
 											(e-lookup-external
 												(builtin))
 											(e-lookup-local
@@ -455,7 +455,7 @@ NO CHANGE
 								(e-block
 									(s-reassign (form "var-update-statement")
 										(p-var-assign (ident "$kept"))
-										(e-dispatch-call (method "drop_first") (constraint-fn-var 580)
+										(e-dispatch-call (method "drop_first") (constraint-fn-var 564)
 											(receiver
 												(e-lookup-local
 													(p-var-assign (ident "$kept"))))
@@ -487,7 +487,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-dispatch-call (method "skip") (constraint-fn-var 590)
+								(e-dispatch-call (method "skip") (constraint-fn-var 574)
 									(receiver
 										(e-lookup-local
 											(p-var-assign (ident "$seed"))))
@@ -520,7 +520,7 @@ NO CHANGE
 						(patterns
 							(p-assign (ident "first"))
 							(p-var-assign (ident "$seed"))))
-					(e-dispatch-call (method "u8") (constraint-fn-var 602)
+					(e-dispatch-call (method "u8") (constraint-fn-var 586)
 						(receiver
 							(e-lookup-local
 								(p-var-assign (ident "$seed"))))
@@ -533,7 +533,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-dispatch-call (method "checked_u8") (constraint-fn-var 603)
+								(e-dispatch-call (method "checked_u8") (constraint-fn-var 587)
 									(receiver
 										(e-lookup-local
 											(p-var-assign (ident "$seed"))))
@@ -568,7 +568,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-dispatch-call (method "checked_u8") (constraint-fn-var 615)
+								(e-dispatch-call (method "checked_u8") (constraint-fn-var 599)
 									(receiver
 										(e-lookup-local
 											(p-var-assign (ident "$seed"))))
@@ -593,7 +593,7 @@ NO CHANGE
 												(builtin)
 												(e-tag (name "Err")
 													(args
-														(e-call (constraint-fn-var 628)
+														(e-call (constraint-fn-var 611)
 															(e-lambda
 																(args
 																	(p-underscore))
@@ -608,7 +608,7 @@ NO CHANGE
 								(patterns
 									(p-assign (ident "#var_update_0"))
 									(p-var-assign (ident "$seed"))))
-							(e-dispatch-call (method "u8") (constraint-fn-var 632)
+							(e-dispatch-call (method "u8") (constraint-fn-var 614)
 								(receiver
 									(e-lookup-local
 										(p-var-assign (ident "$seed"))))
@@ -617,13 +617,13 @@ NO CHANGE
 							(p-assign (ident "#var_update_0")))))
 				(e-tag (name "Ok")
 					(args
-						(e-dispatch-call (method "plus") (constraint-fn-var 635)
+						(e-dispatch-call (method "plus") (constraint-fn-var 619)
 							(receiver
-								(e-dispatch-call (method "plus") (constraint-fn-var 635)
+								(e-dispatch-call (method "plus") (constraint-fn-var 619)
 									(receiver
-										(e-dispatch-call (method "plus") (constraint-fn-var 635)
+										(e-dispatch-call (method "plus") (constraint-fn-var 619)
 											(receiver
-												(e-dispatch-call (method "plus") (constraint-fn-var 635)
+												(e-dispatch-call (method "plus") (constraint-fn-var 619)
 													(receiver
 														(e-lookup-local
 															(p-assign (ident "first"))))
@@ -643,7 +643,7 @@ NO CHANGE
 											(patterns
 												(p-assign (ident "#var_update_1"))
 												(p-var-assign (ident "$seed"))))
-										(e-dispatch-call (method "u8") (constraint-fn-var 638)
+										(e-dispatch-call (method "u8") (constraint-fn-var 621)
 											(receiver
 												(e-lookup-local
 													(p-var-assign (ident "$seed"))))

@@ -173,7 +173,7 @@ expect result == result
 				(e-lambda
 					(args
 						(p-assign (ident "n")))
-					(e-dispatch-call (method "is_gt") (constraint-fn-var 310)
+					(e-dispatch-call (method "is_gt") (constraint-fn-var 309)
 						(receiver
 							(e-lookup-local
 								(p-assign (ident "n"))))
@@ -294,15 +294,15 @@ expect result == result
 					(e-expect-err (snippet "expect result == result")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 383)
+								(e-call (constraint-fn-var 381)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 386)
+								(e-call (constraint-fn-var 384)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))
-								(e-call (constraint-fn-var 390)
+								(e-call (constraint-fn-var 387)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_2"))))))))))))

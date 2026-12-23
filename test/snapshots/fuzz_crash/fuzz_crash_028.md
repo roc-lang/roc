@@ -2972,7 +2972,7 @@ EndOfFile,
 							(p-assign (ident "#interp_0"))
 							(e-lookup-local
 								(p-assign (ident "world"))))
-						(e-interpolation (constraint-fn-var 1103) (dispatcher-var 304)
+						(e-interpolation (constraint-fn-var 1101) (dispatcher-var 304)
 							(first
 								(e-literal (string "H, ")))
 							(parts
@@ -3040,18 +3040,18 @@ EndOfFile,
 										(e-if
 											(if-branches
 												(if-branch
-													(e-dispatch-call (method "is_lt") (constraint-fn-var 1174)
+													(e-dispatch-call (method "is_lt") (constraint-fn-var 1170)
 														(receiver
-															(e-dispatch-call (method "plus") (constraint-fn-var 1172)
+															(e-dispatch-call (method "plus") (constraint-fn-var 1169)
 																(receiver
 																	(e-num (value "13")))
 																(args
 																	(e-num (value "2")))))
 														(args
 															(e-num (value "5"))))
-													(e-dispatch-call (method "is_gte") (constraint-fn-var 1177)
+													(e-dispatch-call (method "is_gte") (constraint-fn-var 1172)
 														(receiver
-															(e-dispatch-call (method "minus") (constraint-fn-var 1175)
+															(e-dispatch-call (method "minus") (constraint-fn-var 1171)
 																(receiver
 																	(e-num (value "10")))
 																(args
@@ -3066,11 +3066,11 @@ EndOfFile,
 											(builtin)
 											(e-tag (name "True")))))
 								(if-else
-									(e-dispatch-call (method "is_lte") (constraint-fn-var 1187)
+									(e-dispatch-call (method "is_lte") (constraint-fn-var 1179)
 										(receiver
 											(e-num (value "12")))
 										(args
-											(e-dispatch-call (method "div_by") (constraint-fn-var 1185)
+											(e-dispatch-call (method "div_by") (constraint-fn-var 1178)
 												(receiver
 													(e-num (value "3")))
 												(args
@@ -3150,7 +3150,7 @@ EndOfFile,
 	blah == 1")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 1468)
+								(e-call (constraint-fn-var 1458)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0")))))))))))
@@ -3181,7 +3181,7 @@ h == foo
 }")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 1484)
+								(e-call (constraint-fn-var 1472)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))

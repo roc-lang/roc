@@ -103,14 +103,14 @@ main! = |_| {
 		(e-lambda
 			(args
 				(p-assign (ident "n")))
-			(e-dispatch-call (method "plus") (constraint-fn-var 268)
+			(e-dispatch-call (method "plus") (constraint-fn-var 260)
 				(receiver
 					(e-num (value "1")))
 				(args
-					(e-call (constraint-fn-var 270)
+					(e-call (constraint-fn-var 262)
 						(e-lookup-local
 							(p-assign (ident "recurse")))
-						(e-dispatch-call (method "plus") (constraint-fn-var 268)
+						(e-dispatch-call (method "plus") (constraint-fn-var 260)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "n"))))
@@ -126,7 +126,7 @@ main! = |_| {
 			(e-block
 				(s-let
 					(p-underscore)
-					(e-call (constraint-fn-var 274)
+					(e-call (constraint-fn-var 263)
 						(e-lookup-local
 							(p-assign (ident "recurse")))
 						(e-num (value "0"))))

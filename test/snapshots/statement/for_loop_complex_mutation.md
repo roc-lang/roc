@@ -186,7 +186,7 @@ NO CHANGE
 								(if-branch
 									(e-method-eq (negated "false")
 										(lhs
-											(e-dispatch-call (method "rem_by") (constraint-fn-var 333)
+											(e-dispatch-call (method "rem_by") (constraint-fn-var 331)
 												(receiver
 													(e-lookup-local
 														(p-assign (ident "n"))))
@@ -197,7 +197,7 @@ NO CHANGE
 									(e-block
 										(s-reassign
 											(p-var-assign (ident "count_"))
-											(e-dispatch-call (method "plus") (constraint-fn-var 336)
+											(e-dispatch-call (method "plus") (constraint-fn-var 333)
 												(receiver
 													(e-lookup-local
 														(p-var-assign (ident "count_"))))
@@ -205,7 +205,7 @@ NO CHANGE
 													(e-num (value "1")))))
 										(s-reassign
 											(p-var-assign (ident "sum_"))
-											(e-dispatch-call (method "plus") (constraint-fn-var 337)
+											(e-dispatch-call (method "plus") (constraint-fn-var 334)
 												(receiver
 													(e-lookup-local
 														(p-var-assign (ident "sum_"))))
@@ -217,7 +217,7 @@ NO CHANGE
 								(e-block
 									(e-empty_record)))))
 					(e-empty_record)))
-			(e-dispatch-call (method "times") (constraint-fn-var 340)
+			(e-dispatch-call (method "times") (constraint-fn-var 337)
 				(receiver
 					(e-lookup-local
 						(p-var-assign (ident "count_"))))
@@ -284,11 +284,11 @@ NO CHANGE
 					(e-expect-err (snippet "expect countEvens == 150")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 375)
+								(e-call (constraint-fn-var 368)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 379)
+								(e-call (constraint-fn-var 371)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))

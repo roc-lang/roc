@@ -130,7 +130,7 @@ NO CHANGE
 							(e-num (value "1"))))))))
 	(d-let
 		(p-assign (ident "negated"))
-		(e-dispatch-call (method "negate") (constraint-fn-var 280)
+		(e-dispatch-call (method "negate") (constraint-fn-var 277)
 			(receiver
 				(e-lookup-local
 					(p-assign (ident "sum"))))

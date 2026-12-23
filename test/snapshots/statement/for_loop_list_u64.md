@@ -115,7 +115,7 @@ NO CHANGE
 				(e-block
 					(s-reassign
 						(p-var-assign (ident "total_"))
-						(e-dispatch-call (method "plus") (constraint-fn-var 306)
+						(e-dispatch-call (method "plus") (constraint-fn-var 304)
 							(receiver
 								(e-lookup-local
 									(p-var-assign (ident "total_"))))
@@ -185,11 +185,11 @@ NO CHANGE
 					(e-expect-err (snippet "expect sum == 15")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 338)
+								(e-call (constraint-fn-var 335)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 342)
+								(e-call (constraint-fn-var 338)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))

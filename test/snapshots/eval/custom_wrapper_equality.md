@@ -302,15 +302,15 @@ expect user1 != user3
 					(e-expect-err (snippet "expect user1 == user2")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 432)
+								(e-call (constraint-fn-var 423)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 435)
+								(e-call (constraint-fn-var 426)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))
-								(e-call (constraint-fn-var 439)
+								(e-call (constraint-fn-var 429)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_2")))))))))))
@@ -393,15 +393,15 @@ expect user1 != user3
 					(e-expect-err (snippet "expect user1 != user3")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 466)
+								(e-call (constraint-fn-var 453)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_3"))))
-								(e-call (constraint-fn-var 469)
+								(e-call (constraint-fn-var 456)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_4"))))
-								(e-call (constraint-fn-var 473)
+								(e-call (constraint-fn-var 459)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_5"))))))))))))

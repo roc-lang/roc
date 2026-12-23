@@ -219,11 +219,11 @@ NO CHANGE
 					(e-expect-err (snippet "expect result == Bool.False")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 365)
+								(e-call (constraint-fn-var 357)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 369)
+								(e-call (constraint-fn-var 360)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))
