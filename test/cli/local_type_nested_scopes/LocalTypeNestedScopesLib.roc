@@ -1,0 +1,387 @@
+LocalTypeNestedScopesLib :: [].{
+	# Each function here declares a type inside a generic local function. The
+	# type's methods read the type variables of some of the functions around it,
+	# and each caller supplies the types those variables stand for.
+
+	# The format reads only the outer function's variable.
+	reads_outer : a, b -> (Str -> Try(Str, [])) where [a.label : () -> Str, b.label : () -> Str]
+	reads_outer = |_a, other| {
+		inner : c -> (Str -> Try(Str, [])) where [c.label : () -> Str]
+		inner = |_b| {
+			Local := [Default].{
+				rename_field : Local, Str -> Str
+				rename_field = |_, name| name
+
+				encode_record = |state, _, write_fields| write_fields(state, |field_state, _name, write_value| write_value(field_state))
+
+				encode_str = |value, state| {
+					AType : a
+					Ok(Str.concat(Str.concat(state, value), AType.label()))
+				}
+			}
+
+			encode : v, Str -> Try(Str, []) where [v.encoder_for : Local -> (v, Str -> Try(Str, []))]
+			encode = |v, st| {
+				V : v
+				V.encoder_for(Local.Default)(v, st)
+			}
+
+			|st| encode({ name: "hi" }, st)
+		}
+		inner(other)
+	}
+
+	# The same, with a local function that requires nothing of its own variable.
+	reads_outer_plain : a, b -> (Str -> Try(Str, [])) where [a.label : () -> Str, b.label : () -> Str]
+	reads_outer_plain = |_a, other| {
+		inner : c -> (Str -> Try(Str, []))
+		inner = |_b| {
+			Local := [Default].{
+				rename_field : Local, Str -> Str
+				rename_field = |_, name| name
+
+				encode_record = |state, _, write_fields| write_fields(state, |field_state, _name, write_value| write_value(field_state))
+
+				encode_str = |value, state| {
+					AType : a
+					Ok(Str.concat(Str.concat(state, value), AType.label()))
+				}
+			}
+
+			encode : v, Str -> Try(Str, []) where [v.encoder_for : Local -> (v, Str -> Try(Str, []))]
+			encode = |v, st| {
+				V : v
+				V.encoder_for(Local.Default)(v, st)
+			}
+
+			|st| encode({ name: "hi" }, st)
+		}
+		inner(other)
+	}
+
+	# The format reads both functions' variables.
+	reads_both : a, b -> (Str -> Try(Str, [])) where [a.label : () -> Str, b.label : () -> Str]
+	reads_both = |_a, other| {
+		inner : c -> (Str -> Try(Str, [])) where [c.label : () -> Str]
+		inner = |_b| {
+			Local := [Default].{
+				rename_field : Local, Str -> Str
+				rename_field = |_, name| name
+
+				encode_record = |state, _, write_fields| write_fields(state, |field_state, _name, write_value| write_value(field_state))
+
+				encode_str = |value, state| {
+					AType : a
+					CType : c
+					Ok(Str.concat(Str.concat(state, value), Str.concat(AType.label(), CType.label())))
+				}
+			}
+
+			encode : v, Str -> Try(Str, []) where [v.encoder_for : Local -> (v, Str -> Try(Str, []))]
+			encode = |v, st| {
+				V : v
+				V.encoder_for(Local.Default)(v, st)
+			}
+
+			|st| encode({ name: "hi" }, st)
+		}
+		inner(other)
+	}
+
+	# Three functions deep, reading each choice of variables.
+	reads_first : a, x, y -> (Str -> Try(Str, [])) where [a.label : () -> Str, x.label : () -> Str, y.label : () -> Str]
+	reads_first = |_a, for_middle, for_inner| {
+		middle : b, m -> (Str -> Try(Str, [])) where [b.label : () -> Str, m.label : () -> Str]
+		middle = |_b, handed| {
+			inner : c -> (Str -> Try(Str, [])) where [c.label : () -> Str]
+			inner = |_c| {
+				Local := [Default].{
+					rename_field : Local, Str -> Str
+					rename_field = |_, name| name
+
+					encode_record = |state, _, write_fields| write_fields(state, |field_state, _name, write_value| write_value(field_state))
+
+					encode_str = |value, state| {
+						AType : a
+						Ok(Str.concat(Str.concat(state, value), AType.label()))
+					}
+				}
+
+				encode : v, Str -> Try(Str, []) where [v.encoder_for : Local -> (v, Str -> Try(Str, []))]
+				encode = |v, st| {
+					V : v
+					V.encoder_for(Local.Default)(v, st)
+				}
+
+				|st| encode({ name: "hi" }, st)
+			}
+			inner(handed)
+		}
+		middle(for_middle, for_inner)
+	}
+
+	reads_second : a, x, y -> (Str -> Try(Str, [])) where [a.label : () -> Str, x.label : () -> Str, y.label : () -> Str]
+	reads_second = |_a, for_middle, for_inner| {
+		middle : b, m -> (Str -> Try(Str, [])) where [b.label : () -> Str, m.label : () -> Str]
+		middle = |_b, handed| {
+			inner : c -> (Str -> Try(Str, [])) where [c.label : () -> Str]
+			inner = |_c| {
+				Local := [Default].{
+					rename_field : Local, Str -> Str
+					rename_field = |_, name| name
+
+					encode_record = |state, _, write_fields| write_fields(state, |field_state, _name, write_value| write_value(field_state))
+
+					encode_str = |value, state| {
+						BType : b
+						Ok(Str.concat(Str.concat(state, value), BType.label()))
+					}
+				}
+
+				encode : v, Str -> Try(Str, []) where [v.encoder_for : Local -> (v, Str -> Try(Str, []))]
+				encode = |v, st| {
+					V : v
+					V.encoder_for(Local.Default)(v, st)
+				}
+
+				|st| encode({ name: "hi" }, st)
+			}
+			inner(handed)
+		}
+		middle(for_middle, for_inner)
+	}
+
+	reads_first_second : a, x, y -> (Str -> Try(Str, [])) where [a.label : () -> Str, x.label : () -> Str, y.label : () -> Str]
+	reads_first_second = |_a, for_middle, for_inner| {
+		middle : b, m -> (Str -> Try(Str, [])) where [b.label : () -> Str, m.label : () -> Str]
+		middle = |_b, handed| {
+			inner : c -> (Str -> Try(Str, [])) where [c.label : () -> Str]
+			inner = |_c| {
+				Local := [Default].{
+					rename_field : Local, Str -> Str
+					rename_field = |_, name| name
+
+					encode_record = |state, _, write_fields| write_fields(state, |field_state, _name, write_value| write_value(field_state))
+
+					encode_str = |value, state| {
+						AType : a
+						BType : b
+						Ok(Str.concat(Str.concat(state, value), Str.concat(AType.label(), BType.label())))
+					}
+				}
+
+				encode : v, Str -> Try(Str, []) where [v.encoder_for : Local -> (v, Str -> Try(Str, []))]
+				encode = |v, st| {
+					V : v
+					V.encoder_for(Local.Default)(v, st)
+				}
+
+				|st| encode({ name: "hi" }, st)
+			}
+			inner(handed)
+		}
+		middle(for_middle, for_inner)
+	}
+
+	reads_first_third : a, x, y -> (Str -> Try(Str, [])) where [a.label : () -> Str, x.label : () -> Str, y.label : () -> Str]
+	reads_first_third = |_a, for_middle, for_inner| {
+		middle : b, m -> (Str -> Try(Str, [])) where [b.label : () -> Str, m.label : () -> Str]
+		middle = |_b, handed| {
+			inner : c -> (Str -> Try(Str, [])) where [c.label : () -> Str]
+			inner = |_c| {
+				Local := [Default].{
+					rename_field : Local, Str -> Str
+					rename_field = |_, name| name
+
+					encode_record = |state, _, write_fields| write_fields(state, |field_state, _name, write_value| write_value(field_state))
+
+					encode_str = |value, state| {
+						AType : a
+						CType : c
+						Ok(Str.concat(Str.concat(state, value), Str.concat(AType.label(), CType.label())))
+					}
+				}
+
+				encode : v, Str -> Try(Str, []) where [v.encoder_for : Local -> (v, Str -> Try(Str, []))]
+				encode = |v, st| {
+					V : v
+					V.encoder_for(Local.Default)(v, st)
+				}
+
+				|st| encode({ name: "hi" }, st)
+			}
+			inner(handed)
+		}
+		middle(for_middle, for_inner)
+	}
+
+	reads_all : a, x, y -> (Str -> Try(Str, [])) where [a.label : () -> Str, x.label : () -> Str, y.label : () -> Str]
+	reads_all = |_a, for_middle, for_inner| {
+		middle : b, m -> (Str -> Try(Str, [])) where [b.label : () -> Str, m.label : () -> Str]
+		middle = |_b, handed| {
+			inner : c -> (Str -> Try(Str, [])) where [c.label : () -> Str]
+			inner = |_c| {
+				Local := [Default].{
+					rename_field : Local, Str -> Str
+					rename_field = |_, name| name
+
+					encode_record = |state, _, write_fields| write_fields(state, |field_state, _name, write_value| write_value(field_state))
+
+					encode_str = |value, state| {
+						AType : a
+						BType : b
+						CType : c
+						Ok(Str.concat(Str.concat(state, value), Str.concat(Str.concat(AType.label(), BType.label()), CType.label())))
+					}
+				}
+
+				encode : v, Str -> Try(Str, []) where [v.encoder_for : Local -> (v, Str -> Try(Str, []))]
+				encode = |v, st| {
+					V : v
+					V.encoder_for(Local.Default)(v, st)
+				}
+
+				|st| encode({ name: "hi" }, st)
+			}
+			inner(handed)
+		}
+		middle(for_middle, for_inner)
+	}
+
+	# One instance of the outer function uses the local function at two types.
+	reads_both_twice : a, b, c -> Str where [a.label : () -> Str, b.label : () -> Str, c.label : () -> Str]
+	reads_both_twice = |_a, first, second| {
+		inner : d -> (Str -> Try(Str, [])) where [d.label : () -> Str]
+		inner = |_d| {
+			Local := [Default].{
+				rename_field : Local, Str -> Str
+				rename_field = |_, name| name
+
+				encode_record = |state, _, write_fields| write_fields(state, |field_state, _name, write_value| write_value(field_state))
+
+				encode_str = |value, state| {
+					AType : a
+					DType : d
+					Ok(Str.concat(Str.concat(state, value), Str.concat(AType.label(), DType.label())))
+				}
+			}
+
+			encode : v, Str -> Try(Str, []) where [v.encoder_for : Local -> (v, Str -> Try(Str, []))]
+			encode = |v, st| {
+				V : v
+				V.encoder_for(Local.Default)(v, st)
+			}
+
+			|st| encode({ name: "hi" }, st)
+		}
+		Str.concat(inner(first)("1") ?? "none", inner(second)("2") ?? "none")
+	}
+
+	# A generic caller hands its own variable on.
+	through_caller : a, b -> (Str -> Try(Str, [])) where [a.label : () -> Str, b.label : () -> Str]
+	through_caller = |a, b| LocalTypeNestedScopesLib.reads_both(a, b)
+
+	# The local type's value leaves the generic function declaring it, and the
+	# outer function calls the type's methods.
+	leaves_declarer : a -> Str where [a.label : () -> Str]
+	leaves_declarer = |_a| {
+		inner = |_b| {
+			Local := [Default].{
+				show : Local -> Str
+				show = |_| {
+					Outer : a
+					Outer.label()
+				}
+			}
+			l : Local
+			l = Local.Default
+			l
+		}
+		inner(1.U64).show()
+	}
+
+	# The same, with methods that call a recursive local function and each other.
+	leaves_with_helper : a -> Str where [a.label : () -> Str]
+	leaves_with_helper = |_a| {
+		inner = |_b| {
+			helper = |n| {
+				A : a
+				if (n == 0.U64) "" else Str.concat(A.label(), helper(n - 1))
+			}
+			Local := [Default].{
+				show : Local -> Str
+				show = |_| helper(2)
+
+				twice : Local -> Str
+				twice = |l| Str.concat(l.show(), l.show())
+			}
+			l : Local
+			l = Local.Default
+			l
+		}
+		Str.concat(inner(1.U64).twice(), inner("x").show())
+	}
+
+	# The same, through the local type's own equality and rendering.
+	leaves_with_equality : a -> (Bool, Str) where [a.label : () -> Str]
+	leaves_with_equality = |_a| {
+		inner = |b| {
+			Local := [One(U64), Two].{
+				is_eq : Local, Local -> Bool
+				is_eq = |_, _| {
+					A : a
+					A.label() == "apple"
+				}
+
+				to_inspect : Local -> Str
+				to_inspect = |_| {
+					A : a
+					A.label()
+				}
+			}
+			l : Local
+			l = if (b) Local.One(1) else Local.Two
+			l
+		}
+		(inner(True) == inner(False), Str.inspect([inner(True)]))
+	}
+}
+
+Apple := [Apple(Str)].{
+	label : () -> Str
+	label = || "apple"
+}
+
+Pear := [Pear].{
+	label : () -> Str
+	label = || "pear"
+}
+
+Fig := [Fig(U64)].{
+	label : () -> Str
+	label = || "fig"
+}
+
+apple : Apple
+apple = Apple.Apple("a")
+
+fig : Fig
+fig = Fig.Fig(1)
+
+expect LocalTypeNestedScopesLib.reads_outer(apple, Pear.Pear)("s") == Ok("shiapple")
+expect LocalTypeNestedScopesLib.reads_outer(Pear.Pear, apple)("s") == Ok("shipear")
+expect LocalTypeNestedScopesLib.reads_outer_plain(apple, Pear.Pear)("s") == Ok("shiapple")
+expect LocalTypeNestedScopesLib.reads_both(apple, Pear.Pear)("s") == Ok("shiapplepear")
+expect LocalTypeNestedScopesLib.reads_both(Pear.Pear, apple)("s") == Ok("shipearapple")
+expect LocalTypeNestedScopesLib.reads_first(apple, Pear.Pear, fig)("s") == Ok("shiapple")
+expect LocalTypeNestedScopesLib.reads_second(apple, Pear.Pear, fig)("s") == Ok("shipear")
+expect LocalTypeNestedScopesLib.reads_first_second(apple, Pear.Pear, fig)("s") == Ok("shiapplepear")
+expect LocalTypeNestedScopesLib.reads_first_third(apple, Pear.Pear, fig)("s") == Ok("shiapplefig")
+expect LocalTypeNestedScopesLib.reads_all(apple, Pear.Pear, fig)("s") == Ok("shiapplepearfig")
+expect LocalTypeNestedScopesLib.reads_both_twice(apple, Pear.Pear, fig) == "1hiapplepear2hiapplefig"
+expect LocalTypeNestedScopesLib.through_caller(apple, fig)("s") == Ok("shiapplefig")
+expect LocalTypeNestedScopesLib.leaves_declarer(apple) == "apple"
+expect LocalTypeNestedScopesLib.leaves_declarer(Pear.Pear) == "pear"
+expect LocalTypeNestedScopesLib.leaves_with_helper(Pear.Pear) == "pearpearpearpearpearpear"
+expect LocalTypeNestedScopesLib.leaves_with_equality(apple) == (True, "[apple]")
+expect LocalTypeNestedScopesLib.leaves_with_equality(Pear.Pear) == (False, "[pear]")
