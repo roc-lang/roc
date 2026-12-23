@@ -3298,6 +3298,11 @@ pub const MonoLlvmCodeGen = struct {
             return self.codegen.sizeAlignOf(self.codegen.localLayout(local)).size;
         }
 
+        /// The alignment in bytes of `local`'s storage, at least 1.
+        pub fn slotAlignment(self: PlanOps, local: LocalId) u32 {
+            return @intCast(self.codegen.alignmentForLayout(self.codegen.localLayout(local)).toByteUnits() orelse 1);
+        }
+
         /// The prologue reads register pieces and copies packed or erased
         /// arguments by value; an indirect fast argument borrows memory or
         /// copies a snapshot, while tail-group storage is copied into its slot, and an erased callable's

@@ -83,6 +83,14 @@ pub const record_field_release_test = TestSpec{
     .description = "Regression test: a record's field is released right after its last read, not at the record's last read",
 };
 
+/// A returned record that stores a value both directly and inside a nested
+/// record keeps the nested record's other fields.
+pub const result_shares_nested_part_test = TestSpec{
+    .roc_file = "test/fx/result_shares_nested_part.roc",
+    .io_spec = "1>{ name: \"Sam+1+2+3\", rival: \"Sam+1+2\", tag: (\"Sam+1+2+3\", \"level 3\") }|1>{ a: { x: 1, y: 2 }, b: 100, c: { p: { x: 1, y: 2 }, q: 7 } }|1>{ a: { x: 0, y: 0 }, b: 0, c: { p: { x: 1, y: 2 }, q: 7 } }",
+    .description = "Regression test: a returned record stores a value directly and inside a nested record",
+};
+
 /// A loop whose only operation on its list is `append_le_bytes_to`: the
 /// promoter guards each append with a word of slack and runs it unchecked,
 /// so the bytes must match a byte-at-a-time construction across growth.
