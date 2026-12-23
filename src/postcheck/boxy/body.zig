@@ -5997,7 +5997,7 @@ pub const Builder = struct {
                     },
                     .local_proc => |local| {
                         const scope_id = local.dispatch_scope orelse invariant("a literal argument's edge uses a local procedure without a scheme");
-                        return try self.enterLocalScopeFrame(scope_id, .{
+                        return try self.enterLocalScopeFrame(self.program.moduleByKey(local.module), scope_id, .{
                             .edge = edge,
                             .subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len],
                             .evidence = switch (node.nested) {
@@ -6075,7 +6075,7 @@ pub const Builder = struct {
                     switch (record.ref) {
                         .local_proc => |local| {
                             const scope_id = local.dispatch_scope orelse invariant("a literal argument's edge uses a local procedure without a scheme");
-                            return try self.enterLocalScopeFrame(scope_id, self.localScopeUse(expr));
+                            return try self.enterLocalScopeFrame(self.view, scope_id, self.localScopeUse(expr));
                         },
                         inline .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc, .platform_required_proc => |ref, tag| {
                             const use = if (tag == .platform_required_proc) ref.procedure else ref;
@@ -6111,7 +6111,7 @@ pub const Builder = struct {
                 // A generalized local function's construction: the scope
                 // the function owns.
                 for (self.view.view.checked_procedure_templates.dispatch_scopes.items(), 0..) |scope, scope_index| {
-                    if (scope.checked_expr == expr) return try self.enterLocalScopeFrame(@fromBackingInt(@intCast(scope_index)), self.localScopeUse(expr));
+                    if (scope.checked_expr == expr) return try self.enterLocalScopeFrame(self.view, @fromBackingInt(@intCast(scope_index)), self.localScopeUse(expr));
                 }
                 invariant("a literal argument's edge is neither a use nor a construction");
             },
@@ -6239,20 +6239,24 @@ pub const Builder = struct {
         };
     }
 
-    /// Enter the frame of the generalized local scope `scope_id` of this
-    /// body's module as `use` instantiates it.
-    fn enterLocalScopeFrame(self: *Builder, scope_id: checked.DispatchScopeId, use: LocalScopeUse) Allocator.Error![]const checked.LiteralRequirement {
+    /// Enter the frame of the generalized local scope `scope_id` of the
+    /// module `declaring` as `use`, in this body's module, instantiates it.
+    fn enterLocalScopeFrame(self: *Builder, declaring: *const types.ModuleView, scope_id: checked.DispatchScopeId, use: LocalScopeUse) Allocator.Error![]const checked.LiteralRequirement {
         const arena = self.program.arena.allocator();
-        const scheme = try self.localScheme(scope_id);
+        const scheme = try self.localSchemeIn(declaring, scope_id);
+        // Another module's body holds none of this body's variables.
+        const lexical: types.Env = if (declaring.index == self.module) self.env else .{ .module = declaring.index, .vars = &.{}, .bound = &.{} };
         const context: ParamContext = .{
-            .module = self.module,
-            .params = self.scopeParams(scope_id),
-            .env = try types.LazySubstitution.init(arena, self.module, scheme.scheme_vars, use.subst, self.module, self.env, self.env),
+            .module = declaring.index,
+            .params = scheme.params,
+            .env = try types.LazySubstitution.init(arena, declaring.index, scheme.scheme_vars, use.subst, self.module, self.env, lexical),
         };
         const deferred_dicts = try self.deferredDictionaries(use.evidence, context, scheme.dictionaries.len);
         const args = self.view.view.checked_procedure_templates.literalEdgeArgs(use.edge);
         if (args.len != scheme.literal_requirements.len) invariant("a local scope's site has no literal arguments for its literal_requirements");
         const deferred: DeferredLiterals = .{ .edge = .{ .args = args, .module = self.module, .view = self.view, .env = self.env } };
+        self.module = declaring.index;
+        self.view = declaring;
         self.env = context.env;
         try self.alias_scopes.enter(self.allocator, .{
             .params = scheme.dictionaries,

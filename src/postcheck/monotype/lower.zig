@@ -75476,6 +75476,7 @@ test "specialization evidence equality includes exact target instantiation" {
         .module_idx = 5,
         .def_idx = @fromBackingInt(@intCast(6)),
         .kind = .{ .local_proc = .{
+            .module = .{},
             .binder = @fromBackingInt(@intCast(7)),
             .expr = @fromBackingInt(@intCast(8)),
             .context_anchor = @fromBackingInt(@intCast(9)),
@@ -79897,7 +79898,7 @@ test "local proc method index filters own binders and preserves anchor order" {
         .target = .{
             .module_idx = 7,
             .def_idx = @fromBackingInt(@as(u32, 0)),
-            .kind = .{ .local_proc = .{ .binder = binder_1, .expr = @fromBackingInt(@as(u32, 101)), .context_anchor = anchor_a } },
+            .kind = .{ .local_proc = .{ .module = .{}, .binder = binder_1, .expr = @fromBackingInt(@as(u32, 101)), .context_anchor = anchor_a } },
             .callable_ty = @fromBackingInt(@as(u32, 0)),
         },
     });
@@ -79906,7 +79907,7 @@ test "local proc method index filters own binders and preserves anchor order" {
         .target = .{
             .module_idx = 9,
             .def_idx = @fromBackingInt(@as(u32, 1)),
-            .kind = .{ .local_proc = .{ .binder = binder_other_mod, .expr = @fromBackingInt(@as(u32, 102)), .context_anchor = anchor_b } },
+            .kind = .{ .local_proc = .{ .module = .{}, .binder = binder_other_mod, .expr = @fromBackingInt(@as(u32, 102)), .context_anchor = anchor_b } },
             .callable_ty = @fromBackingInt(@as(u32, 0)),
         },
     });
@@ -79915,7 +79916,7 @@ test "local proc method index filters own binders and preserves anchor order" {
         .target = .{
             .module_idx = 7,
             .def_idx = @fromBackingInt(@as(u32, 2)),
-            .kind = .{ .local_proc = .{ .binder = binder_2, .expr = @fromBackingInt(@as(u32, 103)), .context_anchor = anchor_a } },
+            .kind = .{ .local_proc = .{ .module = .{}, .binder = binder_2, .expr = @fromBackingInt(@as(u32, 103)), .context_anchor = anchor_a } },
             .callable_ty = @fromBackingInt(@as(u32, 0)),
         },
     });

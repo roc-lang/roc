@@ -58,10 +58,9 @@ pub fn intern(allocator: Allocator, types: *const checked.CheckedTypeStoreView, 
 
 /// Give each contract the content digest of its proof graph. Contracts that
 /// `intern` placed in one class share the digest of the class's first member.
-/// `owner` is the artifact recording the table. Must run after `intern`.
+/// Must run after `intern`.
 pub fn digestContents(
     allocator: Allocator,
-    owner: checked.ModuleId,
     store: *const checked.CheckedTypeStore,
     names: *const canonical.CanonicalNameStore,
     table: *dispatch.StaticDispatchPlanTable,
@@ -74,7 +73,6 @@ pub fn digestContents(
     @memset(component, unassigned);
     var digester = ContentDigester{
         .allocator = allocator,
-        .owner = owner,
         .store = store,
         .names = names,
         .table = table,
@@ -103,7 +101,6 @@ const unassigned: u32 = 0;
 /// name and targets by their owning artifacts; no module-local id is written.
 const ContentDigester = struct {
     allocator: Allocator,
-    owner: checked.ModuleId,
     store: *const checked.CheckedTypeStore,
     names: *const canonical.CanonicalNameStore,
     table: *const dispatch.StaticDispatchPlanTable,
@@ -366,7 +363,7 @@ const ContentDigester = struct {
                 self.writeU32(@backingInt(procedure.template.template));
             },
             .local_proc => |local| {
-                self.hasher.update(&self.owner.bytes);
+                self.hasher.update(&local.module.bytes);
                 self.writeU32(@backingInt(local.binder));
                 self.writeU32(@backingInt(local.expr));
                 self.writeU32(@backingInt(local.context_anchor));
@@ -794,7 +791,7 @@ fn digestTestContract(padding: usize, shared: bool) (Allocator.Error || error{No
         .generated_codec_calls = .fromBorrowedSlice(&calls),
     };
     try intern(gpa, &types.view(), &table);
-    try digestContents(gpa, .{}, &types, &names, &table);
+    try digestContents(gpa, &types, &names, &table);
     return derivations[0].content;
 }
 
@@ -864,7 +861,7 @@ fn digestTestChain(order: []const u32, comptime method: []const u8, cyclic: bool
         .generated_codec_derivations = .fromBorrowedSlice(&derivations),
         .generated_codec_calls = .fromBorrowedSlice(&calls),
     };
-    try digestContents(gpa, .{}, &types, &names, &table);
+    try digestContents(gpa, &types, &names, &table);
     return derivations[order[0]].content;
 }
 

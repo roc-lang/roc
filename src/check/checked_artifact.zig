@@ -15891,7 +15891,7 @@ const EvidencePass = struct {
         self.plan_table.destructured_uses = .fromOwnedSlice(try self.destructured_uses.toOwnedSlice(self.allocator));
         self.plan_table.template_root_evidence = .fromOwnedSlice(try self.allocator.dupe(?artifact_serialize.Span, self.template_root_evidence));
         try @import("codec_identity.zig").intern(self.allocator, &self.checked_types.store.view(), self.plan_table);
-        try @import("codec_identity.zig").digestContents(self.allocator, self.import_views.current_owner, &self.checked_types.store, self.names, self.plan_table);
+        try @import("codec_identity.zig").digestContents(self.allocator, &self.checked_types.store, self.names, self.plan_table);
         if (builtin.mode == .debug) try self.debugVerifyGeneratedCodecRoleAgreement();
     }
 
@@ -23944,7 +23944,7 @@ const ResolvedDispatchCallableSpecializer = struct {
     /// this module owns the target, else its projection.
     fn projectTargetCallable(self: *ResolvedDispatchCallableSpecializer, target: static_dispatch.MethodTarget) Allocator.Error!CheckedTypeId {
         const target_key = switch (target.kind) {
-            .local_proc => return target.callable_ty,
+            .local_proc => |local| local.module,
             .callable_binding => |binding| binding.module,
             .structural => checkedArtifactInvariant("structural method registry result was published as a direct callable target", .{}),
             .procedure => |procedure| procedure.template.artifact,
@@ -24885,7 +24885,8 @@ fn publishLiteralArgumentRoots(
     }
 
     // The edges: every instantiation of a scheme inside this module.
-    const CalleeRef = union(enum) { template: canonical.ProcedureTemplateRef, scope: DispatchScopeId };
+    const ScopeRef = struct { module: CheckedModuleDigest, id: DispatchScopeId };
+    const CalleeRef = union(enum) { template: canonical.ProcedureTemplateRef, scope: ScopeRef };
     const EdgeRec = struct {
         key: LiteralEdge,
         callee: CalleeRef,
@@ -25001,10 +25002,11 @@ fn publishLiteralArgumentRoots(
                         .monomorphic, .alias, .derived_from_callable => {},
                     },
                     // A method declared in a function body is a use of its
-                    // local procedure, as a lookup of one by name is.
+                    // local procedure, as a lookup of one by name is, in this
+                    // module or in the one that declares the type.
                     .local_proc => |local| if (local.dispatch_scope) |scope_id| try self.add(.{
                         .key = .{ .node = id },
-                        .callee = .{ .scope = scope_id },
+                        .callee = .{ .scope = .{ .module = local.module, .id = scope_id } },
                         .subst = self.plans.site_substitutions.items()[node.subst.start..][0..node.subst.len],
                         .scope = scope,
                         .owner_expr = owner_expr,
@@ -25328,7 +25330,7 @@ fn publishLiteralArgumentRoots(
         fn useInstantiation(self: *@This(), record: ResolvedValueRefRecord) Allocator.Error!?UseInstantiation {
             const binder: CIR.Pattern.Idx = switch (record.ref) {
                 .pattern_binder, .local_value => |binding| binding.binder,
-                .local_proc => |local| return .{ .callee = .{ .scope = local.dispatch_scope orelse return null }, .subst = self.plans.siteSubstitution(record.expr) orelse &.{} },
+                .local_proc => |local| return .{ .callee = .{ .scope = .{ .module = self.owner, .id = local.dispatch_scope orelse return null } }, .subst = self.plans.siteSubstitution(record.expr) orelse &.{} },
                 .top_level_proc, .imported_proc, .promoted_top_level_proc, .platform_required_proc, .hosted_proc, .top_level_const, .imported_const, .selected_hoisted_const, .platform_required_const, .local_param, .local_mutable_version, .platform_required_declaration, .platform_required_checked_error => return .{ .callee = .{ .template = self.templateOfValueRef(record.ref) orelse return null }, .subst = self.plans.siteSubstitution(record.expr) orelse &.{} },
             };
             const formals = self.plans.destructuredUseFormals(record.expr) orelse return null;
@@ -25355,7 +25357,7 @@ fn publishLiteralArgumentRoots(
             try self.siteNodes(site.checked_expr, scope);
             try self.add(.{
                 .key = .{ .use = site.checked_expr },
-                .callee = .{ .scope = site.scope },
+                .callee = .{ .scope = .{ .module = self.owner, .id = site.scope } },
                 .subst = self.plans.siteSubstitution(site.checked_expr) orelse &.{},
                 .scope = scope,
                 .owner_expr = site.checked_expr,
@@ -25598,14 +25600,24 @@ fn publishLiteralArgumentRoots(
                         .artifact = tref.artifact,
                     };
                 },
-                .scope => |id| {
-                    const scope = templates_.dispatch_scopes.items()[@backingInt(id)];
-                    const key: SchemeKey = .{ .scope = @backingInt(id) };
+                .scope => |sref| {
+                    if (sref.module.eql(owner)) {
+                        const key: SchemeKey = .{ .scope = @backingInt(sref.id) };
+                        return .{
+                            .key = key,
+                            .obligations = if (states.getPtr(key)) |state| state.list.items else &.{},
+                            .vars = templates_.scopeSchemeVars(&templates_.dispatch_scopes.items()[@backingInt(sref.id)]),
+                            .artifact = null,
+                        };
+                    }
+                    const view = views.viewForKey(sref.module) orelse checkedArtifactInvariant("a dispatched local procedure's module is not available", .{});
+                    const table = view.checked_procedure_templates;
+                    const scope = &table.dispatch_scopes.items()[@backingInt(sref.id)];
                     return .{
-                        .key = key,
-                        .obligations = if (states.getPtr(key)) |state| state.list.items else &.{},
-                        .vars = templates_.scheme_vars_pool.items()[scope.scheme_vars.start..][0..scope.scheme_vars.len],
-                        .artifact = null,
+                        .key = null,
+                        .obligations = table.scopeLiteralRequirements(scope),
+                        .vars = table.scopeSchemeVars(scope),
+                        .artifact = sref.module,
                     };
                 },
             }
@@ -25638,7 +25650,7 @@ fn publishLiteralArgumentRoots(
     for (edges.items, 0..) |edge, edge_index| {
         const key: SchemeKey = switch (edge.callee) {
             .template => |tref| if (tref.artifact.eql(owner_artifact)) .{ .template = @backingInt(tref.template) } else continue,
-            .scope => |id| .{ .scope = @backingInt(id) },
+            .scope => |sref| if (sref.module.eql(owner_artifact)) .{ .scope = @backingInt(sref.id) } else continue,
         };
         const entry = try callers.getOrPut(allocator, key);
         if (!entry.found_existing) entry.value_ptr.* = .empty;
@@ -40350,6 +40362,7 @@ const MethodBindingTargets = struct {
         if (!self.module_index.reachesStatement(statement)) return null;
         return .{ .target = .{
             .kind = .{ .local_proc = .{
+                .module = self.artifact_key.digest(),
                 .binder = local.binder,
                 .expr = local.expr,
                 .context_anchor = statement,
@@ -43158,6 +43171,7 @@ test "closed direct evidence excludes specialization-dependent nested recipes" {
         .module_idx = 0,
         .def_idx = def_1,
         .kind = .{ .local_proc = .{
+            .module = .{},
             .binder = local_binder,
             .expr = local_expr,
             .context_anchor = context_anchor,
@@ -43223,6 +43237,7 @@ test "template dispatch classification separates direct calls from graph relatio
                 .module_idx = 0,
                 .def_idx = def_1,
                 .kind = .{ .local_proc = .{
+                    .module = .{},
                     .binder = local_binder,
                     .expr = local_expr,
                     .context_anchor = context_anchor,

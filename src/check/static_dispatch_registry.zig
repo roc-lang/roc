@@ -240,6 +240,9 @@ pub fn intrinsicForProcedureDef(module: TypedCIR.Module, def_idx: CIR.Def.Idx) ?
 
 /// Public `LocalProcedureMethodTarget` declaration.
 pub const LocalProcedureMethodTarget = struct {
+    /// The checked module that declares the procedure, whose ids the other
+    /// fields are.
+    module: canonical.CheckedModuleDigest,
     binder: CIR.Pattern.Idx,
     expr: CIR.Expr.Idx,
     /// Exact checked statement whose lexical position declares this target.
@@ -604,7 +607,7 @@ pub const MethodRegistry = struct {
                 } else if (promotedProcedureTargetForMethodBinding(module, local_templates, entry.value)) |promoted| blk: {
                     referenced_callable_var = promoted.callable_var;
                     break :blk promoted.kind;
-                } else if (localProcedureTargetForMethodBinding(module, module_index, entry.key.owner, entry.value)) |local|
+                } else if (localProcedureTargetForMethodBinding(module, owner_artifact, module_index, entry.key.owner, entry.value)) |local|
                     .{ .local_proc = local }
                 else if (try referencedMethodTarget(module, referenced_targets, entry.value)) |referenced| switch (referenced) {
                     // A method bound to a rejected binding is a rejected
@@ -794,6 +797,7 @@ fn unsupportedGeneratedMethodBinding(
 
 fn localProcedureTargetForMethodBinding(
     module: TypedCIR.Module,
+    owner_artifact: canonical.CheckedModuleDigest,
     module_index: anytype,
     owner_statement: CIR.Statement.Idx,
     binding: ModuleEnv.MethodBinding,
@@ -829,6 +833,7 @@ fn localProcedureTargetForMethodBinding(
     }
 
     return .{
+        .module = owner_artifact,
         .binder = decl.pattern,
         .expr = decl.expr,
         .context_anchor = owner_statement,
@@ -3255,6 +3260,7 @@ test "StaticDispatchPlanTable: relocates with a constant number of fixups, opera
                 .module_idx = 7,
                 .def_idx = @fromBackingInt(@intCast(8)),
                 .kind = .{ .local_proc = .{
+                    .module = .{},
                     .binder = @fromBackingInt(@intCast(9)),
                     .expr = @fromBackingInt(@intCast(10)),
                     .context_anchor = @fromBackingInt(@intCast(12)),
@@ -3342,6 +3348,7 @@ fn testMethodTarget(def_idx: CIR.Def.Idx) StoredMethodTarget {
         .def_idx = def_idx,
         .kind = .{
             .local_proc = .{
+                .module = .{},
                 .binder = undefined, // The lookup test only asserts def_idx; target kind is never read.
                 .expr = undefined, // The lookup test only asserts def_idx; target kind is never read.
                 .context_anchor = undefined, // The lookup test only asserts def_idx; target kind is never read.
