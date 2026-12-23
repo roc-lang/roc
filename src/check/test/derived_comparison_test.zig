@@ -91,7 +91,7 @@ test "a comparison stays a dispatch only while its components need evidence" {
     }
     for (test_env.checker.type_schemes.items) |scheme| for (scheme.dispatch_requirements.items) |req| {
         const r = env.types.resolveVar(req.receiver_var);
-        std.debug.print("SCH root={d} method={s} origin={s} codec={any} so={any} content={s} rank={d} recv={d}\n", .{ @backingInt(scheme.root), env.getIdent(req.constraint.fn_name), @tagName(req.constraint.origin), req.deferred_generated_codec, req.structural_origin, @tagName(r.desc.content), @backingInt(r.desc.rank), @backingInt(r.var_) });
+        std.debug.print("SCH root={d} method={s} origin={s} codec={any} so={any} content={s} rank={d} recv={d}\n", .{ @backingInt(scheme.root_var), env.getIdent(req.constraint.fn_name), @tagName(req.constraint.origin), req.deferred_generated_codec, req.structural_origin, @tagName(r.desc.content), @backingInt(r.desc.rank), @backingInt(r.var_) });
     };
     for (env.store.sliceDefs(env.all_defs)) |d| {
         const def = env.store.getDef(d);
