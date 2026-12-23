@@ -2156,7 +2156,6 @@ fn parseElf(arena: Allocator, bytes: []const u8, options: BuildOptions) BuildErr
     return .{ .sections = sections, .symbols = symbols, .relocs = relocs.items, .text_section = text_section, .static_data_section = static_data_section, .x86_64 = machine == EM_X86_64, .branch_target_identification = branch_target_identification };
 }
 
-
 /// The relocation kind of an x86_64 ELF relocation type.
 pub fn classifyX86_64Reloc(r_type: u32) BuildError!RelocKind {
     if (r_type == R_X86_64_64) return .abs64;
@@ -3931,7 +3930,7 @@ test "an AArch64 image claims Branch Target Identification only when every objec
     const both_view = try View.init(both);
     try std.testing.expect(both_view.branchTargetIdentification());
     // The note is a property of each object, never code or data in the image.
-    try std.testing.expect(std.mem.indexOf(u8, both_view.block(), "GNU") == null);
+    try std.testing.expect(std.mem.find(u8, both_view.block(), "GNU") == null);
 
     const mixed = try build(allocator, &.{ guarded, unguarded }, .{ .keep_debug = false, .atoms = .whole });
     defer allocator.free(mixed);
