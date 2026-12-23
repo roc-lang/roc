@@ -712,7 +712,7 @@ const ReadingScope = struct {
 /// whose words it composes.
 const LexicalScope = union(enum) { worker: WorkerId, declaration: *Declaration };
 
-const UnenteredScopes = std.AutoArrayHashMapUnmanaged(checked.DispatchScopeId, *Declaration);
+const UnenteredScopes = collections.DenseMapUnmanaged(checked.DispatchScopeId, *Declaration);
 
 /// The scope declaring a generalized local of a template's body: another
 /// generalized local of it, or the template itself.
@@ -7133,7 +7133,7 @@ pub const Builder = struct {
                 .params = switch (declaration.scope) {
                     .procedure => worker.dictionary_params,
                     .local => |local| local.scheme.dictionaries,
-                    .alias => unreachable,
+                    .alias => unreachable, // the walk outward admits no alias's scope
                 },
                 .requirements = .{ .module = module, .params = if (worker.dict_scope_params.len == 0) &.{} else worker.dict_scope_params[0], .env = self.env },
                 .dicts = &.{},
@@ -7262,7 +7262,7 @@ pub const Builder = struct {
         const holder = try self.lexicalScope(.{ .within = .{ .declaration = declaration } }, forwarded.scope);
         try self.enterLexicalScope(holder);
         const reached: ForwardingTarget = switch (forwarded.edge) {
-            .none => unreachable,
+            .none => unreachable, // returned above
             .use => |expr| blk: {
                 const use: ExprId = @fromBackingInt(@backingInt(expr));
                 const resolved = self.bodies().resolvedRef(use) orelse invariant("a forwarding edge's use resolves to nothing");
