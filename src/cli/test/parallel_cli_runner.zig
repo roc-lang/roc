@@ -3075,6 +3075,14 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type takes what its recursive functions need (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_type_group_codecs.roc", .exit = .success, .stdout_exact = local_type_group_codecs_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type takes what its recursive functions need (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_type_group_codecs.roc", .exit = .success, .stdout_exact = local_type_group_codecs_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type takes what its recursive functions need (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_type_group_codecs.roc", .exit = .success, .stdout_exact = local_type_group_codecs_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a derived comparison or hash uses the evidence of its components (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/derived_component_evidence.roc", .exit = .success, .stdout_exact = derived_component_evidence_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a derived comparison or hash uses the evidence of its components (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/derived_component_evidence.roc", .exit = .success, .stdout_exact = derived_component_evidence_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a derived comparison or hash uses the evidence of its components (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/derived_component_evidence.roc", .exit = .success, .stdout_exact = derived_component_evidence_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a derived comparison or hash uses the evidence of its components (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/derived_component_evidence.roc", .exit = .success, .stdout_exact = derived_component_evidence_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a to_inspect method of a generic type reads polymorphic constants (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/to_inspect_reads_polymorphic_constant.roc", .exit = .success, .stdout_exact = to_inspect_reads_polymorphic_constant_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a to_inspect method of a generic type reads polymorphic constants (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/to_inspect_reads_polymorphic_constant.roc", .exit = .success, .stdout_exact = to_inspect_reads_polymorphic_constant_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a to_inspect method of a generic type reads polymorphic constants (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/to_inspect_reads_polymorphic_constant.roc", .exit = .success, .stdout_exact = to_inspect_reads_polymorphic_constant_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a to_inspect method of a generic type reads polymorphic constants (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/to_inspect_reads_polymorphic_constant.roc", .exit = .success, .stdout_exact = to_inspect_reads_polymorphic_constant_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a local function encodes what a parameter of the function around it returns (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_codec_of_outer_result.roc", .exit = .success, .stdout_exact = local_codec_of_outer_result_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a local function encodes what a parameter of the function around it returns (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_codec_of_outer_result.roc", .exit = .success, .stdout_exact = local_codec_of_outer_result_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a local function encodes what a parameter of the function around it returns (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_codec_of_outer_result.roc", .exit = .success, .stdout_exact = local_codec_of_outer_result_stdout } } },
@@ -12560,6 +12568,31 @@ const local_codec_of_outer_result_stdout =
     \\{"y":0} {"y":"s"}
     \\{"y":{"a":1}}{"y":{"a":1}} {"y":["s"]}{"y":["s"]}
     \\7 s
+    \\
+;
+
+/// `test/echo/derived_component_evidence.roc`'s output.
+const derived_component_evidence_stdout =
+    \\direct: True False
+    \\structure: False True
+    \\marker: True False
+    \\generic marker: True False
+    \\generic list: True False
+    \\recursive: True False
+    \\recursive list: True False
+    \\mutual: True False
+    \\containers: True False
+    \\changing: True False
+    \\constant: True False
+    \\keys: 2 Ok("uno")
+    \\sizes: 2 2 2
+    \\
+;
+
+/// `test/echo/to_inspect_reads_polymorphic_constant.roc`'s output.
+const to_inspect_reads_polymorphic_constant_stdout =
+    \\U(1 5) [U(2 6)] { items: [A(1 1)] }
+    \\C(3) C(3) { items: [C(3)] } { items: [U(2 6)] }
     \\
 ;
 
