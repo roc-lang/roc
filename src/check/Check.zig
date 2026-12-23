@@ -1050,6 +1050,10 @@ implicit_parse_requests: std.ArrayListUnmanaged(ImplicitParseRequest) = .empty,
 /// Tracks bindings whose defining expression is known erroneous and whose
 /// subsequent local lookups must therefore become explicit runtime errors.
 erroneous_value_patterns: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty,
+/// The size of `erroneous_value_patterns` when the erroneous-use sweep last
+/// ran. The set only grows, so an equal size means every use of a name in it
+/// is retired.
+erroneous_patterns_swept: usize = 0,
 /// The value each name was bound from, for the names that bind nothing when
 /// that value is erroneous: an unannotated local assignment's own name, every
 /// name a local destructure binds, every name a `match` branch pattern binds
@@ -2201,6 +2205,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .implicit_parse_mode = .lexical,
     .implicit_parse_requests = .frame_partitioned,
     .erroneous_value_patterns = .settled,
+    .erroneous_patterns_swept = .settled,
     .binder_source_exprs = .keyed,
     .binder_source_path = .scratch,
     .relation_owner = .lexical,
@@ -10693,6 +10698,8 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
     const TagRowTail = struct { row: Var, tail: Var, repeats: bool };
     var tag_row_tails: std.ArrayListUnmanaged(TagRowTail) = .empty;
     defer tag_row_tails.deinit(self.gpa);
+    var mixed_tails: std.ArrayListUnmanaged(Var) = .empty;
+    defer mixed_tails.deinit(self.gpa);
 
     for (row_roots.items) |row_root| {
         seen_names.clearRetainingCapacity();
@@ -10792,6 +10799,7 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
             self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.types.actual_var = tag_row.row;
             self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.actual_region = self.getRegionAt(tag_row.row);
             try invalid_rows.append(self.gpa, tag_row.row);
+            try mixed_tails.append(self.gpa, tag_row.tail);
         } else if (tag_row.repeats) {
             try repeating_rows.append(self.gpa, tag_row.row);
         }
@@ -10822,6 +10830,31 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
     for (invalid_rows.items) |row_root| {
         try self.types.setVarContent(row_root, .err);
     }
+    for (mixed_tails.items) |tail| try self.dropRequirementsOnErroneousRows(tail);
+}
+
+/// Drop each requirement the row variable `tail` states on a tag union that
+/// was rejected because `tail` also ends a record
+/// (`validateSettledValueRows`). The union is no type, so nothing can supply
+/// the method it required; the requirements on the records `tail` ends stay.
+fn dropRequirementsOnErroneousRows(self: *Self, tail: Var) Allocator.Error!void {
+    const content = self.types.resolveVar(tail).desc.content;
+    const range = contentConstraintRange(content) orelse return;
+    var kept: std.ArrayListUnmanaged(StaticDispatchConstraint) = .empty;
+    defer kept.deinit(self.gpa);
+    for (self.types.sliceStaticDispatchConstraints(range)) |constraint| {
+        if (constraint.openRowValue()) |value| {
+            if (self.types.resolveVar(value).desc.content == .err) continue;
+        }
+        try kept.append(self.gpa, constraint);
+    }
+    if (kept.items.len == range.len()) return;
+    const kept_range = try self.types.appendStaticDispatchConstraints(kept.items);
+    try self.types.setVarContent(tail, switch (content) {
+        .rigid => |rigid| .{ .rigid = rigid.withConstraints(kept_range) },
+        .flex => |flex| .{ .flex = flex.withConstraints(kept_range) },
+        .alias, .structure, .field_presence, .err => unreachable, // only a type variable holds requirements
+    });
 }
 
 /// design.md "Row Union Normalization", for the rows a nominal application
@@ -11816,37 +11849,176 @@ fn retireCodeReachingRejectedCycles(self: *Self, rejected: []const Var) Allocato
             (if (reaching.isSet(nodeSlot(expr_idx))) .some(expr_idx) else .none)
         else
             .none;
-        const recorded = try self.erroneous_statements.getOrPut(self.gpa, statement);
-        if (!recorded.found_existing) recorded.value_ptr.* = value;
-        // A rejected statement binds nothing, so the erroneous-use sweep
-        // retires every use of its binders.
-        const view = self.cir.store.statementView(statement);
-        switch (self.cir.store.statementKind(statement)) {
-            .s_decl => try self.poisonPatternBindings(view.s_decl.get(.pattern)),
-            .s_var => try self.poisonPatternBindings(view.s_var.get(.pattern_idx)),
-            .s_for => try self.poisonPatternBindings(view.s_for.get(.patt)),
-            .s_var_uninitialized,
-            .s_reassign,
-            .s_dbg,
-            .s_expr,
-            .s_expect,
-            .s_while,
-            .s_infinite_loop,
-            .s_breakable_loop,
-            .s_return,
-            .s_crash,
-            .s_break,
-            .s_import,
-            .s_alias_decl,
-            .s_nominal_decl,
-            .s_where_alias_decl,
-            .s_type_anno,
-            .s_type_var_alias,
-            .s_runtime_error,
-            => {},
-        }
+        try self.rejectStatement(statement, value);
     }
 }
+
+/// Retire every expression and statement whose checked types still reach an
+/// error once each rejection has retired what it owns. Post-check lowering
+/// instantiates the type of every expression and pattern it lowers, so code
+/// whose types reach an error has no lowering whichever relation made the
+/// error (design.md "Every Rejection Is Explicit Recovery"). A store that has
+/// never held an error does nothing here.
+///
+/// - An expression whose own type, or whose call or dispatch type, reaches an
+///   error is an erroneous value. It evaluates its operands before the first
+///   erroneous one, then crashes.
+/// - A `match` or `for` whose branch or loop pattern reaches one reads a value
+///   of that type, so it is retired the same way.
+/// - A statement binding a pattern whose type reaches one binds nothing.
+fn retireCodeReachingErrors(self: *Self) Allocator.Error!void {
+    if (!self.types.mayContainErrorState()) return;
+    const tags = self.cir.store.nodes.field(.tag);
+    var reach = RejectedCycleReach.init(self);
+    reach.follow_requirements = true;
+    defer reach.deinit();
+    {
+        self.closed_walk_seen.beginTraversal();
+        defer self.closed_walk_seen.endTraversal();
+        for (tags[CIR.Node.first_idx..], CIR.Node.first_idx..) |tag, node_slot| {
+            if (tag == .malformed) continue;
+            _ = try self.visitRejectedCycleNodeRoots(tag, node_slot, &reach);
+        }
+    }
+    if (reach.errors.items.len == 0) return;
+    try reach.markReaching(reach.errors.items);
+    reach.mode = .query;
+
+    var reaching = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, @intCast(self.cir.store.nodes.len()));
+    defer reaching.deinit(self.gpa);
+    for (tags[CIR.Node.first_idx..], CIR.Node.first_idx..) |tag, node_slot| {
+        if (tag == .malformed) continue;
+        reach.reached = false;
+        _ = try self.visitRejectedCycleNodeRoots(tag, node_slot, &reach);
+        if (reach.reached) reaching.set(node_slot);
+    }
+
+    var retired: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
+    defer retired.deinit(self.gpa);
+    var patterns: ErroneousPatternChild = .{ .reaching = &reaching };
+    for (tags[CIR.Node.first_idx..], CIR.Node.first_idx..) |tag, node_slot| {
+        if (!isExprNodeTag(tag)) continue;
+        const expr_idx: CIR.Expr.Idx = @fromBackingInt(@as(u32, @intCast(node_slot)));
+        const kind = self.cir.store.exprKind(expr_idx);
+        // A declaration the host or nothing implements has no body to
+        // retire, and what else is wrong with it is still reported.
+        if (kind == .e_runtime_error or kind == .e_anno_only or kind == .e_hosted_lambda) continue;
+        if (self.cir.store.exprAs(expr_idx, .e_block)) |block| {
+            for (self.cir.store.sliceStatements(block.stmts)) |statement| {
+                if (self.cir.expectSlotDeclUnit(statement) != null) continue;
+                patterns.found = false;
+                try self.visitStatementChildren(statement, &patterns);
+                if (patterns.found) try self.retireStatementReachingError(statement, &reaching);
+            }
+        }
+        var erroneous = reaching.isSet(node_slot);
+        if (!erroneous and (kind == .e_match or kind == .e_for)) {
+            patterns.found = false;
+            try self.visitExprChildren(expr_idx, &patterns);
+            erroneous = patterns.found;
+        }
+        if (!erroneous) continue;
+        self.call_operand_type_error_exprs.items[nodeSlot(expr_idx)] = true;
+        if (self.cir.blockIsExpectValueCapture(expr_idx)) continue;
+        if (self.erroneous_value_exprs.contains(expr_idx)) continue;
+        try self.markErroneousValueExpr(expr_idx);
+        try retired.append(self.gpa, expr_idx);
+    }
+    // Every reaching operand is marked above.
+    for (retired.items) |expr_idx| try self.recordRejectedCycleOperandSequence(expr_idx, &reaching);
+}
+
+/// Reject a statement: the erroneous-value sweep (`poisonErroneousValueExprs`)
+/// replaces it with a runtime error, which evaluates `value`, the statement's
+/// own value expression, when there is one that crashes. A rejected statement
+/// binds nothing, so the erroneous-use sweep retires every use of the names it
+/// binds. Every statement rejection goes through here, so none leaves a use of
+/// a name nothing binds.
+fn rejectStatement(self: *Self, statement: CIR.Statement.Idx, value: collections.OptionalId(CIR.Expr.Idx)) Allocator.Error!void {
+    const recorded = try self.erroneous_statements.getOrPut(self.gpa, statement);
+    if (!recorded.found_existing or value.get() != null) recorded.value_ptr.* = value;
+    try self.poisonRejectedStatementBinders(statement);
+}
+
+/// Mark every name a rejected reassignment introduces as binding nothing. A
+/// destructuring reassignment (`(word, $index) = pair`) can introduce names
+/// beside the variables it reassigns. A variable it reassigns keeps the value
+/// it held, which code before the reassignment reads; its binder is the node
+/// its own declaration made, so it lies outside the reassignment's pattern.
+fn poisonReassignmentBinders(self: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!void {
+    // A pattern that is a lone variable introduces nothing.
+    if (self.cir.store.patternKind(pattern) == .var_assign) return;
+    const region = self.cir.store.getPatternRegion(pattern);
+    var bindings = std.ArrayList(PatternBinding).empty;
+    defer bindings.deinit(self.gpa);
+    try self.collectPatternBindings(pattern, &bindings);
+    for (bindings.items) |binding| {
+        const binder = self.cir.store.getPatternRegion(binding.pattern_idx);
+        if (binder.start.offset < region.start.offset or binder.end.offset > region.end.offset) continue;
+        try self.markErroneousValuePattern(binding.pattern_idx);
+    }
+}
+
+/// Mark every name a rejected statement binds as binding nothing.
+fn poisonRejectedStatementBinders(self: *Self, statement: CIR.Statement.Idx) Allocator.Error!void {
+    const view = self.cir.store.statementView(statement);
+    switch (self.cir.store.statementKind(statement)) {
+        .s_decl => try self.poisonPatternBindings(view.s_decl.get(.pattern)),
+        .s_var => try self.poisonPatternBindings(view.s_var.get(.pattern_idx)),
+        .s_for => try self.poisonPatternBindings(view.s_for.get(.patt)),
+        .s_var_uninitialized => try self.poisonPatternBindings(view.s_var_uninitialized.get(.pattern_idx)),
+        .s_reassign => try self.poisonReassignmentBinders(view.s_reassign.get(.pattern_idx)),
+        .s_dbg,
+        .s_expr,
+        .s_expect,
+        .s_while,
+        .s_infinite_loop,
+        .s_breakable_loop,
+        .s_return,
+        .s_crash,
+        .s_break,
+        .s_import,
+        .s_alias_decl,
+        .s_nominal_decl,
+        .s_where_alias_decl,
+        .s_type_anno,
+        .s_type_var_alias,
+        .s_runtime_error,
+        => {},
+    }
+}
+
+/// Reject a statement binding a pattern whose type reaches an error
+/// (`retireCodeReachingErrors`). Its binders bind nothing.
+fn retireStatementReachingError(
+    self: *Self,
+    statement: CIR.Statement.Idx,
+    reaching: *const std.DynamicBitSetUnmanaged,
+) Allocator.Error!void {
+    if (self.erroneous_statements.contains(statement)) return;
+    const value: collections.OptionalId(CIR.Expr.Idx) = if (self.statementValueExpr(statement)) |expr_idx|
+        (if (reaching.isSet(nodeSlot(expr_idx)) or self.cir.store.exprKind(expr_idx) == .e_runtime_error) .some(expr_idx) else .none)
+    else
+        .none;
+    try self.rejectStatement(statement, value);
+}
+
+/// Whether a pattern that is a direct child of a node reaches an error
+/// (`retireCodeReachingErrors`).
+const ErroneousPatternChild = struct {
+    reaching: *const std.DynamicBitSetUnmanaged,
+    found: bool = false,
+
+    fn expr(_: *ErroneousPatternChild, _: CIR.Expr.Idx) Allocator.Error!void {}
+
+    fn boundPattern(self: *ErroneousPatternChild, pattern: CIR.Pattern.Idx) Allocator.Error!void {
+        if (self.reaching.isSet(nodeSlot(pattern))) self.found = true;
+    }
+
+    fn reassignTarget(self: *ErroneousPatternChild, pattern: CIR.Pattern.Idx) Allocator.Error!void {
+        if (self.reaching.isSet(nodeSlot(pattern))) self.found = true;
+    }
+};
 
 /// `recordRetiredOperandSequence` for an expression
 /// `retireCodeReachingRejectedCycles` retires. A name whose type reaches a
@@ -12019,6 +12191,12 @@ const RejectedCycleReach = struct {
     edges: std.ArrayListUnmanaged(struct { parent: Var, next: u32 }) = .empty,
     /// The resolved variables that reach a rejected variable.
     reaches: collections.DenseMap(Var, void),
+    /// The collected variables whose own content is an error: `.err`, or an
+    /// application of an invalid nominal declaration.
+    errors: std.ArrayListUnmanaged(Var) = .empty,
+    /// Whether a type variable reaches the signatures its method requirements
+    /// state.
+    follow_requirements: bool = false,
 
     const no_edge = std.math.maxInt(u32);
 
@@ -12033,6 +12211,7 @@ const RejectedCycleReach = struct {
     fn deinit(self: *RejectedCycleReach) void {
         self.last_edge.deinit();
         self.edges.deinit(self.checker.gpa);
+        self.errors.deinit(self.checker.gpa);
         self.reaches.deinit();
     }
 
@@ -12061,14 +12240,20 @@ const RejectedCycleReach = struct {
             const parent = stack.pop().?;
             if (try visitOnce(&checker.closed_walk_seen, parent)) continue;
             switch (types.resolveVar(parent).desc.content) {
-                .err, .flex, .rigid, .field_presence => {},
+                .err => try self.errors.append(checker.gpa, parent),
+                .field_presence => {},
+                .flex => |flex| try self.requirements(parent, flex.constraints),
+                .rigid => |rigid| try self.requirements(parent, rigid.constraints),
                 .alias => |alias| {
                     try self.child(parent, types.getAliasBackingVar(alias));
                     for (types.sliceAliasArgs(alias)) |arg| try self.child(parent, arg);
                 },
                 .structure => |flat_type| switch (flat_type) {
                     .tuple => |tuple| for (types.sliceVars(tuple.elems)) |elem| try self.child(parent, elem),
-                    .nominal_type => |nominal| for (types.sliceNominalArgs(nominal)) |arg| try self.child(parent, arg),
+                    .nominal_type => |nominal| {
+                        if (types.nominalDeclIsInvalid(nominal)) try self.errors.append(checker.gpa, parent);
+                        for (types.sliceNominalArgs(nominal)) |arg| try self.child(parent, arg);
+                    },
                     .fn_pure, .fn_effectful, .fn_unbound => |func| {
                         for (types.sliceVars(func.args)) |arg| try self.child(parent, arg);
                         try self.child(parent, func.ret);
@@ -12092,6 +12277,14 @@ const RejectedCycleReach = struct {
                 },
             }
         }
+    }
+
+    /// Lowering instantiates a type variable's method requirements with it,
+    /// so an error in one is an error in the variable. A rejected cycle is not
+    /// followed into them: `varContainsError`, which decides those, is not.
+    fn requirements(self: *RejectedCycleReach, parent: Var, range: StaticDispatchConstraint.SafeList.Range) Allocator.Error!void {
+        if (!self.follow_requirements) return;
+        for (self.checker.types.sliceStaticDispatchConstraints(range)) |constraint| try self.child(parent, constraint.fn_var);
     }
 
     /// Record the edge from `parent` to `child_var`, reversed, and walk it.
@@ -12514,8 +12707,7 @@ fn checkBindingRootsForInfiniteTypes(
         if (!try self.checkForInfiniteType(CIR.Pattern.Idx, root.pattern, reported, rejected)) continue;
         const initialized = root.initialized orelse continue;
         try self.erroneous_value_exprs.put(self.gpa, initialized.expr, {});
-        try self.erroneous_statements.put(self.gpa, initialized.statement, .some(initialized.expr));
-        try self.poisonPatternBindings(root.pattern);
+        try self.rejectStatement(initialized.statement, .some(initialized.expr));
     }
     for (0..self.cir.all_defs.span.len) |def_offset| {
         const def_idx = self.cir.store.defAt(self.cir.all_defs, def_offset);
@@ -20782,21 +20974,6 @@ fn poisonPatternBindings(self: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!
     }
 }
 
-/// Poison the names a rejected reassignment binds for the first time, such as
-/// `count` in `(count, $x) = $x.f()`. The rejected statement is retired, so
-/// those names are bound nowhere and every use of them must be retired too. A
-/// `var` the pattern reassigns keeps its earlier binding and value.
-fn poisonReassignIntroducedBindings(self: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!void {
-    var bindings = std.ArrayList(PatternBinding).empty;
-    defer bindings.deinit(self.gpa);
-    try self.collectPatternBindings(pattern, &bindings);
-    for (bindings.items) |binding| {
-        if (self.cir.store.patternKind(binding.pattern_idx) != .var_assign) {
-            try self.markErroneousValuePattern(binding.pattern_idx);
-        }
-    }
-}
-
 /// Reject the construct that owns a pattern which a judgment made after the
 /// pattern was checked rejected: a literal pattern whose conversion fails, or
 /// a record destructure whose binder relation fails. Such a judgment can run
@@ -20826,15 +21003,11 @@ fn rejectPatternFailureOwner(self: *Self, owner: CIR.Node.Idx) Allocator.Error!v
     // The remaining producer-owned contexts are binding and loop statements.
     // The statement binds nothing and is replaced with a runtime error.
     const stmt_idx: CIR.Statement.Idx = @fromBackingInt(@intCast(@backingInt(owner)));
-    const pattern = switch (self.cir.store.statementKind(stmt_idx)) {
-        .s_decl => self.cir.store.statementView(stmt_idx).s_decl.get(.pattern),
-        inline .s_var, .s_var_uninitialized, .s_reassign => |kind| @field(self.cir.store.statementView(stmt_idx), @tagName(kind)).get(.pattern_idx),
-        .s_for => self.cir.store.statementView(stmt_idx).s_for.get(.patt),
+    switch (self.cir.store.statementKind(stmt_idx)) {
+        .s_decl, .s_var, .s_var_uninitialized, .s_reassign, .s_for => {},
         .s_crash, .s_dbg, .s_expr, .s_expect, .s_while, .s_infinite_loop, .s_breakable_loop, .s_break, .s_return, .s_import, .s_alias_decl, .s_nominal_decl, .s_where_alias_decl, .s_type_anno, .s_type_var_alias, .s_runtime_error => unreachable, // pattern-failure owners that are not expressions or defs are binding or loop statements
-    };
-    try self.poisonPatternBindings(pattern);
-    const recorded = try self.erroneous_statements.getOrPut(self.gpa, stmt_idx);
-    if (!recorded.found_existing) recorded.value_ptr.* = .none;
+    }
+    try self.rejectStatement(stmt_idx, .none);
 }
 
 /// Retire a top-level definition whose pattern was rejected. The binders keep
@@ -38187,8 +38360,7 @@ fn startStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *S
                         // initializer to type it either, the declaration
                         // binds nothing: its binders are erroneous and the
                         // statement becomes an explicit runtime error.
-                        try self.poisonPatternBindings(var_stmt.pattern_idx);
-                        try self.erroneous_statements.put(self.gpa, stmt_idx, .none);
+                        try self.rejectStatement(stmt_idx, .none);
                     } else {
                         _ = try self.unifyInContext(annotation_var, var_pattern_var, env, .type_annotation);
                     }
@@ -38355,8 +38527,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
 
             if (decl_pattern_result.isProblem() or self.types.resolveVar(decl_expr_var).desc.content == .err) {
                 try self.markErroneousValueExpr(decl_stmt.expr);
-                try self.erroneous_statements.put(self.gpa, stmt_idx, .some(decl_stmt.expr));
-                try self.poisonPatternBindings(decl_stmt.pattern);
+                try self.rejectStatement(stmt_idx, .some(decl_stmt.expr));
             }
 
             if (decl_pattern_result.isEstablished()) {
@@ -38477,8 +38648,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             // statement's (`call_operand_type_error_exprs`).
             if (self.call_operand_type_error_exprs.items[nodeSlot(reassign.expr)]) {
                 try self.markErroneousValueExpr(reassign.expr);
-                try self.erroneous_statements.put(self.gpa, stmt_idx, .some(reassign.expr));
-                try self.poisonReassignIntroducedBindings(reassign.pattern_idx);
+                try self.rejectStatement(stmt_idx, .some(reassign.expr));
                 try self.markErroneous(stmt_var);
                 return .done;
             }
@@ -38497,8 +38667,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
 
             if (reassign_pattern_result.isProblem()) {
                 try self.markErroneousValueExpr(reassign.expr);
-                try self.erroneous_statements.put(self.gpa, stmt_idx, .some(reassign.expr));
-                try self.poisonReassignIntroducedBindings(reassign.pattern_idx);
+                try self.rejectStatement(stmt_idx, .some(reassign.expr));
             }
 
             _ = try self.unify(stmt_var, reassign_expr_var, env);
@@ -38555,7 +38724,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             // the expression's erroneous type.
             if (self.call_operand_type_error_exprs.items[nodeSlot(expr.expr)]) {
                 try self.markErroneousValueExpr(expr.expr);
-                try self.erroneous_statements.put(self.gpa, stmt_idx, .some(expr.expr));
+                try self.rejectStatement(stmt_idx, .some(expr.expr));
                 try self.markErroneous(stmt_var);
                 return .done;
             }
@@ -38597,7 +38766,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             // becomes the evaluation of the operand's runtime error.
             if (self.call_operand_type_error_exprs.items[nodeSlot(expr.expr)]) {
                 try self.markErroneousValueExpr(expr.expr);
-                try self.erroneous_statements.put(self.gpa, stmt_idx, .some(expr.expr));
+                try self.rejectStatement(stmt_idx, .some(expr.expr));
                 try self.markErroneous(stmt_var);
                 return .done;
             }
@@ -47314,6 +47483,7 @@ fn evaluatedLambda(self: *const Self, expr: CIR.Expr.Idx) ?@FieldType(CIR.Expr, 
 }
 
 fn poisonErroneousValueUses(self: *Self) Allocator.Error!void {
+    self.erroneous_patterns_swept = self.erroneous_value_patterns.count();
     // Mismatch poisoning is the only way a use's own occurrence becomes
     // erroneous, and it always reports a type problem, so a module without
     // problems has no occurrence to retire.
@@ -47363,10 +47533,7 @@ fn retireForLoopsOverLateRejectedIterables(self: *Self) Allocator.Error!void {
         // statement that evaluates it.
         try self.erroneous_value_exprs.put(self.gpa, loop.iterable, {});
         switch (loop.owner) {
-            .statement => |stmt_idx| {
-                const recorded = try self.erroneous_statements.getOrPut(self.gpa, stmt_idx);
-                if (!recorded.found_existing) recorded.value_ptr.* = .some(loop.iterable);
-            },
+            .statement => |stmt_idx| try self.rejectStatement(stmt_idx, .some(loop.iterable)),
             .expr => |expr_idx| {
                 if (self.cir.store.exprKind(expr_idx) == .e_runtime_error) continue;
                 const diagnostic_idx = try self.cir.addDiagnostic(.{ .erroneous_value_expr = .{
@@ -47413,8 +47580,7 @@ fn retireConsumersOfLateErroneousOperands(self: *Self) Allocator.Error!void {
                     continue;
                 }
                 try self.markErroneousValueExpr(statement.operand);
-                const recorded = try self.erroneous_statements.getOrPut(self.gpa, statement.statement);
-                if (!recorded.found_existing) recorded.value_ptr.* = .some(statement.operand);
+                try self.rejectStatement(statement.statement, .some(statement.operand));
             },
         }
         _ = self.late_rejectable_operand_consumers.swapRemove(index);
@@ -47493,8 +47659,15 @@ fn retireErroneousExpectCaptures(self: *Self) Allocator.Error!void {
 
 fn poisonErroneousValueExprs(self: *Self) Allocator.Error!void {
     try self.retireErroneousExpectCaptures();
+    try self.retireCodeReachingErrors();
     try self.retireForLoopsOverLateRejectedIterables();
-    try self.retireConsumersOfLateErroneousOperands();
+    while (true) {
+        try self.retireConsumersOfLateErroneousOperands();
+        // A rejection above can leave names binding nothing. Retiring their
+        // uses can leave another consumer with an erroneous operand.
+        if (self.erroneous_value_patterns.count() == self.erroneous_patterns_swept) break;
+        try self.poisonErroneousValueUses();
+    }
     try self.endEvaluatedOperandsAtLateErroneousOperands();
 
     var rejected_defs = self.rejected_destructure_defs.iterator();
@@ -68362,6 +68535,17 @@ const ParseFormatMethodVar = struct {
     dispatcher_name: Ident.Idx,
 };
 
+/// What a derived codec finds when it looks up one of its format's methods
+/// (`formatMethodForEncoding`).
+const FormatMethodLookup = union(enum) {
+    method: ParseFormatMethodVar,
+    missing,
+    /// The method's own type is an error that was reported where the method
+    /// is declared, so a codec that needs the method is rejected without
+    /// another report.
+    erroneous,
+};
+
 const BuiltinEncodeSpecDecl = enum {
     bool,
     str,
@@ -68519,13 +68703,13 @@ fn encodeFormatMethodName(self: *Self, decl: BuiltinEncodeSpecDecl) Allocator.Er
 /// chain, and that nominal type's declaration owns the methods, so the lookup
 /// follows aliases while the instantiation keeps the alias the format was
 /// written through.
-fn parseFormatMethodVarForEncoding(
+fn formatMethodForEncoding(
     self: *Self,
     encoding_var: Var,
     method_name: Ident.Idx,
     env: *Env,
     region: Region,
-) Allocator.Error!?ParseFormatMethodVar {
+) Allocator.Error!FormatMethodLookup {
     const resolved = self.types.resolveThroughAliases(encoding_var);
     return switch (resolved.desc.content) {
         .structure => |structure| switch (structure) {
@@ -68541,11 +68725,13 @@ fn parseFormatMethodVarForEncoding(
                     nominal.sourceDeclOptional(),
                     self.cir,
                     method_name,
-                ) orelse break :blk null;
-                break :blk .{
-                    .var_ = try self.instantiateGeneratedFormatMethodTarget(method_lookup, encoding_var, env, region),
+                ) orelse break :blk .missing;
+                const method_var = try self.instantiateGeneratedFormatMethodTarget(method_lookup, encoding_var, env, region);
+                if (try self.varReachesError(method_var)) break :blk .erroneous;
+                break :blk .{ .method = .{
+                    .var_ = method_var,
                     .dispatcher_name = nominal.ident.ident_idx,
-                };
+                } };
             },
             .record,
             .tuple,
@@ -68555,11 +68741,11 @@ fn parseFormatMethodVarForEncoding(
             .empty_record,
             .tag_union,
             .empty_tag_union,
-            => null,
+            => .missing,
         },
         .alias => unreachable, // resolveThroughAliases follows alias backings until the content is not an alias
-        .err => null,
-        .flex, .rigid, .field_presence => null,
+        .err => .missing,
+        .flex, .rigid, .field_presence => .missing,
     };
 }
 
@@ -68666,8 +68852,10 @@ fn beginParseFormatMethod(
     };
     const dispatchers_start = self.instantiation_dispatchers.items.len;
     const deferred_start = env.deferred_static_dispatch_constraints.items().len;
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) };
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) },
+        .erroneous => return .{ .done = .reported_error },
     };
     // Settle the format's declared error before relating it to the contract,
     // including methods which call generated tag-payload parsers.
@@ -68741,8 +68929,10 @@ fn validateEncodeFormatMethod(
     region: Region,
 ) Allocator.Error!DerivedParseValidation {
     const method_name = try self.encodeFormatMethodName(spec_decl);
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return try self.reportDerivedParseMissingMethod(encoding_var, method_name, constraint, env);
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return try self.reportDerivedParseMissingMethod(encoding_var, method_name, constraint, env),
+        .erroneous => return .reported_error,
     };
     const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, err_var), env, region);
     const expected_fn = switch (spec_decl) {
@@ -68805,8 +68995,10 @@ fn validateEncodeKeyStartMethod(
     const env = inputs.env;
     const region = inputs.region;
     const method_name = try self.protocolMethodName("encode_key_start");
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, inputs.constraint, env, inputs.failure_expr);
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, inputs.constraint, env, inputs.failure_expr),
+        .erroneous => return .reported_error,
     };
     const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, inputs.err_var), env, region);
     const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ encoding_var, state_var }, expected_ret), env, region);
@@ -68853,8 +69045,10 @@ fn beginParseDictProtocolMethod(
     };
     const dispatchers_start = self.instantiation_dispatchers.items.len;
     const deferred_start = env.deferred_static_dispatch_constraints.items().len;
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) };
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) },
+        .erroneous => return .{ .done = .reported_error },
     };
     const parent_result = self.tryArgsFromVar(expected_ret).?;
     const child_err_var = try self.fresh(env, region);
@@ -68899,8 +69093,10 @@ fn beginParseKeyMethod(
     const method_name = try @constCast(self.cir).insertIdent(base.Ident.for_text(method_text));
     const dispatchers_start = self.instantiation_dispatchers.items.len;
     const deferred_start = env.deferred_static_dispatch_constraints.items().len;
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) };
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) },
+        .erroneous => return .{ .done = .reported_error },
     };
     const child_err_var = try self.fresh(env, region);
     const expected_ret = try self.freshParseResultTryVar(key_var, state_var, child_err_var, env, region);
@@ -68940,8 +69136,10 @@ fn validateEncodeKeyMethod(
 ) Allocator.Error!DerivedParseValidation {
     const method_text = try self.dictKeyMethodText(key_var, "encode") orelse return .ok;
     const method_name = try @constCast(self.cir).insertIdent(base.Ident.for_text(method_text));
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return try self.reportDerivedParseMissingMethod(encoding_var, method_name, constraint, env);
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return try self.reportDerivedParseMissingMethod(encoding_var, method_name, constraint, env),
+        .erroneous => return .reported_error,
     };
     const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, err_var), env, region);
     const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ encoding_var, key_var, state_var }, expected_ret), env, region);
@@ -69087,8 +69285,10 @@ fn beginParseErrorMethod(
     if (self.hasReusableGeneratedCodecCall(method_name, inputs.walk)) return .{ .done = .ok };
     const dispatchers_start = self.instantiation_dispatchers.items.len;
     const deferred_start = env.deferred_static_dispatch_constraints.items().len;
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, inputs.constraint, env, inputs.failure_expr) };
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, inputs.constraint, env, inputs.failure_expr) },
+        .erroneous => return .{ .done = .reported_error },
     };
     const argument_var = switch (kind) {
         .missing_field => try self.freshStr(env, region),
@@ -69131,8 +69331,10 @@ fn beginSkipRecordFieldMethod(self: *Self, inputs: DerivedCodecInputs) Allocator
     if (self.hasReusableGeneratedCodecCall(method_name, inputs.walk)) return .{ .done = .ok };
     const dispatchers_start = self.instantiation_dispatchers.items.len;
     const deferred_start = env.deferred_static_dispatch_constraints.items().len;
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) };
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) },
+        .erroneous => return .{ .done = .reported_error },
     };
     const child_err_var = try self.fresh(env, region);
     const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, child_err_var), env, region);
@@ -69171,8 +69373,10 @@ fn validateRenameFieldMethod(
 ) Allocator.Error!DerivedParseValidation {
     const method_name = try self.protocolMethodName("rename_field");
     if (self.hasReusableGeneratedCodecCall(method_name, walk)) return .ok;
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr);
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr),
+        .erroneous => return .reported_error,
     };
     const str_var = try self.freshStr(env, region);
     const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ encoding_var, str_var }, str_var), env, region);
@@ -70345,6 +70549,8 @@ fn stepDerivedParseNominal(
     const dispatchers_start = self.instantiation_dispatchers.items.len;
     const deferred_start = env.deferred_static_dispatch_constraints.items().len;
     const method_var = try self.instantiateGeneratedCodecMethodTarget(method_lookup, nominal_var, expected_fn, env, region);
+    // An error in the method's own type was reported where it is declared.
+    if (try self.varReachesError(method_var)) return .{ .done = .reported_error };
     const result = try self.unifyInContext(method_var, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(nominal_var),
@@ -70700,6 +70906,8 @@ fn validateGeneratedNominalMethodCall(
     ) orelse return try self.reportDerivedParseMissingMethod(dispatcher_var, method_name, constraint, env);
     const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(arg_vars, ret_var), env, region);
     const method_var = try self.instantiateGeneratedCodecMethodTarget(method_lookup, dispatcher_var, expected_fn, env, region);
+    // An error in the method's own type was reported where it is declared.
+    if (try self.varReachesError(method_var)) return .reported_error;
     const result = try self.unifyInContext(method_var, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(dispatcher_var),
@@ -71049,6 +71257,8 @@ fn stepDerivedEncodeNominal(
     const expected_runtime_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ nominal_var, state_var }, expected_ret), env, region);
     const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{encoding_var}, expected_runtime_fn), env, region);
     const method_var = try self.instantiateGeneratedCodecMethodTarget(method_lookup, nominal_var, expected_fn, env, region);
+    // An error in the method's own type was reported where it is declared.
+    if (try self.varReachesError(method_var)) return .{ .done = .reported_error };
     const result = try self.unifyInContext(method_var, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(nominal_var),
