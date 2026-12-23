@@ -377,7 +377,7 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 				(ty-lookup (name "Wrapped") (local)))))
 	(d-let
 		(p-assign (ident "foos"))
-		(e-call (constraint-fn-var 684)
+		(e-call (constraint-fn-var 671)
 			(e-lookup-local
 				(p-assign (ident "accept")))
 			(e-list
@@ -396,7 +396,7 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 									(e-num (value "789"))))))))))
 	(d-let
 		(p-assign (ident "wrapped"))
-		(e-call (constraint-fn-var 697)
+		(e-call (constraint-fn-var 681)
 			(e-lookup-local
 				(p-assign (ident "accept_wrapped")))
 			(e-record
@@ -511,7 +511,7 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_1"))
-												(e-call (constraint-fn-var 749)
+												(e-call (constraint-fn-var 720)
 													(e-lookup-external
 														(builtin))
 													(e-block
@@ -534,7 +534,7 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 														(args
 															(p-assign (ident "sum"))
 															(p-assign (ident "foo")))
-														(e-dispatch-call (method "plus") (constraint-fn-var 747)
+														(e-dispatch-call (method "plus") (constraint-fn-var 718)
 															(receiver
 																(e-lookup-local
 																	(p-assign (ident "sum"))))
@@ -574,15 +574,15 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 					(e-expect-err (snippet "expect List.fold(foos, 0, |sum, foo| sum + foo.b) == 799")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 770)
+								(e-call (constraint-fn-var 737)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 773)
+								(e-call (constraint-fn-var 740)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))
-								(e-call (constraint-fn-var 776)
+								(e-call (constraint-fn-var 744)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_2")))))))))))
@@ -627,7 +627,7 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_2"))
-												(e-call (constraint-fn-var 797)
+												(e-call (constraint-fn-var 758)
 													(e-lookup-external
 														(builtin))
 													(e-block
@@ -667,7 +667,7 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 														(args
 															(p-assign (ident "sum"))
 															(p-assign (ident "foo")))
-														(e-dispatch-call (method "plus") (constraint-fn-var 747)
+														(e-dispatch-call (method "plus") (constraint-fn-var 718)
 															(receiver
 																(e-lookup-local
 																	(p-assign (ident "sum"))))
@@ -707,19 +707,19 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 					(e-expect-err (snippet "expect List.fold(wrapped.items, 0, |sum, foo| sum + foo.b) == 799")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 810)
+								(e-call (constraint-fn-var 769)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_3"))))
-								(e-call (constraint-fn-var 813)
+								(e-call (constraint-fn-var 772)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_4"))))
-								(e-call (constraint-fn-var 816)
+								(e-call (constraint-fn-var 775)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_5"))))
-								(e-call (constraint-fn-var 819)
+								(e-call (constraint-fn-var 779)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_6")))))))))))
@@ -764,7 +764,7 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_2"))
-												(e-call (constraint-fn-var 840)
+												(e-call (constraint-fn-var 793)
 													(e-lookup-external
 														(builtin))
 													(e-block
@@ -804,7 +804,7 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 														(args
 															(p-assign (ident "sum"))
 															(p-assign (ident "foo")))
-														(e-dispatch-call (method "plus") (constraint-fn-var 747)
+														(e-dispatch-call (method "plus") (constraint-fn-var 718)
 															(receiver
 																(e-lookup-local
 																	(p-assign (ident "sum"))))
@@ -844,19 +844,19 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 					(e-expect-err (snippet "expect List.fold(updated.items, 0, |sum, foo| sum + foo.b) == 799")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 853)
+								(e-call (constraint-fn-var 804)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_7"))))
-								(e-call (constraint-fn-var 856)
+								(e-call (constraint-fn-var 807)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_8"))))
-								(e-call (constraint-fn-var 859)
+								(e-call (constraint-fn-var 810)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_9"))))
-								(e-call (constraint-fn-var 862)
+								(e-call (constraint-fn-var 814)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_10")))))))))))
@@ -901,7 +901,7 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_2"))
-												(e-call (constraint-fn-var 887)
+												(e-call (constraint-fn-var 830)
 													(e-lookup-external
 														(builtin))
 													(e-block
@@ -941,7 +941,7 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 														(args
 															(p-assign (ident "sum"))
 															(p-assign (ident "foo")))
-														(e-dispatch-call (method "plus") (constraint-fn-var 747)
+														(e-dispatch-call (method "plus") (constraint-fn-var 718)
 															(receiver
 																(e-lookup-local
 																	(p-assign (ident "sum"))))
@@ -981,19 +981,19 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 					(e-expect-err (snippet "expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 900)
+								(e-call (constraint-fn-var 841)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_11"))))
-								(e-call (constraint-fn-var 903)
+								(e-call (constraint-fn-var 844)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_12"))))
-								(e-call (constraint-fn-var 906)
+								(e-call (constraint-fn-var 847)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_13"))))
-								(e-call (constraint-fn-var 909)
+								(e-call (constraint-fn-var 851)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_14"))))))))))))

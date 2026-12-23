@@ -76,9 +76,9 @@ main! = |_args| {
 				(p-assign (ident "_args")))
 			(e-block
 				(s-dbg
-					(e-dispatch-call (method "insert") (constraint-fn-var 254)
+					(e-dispatch-call (method "insert") (constraint-fn-var 244)
 						(receiver
-							(e-call (constraint-fn-var 252)
+							(e-call (constraint-fn-var 242)
 								(e-lookup-external
 									(builtin))))
 						(args

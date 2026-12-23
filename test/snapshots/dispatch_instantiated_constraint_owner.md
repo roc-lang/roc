@@ -119,7 +119,7 @@ expect f([1].first())
 		(e-lambda
 			(args
 				(p-assign (ident "r")))
-			(e-dispatch-call (method "is_ok") (constraint-fn-var 268)
+			(e-dispatch-call (method "is_ok") (constraint-fn-var 265)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "r"))))
@@ -131,7 +131,7 @@ expect f([1].first())
 				(p-assign (ident "a")))
 			(e-field-access
 				(receiver
-					(e-call (constraint-fn-var 273)
+					(e-call (constraint-fn-var 270)
 						(e-lookup-local
 							(p-assign (ident "g")))
 						(e-lookup-local
@@ -165,11 +165,11 @@ expect f([1].first())
 					(e-expect-err (snippet "expect f([1].first())")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 329)
+								(e-call (constraint-fn-var 316)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 332)
+								(e-call (constraint-fn-var 320)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))

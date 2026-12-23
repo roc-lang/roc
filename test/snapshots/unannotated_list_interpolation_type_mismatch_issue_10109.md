@@ -131,7 +131,7 @@ expect f(["a"]) == "x"
 			(e-block
 				(s-let
 					(p-assign (ident "inner"))
-					(e-dispatch-call (method "map") (constraint-fn-var 308)
+					(e-dispatch-call (method "map") (constraint-fn-var 303)
 						(receiver
 							(e-lookup-local
 								(p-assign (ident "list"))))
@@ -144,7 +144,7 @@ expect f(["a"]) == "x"
 										(p-assign (ident "#interp_0"))
 										(e-lookup-local
 											(p-assign (ident "x"))))
-									(e-interpolation (constraint-fn-var 294) (dispatcher-var 14)
+									(e-interpolation (constraint-fn-var 289) (dispatcher-var 14)
 										(first
 											(e-literal (string "")))
 										(parts
@@ -156,7 +156,7 @@ expect f(["a"]) == "x"
 						(p-assign (ident "#interp_1"))
 						(e-lookup-local
 							(p-assign (ident "inner"))))
-					(e-interpolation (constraint-fn-var 320) (dispatcher-var 24)
+					(e-interpolation (constraint-fn-var 313) (dispatcher-var 24)
 						(first
 							(e-literal (string "<tr>")))
 						(parts
@@ -190,7 +190,7 @@ expect f(["a"]) == "x"
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 358)
+												(e-call (constraint-fn-var 345)
 													(e-runtime-error (tag "erroneous_value_expr"))
 													(e-list
 														(elems
@@ -226,11 +226,11 @@ expect f(["a"]) == "x"
 					(e-expect-err (snippet "expect f(["a"]) == "x"")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 377)
+								(e-call (constraint-fn-var 361)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 380)
+								(e-call (constraint-fn-var 365)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))

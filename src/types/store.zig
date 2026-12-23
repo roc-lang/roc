@@ -725,35 +725,20 @@ pub const Store = struct {
         self.tags.sealView();
     }
 
-    /// Canonicalize the solved store (`canonicalizeForSeal`), flattening
-    /// every row, then close its gaps and seal it (`sealCanonicalizing`).
-    pub fn canonicalizeAndSeal(self: *Self, idents: *const base.Ident.Store, fixed_vars: u64, holders: anytype) Allocator.Error!void {
-        try self.sealCanonicalizing(idents, {}, fixed_vars, holders);
-    }
-
-    /// Canonicalize the solved store (`canonicalizeForSeal`), flattening the
-    /// rows `roots` reaches, then close its gaps and seal it
-    /// (`sealCanonicalizing`). Checking calls this once, when it finishes a
-    /// module. `roots.forEach(visitor)` names every variable a reader of the
-    /// sealed store may start from, through `visitor.visit(Var)`,
-    /// `visitor.visitRequired(?Var, comptime []const u8)` and
-    /// `visitor.visitLeading(u32)`, the last naming every variable below a
-    /// count. The store itself adds its nominal declarations' backings.
-    pub fn canonicalizeAndSealReached(self: *Self, idents: *const base.Ident.Store, roots: anytype, fixed_vars: u64, holders: anytype) Allocator.Error!void {
-        try self.sealCanonicalizing(idents, roots, fixed_vars, holders);
-    }
-
-    /// Canonicalize the solved store, close the gaps its dead entries leave
-    /// (`closeSealGaps`), renumber everything `holders` holds to match, then
-    /// seal it.
+    /// Canonicalize the solved store, keep only the classes something can
+    /// still read, close the gaps the rest leave (`closeSealGaps`), renumber
+    /// everything `holders` holds to match, then seal it. Checking calls this
+    /// once, when it finishes a module.
     ///
     /// Variables below `fixed_vars` keep their numbers: canonicalization made
     /// them, and a CIR node's type variable is the node's own number.
     /// `holders` is the owner of every variable and static-dispatch
     /// constraint index recorded outside the store before sealing: its
     /// `visitSealHolders(visitor)` hands each one to the visitor, once to
-    /// keep it alive and once to renumber it (`SealHolderVisitor`).
-    fn sealCanonicalizing(self: *Self, idents: *const base.Ident.Store, roots: anytype, fixed_vars: u64, holders: anytype) Allocator.Error!void {
+    /// keep it alive and once to renumber it (`SealHolderVisitor`). A reader
+    /// of the sealed store starts from one of those, from a variable below
+    /// `fixed_vars`, or from a nominal declaration.
+    pub fn canonicalizeAndSeal(self: *Self, idents: *const base.Ident.Store, fixed_vars: u64, holders: anytype) Allocator.Error!void {
         self.debugAssertUnsealed();
         if (std.debug.runtime_safety and self.probe_open) base.invariant("a type store was canonicalized with a probe open", .{});
         // Canonicalization renumbers classes, and no report reads a closing
@@ -763,8 +748,7 @@ pub const Store = struct {
         var columns = try SealColumns.init(self, fixed_vars);
         defer columns.deinit(self.gpa);
         holders.visitSealHolders(SealHolderVisitor(.keep){ .columns = &columns });
-        try self.canonicalizeForSeal(idents, roots, &columns);
-        self.keepConstraintRows(&columns);
+        try self.canonicalizeForSeal(idents, @intCast(fixed_vars), &columns);
         try columns.finish(self);
         self.closeSealGaps(&columns);
         holders.visitSealHolders(SealHolderVisitor(.renumber){ .columns = &columns });
@@ -773,20 +757,18 @@ pub const Store = struct {
 
     /// The last rewrite of a solved store before its gaps close. Every class
     /// comes to be stored at its checked representative, and every other slot
-    /// names that representative directly; every variable a descriptor, a
-    /// type argument or field pool, or a nominal declaration holds becomes
-    /// its class's checked representative; and every record and tag union row
-    /// `roots` reaches absorbs the rows its extension chain reaches, so such
-    /// a row's extension is never itself a row. A reader of the sealed store
-    /// therefore receives representatives as children and reads each row it
-    /// can reach in one piece. A row no root reaches keeps its chain: nothing
-    /// reads it. With no roots (`{}`), every row is flattened. A
-    /// static-dispatch constraint keeps its own function variable: checking
-    /// recorded that variable at the dispatch site, so it identifies the
-    /// constraint, and a reader resolves it (one slot read). Every live
-    /// class and its representative survive, and each class keeps the pool
-    /// and identity rows its canonical descriptor names (`SealColumns`).
-    fn canonicalizeForSeal(self: *Self, idents: *const base.Ident.Store, roots: anytype, columns: *SealColumns) Allocator.Error!void {
+    /// names that representative directly. The classes a reader can reach are
+    /// then traced (`SealTracer`), and only those survive: the solver's
+    /// working classes, such as instantiations merged away or superseded, die
+    /// here. In each survivor, every variable its descriptor holds inline
+    /// becomes its class's checked representative, and every record and tag
+    /// union row absorbs the rows its extension chain reaches, so a row's
+    /// extension is never itself a row. A reader of the sealed store
+    /// therefore receives representatives as children and reads each row in
+    /// one piece. A static-dispatch constraint keeps its own function
+    /// variable: checking recorded that variable at the dispatch site, so it
+    /// identifies the constraint, and a reader resolves it (one slot read).
+    fn canonicalizeForSeal(self: *Self, idents: *const base.Ident.Store, fixed_vars: u32, columns: *SealColumns) Allocator.Error!void {
         // One pass over the slots. A slot not yet visited still reaches its
         // class's old storage root, which holds the descriptor until it is
         // visited itself, and a visited slot reaches the representative,
@@ -800,22 +782,14 @@ pub const Store = struct {
             std.debug.assert(!self.descs.getWord(storage.desc_idx).marked());
             self.slots.set(varToSlotIdx(representative), .{ .root = storage.desc_idx });
             if (representative != slotIdxToVar(slot_idx)) self.slots.set(slot_idx, .{ .redirect = representative });
-            columns.descs.keep(@backingInt(storage.desc_idx));
         }
 
-        for (self.nominal_decls.items()) |*decl| {
-            decl.backing = self.representativeVar(decl.backing);
-            columns.var_pool.keepRange(@backingInt(decl.formals.start), decl.formals.count);
-        }
+        try self.traceForSeal(idents, fixed_vars, columns);
 
-        // One pass over the live descriptors, in index order, reading each
-        // one's kind. Only a function, a record and a tag union hold a
-        // variable inline (a return or an extension), so only those are read
-        // past their word. Resolving a row's extension also tells whether it
-        // is itself a row: such a row has a chain to absorb. Each descriptor
-        // keeps its representative.
-        var chained: std.ArrayListUnmanaged(DescStore.Idx) = .empty;
-        defer chained.deinit(self.gpa);
+        // Every row is final. Only a function, a record and a tag union hold
+        // a variable inline (a return or an extension), so only those are
+        // read past their word before each survivor keeps its representative
+        // and the pool rows and identity row it names.
         var live = columns.descs.bits.iterator(.{});
         while (live.next()) |index| {
             const desc_idx: DescStore.Idx = @fromBackingInt(@intCast(index));
@@ -826,74 +800,44 @@ pub const Store = struct {
                     const ret: Var = @fromBackingInt(self.descs.getPayloadWord(desc_idx, Desc.fn_ret_payload_word));
                     self.setInlineVarForSeal(desc_idx, Desc.fn_ret_payload_word, self.representativeVar(ret));
                 },
-                .record, .tag_union => |kind| {
-                    const stored: Var = @fromBackingInt(self.descs.getPayloadWord(desc_idx, Desc.row_ext_payload_word));
-                    const ext = self.findStorageRoot(stored);
-                    self.setInlineVarForSeal(desc_idx, Desc.row_ext_payload_word, representativeOf(ext));
-                    if (self.descs.getWord(ext.desc_idx).kind == kind) try chained.append(self.gpa, desc_idx);
+                .record, .tag_union => {
+                    const ext: Var = @fromBackingInt(self.descs.getPayloadWord(desc_idx, Desc.row_ext_payload_word));
+                    self.setInlineVarForSeal(desc_idx, Desc.row_ext_payload_word, self.representativeVar(ext));
                 },
             }
+            columns.keepRowsOf(self, desc_idx);
         }
-        if (chained.items.len != 0) try self.flattenRowsForSeal(idents, roots, chained.items);
-
-        // Once every row is final, each live descriptor keeps the pool rows
-        // and identity row it names.
-        live = columns.descs.bits.iterator(.{});
-        while (live.next()) |index| columns.keepRowsOf(self, @fromBackingInt(@intCast(index)));
     }
 
-    /// Flatten the rows of `chained`, each a record or tag union whose
-    /// extension is itself a row: every one of them with no `roots`, and
-    /// those `roots` reaches otherwise.
-    fn flattenRowsForSeal(self: *Self, idents: *const base.Ident.Store, roots: anytype, chained: []const DescStore.Idx) Allocator.Error!void {
+    /// Mark every class a reader of the sealed store can reach, flattening
+    /// each row on the way. A reader starts from a variable below
+    /// `fixed_vars`, from a variable or a constraint a holder names, or from
+    /// a nominal declaration. It also finds a constraint by the function
+    /// variable checking recorded at its dispatch site, searching the whole
+    /// pool, so a constraint whose function variable a holder names survives
+    /// too, whichever class holds it.
+    fn traceForSeal(self: *Self, idents: *const base.Ident.Store, fixed_vars: u32, columns: *SealColumns) Allocator.Error!void {
         var flattener = RowFlattener{ .store = self, .idents = idents };
         defer flattener.deinit();
-        if (@TypeOf(roots) == void) {
-            // A chain's segments are read as stored: one flattened already
-            // has absorbed its own chain, and one not yet reached has not.
-            for (chained) |desc_idx| try flattener.flatten(desc_idx);
-            return;
-        }
-        var reached = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, self.descs.backing.len());
-        defer reached.deinit(self.gpa);
-        var tracer = SealTracer{ .flattener = &flattener, .reached = &reached };
+        var tracer = SealTracer{ .flattener = &flattener, .columns = columns };
         defer tracer.pending.deinit(self.gpa);
-        for (self.nominal_decls.items()) |decl| try tracer.visit(decl.backing);
-        try roots.forEach(&tracer);
-        while (tracer.pending.pop()) |desc_idx| try tracer.expand(desc_idx);
-    }
-
-    /// Keep every static-dispatch constraint row a holder can still reach,
-    /// and what each one names. A live flex or rigid keeps its own rows
-    /// (`SealColumns.keepRowsOf`), and an explicit constraint index keeps its
-    /// row. A reader also finds a constraint by the function variable checking
-    /// recorded at its dispatch site, searching the whole pool, so a row whose
-    /// function variable a holder names survives too, whichever class holds
-    /// it. A surviving constraint keeps its function variable, its numeral
-    /// facts and its interpolation metadata, and that metadata keeps its item
-    /// variable and its parts with their variables.
-    fn keepConstraintRows(self: *const Self, columns: *SealColumns) void {
-        const constraints = self.static_dispatch_constraints.items();
-        for (constraints, 0..) |constraint, index| {
-            if (!columns.constraints.survives(index) and columns.holder_vars.isSet(@backingInt(constraint.fn_var))) columns.constraints.keep(index);
+        for (0..fixed_vars) |raw| try tracer.visit(@fromBackingInt(@intCast(raw)));
+        var held = columns.holder_vars.iterator(.{});
+        while (held.next()) |raw| try tracer.visit(@fromBackingInt(@intCast(raw)));
+        for (self.nominal_decls.items()) |*decl| {
+            decl.backing = self.representativeVar(decl.backing);
+            try tracer.visit(decl.backing);
+            columns.var_pool.keepRange(@backingInt(decl.formals.start), decl.formals.count);
+            for (self.sliceVars(decl.formals)) |formal| try tracer.visit(formal);
         }
-        var kept = columns.constraints.bits.iterator(.{});
-        while (kept.next()) |index| {
-            const constraint = constraints[index];
-            columns.vars.keep(@backingInt(constraint.fn_var));
-            if (constraint.openRowValue()) |value| columns.vars.keep(@backingInt(value));
-            if (constraint.numeralIdx().get()) |numeral| columns.numeral_infos.keep(@backingInt(numeral));
-            const metadata_idx = constraint.interpolationIdx().get() orelse continue;
-            if (columns.interpolation_metadata.survives(@backingInt(metadata_idx))) continue;
-            columns.interpolation_metadata.keep(@backingInt(metadata_idx));
-            const metadata = self.interpolation_metadata.get(metadata_idx).*;
-            columns.vars.keep(@backingInt(metadata.item_var));
-            const parts_start: usize = @backingInt(metadata.interpolated_parts.start);
-            columns.interpolation_parts.keepRange(parts_start, metadata.interpolated_parts.count);
-            for (self.interpolation_parts.items()[parts_start..][0..metadata.interpolated_parts.count]) |part| {
-                columns.vars.keep(@backingInt(part.var_));
+        for (self.static_dispatch_constraints.items(), 0..) |constraint, index| {
+            if (!columns.constraints.survives(index)) {
+                if (!columns.holder_vars.isSet(@backingInt(constraint.fn_var))) continue;
+                columns.constraints.keep(index);
             }
+            try tracer.keepConstraintParts(constraint);
         }
+        while (tracer.pending.pop()) |desc_idx| try tracer.expand(desc_idx);
     }
 
     /// Close the gaps the dead entries of every column `columns` covers
@@ -1150,8 +1094,8 @@ pub const Store = struct {
     /// The survivors of every column sealing closes the gaps of, and how each
     /// descriptor's rows are kept and renumbered.
     pub const SealColumns = struct {
-        /// Slots: every variable below the fixed count, every class's
-        /// representative, and every variable a holder or a surviving
+        /// Slots: every variable below the fixed count, every surviving
+        /// class's representative, and every variable a holder or a surviving
         /// constraint names.
         vars: SealSurvivors,
         /// The variables holders outside the store name.
@@ -1265,11 +1209,8 @@ pub const Store = struct {
             const row = store.descs.getRow(desc_idx);
             const p = row.payload;
             switch (row.word.kind) {
-                .field_presence, .err, .empty_record, .empty_tag_union => {},
-                .flex, .rigid => {
-                    const constraints = Desc.variableConstraints(row);
-                    self.constraints.keepRange(@backingInt(constraints.start), constraints.count);
-                },
+                // The trace kept a variable's constraint rows.
+                .flex, .rigid, .field_presence, .err, .empty_record, .empty_tag_union => {},
                 .alias => {
                     self.alias_identities.keep(p[0]);
                     self.keepStoredVarRange(store, p[1]);
@@ -1335,7 +1276,8 @@ pub const Store = struct {
         }
     };
 
-    /// Flattens the chained rows of a store being canonicalized.
+    /// Flattens the rows of a store being canonicalized whose extensions are
+    /// themselves rows.
     const RowFlattener = struct {
         store: *Self,
         idents: *const base.Ident.Store,
@@ -1395,19 +1337,19 @@ pub const Store = struct {
         }
     };
 
-    /// Walks every descriptor a sealed store's readers can reach from its
-    /// roots, flattening each row it reaches before reading the row's
-    /// children.
+    /// Walks every descriptor a sealed store's readers can reach, marking it
+    /// and each constraint row it holds as survivors, and flattening each row
+    /// it reaches before reading the row's children.
     const SealTracer = struct {
         flattener: *RowFlattener,
-        reached: *std.DynamicBitSetUnmanaged,
+        columns: *SealColumns,
         pending: std.ArrayListUnmanaged(DescStore.Idx) = .empty,
 
-        pub fn visit(self: *SealTracer, var_: Var) Allocator.Error!void {
+        fn visit(self: *SealTracer, var_: Var) Allocator.Error!void {
             const store = self.flattener.store;
             const desc_idx = store.resolveDescIdx(var_);
-            if (self.reached.isSet(@backingInt(desc_idx))) return;
-            self.reached.set(@backingInt(desc_idx));
+            if (self.columns.descs.survives(@backingInt(desc_idx))) return;
+            self.columns.descs.keep(@backingInt(desc_idx));
             switch (store.descs.getWord(desc_idx).kind) {
                 // These hold no variable.
                 .field_presence, .err, .empty_record, .empty_tag_union => {},
@@ -1415,26 +1357,47 @@ pub const Store = struct {
             }
         }
 
-        pub fn visitRequired(self: *SealTracer, var_: ?Var, comptime _: []const u8) Allocator.Error!void {
-            if (var_) |required| try self.visit(required);
+        /// Keep what a surviving constraint row names: its function variable
+        /// and its open row value as themselves, its numeral facts, and its
+        /// interpolation metadata with the item variable and the parts.
+        fn keepConstraintParts(self: *SealTracer, constraint: StaticDispatchConstraint) Allocator.Error!void {
+            const store = self.flattener.store;
+            const columns = self.columns;
+            try self.keepVar(constraint.fn_var);
+            if (constraint.openRowValue()) |value| try self.keepVar(value);
+            if (constraint.numeralIdx().get()) |numeral| columns.numeral_infos.keep(@backingInt(numeral));
+            const metadata_idx = constraint.interpolationIdx().get() orelse return;
+            if (columns.interpolation_metadata.survives(@backingInt(metadata_idx))) return;
+            columns.interpolation_metadata.keep(@backingInt(metadata_idx));
+            const metadata = store.interpolation_metadata.get(metadata_idx).*;
+            try self.keepVar(metadata.item_var);
+            const parts_start: usize = @backingInt(metadata.interpolated_parts.start);
+            columns.interpolation_parts.keepRange(parts_start, metadata.interpolated_parts.count);
+            for (store.interpolation_parts.items()[parts_start..][0..metadata.interpolated_parts.count]) |part| try self.keepVar(part.var_);
         }
 
-        /// Visit every variable below `count`.
-        pub fn visitLeading(self: *SealTracer, count: u32) Allocator.Error!void {
-            for (0..count) |raw| try self.visit(@fromBackingInt(@intCast(raw)));
+        /// Keep `var_` as itself, with its class.
+        fn keepVar(self: *SealTracer, var_: Var) Allocator.Error!void {
+            self.columns.vars.keep(@backingInt(var_));
+            try self.visit(var_);
         }
 
         fn expand(self: *SealTracer, desc_idx: DescStore.Idx) Allocator.Error!void {
             const store = self.flattener.store;
             switch (store.descs.getWord(desc_idx).kind) {
                 .field_presence, .err, .empty_record, .empty_tag_union => unreachable, // `visit` queues only descriptors that hold a variable
-                .flex, .rigid => for (store.sliceStaticDispatchConstraints(store.variableConstraintsAt(desc_idx))) |constraint| {
-                    try self.visit(constraint.fn_var);
+                .flex, .rigid => {
+                    const constraints = store.variableConstraintsAt(desc_idx);
+                    for (store.sliceStaticDispatchConstraints(constraints), @backingInt(constraints.start)..) |constraint, index| {
+                        if (self.columns.constraints.survives(index)) continue;
+                        self.columns.constraints.keep(index);
+                        try self.keepConstraintParts(constraint);
+                    }
                 },
                 .alias => {
                     const alias = store.aliasAt(desc_idx);
                     try self.visit(store.getAliasBackingVar(alias));
-                    for (store.sliceAliasArgs(alias)) |arg| try self.visit(arg);
+                    for (store.sliceAliasAllArgs(alias)) |arg| try self.visit(arg);
                 },
                 .tuple => for (store.sliceVars(store.tupleAt(desc_idx).elems)) |elem| try self.visit(elem),
                 .nominal_type => for (store.sliceNominalArgs(store.nominalAt(desc_idx))) |arg| try self.visit(arg),
@@ -1442,6 +1405,8 @@ pub const Store = struct {
                     const func = store.funcAt(desc_idx);
                     for (store.sliceVars(func.args)) |arg| try self.visit(arg);
                     try self.visit(func.ret);
+                    // An importer copies a function's effect dependencies.
+                    for (store.sliceVars(func.effect_deps)) |dep| try self.visit(dep);
                 },
                 .record => {
                     try self.flattener.flatten(desc_idx);
@@ -5797,6 +5762,79 @@ test "sealing renumbers the variables above the canonical ones and what holders 
             .redirect => |target| try std.testing.expect(store.getSlot(target) == .root),
         }
     }
+}
+
+test "sealing keeps the classes a reader can reach and drops the solver's own" {
+    const gpa = std.testing.allocator;
+    var idents = try base.Ident.Store.initCapacity(gpa, 4);
+    defer idents.deinit(gpa);
+    const method = try idents.insert(gpa, base.Ident.for_text("m"));
+    const a_name = try idents.insert(gpa, base.Ident.for_text("a"));
+    const b_name = try idents.insert(gpa, base.Ident.for_text("b"));
+
+    var store = try Store.init(gpa);
+    defer store.deinit();
+    const node = try store.fresh();
+    const canonical_vars = store.len();
+
+    // The solver's own classes: a function over a tuple, and a record row
+    // that extends another. Nothing outside the store names any of them.
+    const lone = try store.fresh();
+    const lone_tuple = try store.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = try store.appendVars(&.{ lone, lone }) } } });
+    _ = try store.freshFromContent(try store.mkFuncPure(&.{lone_tuple}, lone));
+    const lone_row = try store.freshFromContent(.{ .structure = .{ .record = .{
+        .fields = try store.appendRecordFields(&.{.{ .name = b_name, .presence = .required(lone) }}),
+        .ext = lone,
+    } } });
+    _ = try store.freshFromContent(.{ .structure = .{ .record = .{
+        .fields = try store.appendRecordFields(&.{.{ .name = a_name, .presence = .required(lone) }}),
+        .ext = lone_row,
+    } } });
+
+    // What a reader reaches: a chained row through a holder's variable, and
+    // a function and its effect dependency through a constraint row that only
+    // a holder's index names.
+    const elem = try store.fresh();
+    const tail = try store.freshFromContent(.{ .structure = .empty_record });
+    const inner = try store.freshFromContent(.{ .structure = .{ .record = .{
+        .fields = try store.appendRecordFields(&.{.{ .name = b_name, .presence = .required(elem) }}),
+        .ext = tail,
+    } } });
+    const row = try store.freshFromContent(.{ .structure = .{ .record = .{
+        .fields = try store.appendRecordFields(&.{.{ .name = a_name, .presence = .required(node) }}),
+        .ext = inner,
+    } } });
+    const effect_dep = try store.freshFromContent(try store.mkFuncPure(&.{}, elem));
+    const constraint_fn = try store.freshFromContent(.{ .structure = .{ .fn_unbound = .{
+        .args = try store.appendVars(&.{ elem, node }),
+        .ret = elem,
+        .effect_deps = try store.appendVars(&.{effect_dep}),
+    } } });
+    const constraints = try store.appendStaticDispatchConstraints(&.{.{ .fn_name = method, .fn_var = constraint_fn, .origin = .method_call }});
+
+    var holders = TestSealHolders{ .raw = @backingInt(row), .typed = node, .constraint_index = @backingInt(constraints.start) };
+    try store.canonicalizeAndSeal(&idents, canonical_vars, &holders);
+
+    // The node, the element, the row, its tail, the constraint's function and
+    // its effect dependency. The row absorbed `inner`, whose own class nothing
+    // names after that.
+    try std.testing.expectEqual(@as(u32, 6), store.descs.backing.len());
+    try std.testing.expectEqual(@as(usize, 6), store.len());
+    try std.testing.expectEqual(node, holders.typed);
+    const record = store.resolveVar(@fromBackingInt(holders.raw)).desc.content.structure.record;
+    const fields = store.getRecordFieldsSlice(record.fields);
+    try std.testing.expectEqual(@as(usize, 2), fields.len);
+    try std.testing.expectEqual(a_name, fields.items(.name)[0]);
+    try std.testing.expectEqual(b_name, fields.items(.name)[1]);
+    try std.testing.expectEqual(node, fields.items(.presence)[0].var_);
+    try std.testing.expect(store.resolveVar(record.ext).desc.content.structure == .empty_record);
+    const constraint = store.getStaticDispatchConstraintAt(holders.constraint_index);
+    const func = store.resolveVar(constraint.fn_var).desc.content.structure.fn_unbound;
+    const kept_elem = fields.items(.presence)[1].var_;
+    try std.testing.expectEqualSlices(Var, &.{ kept_elem, node }, store.sliceVars(func.args));
+    const deps = store.sliceVars(func.effect_deps);
+    try std.testing.expectEqual(@as(usize, 1), deps.len);
+    try std.testing.expectEqual(kept_elem, store.resolveVar(deps[0]).desc.content.structure.fn_pure.ret);
 }
 
 test "sealing drops dead descriptors and renumbers the slots and selections naming survivors" {

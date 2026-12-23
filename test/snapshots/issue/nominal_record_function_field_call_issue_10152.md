@@ -63,7 +63,7 @@ NO CHANGE
 		(e-lambda
 			(args
 				(p-assign (ident "rec")))
-			(e-call (constraint-fn-var 239)
+			(e-call (constraint-fn-var 229)
 				(e-field-access
 					(receiver
 						(e-lookup-local

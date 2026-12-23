@@ -145,7 +145,7 @@ NO CHANGE
 								(p-assign (ident "person"))))
 						(segments
 							(segment (name "age") (mode "required")))))
-				(e-interpolation (constraint-fn-var 277) (dispatcher-var 19)
+				(e-interpolation (constraint-fn-var 268) (dispatcher-var 19)
 					(first
 						(e-literal (string "")))
 					(parts
@@ -163,7 +163,7 @@ NO CHANGE
 			(e-block
 				(s-let
 					(p-assign (ident "s"))
-					(e-call (constraint-fn-var 303)
+					(e-call (constraint-fn-var 291)
 						(e-lookup-local
 							(p-assign (ident "describe")))
 						(e-lookup-local
@@ -171,12 +171,12 @@ NO CHANGE
 				(s-let
 					(p-assign (ident "x"))
 					(e-runtime-error (tag "erroneous_value_expr")))
-				(e-call (constraint-fn-var 312)
+				(e-call (constraint-fn-var 298)
 					(e-lookup-external
 						(builtin))
 					(e-lookup-local
 						(p-assign (ident "s")))
-					(e-dispatch-call (method "to_str") (constraint-fn-var 309)
+					(e-dispatch-call (method "to_str") (constraint-fn-var 295)
 						(receiver
 							(e-lookup-local
 								(p-assign (ident "x"))))

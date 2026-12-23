@@ -103,11 +103,11 @@ NO CHANGE
 					(e-expect-err (snippet "expect data == "hello world"")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 282)
+								(e-call (constraint-fn-var 270)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 285)
+								(e-call (constraint-fn-var 274)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))

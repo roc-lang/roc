@@ -168,7 +168,7 @@ NO CHANGE
 				(e-block
 					(s-reassign
 						(p-var-assign (ident "sum_"))
-						(e-dispatch-call (method "plus") (constraint-fn-var 322)
+						(e-dispatch-call (method "plus") (constraint-fn-var 317)
 							(receiver
 								(e-lookup-local
 									(p-var-assign (ident "sum_"))))
@@ -179,7 +179,7 @@ NO CHANGE
 						(e-if
 							(if-branches
 								(if-branch
-									(e-dispatch-call (method "is_gt") (constraint-fn-var 323)
+									(e-dispatch-call (method "is_gt") (constraint-fn-var 319)
 										(receiver
 											(e-lookup-local
 												(p-assign (ident "n"))))
@@ -196,7 +196,7 @@ NO CHANGE
 								(e-block
 									(e-empty_record)))))
 					(e-empty_record)))
-			(e-dispatch-call (method "plus") (constraint-fn-var 326)
+			(e-dispatch-call (method "plus") (constraint-fn-var 322)
 				(receiver
 					(e-lookup-local
 						(p-var-assign (ident "sum_"))))
@@ -263,11 +263,11 @@ NO CHANGE
 					(e-expect-err (snippet "expect result == 31")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 358)
+								(e-call (constraint-fn-var 341)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 361)
+								(e-call (constraint-fn-var 345)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))

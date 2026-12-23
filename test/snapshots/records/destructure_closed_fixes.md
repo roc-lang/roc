@@ -153,9 +153,9 @@ NO CHANGE
 						(record-destruct (label "z") (ident "z")
 							(required
 								(p-assign (ident "z")))))))
-			(e-dispatch-call (method "plus") (constraint-fn-var 349)
+			(e-dispatch-call (method "plus") (constraint-fn-var 312)
 				(receiver
-					(e-dispatch-call (method "plus") (constraint-fn-var 348)
+					(e-dispatch-call (method "plus") (constraint-fn-var 311)
 						(receiver
 							(e-lookup-local
 								(p-assign (ident "x"))))
@@ -190,7 +190,7 @@ NO CHANGE
 						(record-destruct (label "z") (ident "z")
 							(sub-pattern
 								(p-underscore))))))
-			(e-dispatch-call (method "plus") (constraint-fn-var 358)
+			(e-dispatch-call (method "plus") (constraint-fn-var 322)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "x"))))
@@ -222,7 +222,7 @@ NO CHANGE
 						(record-destruct (label "#others") (ident "#others")
 							(rest-pattern
 								(p-underscore))))))
-			(e-dispatch-call (method "plus") (constraint-fn-var 363)
+			(e-dispatch-call (method "plus") (constraint-fn-var 327)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "x"))))
@@ -254,9 +254,9 @@ NO CHANGE
 						(record-destruct (label "rest") (ident "rest")
 							(rest-pattern
 								(p-assign (ident "rest")))))))
-			(e-dispatch-call (method "plus") (constraint-fn-var 350)
+			(e-dispatch-call (method "plus") (constraint-fn-var 313)
 				(receiver
-					(e-dispatch-call (method "plus") (constraint-fn-var 370)
+					(e-dispatch-call (method "plus") (constraint-fn-var 332)
 						(receiver
 							(e-lookup-local
 								(p-assign (ident "x"))))

@@ -16737,17 +16737,13 @@ const CanonicalVars = struct {
     regions: VarRegions.Mark,
 };
 
-/// Canonicalize and seal the solved type store, flattening the rows the
-/// module's checked output can name and closing the gaps its dead entries
-/// leave (design.md "Sealing"). The variables canonicalization made keep
+/// Canonicalize and seal the solved type store, which keeps only the classes
+/// the module's checked output can reach (design.md "Sealing"). The variables canonicalization made keep
 /// their numbers; every variable and constraint index checking recorded
 /// outside the store is renumbered with it.
 pub fn sealTypes(self: *Self) std.mem.Allocator.Error!void {
     const canonical = self.canonical_vars orelse base.invariant("a type store was sealed before checking began", .{});
-    try self.types.canonicalizeAndSealReached(self.cir.getIdentStoreConst(), SealRoots{
-        .env = self.cir,
-        .node_vars = @intCast(@min(self.cir.store.nodes.len(), self.types.len())),
-    }, canonical.count, SealHolders{ .cir = self.cir, .problems = &self.problems });
+    try self.types.canonicalizeAndSeal(self.cir.getIdentStoreConst(), canonical.count, SealHolders{ .cir = self.cir, .problems = &self.problems });
     // Sealing renumbered every variable checking made; their regions served
     // only checking, which has finished.
     self.var_regions.truncate(canonical.regions);
@@ -16763,46 +16759,6 @@ const SealHolders = struct {
     pub fn visitSealHolders(self: SealHolders, visitor: anytype) void {
         self.cir.visitSealHolders(visitor);
         self.problems.visitSealHolders(visitor);
-    }
-};
-
-/// Every variable a reader of the module's sealed type store may start from:
-/// each CIR node's own variable, and each variable a node or a recorded
-/// checker output names besides.
-const SealRoots = struct {
-    env: *const ModuleEnv,
-    /// How many CIR nodes have a variable of their own.
-    node_vars: u32,
-
-    pub fn forEach(self: SealRoots, visitor: anytype) std.mem.Allocator.Error!void {
-        const env = self.env;
-        const node_count: u32 = @intCast(env.store.nodes.len());
-        try visitor.visitLeading(self.node_vars);
-        var node_idx: u32 = CIR.Node.first_idx;
-        while (node_idx < node_count) : (node_idx += 1) {
-            const expr_idx: CIR.Expr.Idx = @fromBackingInt(@intCast(node_idx));
-            switch (output_type_roots.nodeTypeRoots(env.store.nodes.get(@fromBackingInt(@intCast(node_idx))).tag)) {
-                .call => try output_type_roots.forEachCallTypeRoot(env, expr_idx, visitor),
-                .static_dispatch => try output_type_roots.forEachStaticDispatchTypeRoot(env, expr_idx, visitor),
-                .none => {},
-            }
-        }
-        for (env.for_loop_dispatch_plans.items()) |plan| try output_type_roots.forEachForLoopDispatchTypeRoot(plan, visitor);
-        try output_type_roots.forEachLiteralDispatchTypeRoot(env, visitor);
-        try output_type_roots.forEachRecordedTypeRoot(env, visitor);
-        try output_type_roots.forEachSchemeUseTypeRoot(env, visitor);
-        for (env.scheme_uses.items()) |record| try visitor.visit(@fromBackingInt(@intCast(record.scheme_root)));
-        for (env.row_coerced_results.items()) |result| try visitor.visit(@fromBackingInt(@intCast(result.wide_var)));
-        for (env.inspect_override_instances.items()) |instance| try visitor.visit(instance.callableVar());
-        for (env.dispatch_relation_merges.items()) |merge| {
-            try visitor.visit(@fromBackingInt(@intCast(merge.dropped_fn_var)));
-            try visitor.visit(@fromBackingInt(@intCast(merge.retained_fn_var)));
-        }
-        for (env.generated_codec_recurrences.items()) |recurrence| {
-            try visitor.visit(@fromBackingInt(@intCast(recurrence.constraint_fn_var)));
-            try visitor.visit(@fromBackingInt(@intCast(recurrence.derivation_source_fn_var)));
-        }
-        for (env.rejected_static_dispatches.items()) |rejected| try visitor.visit(@fromBackingInt(@intCast(rejected.constraint_fn_var)));
     }
 };
 

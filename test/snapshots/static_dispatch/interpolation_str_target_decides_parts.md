@@ -133,7 +133,7 @@ NO CHANGE
 							(field (name "age")
 								(e-typed-int (value "36") (type "U64"))))))
 				(s-expr
-					(e-call (constraint-fn-var 293)
+					(e-call (constraint-fn-var 279)
 						(e-lookup-local
 							(p-assign (ident "echo!")))
 						(e-block

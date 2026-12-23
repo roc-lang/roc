@@ -143,7 +143,7 @@ expect sumResult == 10
 					(e-block
 						(s-reassign
 							(p-var-assign (ident "$state"))
-							(e-call (constraint-fn-var 336)
+							(e-call (constraint-fn-var 327)
 								(e-lookup-local
 									(p-assign (ident "step")))
 								(e-lookup-local
@@ -166,7 +166,7 @@ expect sumResult == 10
 				(ty-rigid-var-lookup (ty-rigid-var (name "state"))))))
 	(d-let
 		(p-assign (ident "sumResult"))
-		(e-call (constraint-fn-var 346)
+		(e-call (constraint-fn-var 335)
 			(e-lookup-local
 				(p-assign (ident "fold")))
 			(e-list
@@ -180,7 +180,7 @@ expect sumResult == 10
 				(args
 					(p-assign (ident "acc"))
 					(p-assign (ident "x")))
-				(e-dispatch-call (method "plus") (constraint-fn-var 344)
+				(e-dispatch-call (method "plus") (constraint-fn-var 333)
 					(receiver
 						(e-lookup-local
 							(p-assign (ident "acc"))))
@@ -247,11 +247,11 @@ expect sumResult == 10
 					(e-expect-err (snippet "expect sumResult == 10")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 374)
+								(e-call (constraint-fn-var 354)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 377)
+								(e-call (constraint-fn-var 358)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))
