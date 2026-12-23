@@ -2182,6 +2182,9 @@ test "a local live into a shared continuation from two arms merges there" {
         pub fn slotSize(self: @This(), local: LocalId) u32 {
             return self.inner.slotSize(local);
         }
+        pub fn slotAlignment(self: @This(), local: LocalId) u32 {
+            return self.inner.slotAlignment(local);
+        }
         pub fn callAccess(self: @This(), call: @FieldType(lir.LIR.CFStmt, "assign_call"), operand: CallOperand) Access {
             return self.inner.callAccess(call, operand);
         }
