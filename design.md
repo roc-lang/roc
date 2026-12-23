@@ -11513,17 +11513,23 @@ other, exactly as if the program had written `x.component == y.component`:
 checking validates it, reports it when it is missing, and records its
 evidence, and no later stage selects its method again.
 
-- **Checking** gives each component of a derived comparison a relation of its
-  own and records it (`ModuleEnv.StructuralComponent`): the derived relation,
-  the component's relation, and the method both are of. The components of a
-  record, tuple, or tag union are its fields, items, and payloads, through any
-  nesting of such types. An application of a nominal with a derived marker
-  (`is_eq : _`) whose backing dispatches its components
-  (`derivedBackingDispatches`) is itself a relation, which holds the
-  components of its backing at the application's arguments. One comparison
-  derives each application once, and a repeat links to the relation the
-  application already has, so a recursive type's derivation is a cyclic graph
-  as finite as the type's applications.
+- **Checking** leaves a comparison or hash of a record, tuple, or tag union a
+  dispatch while its type can still change. Once types settle, one with no
+  recorded component becomes the structural operation later stages decompose
+  (`Check.finalizeDerivedComparisonExprs`), as does an equality with a tag
+  that has no payload, which compares discriminants alone. One with components
+  stays a dispatch, whose plan carries their evidence.
+- **Components.** Checking gives each component of a derived comparison a
+  relation of its own and records it (`ModuleEnv.StructuralComponent`): the
+  derived relation, the component's relation, and the method both are of. The
+  components of a record, tuple, or tag union are its fields, items, and
+  payloads, through any nesting of such types. An application of a nominal with
+  a derived marker (`is_eq : _`) whose backing dispatches its components
+  (`derivedBackingDispatches`) is itself a relation, which holds the components
+  of its backing at the application's arguments. One comparison derives each
+  application once, and a repeat links to the relation the application already
+  has, so a recursive type's derivation is a cyclic graph as finite as the
+  type's applications.
 - **Publication** gives each derived comparison with components a derivation
   contract, of the same form a generated codec has
   (`GeneratedCodecDerivation` with the kind `equality` or `hash`), whose calls
@@ -21683,7 +21689,12 @@ those types with dictionaries resolved from types
 (`Program.resolveRequirement`) and converts the literal there. Its frames
 compose their dictionaries at the first read too, so a derived codec or map
 requirement of a scope, which no conversion reads, is never resolved from a
-type.
+type. Generic code composes the descriptor of an open nominal type with the
+methods it carries, and a `to_inspect` among them can read a polymorphic
+constant at the type's own arguments (Polymorphic Constants). The thunk of a
+value whose type is open there is generic over the worker's scheme: it is one
+worker for every such composition, and captures a type table of the
+descriptors the scheme's variables take, as any other generic entry does.
 
 The types such an instantiation's scheme takes (`Program.instantiateTarget`)
 are first those its callable type relates, then those its own requirements

@@ -5414,7 +5414,7 @@ pub const Builder = struct {
         };
         if (index >= scope.literal_requirements.len) invariant("an edge named a literal argument its scope does not have");
         switch (deferred) {
-            .thunks => |thunks| return try self.composeDictionary(try self.program.literalThunkWorker(thunks.owner, thunks.bound, index), &.{}),
+            .thunks => |thunks| return try self.composeLiteralThunk(try self.program.literalThunkWorker(thunks.owner, thunks.bound, index), thunks.bound),
             .edge => |edge| {
                 const saved_module = self.module;
                 const saved_view = self.view;
@@ -5518,7 +5518,7 @@ pub const Builder = struct {
         const entries = try self.program.literalThunks(self.allocator, worker_id, bound);
         defer self.allocator.free(entries);
         if (entries.len != out.len) invariant("a worker's literal arguments differ from its scopes' literal_requirements");
-        for (entries, out) |entry, *literal| literal.* = try self.composeDictionary(entry, &.{});
+        for (entries, out) |entry, *literal| literal.* = try self.composeLiteralThunk(entry, bound);
     }
 
     /// Literal argument `index` of `worker_id` whose scheme takes `bound`,
@@ -5527,7 +5527,17 @@ pub const Builder = struct {
         const entries = try self.program.literalThunks(self.allocator, worker_id, bound);
         defer self.allocator.free(entries);
         if (index >= entries.len) invariant("a worker's literal arguments differ from its scopes' literal_requirements");
-        return try self.composeDictionary(entries[index], &.{});
+        return try self.composeLiteralThunk(entries[index], bound);
+    }
+
+    /// The callable of literal argument `thunk` of a worker whose scheme takes
+    /// `bound`: a thunk generic over its target's scheme
+    /// (`WorkerKey.literal_thunk`), whose variables are the first of that
+    /// worker's, captures the descriptors of the types they take, and any
+    /// other captures nothing.
+    fn composeLiteralThunk(self: *Builder, thunk: WorkerId, bound: []const TypeId) Allocator.Error!Word {
+        const descs = self.program.inputLayout(thunk).own.descs;
+        return try self.composeDictionary(thunk, if (descs == 0) &.{} else try self.descWords(bound[0..descs]));
     }
 
     /// The workers whose own scopes are the scopes of `worker_id`, innermost
@@ -5680,8 +5690,10 @@ pub const Builder = struct {
     /// literal converted there.
     pub fn lowerLiteralThunkBody(self: *Builder, key: @FieldType(lower.WorkerKey, "literal_thunk")) Allocator.Error!void {
         const worker = self.currentWorker().*;
-        const start = try self.beginErasedWorker(&.{}, .none);
+        const generic = self.program.inputCount(self.worker_id) != 0;
+        const start = try self.beginErasedWorker(if (generic) &.{.opaque_ptr} else &.{}, .none);
         defer self.allocator.free(start.captures);
+        if (generic) try self.beginTable(start.captures[0]);
         var ret_layout: layout.Idx = undefined;
         if (try self.closed(worker.ret)) {
             ret_layout = try self.program.layouts.layoutOf(worker.ret);
@@ -6679,7 +6691,7 @@ pub const Builder = struct {
             const bound_all = try std.mem.concat(self.allocator, TypeId, &.{ scope.bound, own_types });
             defer self.allocator.free(bound_all);
             for (literals, 0..) |*literal, index| {
-                literal.* = try self.composeDictionary(try self.program.literalThunkWorker(callee, bound_all, @intCast(index)), &.{});
+                literal.* = try self.composeLiteralThunk(try self.program.literalThunkWorker(callee, bound_all, @intCast(index)), bound_all);
             }
         }
         const inputs = try self.lambdaInputs(callee, scope.table, try std.mem.concat(arena, Word, &.{ own_descs, dicts, literals }));

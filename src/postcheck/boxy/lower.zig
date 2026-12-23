@@ -421,7 +421,10 @@ pub const WorkerKey = union(enum) {
     /// `target` instantiated at the types `bound` (a tuple type of them):
     /// an erased worker with no arguments producing the literal's converted
     /// value (design.md "Literal Arguments"), for an instantiation checking
-    /// recorded no edge for.
+    /// recorded no edge for. A thunk whose value's type mentions a variable of
+    /// the body composing it is generic over the target's scheme: `bound` is
+    /// the scheme's own variables, and it captures their descriptors
+    /// (`literalThunkWorker`).
     literal_thunk: struct { target: WorkerId, bound: TypeId, literal_requirement: u32 },
     /// The thunk of literal argument root `root` of `module` in the
     /// compile-time program evaluating it: an erased worker with no
@@ -4738,17 +4741,24 @@ pub const Program = struct {
                 }
             }
         }
-        const bound_ty = try self.store.intern(.{ .tuple = bound });
-        const key: WorkerKey = .{ .literal_thunk = .{ .target = target, .bound = bound_ty, .literal_requirement = literal_requirement } };
-        if (self.worker_ids.get(key)) |existing| return existing;
         const target_worker = self.worker(target).*;
         if (bound.len != target_worker.scheme_vars.len) invariant("a literal thunk's types differ from its target's scheme");
         if (target_worker.literal_scopes.len == 0 or literal_requirement >= target_worker.literal_scopes[0].len) invariant("a literal thunk names an literal_requirement its target's scope does not have");
-        const ty = target_worker.literal_scopes[0][literal_requirement].ty;
-        const ret = try self.converter().convert(target_worker.module, ty, .{ .module = target_worker.module, .vars = target_worker.scheme_vars, .bound = bound });
-        // A thunk takes no descriptors, so it converts at a type it can name.
-        if (self.store.get(ret) == .variable) invariant("a literal thunk converts its literal at a type variable");
-        return try self.addErasedWorker(key, target_worker.module, &.{}, &.{}, ret, "boxy.literal_thunk");
+        const requirement = target_worker.literal_scopes[0][literal_requirement];
+        const converter = self.converter();
+        const ret_at_bound = try converter.convert(target_worker.module, requirement.ty, .{ .module = target_worker.module, .vars = target_worker.scheme_vars, .bound = bound });
+        // A literal's conversion is its type's, so it has none at a variable.
+        if (requirement.site.kind != .constant_instance and self.store.get(ret_at_bound) == .variable) invariant("a literal thunk converts its literal at a type variable");
+        const generic = !try converter.representationClosed(ret_at_bound);
+        const thunk_bound: []const TypeId = if (generic) blk: {
+            const variables = try self.arena.allocator().alloc(TypeId, bound.len);
+            for (variables, 0..) |*slot, index| slot.* = try self.store.variable(@intCast(index));
+            break :blk variables;
+        } else bound;
+        const key: WorkerKey = .{ .literal_thunk = .{ .target = target, .bound = try self.store.intern(.{ .tuple = thunk_bound }), .literal_requirement = literal_requirement } };
+        if (self.worker_ids.get(key)) |existing| return existing;
+        const ret = if (generic) try converter.convert(target_worker.module, requirement.ty, .{ .module = target_worker.module, .vars = target_worker.scheme_vars, .bound = thunk_bound }) else ret_at_bound;
+        return try self.addErasedWorker(key, target_worker.module, if (generic) target_worker.scheme_vars else &.{}, &.{}, ret, "boxy.literal_thunk");
     }
 
     /// The entry of the immortal callable of `literal_argument` root `root`
@@ -5472,7 +5482,10 @@ pub const Program = struct {
             // The entry's table is its binding's entry wrapper's
             // (`callableEvalEntryWorker`), which exists once the entry does.
             .callable_eval_entry => |binding| self.inputLayout(self.callableEvalWrapperId(binding)),
-            .literal_thunk, .root_slot, .root_restore, .root, .static_data, .inline_literal, .crash_dictionary, .convert => .{},
+            // A thunk generic over its target's scheme takes the descriptors
+            // of that scheme's variables; any other has no variables.
+            .literal_thunk => Tables.InputLayout.flat(.{ .descs = @intCast(target.scheme_vars.len) }),
+            .root_slot, .root_restore, .root, .static_data, .inline_literal, .crash_dictionary, .convert => .{},
         };
     }
 
