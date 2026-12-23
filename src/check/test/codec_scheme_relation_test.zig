@@ -253,3 +253,32 @@ test "a local nothing calls relates an enclosing variable around an annotated fu
     defer rejected.deinit();
     try rejected.assertTypeErrorTitles(&.{"Missing Method"});
 }
+
+test "a use of a local settles the input its relation infers before the enclosing variable is checked" {
+    const nested =
+        \\describe = |start| {
+        \\    middle = |y| {
+        \\        inner = |_| encode({ y, z: "k" }, start)
+        \\        match inner(1.U64) { Ok(_) => 3.U64 }
+        \\    }
+        \\    middle("a")
+        \\}
+        \\
+    ;
+    var accepted = try TestEnv.init("Test", forwarding_prelude ++ nested ++
+        \\main = describe(Log.Log("s"))
+    );
+    defer accepted.deinit();
+    try accepted.assertNoErrors();
+
+    var unused = try TestEnv.init("Test", forwarding_prelude ++
+        \\describe = |start| {
+        \\    _middle = |y| encode({ y, z: "k" }, start)
+        \\    3.U64
+        \\}
+        \\
+        \\main = describe(Log.Log("s"))
+    );
+    defer unused.deinit();
+    try unused.assertNoErrors();
+}

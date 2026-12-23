@@ -25131,6 +25131,8 @@ fn publishLiteralArgumentRoots(
     }.get;
     var formals = std.ArrayListUnmanaged(CheckedTypeId).empty;
     defer formals.deinit(allocator);
+    var actuals = std.ArrayListUnmanaged(CheckedTypeId).empty;
+    defer actuals.deinit(allocator);
     const EdgeType = struct {
         instance: ?LiteralRequirementInstance,
         instantiated_is_flex: bool,
@@ -25209,7 +25211,29 @@ fn publishLiteralArgumentRoots(
             }
             formals.clearRetainingCapacity();
             for (callee.vars) |variable| try formals.append(allocator, if (projector) |p| try p.project(variable) else variable);
-            var substitution: ?CheckedTypeSubstitution = if (edge.subst.len != 0) CheckedTypeSubstitution.init(allocator, formals.items, edge.subst) else null;
+            actuals.clearRetainingCapacity();
+            try actuals.appendSlice(allocator, edge.subst);
+            // A generalized local's requirement can also name a variable a
+            // scheme around the edge quantifies. The edge leaves it as it is,
+            // so the requirement that scheme publishes names the scheme's own
+            // variable, which an importing module substitutes at its use.
+            if (edge.subst.len != 0 and edge.callee == .scope) if (edge.scope) |around| {
+                var current = around.scope;
+                while (current) |id| {
+                    const enclosing = templates.dispatch_scopes.items()[id];
+                    const vars = templates.scheme_vars_pool.items()[enclosing.scheme_vars.start..][0..enclosing.scheme_vars.len];
+                    try formals.appendSlice(allocator, vars);
+                    try actuals.appendSlice(allocator, vars);
+                    current = if (enclosing.parent.get()) |parent| @backingInt(parent) else null;
+                }
+                if (around.template) |template_index| {
+                    const enclosing = templates.templates.items()[template_index];
+                    const vars = templates.scheme_vars_pool.items()[enclosing.scheme_vars.start..][0..enclosing.scheme_vars.len];
+                    try formals.appendSlice(allocator, vars);
+                    try actuals.appendSlice(allocator, vars);
+                }
+            };
+            var substitution: ?CheckedTypeSubstitution = if (edge.subst.len != 0) CheckedTypeSubstitution.init(allocator, formals.items, actuals.items) else null;
             defer if (substitution) |*s| s.deinit();
             // The callee's requirements name few distinct types: each is
             // instantiated and classified once for this edge.

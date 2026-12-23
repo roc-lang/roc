@@ -21219,7 +21219,10 @@ is filed per strategy only because of its stored images, Stored Images).
   scheme at each call of `inner`; a dispatch that selects a method of a type
   declared in a function body, which is such a generalized local function,
   of this module or of an imported one), recording the type after the edge's
-  substitution, the edge, and the callee's literal requirement index. Literal requirements are
+  substitution, the edge, and the callee's literal requirement index. A variable
+  an enclosing scheme quantifies is that scheme's own in the recorded type, not
+  an instance of it, since an importing module substitutes the scheme's
+  variables at its uses. Literal requirements are
   computed to a fixpoint over the module's schemes and deduplicated by
   literal, type key, and the type's variables, so a recursive call at the same
   types adds nothing, however many roots its instantiations produce.
