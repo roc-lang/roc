@@ -4932,7 +4932,7 @@ pub const MonoLlvmCodeGen = struct {
 
     fn lowLevelEmitsCall(self: *const MonoLlvmCodeGen, assign: @FieldType(lir.LIR.CFStmt, "assign_low_level")) bool {
         const extra = self.store.stmtRowOrDefault(assign.extra);
-        if (extra.dyn_elem_desc) return true;
+        if (extra.dyn_elem_desc or self.localDyn(assign.target) != null) return true;
         return switch (low_level_call_kind[@backingInt(assign.op)]) {
             .inline_only => false,
             .runtime_call => true,
@@ -5314,6 +5314,9 @@ pub const MonoLlvmCodeGen = struct {
             },
             .assign_low_level => |assign| if (self.store.stmtRowOrDefault(assign.extra).dyn_elem_desc) {
                 try self.emitDynElemLowLevel(assign.target, assign.op, assign.args, self.store.stmtRowOrDefault(assign.extra));
+                try work.append(wa, .{ .node = assign.next });
+            } else if (self.localDyn(assign.target) != null) {
+                try self.emitDynCaptureLoad(assign.target, assign.op, assign.args);
                 try work.append(wa, .{ .node = assign.next });
             } else {
                 try self.emitLowLevel(assign.target, assign.op, assign.args, self.store.stmtRowOrDefault(assign.extra).unique_args, self.store.stmtRowOrDefault(assign.extra).interchangeable, self.store.stmtRowOrDefault(assign.extra).simd_concat_count);
@@ -13756,6 +13759,18 @@ pub const MonoLlvmCodeGen = struct {
                         try self.nullPtr(),
                         try self.nullPtr(),
                     }));
+                } else if (c.frame != null and c.heap_if_refcounted) {
+                    // Placed by the runtime from the capture record's
+                    // descriptor.
+                    try self.bindWord(target, try self.callBoxyRuntime("roc_desc_closure_frame_or_heap", ptr_ty, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty }, &.{
+                        worker.toValue(builder),
+                        try self.bytesAddress(c.capture),
+                        try self.dynAddress(c.frame.?),
+                        try self.nullPtr(),
+                        try self.nullPtr(),
+                        try self.nullPtr(),
+                        try self.nullPtr(),
+                    }));
                 } else if (c.frame) |frame| {
                     try self.bindWord(target, try self.callBoxyRuntime("roc_desc_closure_frame", ptr_ty, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty }, &.{
                         worker.toValue(builder),
@@ -13781,6 +13796,28 @@ pub const MonoLlvmCodeGen = struct {
                 try self.bytesAddress(a.src),
             }),
         }
+    }
+
+    /// An erased worker's dynamic capture record loaded into its frame
+    /// storage, borrowed or taken (`roc_desc_capture_load`); the only
+    /// low-level operation with a dynamic target and no element descriptor.
+    fn emitDynCaptureLoad(self: *MonoLlvmCodeGen, target: LocalId, op: lir.LowLevel, args_span: LocalSpan) Error!void {
+        if (op != .erased_capture_load_borrowed and op != .erased_capture_take) {
+            llvmInvariantFmt("{s} has a dynamic target", .{@tagName(op)});
+        }
+        const take = op == .erased_capture_take;
+        const args = self.store.getLocalSpan(args_span);
+        try self.materializeLocalSpanIfDeferred(args);
+        const ptr_ty = try self.ptrType();
+        // Generated code reserves no hot-reload header before an erased
+        // callable's captures.
+        _ = try self.callBoxyRuntime("roc_desc_capture_load", .void, &.{ ptr_ty, ptr_ty, ptr_ty, .i8, .i8 }, &.{
+            try self.targetAddress(target),
+            try self.wordValue(GuardedList.at(args, 0)),
+            try self.wordValue(GuardedList.at(args, 1)),
+            try self.intValue(.i8, @intFromBool(take)),
+            try self.intValue(.i8, 0),
+        });
     }
 
     /// The runtime list operation a list low-level a `.boxy` generic body
