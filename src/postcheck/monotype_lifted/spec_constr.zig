@@ -2123,10 +2123,11 @@ const Pass = struct {
         try self.projectUnusedLoopResults();
         var worker_calls: std.ArrayList(ProgramProcedureUsage.CallSite) = .empty;
         defer worker_calls.deinit(self.allocator);
-        var program_usage = try ProgramProcedureUsage.collectRecordingCalls(self.allocator, self.program, switch (self.call_pattern_copies) {
+        const recording: ?ProgramProcedureUsage.CallRecording = switch (self.call_pattern_copies) {
             .beside_original => null,
             .replacing_original => .{ .first = original_fn_count, .calls = &worker_calls },
-        });
+        };
+        var program_usage = try ProgramProcedureUsage.collectRecordingCalls(self.allocator, self.program, recording);
         defer program_usage.deinit();
         switch (self.call_pattern_copies) {
             .beside_original => {},
