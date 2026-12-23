@@ -17885,8 +17885,9 @@ apart.
 
 Unrelated uses of one type can be one class, so a class does not say which use
 a diagnostic is about. A failed requirement on a frozen receiver is recorded
-as reported under the receiver itself, and a string literal's conversion
-finds its literal by its own callable.
+as reported under the receiver itself, so each call of a missing method on
+such a value is reported, and a string literal whose type is frozen is found by
+its conversion's own callable.
 
 Checking a module ends by thawing every frozen class, so no later stage,
 serialized store, or import sees the mark.

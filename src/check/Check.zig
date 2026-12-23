@@ -71077,20 +71077,21 @@ fn stringLiteralRegionForDispatcher(self: *Self, constraint: StaticDispatchConst
         .interpolation => return self.firstInterpolationRegion(&.{constraint}),
         .quote => {},
     }
-    const dispatcher_root = self.types.resolveVar(dispatcher_var).var_;
+    const dispatcher = self.types.resolveVar(dispatcher_var);
+    const dispatcher_root = dispatcher.var_;
     const plan_lists = [_][]const LiteralDispatchPlan{
         self.cir.store.literalDispatchPlans(),
         self.retired_literal_dispatch_plans.items,
     };
-    // The raw callable names one literal. Many literals can have the same
-    // receiver class, so the class locates the literal only for a conversion
-    // whose callable no plan names.
-    for (plan_lists) |plans| {
+    // Unrelated literals can have one frozen receiver class, so only a
+    // literal's own callable tells which one this is. Any other class holds
+    // the literals of one value, and its first is where the value is reported.
+    if (dispatcher.desc.flags.frozen) for (plan_lists) |plans| {
         for (plans) |plan| {
             if (self.literalDispatchPlanMatchesConstraint(plan, constraint, dispatcher_root))
                 return self.cir.store.getNodeRegion(@fromBackingInt(@intCast(plan.node_idx)));
         }
-    }
+    };
     for (plan_lists) |plans| {
         const plan = self.matchingLiteralDispatchPlan(plans, .quote, dispatcher_root) orelse continue;
         return self.cir.store.getNodeRegion(@fromBackingInt(@intCast(plan.node_idx)));
