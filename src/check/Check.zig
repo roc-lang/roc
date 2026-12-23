@@ -5674,6 +5674,9 @@ fn finalizePromotedLocalProcedures(self: *Self) Allocator.Error!void {
             for (refs) |outer| {
                 if (!self.promoted_local_procedure_patterns.contains(outer.candidate)) continue;
                 if (self.promoted_local_procedure_patterns.contains(outer.referenced)) continue;
+                // Each lookup of a rejected method is retired, so it reads
+                // nothing outside the function it is in.
+                if (try self.isRejectedLocalMethod(outer.referenced)) continue;
                 _ = self.promoted_local_procedure_patterns.remove(outer.candidate);
                 changed = true;
             }
@@ -5687,6 +5690,15 @@ fn finalizePromotedLocalProcedures(self: *Self) Allocator.Error!void {
     }
 
     try self.finalizeContextualDispatches();
+}
+
+/// Whether `pattern` binds a method of a type declared in a function body
+/// that was rejected.
+fn isRejectedLocalMethod(self: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!bool {
+    if (!self.erroneous_value_patterns.contains(pattern)) return false;
+    if (!try self.moduleDeclaresLocalMethods()) return false;
+    const decl = (try self.localDeclForPattern(pattern)) orelse return false;
+    return self.local_method_declarations.contains(ModuleEnv.varFrom(decl));
 }
 
 /// A dispatch is a reference to the local procedure it selects. Its
@@ -52450,9 +52462,6 @@ const RequirementSharing = struct {
     /// A dispatch outside the function can select such a method, so each of
     /// them states what it needs as a definition does.
     local_type_parts: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty,
-    /// The relations a definition's scheme captured from the body of a local
-    /// type part whose own scheme answers for them.
-    held_for_parts: std.ArrayListUnmanaged(Need) = .empty,
     references: []const InFlightReference,
     /// Each reference's scheme-use record, if checking wrote one.
     records: []?u32 = &.{},
@@ -52492,7 +52501,6 @@ const RequirementSharing = struct {
     fn deinit(self: *RequirementSharing, gpa: Allocator) void {
         self.members.deinit(gpa);
         self.local_type_parts.deinit(gpa);
-        self.held_for_parts.deinit(gpa);
         gpa.free(self.records);
         gpa.free(self.changes_types);
         self.images.deinit(gpa);
@@ -52668,11 +52676,6 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
                 },
             }
         }
-    }
-
-    for (sharing.held_for_parts.items) |held| {
-        if (sharing.needed.items[sharing.cell(held.requirement, held.member)]) continue;
-        self.removeSharedRequirement(self.defTypeSchemeIndex(sharing.members.keys()[held.member].def), sharing.shared.items[held.requirement]);
     }
 
     for (sharing.own_copies.keys(), sharing.own_copies.values()) |reference_index, requirements| {
@@ -53141,11 +53144,13 @@ fn collectSharedRequirements(self: *Self, sharing: *RequirementSharing) Allocato
     var seen: collections.DenseMapUnmanaged(Var, u32) = .empty;
     defer seen.deinit(self.gpa);
     for (members, 0..) |member, member_index| {
-        const def_idx = switch (member) {
-            .def => |def_idx| def_idx,
-            .local => continue,
+        const member_scheme = switch (member) {
+            .def => |def_idx| self.defTypeSchemeIndex(def_idx),
+            // Any other local binding is used only in the definition around
+            // it, whose scheme takes what each use needs.
+            .local => |pattern| if (sharing.local_type_parts.contains(pattern)) self.typeSchemeIndexForRoot(ModuleEnv.varFrom(pattern)) else null,
         };
-        const scheme_idx = self.defTypeSchemeIndex(def_idx) orelse continue;
+        const scheme_idx = member_scheme orelse continue;
         for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
             if (!requirement.deferred_generated_codec) continue;
             const slot = try seen.getOrPut(self.gpa, self.types.resolveVar(requirement.constraint.fn_var).var_);
@@ -53197,20 +53202,13 @@ fn collectSharedRequirements(self: *Self, sharing: *RequirementSharing) Allocato
     try self.judgeSharedRequirements(sharing, 0);
 
     for (holders.items) |holder| {
-        const requirement = sharing.shared.items[holder.requirement].requirement;
-        if (self.localTypePartStating(sharing, holder.requirement)) |part| {
-            // The part's own scheme answers for its body, so the definition
-            // needs the relation only when a reference carries it there.
-            if (sharing.standings.items[sharing.cell(holder.requirement, part)] == .undetermined) {
-                try sharing.undetermined.append(self.gpa, requirement);
-            } else {
-                try sharing.need(self.gpa, holder.requirement, part);
-            }
-            try sharing.held_for_parts.append(self.gpa, holder);
-        } else if (sharing.standings.items[sharing.cell(holder.requirement, holder.member)] == .undetermined) {
-            try sharing.undetermined.append(self.gpa, requirement);
-        } else {
-            try sharing.need(self.gpa, holder.requirement, holder.member);
+        switch (sharing.standings.items[sharing.cell(holder.requirement, holder.member)]) {
+            .undetermined => try sharing.undetermined.append(self.gpa, sharing.shared.items[holder.requirement].requirement),
+            .held, .decided_per_use => try sharing.need(self.gpa, holder.requirement, holder.member),
+            // The relation is at a variable the local type depends on, which
+            // each use of the type gives.
+            .enclosing => {},
+            .vacuous => unreachable, // only an attached relation is vacuous
         }
     }
     for (explicit_count..sharing.shared.items.len) |requirement| {
@@ -53218,30 +53216,6 @@ fn collectSharedRequirements(self: *Self, sharing: *RequirementSharing) Allocato
             if (sharing.standings.items[sharing.cell(requirement, member)] == .held) try sharing.need(self.gpa, requirement, member);
         }
     }
-}
-
-/// The innermost local type part whose body made the explicit relation
-/// `requirement` and whose own scheme answers for it. The relation's site is
-/// recorded where the outermost dispatch it derives from was written
-/// (`recordDispatchCandidateFrames`).
-fn localTypePartStating(self: *const Self, sharing: *const RequirementSharing, requirement: u32) ?u32 {
-    if (sharing.local_type_parts.count() == 0) return null;
-    var frames: ?CandidateFrames = null;
-    var current: ?Var = sharing.shared.items[requirement].requirement.constraint.fn_var;
-    while (current) |fn_var| {
-        if (self.dispatch_candidate_frames.get(fn_var)) |recorded| frames = recorded;
-        current = self.dispatchDerivationParent(fn_var);
-    }
-    const site = frames orelse return null;
-    var depth = site.len;
-    while (depth > 0) {
-        depth -= 1;
-        const pattern = self.dispatch_candidate_frame_patterns.items[site.start + depth];
-        if (!sharing.local_type_parts.contains(pattern)) continue;
-        const member = sharing.members.getIndex(.{ .local = pattern }).?;
-        if (sharing.standings.items[sharing.cell(requirement, member)] != .enclosing) return @intCast(member);
-    }
-    return null;
 }
 
 /// Fill the rows of `standings` and `needed` for the requirements from

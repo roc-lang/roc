@@ -236,6 +236,7 @@ test "a method using a local name against its annotation is a type mismatch" {
         \\    again : U8 -> U8
         \\    again = helper
         \\    Counter := { count : U64 }.{
+        \\        value : Counter -> U8
         \\        value = |counter| again(counter.count)
         \\    }
         \\    Counter.{ count: n }

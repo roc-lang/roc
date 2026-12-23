@@ -34,8 +34,9 @@ constant_names = |x| {
 	Local := [L].{
 		number = |_l| n.to_str()
 		count = |_l| ns.len().to_str()
-		call = |_l| match p {
-			(f, _) => f("a")
+		call = |_l| {
+			(f, _) = p
+			f("a")
 		}
 	}
 	{ local: Local.L, x }
