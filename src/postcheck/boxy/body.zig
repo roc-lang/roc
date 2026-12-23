@@ -796,6 +796,9 @@ pub const Builder = struct {
     constant_slots: collections.DenseMapUnmanaged(LocalId, LIR.StaticDataId) = .empty,
     /// The recipes of the hidden words this body reads (`tables.zig`).
     recipes: Tables.Recipes,
+    /// The dictionary built for each requirement resolved from its types
+    /// (`dictionaryFromType`), and for each requirement its methods have.
+    requirement_dictionaries: std.AutoHashMapUnmanaged(RequirementKey, Word) = .empty,
     /// The local each recipe was materialized into (`materialize`).
     recipe_locals: collections.DenseMapUnmanaged(Tables.RecipeId, LocalId) = .empty,
     /// The local holding each static word other than a descriptor of a
@@ -1117,6 +1120,7 @@ pub const Builder = struct {
         self.constant_slots.deinit(self.allocator);
         self.static_parts.deinit(self.allocator);
         self.recipes.deinit();
+        self.requirement_dictionaries.deinit(self.allocator);
         self.recipe_locals.deinit(self.allocator);
         self.static_word_locals.deinit(self.allocator);
         self.desc_recipes.deinit(self.allocator);
@@ -8663,14 +8667,22 @@ pub const Builder = struct {
         });
     }
 
+    /// A requirement, and the module whose structural and crashing methods
+    /// its dictionary names.
+    const RequirementKey = struct { module: types.ModuleIndex, requirement: lower.DictRequirement };
+
     /// The dictionary of `root`, resolved from its dispatcher's type
     /// (`Program.resolveRequirement`), with each method target's own
-    /// requirements resolved the same way (`Program.dictionaryGraph`).
+    /// requirements resolved the same way (`Program.dictionaryGraph`). A
+    /// body builds one per requirement: every recursive use of a method in
+    /// its checked evidence asks for one, and methods that call one another
+    /// have such a use on each path through them.
     pub fn dictionaryFromType(self: *Builder, root: lower.DictRequirement) Allocator.Error!Word {
+        if (self.requirement_dictionaries.get(.{ .module = self.module, .requirement = root })) |built| return built;
         return try self.dictionaryOfGraph(.{ .requirement = root }, .invariant);
     }
 
-    /// What a dictionary tree holds for a requirement on a scope variable
+    /// What a dictionary graph holds for a requirement on a scope variable
     /// that this body's scopes hold no dictionary for. A body's own dispatch
     /// never names one, since checking requires the dictionary in scope. A
     /// nominal's override does where the body composes the nominal's
@@ -8736,6 +8748,15 @@ pub const Builder = struct {
                     break :blk if (node.requirement) |requirement| try self.adaptTargetDictionary(dictionary, target, requirement.callable) else dictionary;
                 },
             };
+        }
+        // A graph that crashes where a scope holds no dictionary is not what
+        // `dictionaryFromType` gives its requirements.
+        if (missing == .invariant) {
+            for (nodes, words) |node, word| {
+                if (node.kind != .target) continue;
+                const requirement = node.requirement orelse continue;
+                try self.requirement_dictionaries.put(self.allocator, .{ .module = self.module, .requirement = requirement }, word.?);
+            }
         }
         return words[0].?;
     }
