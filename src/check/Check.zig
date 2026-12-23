@@ -6662,7 +6662,9 @@ fn collectDecidedVars(self: *Self, signatures: []const Var, extent: DecidedExten
 }
 
 /// The unquantified classes the quantified class `root` reaches through
-/// quantified ones, other than types with no parts.
+/// quantified ones. A nominal type without arguments is left out: it has no
+/// parts, and no relation makes it a type that has some, as one can make an
+/// anonymous structure a nominal type with arguments.
 fn quantifiedOuterVars(self: *Self, root: Var) Allocator.Error![]const Var {
     std.debug.assert(self.probe_depth == 0);
     if (self.quantified_outer_vars.get(root)) |range| return self.quantified_outer_items.items[range.start..][0..range.len];
@@ -6679,16 +6681,12 @@ fn quantifiedOuterVars(self: *Self, root: Var) Allocator.Error![]const Var {
             try self.appendRelationChildren(resolved.desc.content, &pending, false);
             continue;
         }
-        const has_parts = switch (resolved.desc.content) {
+        const can_hold_parts = switch (resolved.desc.content) {
             .flex, .rigid, .alias => true,
-            .structure => |flat| switch (flat) {
-                .empty_record, .empty_tag_union => false,
-                .nominal_type => |nominal| self.types.sliceNominalArgs(nominal).len != 0,
-                .tuple, .fn_pure, .fn_effectful, .fn_unbound, .record, .tag_union => true,
-            },
+            .structure => |flat| flat != .nominal_type or self.types.sliceNominalArgs(flat.nominal_type).len != 0,
             .field_presence, .err => false,
         };
-        if (has_parts) try self.quantified_outer_items.append(self.gpa, resolved.var_);
+        if (can_hold_parts) try self.quantified_outer_items.append(self.gpa, resolved.var_);
     }
     const outer = self.quantified_outer_items.items[start..];
     try self.quantified_outer_vars.put(self.gpa, root, .{ .start = @intCast(start), .len = @intCast(outer.len) });
@@ -42984,9 +42982,9 @@ fn closeRowCopies(self: *Self, copies: *SchemeUseCopies, rows: *std.ArrayListUnm
 
 /// Close a use's copy of the closed row `source` as `source` is closed.
 /// Returns false when the copy is erroneous, or the use gave it a tag `source`
-/// lacks. That is a type mismatch of the use. The use is then erroneous and its copy stays as
-/// the use made it, so the requirements the use copied still have a type every
-/// relation of theirs agrees with.
+/// lacks. That is a type mismatch of the use: the use is then erroneous and
+/// its copy stays as the use made it, so the requirements the use copied still
+/// have a type every relation of theirs agrees with.
 fn closeRowCopy(self: *Self, source: Var, copy: SchemeUseCopies.Copy, rejected: *collections.DenseMap(Var, void), env: *Env) Allocator.Error!bool {
     const copy_tail = self.types.resolveVar(self.tagRowTail(copy.var_));
     switch (copy_tail.desc.content) {
