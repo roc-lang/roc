@@ -16564,7 +16564,7 @@ const EvidencePass = struct {
                     .commit,
                 );
                 switch (self.evidence_nodes.items[@backingInt(node_id)].nested) {
-                    .resolved, .through_alias => {},
+                    .resolved, .through_alias, .recursive => {},
                     .from_callable => checkedArtifactInvariant(
                         "generated codec method evidence was not resolved at its checked call edge",
                         .{},

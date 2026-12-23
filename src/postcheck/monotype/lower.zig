@@ -56754,7 +56754,7 @@ const BodyContext = struct {
         const plan = self.view.static_dispatch_plans.plans.items()[@backingInt(id)];
         return switch (plan.resolution) {
             .direct_closed => false,
-            .direct_parametric => |direct| self.checkedEvidenceNodeSelectsLocalProc(direct.evidence),
+            .direct_parametric => |direct| self.checkedEvidenceNodeSelectsLocalProc(self.view.static_dispatch_plans.evidenceSource(direct.evidence)),
             .evidence_dependent => |dependent| if (self.evidence.at(dependent.index)) |entry|
                 specEvidenceSelectsLocalProc(selectCallableContract(entry, dependent.callable_contract) orelse entry)
             else
@@ -56770,6 +56770,8 @@ const BodyContext = struct {
         const nested = switch (node.nested) {
             .resolved => plans.nestedEvidence(node),
             .from_callable => return false,
+            // The walk came through the node this one repeats.
+            .recursive => return false,
             // A block-local alias's scope belongs to this body's lexical
             // context, as a local procedure's does.
             .through_alias => switch ((node.target.alias orelse
@@ -60180,7 +60182,14 @@ const BodyContext = struct {
         while (next) |open| : (next = open.outer) {
             if (!std.meta.eql(open.alias, target_alias.alias) or open.subst.len != subst.len) continue;
             for (open.subst, subst) |opened, repeated| {
-                if (!try self.graph.sameType(opened, repeated)) break;
+                const same = switch (opened) {
+                    .node => |opened_node| switch (repeated) {
+                        .node => |repeated_node| try self.graph.sameType(opened_node, repeated_node),
+                        .checked_error => false,
+                    },
+                    .checked_error => repeated == .checked_error,
+                };
+                if (!same) break;
             } else return true;
         }
         return false;
