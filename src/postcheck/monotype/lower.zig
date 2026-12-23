@@ -37078,12 +37078,15 @@ const BodyContext = struct {
         expanded_merge_binders: []MergeBinder = &.{},
         recursive_binders: []BinderId = &.{},
         recursive_locals: []DraftLocalId = &.{},
-        recursive_direct_pat: DraftPatId = undefined,
-        recursive_direct_cell: DraftTypeCell = undefined,
+        /// A recursive declaration of one binder, reserved before its value
+        /// lowers.
+        recursive_direct: ?RecursiveDirectDecl = null,
         /// The cell of the zero-branch match consuming a proven-uninhabited
         /// final value's scrutinee.
         final_wrap: ?DraftTypeCell = null,
     };
+
+    const RecursiveDirectDecl = struct { pat: DraftPatId, cell: DraftTypeCell };
 
     /// What a block produces after its statements.
     const BlockTail = union(enum) {
@@ -70171,7 +70174,12 @@ const BodyContext = struct {
             },
             .statements => unreachable, // the statements stage is set only just before the statement loop below, which leaves through another stage
             .uninhabited_statement => {
-                task.lowered.termination = .{ .uninhabited = input.?.exprValue() };
+                const scrutinee = input.?.exprValue();
+                if (task.recursive_direct != null or task.recursive_binders.len != 0) {
+                    try self.finishUninhabitedRecursiveDecl(task, scrutinee);
+                } else {
+                    task.lowered.termination = .{ .uninhabited = scrutinee };
+                }
                 return self.beginBlockTail(task);
             },
             .statement => {
@@ -70193,15 +70201,16 @@ const BodyContext = struct {
                 self.builder.current_loc = try self.sourceLocFor(region);
                 self.builder.current_region = region;
                 const value = input.?.exprValue();
-                const requested_cell = task.recursive_direct_cell;
-                switch (requested_cell) {
+                const direct = task.recursive_direct.?;
+                task.recursive_direct = null;
+                switch (direct.cell) {
                     .sealed => |requested_ty| switch (self.exprTypeCell(value)) {
                         .sealed => |produced_ty| self.assertSameType(requested_ty, produced_ty, "recursive declaration value produced a different sealed type"),
                         .graph_node => Common.invariant("recursive declaration value produced a graph-backed type for a sealed request"),
                     },
                     .graph_node => |requested_node| try relateRequestComponent(self.graph, requested_node, try self.exprTypeCell(value).toGraphNode(self.graph)),
                 }
-                const stmt = try self.addStmt(.{ .let_ = .{ .pat = task.recursive_direct_pat, .value = value, .recursive = true } });
+                const stmt = try self.addStmt(.{ .let_ = .{ .pat = direct.pat, .value = value, .recursive = true } });
                 if (!try self.finishBlockStatement(task, .{ .stmt = stmt, .termination = .none })) return self.beginBlockTail(task);
                 task.stage = .statements;
             },
@@ -70248,15 +70257,17 @@ const BodyContext = struct {
             task.statement_start = task.lowered.len;
             task.statement_diverges = statement_diverges;
             if (!statement_diverges) {
+                // Typing a call drafts the functions among its arguments, so
+                // a recursive declaration's binders are in scope before
+                // anything reads its value's type.
+                try self.reserveRecursiveDecl(task);
                 if (try self.uninhabitedStatementScrutineeStep(statement)) |step| {
                     task.stage = .uninhabited_statement;
                     return step;
                 }
-            }
-            if (!statement_diverges) {
-                if (try self.beginRecursiveDeclStatement(task)) |step| {
+                if (task.recursive_direct) |direct| {
                     task.stage = .recursive_direct;
-                    return step;
+                    return requestLowerChild(self, ExprSite.read(self.view.bodies.statement(statement).data.decl.expr), direct.cell);
                 }
             }
             if (try self.beginExpandedPatternStatement(task)) |step| {
@@ -70501,14 +70512,17 @@ const BodyContext = struct {
         };
     }
 
-    /// Reserve a recursive declaration's binders before its initializer lowers.
-    fn beginRecursiveDeclStatement(self: *BodyContext, task: *BlockTask) Allocator.Error!?LowerStep {
+    /// Reserve a recursive declaration's binders before anything types or
+    /// lowers its value: `recursive_direct` for one binder, and otherwise the
+    /// `recursive_binders` its statements bind. Any other statement reserves
+    /// nothing.
+    fn reserveRecursiveDecl(self: *BodyContext, task: *BlockTask) Allocator.Error!void {
         const statement = self.view.bodies.statement(task.statement);
         const decl = switch (statement.data) {
             .decl => |decl| decl,
-            .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expr, .expect, .for_, .while_, .infinite_loop, .breakable_loop, .break_, .return_, .import_, .rejected_method_decl, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => return null,
+            .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expr, .expect, .for_, .while_, .infinite_loop, .breakable_loop, .break_, .return_, .import_, .rejected_method_decl, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => return,
         };
-        if (!self.view.bodies.declIsRecursive(task.statement) or self.statementDeclIsLocalProc(decl.pattern, decl.expr)) return null;
+        if (!self.view.bodies.declIsRecursive(task.statement) or self.statementDeclIsLocalProc(decl.pattern, decl.expr)) return;
         const saved_loc = self.builder.current_loc;
         defer self.builder.current_loc = saved_loc;
         const saved_region = self.builder.current_region;
@@ -70521,19 +70535,12 @@ const BodyContext = struct {
         };
         defer self.allocator.free(merge_binders);
         if (merge_binders.len == 0 and self.view.bodies.patternDataKind(decl.pattern) == .assign) {
-            const pattern = decl.pattern;
-            const expr = decl.expr;
-            const requested_cell: DraftTypeCell = if (try self.graphFreeResultTypeForExpr(ExprSite.read(expr))) |ty|
+            const cell: DraftTypeCell = if (try self.graphFreeResultTypeForExpr(ExprSite.read(decl.expr))) |ty|
                 .{ .sealed = ty }
             else
-                DraftTypeCell.fromGraphNode(try self.lowerExprTypeNode(ExprSite.read(expr)));
-            if (requested_cell == .graph_node) {
-                try self.constrainCheckedInterfaceToCell(self.view.bodies.patternType(pattern), requested_cell);
-            }
-            const pat = try self.lowerShapeFreePatternAtCell(pattern, requested_cell);
-            task.recursive_direct_pat = pat;
-            task.recursive_direct_cell = requested_cell;
-            return requestLowerChild(self, ExprSite.read(expr), requested_cell);
+                DraftTypeCell.fromGraphNode(try self.instNode(self.view.bodies.patternType(decl.pattern)));
+            task.recursive_direct = .{ .pat = try self.lowerShapeFreePatternAtCell(decl.pattern, cell), .cell = cell };
+            return;
         }
         var pattern_binders = std.ArrayList(BinderRestore).empty;
         defer pattern_binders.deinit(self.allocator);
@@ -70558,8 +70565,30 @@ const BodyContext = struct {
             binders[index] = merge.binder;
             recursive_locals[index] = local;
         }
+    }
 
-        return null;
+    /// End the block at a recursive declaration whose value, `scrutinee`, is
+    /// uninhabited. The functions in the value capture the binders, so the
+    /// binders are still bound, to a value no evaluation produces.
+    fn finishUninhabitedRecursiveDecl(self: *BodyContext, task: *BlockTask, scrutinee: DraftExprId) Allocator.Error!void {
+        const pat, const cell = if (task.recursive_direct) |direct| .{ direct.pat, direct.cell } else blk: {
+            const pats = try self.allocator.alloc(DraftPatId, task.recursive_locals.len);
+            defer self.allocator.free(pats);
+            const nodes = try self.graph.arena().alloc(NodeId, task.recursive_locals.len);
+            for (task.recursive_locals, pats, nodes) |local, *pat, *node| {
+                const cell = self.localTypeCell(local);
+                pat.* = try self.addPatWithTypeCell(cell, .{ .bind = local });
+                node.* = try cell.toGraphNode(self.graph);
+            }
+            const tuple_cell = DraftTypeCell.fromGraphNode(try self.graph.newNode(.{ .tuple = nodes }));
+            break :blk .{ try self.addPatWithTypeCell(tuple_cell, .{ .tuple = try self.addPatSpan(pats) }), tuple_cell };
+        };
+        try task.lowered.append(self.allocator, try self.addStmt(.{ .let_ = .{
+            .pat = pat,
+            .value = try self.zeroBranchMatchAtTypeCell(scrutinee, cell),
+            .recursive = true,
+        } }));
+        task.lowered.termination = .checked_control_transfer;
     }
 
     /// Wrap the initializer's ordinary statements in its recursive tuple binding.

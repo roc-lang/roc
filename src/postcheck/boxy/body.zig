@@ -253,8 +253,9 @@ pub const Task = union(enum) {
     finish_restore_tag: struct { ty: TypeId, name: types.NameId, count: u32 },
     /// Pop the slots of a stored list's items and push the list's.
     finish_static_list: struct { ty: TypeId, count: u32, capacity: u64 },
-    /// Pop the slot of a stored box's payload and push the box's.
-    finish_static_box: struct { ty: TypeId },
+    /// Pop the restored payload of a stored box and give the box's slot,
+    /// reserved before its payload was restored, the payload as its child.
+    fill_static_box: LIR.StaticDataId,
     remember_static_value: lower.Program.StoredValueKey,
     /// Record the slot on top of `Builder.static_parts` as the stored
     /// value's, leaving it there.
@@ -4137,7 +4138,11 @@ pub const Builder = struct {
                 try self.finishStaticParts(restore.ty, restore.count, .{ .tag = @intCast(variant) });
             },
             .finish_static_list => |value| try self.finishStaticParts(value.ty, value.count, .{ .list = value.capacity }),
-            .finish_static_box => |value| try self.finishStaticParts(value.ty, 1, .box),
+            .fill_static_box => |slot| {
+                const children = try self.allocator.dupe(LIR.StaticDataId, &.{self.popStaticPart()});
+                self.program.result.static_data_values.items[@backingInt(slot)].parts.?.children = children;
+                try self.static_parts.append(self.allocator, slot);
+            },
             .remember_static_value => |key| {
                 const value = self.popValue();
                 try self.program.stored_value_slots.put(self.allocator, key, try self.constantSlot(value));
@@ -7774,8 +7779,20 @@ pub const Builder = struct {
                     .box => |payload| payload,
                     .primitive, .empty_record, .record, .tuple, .tag_union, .list, .nominal, .function, .variable => invariant("a stored box restored at a non-Box type"),
                 };
-                try self.push(.{ .remember_static_part = key });
-                try self.push(.{ .finish_static_box = .{ .ty = raw_ty } });
+                const value_layout = try self.program.layouts.layoutOf(raw_ty);
+                if (self.program.result.layouts.getLayout(value_layout).tag == .erased_callable) {
+                    // Box(function) has the callable's own representation,
+                    // with no second allocation or pointer around it: the
+                    // box's slot is its payload's.
+                    try self.push(.{ .remember_static_part = key });
+                } else {
+                    // A recursive value's functions capture the box holding
+                    // it (`recursiveSlotType`), so restoring the payload can
+                    // reach this box again: its slot is known first.
+                    const slot = try self.staticPartsSlot(value_layout, .box, &.{});
+                    try self.program.stored_value_slots.put(self.allocator, key, slot);
+                    try self.push(.{ .fill_static_box = slot });
+                }
                 try self.push(.{ .restore_part = .{ .source = source, .node = child, .ty = payload } });
             },
             .tuple, .record => |children| {
@@ -7887,7 +7904,8 @@ pub const Builder = struct {
         const capture_types = try self.allocator.alloc(TypeId, captures.len);
         defer self.allocator.free(capture_types);
         for (captures, capture_types) |capture, *capture_ty| {
-            capture_ty.* = try self.program.converter().convert(owner.module, owner_view.bodies().patternType(capture.pattern), generic);
+            const value_ty = try self.program.converter().convert(owner.module, owner_view.bodies().patternType(capture.pattern), generic);
+            capture_ty.* = if (owner_view.bodies().binder(capture.pattern).recursive_value) try self.recursiveSlotType(value_ty) else value_ty;
         }
         return try self.program.lambdaWorker(owner_worker, lambda_expr, captures, capture_types, generic_fn, own, null);
     }
@@ -7956,10 +7974,6 @@ pub const Builder = struct {
         if (parts.len < count) invariant("a stored value's restore left fewer static data slots than the value has parts");
         const first = parts.len - count;
         const value_layout = try self.program.layouts.layoutOf(ty);
-        // Box(function) has the callable's own representation, with no
-        // second allocation or pointer around it: the box's slot is its
-        // payload's.
-        if (kind == .box and self.program.result.layouts.getLayout(value_layout).tag == .erased_callable) return;
         const slot = try self.staticPartsSlot(value_layout, kind, parts[first..]);
         self.static_parts.shrinkRetainingCapacity(first);
         try self.static_parts.append(self.allocator, slot);

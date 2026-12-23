@@ -607,6 +607,19 @@ const StaticInitializerMachine = struct {
             const raw = @backingInt(id);
             const definition = self.lowered.lir_result.static_data_values.items[raw];
             if (definition.parts) |parts| {
+                if (parts.kind == .box and self.static_roots[raw] == null) {
+                    // The box's value is its allocation's address, which its
+                    // payload can hold: a function a recursive value holds
+                    // captures the box holding that value.
+                    if (self.layoutValue(definition.layout_idx).tag == .box_of_zst) {
+                        self.static_roots[raw] = try self.newValue(definition.layout_idx);
+                    } else {
+                        const abi = self.layouts().builtinBoxAbi(definition.layout_idx);
+                        const allocation = try self.addAllocation(abi.elem_layout_idx orelse .zst, abi.elem_size, abi.elem_alignment, abi.contains_refcounted, null);
+                        frame.box_payload = allocation.payload;
+                        self.static_roots[raw] = try self.pointerValue(definition.layout_idx, allocation.id, 0);
+                    }
+                }
                 const dependency = while (frame.ready_children < parts.children.len) : (frame.ready_children += 1) {
                     countWork(&work_counts.static_dependency_checks);
                     const child = parts.children[frame.ready_children];
@@ -626,15 +639,18 @@ const StaticInitializerMachine = struct {
                         break :blk value;
                     },
                     .callable => |function| try self.freezeCallable(function.proc, if (values.len == 0) null else values[0], function.on_drop, definition.layout_idx),
-                    .product, .list, .box, .tag => try self.assembleStored(definition.layout_idx, switch (parts.kind) {
+                    .box => blk: {
+                        if (frame.box_payload) |payload| try self.copyInto(payload, 0, values[0], @intCast(payload.bytes.len));
+                        break :blk self.static_roots[raw].?;
+                    },
+                    .product, .list, .tag => try self.assembleStored(definition.layout_idx, switch (parts.kind) {
                         .product => .product,
                         .list => |capacity| .{ .list = .{
                             .elem_layout = self.layouts().builtinListAbi(definition.layout_idx).elem_layout_idx orelse .zst,
                             .capacity = capacity,
                         } },
-                        .box => .{ .box = self.layouts().builtinBoxAbi(definition.layout_idx).elem_layout_idx orelse .zst },
                         .tag => |variant| .{ .tag = .{ .variant = variant, .payload_layout = self.tagPayloadLayout(definition.layout_idx, variant) } },
-                        .word, .callable => unreachable, // the outer switch handles these constructions separately
+                        .word, .callable, .box => unreachable, // the outer switch handles these constructions separately
                     }, values),
                 };
                 self.static_active[raw] = false;
@@ -692,6 +708,8 @@ const StaticInitializerMachine = struct {
         id: lir.LIR.StaticDataId,
         /// How many leading parts children are ready.
         ready_children: usize = 0,
+        /// The payload of a box whose allocation is reserved.
+        box_payload: ?*SymbolicValue = null,
         /// The initializer statement the next check starts at; none for the
         /// start of its body.
         next_stmt: ?lir.LIR.CFStmtId = null,
@@ -1214,7 +1232,6 @@ const StaticInitializerMachine = struct {
     /// How `assembleStored` builds a value from its parts' values.
     const StoredShape = union(enum) {
         list: struct { elem_layout: layout.Idx, capacity: u64 },
-        box: layout.Idx,
         product,
         tag: struct { variant: u32, payload_layout: layout.Idx },
     };
@@ -1433,13 +1450,6 @@ const StaticInitializerMachine = struct {
     fn assembleStored(self: *StaticInitializerMachine, value_layout: layout.Idx, shape: StoredShape, values: []const *SymbolicValue) MaterializationError!*SymbolicValue {
         return switch (shape) {
             .list => |list| try self.storedListValue(value_layout, values.len, list.capacity, .{ .elem_layout = list.elem_layout, .items = values }),
-            .box => |payload_layout| blk: {
-                if (self.layoutValue(value_layout).tag == .box_of_zst) break :blk try self.newValue(value_layout);
-                const abi = self.layouts().builtinBoxAbi(value_layout);
-                const allocation = try self.addAllocation(payload_layout, abi.elem_size, abi.elem_alignment, abi.contains_refcounted, null);
-                try self.copyInto(allocation.payload, 0, values[0], abi.elem_size);
-                break :blk try self.pointerValue(value_layout, allocation.id, 0);
-            },
             .product => blk: {
                 const target = try self.allocAggregate(value_layout);
                 const base_layout = self.layoutValue(target.base_layout);

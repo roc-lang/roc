@@ -2343,7 +2343,7 @@ pub const ConstStore = struct {
                     },
                     .boxy_fn => |function| {
                         _ = self.strBytes(function.recipe);
-                        for (function.captures) |child| try pending.append(self.allocator, .{ .value = .{ .id = child, .delayed_depth = node.delayed_depth } });
+                        for (function.captures) |child| try pending.append(self.allocator, .{ .value = .{ .id = child, .delayed_depth = node.delayed_depth + 1 } });
                     },
                     .tuple,
                     .record,
