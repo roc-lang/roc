@@ -1120,9 +1120,9 @@ const ImportedMetadata = struct {
     }
 };
 
-/// Record only callable workers the backend emitted and immutable inputs of
-/// the tables explicitly filled by their producer. Ordinary objects never request this table. `compiled`
-/// is the backend producer's procedure list, not a guessed reachability scan.
+/// The function metadata of a module unit's image: the callable workers among
+/// `compiled`, the procedures the backend emitted, and the records of `data`,
+/// the captured data the image holds.
 pub fn encodeMetadata(retained: *Retained, result: *LirProgram.Result, compiled: []const CompiledFunction, data: []const CompiledRecord) Allocator.Error![]const u8 {
     const program = retained.program;
     program.result = result.*;
