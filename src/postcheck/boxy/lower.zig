@@ -4745,11 +4745,11 @@ pub const Program = struct {
         if (bound.len != target_worker.scheme_vars.len) invariant("a literal thunk's types differ from its target's scheme");
         if (target_worker.literal_scopes.len == 0 or literal_requirement >= target_worker.literal_scopes[0].len) invariant("a literal thunk names an literal_requirement its target's scope does not have");
         const requirement = target_worker.literal_scopes[0][literal_requirement];
-        const converter = self.converter();
-        const ret_at_bound = try converter.convert(target_worker.module, requirement.ty, .{ .module = target_worker.module, .vars = target_worker.scheme_vars, .bound = bound });
+        const types_in = self.converter();
+        const ret_at_bound = try types_in.convert(target_worker.module, requirement.ty, .{ .module = target_worker.module, .vars = target_worker.scheme_vars, .bound = bound });
         // A literal's conversion is its type's, so it has none at a variable.
         if (requirement.site.kind != .constant_instance and self.store.get(ret_at_bound) == .variable) invariant("a literal thunk converts its literal at a type variable");
-        const generic = !try converter.representationClosed(ret_at_bound);
+        const generic = !try types_in.representationClosed(ret_at_bound);
         const thunk_bound: []const TypeId = if (generic) blk: {
             const variables = try self.arena.allocator().alloc(TypeId, bound.len);
             for (variables, 0..) |*slot, index| slot.* = try self.store.variable(@intCast(index));
@@ -4757,7 +4757,7 @@ pub const Program = struct {
         } else bound;
         const key: WorkerKey = .{ .literal_thunk = .{ .target = target, .bound = try self.store.intern(.{ .tuple = thunk_bound }), .literal_requirement = literal_requirement } };
         if (self.worker_ids.get(key)) |existing| return existing;
-        const ret = if (generic) try converter.convert(target_worker.module, requirement.ty, .{ .module = target_worker.module, .vars = target_worker.scheme_vars, .bound = thunk_bound }) else ret_at_bound;
+        const ret = if (generic) try types_in.convert(target_worker.module, requirement.ty, .{ .module = target_worker.module, .vars = target_worker.scheme_vars, .bound = thunk_bound }) else ret_at_bound;
         return try self.addErasedWorker(key, target_worker.module, if (generic) target_worker.scheme_vars else &.{}, &.{}, ret, "boxy.literal_thunk");
     }
 
