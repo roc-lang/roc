@@ -1186,6 +1186,9 @@ hoist_guarded_exprs: std.AutoHashMapUnmanaged(CIR.Expr.Idx, void) = .{},
 /// Sparse roots selected during checking. Publication consumes this slice and
 /// turns the entries into checked compile-time roots.
 selected_hoisted_roots: std.ArrayListUnmanaged(hoist_roots.SelectedHoistedRoot) = .empty,
+/// Whether `pruneSelectedHoistedRootsAfterSolving` has decided the selected
+/// roots. No code is replaced from then on.
+hoisted_roots_final: bool = false,
 /// Local function bindings whose right-hand side is a lambda or closure,
 /// keyed by binding pattern: the candidates for promotion to procedures of
 /// their own (`hoist_roots.PromotedLocalProcedure`). Checking marks a
@@ -2224,6 +2227,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .runtime_error_call_callees = .keyed,
     .hoist_guarded_exprs = .keyed,
     .selected_hoisted_roots = .keyed,
+    .hoisted_roots_final = .keyed,
     .local_procedure_candidates = .settled,
     .local_procedure_candidate_stack = .frame_stack,
     .rigid_var_intros = .keyed,
@@ -8257,6 +8261,7 @@ fn invalidateExprSubtreeMetadataWithScratch(
     root: CIR.Expr.Idx,
     work: *std.ArrayListUnmanaged(CIR.Expr.Idx),
 ) Allocator.Error!void {
+    std.debug.assert(!self.hoisted_roots_final);
     work.clearRetainingCapacity();
     try self.markHoistInvalidatedExprChildren(root, work);
     var next: usize = 0;
@@ -17633,15 +17638,20 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
     try self.reportNonExhaustiveLambdaParams(&env);
     try self.reportNonExhaustiveForPatterns(&env);
 
-    try self.pruneSelectedHoistedRootsAfterSolving();
+    try self.rejectCapturingMethods();
+    try self.markErroneousTopLevelExtractions();
     try self.withdrawProblemsOfVoidRelations();
-    // Pruning can mark a destructured name erroneous; its uses are poisoned
-    // like those of any other erroneous binding.
     try self.poisonErroneousValueUses();
     try self.publishDispatchRelationMerges();
     try self.finalizeLiteralDispatchResolutions();
     try self.finalizeTopLevelDemandDependencies();
     try self.finalizeExpectEffectSlots();
+
+    // Every step that can replace rejected code has run, so the promoted
+    // procedures and selected roots are decided from the bodies publication
+    // sees (design.md "Compile-Time Constants and Hoisted Roots").
+    try self.finalizePromotedLocalProcedures();
+    try self.pruneSelectedHoistedRootsAfterSolving();
     try self.finalizeComptimeConditions();
 
     try self.verifyPredeclaredSchemeUsesRecorded();
@@ -18198,9 +18208,30 @@ fn debugAssertNominalDeclTableComplete(self: *const Self) void {
     }
 }
 
+/// Mark each name a top-level destructure extracts erroneous when its type, or
+/// the destructured value's type, failed checking: the name has no value to
+/// evaluate, so every use of it is poisoned like a use of an erroneous plain
+/// def.
+fn markErroneousTopLevelExtractions(self: *Self) Allocator.Error!void {
+    // A store that has never held error content has no erroneous type.
+    if (!self.types.mayContainErrorState()) return;
+    for (self.selected_hoisted_roots.items) |root| {
+        if (root.body != .pattern_extraction or !self.selectedHoistedRootIsTopLevel(root)) continue;
+        const pattern = root.pattern.get() orelse
+            base.invariant("check invariant violated: pattern extraction hoisted root had no binding pattern", .{});
+        if (try self.canonical_key_writer.containsError(ModuleEnv.varFrom(pattern)) or
+            try self.canonical_key_writer.containsError(ModuleEnv.varFrom(root.expr)))
+        {
+            try self.markErroneousValuePattern(pattern);
+        }
+    }
+}
+
+/// Decide which selected roots are kept. Runs once, after the last step that
+/// can replace code: a root inside replaced code has no body to evaluate.
 fn pruneSelectedHoistedRootsAfterSolving(self: *Self) Allocator.Error!void {
-    try self.rejectCapturingMethods();
-    try self.finalizePromotedLocalProcedures();
+    std.debug.assert(!self.hoisted_roots_final);
+    self.hoisted_roots_final = true;
 
     const root_count = self.selected_hoisted_roots.items.len;
     const keep_roots = try self.gpa.alloc(bool, root_count);
@@ -18473,15 +18504,15 @@ fn hoistedRootIsIntrinsicallyKept(
             root.value_kind = if (is_function) .callable_binding else .data_constant;
             if (self.selectedHoistedRootIsTopLevel(root.*)) {
                 // A top-level name whose type, or whose destructured value's
-                // type, failed checking has no value to evaluate. The binder
-                // is erroneous from here on so that every use of the name is
-                // poisoned like a use of an erroneous plain def.
-                const has_error = try self.canonical_key_writer.containsError(type_var) or
-                    try self.canonical_key_writer.containsError(ModuleEnv.varFrom(root.expr));
-                if (has_error) {
-                    if (root.pattern.get()) |pattern| try self.markErroneousValuePattern(pattern);
-                }
-                return !has_error;
+                // type, failed checking has no value to evaluate
+                // (`markErroneousTopLevelExtractions`). A name that is
+                // erroneous for another reason keeps its root, whose
+                // evaluation reaches the error.
+                const pattern = root.pattern.get() orelse
+                    base.invariant("check invariant violated: pattern extraction hoisted root had no binding pattern", .{});
+                if (!self.erroneous_value_patterns.contains(pattern)) return true;
+                return !(try self.canonical_key_writer.containsError(type_var) or
+                    try self.canonical_key_writer.containsError(ModuleEnv.varFrom(root.expr)));
             }
             return try self.hoistedRootTypeIsConcrete(concreteness, .callable_binding, type_var);
         }
@@ -20878,6 +20909,7 @@ fn replaceExprWithRuntimeErrorAfterOperands(
     }
     // Evaluating only an erroneous operand that evaluates nothing itself is
     // the crash alone.
+    std.debug.assert(!self.hoisted_roots_final);
     const evaluates_nothing = kept_len == 0 or (kept_len == 1 and
         (self.cir.store.exprKind(recorded[0]) == .e_runtime_error or self.erroneous_value_exprs.contains(recorded[0])) and
         !self.retired_operand_sequences.contains(recorded[0]));
@@ -64952,7 +64984,6 @@ fn finalizeLiteralDispatchResolutions(self: *Self) Allocator.Error!void {
     }
     if (failed_pattern_owners.items.len != 0 or failed_exprs.items.len != 0) {
         try self.poisonErroneousValueExprs();
-        try self.pruneSelectedHoistedRootsAfterSolving();
         try self.poisonErroneousValueUses();
     }
 }

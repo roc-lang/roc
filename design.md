@@ -9804,7 +9804,12 @@ test/snapshots/local_annotation_undeclared_type.md.
 A local procedure candidate is not proof of compile-time availability before
 that greatest fixpoint settles. Conditional diagnostics retain any pending
 promotion dependency from the expression summary and emit only after the same
-promotion result used by root pruning is final. Recursive self references and
+promotion result used by root pruning is final. That result and root pruning
+are each decided once, after the last step that can replace rejected code with
+a runtime error: retired operands, rejected literals, value cycles, and
+effectful `expect` bodies are all settled first. A root or promoted procedure
+inside replaced code would name a body no checked body reaches, so nothing is
+replaced once they are decided. Recursive self references and
 references to an enclosing in-flight local function record the same dependencies
 before their type-checking paths return. Immutable binding summaries,
 including destructured bindings, preserve these dependencies at later lookups.
