@@ -3850,6 +3850,30 @@ pub const Program = struct {
         };
     }
 
+    /// Whether `callable`, the type a requirement states, is the interface of
+    /// `method` at `ty` (`overrideInterface`). A checked `Bool` converts to
+    /// its nominal type, which the primitive represents.
+    fn isOverrideInterface(self: *Program, method: StructuralMethod, ty: TypeId, callable: TypeId) Allocator.Error!bool {
+        const function = switch (self.store.get(callable)) {
+            .function => |function| function,
+            .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .variable => return false,
+        };
+        if (function.effectful) return false;
+        const args = self.store.span(function.args);
+        return switch (method) {
+            .is_eq => std.mem.eql(TypeId, args, &.{ ty, ty }) and switch (self.store.get(function.ret)) {
+                .primitive => |primitive| primitive == .bool,
+                .nominal => |nominal| nominal.builtin == .bool,
+                .empty_record, .record, .tuple, .tag_union, .list, .box, .function, .variable => false,
+            },
+            .to_hash => blk: {
+                const hasher = try self.defaultHasher();
+                break :blk std.mem.eql(TypeId, args, &.{ ty, hasher }) and function.ret == hasher;
+            },
+            .to_inspect => std.mem.eql(TypeId, args, &.{ty}) and function.ret == try self.store.primitive(.str),
+        };
+    }
+
     /// `target` (a template's worker) whose scheme takes `bound`, with the
     /// requirements of its dictionaries at those types.
     pub fn targetRequirements(self: *Program, target: WorkerId, bound: []const TypeId) Allocator.Error!TargetInstance {
@@ -4267,7 +4291,7 @@ pub const Program = struct {
     /// dispatcher can exist; a checked-error crash where the dispatcher has
     /// neither; and for a scope variable, a structural method over its
     /// descriptor for a method descriptors carry, at the interface they
-    /// carry it at (`overrideInterface`), or else its scope's dictionary.
+    /// carry it at (`isOverrideInterface`), or else its scope's dictionary.
     pub fn resolveRequirement(self: *Program, requirement: DictRequirement) Allocator.Error!RequirementResolution {
         const method_text = self.module(requirement.module).nameStore().methodNameText(requirement.method);
         switch (self.store.get(requirement.dispatcher)) {
@@ -4276,7 +4300,7 @@ pub const Program = struct {
                 // interfaces alone. A requirement naming one of them at any
                 // other type is an ordinary method's.
                 if (std.meta.stringToEnum(StructuralMethod, method_text)) |method| {
-                    if (requirement.callable == try self.overrideInterface(@backingInt(method), requirement.dispatcher))
+                    if (try self.isOverrideInterface(method, requirement.dispatcher, requirement.callable))
                         return .{ .structural = .{ .method = method, .over = requirement.dispatcher } };
                 }
                 return .{ .scope_variable = index };
@@ -6752,4 +6776,43 @@ test "Boxy error reachability Program owns one lazy memo and releases it before 
     program.finishErrorTypes();
     try std.testing.expect(program.error_types == null);
     program.releaseErrorTypes(); // later destruction of a retained Program
+}
+
+test "a requirement is a descriptor method's only at that method's interface" {
+    const allocator = std.testing.allocator;
+    var test_program: TestProgram = undefined;
+    try test_program.init(allocator, .program);
+    defer test_program.deinit();
+    const program = test_program.program;
+    const module = try program.modules.add(&test_program.view(1));
+    const store = &program.store;
+    const ty = try store.variable(0);
+    const other = try store.variable(1);
+    const str = try store.primitive(.str);
+    const primitive_bool = try store.primitive(.bool);
+    // A requirement states `Bool` as the builtin nominal type.
+    const nominal_bool = try store.intern(.{ .nominal = .{
+        .decl = .{ .module = module, .decl = .none },
+        .args = &.{},
+        .name = try store.internName("Bool"),
+        .is_opaque = false,
+        .builtin = .bool,
+        .has_backing = false,
+    } });
+    const Case = struct { method: StructuralMethod, args: []const TypeId, ret: TypeId, effectful: bool = false, expected: bool };
+    for ([_]Case{
+        .{ .method = .is_eq, .args = &.{ ty, ty }, .ret = primitive_bool, .expected = true },
+        .{ .method = .is_eq, .args = &.{ ty, ty }, .ret = nominal_bool, .expected = true },
+        .{ .method = .is_eq, .args = &.{ ty, ty }, .ret = nominal_bool, .effectful = true, .expected = false },
+        .{ .method = .is_eq, .args = &.{ty}, .ret = nominal_bool, .expected = false },
+        .{ .method = .is_eq, .args = &.{ ty, ty, ty }, .ret = nominal_bool, .expected = false },
+        .{ .method = .is_eq, .args = &.{ ty, other }, .ret = nominal_bool, .expected = false },
+        .{ .method = .is_eq, .args = &.{ ty, ty }, .ret = str, .expected = false },
+        .{ .method = .to_inspect, .args = &.{ty}, .ret = str, .expected = true },
+        .{ .method = .to_inspect, .args = &.{ ty, ty }, .ret = str, .expected = false },
+        .{ .method = .to_inspect, .args = &.{ty}, .ret = nominal_bool, .expected = false },
+    }) |case| {
+        const callable = try store.intern(.{ .function = .{ .args = case.args, .ret = case.ret, .effectful = case.effectful } });
+        try std.testing.expectEqual(case.expected, try program.isOverrideInterface(case.method, ty, callable));
+    }
 }
