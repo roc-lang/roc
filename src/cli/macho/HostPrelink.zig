@@ -82,7 +82,7 @@ pub const UnwindClass = u4;
 /// 32-bit file offset reaches.
 pub const max_unwind_class: UnwindClass = 8;
 /// The class every host is linked at first: a 1 MiB room, which holds the
-/// tables of tens of thousands of functions. What a program leaves of it is
+/// tables of over ten thousand functions. What a program leaves of it is
 /// zeros in its executable.
 pub const first_unwind_class: UnwindClass = 2;
 
