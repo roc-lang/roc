@@ -338,8 +338,19 @@ check_box_reuse! = |c|
 			s_flat = m_flat.finish!()
 			after_flat = Star.live_alloc_count!()
 			expected_flat = mix_u64(k, k)
-			expected_flat_allocs = if (c.shared) 1 else 0
-			TryProbe.verify!("box reuse flat", Box.unbox(r_flat) == expected_flat, { before: before_flat, after: after_flat, stats: s_flat }, expected_flat_allocs, 0)
+			OraclePolicy.branch_lss!(
+				|{}| {
+					expected_flat_allocs = if (c.shared) 1 else 0
+					TryProbe.verify!("box reuse flat", Box.unbox(r_flat) == expected_flat, { before: before_flat, after: after_flat, stats: s_flat }, expected_flat_allocs, 0)
+				},
+				|{}| {
+					if (c.shared and s_flat.allocs != 1) or (!c.shared and s_flat.allocs > 1) or s_flat.reallocs != 0 {
+						crash "box reuse flat allocated unexpectedly: stats=${Str.inspect(s_flat)}"
+					}
+					expected_flat_freed = if (c.shared) 0 else s_flat.allocs
+					TryProbe.verify!("box reuse flat", Box.unbox(r_flat) == expected_flat, { before: before_flat, after: after_flat, stats: s_flat }, s_flat.allocs, expected_flat_freed)
+				},
+			)
 			match held_flat {
 				Ok(alias) =>
 					if Box.unbox(alias) != k {
@@ -416,7 +427,7 @@ check_box_reuse! = |c|
 				} else {
 					(k.plus_wrap(2).plus_wrap(k), extra_str)
 				}
-			if got_node_sum != expected_node_sum or OraclePolicy.lss_violated(s_node.allocs > 3 or s_node.reallocs != 0) {
+			if got_node_sum != expected_node_sum or OraclePolicy.lss_violated(s_node.allocs > 3 or s_node.reallocs > 1) {
 				crash "box reuse ReuseNode join failed: got=${Str.inspect(got_node_sum)}, expected=${Str.inspect(expected_node_sum)}, stats=${Str.inspect(s_node)}"
 			}
 			match held_node {

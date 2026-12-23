@@ -257,16 +257,17 @@ check_swap_and_match! = |c| {
 	}
 	pat_input = TryProbe.fence!(if (c.flag) "/${s_a}a" else s_a)
 	matched = match_capture_tag(pat_input)
-	if c.flag {
+	should_match = c.flag and !s_a.contains("a")
+	if should_match {
 		if matched != Arm0(s_a) {
 			crash "match_capture_tag missed pattern"
 		}
-		if matched == Arm2(s_a) {
+		if matched == Arm2(pat_input) {
 			crash "mutant:match capture went undetected"
 		}
 		Star.mark!("mutant:match capture")
 	} else {
-		if matched != Arm2(s_a) {
+		if matched != Arm2(pat_input) {
 			crash "match_capture_tag fell through wrongly"
 		}
 	}

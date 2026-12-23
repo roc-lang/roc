@@ -401,8 +401,8 @@ VecCheck :: {}.{
 	args_of : Codec(v, x), Case, Model -> Args(v)
 	args_of = |codec, case, model| {
 		a: build(codec, case.route, model.a),
-		b: build(codec, case.route + 1, model.b),
-		c: build(codec, case.route + 2, model.c),
+		b: build(codec, (case.route % 4) + 1, model.b),
+		c: build(codec, (case.route % 4) + 2, model.c),
 		count: model.count,
 		index: model.index,
 		value: model.value,

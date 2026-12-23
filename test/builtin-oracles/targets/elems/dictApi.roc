@@ -828,7 +828,7 @@ check_list_u64_keys! = |seed| {
 		crash "List(U64)-keyed Dict failed from_list/to_list round-trip"
 	}
 	k0 = seed % 8
-	k1 = (seed + 1) % 8
+	k1 = ((seed % 8) + 1) % 8
 	d_live = DictModel.build(DictModel.list_keys, [(k0, 10), (k1, 20)], 2)
 	kept = d_live
 	after_cow = d_live.insert((DictModel.list_keys.key)(k1), 88).insert([9.U64, 109], 44)

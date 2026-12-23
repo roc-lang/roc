@@ -211,7 +211,7 @@ DictProbe :: {}.{
 			Short
 		} else if traffic > 2 {
 			Copied
-		} else if room and traffic == 0 and after != before {
+		} else if room and traffic == 0 and after > before {
 			Grew
 		} else {
 			Fits

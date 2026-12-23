@@ -179,16 +179,20 @@ final! = |op, rec, env, strays| Ctx.finish!(env, strays, Star.measure!("op", || 
 as_model : Rec -> Model
 as_model = |rec| { items: rec.items, label: rec.label.to_utf8() }
 
+clamp_knob : U64 -> U64
+clamp_knob = |k| if (k >= U64.highest - 1) k % (U64.highest - 1) else k
+
 run! : Input, List(Ctx.Step) => Verdict.Report
 run! = |input, extra| {
 	op = ops.get(input.op.to_u64() % ops.len()) ?? SetItem
 	shape = Verdict.shape(input.shape)
+	knob = clamp_knob(input.knob)
 	plan = Ctx.tail(input.fixed, input.steps, extra)
 	snapshot = { items: input.items.map(|item| item), label: label_bytes(input.items.len()) }
 	subject = build(shape, input.items)
 	alias = if (shape == Shared) subject else { items: [], label: "" }
 	base = Star.live_alloc_count!()
-	env = { knob: input.knob, base }
+	env = { knob, base }
 	delivered = Star.measure!(
 		"context",
 		|| Ctx.route!(input.fixed, plan, subject, env, |rec, e, st| final!(op, rec, e, st)),
@@ -202,10 +206,10 @@ run! = |input, extra| {
 		own: own(op),
 		copy: copy(op),
 		in_place: shape == Unique or (shape == Tight and !grows(op)),
-		scaffold: Ctx.scaffold_of(input.fixed, plan, input.knob),
+		scaffold: Ctx.scaffold_of(input.fixed, plan, knob),
 	}
 	Verdict.judge_case({
-		correct: as_model(out.value) == expected(op, snapshot, input.knob),
+		correct: as_model(out.value) == expected(op, snapshot, knob),
 		limit,
 		op: out.op,
 		context: delivered.stats,
@@ -221,15 +225,16 @@ test! = |input| {
 	}
 	op = ops.get(input.op.to_u64() % ops.len()) ?? SetItem
 	shape = Verdict.shape(input.shape)
+	knob = clamp_knob(input.knob)
 	Verdict.require(run!(input, []))
-	if !CtxCross.check_method_aliases(input.knob) {
+	if !CtxCross.check_method_aliases(knob) {
 		crash "cross-module method alias check failed"
 	}
 	Verdict.mark!(input.fixed, Ctx.plan(input.steps), shape)
 	Star.mark!(op_name(op))
 	Star.mark!("method aliases")
 	snapshot = { items: input.items, label: label_bytes(input.items.len()) }
-	changed = expected(op, snapshot, input.knob)
+	changed = expected(op, snapshot, knob)
 
 	if shape == Unique and changed != snapshot {
 		if run!(input, [Leak]) != Copied {

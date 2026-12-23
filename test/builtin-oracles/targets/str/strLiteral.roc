@@ -203,16 +203,17 @@ seq_guarded = |bytes, tag| {
 	upper = |bs| bs.map(StrKit.upper_byte)
 	n = bytes.len()
 	starts_a = n >= 1 and bytes.get(0) == Ok('a')
-	ends_b = n >= 1 and bytes.get(n - 1) == Ok('b')
+	first_b = StrKit.first_index(bytes, ['b'])
+	first_b_after_a = if (n >= 1) StrKit.first_index(bytes.drop_first(1), ['b']) else Err(NotFound)
 	if bytes == ['a', 'b'] and tag % 2 == 0 {
 		("exact-even", bytes.append('!'))
-	} else if starts_a and ends_b and n >= 2 and StrKit.first_index(bytes.sublist({ start: 1, len: n - 2 }), ['x']).is_ok() {
+	} else if starts_a and n >= 2 and first_b_after_a == Ok(n - 2) and StrKit.first_index(bytes.sublist({ start: 1, len: n - 2 }), ['x']).is_ok() {
 		mid = bytes.sublist({ start: 1, len: n - 2 })
 		("mid-x", upper(mid).append('!'))
 	} else if starts_a and n >= 2 and bytes.get(n - 1) == Ok('b') {
 		rest = bytes.drop_first(1)
 		("prefix-a-suf-b", rest.append('!'))
-	} else if ends_b and n >= 2 {
+	} else if n >= 2 and first_b == Ok(n - 1) {
 		head = bytes.take_first(n - 1)
 		("suffix-b", upper(head))
 	} else if starts_a {

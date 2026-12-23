@@ -332,7 +332,7 @@ capacity_edge_probes! = |input| {
 		crash "static_capacity was not empty"
 	}
 	fill_a = List.repeat((input.begin % 26) + 'a', 32)
-	fill_b = List.repeat(((input.begin + 1) % 26) + 'a', 32)
+	fill_b = List.repeat((((input.begin % 26) + 1) % 26) + 'a', 32)
 	tail_a = StrKit.fresh(fill_a)
 	tail_b = StrKit.fresh(fill_b)
 	w1 = Star.start_measure!("static with_capacity CoW")

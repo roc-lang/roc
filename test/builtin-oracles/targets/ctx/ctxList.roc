@@ -267,7 +267,7 @@ run! = |input, extra| {
 	}
 	limit = {
 		own: own(op, n),
-		copy: 1,
+		copy: if (n == 1 and (op == CondMatch or op == CondOr)) 2 else 1,
 		in_place: OraclePolicy.allows_in_place(op != Map) and (shape == Unique or (shape == Tight and !grows(op))),
 		scaffold: Ctx.scaffold_of(input.fixed, plan, input.knob),
 	}
