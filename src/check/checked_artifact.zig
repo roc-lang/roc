@@ -15859,6 +15859,7 @@ const EvidencePass = struct {
         self.recordForwardedRequirements();
 
         std.mem.sort(static_dispatch.SiteEvidenceEntry, self.site_evidence.items, {}, siteEvidenceLessThan);
+        try self.retireBodyBoundInspectOverrides();
         std.mem.sort(static_dispatch.DestructuredUse, self.destructured_uses.items, {}, destructuredUseLessThan);
         {
             // A use whose evidence waited for a later chain was visited once
@@ -16828,11 +16829,9 @@ const EvidencePass = struct {
     /// Finish the derivation contracts and evidence nodes now that every edge
     /// between them is final. Record which contracts reach an enclosing
     /// evidence parameter (`GeneratedCodecDerivation.forwarded`) and which
-    /// nodes their type determines (`EvidenceNode.determined_by_type`), and
-    /// decide that a `to_inspect` whose evidence reaches a method a local
-    /// procedure implements is no inspect override (design.md "Inspect
-    /// Overrides"). Then drop from the plan table each comparison, and each
-    /// comparison call, that no site selected or that its type determines.
+    /// nodes their type determines (`EvidenceNode.determined_by_type`), then
+    /// drop from the plan table each comparison, and each comparison call,
+    /// that no site selected or that its type determines.
     fn sealDerivations(self: *EvidencePass) Allocator.Error!void {
         const table = self.plan_table;
         const derivations = table.generated_codec_derivations.items();
@@ -16846,10 +16845,6 @@ const EvidencePass = struct {
         defer forwards.deinit(self.allocator);
         var undetermined = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, item_count);
         defer undetermined.deinit(self.allocator);
-        // The items that reach a method a local procedure implements, whose
-        // declaring body alone holds the context it is built in.
-        var body_bound = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, item_count);
-        defer body_bound.deinit(self.allocator);
 
         for (derivations, 0..) |derivation, raw| {
             if (!derivation.kind.isComparison()) undetermined.set(raw);
@@ -16871,7 +16866,6 @@ const EvidencePass = struct {
         for (self.evidence_nodes.items, 0..) |node, node_index| {
             const item: u32 = node_base + @as(u32, @intCast(node_index));
             if (!self.targetDerivesFromType(node.target)) undetermined.set(item);
-            if (node.target.kind == .local_proc) body_bound.set(item);
             switch (node.nested) {
                 .from_callable => {},
                 .recursive => |repeated| try edges.append(self.allocator, .{ .from = item, .to = node_base + @backingInt(repeated) }),
@@ -16913,7 +16907,7 @@ const EvidencePass = struct {
         }
         var pending = std.ArrayListUnmanaged(u32).empty;
         defer pending.deinit(self.allocator);
-        for ([_]*std.DynamicBitSetUnmanaged{ &forwards, &undetermined, &body_bound }) |marks| {
+        for ([_]*std.DynamicBitSetUnmanaged{ &forwards, &undetermined }) |marks| {
             var seeds = marks.iterator(.{});
             while (seeds.next()) |seed| try pending.append(self.allocator, @intCast(seed));
             while (pending.pop()) |item| for (sources[starts[item]..starts[item + 1]]) |dependent| {
@@ -16925,12 +16919,6 @@ const EvidencePass = struct {
 
         for (derivations, 0..) |*derivation, raw| derivation.forwarded = forwards.isSet(raw);
         for (self.evidence_nodes.items, 0..) |*node, node_index| node.determined_by_type = !undetermined.isSet(node_base + node_index);
-        for (self.local_method_registry.entries.items()) |*entry| {
-            const use = entry.inspect_evidence.get() orelse continue;
-            if (!body_bound.isSet(node_base + @backingInt(use))) continue;
-            entry.inspect_override = .none;
-            entry.inspect_evidence = .none;
-        }
         if (derivations.len == self.first_comparison) return;
 
         // A comparison's calls only move toward the front, so both tables
@@ -18228,6 +18216,95 @@ const EvidencePass = struct {
             if (function.args.len != 1) checkedArtifactInvariant("inspect override instance did not take one argument", .{});
             entry.inspect_evidence = .some(try self.evidenceNodeForTarget(target, function.args[0], use_var, null, .dispatch_edge, .commit));
         }
+    }
+
+    /// A `to_inspect` whose evidence reaches a method a local procedure
+    /// implements is no inspect override: only the body that declares the
+    /// procedure holds the context it is built in (design.md "Inspect
+    /// Overrides"). Reads the sealed nodes and the sorted site evidence.
+    fn retireBodyBoundInspectOverrides(self: *EvidencePass) Allocator.Error!void {
+        for (self.local_method_registry.entries.items()) |*entry| {
+            const use = entry.inspect_evidence.get() orelse continue;
+            if (!try self.reachesLocalProcedure(use)) continue;
+            entry.inspect_override = .none;
+            entry.inspect_evidence = .none;
+        }
+    }
+
+    /// Whether a local procedure implements the method `root` selects, or one
+    /// its evidence reaches, through the lookups of the block-local aliases
+    /// it is bound to and the calls of its derivation contracts. A node its
+    /// type determines reaches none.
+    fn reachesLocalProcedure(self: *EvidencePass, root: static_dispatch.EvidenceNodeId) Allocator.Error!bool {
+        if (self.evidence_nodes.items[@backingInt(root)].determined_by_type) return false;
+        const Task = union(enum) {
+            node: static_dispatch.EvidenceNodeId,
+            contract: static_dispatch.GeneratedCodecDerivationId,
+            refs: artifact_serialize.Span,
+        };
+        var pending = std.ArrayListUnmanaged(Task).empty;
+        defer pending.deinit(self.allocator);
+        var nodes = collections.DenseMapUnmanaged(static_dispatch.EvidenceNodeId, void).empty;
+        defer nodes.deinit(self.allocator);
+        var contracts = collections.DenseMapUnmanaged(static_dispatch.GeneratedCodecDerivationId, void).empty;
+        defer contracts.deinit(self.allocator);
+        try pending.append(self.allocator, .{ .node = root });
+        while (pending.pop()) |task| switch (task) {
+            .node => |id| {
+                const node = self.evidence_nodes.items[@backingInt(id)];
+                if (node.determined_by_type) continue;
+                if ((try nodes.getOrPut(self.allocator, id)).found_existing) continue;
+                if (node.target.kind == .local_proc) return true;
+                if (node.target.alias) |alias| switch (alias.binding) {
+                    // Its lookup's evidence is over the alias's own scheme,
+                    // which names no type a function body declares.
+                    .top_level => {},
+                    .local => |local| {
+                        var lookup = local.lookup;
+                        while (true) {
+                            if (self.siteEvidenceSpan(lookup)) |span| try pending.append(self.allocator, .{ .refs = span });
+                            const ref_id = self.resolved_value_refs.lookupIdByExpr(lookup) orelse checkedArtifactInvariant("a block-local alias's lookup has no resolved reference", .{});
+                            const ref = self.resolved_value_refs.ref(ref_id);
+                            if (ref != .local_proc or !ref.local_proc.is_alias) break;
+                            lookup = ref.local_proc.expr;
+                        }
+                    },
+                };
+                switch (node.nested) {
+                    .from_callable => {},
+                    .recursive => |repeated| try pending.append(self.allocator, .{ .node = repeated }),
+                    .resolved, .through_alias => |span| try pending.append(self.allocator, .{ .refs = span }),
+                }
+            },
+            .contract => |id| {
+                if ((try contracts.getOrPut(self.allocator, id)).found_existing) continue;
+                for (self.plan_table.generated_codec_derivations.items()[@backingInt(id)].callsSlice(self.plan_table)) |call| switch (call.resolution) {
+                    .callable => |node| try pending.append(self.allocator, .{ .node = node }),
+                    .structural => |nested| try pending.append(self.allocator, .{ .contract = nested }),
+                    .pending, .forwarded, .checked_error => {},
+                };
+            },
+            .refs => |span| for (self.evidence_refs.items[span.start..][0..span.len]) |ref| {
+                switch (ref.resolution) {
+                    .direct => |node| try pending.append(self.allocator, .{ .node = node }),
+                    .structural => |structural| if (structural.generated_codec_derivation) |nested| try pending.append(self.allocator, .{ .contract = nested }),
+                    .constraint, .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
+                }
+                if (ref.callable_contracts.len != 0) try pending.append(self.allocator, .{ .refs = ref.callable_contracts });
+            },
+        };
+        return false;
+    }
+
+    /// The published evidence of the use at `expr`, once it is sorted.
+    fn siteEvidenceSpan(self: *const EvidencePass, expr: CIR.Expr.Idx) ?artifact_serialize.Span {
+        const found = std.sort.binarySearch(static_dispatch.SiteEvidenceEntry, self.site_evidence.items, @backingInt(expr), struct {
+            fn order(key: u32, entry: static_dispatch.SiteEvidenceEntry) std.math.Order {
+                return std.math.order(key, entry.key);
+            }
+        }.order) orelse return null;
+        const entry = self.site_evidence.items[found];
+        return .{ .start = entry.start, .len = entry.len };
     }
 
     /// Preserve the checked registry's semantic resolution. Compiler-derived

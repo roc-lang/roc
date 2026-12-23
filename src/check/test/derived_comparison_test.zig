@@ -86,9 +86,9 @@ test "a comparison stays a dispatch only while its components need evidence" {
         };
         try forms.print(std.testing.allocator, "{s}: {s}\n", .{ env.getIdent(pattern.assign.ident), form });
     }
-    for (env.scheme_uses.items()) |record| { // TEMP
-        std.debug.print("REC kind={d} root={d} data={d} pairs={d}\n", .{ record.slot_kind, record.scheme_root, record.slot_data, env.schemeUsePairs(record).len });
-        for (env.schemeUsePairs(record)) |pair| std.debug.print("   {any} {any}\n", .{ pair, env.types.resolveVar(@fromBackingInt(pair.old_var)).desc });
+    for (env.scheme_uses.items(), 0..) |record, i| { // TEMP
+        std.debug.print("REC kind={d} root={d} data={d} pairs={d}\n", .{ record.slot_kind, record.scheme_root, record.slot_data, env.schemeUsePairs(@intCast(i)).len });
+        for (env.schemeUsePairs(@intCast(i))) |pair| std.debug.print("   {any} {any}\n", .{ pair, env.types.resolveVar(@fromBackingInt(pair.old_var)).desc });
     }
     try std.testing.expectEqualStrings(
         \\plain: structural
