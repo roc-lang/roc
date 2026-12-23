@@ -2299,6 +2299,21 @@ test "Debug builds check function unit metadata for both callable eval entry mod
     }
 }
 
+test "Debug builds check function unit metadata for an inspection use's module reference" {
+    if (!base.checks_cache_contents) return error.SkipZigTest;
+    var bytes = [_]u8{ @backingInt(Tag.inspect_use), 1, 0, 0, 0, 23, 0, 0, 0 };
+    var reader = MetadataReader{ .bytes = &bytes, .modules = 2 };
+    try reader.worker();
+    try std.testing.expectEqual(@as(usize, 0), reader.remaining());
+    for (0..bytes.len) |len| {
+        var truncated = MetadataReader{ .bytes = bytes[0..len], .modules = 2 };
+        try std.testing.expectError(error.InvalidMetadata, truncated.worker());
+    }
+    bytes[1] = 2;
+    var invalid = MetadataReader{ .bytes = &bytes, .modules = 2 };
+    try std.testing.expectError(error.InvalidMetadata, invalid.worker());
+}
+
 test "function unit metadata reads its callables, and Debug builds reject truncated records and invalid type and module references" {
     const allocator = std.testing.allocator;
     var bytes: std.ArrayList(u8) = .empty;

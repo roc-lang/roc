@@ -3065,6 +3065,10 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type reads local names for functions outside its function (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_method_names.roc", .exit = .success, .stdout_exact = local_method_names_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type reads local names for functions outside its function (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_method_names.roc", .exit = .success, .stdout_exact = local_method_names_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type reads local names for functions outside its function (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_method_names.roc", .exit = .success, .stdout_exact = local_method_names_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: inspection gives an override the literals and codecs it needs (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/inspect_override_needs.roc", .exit = .success, .stdout_exact = inspect_override_needs_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: inspection gives an override the literals and codecs it needs (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/inspect_override_needs.roc", .exit = .success, .stdout_exact = inspect_override_needs_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: inspection gives an override the literals and codecs it needs (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/inspect_override_needs.roc", .exit = .success, .stdout_exact = inspect_override_needs_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: inspection gives an override the literals and codecs it needs (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/inspect_override_needs.roc", .exit = .success, .stdout_exact = inspect_override_needs_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: another module calls recursive definitions that share requirements (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/recursive_group_import.roc", .exit = .success, .stdout_exact = recursive_group_import_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: another module calls recursive definitions that share requirements (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/recursive_group_import.roc", .exit = .success, .stdout_exact = recursive_group_import_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: another module calls recursive definitions that share requirements (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/recursive_group_import.roc", .exit = .success, .stdout_exact = recursive_group_import_stdout } } },
@@ -12543,6 +12547,15 @@ const recursive_group_requirements_stdout =
     \\{"v":3} {"v":41} {"v":41} {"v":41.0} {"v":41.0}
     \\3 41 "41" 41.0
     \\7
+    \\
+;
+
+/// `test/echo/inspect_override_needs.roc`'s output.
+const inspect_override_needs_stdout =
+    \\[N(4)] { p: P(5), q: [P(5)] } {"inner":{"x":1},"n":2.0}
+    \\{"v":3} { i: {"v":7.0}, l: [{"v":7.0}] }{"v":3}
+    \\[N(4)] { e: {"inner":{"x":1},"n":2.0} } G(5)
+    \\{"v":3} [{"v":7.0}]{"v":3}
     \\
 ;
 

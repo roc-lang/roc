@@ -143,3 +143,22 @@ test "a local type's method calls back into the function that declares the type"
 
     try test_env.assertNoErrors();
 }
+
+test "a local type's codec that a derived codec calls takes its own copy of what the group requires" {
+    var test_env = try TestEnv.init("Test",
+        \\sharing = |n, v| {
+        \\    Local := [L].{
+        \\        encoder_for = |encoding| |_local, state| {
+        \\            y = picked(0)
+        \\            Str.encoder_for(encoding)(Json.to_str({ y: y }), state)
+        \\        }
+        \\    }
+        \\    if n == 0 Json.to_str({ v: v }) else Json.to_str({ inner: Local.L, v: v })
+        \\}
+        \\picked = |n| if sharing(n, 1.U8) == "" n else n
+        \\main = sharing(1, 3.U8)
+    );
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+}

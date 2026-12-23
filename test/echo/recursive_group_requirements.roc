@@ -179,9 +179,9 @@ reload = |n, s| load(n, s) + 1
 
 # A reference whose arguments are all constants still depends on the types of
 # the definition it is in, so it never runs at compile time.
-restart = |n, v| if n == 0.U8 Json.to_str({ v: v }) else {
+restart = |n, v| if (n == 0.U8) Json.to_str({ v: v }) else {
 	again = restart_relay(0)
-	if again == "" "empty" else "${again} ${restart_relay(0)}"
+	if (again == "") "empty" else "${again} ${restart_relay(0)}"
 }
 
 restart_relay = |n| restart(n, 41)

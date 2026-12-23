@@ -23887,8 +23887,8 @@ fn typeRootForIdentity(
 }
 
 /// Whether the scheme `key` names (a template's own, a generalized local
-/// scope's, or that of an inspection use) or one enclosing it quantifies the variable whose identity origin
-/// is `origin`.
+/// scope's, or that of an inspection use) or one enclosing it quantifies the
+/// variable whose identity origin is `origin`.
 fn literalRequirementVariableIsBound(
     store: *const CheckedTypeStore,
     templates: *const CheckedProcedureTemplateTable,
@@ -24159,10 +24159,10 @@ fn publishLiteralArgumentRoots(
     const ScopeKey = struct { template: ?u32, scope: ?u32, inspect_use: ?InspectScope = null };
     // A scheme whose literal requirements are collected: a template's own,
     // a generalized local scope's, or that of inspection's use of the
-    // override a method registry entry holds. A scope's requirements are one list
-    // whichever template's body reaches it: a hoisted root's entry wrapper
-    // reaches the scopes of the template it was hoisted from, and lowering
-    // reads the scope's one `literal_requirements` in both.
+    // override a method registry entry holds. A scope's requirements are one
+    // list whichever template's body reaches it: a hoisted root's entry
+    // wrapper reaches the scopes of the template it was hoisted from, and
+    // lowering reads the scope's one `literal_requirements` in both.
     const SchemeKey = union(enum) {
         template: u32,
         scope: u32,

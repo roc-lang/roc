@@ -38,7 +38,7 @@ parsing = |n, v, input| {
 			Ok({ value: Local.L("${text.value} ${parsing(0, 7, "")}"), rest: text.rest })
 		}
 	}
-	if (n == 0) {
+	if n == 0 {
 		Json.to_str({ v: v })
 	} else {
 		match Json.parse(input) {

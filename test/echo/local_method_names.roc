@@ -2,7 +2,7 @@
 # so a local name it reads for a function or a constant stands for what the
 # name was given, whichever way the name was declared.
 
-is_zero = |n| if n == 0 "zero" else "more"
+is_zero = |n| if (n == 0) "zero" else "more"
 
 shown = |v| Str.inspect(v)
 
@@ -107,7 +107,7 @@ turns = |n| {
 	Local := [L].{
 		go = |_l| again(0).text
 	}
-	{ local: Local.L, text: if n == 0 "done" else Local.L.go() }
+	{ local: Local.L, text: if (n == 0) "done" else Local.L.go() }
 }
 
 relay = |n| turns(n)
