@@ -329,6 +329,7 @@ pub fn familyFor(program: *Program, module: ModuleIndex, id: DerivationId) Alloc
     const kind: Kind = switch (derivation.kind) {
         .parser => .parser,
         .encoder => .encoder,
+        .equality, .hash => invariant("a derived comparison's contract named a codec family"),
     };
     const key: FamilyKey = .{ .kind = kind, .digest = derivation.content.bytes };
     if (state.family_ids.get(key)) |existing| return existing;
@@ -857,7 +858,9 @@ fn forwardedSubjects(program: *Program, module: ModuleIndex, table: *const stati
     return try subjects.toOwnedSlice(allocator);
 }
 
-fn nestedDerivationEnv(
+/// The bindings, in the outer scope `outer_env`, of the variables contract
+/// `nested_id` names, from the callable and subject types its use names.
+pub fn nestedDerivationEnv(
     program: *Program,
     arena: Allocator,
     module: ModuleIndex,

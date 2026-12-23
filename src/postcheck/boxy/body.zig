@@ -158,7 +158,7 @@ pub const Task = union(enum) {
     finish_tag_at: struct { expr: ExprId, ty: TypeId },
     finish_list: ExprId,
     finish_str: struct { count: u32 },
-    finish_eq: struct { negated: bool, operand: TypeId, components: check.ArtifactSpan = .{} },
+    finish_eq: struct { negated: bool, operand: TypeId, derivation: ?static_dispatch.GeneratedCodecDerivationId = null },
     /// Pop a Bool and check it as an `expect`.
     finish_expect: ExprId,
     /// Pop the condition of if-branch `index` of `expr`.
@@ -285,7 +285,7 @@ pub const Task = union(enum) {
     /// non-empty segments (`str_from_parts`); its assembler is not called.
     finish_str_from_parts: struct { expr: ExprId, count: u32, result: TypeId },
     /// Pop a value and a hasher and hash the value structurally.
-    finish_hash: struct { value: TypeId, result: TypeId, components: check.ArtifactSpan = .{} },
+    finish_hash: struct { value: TypeId, result: TypeId, derivation: ?static_dispatch.GeneratedCodecDerivationId = null },
     /// Pop an `expect`'s failing `?` value and fail the expect with it.
     finish_expect_err: struct { expr: ExprId, value: TypeId },
     /// Push the text of the string literal at this CIR node (an
@@ -410,6 +410,7 @@ const AliasScope = struct {
 const AliasScopes = struct {
     entries: std.ArrayList(Entered) = .empty,
     innermost: ?u32 = null,
+    entered: u32 = 0,
 
     const Entered = struct {
         scope: AliasScope,
@@ -421,6 +422,8 @@ const AliasScopes = struct {
         /// entered directly over the entry before it, so a lookup through
         /// those entries is an index subtraction (`ancestor`).
         run_floor: u32,
+        /// Names this entry among every scope the body ever enters.
+        serial: u32,
     };
 
     /// Where `leaveTo` returns.
@@ -436,6 +439,13 @@ const AliasScopes = struct {
         return self.entries.items[innermost].height;
     }
 
+    /// The serial of the innermost scope, which names every scope in reach,
+    /// or null when there is none.
+    fn innermostSerial(self: *const AliasScopes) ?u32 {
+        const innermost = self.innermost orelse return null;
+        return self.entries.items[innermost].serial;
+    }
+
     fn mark(self: *const AliasScopes) Mark {
         return .{ .len = @intCast(self.entries.items.len), .innermost = self.innermost };
     }
@@ -447,7 +457,8 @@ const AliasScopes = struct {
             (if (innermost + 1 == position) self.entries.items[innermost].run_floor else position)
         else
             position;
-        try self.entries.append(gpa, .{ .scope = scope, .enclosing = self.innermost, .height = @intCast(self.count() + 1), .run_floor = run_floor });
+        try self.entries.append(gpa, .{ .scope = scope, .enclosing = self.innermost, .height = @intCast(self.count() + 1), .run_floor = run_floor, .serial = self.entered });
+        self.entered += 1;
         self.innermost = position;
     }
 
@@ -839,6 +850,8 @@ pub const Builder = struct {
     /// The generated codec constructors being composed, innermost last
     /// (`codec.composeConstructor`).
     codec_compositions: std.ArrayList(CodecComposition) = .empty,
+    /// The overrides of each derived comparison this body has read.
+    comparison_overrides: std.AutoHashMapUnmanaged(ComparisonKey, []const Tables.ScopedOverride) = .empty,
     /// Active immutable callable constructions, reserved before capture edges.
     static_callables: std.ArrayList(StaticCallable) = .empty,
     /// Expressions whose value is built at a row coercion's destination
@@ -1127,6 +1140,7 @@ pub const Builder = struct {
         self.table_demand.deinit(self.allocator);
         self.entry_locals.deinit(self.allocator);
         self.codec_compositions.deinit(self.allocator);
+        self.comparison_overrides.deinit(self.allocator);
         self.static_callables.deinit(self.allocator);
         self.join_points.deinit(self.allocator);
         self.join_infos.deinit(self.allocator);
@@ -2148,14 +2162,76 @@ pub const Builder = struct {
         return reached;
     }
 
-    /// The overrides that component evidence `components` of this body's
-    /// module gives the nominal types it compares (`Methods` slot 0) or
-    /// hashes (slot 1).
-    fn componentOverrides(self: *Builder, slot: usize, components: check.ArtifactSpan) Allocator.Error![]const Tables.ScopedOverride {
-        var overrides: std.ArrayList(Tables.ScopedOverride) = .empty;
-        defer overrides.deinit(self.allocator);
-        for (self.view.view.static_dispatch_plans.evidenceRefs(components)) |component| try self.appendOverrides(slot, component, &overrides);
-        return try self.program.arena.allocator().dupe(Tables.ScopedOverride, overrides.items);
+    /// The contract of a derived comparison or hash as the scope a body
+    /// reads it in names it (`comparisonOverrides`).
+    const ComparisonKey = struct {
+        module: ModuleIndex,
+        derivation: static_dispatch.GeneratedCodecDerivationId,
+        /// The comparison's callable, whose operand holds every variable the
+        /// contract's types name.
+        callable: TypeId,
+        declaration: ?*Declaration,
+        /// The innermost entered scope and the first a foreign reader sees.
+        scope: ?u32,
+        foreign_scopes: ?usize,
+    };
+
+    /// The overrides the derived comparison (`Methods` slot 0) or hash (slot
+    /// 1) with the contract `id`, recorded by this body's module, gives the
+    /// nominal types it compares: the method each of its components
+    /// dispatches to, where the component's type does not select the same one.
+    /// `callable_ty` and `operand_ty` are its callable and operand where it is
+    /// used. The overrides are recorded before their methods are built, so a
+    /// method that compares through the same contract takes them.
+    fn comparisonOverrides(
+        self: *Builder,
+        slot: usize,
+        id: static_dispatch.GeneratedCodecDerivationId,
+        callable_ty: checked.CheckedTypeId,
+        operand_ty: checked.CheckedTypeId,
+    ) Allocator.Error![]const Tables.ScopedOverride {
+        const table = self.view.view.static_dispatch_plans;
+        const derivations = table.generated_codec_derivations.items();
+        const contract = derivations[@backingInt(id)];
+        const key: ComparisonKey = .{
+            .module = self.module,
+            .derivation = id,
+            .callable = try self.convert(callable_ty),
+            .declaration = self.declaration,
+            .scope = self.alias_scopes.innermostSerial(),
+            .foreign_scopes = self.foreign_scopes,
+        };
+        if (self.comparison_overrides.get(key)) |known| return known;
+
+        const saved_env = self.env;
+        defer self.env = saved_env;
+        // A codec's contract names its own copies of the scope's variables.
+        if (contract.constructor_ty != callable_ty or contract.shape_ty != operand_ty) {
+            self.env = try Codec.nestedDerivationEnv(self.program, self.program.arena.allocator(), self.module, table, self.env, operand_ty, callable_ty, id);
+        }
+
+        var sources: std.ArrayList(OverrideSource) = .empty;
+        defer sources.deinit(self.allocator);
+        // The contract and those its components nest, which are of the same
+        // method and name one scope's variables.
+        var seen: collections.DenseMapUnmanaged(static_dispatch.GeneratedCodecDerivationId, void) = .empty;
+        defer seen.deinit(self.allocator);
+        var pending: std.ArrayList(static_dispatch.GeneratedCodecDerivationId) = .empty;
+        defer pending.deinit(self.allocator);
+        try seen.put(self.allocator, id, {});
+        try pending.append(self.allocator, id);
+        while (pending.pop()) |nested_id| {
+            for (derivations[@backingInt(nested_id)].callsSlice(table)) |call| switch (call.resolution) {
+                .pending => invariant("a derived comparison's contract retained an unlinked call"),
+                // The component's descriptor carries what the scope's caller
+                // gave it.
+                .forwarded => {},
+                .structural => |inner| if (!(try seen.getOrPut(self.allocator, inner)).found_existing) try pending.append(self.allocator, inner),
+                .callable => |node| try sources.append(self.allocator, .{ .slot = slot, .evidence = .{ .dispatcher_ty = call.dispatcher_ty, .resolution = .{ .direct = node } } }),
+                .checked_error => try sources.append(self.allocator, .{ .slot = slot, .evidence = .{ .dispatcher_ty = call.dispatcher_ty, .resolution = .checked_error } }),
+            };
+        }
+        return try self.overridesOf(&sources, key);
     }
 
     /// The overrides the evidence vector `evidence` for `params`, read in
@@ -2165,14 +2241,28 @@ pub const Builder = struct {
     /// the types its variables stand for through their descriptors, so each
     /// takes these.
     fn evidenceOverrides(self: *Builder, evidence: []const static_dispatch.CheckedEvidence, params: []const static_dispatch.EvidenceParamRecord) Allocator.Error![]const Tables.ScopedOverride {
-        var overrides: std.ArrayList(Tables.ScopedOverride) = .empty;
-        defer overrides.deinit(self.allocator);
+        var sources: std.ArrayList(OverrideSource) = .empty;
+        defer sources.deinit(self.allocator);
+        try self.appendOverrideSources(evidence, params, &sources);
+        if (sources.items.len == 0) return &.{};
+        return try self.overridesOf(&sources, null);
+    }
+
+    /// Evidence of a method in the `Methods` slot `slot`.
+    const OverrideSource = struct { slot: usize, evidence: static_dispatch.CheckedEvidence };
+
+    /// Append the entries of `evidence` that compare or hash a type.
+    fn appendOverrideSources(
+        self: *Builder,
+        evidence: []const static_dispatch.CheckedEvidence,
+        params: []const static_dispatch.EvidenceParamRecord,
+        sources: *std.ArrayList(OverrideSource),
+    ) Allocator.Error!void {
         for (params, 0..) |param, index| {
             if (index >= evidence.len) break;
             const slot = overrideSlot(param.structural.get()) orelse continue;
-            try self.appendOverrides(slot, evidence[index], &overrides);
+            try sources.append(self.allocator, .{ .slot = slot, .evidence = evidence[index] });
         }
-        return try self.program.arena.allocator().dupe(Tables.ScopedOverride, overrides.items);
     }
 
     /// The `Methods` slot of a method with the structural kind `structural`.
@@ -2184,33 +2274,40 @@ pub const Builder = struct {
         };
     }
 
-    /// Append the overrides the `Methods` slot `slot` evidence `root` gives:
-    /// the nominal type it dispatches on takes its dictionary, and a
-    /// structural or builtin container's evidence holds its components'.
-    fn appendOverrides(self: *Builder, slot: usize, root: static_dispatch.CheckedEvidence, out: *std.ArrayList(Tables.ScopedOverride)) Allocator.Error!void {
+    /// The overrides `sources` give: the nominal type each dispatches on takes
+    /// its method, a builtin container's elements give theirs, and a derived
+    /// comparison its contract's. Overrides read under `key` are recorded for
+    /// it before their methods are built.
+    fn overridesOf(self: *Builder, sources: *std.ArrayList(OverrideSource), key: ?ComparisonKey) Allocator.Error![]const Tables.ScopedOverride {
         const table = self.view.view.static_dispatch_plans;
-        const Item = struct { slot: usize, evidence: static_dispatch.CheckedEvidence };
-        var pending: std.ArrayList(Item) = .empty;
-        defer pending.deinit(self.allocator);
-        try pending.append(self.allocator, .{ .slot = slot, .evidence = root });
-        while (pending.pop()) |item| switch (item.evidence.resolution) {
+        const Reserved = struct { slot: usize, evidence: static_dispatch.CheckedEvidence, nominal: TypeId, recipe: Tables.RecipeId };
+        var reserved: std.ArrayList(Reserved) = .empty;
+        defer reserved.deinit(self.allocator);
+        var given: std.AutoHashMapUnmanaged(struct { nominal: TypeId, slot: usize }, void) = .empty;
+        defer given.deinit(self.allocator);
+        var overrides: std.ArrayList(Tables.ScopedOverride) = .empty;
+        defer overrides.deinit(self.allocator);
+        while (sources.pop()) |source| switch (source.evidence.resolution) {
             // A variable's descriptor carries the overrides its caller gave
             // it, and the rest select no method a type does not.
             .constraint, .from_callable, .from_scheme, .unreachable_value => {},
-            .structural => |structural| for (table.evidenceRefs(structural.components)) |component| {
-                try pending.append(self.allocator, .{ .slot = item.slot, .evidence = component });
+            .structural => |structural| if (structural.generated_codec_derivation) |id| {
+                try overrides.appendSlice(self.allocator, try self.comparisonOverrides(source.slot, id, structural.callable_ty, structural.dispatcher_ty));
             },
             .checked_error, .direct => {
-                const node: ?static_dispatch.EvidenceNode = switch (item.evidence.resolution) {
+                const node: ?static_dispatch.EvidenceNode = switch (source.evidence.resolution) {
                     .direct => |id| table.evidenceNode(id),
                     .checked_error, .constraint, .structural, .from_callable, .from_scheme, .unreachable_value => null,
                 };
                 if (node) |known| if (known.determined_by_type) continue;
-                const ty = try self.convert(item.evidence.dispatcher_ty);
+                const ty = try self.convert(source.evidence.dispatcher_ty);
                 if (self.program.store.get(ty) == .nominal) {
+                    if ((try given.getOrPut(self.allocator, .{ .nominal = ty, .slot = source.slot })).found_existing) continue;
+                    const recipe = try self.recipes.reserve();
+                    try reserved.append(self.allocator, .{ .slot = source.slot, .evidence = source.evidence, .nominal = ty, .recipe = recipe });
                     var methods: [3]?Word = .{ null, null, null };
-                    methods[item.slot] = try self.dictionaryOfAt(item.evidence, try self.program.overrideInterface(item.slot, ty));
-                    try out.append(self.allocator, .{ .nominal = ty, .methods = methods });
+                    methods[source.slot] = .{ .recipe = recipe };
+                    try overrides.append(self.allocator, .{ .nominal = ty, .methods = methods });
                     continue;
                 }
                 const container = node orelse continue;
@@ -2218,20 +2315,24 @@ pub const Builder = struct {
                     .resolved => table.nestedEvidence(container),
                     .from_callable, .through_alias => continue,
                 };
-                const params = switch (container.target.kind) {
-                    .procedure => |procedure| blk: {
+                switch (container.target.kind) {
+                    .procedure => |procedure| {
                         const templates = self.program.moduleByKey(.{ .bytes = procedure.template.artifact.bytes }).view.checked_procedure_templates;
-                        break :blk templates.templateEvidenceParams(&templates.templates.items()[@backingInt(procedure.template.template)]);
+                        try self.appendOverrideSources(nested, templates.evidenceParams(&templates.templates.items()[@backingInt(procedure.template.template)]), sources);
                     },
-                    .local_proc, .callable_binding, .structural => continue,
-                };
-                for (params, 0..) |param, index| {
-                    if (index >= nested.len) break;
-                    const nested_slot = overrideSlot(param.structural.get()) orelse continue;
-                    try pending.append(self.allocator, .{ .slot = nested_slot, .evidence = nested[index] });
+                    .local_proc, .callable_binding, .structural => {},
                 }
             },
         };
+        const result = try self.program.arena.allocator().dupe(Tables.ScopedOverride, overrides.items);
+        if (key) |comparison| try self.comparison_overrides.put(self.allocator, comparison, result);
+        for (reserved.items) |override| {
+            switch (try self.dictionaryOfAt(override.evidence, try self.program.overrideInterface(override.slot, override.nominal))) {
+                .recipe => |recipe| self.recipes.setSame(override.recipe, recipe),
+                .static => invariant("a comparison override has no callable recipe"),
+            }
+        }
+        return result;
     }
 
     /// The descriptor words of `tys`.
@@ -2556,11 +2657,12 @@ pub const Builder = struct {
         return local;
     }
 
-    /// `opDescOf` for a derived comparison or hash with the component
-    /// evidence `components` of this body's module.
-    fn comparedDescOf(self: *Builder, ty: TypeId, op: StaticDescs.DescOp, components: check.ArtifactSpan) Allocator.Error!LocalId {
-        if (components.len == 0) return try self.opDescOf(ty, op);
-        const word = try self.descWordIn(ty, try self.componentOverrides(@backingInt(op), components));
+    /// `opDescOf` for a derived comparison or hash, which has the contract
+    /// `derivation` of this body's module unless `ty` determines its methods.
+    fn comparedDescOf(self: *Builder, ty: TypeId, op: StaticDescs.DescOp, derivation: ?static_dispatch.GeneratedCodecDerivationId) Allocator.Error!LocalId {
+        const id = derivation orelse return try self.opDescOf(ty, op);
+        const contract = self.view.view.static_dispatch_plans.generated_codec_derivations.items()[@backingInt(id)];
+        const word = try self.descWordIn(ty, try self.comparisonOverrides(@backingInt(op), id, contract.constructor_ty, contract.shape_ty));
         try self.demandDescriptor(word, op);
         return try self.materialize(word);
     }
@@ -4053,7 +4155,7 @@ pub const Builder = struct {
                 const hasher = self.popValue();
                 const value = self.popValue();
                 const target = try self.localOf(hash.result, .frame);
-                try self.emitDyn(target, .{ .hash = .{ .hasher = hasher, .value = value, .desc = try self.comparedDescOf(hash.value, .hash, hash.components) } });
+                try self.emitDyn(target, .{ .hash = .{ .hasher = hasher, .value = value, .desc = try self.comparedDescOf(hash.value, .hash, hash.derivation) } });
                 try self.pushValue(target);
             },
             .push_value_quote => |node| try self.pushValue(try self.textLiteral(self.bodies().quoteText(node))),
@@ -4312,7 +4414,7 @@ pub const Builder = struct {
             .finish_tag_at => |at| try self.finishTag(at.expr, at.ty),
             .finish_list => |expr| try self.finishList(expr),
             .finish_str => |str| try self.finishStr(str.count),
-            .finish_eq => |eq| try self.finishEq(eq.negated, eq.operand, eq.components),
+            .finish_eq => |eq| try self.finishEq(eq.negated, eq.operand, eq.derivation),
             .finish_expect => {
                 const cond = self.popValue();
                 try self.emitLinear(.{ .expect = .{ .condition = cond, .site = try self.expectSite(), .next = undefined } });
@@ -8801,7 +8903,10 @@ pub const Builder = struct {
                     .map, .map_effectful => |plan| return try self.structuralMapDictionary(plan, structural.derivation == .map_effectful, try self.convert(structural.callable_ty)),
                 };
                 const entry = try self.program.structuralWorker(self.module, method);
-                const overrides = if (overrideSlot(structural.derivation.kind())) |slot| try self.componentOverrides(slot, structural.components) else &.{};
+                const overrides: []const Tables.ScopedOverride = if (structural.generated_codec_derivation) |id|
+                    try self.comparisonOverrides(overrideSlot(structural.derivation.kind()).?, id, structural.callable_ty, structural.dispatcher_ty)
+                else
+                    &.{};
                 return try self.composeDictionary(entry, &.{try self.descWordIn(try self.convert(structural.dispatcher_ty), overrides)});
             },
             .checked_error => return try self.composeDictionary(try self.program.crashDictionaryWorker(self.module, .checked_error), &.{}),
@@ -9785,6 +9890,8 @@ pub const Builder = struct {
         const table = deferred.view.view.static_dispatch_plans;
         var pending = std.ArrayList(static_dispatch.CheckedEvidence).empty;
         defer pending.deinit(self.allocator);
+        var comparisons: collections.DenseMapUnmanaged(static_dispatch.GeneratedCodecDerivationId, void) = .empty;
+        defer comparisons.deinit(self.allocator);
         try pending.append(self.allocator, deferred.evidence[param]);
         while (pending.pop()) |evidence| switch (evidence.resolution) {
             .constraint => |constraint| {
@@ -9814,7 +9921,24 @@ pub const Builder = struct {
                     try pending.append(self.allocator, nested[param_index]);
                 }
             },
-            .structural => |structural| try pending.appendSlice(self.allocator, table.evidenceRefs(structural.components)),
+            // A codec reads its forwarded calls' dictionaries where its
+            // contract is composed. A comparison reads those its components'
+            // methods take.
+            .structural => |structural| {
+                const root = structural.generated_codec_derivation orelse continue;
+                if (overrideSlot(structural.derivation.kind()) == null) continue;
+                if ((try comparisons.getOrPut(self.allocator, root)).found_existing) continue;
+                var nested_comparisons: std.ArrayList(static_dispatch.GeneratedCodecDerivationId) = .empty;
+                defer nested_comparisons.deinit(self.allocator);
+                try nested_comparisons.append(self.allocator, root);
+                while (nested_comparisons.pop()) |id| {
+                    for (table.generated_codec_derivations.items()[@backingInt(id)].callsSlice(table)) |call| switch (call.resolution) {
+                        .callable => |node| try pending.append(self.allocator, .{ .dispatcher_ty = call.dispatcher_ty, .resolution = .{ .direct = node } }),
+                        .structural => |inner| if (!(try comparisons.getOrPut(self.allocator, inner)).found_existing) try nested_comparisons.append(self.allocator, inner),
+                        .pending, .forwarded, .checked_error => {},
+                    };
+                }
+            },
             .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
         };
     }
@@ -10290,10 +10414,10 @@ pub const Builder = struct {
                     try self.pushOperand(operands[index], operand_types[index]);
                 }
             },
-            .structural => |call| switch (call.derivation) {
+            .structural => |derivation| switch (derivation) {
                 .hash => {
                     if (operands.len != 2) invariant("structural hashing has a value and a hasher");
-                    try self.push(.{ .finish_hash = .{ .value = operand_types[0], .result = result_ty, .components = call.components } });
+                    try self.push(.{ .finish_hash = .{ .value = operand_types[0], .result = result_ty, .derivation = call_plan.generated_codec_derivation.get() } });
                     try self.pushOperand(operands[1], operand_types[1]);
                     try self.pushOperand(operands[0], operand_types[0]);
                 },
@@ -10307,7 +10431,7 @@ pub const Builder = struct {
                         .checked_expr, .literal_pattern_value, .literal_pattern_conversion => {},
                         .generated_interpolation_segments, .generated_numeral, .generated_quote => invariant("structural equality operand is not an expression"),
                     }
-                    try self.push(.{ .finish_eq = .{ .negated = negated, .operand = try self.operandType(operands[0]), .components = call.components } });
+                    try self.push(.{ .finish_eq = .{ .negated = negated, .operand = try self.operandType(operands[0]), .derivation = call_plan.generated_codec_derivation.get() } });
                     try self.pushOperand(operands[1], operand_types[1]);
                     try self.pushOperand(operands[0], operand_types[0]);
                 },
@@ -10315,7 +10439,7 @@ pub const Builder = struct {
                 .map, .map_effectful => |plan| {
                     // A derived map is a call of its dictionary.
                     const fn_ty = try self.convert(call_plan.callable_ty);
-                    const dict = try self.structuralMapDictionary(plan, call.derivation == .map_effectful, fn_ty);
+                    const dict = try self.structuralMapDictionary(plan, derivation == .map_effectful, fn_ty);
                     try self.push(.{ .finish_erased_call = .{ .fn_ty = fn_ty, .arg_count = @intCast(operands.len), .result = result_ty } });
                     var index = operands.len;
                     while (index > 0) {
@@ -11019,11 +11143,11 @@ pub const Builder = struct {
         return target;
     }
 
-    pub fn finishEq(self: *Builder, negated: bool, operand_ty: TypeId, components: check.ArtifactSpan) Allocator.Error!void {
+    pub fn finishEq(self: *Builder, negated: bool, operand_ty: TypeId, derivation: ?static_dispatch.GeneratedCodecDerivationId) Allocator.Error!void {
         const rhs = self.popValue();
         const lhs = self.popValue();
         const result = try self.closedLocal(.bool);
-        try self.emitDyn(result, .{ .eq = .{ .lhs = lhs, .rhs = rhs, .desc = try self.comparedDescOf(operand_ty, .eq, components) } });
+        try self.emitDyn(result, .{ .eq = .{ .lhs = lhs, .rhs = rhs, .desc = try self.comparedDescOf(operand_ty, .eq, derivation) } });
         if (!negated) return try self.pushValue(result);
         const flipped = try self.closedLocal(.bool);
         try self.emitLowLevel(flipped, .bool_not, &.{result});

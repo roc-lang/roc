@@ -1288,6 +1288,10 @@ pub const EvidenceNode = struct {
     /// this edge, in the target scheme's `scheme_vars` order. Empty for a
     /// monomorphic target.
     subst: artifact_serialize.Span = .{},
+    /// Whether the dispatcher's type alone selects this target and all of its
+    /// evidence, so a consumer that knows only the type reaches the same
+    /// answer. Set when publication seals the evidence graph.
+    determined_by_type: bool = false,
 };
 
 /// An `EvidenceNode` as a published plan table stores it: its target's alias
@@ -1299,6 +1303,7 @@ pub const StoredEvidenceNode = struct {
     instantiation: EvidenceTargetInstantiation,
     nested: EvidenceNested = .{ .resolved = .{} },
     subst: artifact_serialize.Span = .{},
+    determined_by_type: bool = false,
 
     /// Store `node`, appending its target's alias, if it has one, to `aliases`.
     pub fn store(allocator: Allocator, aliases: *std.ArrayList(MethodAlias), node: EvidenceNode) Allocator.Error!StoredEvidenceNode {
@@ -1309,6 +1314,7 @@ pub const StoredEvidenceNode = struct {
             .instantiation = node.instantiation,
             .nested = node.nested,
             .subst = node.subst,
+            .determined_by_type = node.determined_by_type,
         };
     }
 
@@ -1321,6 +1327,7 @@ pub const StoredEvidenceNode = struct {
             .instantiation = self.instantiation,
             .nested = self.nested,
             .subst = self.subst,
+            .determined_by_type = self.determined_by_type,
         };
     }
 };
@@ -1572,7 +1579,9 @@ pub const StaticDispatchCallPlan = struct {
     args: artifact_serialize.Span = .{},
     result_mode: StaticDispatchResultMode,
     /// Exact generated-codec contract selected for a structural parser or
-    /// encoder call. Absent for every other resolution kind.
+    /// encoder call, or the contract of a derived comparison or hash whose
+    /// type does not determine its component methods. Absent for every other
+    /// resolution.
     generated_codec_derivation: collections.OptionalId(GeneratedCodecDerivationId) = .none,
     /// Assigned by `resolveTotalDispatchPlans` during CheckedModule construction; the default is
     /// a construction placeholder the pass overwrites for every plan.
@@ -1594,10 +1603,36 @@ comptime {
 /// Public `StaticDispatchPlanId` declaration.
 pub const StaticDispatchPlanId = enum(u32) { _ };
 
-/// Kind of compiler-generated codec whose internal calls checking validated.
+/// Kind of compiler-generated method whose internal calls checking validated:
+/// a codec, or a derived `is_eq` or `to_hash` (design.md "Derived Comparison
+/// Evidence").
 pub const GeneratedCodecDerivationKind = enum(u8) {
     parser,
     encoder,
+    equality,
+    hash,
+
+    /// The derivation kind of a structural method, or null when lowering
+    /// derives the method without a checked contract.
+    pub fn ofStructural(kind: StructuralKind) ?GeneratedCodecDerivationKind {
+        return switch (kind) {
+            .parser => .parser,
+            .encoder => .encoder,
+            .equality => .equality,
+            .hash => .hash,
+            .map, .map_effectful => null,
+        };
+    }
+
+    /// Whether the kind derives a comparison or hash. Its contract is present
+    /// only where the compared type does not determine the methods its
+    /// components use; a codec's always is.
+    pub fn isComparison(kind: GeneratedCodecDerivationKind) bool {
+        return switch (kind) {
+            .equality, .hash => true,
+            .parser, .encoder => false,
+        };
+    }
 };
 
 /// Stable index of a checked generated-codec derivation contract.
@@ -1636,7 +1671,8 @@ pub const DictKeyRoute = enum(u32) {
     codec_with_key_start = 3,
 };
 
-/// One exact method edge inside a compiler-generated parser or encoder.
+/// One exact method edge inside a compiler-generated parser or encoder, or
+/// one component of a derived comparison or hash.
 pub const GeneratedCodecCall = struct {
     method: canonical.MethodNameId,
     /// Dense producer role among distinct subject obligations for `method`.
@@ -1654,7 +1690,10 @@ comptime {
     if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(GeneratedCodecCall) == 32);
 }
 
-/// Exact checked contract for one compiler-generated codec instantiation.
+/// Exact checked contract for one compiler-generated codec instantiation, or
+/// one derived comparison or hash. A comparison's or hash's calls are the
+/// component methods its type alone does not determine; its callable stands in
+/// each callable role and its operand type in each shape role.
 pub const GeneratedCodecDerivation = struct {
     /// Producer-proven equivalence class of the complete codec proof graph.
     /// Source/frozen roles remain specific to this contract for replay.

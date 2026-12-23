@@ -3261,6 +3261,7 @@ const DispatchDerivation = struct {
 const ComponentDerivation = struct {
     child_fn_var: Var,
     parent_fn_var: Var,
+    derivation: EqHashDerivation,
     kind: Kind,
 
     const Kind = enum {
@@ -64554,7 +64555,7 @@ fn varDeriveComponentObligations(
     // lineage already has them.
     if (try self.dispatchingApplication(root, derivation)) |nominal| {
         if (try self.findDerivedApplication(nominal, derivation, root_constraint.fn_var)) |earlier| {
-            try self.component_derivations.append(self.gpa, .{ .child_fn_var = earlier, .parent_fn_var = root_constraint.fn_var, .kind = .repeated_application });
+            try self.component_derivations.append(self.gpa, .{ .child_fn_var = earlier, .parent_fn_var = root_constraint.fn_var, .derivation = derivation, .kind = .repeated_application });
             return;
         }
         try self.recordDerivedApplication(nominal, derivation, root_constraint.fn_var);
@@ -64743,7 +64744,7 @@ fn deriveComponentsWithin(
                     if (try self.derivedBackingDispatches(nominal, derivation)) {
                         std.debug.assert(!admit_rigids);
                         if (try self.findDerivedApplication(nominal, derivation, parent_constraint.fn_var)) |earlier| {
-                            try self.component_derivations.append(self.gpa, .{ .child_fn_var = earlier, .parent_fn_var = parent_constraint.fn_var, .kind = .repeated_application });
+                            try self.component_derivations.append(self.gpa, .{ .child_fn_var = earlier, .parent_fn_var = parent_constraint.fn_var, .derivation = derivation, .kind = .repeated_application });
                             break :blk;
                         }
                         const constraint = try self.mkComponentRelation(resolved.var_, derivation, parent_constraint, env, .application);
@@ -64861,7 +64862,7 @@ fn mkComponentRelation(
     try self.recordCurrentExpectDispatchWatcher(constraint_fn_var);
     try self.component_derivations.ensureUnusedCapacity(self.gpa, 1);
     try self.component_derivation_by_child_fn_var.putNoClobber(self.gpa, constraint_fn_var, parent_constraint.fn_var);
-    self.component_derivations.appendAssumeCapacity(.{ .child_fn_var = constraint_fn_var, .parent_fn_var = parent_constraint.fn_var, .kind = kind });
+    self.component_derivations.appendAssumeCapacity(.{ .child_fn_var = constraint_fn_var, .parent_fn_var = parent_constraint.fn_var, .derivation = derivation, .kind = kind });
     return constraint;
 }
 
@@ -67034,6 +67035,10 @@ fn publishStructuralComponents(self: *Self) Allocator.Error!void {
         _ = try self.cir.structural_components.append(self.gpa, .{
             .parent_fn_var = @backingInt(derivation.parent_fn_var),
             .child_fn_var = @backingInt(derivation.child_fn_var),
+            .method = @backingInt(@as(ModuleEnv.StructuralComponent.Method, switch (derivation.derivation) {
+                .equality => .is_eq,
+                .hash => .to_hash,
+            })),
         });
     }
 }

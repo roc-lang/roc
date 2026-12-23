@@ -838,6 +838,10 @@ pub const StructuralComponent = extern struct {
     /// The raw constraint function variable of the component's own relation,
     /// whose first argument is the component (`Var`).
     child_fn_var: u32,
+    /// Which method both relations are of (`Method`).
+    method: u32,
+
+    pub const Method = enum(u32) { is_eq, to_hash };
 
     pub const SafeList = collections.SafeList(@This());
 };
