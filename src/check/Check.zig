@@ -57328,8 +57328,9 @@ fn findDispatchReplaySource(self: *const Self, hash: u64, shape: []const u8) ?u3
 
 /// Whether `var_`'s type contains no variable of any kind, so no later
 /// relation can refine it: no flex or rigid, no unbound effect (a later
-/// relation can still fix it), no error, and no invalid declaration. The
-/// roots it visits stay in `closed_walk_seen` until the next walk.
+/// relation can still fix it), no row that may still lift
+/// (`emptyRowMayLift`), no error, and no invalid declaration. The roots it
+/// visits stay in `closed_walk_seen` until the next walk.
 fn varIsReplayGround(self: *Self, var_: Var) Allocator.Error!bool {
     return self.varIsGroundWith(var_, .ground);
 }
@@ -57374,7 +57375,7 @@ fn varIsGroundWith(self: *Self, var_: Var, functions: FreezeFunctions) Allocator
                 try self.scratch_ground_vars.append(self.gpa, self.types.getAliasBackingVar(alias));
             },
             .structure => |flat| switch (flat) {
-                .empty_record, .empty_tag_union => {},
+                .empty_record, .empty_tag_union => if (self.emptyRowMayLift(resolved)) return false,
                 .fn_unbound => |func| {
                     switch (functions) {
                         .ground => return false,
