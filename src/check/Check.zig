@@ -914,6 +914,11 @@ call_operand_type_error_exprs: std.ArrayListUnmanaged(bool),
 /// publishes them as the runtime error's `evaluated` operands.
 retired_operand_sequences: collections.DenseMap(CIR.Expr.Idx, RetiredOperandSequence),
 retired_operand_pool: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty,
+/// The callee expression of each call retired for an erroneous operand whose
+/// callee names a compiler-derived associated method. Such a callee names a
+/// dispatch, not a value, so the call has no callee operand to evaluate
+/// (`appendEvaluationOperands`).
+retired_derived_method_callees: collections.DenseMapUnmanaged(CIR.Expr.Idx, void) = .empty,
 /// The kept operands of the most recently finished
 /// `replaceExprWithRuntimeErrorAfterOperands`, kept with their capacity like
 /// `row_union_scratch`.
@@ -2173,6 +2178,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .call_operand_type_error_exprs = .keyed,
     .retired_operand_sequences = .keyed,
     .retired_operand_pool = .keyed,
+    .retired_derived_method_callees = .keyed,
     .kept_operands_scratch = .scratch,
     .runtime_errors_after_operands = .settled,
     .host_boundary_annotations = .input,
@@ -41194,7 +41200,7 @@ fn appendEvaluationOperands(self: *Self, expr_idx: CIR.Expr.Idx, pool: *std.Arra
         .e_runtime_error => try pool.appendSlice(self.gpa, store.sliceExpr(store.exprView(expr_idx).e_runtime_error.get(.evaluated))),
         .e_call => {
             const call = store.exprView(expr_idx).e_call.decode();
-            try pool.append(self.gpa, call.func);
+            if (!self.retired_derived_method_callees.contains(call.func)) try pool.append(self.gpa, call.func);
             try pool.appendSlice(self.gpa, store.sliceExpr(call.args));
         },
         .e_method_call => {
@@ -67162,7 +67168,8 @@ fn checkDerivedMethodReference(
 
 /// Check a call whose callee names a compiler-derived associated method as a
 /// type-rooted dispatch of that method on its owner type: each argument
-/// checks as a child, then the dispatch is recorded.
+/// checks as a child, then the dispatch is recorded. A call with an erroneous
+/// argument is retired instead, and evaluates only its arguments.
 fn stepDerivedMethodCall(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
     const frame = &task.frame;
     const expr_idx = frame.expr_idx;
@@ -67174,7 +67181,11 @@ fn stepDerivedMethodCall(self: *Self, task: *ExprTask, state: *CallCheck, env: *
         child_request.* = .{ .expr = arg_expr_idxs[state.arg_index], .expected = frame.nested_expected.forStatement() };
         return .child;
     }
-    if (try self.retireCallLikeExprWithErroneousOperands(expr_idx, expr_var, arg_expr_idxs)) return .done;
+    if (try self.callLikeOperandsContainErroneousValue(arg_expr_idxs)) {
+        try self.retired_derived_method_callees.put(self.gpa, call.func, {});
+        _ = try self.retireCallLikeExprForErroneousOperands(expr_idx, expr_var, true);
+        return .done;
+    }
 
     var arg_vars_sfa_buffer: [16 * @sizeOf(Var)]u8 align(@alignOf(usize)) = undefined;
     var arg_vars_sfa = std.heap.BufferFirstAllocator.init(&arg_vars_sfa_buffer, self.gpa);

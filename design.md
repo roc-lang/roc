@@ -10764,7 +10764,8 @@ A retired expression still evaluates strictly. When an expression is retired
 because an operand is erroneous (here or by the error-typed-value rule), the
 checker records, in `retired_operand_sequences`, its operands in evaluation
 order up to and including the first erroneous one: a call's callee then its
-arguments, a method call's receiver then its arguments, a binary operator's
+arguments (only its arguments when the callee names a derived method, which is
+a dispatch and not a value), a method call's receiver then its arguments, a binary operator's
 two operands, an interpolation's parts, a tuple's, list's, or tag's items, a
 record's update base then its fields in source order, a field or tuple
 access's receiver, a `dbg`'s operand, and a `for` loop's iterable. The erroneous-value sweep records that sequence as the runtime
@@ -11120,7 +11121,10 @@ whole call into a type-rooted dispatch call whose dispatcher is a fresh
 instantiation of the marker's owner type, and its output is a `.type_only`
 static-dispatch plan. The call then resolves exactly like any other dispatch
 of that method on that type, so it shares the same generated-codec derivation
-and needs no lowering of its own. A reference that is not the direct callee of a
+and needs no lowering of its own. A call with an erroneous argument is retired
+before it becomes a dispatch (Erroneous Call Operand Retirement). Its callee is
+no operand, so the runtime error that replaces it evaluates only its arguments,
+up to and including the first erroneous one. A reference that is not the direct callee of a
 call has no dispatch to perform; checking reports it and marks it erroneous.
 
 A generated parser or encoder is built from its format's methods, so its
