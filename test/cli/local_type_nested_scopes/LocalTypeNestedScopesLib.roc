@@ -386,7 +386,7 @@ LocalTypeNestedScopesLib :: [].{
 					A : a
 					shown : Str
 					shown = helper(1)
-					one : A
+					one : a
 					one = 1
 					Str.concat(shown, one.to_str())
 				}
@@ -420,9 +420,9 @@ LocalTypeNestedScopesLib :: [].{
 	encodes_with_outer_state = |start, h| {
 		middle : b -> Str where [b.encoder_for : Fmt -> (b, Log -> Try(Log, []))]
 		middle = |y| {
-			inner = |_c| encode({ y, z: "k" }, start)
+			inner = |_c| encode_fields({ y, z: "k" }, start)
 			match inner(1.U64) {
-				Ok(log) => log.text()
+				Ok(written) => written.text()
 			}
 		}
 		middle(h)
@@ -499,8 +499,8 @@ Log := [Log(Str)].{
 	new = |s| Log.Log(s)
 }
 
-encode : v, s -> Try(s, []) where [v.encoder_for : Fmt -> (v, s -> Try(s, []))]
-encode = |v, st| {
+encode_fields : v, s -> Try(s, []) where [v.encoder_for : Fmt -> (v, s -> Try(s, []))]
+encode_fields = |v, st| {
 	V : v
 	V.encoder_for(Fmt.Default)(v, st)
 }

@@ -52426,7 +52426,9 @@ fn activateSchemeDeferredCodecConstraints(
                         requirement.pristine_codec_is_scheme_only = true;
                         requirement.validates_final_instance = true;
                     }
-                    try self.copyRelationToEnclosingScope(requirement.*, env);
+                    if (parked or !try self.codecInputsAwaitUse(requirement.constraint)) {
+                        try self.copyRelationToEnclosingScope(requirement.*, env);
+                    }
                 } else if (try self.relationAwaitsEnclosingInference(requirement.*, env.rank())) {
                     // One that names no variable of this scheme is the
                     // enclosing scope's own relation, which its scheme
@@ -52740,6 +52742,26 @@ fn codecInputsAreSettledAtBoundary(
         }
     }
     return true;
+}
+
+/// Whether an input of the generated codec relation `constraint` has a part
+/// inference left open and its definition quantifies. Only a use of the
+/// definition settles that part, so nothing can validate the relation, or a
+/// copy of it, before one does.
+fn codecInputsAwaitUse(self: *Self, constraint: StaticDispatchConstraint) Allocator.Error!bool {
+    var inputs = self.reach_sets.acquire();
+    defer self.reach_sets.release(&inputs);
+    const factory = self.types.resolveThroughAliases(constraint.fn_var).desc.content.unwrapFunc() orelse return true;
+    for (self.types.sliceVars(factory.args)) |arg| try self.collectReachableVars(arg, &inputs);
+    const runtime = self.types.resolveThroughAliases(factory.ret).desc.content.unwrapFunc() orelse return true;
+    for (self.types.sliceVars(runtime.args)) |arg| try self.collectReachableVars(arg, &inputs);
+
+    var iter = inputs.constKeyIterator();
+    while (iter.next()) |var_| {
+        const resolved = self.types.resolveVar(var_);
+        if (resolved.desc.content == .flex and resolved.desc.rank == .generalized) return true;
+    }
+    return false;
 }
 
 /// Move every still-open dispatch relation owned by this generalization

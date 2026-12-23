@@ -16981,6 +16981,10 @@ would be if the local were called.
 A relation that names none of the definition's own quantified variables is the
 enclosing scope's already, and joins that scope's scheme unchanged
 (`Check.activateSchemeDeferredCodecConstraints`).
+A relation with an input the definition quantifies by inference (`y` in a local
+`middle = |y| encode({ x, y }, state)`) waits for a use of the definition, which
+settles the input and gives the enclosing scope its own copy, so the boundary
+makes none (`Check.codecInputsAwaitUse`).
 A variable the definition's annotation declares (`b` in a local
 `middle : b -> Str where [b.encoder_for : ...]`) is not one the enclosing
 scheme's uses can choose: only a use of the definition does. The boundary's

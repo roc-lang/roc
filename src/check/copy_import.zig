@@ -1161,6 +1161,6 @@ test "copy_import copies a spine deeper than any native-stack budget" {
     var mapping = VarMapping.init(allocator);
     defer mapping.deinit();
 
-    const copied = try copyVar(&source_store, &dest_store, current, &mapping, null, &source_env, &dest_env, allocator);
+    const copied = try copyVar(&source_store, &dest_store, current, &mapping, null, &source_env, &dest_env, allocator, .quantify);
     try std.testing.expect(dest_store.resolveVar(copied).desc.content == .structure);
 }
