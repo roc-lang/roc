@@ -1668,7 +1668,16 @@ pub const DynOp = union(enum) {
     /// the callable is built in its storage with the frame marker as its
     /// reference count, and its capture record stays with `capture`, which
     /// releases it where the callable dies. Such a closure has no `reuse`.
-    closure: struct { proc: LirProcSpecId, capture: LocalId, reuse: ?LocalId = null, reuse_unique: bool = false, frame: ?LocalId = null },
+    ///
+    /// With `heap_if_refcounted`, the placement is decided at run time from
+    /// the capture record's descriptor: the callable is built in `frame`
+    /// when the record holds no reference-counted data, and as a fresh
+    /// allocation otherwise, which takes over the record's references. Every
+    /// retain, release and transfer ARC placed for the callable stays, so a
+    /// heap callable is handled exactly as one built without `frame`; on a
+    /// frame callable they find the frame marker and do nothing. Such a
+    /// closure has no `reuse`.
+    closure: struct { proc: LirProcSpecId, capture: LocalId, reuse: ?LocalId = null, reuse_unique: bool = false, frame: ?LocalId = null, heap_if_refcounted: bool = false },
     /// A `for` loop's step slot (design.md "Loop Step Slots"): the target, an
     /// owned `erased_callable` local, is an empty erased callable in storage
     /// of the statement's own, which the backend reserves in the frame with
