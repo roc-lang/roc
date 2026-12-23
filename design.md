@@ -15160,6 +15160,9 @@ coercion record names the annotated result itself as the wide type, since
 the body's type is the enclosing function's data and never the result's own
 class, so its row coercion always stands and is lowered at the result's
 cell (Closed Result Rows At Template Boundaries).
+`test/snapshots/deferred_result_relation.md` pins the accepted and rejected
+sides, and `test/cli/DestructuredStepWidenedMatch.roc` runs the widened
+calls inside the enclosing function on every backend.
 
 A `_` hole in the annotation declares nothing (Free Payload Variables Close
 Per Use), so there is no annotation there for the body to be verified
@@ -15177,9 +15180,6 @@ the discharge relates it to `p` rather than to a fresh rigid. If a boundary
 finds that a scope further out owns `p`, it lowers the hole with it
 (`Check.holdResultHolesAtRank`). Accepted and rejected sides are pinned by
 the `issue 14088` tests in `type_checking_integration.zig`.
-`test/snapshots/deferred_result_relation.md` pins the accepted and rejected
-sides, and `test/cli/DestructuredStepWidenedMatch.roc` runs the widened
-calls inside the enclosing function on every backend.
 
 A forwarder's argument and result rows can be one class. The copy separates
 only the result, so the argument row stays closed, and a call at a tag the
