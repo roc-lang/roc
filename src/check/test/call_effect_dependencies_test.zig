@@ -138,10 +138,7 @@ test "issue 14365: call effect dependencies - a function reached by many calls i
 
 test "call effect dependencies - repeated calls of a callback are one dependency" {
     var env = try TestEnv.init("Test",
-        \\twice = |f| {
-        \\    f(1.U64)
-        \\    f(f(2.U64))
-        \\}
+        \\twice = |f, x| f(f(x))
     );
     defer env.deinit();
     try env.assertNoErrors();
