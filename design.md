@@ -33081,7 +33081,9 @@ entry was. A shared table is therefore never copied.
 two are shared separately: overwriting or mapping the values of a shared
 dictionary copies its entries and leaves the table shared. When either comes
 back with no room, the cleared dictionary has no table and so no capacity, and
-the clear allocates nothing.
+the clear allocates nothing. Entries that kept their room stay with it, and
+`dict_ensure_capacity` sizes the next table for that room, so refilling the
+dictionary allocates one table instead of growing from the smallest.
 
 `list_map_can_reuse` is not a uniqueness-inference site. Its answer also
 depends on the layout decision below, and `List.map` asks it once per call

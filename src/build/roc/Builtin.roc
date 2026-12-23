@@ -6789,13 +6789,13 @@ Builtin :: [].{
 				# When the entries left no room there is nothing to keep a table
 				# for. Otherwise the table is cleared by the same rule as the
 				# entries, so one another reference holds is dropped, not copied.
-				buckets = if (List.capacity(entries) == 0) [] else List.clear(data.buckets)
-				if List.capacity(buckets) == 0 {
-					HashMap({ entries, buckets: [], max_entries_before_grow: 0, shifts: dict_shifts_for_current_seed(dict_initial_shifts) })
+				buckets = if (List.capacity(entries) == 0) [] else dict_clear_buckets(data.buckets)
+				if List.is_empty(buckets) {
+					HashMap({ entries, buckets, max_entries_before_grow: 0, shifts: dict_shifts_for_current_seed(dict_initial_shifts) })
 				} else {
 					HashMap({
 						entries,
-						buckets: dict_append_empty_buckets(buckets, dict_bucket_count_for_shifts(data.shifts)),
+						buckets,
 						max_entries_before_grow: data.max_entries_before_grow,
 						shifts: dict_shifts_for_current_seed(data.shifts),
 					})
@@ -24680,7 +24680,7 @@ dict_empty_table = |table, needed| {
 	buckets = list_map_prepare_reuse(table.buckets)
 	if list_owned_unique(buckets) == 1 {
 		{
-			buckets: dict_append_empty_buckets(List.clear(buckets), dict_bucket_count_for_shifts(table.shifts)),
+			buckets: dict_empty_owned_buckets(buckets),
 			max_entries_before_grow: table.max_entries_before_grow,
 			shifts: dict_shifts_for_current_seed(table.shifts),
 		}
@@ -24689,16 +24689,39 @@ dict_empty_table = |table, needed| {
 	}
 }
 
-# Appends `count` empty buckets to a bucket list known to have room for them.
-dict_append_empty_buckets : List(Dict.DictBucket), U64 -> List(Dict.DictBucket)
-dict_append_empty_buckets = |buckets, count| {
-	var $buckets = buckets
+# Empties a bucket table as `List.clear` empties a list: in place when nothing
+# else refers to it, into a new table when it was built at compile time, and
+# otherwise to no table at all.
+dict_clear_buckets : List(Dict.DictBucket) -> List(Dict.DictBucket)
+dict_clear_buckets = |table| {
+	buckets = list_map_prepare_reuse(table)
+	if list_owned_unique(buckets) == 1 {
+		dict_empty_owned_buckets(buckets)
+	} else {
+		bucket_count = List.len(buckets)
+		var $cleared = List.clear(buckets)
+		if List.capacity($cleared) > 0 {
+			var $index = 0
+			while $index < bucket_count {
+				$cleared = list_append_unsafe($cleared, dict_empty_bucket)
+				$index = $index + 1
+			}
+		}
+		$cleared
+	}
+}
+
+# Empties every bucket of a table nothing else refers to.
+dict_empty_owned_buckets : List(Dict.DictBucket) -> List(Dict.DictBucket)
+dict_empty_owned_buckets = |buckets| {
+	bucket_count = List.len(buckets)
+	var $emptied = buckets
 	var $index = 0
-	while $index < count {
-		$buckets = list_append_unsafe($buckets, dict_empty_bucket)
+	while $index < bucket_count {
+		$emptied = list_move_in_unsafe($emptied, $index, dict_empty_bucket)
 		$index = $index + 1
 	}
-	$buckets
+	$emptied
 }
 
 dict_add_capacity : U64, U64 -> U64
@@ -24757,7 +24780,14 @@ dict_ensure_capacity = |data, desired| {
 	if desired <= data.max_entries_before_grow {
 		data
 	} else {
-		metadata = dict_allocate_buckets_for_capacity(desired)
+		# `Dict.clear` can leave an entry list with room and no table. The next
+		# table is sized for that room, so refilling it does not grow again.
+		table_capacity = if List.is_empty(data.buckets) {
+			desired.max(List.capacity(data.entries).min(dict_max_entry_count))
+		} else {
+			desired
+		}
+		metadata = dict_allocate_buckets_for_capacity(table_capacity)
 		entries_len = List.len(data.entries)
 		entries = List.reserve(data.entries, desired - entries_len)
 		buckets = dict_fill_buckets_from_entries(metadata.buckets, entries, metadata.shifts)
