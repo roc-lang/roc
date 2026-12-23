@@ -15330,6 +15330,37 @@ const AddressedLists = struct {
     }
 };
 
+test "RC atomicity: an interpolated literal's first part shares nothing with a host-visible second part" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const first = try f.local(.str);
+    const second = try f.local(.str);
+    const joined = try f.local(.str);
+    const result = try f.local(.i64);
+
+    // first = fresh; second = fresh; joined = "${first}${second}";
+    // expect joined; expect first; host(second); result = 1; ret result
+    const finish = try f.assignI64(result, 1, try f.ret(result));
+    const call = try f.assignCall(try f.local(.i64), &.{second}, finish);
+    const after = try f.expectStmt(joined, try f.expectStmt(first, call));
+    const join_parts = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = joined,
+        .op = .str_from_parts,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_from_parts.rcEffect()),
+        .args = try f.span(&.{ first, second }),
+        .next = after,
+    } }, .test_fixture);
+    const body = try f.assignFreshStr(first, try f.assignFreshStr(second, join_parts));
+    _ = try f.addProc(&.{}, body, .i64);
+
+    // Certification derives visibility again from the emitted program, where
+    // the literal borrows its first part, which lives on.
+    _ = try insert(&f.store, &f.layouts, .{ .thread_confined_rc = true });
+    try testing.expectEqual(LIR.LowLevel.str_from_parts_borrowed, f.reachableLowLevelAssign(joined).op);
+    try f.expectRcAtomicity(first, .single_thread);
+    try f.expectRcAtomicity(joined, .single_thread);
+}
+
 test "RC atomicity: a value loaded through an address is what was stored there" {
     inline for (.{ .slot, .cell, .caller_struct }) |memory| {
         var f = try ArcTest.init(testing.allocator);

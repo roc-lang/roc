@@ -5670,12 +5670,14 @@ fn computeVisibilityFromLift(
                         addEdge(&sets, carries, target, @backingInt(arg));
                     }
                 } else if (effect.consume_args == 0) {
-                    // The masks say nothing about this op; a refcounted
-                    // result conservatively shares every refcounted
-                    // argument's allocation.
-                    for (0..GuardedList.borrowLen(args)) |arg_index| {
-                        const arg = GuardedList.at(args, arg_index);
-                        addEdge(&sets, carries, target, @backingInt(arg));
+                    // The effect names no argument the result shares, so the
+                    // operation's own declaration says which ones it may
+                    // hold. A retained result is a holder of something the
+                    // effect does not name.
+                    const held = if (effect.retain_result) std.math.maxInt(u64) else assign.op.resultMayHoldArgMask();
+                    for (0..@min(GuardedList.borrowLen(args), 64)) |position| {
+                        if ((held & (@as(u64, 1) << @as(u6, @intCast(position)))) == 0) continue;
+                        addEdge(&sets, carries, target, @backingInt(GuardedList.at(args, position)));
                     }
                 }
             },
