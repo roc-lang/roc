@@ -1326,6 +1326,12 @@ pending_method_receivers: std.ArrayListUnmanaged(Var) = .empty,
 /// in. Only a probe's rollback shrinks that list, and the receivers are taken
 /// in only while no probe is open, so the prefix stays valid.
 pending_method_receivers_taken: usize = 0,
+/// For each quantified class a walk of method signatures entered, its range of
+/// `quantified_outer_items`: the unquantified classes it reaches through
+/// quantified ones. A quantified type no longer changes, so later walks go
+/// straight to those (`collectDecidedVars`).
+quantified_outer_vars: collections.DenseMapUnmanaged(Var, QuantifiedOuterRange) = .empty,
+quantified_outer_items: std.ArrayListUnmanaged(Var) = .empty,
 /// Ambiguity verdicts produced by the local judgment, applied (problem
 /// reports + runtime-error poisoning) in one batch at end of check so that
 /// problem order and CIR mutation timing follow the settled-state contract:
@@ -2266,6 +2272,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .ambiguity_candidates_residual_checked = .keyed,
     .pending_method_receivers = .keyed,
     .pending_method_receivers_taken = .keyed,
+    .quantified_outer_vars = .keyed,
+    .quantified_outer_items = .keyed,
     .ambiguity_verdicts = .settled,
     .default_materializations = .settled,
     .checked_lambda_params_def_start = .lexical,
@@ -6556,37 +6564,125 @@ fn collectRelationVars(self: *Self, roots: []const Var, reached: *collections.De
     while (pending.pop()) |var_| {
         const resolved = self.types.resolveVar(var_);
         if ((try reached.getOrPut(self.gpa, resolved.var_)).found_existing) continue;
-        switch (resolved.desc.content) {
-            .err, .field_presence => {},
-            .flex => |flex| for (self.types.sliceStaticDispatchConstraints(flex.constraints)) |constraint| try pending.append(self.gpa, constraint.fn_var),
-            .rigid => |rigid| for (self.types.sliceStaticDispatchConstraints(rigid.constraints)) |constraint| try pending.append(self.gpa, constraint.fn_var),
-            .alias => |alias| {
-                try pending.appendSlice(self.gpa, self.types.sliceAliasArgs(alias));
-                try pending.append(self.gpa, self.types.getAliasBackingVar(alias));
+        try self.appendRelationChildren(resolved.desc.content, &pending, scope);
+    }
+}
+
+fn appendRelationChildren(self: *Self, content: Content, pending: *std.ArrayListUnmanaged(Var), comptime scope: bool) Allocator.Error!void {
+    switch (content) {
+        .err, .field_presence => {},
+        .flex => |flex| for (self.types.sliceStaticDispatchConstraints(flex.constraints)) |constraint| try pending.append(self.gpa, constraint.fn_var),
+        .rigid => |rigid| for (self.types.sliceStaticDispatchConstraints(rigid.constraints)) |constraint| try pending.append(self.gpa, constraint.fn_var),
+        .alias => |alias| {
+            try pending.appendSlice(self.gpa, self.types.sliceAliasArgs(alias));
+            try pending.append(self.gpa, self.types.getAliasBackingVar(alias));
+        },
+        .structure => |flat| switch (flat) {
+            .empty_record, .empty_tag_union => {},
+            .tuple => |tuple| try pending.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
+            .nominal_type => |nominal| try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal)),
+            .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                try pending.appendSlice(self.gpa, self.types.sliceVars(func.args));
+                try pending.append(self.gpa, func.ret);
+                if (scope) try pending.appendSlice(self.gpa, self.types.sliceVars(func.effect_deps));
             },
-            .structure => |flat| switch (flat) {
-                .empty_record, .empty_tag_union => {},
-                .tuple => |tuple| try pending.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
-                .nominal_type => |nominal| try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal)),
-                .fn_pure, .fn_effectful, .fn_unbound => |func| {
-                    try pending.appendSlice(self.gpa, self.types.sliceVars(func.args));
-                    try pending.append(self.gpa, func.ret);
-                    if (scope) try pending.appendSlice(self.gpa, self.types.sliceVars(func.effect_deps));
-                },
-                .record => |record| {
-                    for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
-                        try pending.append(self.gpa, presence.typeVar());
-                        if (scope) if (presence.presenceVar()) |kind| try pending.append(self.gpa, kind);
-                    }
-                    try pending.append(self.gpa, record.ext);
-                },
-                .tag_union => |tag_union| {
-                    for (self.types.getTagsSlice(tag_union.tags).items(.args)) |args| try pending.appendSlice(self.gpa, self.types.sliceVars(args));
-                    try pending.append(self.gpa, tag_union.ext);
-                },
+            .record => |record| {
+                for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
+                    try pending.append(self.gpa, presence.typeVar());
+                    if (scope) if (presence.presenceVar()) |kind| try pending.append(self.gpa, kind);
+                }
+                try pending.append(self.gpa, record.ext);
             },
+            .tag_union => |tag_union| {
+                for (self.types.getTagsSlice(tag_union.tags).items(.args)) |args| try pending.appendSlice(self.gpa, self.types.sliceVars(args));
+                try pending.append(self.gpa, tag_union.ext);
+            },
+        },
+    }
+}
+
+/// Which of the classes a pending method choice decides a judgment asks about.
+const DecidedExtent = enum {
+    all,
+    /// Only the ones no generalization has quantified.
+    unquantified,
+
+    /// The extent that answers for each of `vars`.
+    fn covering(checker: *const Self, vars: []const Var) DecidedExtent {
+        for (vars) |var_| {
+            if (checker.types.resolveVar(var_).desc.rank == .generalized) return .all;
+        }
+        return .unquantified;
+    }
+};
+
+const QuantifiedOuterRange = struct { start: u32, len: u32 };
+
+/// Collect the classes of `extent` that `signatures`, the types of pending
+/// method choices, reach. Every definition that calls a method on a variable
+/// of an enclosing scope adds a signature it has quantified to that variable,
+/// so the `unquantified` extent does not walk those again.
+fn collectDecidedVars(self: *Self, signatures: []const Var, extent: DecidedExtent, reached: *collections.DenseMapUnmanaged(Var, void)) Allocator.Error!void {
+    if (extent == .all) return self.collectReachedVars(signatures, reached);
+    var pending: std.ArrayListUnmanaged(Var) = .empty;
+    defer pending.deinit(self.gpa);
+    try pending.appendSlice(self.gpa, signatures);
+    while (pending.pop()) |var_| {
+        const resolved = self.types.resolveVar(var_);
+        if (resolved.desc.rank == .generalized) {
+            try pending.appendSlice(self.gpa, try self.quantifiedOuterVars(resolved.var_));
+            continue;
+        }
+        if ((try reached.getOrPut(self.gpa, resolved.var_)).found_existing) continue;
+        try self.appendRelationChildren(resolved.desc.content, &pending, false);
+    }
+    if (builtin.mode == .debug) {
+        var every: collections.DenseMapUnmanaged(Var, void) = .empty;
+        defer every.deinit(self.gpa);
+        try self.collectReachedVars(signatures, &every);
+        var classes = every.keyIterator();
+        while (classes.next()) |class| {
+            const desc = self.types.resolveVar(class.*).desc;
+            switch (desc.content) {
+                .flex, .rigid => std.debug.assert(desc.rank == .generalized or reached.contains(class.*)),
+                .alias, .structure, .field_presence, .err => {},
+            }
         }
     }
+}
+
+/// The unquantified classes the quantified class `root` reaches through
+/// quantified ones, other than types with no parts.
+fn quantifiedOuterVars(self: *Self, root: Var) Allocator.Error![]const Var {
+    std.debug.assert(self.probe_depth == 0);
+    if (self.quantified_outer_vars.get(root)) |range| return self.quantified_outer_items.items[range.start..][0..range.len];
+    const start = self.quantified_outer_items.items.len;
+    var seen = self.reach_marks.acquire();
+    defer self.reach_marks.release(&seen);
+    var pending: std.ArrayListUnmanaged(Var) = .empty;
+    defer pending.deinit(self.gpa);
+    try pending.append(self.gpa, root);
+    while (pending.pop()) |var_| {
+        const resolved = self.types.resolveVar(var_);
+        if (try seen.testAndInsert(resolved.var_)) continue;
+        if (resolved.desc.rank == .generalized) {
+            try self.appendRelationChildren(resolved.desc.content, &pending, false);
+            continue;
+        }
+        const has_parts = switch (resolved.desc.content) {
+            .flex, .rigid, .alias => true,
+            .structure => |flat| switch (flat) {
+                .empty_record, .empty_tag_union => false,
+                .nominal_type => |nominal| self.types.sliceNominalArgs(nominal).len != 0,
+                .tuple, .fn_pure, .fn_effectful, .fn_unbound, .record, .tag_union => true,
+            },
+            .field_presence, .err => false,
+        };
+        if (has_parts) try self.quantified_outer_items.append(self.gpa, resolved.var_);
+    }
+    const outer = self.quantified_outer_items.items[start..];
+    try self.quantified_outer_vars.put(self.gpa, root, .{ .start = @intCast(start), .len = @intCast(outer.len) });
+    return outer;
 }
 
 /// Commit an uncommitted tail. A record tail commits to the empty record by
@@ -42560,19 +42656,17 @@ fn closeFreeUncoveredPayloadVars(self: *Self, patterns: []const CIR.Pattern.Idx,
 /// generalization boundary, and every generated-codec relation parked for
 /// finalization. A pending method choice decides every variable its
 /// signature mentions.
-fn appendPendingMethodChoiceSignatures(self: *Self, roots: []const Var, env: *Env, signature_vars: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
+fn appendPendingMethodChoiceSignatures(self: *Self, roots: []const Var, extent: DecidedExtent, env: *Env, signature_vars: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
     try self.linkPendingMethodChoices();
     {
         var roots_reach: collections.DenseMapUnmanaged(Var, void) = .empty;
         defer roots_reach.deinit(self.gpa);
-        try self.collectReachedVars(roots, &roots_reach);
+        try self.collectDecidedVars(roots, extent, &roots_reach);
         var reached = roots_reach.keyIterator();
         while (reached.next()) |reached_var| try self.appendReceiverConstraintSignatures(reached_var.*, signature_vars);
     }
-    for (try self.pendingMethodReceivers()) |receiver| {
-        try signature_vars.append(self.gpa, receiver);
-        try self.appendReceiverConstraintSignatures(receiver, signature_vars);
-    }
+    // A receiver reaches the signatures of its own constraints.
+    try signature_vars.appendSlice(self.gpa, try self.pendingMethodReceivers());
     for (self.pending_scheme_requirement_dispatchers.items) |dispatcher_idx| {
         const dispatcher = self.instantiation_dispatchers.items[dispatcher_idx];
         if (dispatcher.deferred_enqueued) continue;
@@ -42772,10 +42866,11 @@ fn closeFreePayloadVars(self: *Self, unions: []const Var, excluded: []const exha
     defer bound.deinit(self.gpa);
     try self.collectReachedVars(signature_vars.items, &bound);
     signature_vars.clearRetainingCapacity();
-    try self.appendPendingMethodChoiceSignatures(unions, env, &signature_vars);
+    const extent = DecidedExtent.covering(self, self.tested_payload_vars.items);
+    try self.appendPendingMethodChoiceSignatures(unions, extent, env, &signature_vars);
     var decided: collections.DenseMapUnmanaged(Var, void) = .empty;
     defer decided.deinit(self.gpa);
-    try self.collectReachedVars(signature_vars.items, &decided);
+    try self.collectDecidedVars(signature_vars.items, extent, &decided);
 
     var closed_any = false;
     for (self.tested_payload_vars.items) |payload_var| {
@@ -42932,9 +43027,11 @@ fn exhaustivenessAwaitsMethodChoice(
     // check waits for every choice, so it does not ask whose the choice is.
     var enclosing: collections.DenseMapUnmanaged(Var, void) = .empty;
     defer enclosing.deinit(self.gpa);
+    // A boundary inside this one may have quantified a row the site waits for.
+    const extent: DecidedExtent = if (DecidedExtent.covering(self, payloads) == .all) .all else .covering(self, result.ext_vars_to_close);
     if (judgment == .boundary) {
         try self.appendEnclosingMethodChoiceSignatures(env, &signature_vars);
-        try self.collectReachedVars(signature_vars.items, &enclosing);
+        try self.collectDecidedVars(signature_vars.items, extent, &enclosing);
         signature_vars.clearRetainingCapacity();
     }
     var awaits = false;
@@ -42951,8 +43048,8 @@ fn exhaustivenessAwaitsMethodChoice(
             if (judgment == .boundary and !self.enclosingScopeKeeps(row_root, &enclosing, env)) continue;
             if (decided == null) {
                 decided = .empty;
-                try self.appendPendingMethodChoiceSignatures(&.{scrutinee}, env, &signature_vars);
-                try self.collectReachedVars(signature_vars.items, &decided.?);
+                try self.appendPendingMethodChoiceSignatures(&.{scrutinee}, extent, env, &signature_vars);
+                try self.collectDecidedVars(signature_vars.items, extent, &decided.?);
             }
             if (!decided.?.contains(row_root)) continue;
         }
@@ -63410,7 +63507,7 @@ fn decideUnreachedOpenRowsAtBoundary(self: *Self, roots: []const BoundaryRoot, e
     try self.appendEnclosingMethodChoiceSignatures(env, &signature_vars);
     var enclosing: collections.DenseMapUnmanaged(Var, void) = .empty;
     defer enclosing.deinit(self.gpa);
-    try self.collectReachedVars(signature_vars.items, &enclosing);
+    try self.collectDecidedVars(signature_vars.items, .unquantified, &enclosing);
     var decided = false;
     for (env.var_pool.getVarsForRank(rank)) |pool_var| {
         const row = self.types.resolveVarWord(pool_var);

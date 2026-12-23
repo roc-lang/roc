@@ -55,9 +55,11 @@ pub fn fromVarInfo(
 }
 
 /// Build a checker-local shape key while preserving the identity of variables
-/// exposed by the enclosing scheme. Variables absent from `anchors` are
-/// alpha-normalized, so equivalent private requirement details compare equal;
-/// anchored variables include their resolved store identity. This key must
+/// exposed by the enclosing scheme, which `anchors` holds, and of variables no
+/// generalization has quantified, which belong to an enclosing scope. Every
+/// other variable is alpha-normalized, so equivalent private requirement
+/// details compare equal; anchored variables include their resolved store
+/// identity. This key must
 /// never cross a checked-module boundary.
 pub fn fromVarWithAnchoredIdentities(
     allocator: Allocator,
@@ -672,8 +674,9 @@ const SourceAdapter = struct {
     }
 
     /// A type variable: its header (kind, name, constraint count), then each
-    /// constraint's method name, callable, and origin. An anchored variable
-    /// instead keeps its store identity as a leaf.
+    /// constraint's method name, callable, and origin. An anchored variable, or
+    /// an unquantified one in an anchored key, instead keeps its store identity
+    /// as a leaf.
     fn describeIdentity(
         self: *SourceAdapter,
         sink: *type_key_engine.Sink,
@@ -683,7 +686,7 @@ const SourceAdapter = struct {
         constraints: types.StaticDispatchConstraint.SafeList.Range,
     ) Allocator.Error!type_key_engine.NodeKind {
         if (self.identity_anchors) |anchors| {
-            if (anchors.contains(var_)) {
+            if (anchors.contains(var_) or self.store.resolveVar(var_).desc.rank != .generalized) {
                 try tag(sink, .identity_var_anchor);
                 try sink.varint(@backingInt(var_));
                 sink.counts_identity = true;
