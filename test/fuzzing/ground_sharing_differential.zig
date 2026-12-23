@@ -11,7 +11,8 @@
 //! without sharing gives both types the name, while shared types stay as they
 //! were written (design.md "Shared Ground Types"). Types that differ only so
 //! are counted and are no failure. A report that shows the difference is one,
-//! and so is a requirement's callable, whose type belongs to one use.
+//! and so is the callable of a method call or an operator, whose type comes
+//! from that one use.
 //!
 //!   zig build run-test-ground-sharing-differential
 //!   zig build run-test-ground-sharing-differential -- --filter record
@@ -489,6 +490,11 @@ fn compareModules(shared: *Shared, out: *std.Io.Writer, on: CheckedModule, off: 
                 continue;
             };
             if (try comparison.sameType(on_var, off_var)) continue;
+            // A plain call's callable is the called function's written type.
+            if (tag == .expr_call and try unnamed.sameType(on_var, off_var)) {
+                _ = shared.named_differently.fetchAdd(1, .monotonic);
+                continue;
+            }
         }
         differing += 1;
         if (differing > max_printed_types) continue;
@@ -502,7 +508,7 @@ fn compareModules(shared: *Shared, out: *std.Io.Writer, on: CheckedModule, off: 
         if (tag != other_tag) try out.print("  node with sharing off: {s}\n", .{@tagName(other_tag)});
         try writeType(out, "on ", on.env, on_var);
         try writeType(out, "off", off.env, off_var);
-        if (tag == other_tag) if (if (same) comparison.difference else unnamed.difference) |difference| {
+        if (tag == other_tag) if (if (same and tag != .expr_call) comparison.difference else unnamed.difference) |difference| {
             try out.writeAll("  which differ in:\n");
             try writeType(out, "on ", on.env, difference.left);
             try writeType(out, "off", off.env, difference.right);

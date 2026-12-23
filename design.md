@@ -17994,7 +17994,8 @@ are passed to, both ways (`zig build run-test-ground-sharing-differential`) and
 requires equal reports and structurally equal types at every node. Two frozen
 types that name different parts by an alias keep their own names where a merge
 would give both the same ones, so types that differ only in alias names are
-counted and accepted, except in a report or a requirement's callable. Full CI
+counted and accepted, except in a report or in the callable of a method call or
+an operator. Full CI
 runs (`ci_zig.yml` with `full-run`) run it; pull request CI does not.
 
 These rules are pinned by the type store's tests ("poisoning a use of a frozen
