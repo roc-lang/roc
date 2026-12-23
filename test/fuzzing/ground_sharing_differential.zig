@@ -1,9 +1,11 @@
 //! Checks every program twice, with ground type sharing on and off (design.md
 //! "Shared Ground Types"), and requires the same reports and the same types.
 //!
-//! The programs are every snapshot's source and the multi-module programs the
-//! typed generator writes, some with type errors in them. A difference is a
-//! compiler bug: there is no way to exempt a program.
+//! The programs are every snapshot's source, the programs the CLI tests run
+//! (`program_dirs`), and the multi-module programs the typed generator writes,
+//! some with type errors in them. A difference is a compiler bug: there is no
+//! way to exempt a program. A mistake checking makes both ways is not a
+//! difference, so this test says nothing about it.
 //!
 //!   zig build run-test-ground-sharing-differential
 //!   zig build run-test-ground-sharing-differential -- --filter record
@@ -52,6 +54,9 @@ fn panicNamingProgram(message: []const u8, first_trace_addr: ?usize) noreturn {
 }
 
 const snapshots_dir = "test/snapshots";
+
+/// Every Roc file directly in these is a program, or a module checked as one.
+const program_dirs = [_][]const u8{ "test/cli", "test/fx", "test/fx-open" };
 
 /// How many programs each generator mode writes, and how many bytes of
 /// decisions each gets.
@@ -133,6 +138,7 @@ pub fn main(init: std.process.Init) anyerror!void {
 
     if (programs.items.len == 0) {
         try collectSnapshots(arena, io, &programs);
+        for (program_dirs) |dir| try collectProgramFiles(arena, io, dir, &programs);
         for ([_]bool{ false, true }) |type_errors| {
             for (0..generated_per_mode) |seed| {
                 try programs.append(arena, .{
@@ -525,11 +531,31 @@ fn collectSnapshots(arena: Allocator, io: std.Io, programs: *std.ArrayList(Progr
         const text = try dir.readFileAlloc(io, entry.path, arena, .limited(16 * 1024 * 1024));
         try appendSnapshot(arena, programs, try std.fmt.allocPrint(arena, "{s}/{s}", .{ snapshots_dir, entry.path }), text);
     }
-    std.mem.sort(Program, programs.items[first..], {}, struct {
+    sortByName(programs.items[first..]);
+}
+
+fn sortByName(programs: []Program) void {
+    std.mem.sort(Program, programs, {}, struct {
         fn before(_: void, a: Program, b: Program) bool {
             return std.mem.lessThan(u8, a.name, b.name);
         }
     }.before);
+}
+
+fn collectProgramFiles(arena: Allocator, io: std.Io, dir_path: []const u8, programs: *std.ArrayList(Program)) anyerror!void {
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return fail("run this from the repository root", .{});
+    defer dir.close(io);
+    var entries = dir.iterate();
+    const first = programs.items.len;
+    while (try entries.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".roc")) continue;
+        const source = try dir.readFileAlloc(io, entry.name, arena, .limited(16 * 1024 * 1024));
+        // Checking a program that names a package by URL downloads it.
+        if (std.mem.find(u8, source, "platform \"http") != null or std.mem.find(u8, source, ": \"http") != null) continue;
+        const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir_path, entry.name });
+        try programs.append(arena, .{ .name = path, .work = .{ .path = path } });
+    }
+    sortByName(programs.items[first..]);
 }
 
 fn section(text: []const u8, header: []const u8) ?[]const u8 {

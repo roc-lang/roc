@@ -3977,6 +3977,26 @@ test "each wrongly typed interpolated value is reported, and the conversion keep
     try test_env.assertTypeErrorsContain(&.{ "${label}: ${title}", "${title}, ${label}", "${count}; ${label}", "${count}; ${label}" });
 }
 
+test "a type error reported beside a discarded speculative import leaves every shared type intact" {
+    // The report asks whether the number has a `to_str`, a question whose
+    // imports are discarded with it, frozen types and all.
+    const source =
+        \\Send :: {}.{
+        \\    send = |_| Ok({ status: 200, body: [] })
+        \\}
+        \\
+        \\main = |_| {
+        \\    response = Send.send({})?
+        \\    if response.status == 200 {
+        \\        Ok("OK")
+        \\    } else {
+        \\        Err(Exit("HTTP status: ${response.status}"))
+        \\    }
+        \\}
+    ;
+    try checkTypesModule(source, .fail, "Type Mismatch");
+}
+
 test "using an annotated value keeps the alias names inside its type" {
     const source =
         \\Test := [].{

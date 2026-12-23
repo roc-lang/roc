@@ -1804,7 +1804,7 @@ pub const Store = struct {
         // the store fields (also the journaling threshold); the rest come from
         // the mark. Only a class made since the mark can have been frozen since.
         if (self.frozen_anchors.count() != mark.frozen_anchors_count) {
-            for (self.probe_baseline_slots..self.slots.len()) |index| _ = self.frozen_anchors.remove(@fromBackingInt(@intCast(index)));
+            for (self.probe_baseline_slots..self.slots.len()) |appended| _ = self.frozen_anchors.remove(@fromBackingInt(@intCast(appended)));
             std.debug.assert(self.frozen_anchors.count() == mark.frozen_anchors_count);
         }
         self.slots.shrinkRetainingCapacity(self.probe_baseline_slots);
@@ -7738,6 +7738,31 @@ test "poisoning an occurrence does work independent of the variables outside its
         std.debug.print("detach work: 1000 unrelated vars {d}; 4000 unrelated vars {d}\n", .{ small, large });
     }
     try std.testing.expect(large <= small);
+}
+
+test "a discarded probe forgets the classes frozen in it" {
+    const gpa = std.testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+    const kept = try store.freshFromContent(.{ .structure = .empty_record });
+    try store.freezeClass(kept);
+    {
+        var copy = try store.testCopy();
+        defer copy.deinit(gpa);
+        const mark = store.beginProbe();
+        const speculative = try store.freshFromContent(.{ .structure = .empty_record });
+        try store.freezeClass(speculative);
+        store.endProbeNo(&mark);
+        try store.expectRestoredTo(&copy);
+    }
+
+    // The next variable takes the discarded anchor's index and is no anchor:
+    // as an ordinary use of the kept type, a mismatch poisons it.
+    const use = try store.freshFrozenOccurrence(kept);
+    try store.poisonOccurrence(use);
+    try std.testing.expectEqual(Content.err, store.resolveVar(use).desc.content);
+    try std.testing.expect(store.resolveVar(kept).desc.flags.frozen);
+    try store.thawFrozenClasses();
 }
 
 test "a discarded probe restores the derived map plans and a freed class forgets its plan" {

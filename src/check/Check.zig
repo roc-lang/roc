@@ -120,15 +120,13 @@ const PlatformRequiredDef = struct {
     is_function: bool,
     /// The annotated definition is a scheme and its requirement relation to
     /// an instance of that scheme was established. The platform's invocation
-    /// instance is then related to the requirement the same way, unless the
-    /// relation rejected one of the scheme's own requirements.
-    scheme_instance: ?struct {
-        /// The `instantiation_dispatchers` that hold the related instance's
-        /// copies of those requirements.
-        dispatchers_start: usize,
-        dispatchers_end: usize,
-    } = null,
+    /// instance is then related to the requirement the same way.
+    relates_scheme_instances: bool = false,
 };
+
+/// A variable of an annotated app definition's scheme, and its copy in the
+/// instance the platform's requirement was related to.
+const PlatformUseCopy = struct { scheme_var: Var, copy: Var };
 
 /// A platform requirement type instantiated into this module's store, plus
 /// its identity variables in canonical slot order (checker-owned slice).
@@ -563,6 +561,9 @@ platform_required_defs: collections.DenseMapUnmanaged(CIR.Def.Idx, PlatformRequi
 /// materializes into the app artifact's `PlatformRequirementSolutionTable`.
 /// Each row's `identity_vars` slice is checker-owned.
 platform_requirement_solutions: std.ArrayListUnmanaged(requirement_solution.SolutionInput) = .empty,
+/// The substitution of each instance an annotated definition's platform
+/// requirement was related to (`rejectedInPlatformUse`).
+platform_use_copies: std.ArrayListUnmanaged(PlatformUseCopy) = .empty,
 /// Local block-statement (`s_decl`) function patterns whose body is currently
 /// being type-checked. Used to detect self-recursion (and references to an
 /// enclosing in-flight def) of LOCAL function defs: an unannotated in-flight
@@ -2094,6 +2095,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .validation = .input,
     .platform_required_defs = .keyed,
     .platform_requirement_solutions = .keyed,
+    .platform_use_copies = .keyed,
     .local_processing_ptrns = .lexical,
     .local_value_processing_ptrns = .lexical,
     .local_binding_roots = .settled,
@@ -23830,17 +23832,6 @@ fn instantiatePlatformRequirementUses(self: *Self, env: *Env) Allocator.Error!vo
         if (!solution.is_function) continue;
         const def = self.cir.store.getDef(solution.def);
         if (self.erroneous_value_exprs.contains(def.expr) or self.erroneous_value_patterns.contains(def.pattern)) continue;
-        const required = self.platform_required_defs.get(solution.def).?;
-        // The definition and its invocation are one use of the scheme, so a
-        // requirement that use rejects is one failure, reported on the
-        // instance `finishDef` related. The definition does not satisfy the
-        // platform's requirement, and the invocation has nothing to call.
-        if (required.scheme_instance) |related| {
-            if (self.instanceHasRejectedRequirement(self.instantiation_dispatchers.items[related.dispatchers_start..related.dispatchers_end])) {
-                try self.markErroneousValueExpr(def.expr);
-                continue;
-            }
-        }
         self.instantiation_source_expr = def.expr;
         const binding = ModuleEnv.varFrom(solution.def);
         const shared_binding = !self.isBindingSchemeVar(binding) and self.types.resolveVar(binding).desc.rank != .generalized;
@@ -23874,7 +23865,8 @@ fn instantiatePlatformRequirementUses(self: *Self, env: *Env) Allocator.Error!vo
         // instance of its scheme (`finishDef`). This invocation is another
         // instance, so the requirement constrains it the same way; the
         // relation already held for an alpha-equivalent instance.
-        if (required.scheme_instance != null) {
+        const required = self.platform_required_defs.get(solution.def).?;
+        if (required.relates_scheme_instances) {
             const relation = try self.unifyInContext(
                 solution.solved_var,
                 instance,
@@ -23887,12 +23879,23 @@ fn instantiatePlatformRequirementUses(self: *Self, env: *Env) Allocator.Error!vo
     }
 }
 
-/// Whether checking rejected one of the requirements an instance copied from
-/// its scheme, which `dispatchers` hold.
-fn instanceHasRejectedRequirement(self: *const Self, dispatchers: []const InstantiationDispatcher) bool {
-    for (dispatchers) |dispatcher| {
-        for (self.types.sliceStaticDispatchConstraints(dispatcher.constraints)) |constraint| {
-            if (self.types.varStaticDispatchRejected(constraint.fn_var)) return true;
+/// Whether `constraint` is one of two copies of a requirement that the
+/// platform's one use of a definition made, and the other copy was rejected.
+/// The use instantiates the definition's scheme twice: `finishDef` relates one
+/// instance to the platform's requirement, and `instantiatePlatformRequirementUses`
+/// makes the other for the invocation. Only failure paths ask.
+fn rejectedInPlatformUse(self: *const Self, constraint: StaticDispatchConstraint) bool {
+    if (self.platform_use_copies.items.len == 0) return false;
+    const fn_root = self.types.resolveVar(constraint.fn_var).var_;
+    for (self.platform_requirement_solutions.items) |solution| {
+        const record = self.cir.scheme_uses.items()[solution.scheme_use orelse continue];
+        for (self.cir.scheme_use_pairs.items()[record.pairs_start..][0..record.pairs_len]) |pair| {
+            const invoked: Var = @fromBackingInt(@intCast(pair.fresh_var));
+            for (self.platform_use_copies.items) |related| {
+                if (!self.types.sameClass(related.scheme_var, @fromBackingInt(@intCast(pair.old_var)))) continue;
+                if (self.types.callableHasRoot(invoked, fn_root) and self.types.varStaticDispatchRejected(related.copy)) return true;
+                if (self.types.callableHasRoot(related.copy, fn_root) and self.types.varStaticDispatchRejected(invoked)) return true;
+            }
         }
     }
     return false;
@@ -24529,15 +24532,20 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: Fx, env: *Env) std.m
             const definition_var = ModuleEnv.varFrom(def.expr);
             const previous_source = self.instantiation_source_expr;
             self.instantiation_source_expr = def.expr;
-            const dispatchers_start = self.instantiation_dispatchers.items.len;
             const definition_use = try self.instantiateBindingVar(
                 definition_var,
                 env,
                 .use_root_instantiated,
                 .none,
             );
-            const dispatchers_end = self.instantiation_dispatchers.items.len;
             self.instantiation_source_expr = previous_source;
+            if (definition_use != definition_var) {
+                try self.platform_use_copies.ensureUnusedCapacity(self.gpa, self.var_map.count());
+                var copies = self.var_map.iterator();
+                while (copies.next()) |copy| {
+                    self.platform_use_copies.appendAssumeCapacity(.{ .scheme_var = copy.key_ptr.*, .copy = copy.value_ptr.* });
+                }
+            }
             const relation = try self.unifyInContext(
                 required.expected_var,
                 definition_use,
@@ -24551,10 +24559,7 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: Fx, env: *Env) std.m
             if (!relation.isEstablished()) {
                 try self.markErroneousValueExpr(def.expr);
             } else if (definition_use != definition_var) {
-                self.platform_required_defs.getPtr(def_idx).?.scheme_instance = .{
-                    .dispatchers_start = dispatchers_start,
-                    .dispatchers_end = dispatchers_end,
-                };
+                self.platform_required_defs.getPtr(def_idx).?.relates_scheme_instances = true;
             }
         }
     }
@@ -71838,8 +71843,9 @@ fn reportConstraintErrorAt(
 /// instantiation can queue the same obligation for both the call and the callee
 /// lookup). Its callable identifies it, not its receiver: unrelated uses can
 /// have one receiver class (design.md "Shared Ground Types"), and each call of
-/// a method the receiver lacks is a mistake of its own. When this requirement
-/// was already reported, poison this replay's failure site and return true so
+/// a method the receiver lacks is a mistake of its own. The platform's use of
+/// a definition copies each requirement twice (`rejectedInPlatformUse`). When
+/// this requirement was already reported, poison this replay's failure site and return true so
 /// the caller reports nothing new.
 fn constraintErrorAlreadyReported(
     self: *Self,
@@ -71849,7 +71855,7 @@ fn constraintErrorAlreadyReported(
     explicit_error_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!bool {
     if (!self.types.varStaticDispatchRejected(constraint.fn_var)) {
-        if (!self.literalTypeComesFromReportedExpr(dispatcher_var, constraint)) return false;
+        if (!self.literalTypeComesFromReportedExpr(dispatcher_var, constraint) and !self.rejectedInPlatformUse(constraint)) return false;
         try self.markStaticDispatchRejected(constraint);
     }
 

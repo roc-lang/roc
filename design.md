@@ -17944,6 +17944,17 @@ class of a deferred literal's type (Deferred Literal Conversion) stays apart
 too: the literal is found through that class until its conversion is decided,
 and joining would make it one with every other literal of the type.
 
+Whole-use replay freezes more than the use's own type: the variables its
+substitution names and the requirements its relations derived. Each of those
+must be ground too, apart from functions whose effect is undecided, or the use
+is no source and later uses settle their own relations.
+
+A speculative relation can import a scheme and freeze its ground parts.
+Discarding the probe drops those variables, and the store forgets that they
+were frozen (`Store.endProbeNo`), so a later variable that takes the index of
+one is not mistaken for an anchor. Declaration instances are never made in a
+probe.
+
 A frozen type stands only for copies that record what it records. An
 instance made for a host-boundary annotation has its tag rows marked as the
 host's, so it is copied whole from the declaration (`Instantiator.copy_frozen`),
@@ -17953,7 +17964,8 @@ Checking a module ends by thawing every frozen class, so no later stage,
 serialized store, or import sees the mark.
 
 Builds with runtime safety record what each class holds when it is frozen, by
-whichever mechanism (`Store.FrozenRecord`), and compare before two frozen
+whichever mechanism (`Store.FrozenRecord`), after checking that it is no row
+that may lift, and compare before two frozen
 classes are related and again before thawing: every anchor must still root its
 class, at `outermost` rank, with the content it was frozen with, over parts
 that are frozen themselves and rows that may not lift. A write that goes
@@ -17966,8 +17978,8 @@ off, and every other program compiles without the switch. Off means that no
 class is ever frozen, no declaration instance or expected-type copy is kept,
 nothing is replayed, and no requirement callable is deferred, so each use
 makes a whole copy at once. `test/fuzzing/ground_sharing_differential.zig`
-checks every snapshot program and a fixed set of generated multi-module
-programs, whose unannotated functions infer closed rows that values of several
+checks every snapshot program, the programs directly in `test/cli`, `test/fx`
+and `test/fx-open`, and a fixed set of generated multi-module programs, whose unannotated functions infer closed rows that values of several
 nominal types are passed to, both ways (`zig build run-test-ground-sharing-differential`) and
 requires equal reports and structurally equal types at every node. Full CI
 runs (`ci_zig.yml` with `full-run`) run it; pull request CI does not.
@@ -18012,6 +18024,13 @@ conversion's callable, not by its type. A literal conversion is rejected
 without a report when its type came from an expression that already has a
 report (`Check.literalTypeComesFromReportedExpr`), because correcting that
 expression decides the literal's type again.
+
+One use of a scheme can be instantiated twice: the platform's use of an
+annotated definition is related to the platform's requirement as the
+definition is checked, and instantiated again, once the module is solved, for
+the invocation. When the first instance has a rejected requirement, the
+definition does not satisfy the platform, so it becomes a runtime error and is
+not instantiated again (`Check.instantiatePlatformRequirementUses`).
 
 The type-checker-patterns lint rejects `==` and `!=` on resolved classes in
 `src/check/` and `src/types/`.
