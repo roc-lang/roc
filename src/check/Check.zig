@@ -20898,6 +20898,7 @@ fn replaceExprWithRuntimeErrorAfterOperands(
     diagnostic_idx: CIR.Diagnostic.Idx,
     sequence: RetiredOperandSequence,
 ) Allocator.Error!void {
+    std.debug.assert(!self.hoisted_roots_final);
     const recorded = self.retired_operand_pool.items[sequence.start..][0..sequence.len];
     var kept_len: usize = 0;
     for (recorded) |operand| {
@@ -20909,7 +20910,6 @@ fn replaceExprWithRuntimeErrorAfterOperands(
     }
     // Evaluating only an erroneous operand that evaluates nothing itself is
     // the crash alone.
-    std.debug.assert(!self.hoisted_roots_final);
     const evaluates_nothing = kept_len == 0 or (kept_len == 1 and
         (self.cir.store.exprKind(recorded[0]) == .e_runtime_error or self.erroneous_value_exprs.contains(recorded[0])) and
         !self.retired_operand_sequences.contains(recorded[0]));
