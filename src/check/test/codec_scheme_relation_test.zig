@@ -257,7 +257,7 @@ test "a local nothing calls relates an enclosing variable around an annotated fu
 const inferred_input =
     \\describe = |x| {
     \\    middle = |y| encode({ x, y }, Log.Log("s"))
-    \\    match middle("m") { Ok(_) => 3.U64 }
+    \\    match middle(Str.concat("m", "n")) { Ok(_) => 3.U64 }
     \\}
     \\
 ;
