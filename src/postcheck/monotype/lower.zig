@@ -15378,6 +15378,12 @@ const Builder = struct {
         defer ctx.deinit();
         try ctx.restoreCodecLexicalContext(boundary.lexical);
 
+        const components = boundary.components orelse if (boundary.structural) |structural| read: {
+            const read = try ctx.comparedComponents(structural, boundary.operand_node, boundary.lexical);
+            body_draft.deferred_structural_eqs.items[boundary_index].components = read;
+            break :read read;
+        } else &.{};
+
         var seen = collections.DenseMap(NodeId, void).init(self.allocator);
         defer seen.deinit();
         var added_method_call = false;
@@ -15386,6 +15392,7 @@ const Builder = struct {
             boundary.mode,
             boundary.operand_node,
             boundary.ret_ty,
+            components,
             &seen,
             &added_method_call,
         );
@@ -15874,18 +15881,28 @@ const Builder = struct {
         defer ctx.deinit();
         try ctx.restoreCodecLexicalContext(boundary.lexical);
 
-        var method_calls = collections.DenseMap(Type.TypeId, DraftFnSlot).init(self.allocator);
+        var method_calls = collections.DenseMap(Type.TypeId, PlannedComparison).init(self.allocator);
         defer method_calls.deinit();
-        for (body_draft.structural_eq_method_calls.items) |planned| {
-            if (planned.boundary != boundary_index) continue;
-            const component_ty = try sealer.sealNode(planned.node);
+        for (body_draft.structural_eq_method_calls.items) |call| {
+            if (call.boundary != boundary_index) continue;
+            const component_ty = try sealer.sealNode(call.node);
             const entry = try method_calls.getOrPut(component_ty);
             if (entry.found_existing) {
-                if (!try self.preparedCalleesSpecializeTogether(body_draft, sealer, entry.value_ptr.*, planned.callee)) {
+                const together = switch (entry.value_ptr.*) {
+                    .method => |method| switch (call.planned) {
+                        .method => |other| try self.preparedCalleesSpecializeTogether(body_draft, sealer, method.callee, other.callee),
+                        .crash => false,
+                    },
+                    .crash => |reason| switch (call.planned) {
+                        .method => false,
+                        .crash => |other| reason == other,
+                    },
+                };
+                if (!together) {
                     Common.invariant("deferred structural equality plan assigned two callees to one component type");
                 }
             } else {
-                entry.value_ptr.* = planned.callee;
+                entry.value_ptr.* = call.planned;
             }
         }
         ctx.frozen_equality_method_calls = &method_calls;
@@ -19009,6 +19026,12 @@ const DraftDeferredStructuralEq = struct {
     evidence: EvidenceChain,
     current_fn_key: names.TypeDigest,
     lexical: DraftCodecLexicalContext,
+    /// The evidence that selected this derivation, when its type does not
+    /// determine its components' methods.
+    structural: ?SpecStructuralEvidence,
+    /// The components `structural`'s contract selects methods for, read once
+    /// in the first preparation of this boundary.
+    components: ?[]const ComparedComponent = null,
     emission_plan_ready: bool = false,
 };
 
@@ -20293,7 +20316,31 @@ const FrozenRuntimeImpossibilityProofEvaluator = RuntimeImpossibilityProofEvalua
 const DraftStructuralEqMethodCall = struct {
     boundary: u32,
     node: NodeId,
-    callee: DraftFnSlot,
+    planned: PlannedComparison,
+};
+
+const DispatchCrashReason = enum { unreachable_value, checked_error };
+
+/// How a derived comparison or hash compares or hashes one component whose
+/// type it does not expand.
+const PlannedComparison = union(enum) {
+    /// Call the component's method.
+    method: struct { callee: DraftFnSlot, lookup: MethodLookup },
+    /// The component has no method that can run.
+    crash: DispatchCrashReason,
+};
+
+/// One component of a derived comparison or hash whose method its type does
+/// not determine (design.md "Derived Comparison Evidence").
+const ComparedComponent = struct {
+    /// The component's type.
+    node: NodeId,
+    /// The comparison's callable at the component.
+    callable: NodeId,
+    selected: union(enum) {
+        target: *const SpecEvidenceTarget,
+        crash: DispatchCrashReason,
+    },
 };
 
 /// Whether a request lowered in `request_owner` may reuse nested
@@ -24801,7 +24848,11 @@ const BodyContext = struct {
     /// Frozen Phase-B lookup from each sealed equality component with an exact
     /// method to the procedure slot reserved while relations were still being
     /// produced.
-    frozen_equality_method_calls: ?*const collections.DenseMap(Type.TypeId, DraftFnSlot) = null,
+    frozen_equality_method_calls: ?*const collections.DenseMap(Type.TypeId, PlannedComparison) = null,
+    /// The evidence a selecting site supplied for the forwarded calls of the
+    /// comparison contract this context instantiates, in this context's
+    /// module.
+    comparison_forwarded: ?*const ForwardedCodecVector = null,
     /// Frozen Phase-B lookup from a sealed inspected nominal type to the
     /// attached `to_inspect` slot reserved while relations were still open.
     frozen_inspect_method_calls: ?*const collections.DenseMap(Type.TypeId, DraftFnSlot) = null,
@@ -25896,6 +25947,7 @@ const BodyContext = struct {
             .loop_contexts = .empty,
             .pattern_literal_guards = .empty,
             .frozen_equality_method_calls = null,
+            .comparison_forwarded = null,
             .frozen_codec_calls = null,
             .instantiated_codec_calls = .empty,
             .codec_contract_expansion_stack = .empty,
@@ -29502,6 +29554,7 @@ const BodyContext = struct {
             .function_entry_demand_guards = self.function_entry_demand_guards,
             .propagate_constructor_value_evidence = self.propagate_constructor_value_evidence,
             .frozen_equality_method_calls = null,
+            .comparison_forwarded = null,
             .frozen_codec_calls = null,
             .instantiated_codec_calls = .empty,
             .codec_contract_expansion_stack = .empty,
@@ -33449,7 +33502,7 @@ const BodyContext = struct {
         const ret_ty = try self.activeTypeFromCell(ret_cell);
         const body = switch (try self.structuralDerivationOperandFromNode(fn_nodes.args[0])) {
             .sealed => |operand_ty| try self.lowerStructuralEqFromOperands(operand_ty, lhs, rhs, false, ret_ty),
-            .deferred => |operand_node| try self.deferStructuralEqOperandsAtNode(ret_ty, operand_node, lhs, rhs, false),
+            .deferred => |operand_node| try self.deferStructuralEqOperandsAtNode(ret_ty, operand_node, lhs, rhs, false, null),
         };
         return .{
             .decl_loc = self.exprLoc(body),
@@ -41183,7 +41236,7 @@ const BodyContext = struct {
             // A structural equality's operands.
             7 => return self.dispatchLowerDone(task, try self.finishStructuralEqualityAtNode(plan, task.callable_node, task.structural_ret_ty, input.?.spanValue())),
             // A structural hash's operands.
-            8 => return self.dispatchLowerDone(task, try self.finishStructuralHashAtNode(task.callable_node, task.structural_ret_ty, input.?.spanValue())),
+            8 => return self.dispatchLowerDone(task, try self.finishStructuralHashAtNode(plan, task.callable_node, task.structural_ret_ty, input.?.spanValue())),
             // A closed direct call lowered by its own frame.
             else => return self.dispatchLowerDone(task, input.?.exprValue()),
         }
@@ -58743,6 +58796,23 @@ const BodyContext = struct {
         return out[0];
     }
 
+    /// The evidence of the target node `node_id` of `site_view`, whose own
+    /// callable type its consumer instantiates.
+    fn materializeCheckedTarget(
+        self: *BodyContext,
+        site_view: ModuleView,
+        node_id: static_dispatch.EvidenceNodeId,
+    ) Allocator.Error!*const SpecEvidenceTarget {
+        const target = try self.enterEvidenceTarget(site_view, site_view.static_dispatch_plans.evidenceNode(node_id), false, .body_lowering);
+        try self.runCheckedEvidenceRefs(site_view, .{
+            .refs = target.refs,
+            .params = .{ .each = target.params },
+            .out = target.nested,
+            .owner = .root,
+        }, .body_lowering);
+        return try self.finishEvidenceTarget(site_view, target, .body_lowering);
+    }
+
     /// A checked evidence reference that names no target node of its own.
     fn materializeIndirectCheckedEvidenceRef(
         self: *BodyContext,
@@ -58757,6 +58827,11 @@ const BodyContext = struct {
                     if (self.active_codec_contract) |active| {
                         if (moduleBytesEqual(active.view.key.bytes, site_view.key.bytes)) {
                             if (active.forwarded.find(idx)) |forwarded| break :forwarded_entry forwarded;
+                        }
+                    }
+                    if (self.comparison_forwarded) |forwarded| {
+                        if (moduleBytesEqual(self.view.key.bytes, site_view.key.bytes)) {
+                            if (forwarded.find(idx)) |entry| break :forwarded_entry entry;
                         }
                     }
                     break :forwarded_entry self.evidence.at(constraint.index) orelse
@@ -58789,12 +58864,16 @@ const BodyContext = struct {
                 const structural = try self.checkedStructuralSpecEvidence(site_view, evidence);
                 // A codec whose forwarded evidence cannot run is that
                 // evidence: the dispatch selecting it crashes before it would
-                // build the codec.
-                for (structural.forwarded) |forwarded| switch (forwarded) {
-                    .checked_error => break :blk .checked_error,
-                    .unreachable_value => break :blk .unreachable_value,
-                    .target, .structural, .from_callable, .from_scheme => {},
-                };
+                // build the codec. A comparison or hash crashes only where
+                // it reaches the component.
+                switch (structural.derivation) {
+                    .parser, .encoder => for (structural.forwarded) |forwarded| switch (forwarded) {
+                        .checked_error => break :blk .checked_error,
+                        .unreachable_value => break :blk .unreachable_value,
+                        .target, .structural, .from_callable, .from_scheme => {},
+                    },
+                    .equality, .hash, .map, .map_effectful => {},
+                }
                 break :blk .{ .structural = structural };
             },
             .unreachable_value => .unreachable_value,
@@ -58923,7 +59002,7 @@ const BodyContext = struct {
                         });
                     },
                     .constraint, .structural, .unreachable_value, .checked_error, .from_callable, .from_scheme => {
-                        const ref_index = if (frame.owner == .root) frame.root_ref_index else checkedEvidenceRefIndex(site_view, &frame.refs[frame.next]);
+                        const ref_index = frame.root_ref_index orelse checkedEvidenceRefIndex(site_view, &frame.refs[frame.next]);
                         const primary = try self.materializeIndirectCheckedEvidenceRef(site_view, ref, ref_index);
                         _ = try self.beginCheckedEvidenceContracts(site_view, &frames, primary);
                     },
@@ -60232,7 +60311,16 @@ const BodyContext = struct {
                     .generated_codec_derivation = plan.generated_codec_derivation.get() orelse
                         Common.invariant("direct structural codec plan had no checked derivation contract"),
                 }) },
-                .equality, .hash, .map, .map_effectful => .{ .structural = .{ .derivation = derivation } },
+                // A comparison or hash has a contract only where its type
+                // does not determine its components' methods (design.md
+                // "Derived Comparison Evidence").
+                .equality, .hash => .{ .structural = if (plan.generated_codec_derivation.get()) |contract| try self.checkedStructuralSpecEvidence(self.view, .{
+                    .derivation = derivation,
+                    .dispatcher_ty = plan.dispatcher_ty,
+                    .callable_ty = plan.callable_ty,
+                    .generated_codec_derivation = contract,
+                }) else .{ .derivation = derivation } },
+                .map, .map_effectful => .{ .structural = .{ .derivation = derivation } },
             },
             .direct_pending => Common.invariant("unfinalized direct call reached Monotype"),
             .checked_error, .@"unreachable" => return null,
@@ -60286,8 +60374,6 @@ const BodyContext = struct {
             shape_node,
         );
     }
-
-    const DispatchCrashReason = enum { unreachable_value, checked_error };
 
     /// The crash a dispatch that cannot run lowers to. A rejected dispatch is
     /// checked-error code; an unreachable one is an ordinary crash.
@@ -61355,7 +61441,13 @@ const BodyContext = struct {
             Common.invariant("structural equality dispatch did not lower two operands");
         }
 
-        const operand_node = switch (try self.structuralDerivationOperandFromNode(fn_nodes.args[0])) {
+        // Discriminants alone decide an equality against a tag.
+        const contracted = if (eq.discriminant == null) try self.contractedComparison(plan) else null;
+        const operand: StructuralDerivationOperand = if (contracted != null)
+            .{ .deferred = fn_nodes.args[0] }
+        else
+            try self.structuralDerivationOperandFromNode(fn_nodes.args[0]);
+        const operand_node = switch (operand) {
             .sealed => |operand_ty| {
                 if (eq.discriminant) |discriminant| {
                     if (discriminant.value_operand >= operands.len) Common.invariant("tag-discriminant equality named a missing operand");
@@ -61390,9 +61482,23 @@ const BodyContext = struct {
                     .tag = try tagName(self.nameStoreMut(), self.view, discriminant.tag),
                     .negated = eq.negated,
                 } },
+                null,
             );
         }
-        return try self.deferStructuralEqOperandsAtNode(ret_ty, operand_node, operands[0], operands[1], eq.negated);
+        return try self.deferStructuralEqOperandsAtNode(ret_ty, operand_node, operands[0], operands[1], eq.negated, contracted);
+    }
+
+    /// The evidence that selected the derived comparison or hash `plan`
+    /// dispatches to, when its type does not determine its components'
+    /// methods (design.md "Derived Comparison Evidence").
+    fn contractedComparison(self: *BodyContext, plan: static_dispatch.StaticDispatchCallPlan) Allocator.Error!?SpecStructuralEvidence {
+        const structural = switch ((try self.evidenceResolution(plan)) orelse
+            Common.invariant("structural derivation dispatch had no evidence")) {
+            .structural => |structural| structural,
+            .target => Common.invariant("structural derivation dispatch resolved to a method target"),
+        };
+        const recorded = structural.checked orelse return null;
+        return if (recorded.evidence.generated_codec_derivation == null) null else structural;
     }
 
     /// The hash counterpart of `beginStructuralEqualityAtNode`: the hashed
@@ -61422,6 +61528,7 @@ const BodyContext = struct {
 
     fn finishStructuralHashAtNode(
         self: *BodyContext,
+        plan: static_dispatch.StaticDispatchCallPlan,
         callable_node: NodeId,
         ret_ty: Type.TypeId,
         operands_span: DraftSpan(DraftExprId),
@@ -61432,7 +61539,12 @@ const BodyContext = struct {
             Common.invariant("structural hash dispatch did not lower two operands");
         }
 
-        return switch (try self.structuralDerivationOperandFromNode(fn_nodes.args[0])) {
+        const contracted = try self.contractedComparison(plan);
+        const operand: StructuralDerivationOperand = if (contracted != null)
+            .{ .deferred = fn_nodes.args[0] }
+        else
+            try self.structuralDerivationOperandFromNode(fn_nodes.args[0]);
+        return switch (operand) {
             .sealed => |value_ty| try self.lowerHashExpr(value_ty, operands[0], operands[1], ret_ty),
             .deferred => |value_node| try self.deferStructuralDerivationOperandsAtNode(
                 ret_ty,
@@ -61440,6 +61552,7 @@ const BodyContext = struct {
                 operands[0],
                 operands[1],
                 .hash,
+                contracted,
             ),
         };
     }
@@ -67388,6 +67501,7 @@ const BodyContext = struct {
                         .tag = try tagName(self.nameStoreMut(), self.view, discriminant.tag),
                         .negated = eq.negated,
                     } },
+                    null,
                 ));
             },
             .lhs => {
@@ -67407,6 +67521,7 @@ const BodyContext = struct {
                     task.lhs,
                     rhs,
                     .{ .equality = .{ .negated = eq.negated } },
+                    null,
                 ));
             },
             .hash_value => {
@@ -67425,6 +67540,7 @@ const BodyContext = struct {
                     task.lhs,
                     hasher,
                     .hash,
+                    null,
                 ));
             },
         }
@@ -67526,6 +67642,7 @@ const BodyContext = struct {
         lhs: DraftExprId,
         rhs: DraftExprId,
         negated: bool,
+        contracted: ?SpecStructuralEvidence,
     ) Allocator.Error!DraftExprId {
         return try self.deferStructuralDerivationOperandsAtNode(
             ret_ty,
@@ -67533,6 +67650,7 @@ const BodyContext = struct {
             lhs,
             rhs,
             .{ .equality = .{ .negated = negated } },
+            contracted,
         );
     }
 
@@ -67543,6 +67661,7 @@ const BodyContext = struct {
         lhs: DraftExprId,
         rhs: DraftExprId,
         mode: DraftStructuralDerivationMode,
+        contracted: ?SpecStructuralEvidence,
     ) Allocator.Error!DraftExprId {
         const expr = try self.addExprWithTypeCell(.{ .sealed = ret_ty }, .pending_deferred);
         self.draft.expr_impossibility_proofs.set(@backingInt(expr), try self.anyImpossibilityProof(&.{
@@ -67567,6 +67686,7 @@ const BodyContext = struct {
             .evidence = self.evidence,
             .current_fn_key = self.current_fn_key,
             .lexical = lexical,
+            .structural = contracted,
         });
         return expr;
     }
@@ -67635,6 +67755,7 @@ const BodyContext = struct {
         mode: DraftStructuralDerivationMode,
         root: NodeId,
         result_ty: Type.TypeId,
+        components: []const ComparedComponent,
         seen: *collections.DenseMap(NodeId, void),
         added_method_call: *bool,
     ) Allocator.Error!void {
@@ -67644,6 +67765,13 @@ const BodyContext = struct {
         while (pending.pop()) |raw_node| {
             const entry = try seen.getOrPut(raw_node);
             if (entry.found_existing) continue;
+
+            const component: ?ComparedComponent = for (components) |component| {
+                if (try self.graph.sameType(component.node, raw_node)) break component;
+            } else null;
+            if (component) |compared| {
+                if (try self.prepareComparedComponent(boundary_index, mode, raw_node, result_ty, compared, added_method_call)) continue;
+            }
 
             const children_start = pending.items.len;
             switch ((try self.graph.content(raw_node))) {
@@ -67723,6 +67851,171 @@ const BodyContext = struct {
         }
     }
 
+    /// Prepare the method the contract selected for `component` at `node`.
+    /// Returns whether that is the whole comparison of `node`: a primitive is
+    /// compared by the operation its builtin method performs.
+    fn prepareComparedComponent(
+        self: *BodyContext,
+        boundary_index: usize,
+        mode: DraftStructuralDerivationMode,
+        node: NodeId,
+        result_ty: Type.TypeId,
+        component: ComparedComponent,
+        added_method_call: *bool,
+    ) Allocator.Error!bool {
+        const target = switch (component.selected) {
+            .target => |target| target,
+            .crash => |reason| {
+                if (self.comparisonIsPlanned(boundary_index, node)) return true;
+                try self.draft.structural_eq_method_calls.append(self.allocator, .{
+                    .boundary = @intCast(boundary_index),
+                    .node = node,
+                    .planned = .{ .crash = reason },
+                });
+                return true;
+            },
+        };
+        if ((try self.graph.content(node)) == .primitive) return false;
+        if (self.comparisonIsPlanned(boundary_index, node)) return true;
+        const callable_node = try self.componentCallableNode(mode, node, result_ty);
+        try relateRequestComponent(self.graph, component.callable, callable_node);
+        const lookup: MethodLookup = .{
+            .view = target.view,
+            .target = target.target,
+            .instantiation = target.instantiation,
+            .substitution = if (target.substitution) |substitution| .{ .carried = substitution } else null,
+            .local_proc_context = target.local_proc_context,
+        };
+        const callee = try self.methodTargetCalleeAtNodeInner(
+            lookup,
+            callable_node,
+            switch (target.nested) {
+                .resolved => |resolved| .{ .materialized_contract = resolved },
+                .synthesize => .derive,
+            },
+            .independent,
+        );
+        try self.planComparisonMethod(boundary_index, node, callee, lookup);
+        added_method_call.* = true;
+        return true;
+    }
+
+    fn comparisonIsPlanned(self: *BodyContext, boundary_index: usize, node: NodeId) bool {
+        for (self.draft.structural_eq_method_calls.items) |planned| {
+            if (planned.boundary != boundary_index) continue;
+            if (self.graph.sameClass(planned.node, node)) return true;
+        }
+        return false;
+    }
+
+    fn planComparisonMethod(self: *BodyContext, boundary_index: usize, node: NodeId, callee: DraftFnSlot, lookup: MethodLookup) Allocator.Error!void {
+        try self.draft.structural_eq_method_calls.append(self.allocator, .{
+            .boundary = @intCast(boundary_index),
+            .node = node,
+            .planned = .{ .method = .{ .callee = try self.preparedCallee(callee), .lookup = lookup } },
+        });
+    }
+
+    /// The callable of a component method at the component type `node`.
+    fn componentCallableNode(self: *BodyContext, mode: DraftStructuralDerivationMode, node: NodeId, result_ty: Type.TypeId) Allocator.Error!NodeId {
+        const ret_node = try self.graph.importMono(result_ty);
+        return switch (mode) {
+            .equality => try self.graphFunctionNode(&.{ node, node }, ret_node),
+            .tag_discriminant => Common.invariant("tag-discriminant equality requested a structural method call"),
+            .hash => try self.graphFunctionNode(&.{ node, ret_node }, ret_node),
+        };
+    }
+
+    /// The components the contract of `root` selects methods for, comparing
+    /// or hashing `root_node` where the lexical context `lexical` is visible,
+    /// and those of every contract its components nest or its site forwards
+    /// to it (design.md "Derived Comparison Evidence").
+    fn comparedComponents(
+        self: *BodyContext,
+        root: SpecStructuralEvidence,
+        root_node: NodeId,
+        lexical: DraftCodecLexicalContext,
+    ) Allocator.Error![]const ComparedComponent {
+        const Contract = struct { structural: SpecStructuralEvidence, node: NodeId };
+        var components = std.ArrayList(ComparedComponent).empty;
+        defer components.deinit(self.allocator);
+        var contracts = std.ArrayList(Contract).empty;
+        defer contracts.deinit(self.allocator);
+        var nested = std.ArrayList(static_dispatch.GeneratedCodecDerivationId).empty;
+        defer nested.deinit(self.allocator);
+        try contracts.append(self.allocator, .{ .structural = root, .node = root_node });
+        // Forwarded evidence is finite, so the contracts it nests are too.
+        while (contracts.pop()) |contract| {
+            const recorded = contract.structural.checked orelse continue;
+            const root_id = recorded.evidence.generated_codec_derivation orelse continue;
+            const table = recorded.view.static_dispatch_plans;
+            const derivations = table.generated_codec_derivations.items();
+            const forwarded: ForwardedCodecVector = if (derivations[@backingInt(root_id)].forwarded) .{
+                .refs = try forwardedCodecRefs(self.allocator, self.builder.evidence_arena.allocator(), table, root_id),
+                .evidence = contract.structural.forwarded,
+            } else no_forwarded_codec_calls;
+            if (forwarded.refs.len != forwarded.evidence.len) {
+                Common.invariant("derived comparison evidence did not carry one forwarded entry per forwarded call");
+            }
+
+            var contract_ctx = try BodyContext.init(
+                self.allocator,
+                self.builder,
+                recorded.view,
+                self.owner_template,
+                self.graph,
+                self.draft,
+            );
+            defer contract_ctx.deinit();
+            contract_ctx.evidence = self.evidence;
+            contract_ctx.comparison_forwarded = &forwarded;
+            try contract_ctx.restoreCodecLexicalContext(lexical);
+            const scope = try self.graph.newLeafScope();
+            contract_ctx.instantiation.closed_types = .{ .leaves = scope };
+            try self.relateCheckedCodecContractType(&contract_ctx, derivations[@backingInt(root_id)].shape_ty, contract.node);
+
+            // The contracts its components nest are of its own module and
+            // name one scope's variables.
+            var seen = collections.DenseMap(static_dispatch.GeneratedCodecDerivationId, void).init(self.allocator);
+            defer seen.deinit();
+            nested.clearRetainingCapacity();
+            try seen.put(root_id, {});
+            try nested.append(self.allocator, root_id);
+            while (nested.pop()) |id| {
+                for (derivations[@backingInt(id)].callsSlice(table)) |call| {
+                    const selected: @FieldType(ComparedComponent, "selected") = switch (call.resolution) {
+                        .pending => Common.invariant("unlinked derived comparison call reached Monotype"),
+                        .structural => |inner| {
+                            if (!(try seen.getOrPut(inner)).found_existing) try nested.append(self.allocator, inner);
+                            continue;
+                        },
+                        .callable => |node_id| .{ .target = try contract_ctx.materializeCheckedTarget(recorded.view, node_id) },
+                        .checked_error => .{ .crash = .checked_error },
+                        .forwarded => |ref| switch (forwarded.at(ref)) {
+                            .target => |target| .{ .target = target },
+                            .structural => |structural| {
+                                try contracts.append(self.allocator, .{ .structural = structural, .node = try contract_ctx.instNode(call.dispatcher_ty) });
+                                continue;
+                            },
+                            // The site left the component to its type.
+                            .from_callable => continue,
+                            .from_scheme => Common.invariant("symbolic evidence reached a derived comparison"),
+                            .unreachable_value => .{ .crash = .unreachable_value },
+                            .checked_error => .{ .crash = .checked_error },
+                        },
+                    };
+                    try components.append(self.allocator, .{
+                        .node = try contract_ctx.instNode(call.dispatcher_ty),
+                        .callable = try contract_ctx.instNode(call.callable_ty),
+                        .selected = selected,
+                    });
+                }
+            }
+            if (@import("builtin").mode == .debug) try self.graph.debugAssertLeafScopeJoined(scope);
+        }
+        return try self.graph.arena().dupe(ComparedComponent, components.items);
+    }
+
     fn prepareStructuralEqMethodCall(
         self: *BodyContext,
         boundary_index: usize,
@@ -67732,22 +68025,10 @@ const BodyContext = struct {
         lookup: MethodLookup,
         added_method_call: *bool,
     ) Allocator.Error!void {
-        for (self.draft.structural_eq_method_calls.items) |planned| {
-            if (planned.boundary != boundary_index) continue;
-            if (self.graph.sameClass(planned.node, node)) return;
-        }
-        const ret_node = try self.graph.importMono(result_ty);
-        const callable_node = switch (mode) {
-            .equality => try self.graphFunctionNode(&.{ node, node }, ret_node),
-            .tag_discriminant => Common.invariant("tag-discriminant equality requested a structural method call"),
-            .hash => try self.graphFunctionNode(&.{ node, ret_node }, ret_node),
-        };
+        if (self.comparisonIsPlanned(boundary_index, node)) return;
+        const callable_node = try self.componentCallableNode(mode, node, result_ty);
         const callee = try self.methodTargetCalleeAtNode(lookup, callable_node, null);
-        try self.draft.structural_eq_method_calls.append(self.allocator, .{
-            .boundary = @intCast(boundary_index),
-            .node = node,
-            .callee = try self.preparedCallee(callee),
-        });
+        try self.planComparisonMethod(boundary_index, node, callee, lookup);
         added_method_call.* = true;
     }
 
@@ -68045,6 +68326,12 @@ const BodyContext = struct {
         switch (task.*) {
             .derive => |derive| {
                 const ty = derive.ty;
+                if (self.frozen_equality_method_calls) |planned_calls| {
+                    if (planned_calls.get(ty)) |planned| return derivationExpr(switch (planned) {
+                        .method => |method| try self.derivationCalleeCall(D, method.callee, method.lookup, derive.operand, ctx),
+                        .crash => |reason| try self.addExpr(.{ .ty = ctx.result_ty, .data = try self.dispatchCrashData(reason) }),
+                    }, D);
+                }
                 switch (self.typeStore().get(ty)) {
                     .list => {
                         const lookup = switch (try self.derivationMethodLookup(ty, ctx.method_name) orelse
@@ -68283,15 +68570,22 @@ const BodyContext = struct {
         operand: D.Operand,
         ctx: DerivationCtx,
     ) Allocator.Error!DraftExprId {
-        const callee = planned: {
-            if (self.frozen_equality_method_calls) |planned_calls| {
-                break :planned planned_calls.get(ty) orelse
-                    Common.invariant("frozen structural derivation emission reached an unplanned component method");
-            }
-            const arg_tys = D.methodArgTypes(ty, ctx.result_ty);
-            const callable_mono_ty = try self.methodTargetMonoTypeFromArgs(lookup, &arg_tys, ctx.result_ty);
-            break :planned try self.methodTargetCalleeWithMono(lookup, callable_mono_ty);
-        };
+        if (self.frozen_equality_method_calls != null) {
+            Common.invariant("frozen structural derivation emission reached an unplanned component method");
+        }
+        const arg_tys = D.methodArgTypes(ty, ctx.result_ty);
+        const callable_mono_ty = try self.methodTargetMonoTypeFromArgs(lookup, &arg_tys, ctx.result_ty);
+        return try self.derivationCalleeCall(D, try self.methodTargetCalleeWithMono(lookup, callable_mono_ty), lookup, operand, ctx);
+    }
+
+    fn derivationCalleeCall(
+        self: *BodyContext,
+        comptime D: type,
+        callee: DraftFnSlot,
+        lookup: MethodLookup,
+        operand: D.Operand,
+        ctx: DerivationCtx,
+    ) Allocator.Error!DraftExprId {
         const args = D.callArgs(operand);
         return try self.addExpr(.{ .ty = ctx.result_ty, .data = .{ .call_proc = .{
             .callee = try self.draftProcCalleeForSlot(callee),
