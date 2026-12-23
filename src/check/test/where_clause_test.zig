@@ -211,6 +211,72 @@ test "where clause - detached receiver cannot introduce itself" {
     );
 }
 
+test "where clause - body-local nominal naming an unbound receiver reports it" {
+    // The checker must report the unbound where receiver rather than
+    // violating an invariant while finalizing the body-local type `U`.
+    const source =
+        \\f : {} -> {} where [a.n : a]
+        \\f = |_| {
+        \\    U := a
+        \\    {}
+        \\}
+    ;
+    var test_env = try TestEnv.init("NominalNamesUnboundWhereReceiver", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeError("Unbound Where Receiver");
+    try std.testing.expectEqual(
+        .where_clause_receiver_not_introduced,
+        std.meta.activeTag(test_env.checker.problems.problems.items[0]),
+    );
+}
+
+test "where clause - body-local nominal naming a variable of a rejected method signature reports the receiver" {
+    const source =
+        \\f : {} -> {} where [x.m : y -> y]
+        \\f = |_| {
+        \\    U := y
+        \\    {}
+        \\}
+    ;
+    var test_env = try TestEnv.init("NominalNamesRejectedSignatureVar", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeError("Unbound Where Receiver");
+}
+
+test "where clause - body-local nominal of a constant naming an unbound receiver reports it" {
+    const source =
+        \\f : {} where [a.n : a]
+        \\f = {
+        \\    U := [A(a)]
+        \\    {}
+        \\}
+    ;
+    var test_env = try TestEnv.init("ConstantNominalNamesUnboundWhereReceiver", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeError("Unbound Where Receiver");
+}
+
+test "where clause - nested annotation constraining an enclosing variable keeps it the enclosing binding's" {
+    const source =
+        \\f : a -> a where [a.n : a -> a]
+        \\f = |x| {
+        \\    _g : {} -> {} where [a.n : a -> a]
+        \\    _g = |_| {
+        \\        U := a
+        \\        {}
+        \\    }
+        \\    x
+        \\}
+    ;
+    var test_env = try TestEnv.init("NestedNominalNamesEnclosingReceiver", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeError("Unbound Where Receiver");
+}
+
 test "where clause - non-function requirement is reported at its where clause" {
     // `U8.highest` is an associated value, so the call satisfies nothing a
     // method could; the requirement itself is the error.
@@ -624,6 +690,56 @@ test "where alias - constraints apply to the referencing signature" {
     var test_env = try TestEnv.init("Test", source);
     defer test_env.deinit();
     try test_env.assertLastDefType("a -> Str where [a.to_str : a -> Str]");
+}
+
+test "where alias - an unbound receiver is reported" {
+    const source =
+        \\Wrap(x) := [W(x)]
+        \\
+        \\x.Wrapped(w) : where [x.wrap : w -> x]
+        \\
+        \\f : {} -> Str where [a.Wrapped(Wrap(Str))]
+        \\f = |_| "hi"
+    ;
+    var test_env = try TestEnv.init("UnboundWhereAliasReceiver", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeProblemMsgContains(
+        "Unbound Where Receiver",
+        "The type variable `a` is not introduced by this annotation's type or a connected method constraint, so this where clause cannot add the `Wrapped` requirements to it.",
+    );
+}
+
+test "where alias - body-local nominal naming an unbound receiver reports it" {
+    const source =
+        \\Wrap(x) := [W(x)]
+        \\
+        \\x.Wrapped(w) : where [x.wrap : w -> x]
+        \\
+        \\f : {} -> {} where [a.Wrapped(Wrap(e))]
+        \\f = |_| {
+        \\    U := [A(a), B(e)]
+        \\    {}
+        \\}
+    ;
+    var test_env = try TestEnv.init("NominalNamesUnboundWhereAliasReceiver", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeError("Unbound Where Receiver");
+}
+
+test "where clause - an unbound method receiver names the method" {
+    const source =
+        \\f : {} -> {} where [a.n : a]
+        \\f = |_| {}
+    ;
+    var test_env = try TestEnv.init("UnboundWhereMethodReceiver", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeProblemMsgContains(
+        "Unbound Where Receiver",
+        "The type variable `a` is not introduced by this annotation's type or a connected method constraint, so this where clause cannot add the `n` method to it.",
+    );
 }
 
 test "where alias - naming another where alias applies both constraint sets" {
