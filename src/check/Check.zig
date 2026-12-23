@@ -24181,8 +24181,14 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: Fx, env: *Env) std.m
         try self.checkEffectfulFunctionName(def.pattern, def.expr);
     }
 
-    // Unify the ptrn and the expr
-    const ptrn_result = try self.unify(ptrn_var, expr_var, env);
+    // Relate the pattern and the body. The definition owns this relation: a
+    // rejection reports the mismatch and retires the definition below, and
+    // poisons neither side. The pattern's class is shared with every use of
+    // the binding checked so far (an in-group use joins it monomorphically),
+    // and those uses' consumers relate their own operands to it, so
+    // poisoning it would make an unrelated, already-checked expression
+    // erroneous (design.md "Every Rejection Is Explicit Recovery").
+    const ptrn_result = try self.unifyOwnedRelation(ptrn_var, expr_var, env, .none, .construction);
     if (ptrn_result.isProblem() and self.exprNodeTag(def.expr) != .malformed) {
         const diagnostic = try self.cir.addDiagnostic(.{ .erroneous_value_expr = .{
             .region = self.cir.store.getExprRegion(def.expr),
