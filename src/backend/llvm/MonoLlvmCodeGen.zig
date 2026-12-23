@@ -6561,7 +6561,7 @@ pub const MonoLlvmCodeGen = struct {
             .str_drop_suffix => try self.emitStrDropEdge(target, arg_locals, .suffix),
             .str_split_on => try self.emitStrRetBuiltin(target, LowLevelBuiltins.strOp(.str_split_on), arg_locals, null),
             .str_join_with => try self.emitStrJoinWith(target, arg_locals),
-            .str_from_parts => try self.emitStrFromParts(target, arg_locals),
+            .str_from_parts => try self.emitStrFromParts(target, arg_locals, unique_args),
             .str_repeat => try self.emitStrRepeat(target, arg_locals),
             .str_with_capacity => try self.emitStrWithCapacity(target, GuardedList.at(arg_locals, 0)),
             .str_reserve => try self.emitStrReserve(target, arg_locals, unique_args),
@@ -11778,7 +11778,7 @@ pub const MonoLlvmCodeGen = struct {
     /// `str_from_parts(parts...)`: the parts copied into a stack array (an
     /// entry-block slot of the procedure) for the builtin, which writes
     /// them once into `target`.
-    fn emitStrFromParts(self: *MonoLlvmCodeGen, target: LocalId, args: anytype) Error!void {
+    fn emitStrFromParts(self: *MonoLlvmCodeGen, target: LocalId, args: anytype, unique_args: u64) Error!void {
         const count: u32 = @intCast(args.len);
         const str_size: u32 = 3 * self.targetWordSize();
         const alignment = LlvmBuilder.Alignment.fromByteUnits(self.targetWordSize());
@@ -11795,11 +11795,13 @@ pub const MonoLlvmCodeGen = struct {
             try self.materializeLocalIfDeferred(arg);
             try self.copyBytes(try self.offsetPtr(array, @intCast(i * str_size)), self.slot(arg).ptr, str_size, alignment);
         }
-        try self.callBuiltinVoid(
-            LowLevelBuiltins.strOp(.str_from_parts),
-            &.{ try self.ptrType(), try self.ptrType(), self.ptrSizedIntType() },
-            &.{ self.slot(target).ptr, array, try self.intValue(self.ptrSizedIntType(), count) },
-        );
+        var call_args = CallArgs.init();
+        defer call_args.deinit(self.allocator);
+        try call_args.append(self.allocator, try self.ptrType(), self.slot(target).ptr);
+        try call_args.append(self.allocator, try self.ptrType(), array);
+        try call_args.append(self.allocator, self.ptrSizedIntType(), try self.intValue(self.ptrSizedIntType(), count));
+        try self.appendUpdateModeArg(&call_args, unique_args);
+        try self.callBuiltinVoid(LowLevelBuiltins.strOp(.str_from_parts), call_args.types.items, call_args.values.items);
     }
 
     fn emitStrJoinWith(self: *MonoLlvmCodeGen, target: LocalId, args: anytype) Error!void {

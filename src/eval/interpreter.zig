@@ -5520,7 +5520,7 @@ pub const Interpreter = struct {
                 const parts = try self.allocator.alloc(RocStr, args.len);
                 defer self.allocator.free(parts);
                 for (args, parts) |arg, *part| part.* = valueToRocStr(arg);
-                const result = try self.callGuarded(builtins.str.strFromParts, .{ parts, &self.roc_ops });
+                const result = try self.callGuarded(builtins.str.strFromParts, .{ parts, updateModeForArg0(ll.unique_args), &self.roc_ops });
                 break :blk self.rocStrToValue(result, ll.ret_layout);
             },
             .str_with_capacity => blk: {

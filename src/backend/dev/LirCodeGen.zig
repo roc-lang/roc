@@ -3806,6 +3806,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try builder.addLeaArg(frame_ptr, result_offset);
                     try builder.addLeaArg(frame_ptr, region);
                     try builder.addImmArg(@intCast(count));
+                    try builder.addImmArg(updateModeImmForArg0(ll.unique_args));
                     try self.callBuiltin(&builder, LowLevelBuiltins.strOp(.str_from_parts));
                     return .{ .stack_str = result_offset };
                 },

@@ -10619,8 +10619,12 @@ A literal whose type is `Str`, whether the checker proved it (a `str` checked
 expression over its segments and values) or a generalized literal
 instantiated at `Str`, never calls the assembler. Its non-empty segments and
 its values are written once by the `str_from_parts` low-level op: the builtin
-sums the lengths, allocates one small or heap string, and copies each part in,
-borrowing every part. An empty segment writes nothing, so it is not a part
+sums the lengths and copies each part into one string. It consumes the first
+part and borrows the others. When nothing else holds the first part's
+allocation, the others are appended to it, growing it by the same geometric
+step as `Str.concat`, so `$out = "${$out}, ${item}"` is linear; otherwise one
+small or heap string of exactly the total length is allocated. An empty segment
+writes nothing, so it is not a part
 (`CheckedBodyStoreView.isEmptyStrSegment`); a literal that is one part is
 that part. The op takes any number of parts and every backend marshals them
 through a stack array sized by the call.

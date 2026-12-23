@@ -12893,6 +12893,7 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
             try self.emitFpOffset(result_offset);
             try self.emitLocalGet(region_local);
             try self.emitI32Const(@intCast(count));
+            try self.emitI32Const(updateModeImmForArg(ll.unique_args, 0));
             try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.strOp(.str_from_parts)));
             try self.emitFpOffset(result_offset);
         },

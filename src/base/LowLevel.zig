@@ -51,8 +51,9 @@ pub const LowLevel = enum(u16) {
     str_split_on,
     str_join_with,
     /// An interpolated `Str` literal's parts (its non-empty segments and its
-    /// values, in order, any number of them) written once: the lengths summed,
-    /// one string allocated, each part copied in. Every part is borrowed.
+    /// values, in order, at least one) written once: the lengths summed, then
+    /// each part copied into one string. The first part is consumed, and holds
+    /// the result when its allocation is reusable; the others are borrowed.
     str_from_parts,
     str_inspect,
 
@@ -1364,7 +1365,7 @@ pub const LowLevel = enum(u16) {
         .crypto_digest_is_eq = byType(.none()).total(),
 
         .str_join_with = byType(.allocatesConsumingArgs(arg_0)),
-        .str_from_parts = byType(.allocates()).total(),
+        .str_from_parts = byType(.runtimeUniqueness(arg_0)).total(),
 
         .box_box = byLayout(.allocatesRetainingArgs(arg_0)).elements(&.{.layout}).total(),
 
@@ -1672,6 +1673,7 @@ pub const LowLevel = enum(u16) {
     pub fn resultMayHoldArgMask(self: LowLevel) u64 {
         return switch (self) {
             .str_concat,
+            .str_from_parts,
             .str_append,
             .str_trim,
             .str_trim_start,
@@ -1776,7 +1778,6 @@ pub const LowLevel = enum(u16) {
             .str_from_utf16_be_short,
             .str_from_utf32_le_short,
             .str_from_utf32_be_short,
-            .str_from_parts,
             .str_inspect,
             .u8_to_str,
             .i8_to_str,
