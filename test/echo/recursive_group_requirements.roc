@@ -177,6 +177,30 @@ load = |n, s| if n == 0 {
 
 reload = |n, s| load(n, s) + 1
 
+# A reference whose arguments are all constants still depends on the types of
+# the definition it is in, so it never runs at compile time.
+restart = |n, v| if n == 0.U8 Json.to_str({ v: v }) else {
+	again = restart_relay(0)
+	if again == "" "empty" else "${again} ${restart_relay(0)}"
+}
+
+restart_relay = |n| restart(n, 41)
+
+Restart := [Restart].{
+	go = |_restart| restart_method_relay(0)
+	encoder_for = |encoding| |_restart, state| Str.encoder_for(encoding)(restart_method_relay(0), state)
+}
+
+restart_method = |n, v| if n == 0.U8 {
+	Str.inspect(v)
+} else if n == 1 {
+	Restart.Restart.go()
+} else {
+	Json.to_str(Restart.Restart)
+}
+
+restart_method_relay = |n| restart_method(n, 41)
+
 main! = |_| {
 	echo!("${encode_both(2.U64, 1.U64, "x")}\n")
 	echo!("${encode_other(1.U64, "y", 2.U8)}\n")
@@ -225,6 +249,8 @@ main! = |_| {
 	echo!("${size(0.U64, 9.U8)}\n")
 	echo!("${inspected_relay(1.U64)}\n")
 	echo!("${inspected(0.U64, "other")}\n")
+	echo!("${restart(0, 3.U8)} ${restart(1, 3.U8)} ${restart_relay(1)}\n")
+	echo!("${restart_method(0, 3.U8)} ${restart_method(1, 3.U8)} ${restart_method(2, 3.U8)} ${restart_method_relay(1)}\n")
 	x : U64
 	x = reload(2, "{\"v\":4}")
 	echo!("${x.to_str()}\n")

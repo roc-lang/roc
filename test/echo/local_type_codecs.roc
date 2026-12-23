@@ -28,6 +28,16 @@ nested = |n, v| {
 
 relay = |n| nested(n, 41)
 
+# A method called inside and outside the function it calls back into.
+called = |n, v| {
+	Local := [L].{
+		go = |_local| called_relay(0)
+	}
+	if (n == 0) { text: Json.to_str({ v: v }), local: Local.L } else { text: Local.L.go(), local: Local.L }
+}
+
+called_relay = |n| called(n, 41).text
+
 # The record's parser waits for the type of `v`, as `beside`'s encoder does.
 parsed = |text| {
 	Local := [L].{
@@ -61,6 +71,7 @@ main! = |_| {
 	echo!("${Json.to_str(local)} ${Json.to_str([local])} ${local.show(3.U8)} ${local.show("s")}\n")
 	echo!("${beside(3.U8)} ${beside("s")}\n")
 	echo!("${nested(0, 3.U8)} ${nested(1, 3.U8)} ${nested(1, 2.U64)} ${relay(1)}\n")
+	echo!("${called(0, 3.U8).text} ${called(1, 3.U8).text} ${called(1, 3.U8).local.go()} ${called_relay(1)}\n")
 	number : Try(U8, [Bad])
 	number = parsed("{\"inner\":\"l\",\"v\":3}")
 	string : Try(Str, [Bad])
