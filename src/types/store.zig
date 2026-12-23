@@ -520,6 +520,10 @@ pub const Store = struct {
     /// class held beside its anchor. Runtime-only: frozen classes are thawed
     /// before a store is serialized or cloned.
     frozen_anchors: collections.DenseMap(Var, FrozenRecord),
+    /// The aliases `namedOwnPart` made that the unifier has not yet taken into
+    /// its fresh variables, whose regions and rank pools the checker assigns.
+    /// Runtime-only.
+    minted_alias_views: std.ArrayListUnmanaged(Var) = .empty,
     /// The members of the frozen class `detachOccurrence` is splitting.
     /// Runtime-only scratch, reused across detaches.
     detach_members_scratch: std.ArrayListUnmanaged(Var) = .empty,
@@ -1561,6 +1565,8 @@ pub const Store = struct {
         self.settled_descs = .{};
         self.function_free_descs.deinit(self.gpa);
         self.function_free_descs = .{};
+        self.minted_alias_views.deinit(self.gpa);
+        self.minted_alias_views = .empty;
         self.detach_members_scratch.deinit(self.gpa);
         self.detach_members_scratch = .empty;
         self.undo_log.deinit(self.gpa);
@@ -2567,6 +2573,13 @@ pub const Store = struct {
             .flex, .rigid, .field_presence, .err => 0,
         };
         return desc.encode(identity, self);
+    }
+
+    /// The stored row of `content`, for a merge that stores it
+    /// (`unifierUnionStoringContent`). The merge states the rank and flags.
+    pub fn rowOfContent(self: *Self, content: Content) Allocator.Error!Desc.Row {
+        self.debugAssertUnsealed();
+        return self.encodeDesc(.{ .content = content, .rank = Rank.outermost });
     }
 
     /// `desc` as a stored row, for content that is neither a nominal type nor
@@ -4043,6 +4056,18 @@ pub const Store = struct {
         return self.vars.sliceRange(alias.vars.nonempty)[1..];
     }
 
+    /// Whether `var_` is an alias whose name says all its type holds. A hidden
+    /// implicit-row parameter stands for the tags a use adds to a row the
+    /// declaration writes, so an alias of `[E1, E2]` that a use widened with
+    /// `E3`, or still can, is not the type its name says.
+    pub fn aliasNamesWholeType(self: *const Self, var_: Var) bool {
+        if (self.kindOf(var_) != .alias) return false;
+        for (self.sliceAliasHiddenArgs(self.resolveVar(var_).desc.content.alias)) |hidden| {
+            if (self.kindOf(hidden) != .empty_tag_union) return false;
+        }
+        return true;
+    }
+
     pub fn sliceAliasHiddenArgs(self: *const Self, alias: Alias) []Var {
         return self.sliceAliasAllArgs(alias)[alias.source_arg_count..];
     }
@@ -5099,10 +5124,12 @@ pub const Store = struct {
         }
         const own_parts = other_word.kind == frozen_word.kind or
             (kindIsFunction(other_word.kind) and kindIsFunction(frozen_word.kind));
+        const frozen_root = if (b_frozen) b.storage_var else a.storage_var;
+        const merged_rank = Rank.min(other_word.rank, frozen_word.rank);
         if (own_parts and (other_word.kind == .record or other_word.kind == .tag_union)) {
             return self.setDesc(family, other.desc_idx, .{
-                .content = try self.rowHoldingPartsOf(other.storage_var, merged_content.decode(self)),
-                .rank = Rank.min(other_word.rank, frozen_word.rank),
+                .content = try self.rowHoldingPartsOf(other.storage_var, frozen_root, merged_content.decode(self), merged_rank),
+                .rank = merged_rank,
                 .flags = merged,
             });
         }
@@ -5110,26 +5137,89 @@ pub const Store = struct {
             // The two agree on the function's effect, which the frozen type
             // has decided.
             const func = self.resolveVar(other.storage_var).desc.content.unwrapFunc() orelse unreachable; // `other`'s kind is a function's
-            const decided: types.Func = .{ .args = func.args, .ret = func.ret };
+            const frozen_func = self.resolveVar(frozen_root).desc.content.unwrapFunc() orelse unreachable; // `frozen_word.kind` is a function's
+            const args = try self.namedOwnParts(func.args, frozen_func.args, merged_rank);
+            const ret = try self.namedOwnPart(func.ret, frozen_func.ret, merged_rank);
+            const decided: types.Func = .{ .args = args, .ret = ret };
             return self.setDesc(family, other.desc_idx, .{
                 .content = .{
                     .structure = switch (frozen_word.kind) {
                         .fn_pure => .{ .fn_pure = decided },
                         .fn_effectful => .{ .fn_effectful = decided },
-                        .fn_unbound => .{ .fn_unbound = func },
+                        .fn_unbound => .{ .fn_unbound = .{ .args = args, .ret = ret, .effect_deps = func.effect_deps } },
                         .flex, .rigid, .field_presence, .err, .alias, .record, .tuple, .nominal_type, .empty_record, .tag_union, .empty_tag_union => unreachable, // `kindIsFunction` holds for `frozen_word.kind`
                     },
                 },
-                .rank = Rank.min(other_word.rank, frozen_word.rank),
+                .rank = merged_rank,
                 .flags = merged,
             });
         }
         const frozen_idx = if (b_frozen) b.desc_idx else a.desc_idx;
-        var row = self.descs.getRow(if (own_parts) other.desc_idx else frozen_idx);
+        var row = if (own_parts) try self.rowNamingOwnParts(other, frozen_root, merged_rank) else self.descs.getRow(frozen_idx);
         row.word.setFlags(merged);
         row.word.setUnlistedTagsTail(mergedUnlistedTagsTail(row.word.kind, a_word, b_word));
-        row.word.rank = Rank.min(other_word.rank, frozen_word.rank);
+        row.word.rank = merged_rank;
         try self.setDescRow(family, other.desc_idx, row);
+    }
+
+    /// The part a class kept apart from a frozen one holds for `own`, where
+    /// the frozen class holds `frozen_part`. The two parts are one type, so
+    /// the class names it as the frozen class does (design.md "Type Alias
+    /// Invariant"): where only `frozen_part` names an alias, the result is
+    /// that alias over `own`, which keeps the marks that hold the two apart.
+    fn namedOwnPart(self: *Self, own: Var, frozen_part: Var, rank: Rank) Allocator.Error!Var {
+        if (!self.aliasNamesWholeType(frozen_part)) return own;
+        switch (self.kindOf(own)) {
+            .alias, .flex, .rigid, .field_presence, .err => return own,
+            .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .tag_union, .empty_tag_union => {},
+        }
+        var alias = self.resolveVar(frozen_part).desc.content.alias;
+        if (self.sameClass(own, self.getAliasBackingVar(alias))) return frozen_part;
+        const vars = try self.gpa.dupe(Var, self.sliceVars(alias.vars.nonempty));
+        defer self.gpa.free(vars);
+        vars[0] = own; // the backing, which the arguments follow
+        const view_vars = try self.appendVars(vars);
+        alias.vars.nonempty = .{ .start = view_vars.start, .count = view_vars.count };
+        try self.minted_alias_views.ensureUnusedCapacity(self.gpa, 1);
+        const view = try self.register(.{ .content = .{ .alias = alias }, .rank = rank });
+        self.minted_alias_views.appendAssumeCapacity(view);
+        return view;
+    }
+
+    /// `namedOwnPart` for each position of two ranges of the same length; the
+    /// result is `own` itself when no part gains a name.
+    fn namedOwnParts(self: *Self, own: Var.SafeList.Range, frozen_parts: Var.SafeList.Range, rank: Rank) Allocator.Error!Var.SafeList.Range {
+        std.debug.assert(own.len() == frozen_parts.len());
+        for (self.sliceVars(own), self.sliceVars(frozen_parts)) |own_part, frozen_part| {
+            if (self.kindOf(own_part) != .alias and self.aliasNamesWholeType(frozen_part)) break;
+        } else return own;
+        const vars = try self.gpa.dupe(Var, self.sliceVars(own));
+        defer self.gpa.free(vars);
+        for (vars, 0..) |*part, index| part.* = try self.namedOwnPart(part.*, self.getVarAt(frozen_parts, @intCast(index)), rank);
+        return self.appendVars(vars);
+    }
+
+    /// The stored row of the unfrozen class `own`, naming its parts as the
+    /// frozen class `frozen_root` of the same kind does.
+    fn rowNamingOwnParts(self: *Self, own: StorageRoot, frozen_root: Var, rank: Rank) Allocator.Error!Desc.Row {
+        const row = self.descs.getRow(own.desc_idx);
+        var content = self.resolveVar(own.storage_var).desc.content;
+        const frozen_content = self.resolveVar(frozen_root).desc.content;
+        const parts: *Var.SafeList.Range, const frozen_parts: Var.SafeList.Range = switch (content) {
+            .structure => |*flat| switch (flat.*) {
+                .tuple => |*tuple| .{ &tuple.elems, frozen_content.structure.tuple.elems },
+                .nominal_type => |*nominal| .{ &nominal.args, frozen_content.structure.nominal_type.args },
+                .empty_record, .empty_tag_union => return row,
+                .record, .tag_union, .fn_pure, .fn_effectful, .fn_unbound => unreachable, // `unionWithFrozen` merges rows and functions itself
+            },
+            // Two uses of one alias: their backings are a part too.
+            .alias => |*alias| .{ &alias.vars.nonempty, frozen_content.alias.vars.nonempty },
+            .flex, .rigid, .field_presence, .err => return row,
+        };
+        const named = try self.namedOwnParts(parts.*, frozen_parts, rank);
+        if (named.start == parts.start) return row;
+        parts.* = named;
+        return self.rowOfContent(content);
     }
 
     /// Whether every part of the unfrozen class `root` that a merge has
@@ -5141,8 +5231,9 @@ pub const Store = struct {
     fn partsJoinedFrozen(self: *const Self, root: StorageRoot) bool {
         switch (self.resolveVar(root.storage_var).desc.content) {
             .flex, .rigid, .field_presence, .err => return true,
-            // Equal arguments make equal backings.
-            .alias => |alias| return self.allPartsJoinedFrozen(self.sliceAliasAllArgs(alias)),
+            // The backing too: a named view of a part that stayed apart
+            // (`namedOwnPart`) has a frozen alias's arguments.
+            .alias => |alias| return self.allPartsJoinedFrozen(self.sliceVars(alias.vars.nonempty)),
             .structure => |flat| switch (flat) {
                 .empty_record, .empty_tag_union => return true,
                 .tuple => |tuple| return self.allPartsJoinedFrozen(self.sliceVars(tuple.elems)),
@@ -5182,8 +5273,9 @@ pub const Store = struct {
     /// The merged row `merged` of the row `own` and a frozen row, with each
     /// field's type and each tag's payloads those `own` lists: the merged row
     /// says which field kinds and tag marks the two sides came to agree on,
-    /// and `own`'s parts keep the marks that hold the two rows apart.
-    fn rowHoldingPartsOf(self: *Self, own: Var, merged: Content) Allocator.Error!Content {
+    /// and `own`'s parts keep the marks that hold the two rows apart, named as
+    /// the frozen row `frozen` names them.
+    fn rowHoldingPartsOf(self: *Self, own: Var, frozen: Var, merged: Content, rank: Rank) Allocator.Error!Content {
         switch (merged.structure) {
             .record => |record| {
                 var fields: std.ArrayListUnmanaged(RecordField) = .empty;
@@ -5191,7 +5283,10 @@ pub const Store = struct {
                 const slice = self.getRecordFieldsSlice(record.fields);
                 try fields.ensureTotalCapacityPrecise(self.gpa, slice.len);
                 for (slice.items(.name), slice.items(.presence)) |name, presence| {
-                    const type_var = self.rowFieldVar(own, name) orelse presence.typeVar();
+                    const type_var = if (self.rowFieldVar(own, name)) |own_part|
+                        if (self.rowFieldVar(frozen, name)) |frozen_part| try self.namedOwnPart(own_part, frozen_part, rank) else own_part
+                    else
+                        presence.typeVar();
                     fields.appendAssumeCapacity(.{ .name = name, .presence = switch (presence.decode()) {
                         .required => .required(type_var),
                         .unknown => |unknown| .unknown(unknown.presence, type_var),
@@ -5205,7 +5300,11 @@ pub const Store = struct {
                 const slice = self.getTagsSlice(tag_union.tags);
                 try tags.ensureTotalCapacityPrecise(self.gpa, slice.len);
                 for (slice.items(.name), slice.items(.args), slice.items(.pattern_only)) |name, args, pattern_only| {
-                    tags.appendAssumeCapacity(.{ .name = name, .args = self.rowTagArgs(own, name) orelse args, .pattern_only = pattern_only });
+                    const held_args = if (self.rowTagArgs(own, name)) |own_args|
+                        if (self.rowTagArgs(frozen, name)) |frozen_args| try self.namedOwnParts(own_args, frozen_args, rank) else own_args
+                    else
+                        args;
+                    tags.appendAssumeCapacity(.{ .name = name, .args = held_args, .pattern_only = pattern_only });
                 }
                 return .{ .structure = .{ .tag_union = .{ .tags = try self.appendTags(tags.items), .ext = tag_union.ext } } };
             },
@@ -6863,6 +6962,30 @@ test "a class a default chose keeps that mark when it meets a frozen class" {
     try std.testing.expect(!store.resolveVar(defaulted).desc.flags.frozen);
     try std.testing.expect(!store.varDefaultDecided(class.anchor));
     try std.testing.expect(!store.varDefaultDecided(class.use));
+    try expectFrozenEmptyRecord(&store, class.use);
+}
+
+test "deferred literals keep classes of their own when they meet one frozen type" {
+    const gpa = std.testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    const unit: Content = .{ .structure = .empty_record };
+    const class = try frozenClassWithUse(&store);
+    const first = try store.freshFromContentWithRank(.{ .flex = .{ .name = null, .constraints = .empty(), .literal = .numeral } }, Rank.outermost);
+    const second = try store.freshFromContentWithRank(.{ .flex = .{ .name = null, .constraints = .empty(), .literal = .quote } }, Rank.outermost);
+    const plain = try store.freshFromContentWithRank(.{ .flex = Flex.init() }, Rank.outermost);
+    try store.union_(first, class.use, .{ .content = unit, .rank = Rank.outermost });
+    try store.union_(class.use, second, .{ .content = unit, .rank = Rank.outermost });
+    try store.union_(plain, class.use, .{ .content = unit, .rank = Rank.outermost });
+
+    for ([_]Var{ first, second }) |literal| {
+        try std.testing.expectEqual(unit, store.resolveVar(literal).desc.content);
+        try std.testing.expect(!store.resolveVar(literal).desc.flags.frozen);
+        try std.testing.expect(!store.sameClass(literal, class.anchor));
+    }
+    try std.testing.expect(!store.sameClass(first, second));
+    try std.testing.expect(store.sameClass(plain, class.anchor));
     try expectFrozenEmptyRecord(&store, class.use);
 }
 

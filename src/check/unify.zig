@@ -120,6 +120,10 @@ const RawMismatchEvidence = struct {
     /// The pair whose relation failed when the mismatch left the unifier,
     /// when that failure came from relating a pair of variables.
     leaf: ?RawTypePair = null,
+    /// The occurrences the leaf pair was related at, unresolved, which say
+    /// which position of the two types failed even where that position's
+    /// class holds unrelated uses of the same type.
+    leaf_occurrences: ?RawTypePair = null,
     /// The empty tag unions that refused the other side's tags in the leaf's
     /// relation, when that is how the leaf failed.
     refused_tag_tails: RefusedTagTails = .{},
@@ -670,7 +674,7 @@ const Unifier = struct {
     /// In the old compiler, this function was called "merge"
     fn merge(self: *Self, vars: *const ResolvedVarDescs, new_content: Content) std.mem.Allocator.Error!void {
         const content = try self.contentForMerge(vars, new_content);
-        try self.types_store.unifierUnion(vars.a.var_, vars.b.var_, .{
+        try self.unionInto(vars.a.var_, vars.b.var_, .{
             .content = content,
             .rank = Rank.min(vars.a.desc.rank, vars.b.desc.rank),
         });
@@ -715,6 +719,34 @@ const Unifier = struct {
             },
             .flex, .rigid, .alias, .field_presence, .err => return content,
         }
+    }
+
+    /// Merge two classes into the content `desc` states.
+    fn unionInto(self: *Self, a_var: Var, b_var: Var, desc: types_mod.Descriptor) std.mem.Allocator.Error!void {
+        try self.types_store.unifierUnion(a_var, b_var, desc);
+        try self.takeAliasViews();
+    }
+
+    /// Merge two classes into the content `kept`'s stores.
+    fn unionKeepingContent(self: *Self, a_var: Var, b_var: Var, kept: MergeSide, rank: Rank) std.mem.Allocator.Error!void {
+        try self.types_store.unifierUnionKeepingContent(a_var, b_var, kept, rank);
+        try self.takeAliasViews();
+    }
+
+    /// Merge two classes into `content`, a stored row.
+    fn unionStoringContent(self: *Self, a_var: Var, b_var: Var, content: types_mod.Descriptor.Row, rank: Rank) std.mem.Allocator.Error!void {
+        try self.types_store.unifierUnionStoringContent(a_var, b_var, content, rank);
+        try self.takeAliasViews();
+    }
+
+    /// Take the aliases the last merge made for a class it kept apart from a
+    /// frozen one into this unification's fresh variables, before anything
+    /// creates another: variables get their regions in creation order.
+    fn takeAliasViews(self: *Self) std.mem.Allocator.Error!void {
+        const views = &self.types_store.minted_alias_views;
+        if (views.items.len == 0) return;
+        for (views.items) |view| _ = try self.scratch.fresh_vars.append(self.scratch.gpa, view);
+        views.clearRetainingCapacity();
     }
 
     /// Create a new type variable *in this pool*
@@ -1019,10 +1051,12 @@ const Unifier = struct {
                             const leaf_was_set = self.scratch.mismatch_evidence.leaf != null;
                             if (!leaf_was_set) {
                                 self.scratch.mismatch_evidence.leaf = framePair(tag, payload);
+                                self.scratch.mismatch_evidence.leaf_occurrences = self.frameOccurrences(tag, payload);
                                 self.scratch.mismatch_evidence.refused_tag_tails = self.scratch.frame_refused_tag_tails;
                             }
                             if (try self.handleTypeMismatch() == .ignored and !leaf_was_set) {
                                 self.scratch.mismatch_evidence.leaf = null;
+                                self.scratch.mismatch_evidence.leaf_occurrences = null;
                                 self.scratch.mismatch_evidence.refused_tag_tails = .{};
                             }
                         },
@@ -1038,6 +1072,22 @@ const Unifier = struct {
         return switch (tag) {
             .root_pair, .guarded_pair, .unify_vars, .merge_stored => .{ .expected = payload.a, .actual = payload.b },
             .merge => .{ .expected = payload.vars.a.var_, .actual = payload.vars.b.var_ },
+            .mismatch_handler,
+            .guard_handler,
+            .restore_enclosing_records,
+            .same_alias_after_args,
+            .shared_fields_after_children,
+            .shared_tags_after_children,
+            => null,
+        };
+    }
+
+    /// The unresolved variables a frame relates: its own when it is what
+    /// resolves them, and otherwise the pair in flight (`enterGuardedPair`).
+    fn frameOccurrences(self: *const Self, comptime tag: WorkFrame.FrameTag, payload: WorkFrame.Payload(tag)) ?RawTypePair {
+        return switch (tag) {
+            .root_pair, .guarded_pair => .{ .expected = payload.a, .actual = payload.b },
+            .unify_vars, .merge, .merge_stored => .{ .expected = self.unresolved_a orelse return null, .actual = self.unresolved_b orelse return null },
             .mismatch_handler,
             .guard_handler,
             .restore_enclosing_records,
@@ -1064,7 +1114,7 @@ const Unifier = struct {
                 .b = self.types_store.resolvedAtRoot(payload.b, payload.b_desc),
             }),
             .merge => try self.merge(&payload.vars, payload.content),
-            .merge_stored => try self.types_store.unifierUnionStoringContent(payload.a, payload.b, payload.content, payload.rank),
+            .merge_stored => try self.unionStoringContent(payload.a, payload.b, payload.content, payload.rank),
             .same_alias_after_args => try self.processSameAliasAfterArgs(payload),
             .shared_fields_after_children => try self.processSharedFieldsAfterChildren(payload),
             .shared_tags_after_children => try self.processSharedTagsAfterChildren(payload),
@@ -1127,7 +1177,7 @@ const Unifier = struct {
             }
 
             if (self.storedContentMerge(a, b)) |kept| {
-                return self.types_store.unifierUnionKeepingContent(a.var_, b.var_, kept, Rank.min(a.word.rank, b.word.rank));
+                return self.unionKeepingContent(a.var_, b.var_, kept, Rank.min(a.word.rank, b.word.rank));
             }
 
             switch (try self.relateThroughAlias(a_var, b_var, a, b)) {
@@ -1240,7 +1290,7 @@ const Unifier = struct {
             .a = a.var_,
             .b = b.var_,
             .rank = Rank.min(a.word.rank, b.word.rank),
-            .content = store.rowAt(b.desc_idx),
+            .content = try self.mergedAliasRow(a_alias, b_alias, store.rowAt(b.desc_idx)),
         };
         if (!self.sameClasses(a_args_range, b_args_range)) {
             try self.enterGuardedPair(a_var, b_var);
@@ -1248,7 +1298,7 @@ const Unifier = struct {
             return .related;
         }
         if (store.resolveDescIdx(a_backing_var) == store.resolveDescIdx(b_backing_var)) {
-            try store.unifierUnionStoringContent(merge_after.a, merge_after.b, merge_after.content, merge_after.rank);
+            try self.unionStoringContent(merge_after.a, merge_after.b, merge_after.content, merge_after.rank);
             return .related;
         }
         try self.enterGuardedPair(a_var, b_var);
@@ -1279,7 +1329,7 @@ const Unifier = struct {
 
         const rank = Rank.min(a.word.rank, b.word.rank);
         if (self.sameClasses(a_type.args, b_type.args)) {
-            try store.unifierUnionKeepingContent(a.var_, b.var_, .b, rank);
+            try self.unionKeepingContent(a.var_, b.var_, .b, rank);
             return true;
         }
         try self.enterGuardedPair(a_var, b_var);
@@ -1287,7 +1337,7 @@ const Unifier = struct {
             .a = a.var_,
             .b = b.var_,
             .rank = rank,
-            .content = store.rowAt(b.desc_idx),
+            .content = try self.mergedNominalRow(a_type, b_type, store.rowAt(b.desc_idx)),
         });
         try self.scheduleNominalArgs(a_type, b_type, decl_idx);
         return true;
@@ -1386,6 +1436,66 @@ const Unifier = struct {
             // Two aliases relate by their identities.
             .alias => false,
         };
+    }
+
+    /// The variable a merged type holds for a part its two sides hold as
+    /// `a_part` and `b_part`, which the merge relates: `kept`'s, unless only
+    /// the other one names the whole type by an alias. The two are one type, and a merge drops
+    /// no alias name a side was written with (design.md "Type Alias
+    /// Invariant").
+    fn keptPart(self: *const Self, kept: MergeSide, a_part: Var, b_part: Var) Var {
+        const kept_part, const other_part = switch (kept) {
+            .a => .{ a_part, b_part },
+            .b => .{ b_part, a_part },
+        };
+        const store = self.types_store;
+        if (store.kindOf(kept_part) != .alias and store.aliasNamesWholeType(other_part)) return other_part;
+        return kept_part;
+    }
+
+    /// `keptPart` for each position of two ranges of the same length. The
+    /// result is `kept`'s own range when every part is kept from it.
+    fn keptParts(self: *Self, kept: MergeSide, a_parts: Var.SafeList.Range, b_parts: Var.SafeList.Range) std.mem.Allocator.Error!Var.SafeList.Range {
+        std.debug.assert(a_parts.len() == b_parts.len());
+        const store = self.types_store;
+        const kept_parts = switch (kept) {
+            .a => a_parts,
+            .b => b_parts,
+        };
+        const count = kept_parts.len();
+        var first: u32 = 0;
+        while (first < count) : (first += 1) {
+            const kept_part = store.getVarAt(kept_parts, first);
+            if (self.keptPart(kept, store.getVarAt(a_parts, first), store.getVarAt(b_parts, first)) != kept_part) break;
+        } else return kept_parts;
+
+        const mixed = &self.scratch.kept_parts;
+        mixed.clearRetainingCapacity();
+        try mixed.ensureTotalCapacity(self.scratch.gpa, count);
+        for (store.sliceVars(a_parts), store.sliceVars(b_parts)) |a_part, b_part| {
+            mixed.appendAssumeCapacity(self.keptPart(kept, a_part, b_part));
+        }
+        return store.appendVars(mixed.items);
+    }
+
+    /// The stored row two applications of one declaration merge into: `b`'s,
+    /// stored as `b_row`, over the arguments `keptParts` gives.
+    fn mergedNominalRow(self: *Self, a_type: NominalType, b_type: NominalType, b_row: types_mod.Descriptor.Row) std.mem.Allocator.Error!types_mod.Descriptor.Row {
+        const args = try self.keptParts(.b, a_type.args, b_type.args);
+        if (args.start == b_type.args.start) return b_row;
+        var merged = b_type;
+        merged.args = args;
+        return self.types_store.rowOfContent(.{ .structure = .{ .nominal_type = merged } });
+    }
+
+    /// The stored row two uses of one alias merge into: `b`'s, stored as
+    /// `b_row`, over the backing and arguments `keptParts` gives.
+    fn mergedAliasRow(self: *Self, a_alias: Alias, b_alias: Alias, b_row: types_mod.Descriptor.Row) std.mem.Allocator.Error!types_mod.Descriptor.Row {
+        const parts = try self.keptParts(.b, a_alias.vars.nonempty, b_alias.vars.nonempty);
+        if (parts.start == b_alias.vars.nonempty.start) return b_row;
+        var merged = b_alias;
+        merged.vars.nonempty = parts;
+        return self.types_store.rowOfContent(.{ .alias = merged });
     }
 
     /// Whether each variable of `a_vars` is already in the class of the
@@ -2064,8 +2174,10 @@ const Unifier = struct {
             return error.TypeMismatch;
         }
 
+        var merge_after = self.storedMerge(vars, vars.b);
+        merge_after.content = try self.mergedAliasRow(a_alias, b_alias, merge_after.content);
         try self.scheduleSameAliasArgs(
-            self.storedMerge(vars, vars.b),
+            merge_after,
             a_args_range,
             b_args_range,
             self.types_store.getAliasBackingVar(a_alias),
@@ -2181,15 +2293,13 @@ const Unifier = struct {
             .fn_pure => |a_func| {
                 switch (b_flat_type) {
                     .fn_pure => |b_func| {
-                        try self.scheduleMerge(vars.*, vars.a.desc.content);
-                        try self.unifyFunc(vars, a_func, b_func);
+                        try self.unifyFunc(vars, a_func, b_func, .a);
                     },
                     .fn_unbound => |b_func| {
                         // pure unifies with unbound -> pure, which makes every
                         // function the unbound side's effect depends on pure
                         try self.demandPureEffectDeps(b_func.effect_deps);
-                        try self.scheduleMerge(vars.*, vars.a.desc.content);
-                        try self.unifyFunc(vars, a_func, b_func);
+                        try self.unifyFunc(vars, a_func, b_func, .a);
                     },
                     .fn_effectful => {
                         // pure cannot unify with effectful
@@ -2207,13 +2317,11 @@ const Unifier = struct {
             .fn_effectful => |a_func| {
                 switch (b_flat_type) {
                     .fn_effectful => |b_func| {
-                        try self.scheduleMerge(vars.*, vars.a.desc.content);
-                        try self.unifyFunc(vars, a_func, b_func);
+                        try self.unifyFunc(vars, a_func, b_func, .a);
                     },
                     .fn_unbound => |b_func| {
                         // effectful unifies with unbound -> effectful
-                        try self.scheduleMerge(vars.*, vars.a.desc.content);
-                        try self.unifyFunc(vars, a_func, b_func);
+                        try self.unifyFunc(vars, a_func, b_func, .a);
                     },
                     .fn_pure => {
                         // effectful cannot unify with pure
@@ -2234,18 +2342,15 @@ const Unifier = struct {
                         // unbound unifies with pure -> pure, which makes every
                         // function the unbound side's effect depends on pure
                         try self.demandPureEffectDeps(a_func.effect_deps);
-                        try self.scheduleMerge(vars.*, vars.b.desc.content);
-                        try self.unifyFunc(vars, a_func, b_func);
+                        try self.unifyFunc(vars, a_func, b_func, .b);
                     },
                     .fn_effectful => |b_func| {
                         // unbound unifies with effectful -> effectful
-                        try self.scheduleMerge(vars.*, vars.b.desc.content);
-                        try self.unifyFunc(vars, a_func, b_func);
+                        try self.unifyFunc(vars, a_func, b_func, .b);
                     },
                     .fn_unbound => |b_func| {
                         // unbound unifies with unbound -> unbound
-                        try self.scheduleMerge(vars.*, vars.a.desc.content);
-                        try self.unifyFunc(vars, a_func, b_func);
+                        try self.unifyFunc(vars, a_func, b_func, .a);
                     },
                     .record,
                     .tuple,
@@ -2407,7 +2512,12 @@ const Unifier = struct {
         }
 
         // Unify element types first (recursion guard in unifyGuarded prevents infinite loops)
-        try self.scheduleStoredMerge(vars, .b);
+        var merge_after = self.storedMerge(vars, vars.b);
+        const elems = try self.keptParts(.b, a_tuple.elems, b_tuple.elems);
+        if (elems.start != b_tuple.elems.start) {
+            merge_after.content = try self.types_store.rowOfContent(.{ .structure = .{ .tuple = .{ .elems = elems } } });
+        }
+        try self.pushWorkFrame(.merge_stored, merge_after);
         var i: u32 = a_tuple.elems.len();
         while (i > 0) {
             i -= 1;
@@ -2444,7 +2554,9 @@ const Unifier = struct {
             return error.TypeMismatch;
         }
 
-        try self.scheduleStoredMerge(vars, .b);
+        var merge_after = self.storedMerge(vars, vars.b);
+        merge_after.content = try self.mergedNominalRow(a_type, b_type, merge_after.content);
+        try self.pushWorkFrame(.merge_stored, merge_after);
         try self.scheduleNominalArgs(a_type, b_type, decl_idx);
     }
 
@@ -2771,7 +2883,7 @@ const Unifier = struct {
                 }
                 switch (group orelse break) {
                     .in_both => {
-                        _ = try merged.append(self.scratch.gpa, sharedTag(shared[shared_i]));
+                        _ = try merged.append(self.scratch.gpa, try self.sharedTag(shared[shared_i]));
                         shared_i += 1;
                     },
                     .only_in_a => {
@@ -2785,7 +2897,7 @@ const Unifier = struct {
                 }
             }
         } else {
-            for (shared) |tags| _ = try merged.append(self.scratch.gpa, sharedTag(tags));
+            for (shared) |tags| _ = try merged.append(self.scratch.gpa, try self.sharedTag(tags));
         }
 
         try self.mergeRow(.tag_union, post.pair, null, null, post.ext);
@@ -2800,13 +2912,13 @@ const Unifier = struct {
     }
 
     /// The merged tag for a tag both rows hold.
-    fn sharedTag(tags: TwoTags) Tag {
+    fn sharedTag(self: *Self, tags: TwoTags) std.mem.Allocator.Error!Tag {
         // A tag both rows hold is pattern-only exactly when both rows hold it
         // only because match patterns asked for it (design.md "Pattern-Only
         // Tags").
         return .{
             .name = tags.b.name,
-            .args = tags.b.args,
+            .args = try self.keptParts(.b, tags.a.args, tags.b.args),
             .pattern_only = tags.a.pattern_only and tags.b.pattern_only,
         };
     }
@@ -2840,7 +2952,7 @@ const Unifier = struct {
         }
 
         const row_ = kind.row(try self.storedRowEntries(kind, pair, merged.items()), ext);
-        try self.types_store.unifierUnion(pair.a, pair.b, .{
+        try self.unionInto(pair.a, pair.b, .{
             .content = kind.content(try self.rowForMerge(kind, pair, row_)),
             .rank = pair.rank,
         });
@@ -3259,11 +3371,14 @@ const Unifier = struct {
     /// * that the arg arities are the same
     /// * that parallel args unify
     /// * that ret unifies
+    /// Relate two functions and merge them into `kept`'s, whose effect the
+    /// caller chose.
     fn unifyFunc(
         self: *Self,
-        _: *const ResolvedVarDescs,
+        vars: *const ResolvedVarDescs,
         a_func: Func,
         b_func: Func,
+        kept: MergeSide,
     ) Error!void {
         const trace = tracy.trace(@src());
         defer trace.end();
@@ -3272,6 +3387,18 @@ const Unifier = struct {
             return error.TypeMismatch;
         }
 
+        var content = switch (kept) {
+            .a => vars.a.desc.content,
+            .b => vars.b.desc.content,
+        };
+        switch (content.structure) {
+            .fn_pure, .fn_effectful, .fn_unbound => |*func| {
+                func.args = try self.keptParts(kept, a_func.args, b_func.args);
+                func.ret = self.keptPart(kept, a_func.ret, b_func.ret);
+            },
+            .record, .tuple, .nominal_type, .empty_record, .tag_union, .empty_tag_union => unreachable, // both sides are functions
+        }
+        try self.scheduleMerge(vars.*, content);
         try self.scheduleGuardedPair(a_func.ret, b_func.ret, .propagate);
         var i: u32 = a_func.args.len();
         while (i > 0) {
@@ -4206,7 +4333,7 @@ const Unifier = struct {
             }
         }
         const singleton = try self.freshParent(vars, kind.content(demand));
-        try store.unifierUnionKeepingContent(part.var_, singleton, .b, rank);
+        try self.unionKeepingContent(part.var_, singleton, .b, rank);
         var combined = kind.entriesOf(demand);
         var fuse_from = path.items.len;
         while (fuse_from != 0) {
@@ -4241,7 +4368,7 @@ const Unifier = struct {
             try growing.put(self.scratch.gpa, remembered.items[0], remembered);
         }
         self.member_tail = null;
-        try store.unifierUnionKeepingContent(vars.a.var_, vars.b.var_, if (demand_a) .b else .a, rank);
+        try self.unionKeepingContent(vars.a.var_, vars.b.var_, if (demand_a) .b else .a, rank);
         return true;
     }
 
@@ -4676,14 +4803,14 @@ const Unifier = struct {
                 switch (b_presence.decode()) {
                     .required => |b_var| {
                         try self.scheduleGuardedPair(a_var, b_var, mismatch_handler);
-                        return b_presence;
+                        return .required(self.keptPart(.b, a_var, b_var));
                     },
                     .unknown => |b_unknown| {
                         try self.scheduleGuardedPair(a_var, b_unknown.var_, mismatch_handler);
                         if (self.field_presence_relation == .required_access) {
                             switch (self.types_store.resolveVar(b_unknown.presence).desc.content) {
                                 .field_presence => |presence| switch (presence) {
-                                    .defaulted => return b_presence,
+                                    .defaulted => return .unknown(b_unknown.presence, self.keptPart(.b, a_var, b_unknown.var_)),
                                     .required, .optional => {},
                                 },
                                 .flex, .rigid, .alias, .structure, .err => {},
@@ -4692,7 +4819,7 @@ const Unifier = struct {
                         const a_pres_var = try self.fresh(vars, .{ .field_presence = .required });
                         try self.scheduleGuardedPair(a_pres_var, b_unknown.presence, mismatch_handler);
                         // Keep the presence variable as the merged kind source.
-                        return .unknown(b_unknown.presence, a_var);
+                        return .unknown(b_unknown.presence, self.keptPart(.a, a_var, b_unknown.var_));
                     },
                 }
             },
@@ -4703,7 +4830,7 @@ const Unifier = struct {
                         if (self.field_presence_relation == .required_access) {
                             switch (self.types_store.resolveVar(a_unknown.presence).desc.content) {
                                 .field_presence => |presence| switch (presence) {
-                                    .defaulted => return a_presence,
+                                    .defaulted => return .unknown(a_unknown.presence, self.keptPart(.a, a_unknown.var_, b_var)),
                                     .required, .optional => {},
                                 },
                                 .flex, .rigid, .alias, .structure, .err => {},
@@ -4712,12 +4839,12 @@ const Unifier = struct {
                         const b_pres_var = try self.fresh(vars, .{ .field_presence = .required });
                         try self.scheduleGuardedPair(a_unknown.presence, b_pres_var, mismatch_handler);
                         // Keep the wrapper (see the mirrored branch above).
-                        return .unknown(a_unknown.presence, b_var);
+                        return .unknown(a_unknown.presence, self.keptPart(.b, a_unknown.var_, b_var));
                     },
                     .unknown => |b_unknown| {
                         try self.scheduleGuardedPair(a_unknown.var_, b_unknown.var_, mismatch_handler);
                         try self.scheduleGuardedPair(a_unknown.presence, b_unknown.presence, mismatch_handler);
-                        return b_presence;
+                        return .unknown(b_unknown.presence, self.keptPart(.b, a_unknown.var_, b_unknown.var_));
                     },
                 }
             },
@@ -6262,6 +6389,9 @@ pub const Scratch = struct {
     /// the literal would have been deferred on. The literal can now be
     /// decided.
     determined_literals: VarSafeList,
+
+    /// The parts of one merged composite while `keptParts` gathers them.
+    kept_parts: std.ArrayList(Var) = .empty,
     constraint_list_summaries: std.AutoHashMapUnmanaged(u32, ConstraintListSummary) = .empty,
     /// How many requirements relating two requirement lists read.
     test_constraint_reads: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
@@ -6479,6 +6609,7 @@ pub const Scratch = struct {
         self.growth_path_tags.deinit(self.gpa);
         self.fresh_vars.deinit(self.gpa);
         self.determined_literals.deinit(self.gpa);
+        self.kept_parts.deinit(self.gpa);
         self.effect_dependency_seen.deinit();
         self.effect_dependencies.deinit(self.gpa);
         self.pure_demands.deinit(self.gpa);

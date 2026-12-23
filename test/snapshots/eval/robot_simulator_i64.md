@@ -227,7 +227,7 @@ NO CHANGE
 						(p-assign (ident "robot"))))
 				(fields
 					(field (name "y")
-						(e-dispatch-call (method "plus") (constraint-fn-var 565)
+						(e-dispatch-call (method "plus") (constraint-fn-var 566)
 							(receiver
 								(e-field-access
 									(receiver
@@ -252,7 +252,7 @@ NO CHANGE
 						(p-assign (ident "robot"))))
 				(fields
 					(field (name "y")
-						(e-dispatch-call (method "minus") (constraint-fn-var 568)
+						(e-dispatch-call (method "minus") (constraint-fn-var 569)
 							(receiver
 								(e-field-access
 									(receiver
@@ -277,7 +277,7 @@ NO CHANGE
 						(p-assign (ident "robot"))))
 				(fields
 					(field (name "x")
-						(e-dispatch-call (method "plus") (constraint-fn-var 565)
+						(e-dispatch-call (method "plus") (constraint-fn-var 566)
 							(receiver
 								(e-field-access
 									(receiver
@@ -302,7 +302,7 @@ NO CHANGE
 						(p-assign (ident "robot"))))
 				(fields
 					(field (name "x")
-						(e-dispatch-call (method "minus") (constraint-fn-var 568)
+						(e-dispatch-call (method "minus") (constraint-fn-var 569)
 							(receiver
 								(e-field-access
 									(receiver
@@ -350,7 +350,7 @@ NO CHANGE
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 575)
+												(e-call (constraint-fn-var 576)
 													(e-lookup-local
 														(p-assign (ident "advance_y")))
 													(e-record
@@ -393,11 +393,11 @@ NO CHANGE
 					(e-expect-err (snippet "expect advance_y({ x: 0, y: 0 }) == { x: 0, y: 1 }")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 590)
+								(e-call (constraint-fn-var 594)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 593)
+								(e-call (constraint-fn-var 597)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1")))))))))))
@@ -428,7 +428,7 @@ NO CHANGE
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 597)
+												(e-call (constraint-fn-var 601)
 													(e-lookup-local
 														(p-assign (ident "retreat_y")))
 													(e-record
@@ -471,11 +471,11 @@ NO CHANGE
 					(e-expect-err (snippet "expect retreat_y({ x: 0, y: 0 }) == { x: 0, y: -1 }")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 608)
+								(e-call (constraint-fn-var 614)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_2"))))
-								(e-call (constraint-fn-var 611)
+								(e-call (constraint-fn-var 617)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_3")))))))))))
@@ -506,7 +506,7 @@ NO CHANGE
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 615)
+												(e-call (constraint-fn-var 621)
 													(e-lookup-local
 														(p-assign (ident "advance_x")))
 													(e-record
@@ -549,11 +549,11 @@ NO CHANGE
 					(e-expect-err (snippet "expect advance_x({ x: 0, y: 0 }) == { x: 1, y: 0 }")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 626)
+								(e-call (constraint-fn-var 634)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_4"))))
-								(e-call (constraint-fn-var 629)
+								(e-call (constraint-fn-var 637)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_5")))))))))))
@@ -584,7 +584,7 @@ NO CHANGE
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 633)
+												(e-call (constraint-fn-var 641)
 													(e-lookup-local
 														(p-assign (ident "retreat_x")))
 													(e-record
@@ -627,11 +627,11 @@ NO CHANGE
 					(e-expect-err (snippet "expect retreat_x({ x: 0, y: 0 }) == { x: -1, y: 0 }")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 644)
+								(e-call (constraint-fn-var 654)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_6"))))
-								(e-call (constraint-fn-var 647)
+								(e-call (constraint-fn-var 657)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_7")))))))))))
@@ -669,13 +669,13 @@ NO CHANGE
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_1"))
-												(e-call (constraint-fn-var 657)
+												(e-call (constraint-fn-var 667)
 													(e-lookup-local
 														(p-assign (ident "advance_y")))
 													(e-block
 														(s-let
 															(p-assign (ident "#expect_value_0"))
-															(e-call (constraint-fn-var 653)
+															(e-call (constraint-fn-var 663)
 																(e-lookup-local
 																	(p-assign (ident "retreat_y")))
 																(e-record
@@ -728,15 +728,15 @@ NO CHANGE
 					(e-expect-err (snippet "expect advance_y(retreat_y({ x: 5, y: 5 })) == { x: 5, y: 5 }")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 668)
+								(e-call (constraint-fn-var 680)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_8"))))
-								(e-call (constraint-fn-var 671)
+								(e-call (constraint-fn-var 683)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_9"))))
-								(e-call (constraint-fn-var 674)
+								(e-call (constraint-fn-var 686)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_10"))))))))))))

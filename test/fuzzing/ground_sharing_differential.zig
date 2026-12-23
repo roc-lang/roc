@@ -205,10 +205,10 @@ fn compareProgram(shared: *Shared, worker: usize, program: Program) !void {
     defer types.ground_sharing.setEnabled(true);
     types.ground_sharing.setEnabled(true);
     checking = .{ .name = program.name, .sharing = true };
-    const with_sharing = try on.check(program, staged);
+    const with_sharing = try on.checkOnce(program, staged);
     types.ground_sharing.setEnabled(false);
     checking = .{ .name = program.name, .sharing = false };
-    const without_sharing = try off.check(program, staged);
+    const without_sharing = try off.checkOnce(program, staged);
     checking = null;
 
     var differences: std.Io.Writer.Allocating = .init(arena);
@@ -280,7 +280,7 @@ const Run = struct {
         if (self.module_env) |module_env| module_env.deinit();
     }
 
-    fn check(self: *Run, program: Program, staged: ?Staged) !Outcome {
+    fn checkOnce(self: *Run, program: Program, staged: ?Staged) !Outcome {
         return switch (program.work) {
             .module => |module| self.checkModule(program.name, module.mode, module.source, module.dir),
             .files, .generated, .path => self.checkProgram(staged.?),
@@ -443,7 +443,22 @@ fn compareModules(shared: *Shared, out: *std.Io.Writer, on: CheckedModule, off: 
         const tag = on_nodes.fieldItem(.tag, node);
         const other_tag = off_nodes.fieldItem(.tag, node);
         const node_var = ModuleEnv.varFrom(node);
-        if (tag == other_tag and try comparison.sameType(node_var, node_var)) continue;
+        var on_var = node_var;
+        var off_var = node_var;
+        if (tag == other_tag and try comparison.sameType(node_var, node_var)) {
+            on_var = callableOf(on.env, node, tag) orelse {
+                if (callableOf(off.env, node, tag) == null) continue;
+                differing += 1;
+                try out.print("{s}: {s} (node {d}) states a requirement only with sharing off\n", .{ on.name, @tagName(tag), raw });
+                continue;
+            };
+            off_var = callableOf(off.env, node, tag) orelse {
+                differing += 1;
+                try out.print("{s}: {s} (node {d}) states a requirement only with sharing on\n", .{ on.name, @tagName(tag), raw });
+                continue;
+            };
+            if (try comparison.sameType(on_var, off_var)) continue;
+        }
         differing += 1;
         if (differing > max_printed_types) continue;
         try out.print("{s}: {s} (node {d}) at bytes {d}-{d}\n", .{
@@ -454,10 +469,31 @@ fn compareModules(shared: *Shared, out: *std.Io.Writer, on: CheckedModule, off: 
             on.env.store.getNodeRegion(node).end.offset,
         });
         if (tag != other_tag) try out.print("  node with sharing off: {s}\n", .{@tagName(other_tag)});
-        try writeType(out, "on ", on.env, node_var);
-        try writeType(out, "off", off.env, node_var);
+        try writeType(out, "on ", on.env, on_var);
+        try writeType(out, "off", off.env, off_var);
+        if (tag == other_tag) if (comparison.difference) |difference| {
+            try out.writeAll("  which differ in:\n");
+            try writeType(out, "on ", on.env, difference.left);
+            try writeType(out, "off", off.env, difference.right);
+        };
     }
     if (differing > max_printed_types) try out.print("{s}: {d} types differ\n", .{ on.name, differing });
+}
+
+/// The callable of the requirement `node` states, for a node that is a method
+/// call or an operator.
+fn callableOf(env: *const ModuleEnv, node: can.CIR.Node.Idx, tag: can.CIR.Node.Tag) ?types.Var {
+    switch (tag) {
+        .expr_dispatch_call, .expr_interpolation, .expr_structural_eq, .expr_structural_hash, .expr_method_eq, .expr_type_dispatch_call => {},
+        else => return null,
+    }
+    switch (env.store.getExpr(@fromBackingInt(@intCast(@backingInt(node))))) {
+        inline else => |payload| {
+            const Payload = @TypeOf(payload);
+            if (@typeInfo(Payload) != .@"struct" or !@hasField(Payload, "constraint_fn_var")) return null;
+            return payload.constraint_fn_var;
+        },
+    }
 }
 
 fn writeType(out: *std.Io.Writer, setting: []const u8, env: *ModuleEnv, var_: types.Var) !void {
@@ -512,8 +548,10 @@ fn appendSnapshot(arena: Allocator, programs: *std.ArrayList(Program), path: []c
     const kind = std.meta.stringToEnum(Kind, kind_text) orelse return fail("{s} has an unknown type: {s}", .{ path, kind_text });
 
     if (kind == .docs or kind == .dev_object) {
-        const start = std.mem.find(u8, text, "# SOURCE\n") orelse return;
-        const files = try multiFileSource(arena, text[start..]);
+        const header = "# SOURCE\n";
+        const start = std.mem.find(u8, text, header) orelse return;
+        const files = try multiFileSource(arena, text[start + header.len ..]);
+        if (files.len == 0) return fail("{s} has no source files", .{path});
         var root: usize = 0;
         for (files, 0..) |file, index| if (std.mem.eql(u8, file.name, "app.roc")) {
             root = index;
@@ -541,21 +579,26 @@ fn appendSnapshot(arena: Allocator, programs: *std.ArrayList(Program), path: []c
     });
 }
 
-/// The files of a multi-file snapshot: a `## name` heading and a code block
-/// each.
+/// The files of a multi-file snapshot, whose source section `text` starts
+/// with: a `## name` heading and a code block each.
 fn multiFileSource(arena: Allocator, text: []const u8) ![]const SourceFile {
-    const next_section = std.mem.findPos(u8, text, 1, "\n# ") orelse text.len;
     var files: std.ArrayList(SourceFile) = .empty;
-    var parts = std.mem.splitSequence(u8, text[0..next_section], "\n## ");
-    _ = parts.next();
-    while (parts.next()) |part| {
-        const name_end = std.mem.findScalar(u8, part, '\n') orelse continue;
+    var rest = text;
+    while (true) {
+        rest = std.mem.trimStart(u8, rest, "\r\n");
+        const heading = "## ";
+        const block = "~~~roc\n";
+        const block_end = "\n~~~";
+        if (!std.mem.startsWith(u8, rest, heading)) return files.items;
+        const name_end = std.mem.findScalar(u8, rest, '\n') orelse return files.items;
+        const start = (std.mem.findPos(u8, rest, name_end, block) orelse return files.items) + block.len;
+        const end = std.mem.findPos(u8, rest, start, block_end) orelse return files.items;
         try files.append(arena, .{
-            .name = std.mem.trim(u8, part[0..name_end], " \r"),
-            .source = section(part, "~~~roc\n") orelse continue,
+            .name = std.mem.trim(u8, rest[heading.len..name_end], " \r"),
+            .source = rest[start .. end + 1],
         });
+        rest = rest[end + block_end.len ..];
     }
-    return files.items;
 }
 
 /// A REPL session as one module: its definitions, and a definition of its own

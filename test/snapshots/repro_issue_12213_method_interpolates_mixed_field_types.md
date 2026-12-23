@@ -16,48 +16,56 @@ main! = |_args| {
 }
 ~~~
 # EXPECTED
-TYPE MISMATCH - repro_issue_12213_method_interpolates_mixed_field_types.md:2:22:2:65
+TYPE MISMATCH - repro_issue_12213_method_interpolates_mixed_field_types.md:7:8:7:11
 # PROBLEMS
 ~~~clojure
 (reports
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
-		(region (start 2 22) (end 2 65))
+		(region (start 7 8) (end 7 11))
 		(headline
-			(reflow "The values interpolated into this string must all have the same type."))
+			(reflow "The")
+			(reflow " ")
+			(annotated code "describe")
+			(reflow " ")
+			(reflow "method on")
+			(reflow " ")
+			(annotated code "Person")
+			(reflow " ")
+			(reflow "has an incompatible type."))
 		(document
-			(source-region (file "repro_issue_12213_method_interpolates_mixed_field_types.md") (start 2 22) (end 2 65) (annotation error) (line-text "\tdescribe = |person| \"${person.name} is ${person.age} years old\""))
+			(source-region (file "repro_issue_12213_method_interpolates_mixed_field_types.md") (start 7 8) (end 7 11) (annotation error) (line-text "\techo!(ada.describe())"))
 			(line-break)
-			(reflow "But this use gives them different types:")
-			(line-break)
-			(source-region (file "repro_issue_12213_method_interpolates_mixed_field_types.md") (start 7 8) (end 7 22) (annotation error) (line-text "\techo!(ada.describe())"))
-			(line-break)
-			(line-break)
-			(reflow "One of them has the type:")
+			(reflow "The method")
+			(reflow " ")
+			(annotated code "describe")
+			(reflow " ")
+			(reflow "has the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
-			(text "U64")
+			(text "{ age: U64, name: U64 } -> a")
+			(line-break)
+			(indent 1)
+			(text "  where [")
+			(line-break)
+			(indent 1)
+			(text "    a.from_interpolation : List(Str) -> Try(Iter(U64) -> a, [InvalidInterpolation(Str)]),")
+			(line-break)
+			(indent 1)
+			(text "  ]")
 			(annotation-end)
 			(line-break)
 			(line-break)
-			(reflow "But another has the type:")
+			(reflow "But I need it to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
-			(text "Str")
-			(annotation-end)
-			(line-break)
-			(line-break)
-			(annotated emphasis "Hint:")
-			(reflow " ")
-			(reflow "Convert the values to one type before interpolating them, for example with")
-			(reflow " ")
-			(annotated code ".to_str()")
-			(reflow "."))))
+			(text "Person -> _ret")
+			(annotation-end))))
 ~~~
 # TOKENS
 ~~~zig

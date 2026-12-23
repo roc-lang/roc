@@ -9450,13 +9450,13 @@ fn noteInterpolationTie(self: *Self, problem_idx: problem.Problem.Idx) std.mem.A
 
 /// The instantiated interpolation whose shared item type made this mismatch:
 /// the failed pair is the item type itself of a copy with two or more values,
-/// so the use gave those values different types. The occurrence decides, since
-/// an unrelated part of the use's type can have the item type's class. A
-/// mismatch found while relating one value to its item type is the value's own
+/// so the use gave those values different types. The occurrence that failed
+/// decides, since an unrelated part of the use's type can have the item type's
+/// class. A mismatch found while relating one value to its item type is the value's own
 /// report.
 fn interpolationTieFor(self: *Self, mismatch: problem.TypeMismatch) ?InstantiatedInterpolationOwner {
     if (mismatch.context == .interpolation_part) return null;
-    const leaf = mismatch.leaf orelse return null;
+    const failed = self.unify_scratch.mismatch_evidence.leaf_occurrences orelse return null;
 
     if (self.instantiated_interpolation_owners.items.len == 0) return null;
     var index = self.instantiated_interpolation_owners.items.len;
@@ -9465,7 +9465,7 @@ fn interpolationTieFor(self: *Self, mismatch: problem.TypeMismatch) ?Instantiate
         const entry = self.instantiated_interpolation_owners.items[index];
         if (entry.interpolation.interpolated_parts.len() < 2) continue;
         const item_var = entry.interpolation.item_var;
-        if (!types_mod.sameOccurrence(item_var, leaf.expected_var) and !types_mod.sameOccurrence(item_var, leaf.actual_var)) continue;
+        if (!types_mod.sameOccurrence(item_var, failed.expected) and !types_mod.sameOccurrence(item_var, failed.actual)) continue;
         if (!self.currentRelationRelatesUse(entry.use_expr)) continue;
         return entry;
     }
@@ -11758,7 +11758,7 @@ fn rejectPolymorphicRecursion(self: *Self) std.mem.Allocator.Error!void {
                     .from = from,
                     .to = to,
                     .record = record_index,
-                    .grows = node_variables.items[from] != given_root,
+                    .grows = !self.types.classHasRoot(node_variables.items[from], given_root),
                 });
             }
         }
@@ -14929,6 +14929,14 @@ fn freshFromContentAtRank(
     try self.setVarRegion(var_, new_region);
     try env.var_pool.addVarToRank(var_, rank);
     return var_;
+}
+
+/// Create another occurrence of the type `var_` is an occurrence of. A write
+/// aimed at it, such as mismatch poisoning, changes it alone.
+fn freshOccurrence(self: *Self, var_: Var, new_region: Region) Allocator.Error!Var {
+    const occurrence = try self.types.freshRedirect(var_);
+    try self.setVarRegion(occurrence, new_region);
+    return occurrence;
 }
 
 /// Create a bool var
@@ -20150,7 +20158,7 @@ fn callableRelatesTypeVariables(
     const receiver_root = self.types.resolveVar(receiver).var_;
     var iter = callable_vars.constKeyIterator();
     while (iter.next()) |var_| {
-        if (var_ != receiver_root and vars.contains(var_)) return true;
+        if (!self.types.variableHasRoot(var_, receiver_root) and vars.contains(var_)) return true;
     }
     return false;
 }
@@ -49595,7 +49603,7 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
                 // signature.
                 if (self.types.resolveVar(fp_var.*).desc.content != .flex) continue;
                 try self.recordDefaultDecidedVar(fp_var.*, .reached);
-                if (fp_var.* == root) continue;
+                if (self.types.variableHasRoot(fp_var.*, root)) continue;
                 if (!self.literal_defaulting_seen_roots.contains(fp_var.*)) continue;
                 try self.literal_defaulting_reaches.put(self.gpa, .{ .from = root, .to = fp_var.* }, {});
             }
@@ -61117,8 +61125,14 @@ fn relateInterpolationPartsToItem(
 
     var did_err = false;
     for (0..interpolated_parts.len()) |part_i| {
+        // Every part of an imported copy reports at the one use, so only the
+        // first rejected part reports.
+        if (did_err and metadata.regions == .imported) break;
         const part = self.types.getInterpolationPartAt(interpolated_parts, @intCast(part_i));
-        const result = try self.unifyInContext(item_var, part.var_, env, .{
+        // The item type can be the method's own annotation, which a rejected
+        // part must leave as it is, so each part relates to an occurrence.
+        const part_item_var = try self.freshOccurrence(item_var, self.getRegionAt(item_var));
+        const result = try self.unifyInContext(part_item_var, part.var_, env, .{
             .interpolation_part = self.interpolationPartReportRegion(constraint, part, failure_expr),
         });
         did_err = did_err or result.isProblem() or self.types.resolveVar(part.var_).desc.content == .err;
@@ -68548,7 +68562,7 @@ fn derivedCodecDeclGrowsItsFormals(self: *Self, decl_idx: types_mod.NominalDecl.
 fn derivedCodecArgGrowsAFormal(self: *Self, arg: Var, formals: []const Var) Allocator.Error!bool {
     const arg_root = self.types.resolveVar(arg).var_;
     for (formals) |formal| {
-        if (formal == arg_root) return false;
+        if (self.types.classHasRoot(formal, arg_root)) return false;
     }
 
     var pending = std.ArrayList(Var).empty;
@@ -68561,7 +68575,7 @@ fn derivedCodecArgGrowsAFormal(self: *Self, arg: Var, formals: []const Var) Allo
         const root = self.types.resolveVar(candidate).var_;
         if ((try seen.getOrPut(root)).found_existing) continue;
         for (formals) |formal| {
-            if (formal == root) return true;
+            if (self.types.classHasRoot(formal, root)) return true;
         }
         try self.pushDerivedCodecComponents(&pending, root);
     }
@@ -71147,10 +71161,26 @@ fn constraintErrorAlreadyReported(
     env: *Env,
     explicit_error_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!bool {
-    if (!self.types.varStaticDispatchRejected(constraint.fn_var)) return false;
+    if (!self.types.varStaticDispatchRejected(constraint.fn_var)) {
+        if (!self.literalTypeComesFromReportedExpr(dispatcher_var, constraint)) return false;
+        try self.markStaticDispatchRejected(constraint);
+    }
 
     try self.poisonConstraintFailure(dispatcher_var, constraint, env, explicit_error_expr);
     return true;
+}
+
+/// Whether `constraint` converts a literal to the type of an expression that
+/// was already reported: in `g(5)`, a use of `g` its definition rejects gives
+/// `5` a type the program never meant it to have, so the literal is no mistake
+/// of its own.
+fn literalTypeComesFromReportedExpr(self: *Self, dispatcher_var: Var, constraint: StaticDispatchConstraint) bool {
+    if (constraint.origin.literalKind() == null) return false;
+    // A reported expression's node may already have been replaced, so the map
+    // of reported expressions says what the variable belongs to.
+    const determining_expr: CIR.Expr.Idx = @fromBackingInt(@intCast(@backingInt(dispatcher_var)));
+    if (constraintIntroExpr(constraint)) |literal_expr| if (literal_expr == determining_expr) return false;
+    return self.erroneous_value_exprs.contains(determining_expr);
 }
 
 /// The source region of a failed obligation's owning expression, where the

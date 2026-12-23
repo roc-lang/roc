@@ -89,7 +89,7 @@ NO CHANGE
 						(p-assign (ident "robot"))))
 				(fields
 					(field (name "y")
-						(e-dispatch-call (method "plus") (constraint-fn-var 287)
+						(e-dispatch-call (method "plus") (constraint-fn-var 288)
 							(receiver
 								(e-field-access
 									(receiver
@@ -137,7 +137,7 @@ NO CHANGE
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 292)
+												(e-call (constraint-fn-var 293)
 													(e-lookup-local
 														(p-assign (ident "advance")))
 													(e-record
@@ -180,11 +180,11 @@ NO CHANGE
 					(e-expect-err (snippet "expect advance({ x: 7, y: 3 }) == { x: 7, y: 4 }")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 307)
+								(e-call (constraint-fn-var 311)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 310)
+								(e-call (constraint-fn-var 314)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))

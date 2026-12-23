@@ -33,6 +33,8 @@ right_variables: std.AutoHashMapUnmanaged(Var, Var) = .empty,
 /// What was added to the maps above, in order, so that a rejected candidate
 /// can be taken back out of them.
 trail: std.ArrayList(union(enum) { related: Pair, variables: Pair }) = .empty,
+/// The innermost pair the last comparison that found a difference stopped at.
+difference: ?Pair = null,
 
 pub fn init(gpa: Allocator, left: *const ModuleEnv, right: *const ModuleEnv) Self {
     return .{ .gpa = gpa, .scratch = .init(gpa), .left = left, .right = right };
@@ -60,6 +62,7 @@ fn undoTo(self: *Self, mark: usize) void {
 /// trace, so the next comparison is unaffected.
 pub fn sameType(self: *Self, left: Var, right: Var) Allocator.Error!bool {
     const mark = self.trail.items.len;
+    self.difference = null;
     if (try self.same(left, right)) return true;
     self.undoTo(mark);
     return false;
@@ -73,7 +76,13 @@ fn sameModule(self: *const Self, left: base.ModuleIdentity.Idx, right: base.Modu
     return std.mem.eql(u8, self.left.moduleIdentityHash(left), self.right.moduleIdentityHash(right));
 }
 
-fn same(self: *Self, left_var: Var, right_var: Var) Allocator.Error!bool {
+fn same(self: *Self, left: Var, right: Var) Allocator.Error!bool {
+    if (try self.sameStructure(left, right)) return true;
+    if (self.difference == null) self.difference = .{ .left = left, .right = right };
+    return false;
+}
+
+fn sameStructure(self: *Self, left_var: Var, right_var: Var) Allocator.Error!bool {
     const left = self.left.types.resolveVar(left_var);
     const right = self.right.types.resolveVar(right_var);
     const pair: Pair = .{ .left = left.var_, .right = right.var_ };

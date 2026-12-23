@@ -3846,6 +3846,178 @@ test "each unrelated use of one type reports its own missing method" {
     });
 }
 
+test "a literal given its type by a rejected use is not reported as well" {
+    const source =
+        \\Test := [].{
+        \\    discard : {} -> {}
+        \\    discard = |_| {
+        \\        g = |a| a + 0
+        \\        g(5)
+        \\        {}
+        \\    }
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertTypeErrorTitles(&.{ "Type Mismatch", "Missing Method" });
+}
+
+test "unrelated literals of one type are each judged by their own value" {
+    const source =
+        \\Test := [].{
+        \\    pairs : {} -> ((U8, U8), (U8, U8))
+        \\    pairs = |_| {
+        \\        x = 300
+        \\        y = 400
+        \\        z = 5
+        \\        ((x, x), (y, z))
+        \\    }
+        \\
+        \\    compare : U8, U8 -> Bool
+        \\    compare = |n, m| n == 500 and m == 5 and n < 999 and m > 7
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertTypeErrorsContain(&.{ "x = 300", "y = 400", "n == 500", "n < 999" });
+}
+
+test "a type error in a function's result is reported at the value, not at another binding of its type" {
+    const source =
+        \\Test := [].{
+        \\    early : U64 -> U64
+        \\    early = |n| {
+        \\        if n == 1 {
+        \\            return "no"
+        \\        }
+        \\        other = n
+        \\        other
+        \\    }
+        \\
+        \\    choose : Bool, U64 -> Str
+        \\    choose = |b, n| {
+        \\        m = n
+        \\        if b { m } else { n }
+        \\    }
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertTypeErrorsContain(&.{ "return \"no\"", "if b { m } else { n }", "if b { m } else { n }" });
+}
+
+test "interpolated values of one type conflict only where the string's own values do" {
+    const source =
+        \\Test := [].{
+        \\    count_first : U64, Str -> Str
+        \\    count_first = |count, name| "${count} ${name} ${count}"
+        \\
+        \\    names : Str, Str -> Str
+        \\    names = |a, b| "${a} ${b}"
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertTypeErrorsContain(&.{ "U64", "U64" });
+}
+
+test "a mismatch in another argument is not blamed on the interpolated values that share its type" {
+    const source =
+        \\Test := [].{
+        \\    label = |a, b, n| {
+        \\        _ = n + 1.U64
+        \\        "${a} ${b}"
+        \\    }
+        \\
+        \\    use : Str -> Str
+        \\    use = |s| label(s, s, s)
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertTypeErrorsContain(&.{"label(s, s, s)"});
+    try std.testing.expect(test_env.checker.problems.problems.items[0].type_mismatch.interpolation_tie == null);
+}
+
+test "each wrongly typed interpolated value is reported, and the conversion keeps its annotated type" {
+    const source =
+        \\Html := [Text(Str)].{
+        \\    from_interpolation : List(Str) -> Try((Iter(Html) -> Html), [InvalidInterpolation(Str)])
+        \\    from_interpolation = |_segments| Ok(|_items| Html.Text(""))
+        \\
+        \\    first : Html, Str -> Html
+        \\    first = |title, label| "${label}: ${title}"
+        \\
+        \\    second : Html, Str -> Html
+        \\    second = |title, label| "${title}, ${label}"
+        \\
+        \\    third : U64, Str -> Html
+        \\    third = |count, label| "${count}; ${label}"
+        \\}
+    ;
+    var test_env = try TestEnv.init("Html", source);
+    defer test_env.deinit();
+    try test_env.assertTypeErrorsContain(&.{ "${label}: ${title}", "${title}, ${label}", "${count}; ${label}", "${count}; ${label}" });
+}
+
+test "using an annotated value keeps the alias names inside its type" {
+    const source =
+        \\Test := [].{
+        \\    Pos : { x : I64, y : I64 }
+        \\
+        \\    by_tuple : (Pos, I64) -> Str
+        \\    by_tuple = |r| {
+        \\        _ = match r { ({ x, y }, n) => x + y + n }
+        \\        r
+        \\    }
+        \\
+        \\    by_list : List(Pos) -> Str
+        \\    by_list = |r| {
+        \\        _ = match r {
+        \\            [{ x, y }, ..] => x + y
+        \\            _ => 0
+        \\        }
+        \\        r
+        \\    }
+        \\
+        \\    by_field : { p : Pos, n : I64 } -> Str
+        \\    by_field = |r| {
+        \\        _ = match r { { p: { x, y }, n } => x + y + n }
+        \\        r
+        \\    }
+        \\
+        \\    by_tag : [Ok(I64), At(Pos)] -> Str
+        \\    by_tag = |r| {
+        \\        _ = match r {
+        \\            Ok(n) => n
+        \\            At({ x, y }) => x + y
+        \\        }
+        \\        r
+        \\    }
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertTypeErrorsContain(&.{ "(Test.Pos, I64)", "List(Test.Pos)", "p: Test.Pos", "At(Test.Pos)" });
+}
+
+test "equal types in separate classes compare structurally with an explicit is_eq" {
+    const source =
+        \\Test := [].{
+        \\    Rec : { a : U64, b : Str }
+        \\
+        \\    make : U64 -> Rec
+        \\    make = |n| { a: n, b: "z" }
+        \\
+        \\    compare : Rec, Rec -> List(Bool)
+        \\    compare = |p, q| [p.is_eq(q), p.is_eq({ a: 1, b: "z" }), p.is_eq(make(1)), { a: 1, b: "z" }.is_eq(p)]
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+}
+
 test "issue 10763 - a stored call result is monomorphic" {
     // `mk` is rank-1 polymorphic: each call may choose a fresh `val`, but the
     // closure returned by one particular call is not itself polymorphic.
