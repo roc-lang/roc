@@ -20577,7 +20577,9 @@ fn localizationAllocatedBytesForTest(worker_count: usize) (Common.LowerError || 
     pass.symbols.next = next_symbol;
 
     const bytes_before = counting.allocated_bytes;
-    var usage = try pass.localizeSingleUseTailRecursiveWorkers(original_fn_count);
+    var program_usage = try ProgramProcedureUsage.collect(pass.allocator, pass.program);
+    defer program_usage.deinit();
+    var usage = try pass.localizeSingleUseTailRecursiveWorkers(original_fn_count, &program_usage);
     defer usage.deinit();
     const bytes = counting.allocated_bytes - bytes_before;
 
