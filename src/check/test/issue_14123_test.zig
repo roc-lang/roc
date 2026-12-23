@@ -240,19 +240,19 @@ test "issue 14123: use needs a tag the enclosing definition's pattern leaves out
     try test_env.assertOneTypeProblemMsgContains("Type Mismatch", "But you are trying to use it as:");
 }
 
-// `first` decides what `r` is, so `is_ok` is `Try`'s method, not one looked up
+// `get` decides what `r` is, so `is_ok` is `Try`'s method, not one looked up
 // on the plain tag union the branches name.
 test "issue 14123: method called on a matched result of a top-level string's method" {
     var test_env = try TestEnv.init("Test",
         \\str = "12"
         \\
-        \\f = |_| {
-        \\    r = str.to_utf8().first()
-        \\    n = match r { Ok(x) => x, Err(ListWasEmpty) => 0 }
+        \\f = |i| {
+        \\    r = str.to_utf8().get(i)
+        \\    n = match r { Ok(x) => x, Err(OutOfBounds) => 0 }
         \\    if r.is_ok() n else 1
         \\}
         \\
-        \\result = f({})
+        \\result = f(0)
     );
     defer test_env.deinit();
     try test_env.assertDefType("result", "U8");

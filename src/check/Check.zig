@@ -26038,10 +26038,12 @@ fn finishRecursiveGroupBoundary(self: *Self, defs: []const CIR.Def.Idx, member_r
         const expr_var = ModuleEnv.varFrom(member_def.expr);
         try self.deduplicateGeneralizedDispatchRequirements(expr_var, ModuleEnv.varFrom(member_def.pattern), env);
         try self.publishBindingScheme(expr_var);
-        try self.bindBindingSchemeVar(expr_var, ModuleEnv.varFrom(member_def.pattern));
-        try self.bindBindingSchemeVar(expr_var, ModuleEnv.varFrom(member_def_idx));
+        // Capturing or sharing the group's requirements creates the scheme of
+        // a member that had none, so its aliases are bound here as well.
+        try self.bindTypeSchemeVar(expr_var, ModuleEnv.varFrom(member_def.pattern));
+        try self.bindTypeSchemeVar(expr_var, ModuleEnv.varFrom(member_def_idx));
         if (self.predeclaredSchemeVar(member_def_idx)) |predeclared_scheme_var| {
-            try self.bindBindingSchemeVar(expr_var, predeclared_scheme_var);
+            try self.bindTypeSchemeVar(expr_var, predeclared_scheme_var);
         }
     }
     try self.retireNonGeneralizedTypeSchemes(member_roots);
@@ -42348,7 +42350,8 @@ fn closeRowCopies(self: *Self, copies: *const SchemeUseCopies, rows: *std.ArrayL
 
 /// Close a use's copy of the closed row `source` as `source` is closed.
 /// Returns false when the use gave its copy a tag `source` lacks, which is a
-/// type mismatch of that use: its copy is then erroneous.
+/// type mismatch of that use: its copy is then erroneous. A row the copy was
+/// related to shares its tail but not the copied variable, so both are.
 fn closeRowCopy(self: *Self, source: Var, copy: SchemeUseCopies.Copy, env: *Env) Allocator.Error!bool {
     const copy_tail = self.types.resolveVar(self.tagRowTail(copy.var_));
     switch (copy_tail.desc.content) {
@@ -42374,6 +42377,7 @@ fn closeRowCopy(self: *Self, source: Var, copy: SchemeUseCopies.Copy, env: *Env)
     self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.actual_region = self.getRegionAt(use_var);
     if (record.node_idx != 0) try self.markErroneousValueExpr(@fromBackingInt(record.node_idx));
     try self.markErroneous(copy.var_);
+    if (self.types.resolveVar(copy_tail.var_).var_ != self.types.resolveVar(copy.var_).var_) try self.markErroneous(copy_tail.var_);
     return false;
 }
 
