@@ -75,7 +75,7 @@ pub const Recipe = union(enum) {
     /// The descriptor of an erased call's packed argument record: `leading`
     /// pointer-sized words, then values of the types whose descriptors
     /// `elems` are, in declared order. Capture-record purpose is explicit:
-    /// only those descriptors carry producer metadata in function-storing CTFE.
+    /// only those descriptors get a capture record (`StaticDescs.captured_records`).
     args_desc: struct { leading: u32, elems: []const Operand, capture_record: bool = false },
     /// An immortal erased callable of worker `entry` capturing `captures`.
     callable: struct { entry: WorkerId, captures: []const Operand },
