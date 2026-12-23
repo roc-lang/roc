@@ -8,14 +8,14 @@ const base = @import("base");
 const harness = @import("lower_to_lir_harness.zig");
 
 const record_source =
-    \\handlers = { on_click: send, on_key: sned }
+    \\handlers = { on_click: send, on_key: nope }
     \\send = |x| x.dispatch()
     \\
     \\main! = |_args| Ok({})
 ;
 
 const tuple_source =
-    \\handlers = (send, sned)
+    \\handlers = (send, nope)
     \\send = |x| x.dispatch()
     \\
     \\main! = |_args| Ok({})
@@ -46,14 +46,14 @@ test "issue 14169: tuple constant with a generic function and an undeclared name
 }
 
 const nested_source =
-    \\handlers = { a: { b: send }, c: (1, sned) }
+    \\handlers = { a: { b: send }, c: (1, nope) }
     \\send = |x| x.dispatch()
     \\
     \\main! = |_args| Ok({})
 ;
 
 const lambda_source =
-    \\handlers = { a: |x| x.dispatch(), b: sned }
+    \\handlers = { a: |x| x.dispatch(), b: nope }
     \\
     \\main! = |_args| Ok({})
 ;

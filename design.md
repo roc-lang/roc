@@ -2101,18 +2101,17 @@ checker recovery. The recovery rules:
   entry wrappers hold the one right-hand side, and only the valueless-binding
   root's runs, with no dictionary parameters, so the right-hand side's method
   evidence never names a parameter of the binding's scheme: in
-  `handlers = { on_click: send, on_key: sned }` with `send = |x| x.dispatch()`
-  and `sned` undeclared, the requirement of the read of `send` resolves as one
+  `handlers = { on_click: send, on_key: nope }` with `send = |x| x.dispatch()`
+  and `nope` undeclared, the requirement of the read of `send` resolves as one
   no use fixes. The binding's own entry wrapper also holds none of the right-hand
   side's instantiation edges (Literal Arguments): the valueless-binding root's
   wrapper holds them at that root's closed instance, so a polymorphic constant
   the right-hand side reads is a root there, never forwarded to the binding
   wrapper's scheme, which no caller instantiates. A value whose annotation is
   erroneous is unannotated here, because the annotation declares no type: its
-  right-hand side is the
-  runtime error and every use is erroneous at the use, so it binds nothing
-  the same way, and no instance of it is ever evaluated at the annotation's
-  erroneous type. Any other annotated value keeps its annotated type, is
+  right-hand side is the runtime error and every use is erroneous at the use,
+  so it binds nothing the same way, and no instance of it is ever evaluated at
+  the annotation's erroneous type. Any other annotated value keeps its annotated type, is
   evaluated as its own constant root, and its uses read the stored crash. An
   effectful value is rejected as effectful and is never evaluated at
   compile time. A crashing destructure has no name of its own; its pattern
