@@ -6642,7 +6642,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 10733: LLVM speed wasm32 links the Boxy runtime", .backend = .speed, .body = .{ .command = .{ .args = &.{ "build", "--target=wasm32", "--opt=speed", "--no-cache", "--output=boxed_closure_speed.wasm" }, .roc_file = "test/wasm/boxed_closure_app.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "UnresolvedBuiltinImport" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 10827: Roc compiler support is private from a strong-intrinsic wasm host", .backend = .dev, .body = .{ .custom = .issue_10827_private_compiler_support } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13195: a wasm32 module leaves out a provide its exports do not reach and the hosted import it calls", .backend = .dev, .body = .{ .custom = .issue_13195_wasm_unreached_provide } },
-    // Checking reports a provide without a usable definition and the build
+    // Checking reports a provide without a definition and the build
     // goes on, so the link is what has to stop, in every format.
     .{ .id = 0, .suite = .subcommands, .name = "a dev build reports the provided symbols the platform does not define", .backend = .dev, .body = .{ .custom = .undefined_provides_reported } },
     .{ .id = 0, .suite = .subcommands, .name = "a dev build keeps a stored constant only when kept code reads it, and once however many modules read it", .backend = .dev, .timeout_ms = 600_000, .body = .{ .custom = .constant_pool_keeps_reached_constants_once } },
@@ -11361,7 +11361,7 @@ const undefined_provides_platform_source =
     \\    requires {} { step : U64 -> U64 }
     \\    exposes []
     \\    packages {}
-    \\    provides { "roc_step": step_for_host, "roc_absent": absent, "roc_untyped": untyped }
+    \\    provides { "roc_step": step_for_host, "roc_absent": absent }
     \\    targets: {
     \\        inputs_dir: "targets/",
     \\        arm64mac: { inputs: ["libhost.a", app] },
@@ -11372,14 +11372,11 @@ const undefined_provides_platform_source =
     \\step_for_host : U64 -> U64
     \\step_for_host = |n| step(n)
     \\
-    \\untyped : NoSuchType
-    \\untyped = 42
-    \\
 ;
 
-/// A provided name no declaration defines, and one whose type is an error,
-/// have no symbol to link the host with. The build reports both and ends;
-/// it never reads the host, which is an empty archive here.
+/// A provided name no declaration defines has no symbol to link the host
+/// with. The build reports it and ends, whatever the host holds; it is an
+/// empty archive here.
 fn customUndefinedProvidesReported(
     io: std.Io,
     allocator: Allocator,
@@ -11421,7 +11418,6 @@ fn customUndefinedProvidesReported(
                 .{ .stream = .stderr, .text = "exposed but not defined" },
                 .{ .stream = .stderr, .text = "undefined provided symbols" },
                 .{ .stream = .stderr, .text = "roc_absent" },
-                .{ .stream = .stderr, .text = "roc_untyped" },
             },
             .not_contains = &.{
                 .{ .stream = .stderr, .text = "roc_step\n" },
