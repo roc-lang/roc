@@ -152,14 +152,13 @@ test "linked Boxy CTFE roots omit unrelated workers while both producer modes ex
     const Case = struct {
         compile_time: bool,
         stored_functions: bool = false,
-        function_unit: ?[32]u8 = null,
         exports_unrelated: bool,
     };
     var completed = false;
     for ([_]Case{
         .{ .compile_time = true, .exports_unrelated = false },
         .{ .compile_time = false, .exports_unrelated = true },
-        .{ .compile_time = false, .stored_functions = true, .function_unit = @splat(17), .exports_unrelated = true },
+        .{ .compile_time = false, .stored_functions = true, .exports_unrelated = true },
     }) |case| {
         // Runtime producers consume completed roots, unlike the evaluator
         // consumer above whose pending roots are the subject of the test.
@@ -199,7 +198,6 @@ test "linked Boxy CTFE roots omit unrelated workers while both producer modes ex
             .target_usize = base.target.TargetUsize.native,
             .compile_time = case.compile_time,
             .stored_functions = case.stored_functions,
-            .function_unit = case.function_unit,
             .unit = .{ .module = .{ .imports = &interfaces, .root = false, .names = &names } },
         });
         defer output.lir_result.deinit();

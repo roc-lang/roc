@@ -3220,9 +3220,9 @@ test "constants that hold different capture records keep different names, as do 
         testItem("roc__d0", "same", &.{}, true),
         testItem("roc__d1", "same", &.{}, true),
         testItem("roc__d2", "same", &.{}, true),
-        testItem("roc__d3", "\x00" ** 8, &.{.{ .offset = 0, .name = "roc__d0", .addend = 0, .function = false }}, true),
-        testItem("roc__d4", "\x00" ** 8, &.{.{ .offset = 0, .name = "roc__d1", .addend = 0, .function = false }}, true),
-        testItem("roc__d5", "\x00" ** 8, &.{.{ .offset = 0, .name = "roc__d2", .addend = 0, .function = false }}, true),
+        testItem("roc__d3", &@as([8]u8, @splat(0)), &.{.{ .offset = 0, .name = "roc__d0", .addend = 0, .function = false }}, true),
+        testItem("roc__d4", &@as([8]u8, @splat(0)), &.{.{ .offset = 0, .name = "roc__d1", .addend = 0, .function = false }}, true),
+        testItem("roc__d5", &@as([8]u8, @splat(0)), &.{.{ .offset = 0, .name = "roc__d2", .addend = 0, .function = false }}, true),
     };
     var plain = try ContentNames.initItems(allocator, &items);
     defer plain.deinit();
