@@ -13026,13 +13026,13 @@ test "issue 14088: a hole inside a declared result belongs to the enclosing func
         \\        Err(Bad) => crash "bad"
         \\    }
         \\}
-        \\a = outer(Ok(1.U8))
-        \\b = outer(Ok("s"))
+        \\num = outer(Ok(1.U8))
+        \\txt = outer(Ok("s"))
     ;
     try checkTypesModuleDefs(source, &[_]DefAndExpectation{
         .{ .def = "outer", .expected = "Try(a, [Bad]) -> a" },
-        .{ .def = "a", .expected = "U8" },
-        .{ .def = "b", .expected = "Str" },
+        .{ .def = "num", .expected = "U8" },
+        .{ .def = "txt", .expected = "Str" },
     });
 }
 
@@ -13050,11 +13050,11 @@ test "issue 14088: a hole inside a declared result stays shared through an inter
         \\    (_, s) = mid("z")
         \\    [r, s]
         \\}
-        \\a = outer(Ok(1.U8))
+        \\num = outer(Ok(1.U8))
     ;
     try checkTypesModuleDefs(source, &[_]DefAndExpectation{
         .{ .def = "outer", .expected = "Try(a, [Bad]) -> List(Try(a, [Bad]))" },
-        .{ .def = "a", .expected = "List(Try(U8, [Bad]))" },
+        .{ .def = "num", .expected = "List(Try(U8, [Bad]))" },
     });
 }
 
