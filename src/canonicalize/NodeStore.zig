@@ -975,18 +975,10 @@ pub fn patternKind(store: *const NodeStore, pattern: CIR.Pattern.Idx) CIR.Patter
 /// each runtime error to the node it replaced.
 pub const TreeForm = enum { checked, source };
 
-/// The node at `node_idx` in the tree's `form`.
-inline fn nodeIn(store: *const NodeStore, comptime form: TreeForm, node_idx: Node.Idx) Node {
-    return switch (form) {
-        .checked => store.nodes.get(node_idx),
-        .source => store.sourceNode(node_idx),
-    };
-}
-
 /// The kind of a statement in the tree's `form`.
 pub fn statementKindIn(store: *const NodeStore, comptime form: TreeForm, statement: CIR.Statement.Idx) CIR.Statement.Kind {
     if (form == .checked) return store.statementKind(statement);
-    const tag = store.nodeIn(form, @fromBackingInt(@intCast(@backingInt(statement)))).tag;
+    const tag = store.sourceNode(@fromBackingInt(@intCast(@backingInt(statement)))).tag;
     return StatementNodes.kindOf(tag) orelse
         base.invariant("unreachable, node is not a statement tag: {}", .{tag});
 }
@@ -994,7 +986,7 @@ pub fn statementKindIn(store: *const NodeStore, comptime form: TreeForm, stateme
 /// The kind of an expression in the tree's `form`.
 pub fn exprKindIn(store: *const NodeStore, comptime form: TreeForm, expr: CIR.Expr.Idx) CIR.Expr.Kind {
     if (form == .checked) return store.exprKind(expr);
-    const tag = store.nodeIn(form, @fromBackingInt(@intCast(@backingInt(expr)))).tag;
+    const tag = store.sourceNode(@fromBackingInt(@intCast(@backingInt(expr)))).tag;
     return ExprNodes.kindOf(tag) orelse
         base.invariant("unreachable, node is not an expression tag: {}", .{tag});
 }
@@ -1010,7 +1002,11 @@ pub inline fn exprFieldsIn(store: *const NodeStore, comptime form: TreeForm, exp
 }
 
 inline fn fieldsIn(comptime Family: type, comptime decodeVariant: anytype, store: *const NodeStore, comptime form: TreeForm, node_idx: Node.Idx, comptime kind: Family.Kind) @FieldType(Family.Union, @tagName(kind)) {
-    const node = store.nodeIn(form, node_idx);
+    if (form == .checked) {
+        const view: NodeView(Family, decodeVariant, kind) = .{ .store = store, .node_idx = node_idx };
+        return view.decode();
+    }
+    const node = store.sourceNode(node_idx);
     inline for (comptime Family.tagsOf(kind)) |tag| {
         if (node.tag == @field(Node.Tag, @tagName(tag))) return decodeVariant(store, node_idx, tag, node.payload);
     }

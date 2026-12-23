@@ -114,3 +114,21 @@ test "issue 14278: a method naming an enclosing value in a string with an unknow
         \\}
     , "Undeclared Type");
 }
+
+test "issue 14278: a method using a rejected sibling method at a mismatched type lowers under both strategies" {
+    try expectReportsAndLowersUnderBothStrategies(
+        \\main! = |_| {
+        \\    c = 5.U64
+        \\    M := [M].{
+        \\        one = |_| {
+        \\            text : Str
+        \\            text = two
+        \\            text
+        \\        }
+        \\        two = |_| c
+        \\    }
+        \\    _ = M.one({})
+        \\    Ok({})
+        \\}
+    , "Method Captures a Local Value");
+}
