@@ -53176,7 +53176,25 @@ fn recordInFlightLookup(
                 binding = pattern;
             },
             .underscore => return,
-            else => {},
+            .var_assign,
+            .as,
+            .tuple,
+            .record_destructure,
+            .applied_tag,
+            .nominal,
+            .nominal_external,
+            .list,
+            .str_interpolation,
+            .runtime_error,
+            .num_literal,
+            .num_from_numeral_literal,
+            .small_dec_literal,
+            .dec_literal,
+            .frac_f32_literal,
+            .frac_f64_literal,
+            .str_literal,
+            => {},
+            .deferred_import_ref => base.invariant("compiler invariant violated: deferred import reference pattern reached a stage that runs after import resolution", .{}),
         };
     }
     try self.appendInFlightReference(.{
@@ -53475,6 +53493,7 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
     for (group_defs) |def_idx| {
         if (self.defRhsGeneralizes(def_idx)) try sharing.members.put(self.gpa, .{ .def = def_idx }, {});
     }
+    const own_member_count = sharing.members.count();
     var known: usize = std.math.maxInt(usize);
     while (known != sharing.members.count()) {
         known = sharing.members.count();
@@ -53501,7 +53520,7 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
     if (sharing.members.count() == 0) return;
     try self.collectLocalTypeParts(&sharing);
 
-    try self.retireFinishedMemberRequirements(&sharing, group_defs, env);
+    try self.retireFinishedMemberRequirements(sharing.members.keys()[own_member_count..], group_defs, env);
     try self.collectSharedRequirements(&sharing);
     if (sharing.shared.items.len == 0) return;
     try self.collectReferenceSubstitutions(&sharing, frame.scheme_uses_top);
@@ -53626,18 +53645,18 @@ fn schemeRootIsInsideLocal(self: *const Self, scheme_root: ?Var, pattern: CIR.Pa
 /// its relations on variables it shares with the boundary's own definitions
 /// while those were still open. The variables are quantified now, and each
 /// carries the relation it was captured from, so the captured copy is retired
-/// as the boundary's own are.
+/// as the boundary's own are. `other_members` are the members `group_defs` does
+/// not contain.
 fn retireFinishedMemberRequirements(
     self: *Self,
-    sharing: *const RequirementSharing,
+    other_members: []const InFlightTarget,
     group_defs: []const CIR.Def.Idx,
     env: *Env,
 ) Allocator.Error!void {
     var roots: std.ArrayListUnmanaged(BoundaryRoot) = .empty;
     defer roots.deinit(self.gpa);
-    for (sharing.members.keys()) |member| switch (member) {
+    for (other_members) |member| switch (member) {
         .def => |def_idx| {
-            if (std.mem.findScalar(CIR.Def.Idx, group_defs, def_idx) != null) continue;
             if (self.defTypeSchemeIndex(def_idx) == null) continue;
             const expr_var = ModuleEnv.varFrom(self.cir.store.getDef(def_idx).expr);
             try roots.append(self.gpa, .{ .owner = expr_var, .interface = expr_var });
@@ -53859,7 +53878,7 @@ fn sharedRequirementImage(
         };
         if (!existing.requirement.constraint.fn_name.eql(copied.constraint.fn_name)) continue;
         if (known.shape == null) known.shape = try self.sharedRequirementShape(existing.requirement);
-        if (std.mem.eql(u8, &known.shape.?, &shape)) return .{ .relation = @intCast(index) };
+        if (std.meta.eql(known.shape.?, shape)) return .{ .relation = @intCast(index) };
     }
 
     // A recursion passes each of its type variables through unchanged or

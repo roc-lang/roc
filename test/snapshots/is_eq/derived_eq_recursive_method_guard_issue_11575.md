@@ -195,7 +195,7 @@ y = x == x
 					(ty-lookup (name "Expr") (local))))))
 	(d-let
 		(p-assign (ident "y"))
-		(e-structural-eq (negated "false")
+		(e-method-eq (negated "false")
 			(lhs
 				(e-lookup-local
 					(p-assign (ident "x"))))

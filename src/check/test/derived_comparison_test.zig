@@ -79,11 +79,9 @@ test "a comparison stays a dispatch while a component's method can need evidence
         const def = env.store.getDef(def_idx);
         const pattern = env.store.getPattern(def.pattern);
         if (pattern != .assign) continue;
-        const form = switch (env.store.exprKind(def.expr)) {
-            .e_method_eq => "dispatch",
-            .e_structural_eq => "structural",
-            else => continue,
-        };
+        const kind = env.store.exprKind(def.expr);
+        if (kind != .e_method_eq and kind != .e_structural_eq) continue;
+        const form = if (kind == .e_method_eq) "dispatch" else "structural";
         try forms.print(std.testing.allocator, "{s}: {s}\n", .{ env.getIdent(pattern.assign.ident), form });
     }
     try std.testing.expectEqualStrings(

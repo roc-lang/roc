@@ -85,7 +85,7 @@ NO CHANGE
 			(args
 				(p-assign (ident "a"))
 				(p-assign (ident "b")))
-			(e-structural-eq (negated "false")
+			(e-method-eq (negated "false")
 				(lhs
 					(e-record
 						(fields

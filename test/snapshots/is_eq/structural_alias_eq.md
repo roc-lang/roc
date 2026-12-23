@@ -383,7 +383,7 @@ is_match = from_flags(1) == { primary: Color2, secondary: Color4 }
 				(ty-lookup (name "DrawColors") (local)))))
 	(d-let
 		(p-assign (ident "is_match"))
-		(e-structural-eq (negated "false")
+		(e-method-eq (negated "false")
 			(lhs
 				(e-call (constraint-fn-var 371)
 					(e-lookup-local
