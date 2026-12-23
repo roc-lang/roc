@@ -64273,6 +64273,21 @@ fn finalizeLiteralDispatchResolutions(self: *Self) Allocator.Error!void {
                 }
             }
 
+            // A literal pattern also compares through its type's `is_eq`, so a
+            // rejected comparison rejects the pattern whatever its conversion
+            // resolved to.
+            if (plan.patternContext(&self.cir.store)) |context| {
+                if (context.equality_fn_var.get()) |equality_fn| {
+                    visited.clearRetainingCapacity();
+                    if (self.types.varStaticDispatchRejected(equality_fn) or
+                        self.dispatchDerivationHasRejectedAncestor(equality_fn) or
+                        try self.varContainsError(equality_fn, &visited))
+                    {
+                        break :resolution .checked_error;
+                    }
+                }
+            }
+
             const node_idx: CIR.Node.Idx = @fromBackingInt(@intCast(plan.node_idx));
             if (isExprNodeTag(self.cir.store.nodes.get(node_idx).tag) and
                 self.erroneous_value_exprs.contains(@fromBackingInt(@intCast(plan.node_idx))))
