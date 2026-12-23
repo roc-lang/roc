@@ -18541,17 +18541,21 @@ const EvidencePass = struct {
         }
         if (record_idx) |idx| {
             const record = self.module.moduleEnvConst().scheme_uses.items()[idx];
-            if (target.alias == null and record.slot_kind == @backingInt(ModuleEnv.SchemeUseRecord.Slot.recursive_dispatch_target)) {
+            if (record.slot_kind == @backingInt(ModuleEnv.SchemeUseRecord.Slot.recursive_dispatch_target)) {
                 // The checker closed an exact concrete backedge and proved
                 // every requirement is determined by the target's callable,
                 // directly or through the callables of determined
                 // requirements. Publish its finite recipe instead of
-                // expanding it again.
+                // expanding it again. The edge instantiated no scheme, so a
+                // target reached through an alias is the procedure itself
+                // here: its callable states what an alias would compose.
                 if (target.kind == .procedure and !self.procedureEvidenceDerivesFromCallable(target)) {
                     checkedArtifactInvariant("recursive dispatch target did not have callable-derived evidence", .{});
                 }
+                var procedure = target;
+                procedure.alias = null;
                 return .{ .done = try self.internEvidenceNode(.{
-                    .target = target,
+                    .target = procedure,
                     .dispatcher_ty = .of(dispatcher_ty),
                     .generated_codec_derivation = .of(generated_codec_derivation),
                     .instantiation = .{ .callable = callable_ty.? },

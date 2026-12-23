@@ -25741,6 +25741,9 @@ callable (`from_callable`). The edge's node carries its substitution of the
 alias scope's variables. Monotype seeds the alias's scope with it and
 instantiates the forwarded lookup's own recorded substitution there, alias by
 alias along the chain, which composes the target's substitution exactly.
+A recursive dispatch that checking closed as a backedge (`go = loop`, where
+`loop` calls `x.go(..)`) instantiated no scheme, so its node names the
+procedure alone, whose evidence and substitution its callable determines.
 
 The chain may leave the module that declares the method: `to_inspect =
 Other.render` forwards to another module's procedure, and that module's own

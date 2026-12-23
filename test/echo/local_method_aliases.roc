@@ -46,6 +46,23 @@ annotated = |v, w| {
 	"${l.conv(w)} ${l.skip(w)} ${Local.conv(l, w)} ${nested(w, "s")}"
 }
 
+# A bound function that calls the method bound to it
+countdown : a, U8 -> Str where [a.go : a, U8 -> Str]
+countdown = |x, n| if n == 0 "done" else "${n.to_str()} ${x.go(n - 1)}"
+
+Top := { v : U8 }.{
+	go = countdown
+}
+
+recursive : t -> Str
+recursive = |v| {
+	Local := { v : t }.{
+		go : Local, U8 -> Str
+		go = countdown
+	}
+	Local.({ v: v }).go(3)
+}
+
 main! = |_| {
 	lib = LocalMethodAliasLib.make(1)
 	echo!("${lib.label()} ${Str.inspect(lib)} ${Str.inspect([lib])}\n")
@@ -54,5 +71,6 @@ main! = |_| {
 	echo!("${within(3, "s")} ${within(4, 5.U8)}\n")
 	echo!("${annotated(6.U8, 7)}\n")
 	echo!("${annotated(8.5.Dec, 9)}\n")
+	echo!("${Top.({ v: 1 }).go(2)} ${recursive(1.U8)} ${recursive("s")}\n")
 	Ok({})
 }
