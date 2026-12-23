@@ -1028,6 +1028,8 @@ const AliasDef = struct {
 const ParamUseFact = struct {
     key: u32,
     argument: u32,
+    /// Whether the call may select an ownership variant of its callee.
+    selects_variant: bool,
 };
 
 const PendingJump = struct {
@@ -1464,7 +1466,7 @@ pub fn solveWithOptions(
         defer allocator.free(call_of_target);
         while (true) {
             changed.clearRetainingCapacity();
-            try demandConsumedMergedBorrows(&solver, &binding, &merged_borrows, call_of_target, &changed);
+            try demandConsumedMergedBorrows(&solver, &param_graph, &binding, &merged_borrows, call_of_target, &changed);
             if (changed.items.len == 0) break;
             try propagateDemands(&solver, &param_graph, &changed);
             try updateBindings(&solver, &binding_updates, &binding, changed.items);
@@ -3810,6 +3812,8 @@ fn collectAll(solver: *Solver) SolveError!void {
     // lifetime fact after borrowed-return lenders settle.
     for (solver.direct_calls.items) |call| {
         const callee_sig = solver.sigs[@backingInt(call.callee)];
+        const selects_variant = !solver.pinned.isSet(@backingInt(call.callee)) and
+            sharesEmissionUnit(solver.store, @fromBackingInt(call.caller), call.callee);
         const args = solver.store.getLocalSpan(call.args);
         for (0..GuardedList.borrowLen(args)) |position| {
             const arg = GuardedList.at(args, position);
@@ -3819,6 +3823,7 @@ fn collectAll(solver: *Solver) SolveError!void {
                 try solver.param_uses.append(solver.allocator, .{
                     .key = @intCast(key),
                     .argument = argument,
+                    .selects_variant = selects_variant,
                 });
             }
             if (callee_sig.paramMode(position) == .borrowed) continue;
@@ -3877,6 +3882,9 @@ fn multiDefWrite(solver: *const Solver, fact: BindingFact) ?MultiDefWrite {
 const ParamModeGraph = struct {
     offsets: []u32,
     edges: []u32,
+    /// The rows of `edges` whose call may select an ownership variant of its
+    /// callee.
+    variant_edges: std.bit_set.DynamicBitSetUnmanaged,
     flow_offsets: []u32,
     flow_sources: []u32,
 
@@ -3894,10 +3902,13 @@ const ParamModeGraph = struct {
 
         const edges = try allocator.alloc(u32, solver.param_uses.items.len);
         errdefer allocator.free(edges);
+        var variant_edges = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, edges.len);
+        errdefer variant_edges.deinit(allocator);
         const fill = try allocator.dupe(u32, offsets[0..key_count]);
         defer allocator.free(fill);
         for (solver.param_uses.items) |use| {
             edges[fill[use.key]] = use.argument;
+            if (use.selects_variant) variant_edges.set(fill[use.key]);
             fill[use.key] += 1;
         }
 
@@ -3925,14 +3936,25 @@ const ParamModeGraph = struct {
             flow_sources[flow_fill[target]] = source;
             flow_fill[target] += 1;
         }
-        return .{ .offsets = offsets, .edges = edges, .flow_offsets = flow_offsets, .flow_sources = flow_sources };
+        return .{ .offsets = offsets, .edges = edges, .variant_edges = variant_edges, .flow_offsets = flow_offsets, .flow_sources = flow_sources };
     }
 
     fn deinit(self: *ParamModeGraph, allocator: Allocator) void {
         allocator.free(self.offsets);
         allocator.free(self.edges);
+        self.variant_edges.deinit(allocator);
         allocator.free(self.flow_offsets);
         allocator.free(self.flow_sources);
+    }
+
+    /// Appends the arguments that calls which may select an ownership variant
+    /// of the callee pass at the tracked parameter `param`'s position.
+    fn appendVariantArguments(self: *const ParamModeGraph, solver: *const Solver, param: u32, arguments: *std.ArrayList(u32)) Allocator.Error!void {
+        const proc_index = solver.param_proc[param].get().?;
+        const key = proc_index * arc_sig.tracked_param_count + solver.param_position.get(param);
+        for (self.offsets[key]..self.offsets[key + 1]) |edge| {
+            if (self.variant_edges.isSet(edge)) try arguments.append(solver.allocator, self.edges[edge]);
+        }
     }
 };
 
@@ -4092,9 +4114,11 @@ fn appendDefSources(solver: *const Solver, index: u32, sources: *std.ArrayList(u
 ///   proc whose borrowed result a caller consumes (`appendLentReturns`);
 /// - an argument of it, or of a borrowed binding that borrows through it, at
 ///   a borrowed position of a proc in the caller's emission unit whose
-///   parameter a demanded binding reads through (`retainedReadParams`):
-///   dismantle analysis may give that call an owned variant that takes the
-///   read, and that variant takes the unit the merged borrow can hold;
+///   parameter is consumed: a demanded binding reads through it, or the proc
+///   passes it, or a borrowed binding that borrows through it, to a position
+///   that is itself one of these. Dismantle analysis may give that call an
+///   owned variant that takes the read or forwards the unit to one that
+///   does, and that variant takes the unit the merged borrow can hold;
 /// - an argument of it, or of a borrowed binding that borrows through it, at
 ///   a borrowed position of a worker another module may call that dismantle
 ///   analysis may still commit owned (`openWorkerParams`): that convention is
@@ -4106,6 +4130,7 @@ fn appendDefSources(solver: *const Solver, index: u32, sources: *std.ArrayList(u
 /// Appends each newly demanded binding to `demanded`.
 fn demandConsumedMergedBorrows(
     solver: *Solver,
+    graph: *const ParamModeGraph,
     binding: *const BindingResult,
     merged_borrows: *const std.bit_set.DynamicBitSetUnmanaged,
     call_of_target: []const OptionalU32,
@@ -4122,12 +4147,11 @@ fn demandConsumedMergedBorrows(
         solver.demand[index] = true;
         try demanded.append(allocator, @intCast(index));
     }
-    for (0..solver.store.procSpecCount()) |proc_index| {
-        if (solver.sigs[proc_index].ret_mode == .borrowed) continue;
-        for (solver.proc_returns.of(proc_index)) |value_local| {
-            try work.append(allocator, solver.domain.indexOfRaw(value_local) orelse continue);
-        }
-    }
+
+    // Walk everything a consumed value borrows through. A borrowed parameter
+    // reached here is consumed by its procedure, so an owned variant can take
+    // the unit of the argument at that position: the argument is consumed
+    // too, through any number of procedures that only forward it.
     for (solver.direct_calls.items) |call| {
         const mask = openWorkerParams(solver, call.callee);
         if (mask == 0) continue;
@@ -4137,23 +4161,41 @@ fn demandConsumedMergedBorrows(
             try work.append(allocator, solver.domain.indexOf(GuardedList.at(args, position)) orelse continue);
         }
     }
-    var retained_reads = try retainedReadParams(solver, binding);
-    defer retained_reads.deinit(allocator);
-    for (solver.direct_calls.items) |call| {
-        if (solver.pinned.isSet(@backingInt(call.callee))) continue;
-        if (!sharesEmissionUnit(solver.store, @fromBackingInt(call.caller), call.callee)) continue;
-        const params = solver.store.getLocalSpan(solver.store.getProcSpecImmediate(call.callee).args);
-        const args = solver.store.getLocalSpan(call.args);
-        for (0..@min(GuardedList.borrowLen(args), GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
-            const param = solver.domain.indexOf(GuardedList.at(params, position)) orelse continue;
-            if (!retained_reads.isSet(param)) continue;
-            try work.append(allocator, solver.domain.indexOf(GuardedList.at(args, position)) orelse continue);
-        }
-    }
     for (0..solver.demand.len) |index| {
         if (!solver.demand[index]) continue;
         try appendDefSources(solver, @intCast(index), &work);
     }
+    var lent = std.ArrayList(u32).empty;
+    defer lent.deinit(allocator);
+    while (work.pop()) |source| {
+        if (visited.isSet(source)) continue;
+        visited.set(source);
+        if (paramIsBorrowed(solver, source)) {
+            try graph.appendVariantArguments(solver, source, &work);
+            continue;
+        }
+        if (solver.demand[source] or !binding.borrowed.isSet(source)) continue;
+        try appendDefSources(solver, source, &work);
+        if (merged_borrows.isSet(source)) {
+            solver.demand[source] = true;
+            try demanded.append(allocator, source);
+            continue;
+        }
+        try lent.append(allocator, source);
+    }
+
+    // Walk what a procedure returns: every value of an owned return, and
+    // every value of a borrowed return whose result a consumed value borrows
+    // through. A procedure that only returns a read of its parameter consumes
+    // nothing of its argument: a caller that consumes the result reaches its
+    // own argument through that result above.
+    for (0..solver.store.procSpecCount()) |proc_index| {
+        if (solver.sigs[proc_index].ret_mode == .borrowed) continue;
+        for (solver.proc_returns.of(proc_index)) |value_local| {
+            try work.append(allocator, solver.domain.indexOfRaw(value_local) orelse continue);
+        }
+    }
+    for (lent.items) |source| try appendLentReturns(solver, call_of_target, source, &work);
     while (work.pop()) |source| {
         if (visited.isSet(source)) continue;
         visited.set(source);
@@ -4166,37 +4208,6 @@ fn demandConsumedMergedBorrows(
         try appendDefSources(solver, source, &work);
         try appendLentReturns(solver, call_of_target, source, &work);
     }
-}
-
-/// The borrowed parameters, by dense index, that a demanded binding reads
-/// through: a field or payload read of the parameter, or a borrow of such a
-/// read, that the procedure consumes. The base procedure retains that read;
-/// dismantle analysis, after this solve, may give a caller in the same
-/// emission unit an owned variant that takes it instead (design.md "Mode
-/// Specialization"), and that variant takes the unit its argument holds.
-fn retainedReadParams(solver: *const Solver, binding: *const BindingResult) Allocator.Error!std.bit_set.DynamicBitSetUnmanaged {
-    var result = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(solver.allocator, solver.demand.len);
-    for (0..solver.demand.len) |index| {
-        if (!solver.demand[index]) continue;
-        var cursor: u32 = switch (solver.defs[index]) {
-            .borrow_capable => |source| source,
-            .none, .multi, .fresh, .immortal, .borrow_many => continue,
-        };
-        var steps: usize = 0;
-        while (true) : (steps += 1) {
-            if (steps > solver.demand.len) solveInvariant("ARC borrow-source chain contained a cycle");
-            if (paramIsBorrowed(solver, cursor)) {
-                result.set(cursor);
-                break;
-            }
-            if (!binding.borrowed.isSet(cursor)) break;
-            cursor = switch (solver.defs[cursor]) {
-                .borrow_capable => |source| source,
-                .none, .multi, .fresh, .immortal, .borrow_many => break,
-            };
-        }
-    }
-    return result;
 }
 
 /// The direct call that defines each ARC local, by dense index: the call a

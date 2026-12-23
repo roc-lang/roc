@@ -9515,6 +9515,147 @@ test "RC wrapper passed to a field-taking position owns its operand's unit" {
     try testing.expectEqual(@as(usize, 0), f.countRc(wrapped, .incref) + f.countRc(items, .incref) + f.countRc(fresh, .incref));
 }
 
+test "RC wrapper forwarded to a field-taking position owns its operand's unit" {
+    // `depth` procedures lie between the wrapper and the procedure that takes
+    // its field, and each only passes its parameter on.
+    for ([_]usize{ 1, 2, 5 }) |depth| {
+        for ([_]bool{ false, true }) |nested| try expectForwardedWrapperOwnsItsOperand(depth, nested);
+    }
+}
+
+/// `take(wrapped)` consumes the list in `wrapped`, `depth` procedures each
+/// forward their parameter toward it, and `wrap_and_forward(items)` wraps its
+/// list and calls the first of them. With `nested`, that first procedure
+/// receives the wrapper inside another record and forwards it by a field read.
+fn expectForwardedWrapperOwnsItsOperand(depth: usize, nested: bool) (Allocator.Error || ResourceError || ArcTest.ExpectError)!void {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const wrapped_layout = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const outer_layout = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = wrapped_layout },
+        .{ .index = 1, .layout = .i64 },
+    });
+    // take(wrapped): field = wrapped.0; changed = mutate(field); ret changed
+    const taken = try f.local(wrapped_layout);
+    const field = try f.local(f.list_i64);
+    const changed = try f.local(f.list_i64);
+    var callee = try f.addProc(&.{taken}, try f.assignRefField(field, taken, 0, try f.assignLowLevel(
+        changed,
+        &.{field},
+        LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+        try f.ret(changed),
+    )), f.list_i64);
+
+    // forward(wrapped): forwarded = callee(wrapped); ret forwarded
+    for (0..depth) |index| {
+        const reads_field = nested and index + 1 == depth;
+        const param = try f.local(if (reads_field) outer_layout else wrapped_layout);
+        const inner = if (reads_field) try f.local(wrapped_layout) else param;
+        const forwarded = try f.local(f.list_i64);
+        const call = try f.store.addCFStmt(.{ .assign_call = .{
+            .proc = callee,
+            .target = forwarded,
+            .args = try f.span(&.{inner}),
+            .next = try f.ret(forwarded),
+        } }, .test_fixture);
+        callee = try f.addProc(&.{param}, if (reads_field) try f.assignRefField(inner, param, 0, call) else call, f.list_i64);
+    }
+
+    // wrap_and_forward(items): count = 0; wrapped = { items, count }; result = forward(wrapped); ret result
+    const items = try f.local(f.list_i64);
+    const count = try f.local(.i64);
+    const wrapped = try f.local(wrapped_layout);
+    const argument = if (nested) try f.local(outer_layout) else wrapped;
+    const result = try f.local(f.list_i64);
+    const forward_call = try f.store.addCFStmt(.{ .assign_call = .{
+        .proc = callee,
+        .target = result,
+        .args = try f.span(&.{argument}),
+        .next = try f.ret(result),
+    } }, .test_fixture);
+    const wrap_outer = if (nested) try f.assignStruct(argument, &.{ wrapped, count }, forward_call) else forward_call;
+    const wrap_and_forward = try f.addProc(&.{items}, try f.assignI64(count, 0, try f.assignStruct(wrapped, &.{ items, count }, wrap_outer)), f.list_i64);
+
+    // item = 7; fresh = [item]; out = wrap_and_forward(fresh); ret out
+    const item = try f.local(.i64);
+    const fresh = try f.local(f.list_i64);
+    const out = try f.local(f.list_i64);
+    const outer_call = try f.store.addCFStmt(.{ .assign_call = .{
+        .proc = wrap_and_forward,
+        .target = out,
+        .args = try f.span(&.{fresh}),
+        .next = try f.ret(out),
+    } }, .test_fixture);
+    _ = try f.addProc(&.{}, try f.assignI64(item, 7, try f.assignList(fresh, &.{item}, outer_call)), f.list_i64);
+    _ = try insert(&f.store, &f.layouts, .{ .specialize = false });
+
+    // The owned variants of the forwarding procedures hand the wrapper's unit
+    // to `take`, so the wrapper owns the list's unit and nothing retains it.
+    try testing.expectEqual(@as(u64, 0), f.store.getProcSpecImmediate(wrap_and_forward).rc_borrowed_params);
+    try testing.expectEqual(@as(usize, 0), f.countRc(argument, .incref) + f.countRc(wrapped, .incref) + f.countRc(items, .incref) + f.countRc(fresh, .incref));
+}
+
+test "RC wrapper forwarded to a position that only reads it borrows its operand" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const wrapped_layout = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = .i64 },
+    });
+    // first(wrapped): field = wrapped.0; ret field
+    const read = try f.local(wrapped_layout);
+    const field = try f.local(f.list_i64);
+    const first = try f.addProc(&.{read}, try f.assignRefField(field, read, 0, try f.ret(field)), f.list_i64);
+
+    // forward(wrapped): forwarded = first(wrapped); ret forwarded
+    const param = try f.local(wrapped_layout);
+    const forwarded = try f.local(f.list_i64);
+    const forward_call = try f.store.addCFStmt(.{ .assign_call = .{
+        .proc = first,
+        .target = forwarded,
+        .args = try f.span(&.{param}),
+        .next = try f.ret(forwarded),
+    } }, .test_fixture);
+    const forward = try f.addProc(&.{param}, forward_call, f.list_i64);
+
+    // wrap_and_read(items): count = 0; wrapped = { items, count }; result = forward(wrapped); len = len(result); ret len
+    const items = try f.local(f.list_i64);
+    const count = try f.local(.i64);
+    const wrapped = try f.local(wrapped_layout);
+    const result = try f.local(f.list_i64);
+    const len = try f.local(.i64);
+    const read_result = try f.assignLowLevel(len, &.{result}, LIR.LowLevel.RcEffect.none(), try f.ret(len));
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .proc = forward,
+        .target = result,
+        .args = try f.span(&.{wrapped}),
+        .next = read_result,
+    } }, .test_fixture);
+    const wrap_and_read = try f.addProc(&.{items}, try f.assignI64(count, 0, try f.assignStruct(wrapped, &.{ items, count }, call)), .i64);
+
+    // consume(taken): kept = first(taken); changed = mutate(kept); ret changed
+    const taken = try f.local(wrapped_layout);
+    const kept = try f.local(f.list_i64);
+    const changed = try f.local(f.list_i64);
+    const mutate = try f.assignLowLevel(changed, &.{kept}, LIR.LowLevel.RcEffect.runtimeUniqueness(1), try f.ret(changed));
+    const consume_call = try f.store.addCFStmt(.{ .assign_call = .{
+        .proc = first,
+        .target = kept,
+        .args = try f.span(&.{taken}),
+        .next = mutate,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{taken}, consume_call, f.list_i64);
+    _ = try insert(&f.store, &f.layouts, .{ .specialize = false });
+
+    // `consume` consumes the list `first` lends it, which is a use of its own
+    // argument, not of the arguments other callers pass `first`.
+    try testing.expectEqual(@as(u64, 1), f.store.getProcSpecImmediate(wrap_and_read).rc_borrowed_params);
+    try testing.expectEqual(@as(usize, 0), f.countRc(wrapped, .incref) + f.countRc(wrapped, .decref) + f.countRc(items, .incref) + f.countRc(items, .decref));
+}
+
 test "RC exported field-take convention preserves a borrowed result lender" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();

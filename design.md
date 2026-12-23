@@ -30027,11 +30027,17 @@ rules, when:
   argument it lent, where an owned return takes the argument's unit through
   the merged borrow, as before these rules;
 - it, or a borrowed binding that borrows through it, is an argument at a
-  borrowed position of a procedure in the caller's emission unit whose
-  parameter a demanded binding reads through (the procedure retains a
-  field or payload it reads out of the parameter): dismantle analysis may
-  give that call an owned variant that takes the read instead (see "Mode
-  Specialization"), and that variant takes the unit its argument holds;
+  borrowed position of a procedure in the caller's emission unit that
+  consumes the parameter there. A procedure consumes a parameter that a
+  demanded binding reads through (the procedure retains a field or payload
+  it reads out of the parameter), and one that it passes on, whole or by a
+  borrow through it, at a position that is consumed in this same sense or
+  that is a worker position of the next rule. Dismantle analysis may give
+  that call an owned variant that takes the read, or forwards the unit to a
+  variant that does (see "Mode Specialization"), and that variant takes the
+  unit its argument holds. So a list wrapped in a record is appended to in
+  place however many procedures only pass the record along before one of
+  them appends;
 - it, or a borrowed binding that borrows through it, is an argument at a
   borrowed position of a worker another module may call, other than a
   borrowed return's lender or a demand hole: dismantle analysis selects that
@@ -30048,15 +30054,18 @@ rules, when:
   aggregates;
 - no lender qualifies, so it resolves owned anyway.
 
-A demand can flip a parameter to owned and so make another procedure's
-return owned in turn, so the solver settles these demands to a fixpoint
-before it decides which returns borrow. A join parameter's demand flows
-only through the values that jumps write into it: each written value supplies
-the unit, as an owned join parameter's incoming values always have. A
-parameter the join binds directly, by an operation such as a copy of a
-procedure parameter, passes no demand to that operation's input: the binding
-retains its input instead, so a loop that owns what it carries does not make
-its procedure's callers give up their own units.
+A demand can flip a parameter to owned and so make another procedure's return
+owned in turn, so the solver settles these demands to a fixpoint before it
+decides which returns borrow. Each round is one worklist over the bindings a
+consumed value borrows through, and a consumed parameter adds the arguments of
+the calls that may select its owned variant, so a chain of forwarding
+procedures costs one visit per binding, not one round per call. A join
+parameter's demand flows only through the values that jumps write into it: each
+written value supplies the unit, as an owned join parameter's incoming values
+always have. A parameter the join binds directly, by an operation such as a
+copy of a procedure parameter, passes no demand to that operation's input: the
+binding retains its input instead, so a loop that owns what it carries does not
+make its procedure's callers give up their own units.
 
 Emission keeps every anchor live until the borrow's last use: a use of a
 borrowed binding is a use of each of its anchors' liveness groups, and an
