@@ -6777,27 +6777,27 @@ Builtin :: [].{
 		## refilling it does not allocate. A dictionary built at compile time
 		## clears to a new empty dictionary with that dictionary's capacity.
 		##
-		## A dictionary that shares its entries with another reference clears to
-		## an empty dictionary with a capacity of 0 without allocating. The other
-		## reference's entries are left alone.
+		## A dictionary that shares any of its storage with another reference
+		## clears to an empty dictionary with a capacity of 0 without allocating.
+		## The other reference's entries are left alone. Overwriting or mapping
+		## the values of a shared dictionary gives the result entries of its own,
+		## but it still shares the original's hash table.
 		clear : Dict(k, v) -> Dict(k, v)
 		clear = |dict| match dict {
 			HashMap(data) => {
 				entries = List.clear(data.entries)
-				if List.capacity(entries) == 0 {
-					# The entries were shared (or held no room), so the cleared
-					# dictionary has no room either: drop the bucket table
-					# rather than copy it.
+				# When the entries left no room there is nothing to keep a table
+				# for. Otherwise the table is cleared by the same rule as the
+				# entries, so one another reference holds is dropped, not copied.
+				buckets = if (List.capacity(entries) == 0) [] else List.clear(data.buckets)
+				if List.capacity(buckets) == 0 {
 					HashMap({ entries, buckets: [], max_entries_before_grow: 0, shifts: dict_shifts_for_current_seed(dict_initial_shifts) })
 				} else {
-					room = List.capacity(entries).min(data.max_entries_before_grow)
-					table = { buckets: data.buckets, max_entries_before_grow: data.max_entries_before_grow, shifts: data.shifts }
-					metadata = dict_empty_table(table, room, room)
 					HashMap({
 						entries,
-						buckets: metadata.buckets,
-						max_entries_before_grow: metadata.max_entries_before_grow,
-						shifts: metadata.shifts,
+						buckets: dict_append_empty_buckets(buckets, dict_bucket_count_for_shifts(data.shifts)),
+						max_entries_before_grow: data.max_entries_before_grow,
+						shifts: dict_shifts_for_current_seed(data.shifts),
 					})
 				}
 			}
@@ -7141,7 +7141,7 @@ Builtin :: [].{
 					HashMap({ entries, buckets: data.buckets, max_entries_before_grow: data.max_entries_before_grow, shifts: data.shifts })
 				} else {
 					table = { buckets: data.buckets, max_entries_before_grow: data.max_entries_before_grow, shifts: data.shifts }
-					metadata = dict_empty_table(table, List.capacity(entries), kept)
+					metadata = dict_empty_table(table, kept)
 					if List.is_empty(metadata.buckets) {
 						Dict.empty()
 					} else {
@@ -24672,32 +24672,33 @@ dict_allocate_buckets_for_capacity = |requested| {
 	}
 }
 
-# Returns an empty bucket table to fill for an entry list with room for
-# `entries_capacity` entries. The given table is emptied in place when nothing
-# else refers to it and it is no larger than that room calls for. Otherwise it
-# is released, and the result is a new table for `needed` entries, so neither a
-# shared table nor one that has outlived its entry list's room is ever copied.
-dict_empty_table : Dict.DictMetadata, U64, U64 -> Dict.DictMetadata
-dict_empty_table = |table, entries_capacity, needed| {
-	room = entries_capacity.min(table.max_entries_before_grow)
-	fits = dict_actual_shifts(table.shifts) >= dict_shifts_for_capacity(room)
+# Returns an empty bucket table to fill with `needed` entries. The given table is
+# emptied in place when nothing else refers to it. Otherwise the result is a new
+# table sized for those entries, so a shared table is never copied.
+dict_empty_table : Dict.DictMetadata, U64 -> Dict.DictMetadata
+dict_empty_table = |table, needed| {
 	buckets = list_map_prepare_reuse(table.buckets)
-	if fits and list_owned_unique(buckets) == 1 {
-		bucket_count = List.len(buckets)
-		var $emptied = buckets
-		var $index = 0
-		while $index < bucket_count {
-			$emptied = list_move_in_unsafe($emptied, $index, dict_empty_bucket)
-			$index = $index + 1
-		}
+	if list_owned_unique(buckets) == 1 {
 		{
-			buckets: $emptied,
+			buckets: dict_append_empty_buckets(List.clear(buckets), dict_bucket_count_for_shifts(table.shifts)),
 			max_entries_before_grow: table.max_entries_before_grow,
 			shifts: dict_shifts_for_current_seed(table.shifts),
 		}
 	} else {
 		dict_allocate_buckets_for_capacity(needed)
 	}
+}
+
+# Appends `count` empty buckets to a bucket list known to have room for them.
+dict_append_empty_buckets : List(Dict.DictBucket), U64 -> List(Dict.DictBucket)
+dict_append_empty_buckets = |buckets, count| {
+	var $buckets = buckets
+	var $index = 0
+	while $index < count {
+		$buckets = list_append_unsafe($buckets, dict_empty_bucket)
+		$index = $index + 1
+	}
+	$buckets
 }
 
 dict_add_capacity : U64, U64 -> U64

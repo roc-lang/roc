@@ -3990,8 +3990,9 @@ item, ignoring `Skip` steps. `reserve` takes an additional item count;
 `capacity` reports how many items the set holds before growing: the smaller of
 the entry list's room and the hash table's growth threshold, which rounds up to
 a power of two and so can exceed the room `with_capacity` or `reserve` gave the
-entries. `clear` keeps that capacity for a unique set; a shared one clears to an
-empty set with capacity 0 without allocating, as `List.clear` does.
+entries. `clear` keeps that capacity for a unique set; one that shares its
+entries or its hash table clears to an empty set with capacity 0 without
+allocating, as `List.clear` does.
 `release_excess_capacity` rebuilds for the live item count.
 
 ## Source Parsing Boundary
@@ -33072,13 +33073,15 @@ that path.
 and Set filters built on it. When no entry was dropped, every entry kept its
 index, so the bucket table is still right and passes through unread. Otherwise
 the table is rebuilt. `dict_empty_table` picks the table to fill: it empties
-the old one in place when `list_owned_unique` says nothing else refers to it
-and it is no larger than the entry list's room calls for, and otherwise
-allocates one for the entries that were kept, or none when no entry was. A
-shared table is therefore never copied, and a table never outlives the room
-that justified its size. `Dict.clear` picks its table the same way, except that
-a new one is sized for the entry list's room, because a cleared dictionary
-keeps its capacity.
+the old one in place when `list_owned_unique` says nothing else refers to it,
+and otherwise allocates one for the entries that were kept, or none when no
+entry was. A shared table is therefore never copied.
+
+`Dict.clear` runs `List.clear` on the entries and then on the bucket table. The
+two are shared separately: overwriting or mapping the values of a shared
+dictionary copies its entries and leaves the table shared. When either comes
+back with no room, the cleared dictionary has no table and so no capacity, and
+the clear allocates nothing.
 
 `list_map_can_reuse` is not a uniqueness-inference site. Its answer also
 depends on the layout decision below, and `List.map` asks it once per call
