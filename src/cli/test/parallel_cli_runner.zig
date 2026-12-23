@@ -3053,6 +3053,10 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type keeps its codecs outside its function (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_type_codecs.roc", .exit = .success, .stdout_exact = local_type_codecs_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type keeps its codecs outside its function (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_type_codecs.roc", .exit = .success, .stdout_exact = local_type_codecs_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type keeps its codecs outside its function (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_type_codecs.roc", .exit = .success, .stdout_exact = local_type_codecs_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type reads local names for functions outside its function (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_method_names.roc", .exit = .success, .stdout_exact = local_method_names_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type reads local names for functions outside its function (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_method_names.roc", .exit = .success, .stdout_exact = local_method_names_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type reads local names for functions outside its function (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_method_names.roc", .exit = .success, .stdout_exact = local_method_names_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type reads local names for functions outside its function (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_method_names.roc", .exit = .success, .stdout_exact = local_method_names_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: another module calls recursive definitions that share requirements (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/recursive_group_import.roc", .exit = .success, .stdout_exact = recursive_group_import_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: another module calls recursive definitions that share requirements (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/recursive_group_import.roc", .exit = .success, .stdout_exact = recursive_group_import_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: another module calls recursive definitions that share requirements (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/recursive_group_import.roc", .exit = .success, .stdout_exact = recursive_group_import_stdout } } },
@@ -12435,7 +12439,19 @@ fn customDefaultPlatformBuild(
     return null;
 }
 
-/// `test/echo/recursive_group_requirements.roc`'s output.
+/// `test/echo/local_method_names.roc`'s output.
+const local_method_names_stdout =
+    \\zero more zero
+    \\5 2 a!
+    \\0 1 2.0 2.5 9
+    \\8 8
+    \\zero a! more!
+    \\zero 3 text text 5
+    \\done done
+    \\
+;
+
+/// `test/echo/local_type_codecs.roc`'s output.
 const local_type_codecs_stdout =
     \\"l" ["l"] {"v":3} {"v":"s"}
     \\{"inner":"b","v":3} {"inner":"b","v":"s"}
@@ -12447,6 +12463,7 @@ const local_type_codecs_stdout =
     \\
 ;
 
+/// `test/echo/recursive_group_requirements.roc`'s output.
 const recursive_group_requirements_stdout =
     \\{"a":1,"b":"x"}
     \\{"a":"y","b":2}

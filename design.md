@@ -9800,6 +9800,34 @@ instance, instantiated type inputs, and callable representation. This rule
 does not apply to ordinary closures, whose invocation-specific values remain
 runtime captures even when their code is identical.
 
+### Names For Functions In Methods
+
+A value of a type declared in a function body can leave that body, so its
+methods, and the local functions they reach, run where the body's other
+bindings do not exist. A local binding whose right-hand side is itself a name
+(`again = helper`, or an associated `again = helper`) computes nothing: it has
+the type of what it names, generalized the same way, narrowed only by its own
+annotation. Such a chain of names that ends at a top-level binding, or at a
+local function that captures nothing, is no value of the body, and a method may
+read it (Methods Never Capture).
+
+Before any body is checked, `resolveNamesMethodsRead` makes each lookup of such
+a name, in a method or in a local function a method reaches, a lookup of what
+the chain ends at, and takes the name out of the captures of the closures there.
+Those functions then depend on no binding of the body, so promotion,
+compile-time evaluation and lowering see an ordinary reference to a procedure or
+a constant. The step reads canonical IR alone and is confined to modules that
+declare a method in a function body. A lookup written with a name whose chain
+has an annotation keeps the first annotated name (`annotated_name_uses`), and
+checking also relates the lookup's type to an instance of that annotation's
+scheme; the names before it in the chain have the same type. The type variables
+and local types the annotation names count as references by the function that
+reads the name. A lookup of an associated name through a type alias is resolved
+when checking resolves the alias. A chain that reaches a value of the body is
+left as written, and is reported as a capture. A right-hand side that is itself
+a name also stays as written: a method bound to one is dispatched to through the
+chain, as an exact procedure alias.
+
 ### Body-Local Type Context
 
 A type declared in a function body can depend on the type variables of the
@@ -17938,7 +17966,13 @@ defaulting, then drains grounded copied requirements together with local codec
 constraint production to quiescence. Capture transfers a settled local codec
 to the boundary's private queue instead of creating an evidence parameter;
 validation can create further owned requirements, so capture follows each drain.
-Each exact codec relation transfers once. After generalization, capture consumes
+Each exact codec relation transfers once. A codec or method selected while
+draining can state requirements on a literal its own body passes on, and copies
+that literal into the boundary's pool after the pool's literals took their
+defaults. The boundary gives those copies their defaults by the same rule, only
+over the pool entries added since the last round, and drains again until a
+drain adds no literal (`defaultLiteralsAtGeneralizationBoundaryMultiRoot`).
+After generalization, capture consumes
 the candidates rank adjustment decided. The boundary owner is otherwise
 quiescent, and no shape is revalidated just to freeze its final contract.
 If an outer receiver grounds only during module finalization, after its

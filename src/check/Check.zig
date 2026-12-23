@@ -1652,6 +1652,15 @@ type_decl_generation_frames: std.ArrayListUnmanaged(TypeDeclGenerationFrame) = .
 /// Built on first use by local method resolution, body-local type contexts,
 /// or diagnostic provenance tracing.
 local_decl_by_pattern: collections.DenseMapUnmanaged(CIR.Pattern.Idx, CIR.Statement.Idx) = .empty,
+/// What each local name for a top-level binding or a local function names
+/// (`resolveNamesMethodsRead`).
+local_name_targets: collections.DenseMapUnmanaged(CIR.Pattern.Idx, LocalNameTarget) = .empty,
+/// The annotated local name each lookup resolved through one was written
+/// with, whose annotation the lookup's type also satisfies.
+annotated_name_uses: collections.DenseMapUnmanaged(CIR.Expr.Idx, CIR.Pattern.Idx) = .empty,
+/// The scheme each annotated local name's annotation declares, for the
+/// lookups in `annotated_name_uses`.
+annotated_name_schemes: collections.DenseMapUnmanaged(CIR.Pattern.Idx, Var) = .empty,
 /// Whether the declaration index has been built, including an empty index.
 local_decls_indexed: bool = false,
 /// Reusable scratch for the receiver-embedding walk of recursive-dispatch
@@ -2405,6 +2414,9 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .checked_polymorphic_bindings = .keyed,
     .type_decl_generation_frames = .frame_stack,
     .local_decl_by_pattern = .keyed,
+    .local_name_targets = .keyed,
+    .annotated_name_uses = .keyed,
+    .annotated_name_schemes = .keyed,
     .local_decls_indexed = .keyed,
     .scratch_embed_active_pairs = .scratch,
     .scratch_embed_memo = .scratch,
@@ -6871,6 +6883,174 @@ const LocalMethod = struct {
     name: Ident.Idx,
 };
 
+/// Collect the methods of the types declared in function bodies. An
+/// associated value that is not a local procedure is no method: nothing
+/// dispatches to it, and it is a value of the body declaring its type like any
+/// other local binding.
+fn collectLocalMethods(self: *Self, methods: *std.AutoArrayHashMapUnmanaged(CIR.Pattern.Idx, LocalMethod)) Allocator.Error!void {
+    for (self.cir.method_defs.entries.items()) |entry| {
+        if (self.cir.store.nodes.get(entry.value.type_node_idx).tag != .statement_decl) continue;
+        if ((try self.localProcedureTargetPattern(self.cir, entry.value)) == null) continue;
+        const decl = self.cir.store.statementView(@fromBackingInt(@intCast(@backingInt(entry.value.type_node_idx)))).s_decl.decode();
+        try methods.put(self.gpa, decl.pattern, .{ .expr = decl.expr, .name = entry.key.methodIdent() });
+    }
+}
+
+/// What a local name whose right-hand side is itself a name stands for: the
+/// top-level binding or local function its chain of names ends at.
+const LocalNameTarget = struct {
+    pattern: CIR.Pattern.Idx,
+    /// The first annotated name of the chain. The names before it have its
+    /// type, so its annotation is all the chain adds to the target's type.
+    annotated: ?CIR.Pattern.Idx,
+};
+
+/// Make every lookup in code that can run outside the function declaring it
+/// read what a local name stands for rather than the name (design.md "Names
+/// For Functions In Methods"). That code is each method of a type declared in
+/// a function body, and each local function such a method reaches. A local
+/// name bound to another name computes nothing, so the lookup means the same,
+/// and it no longer needs the declaring function's scope. A name that reaches
+/// a value of that function stays as written, for `rejectCapturingMethods` to
+/// report. Runs before any body is checked, on the canonical IR alone.
+fn resolveNamesMethodsRead(self: *Self) Allocator.Error!void {
+    if (!try self.moduleDeclaresLocalMethods()) return;
+    const gpa = self.gpa;
+    // A type's context reads the annotations of the names its methods use.
+    try self.decideLocalTypeContexts();
+
+    var methods: std.AutoArrayHashMapUnmanaged(CIR.Pattern.Idx, LocalMethod) = .empty;
+    defer methods.deinit(gpa);
+    try self.collectLocalMethods(&methods);
+
+    var captures = LocalFunctionCaptures{ .checker = self, .methods = &methods };
+    defer captures.deinit();
+    for (self.cir.method_defs.entries.items()) |entry| {
+        if (self.cir.store.nodes.get(entry.value.type_node_idx).tag != .statement_decl) continue;
+        const decl = self.cir.store.statementView(@fromBackingInt(@intCast(@backingInt(entry.value.type_node_idx)))).s_decl.decode();
+        try captures.collectOuterRefs(decl.expr);
+    }
+    try captures.settle();
+
+    for (self.cir.method_defs.entries.items()) |entry| {
+        if (self.cir.store.nodes.get(entry.value.type_node_idx).tag != .statement_decl) continue;
+        const decl = self.cir.store.statementView(@fromBackingInt(@intCast(@backingInt(entry.value.type_node_idx)))).s_decl.decode();
+        try self.recordLocalNameTarget(&captures, decl.pattern);
+    }
+    for (captures.refs.keys()) |pattern| try self.recordLocalNameTarget(&captures, pattern);
+    if (self.local_name_targets.count() == 0) return;
+
+    var scope: LexicalScope = .{};
+    defer scope.deinit(gpa);
+    for (methods.values()) |method| try self.resolveNamesInFunction(method.expr, &scope);
+    for (captures.refs.keys()) |pattern| {
+        if (captures.reached.contains(pattern)) continue;
+        try self.resolveNamesInFunction((try captures.functionLikeExpr(pattern)).?, &scope);
+    }
+}
+
+/// Record what `name` stands for when its right-hand side is another name and
+/// the chain it starts ends at a top-level binding or a local function that
+/// captures nothing.
+fn recordLocalNameTarget(self: *Self, captures: *LocalFunctionCaptures, name: CIR.Pattern.Idx) Allocator.Error!void {
+    var pattern = name;
+    var annotated: ?CIR.Pattern.Idx = null;
+    // Each hop follows one local binding, and a chain can visit each at most
+    // once before repeating, so the node count bounds the walk.
+    var remaining: usize = self.cir.store.nodes.len();
+    while (remaining > 0) : (remaining -= 1) {
+        if (self.patternIsTopLevel(pattern)) break;
+        const statement = (try self.localDeclForPattern(pattern)) orelse return;
+        const decl = self.cir.store.statementView(statement).s_decl.decode();
+        const rhs_kind = self.cir.store.exprKind(decl.expr);
+        if (rhs_kind == .e_lambda or rhs_kind == .e_closure) {
+            if (!captures.methods.contains(pattern) and captures.valueReachedBy(pattern) != null) return;
+            break;
+        }
+        if (rhs_kind != .e_lookup_local) return;
+        if (annotated == null and decl.anno != null) annotated = pattern;
+        pattern = self.cir.store.exprView(decl.expr).e_lookup_local.get(.pattern_idx);
+    } else return;
+    if (pattern == name) return;
+    try self.local_name_targets.put(self.gpa, name, .{ .pattern = pattern, .annotated = annotated });
+}
+
+/// Resolve the names a function reads from outside itself, in its body and in
+/// the captures of its closures. A right-hand side that is itself a name binds
+/// no function of its own and stays as written.
+fn resolveNamesInFunction(self: *Self, function: CIR.Expr.Idx, scope: *LexicalScope) Allocator.Error!void {
+    const function_kind = self.cir.store.exprKind(function);
+    if (function_kind != .e_lambda and function_kind != .e_closure) return;
+    try self.collectLexicalScope(function, scope);
+    for (scope.order.items) |expr| {
+        if (self.localLookupPattern(expr)) |pattern| {
+            if (scope.patterns.contains(pattern)) continue;
+            _ = try self.resolveLocalNameLookup(expr, pattern);
+        } else if (self.cir.store.exprAs(expr, .e_closure)) |closure| {
+            const closure_captures = self.cir.store.sliceCaptures(closure.captures);
+            var kept: u32 = 0;
+            for (closure_captures) |capture| {
+                const pattern = self.cir.store.getCapture(capture).pattern_idx;
+                if (!scope.patterns.contains(pattern) and self.local_name_targets.contains(pattern)) continue;
+                closure_captures[kept] = capture;
+                kept += 1;
+            }
+            self.cir.store.shrinkClosureCaptures(expr, kept);
+        }
+    }
+}
+
+/// Make a lookup of a local name read what the name stands for.
+fn resolveLocalNameLookup(self: *Self, expr: CIR.Expr.Idx, name: CIR.Pattern.Idx) Allocator.Error!void {
+    const target = self.local_name_targets.get(name) orelse return;
+    if (target.annotated) |annotated| try self.annotated_name_uses.put(self.gpa, expr, annotated);
+    self.cir.store.replaceExprWithLocalLookup(expr, target.pattern);
+}
+
+/// Relate a lookup written with an annotated local name to an instance of the
+/// scheme the annotation declares. The annotation names type variables and
+/// types of the functions around it exactly as one in the looking function
+/// would, so those references are recorded for the functions being checked.
+/// Returns false when the annotated name binds nothing.
+fn checkAnnotatedNameUse(self: *Self, expr: CIR.Expr.Idx, name: CIR.Pattern.Idx, env: *Env) Allocator.Error!bool {
+    if (self.rejected_value_annotations.contains(name) or try self.binderIsErroneous(name)) return false;
+    const statement = (try self.localDeclForPattern(name)) orelse
+        base.invariant("type checker invariant violated: an annotated local name has no declaration", .{});
+    const annotation = self.cir.store.statementView(statement).s_decl.get(.anno) orelse
+        base.invariant("type checker invariant violated: an annotated local name's declaration has no annotation", .{});
+
+    const gpa = self.gpa;
+    var named: LocalTypeContextInputs = .{};
+    defer named.deinit(gpa);
+    var work: std.ArrayListUnmanaged(LocalTypeContextWalkItem) = .empty;
+    defer work.deinit(gpa);
+    var walked_bindings: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty;
+    defer walked_bindings.deinit(gpa);
+    var scratch_patterns: std.ArrayList(CIR.Pattern.Idx) = .empty;
+    defer scratch_patterns.deinit(gpa);
+    try work.append(gpa, .{ .annotation = annotation });
+    while (work.pop()) |item| try self.walkLocalTypeContextItem(item, statement, &named, &work, &walked_bindings, &scratch_patterns);
+    for (named.lookups.items) |rigid| {
+        if (named.intros.contains(rigid) or self.isPlatformAbstractTypeBinder(rigid)) continue;
+        try self.noteRigidVarLookupForLocalProcedures(rigid);
+    }
+    for (named.named.items) |decl| try self.noteTypeDeclReferenceForLocalProcedures(decl);
+
+    const scheme = self.annotated_name_schemes.get(name) orelse try self.declareAnnotatedNameScheme(name, annotation, env);
+    const instantiated = try self.instantiateBindingVar(scheme, env, .use_last_var, .none);
+    _ = try self.unify(ModuleEnv.varFrom(expr), instantiated, env);
+    return true;
+}
+
+/// Declare the scheme of an annotated local name that methods read. It is a
+/// copy disjoint from the declaration's own annotation, which the declaration
+/// generates when it is checked (`predeclareAnnotationScheme`).
+fn declareAnnotatedNameScheme(self: *Self, name: CIR.Pattern.Idx, annotation: CIR.Annotation.Idx, env: *Env) Allocator.Error!Var {
+    const scheme = try self.predeclareAnnotationScheme(annotation, env);
+    try self.annotated_name_schemes.put(self.gpa, name, scheme.scheme_var);
+    return scheme.scheme_var;
+}
+
 /// POLICY: methods never capture (design.md "Methods Never Capture"). A
 /// method of a type declared in a function body may not refer to a value
 /// bound in an enclosing function body, directly or through a local function
@@ -6887,15 +7067,7 @@ fn rejectCapturingMethods(self: *Self) Allocator.Error!void {
 
     var methods: std.AutoArrayHashMapUnmanaged(CIR.Pattern.Idx, LocalMethod) = .empty;
     defer methods.deinit(self.gpa);
-    for (self.cir.method_defs.entries.items()) |entry| {
-        if (self.cir.store.nodes.get(entry.value.type_node_idx).tag != .statement_decl) continue;
-        const decl = self.cir.store.statementView(@fromBackingInt(@intCast(@backingInt(entry.value.type_node_idx)))).s_decl.decode();
-        // An associated value that is not a local procedure is no method:
-        // nothing dispatches to it, and it is a value of the body declaring
-        // its type like any other local binding.
-        if ((try self.localProcedureTargetPattern(self.cir, entry.value)) == null) continue;
-        try methods.put(self.gpa, decl.pattern, .{ .expr = decl.expr, .name = entry.key.methodIdent() });
-    }
+    try self.collectLocalMethods(&methods);
     // Reports follow source order.
     const SourceOrder = struct {
         checker: *Self,
@@ -17239,6 +17411,8 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
         });
     }
 
+    try self.resolveNamesMethodsRead();
+
     // Set the rank to be outermost
     try env.var_pool.pushRank();
     std.debug.assert(env.rank() == .outermost);
@@ -23995,6 +24169,8 @@ pub fn checkExprRepl(self: *Self, expr_idx: CIR.Expr.Idx) std.mem.Allocator.Erro
     // annotation is generated (their rows are kept as written rather than
     // implicitly opened by polarity).
     try self.collectHostBoundaryAnnotations();
+
+    try self.resolveNamesMethodsRead();
 
     // Copy builtin types into this module's type store
     try self.copyBuiltinTypes();
@@ -35927,6 +36103,13 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
         .e_lookup_local => |lookup| blk: {
             const pat_var = ModuleEnv.varFrom(lookup.pattern_idx);
 
+            if (self.annotated_name_uses.get(expr_idx)) |name| {
+                if (!try self.checkAnnotatedNameUse(expr_idx, name, env)) {
+                    try self.markErroneousNameUse(expr_idx, expr_var);
+                    break :blk;
+                }
+            }
+
             const mb_processing_def = self.topLevelPattern(lookup.pattern_idx);
             const mb_referenced_def: ?CIR.Def = if (mb_processing_def) |processing_def|
                 self.cir.store.getDef(processing_def.def_idx)
@@ -37801,6 +37984,10 @@ fn startStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *S
                 };
                 try self.registerPredeclaredSlots(decl_stmt.anno.?, scheme);
                 try self.predeclared_local_annotations.put(self.gpa, decl_stmt.pattern, decl_stmt.anno.?);
+            }
+
+            if (self.local_name_targets.get(decl_stmt.pattern)) |target| {
+                if (target.annotated == decl_stmt.pattern) _ = try self.declareAnnotatedNameScheme(decl_stmt.pattern, decl_stmt.anno.?, env);
             }
 
             const decl_pattern_var: Var = ModuleEnv.varFrom(decl_stmt.pattern);
@@ -45309,6 +45496,7 @@ fn checkLocalAssociatedLookup(
                 break :decl self.cir.store.statementView(statement).s_decl.get(.pattern);
             };
             self.cir.store.replaceExprWithLocalLookup(expr_idx, pattern);
+            try self.resolveLocalNameLookup(expr_idx, pattern);
             return true;
         }
     }

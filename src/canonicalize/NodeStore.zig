@@ -2630,6 +2630,15 @@ pub fn replaceExprWithLocalLookup(
     store.nodes.set(node_idx, node);
 }
 
+/// Keeps only the first `len` captures of a closure.
+pub fn shrinkClosureCaptures(store: *NodeStore, expr_idx: CIR.Expr.Idx, len: u32) void {
+    const node = store.nodes.get(@fromBackingInt(@intCast(@backingInt(expr_idx))));
+    std.debug.assert(node.tag == .expr_closure);
+    const closure = &store.closure_data.items()[node.getPayload().expr_closure.closure_data_idx];
+    std.debug.assert(len <= closure.captures_len);
+    closure.captures_len = len;
+}
+
 /// Replaces an imported-type associated lookup with its exact checked target.
 pub fn replaceExprWithResolvedAssociatedLookup(
     store: *NodeStore,
