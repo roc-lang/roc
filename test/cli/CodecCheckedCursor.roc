@@ -966,14 +966,16 @@ expect {
 
 # An optional field's slot and the value it holds are at one checked cursor, so
 # a parser still records the field names of a record held there.
-OptionalPoint := { x : I64, note? : { text : Str } }.{ parser_for : _ }
+OptionalPoint := { x : I64, note ?: { text : Str } }.{
+	parser_for : _
+}
 
 OptionalRecords : {
-	a? : { n : I64 },
-	b? : { c? : { d? : I64 } },
-	e? : (I64, { s : Str }),
-	f? : OptionalPoint,
-	g : List({ h? : { i : Bool } }),
+	a ?: { n : I64 },
+	b ?: { c ?: { d ?: I64 } },
+	e ?: (I64, { s : Str }),
+	f ?: OptionalPoint,
+	g : List({ h ?: { i : Bool } }),
 }
 
 parse_optional_records : Str -> Try(OptionalRecords, _)
