@@ -42246,6 +42246,9 @@ const SchemeUseCopies = struct {
     indexed: bool = false,
     /// The last recorded copy of each class.
     by_source: collections.DenseMap(Var, u32),
+    /// The tail of each copy with a tag its closed row lacks. Uses whose
+    /// copies were related share one, and the mismatch is reported once.
+    rejected: collections.DenseMap(Var, void),
     copies: std.ArrayListUnmanaged(Copy) = .empty,
 
     const Copy = struct {
@@ -42256,6 +42259,7 @@ const SchemeUseCopies = struct {
 
     fn deinit(self: *SchemeUseCopies, gpa: Allocator) void {
         self.by_source.deinit();
+        self.rejected.deinit();
         self.copies.deinit(gpa);
     }
 
@@ -42344,17 +42348,17 @@ fn closeRowCopies(self: *Self, copies: *SchemeUseCopies, rows: *std.ArrayListUnm
             // Closing the copy changes the class its own copies are found by.
             const own_copies = rows.items.len;
             try self.takeCopiedRowParts(copy.var_, copies, rows);
-            if (!try self.closeRowCopy(copied.row, copy, env)) rows.shrinkRetainingCapacity(own_copies);
+            if (!try self.closeRowCopy(copied.row, copy, &copies.rejected, env)) rows.shrinkRetainingCapacity(own_copies);
         }
     }
 }
 
 /// Close a use's copy of the closed row `source` as `source` is closed.
-/// Returns false when the copy is erroneous, which it becomes when the use gave
-/// it a tag `source` lacks: that is a type mismatch of the use. A row the copy
-/// was related to shares its tail but not the copied variable, so both are
-/// erroneous.
-fn closeRowCopy(self: *Self, source: Var, copy: SchemeUseCopies.Copy, env: *Env) Allocator.Error!bool {
+/// Returns false when the copy is erroneous, or the use gave it a tag `source`
+/// lacks. That is a type mismatch of the use. The use is then erroneous and its copy stays as
+/// the use made it, so the requirements the use copied still have a type every
+/// relation of theirs agrees with.
+fn closeRowCopy(self: *Self, source: Var, copy: SchemeUseCopies.Copy, rejected: *collections.DenseMap(Var, void), env: *Env) Allocator.Error!bool {
     const copy_tail = self.types.resolveVar(self.tagRowTail(copy.var_));
     switch (copy_tail.desc.content) {
         .flex => {},
@@ -42369,18 +42373,18 @@ fn closeRowCopy(self: *Self, source: Var, copy: SchemeUseCopies.Copy, env: *Env)
         return true;
     }
 
+    const record = self.cir.scheme_uses.items()[copy.record];
+    if (record.node_idx != 0) try self.markErroneousValueExpr(@fromBackingInt(record.node_idx));
+    if ((try rejected.getOrPut(copy_tail.var_)).found_existing) return false;
+
     const relation = try self.runUnify(closed, copy.var_, env, &ownedRelationOptions(.none, .construction, .ordinary, .none));
     std.debug.assert(!relation.isAccepted());
     // The report names the whole type the use gave the definition beside the
     // definition's own.
-    const record = self.cir.scheme_uses.items()[copy.record];
     const is_value_use = record.slot_kind == @backingInt(ModuleEnv.SchemeUseRecord.Slot.value_use);
     const use_var: Var = @fromBackingInt(if (is_value_use) record.node_idx else record.slot_data);
     const problem_idx = try self.appendTypeMismatch(use_var, @fromBackingInt(record.scheme_root), .none);
     self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.actual_region = self.getRegionAt(use_var);
-    if (record.node_idx != 0) try self.markErroneousValueExpr(@fromBackingInt(record.node_idx));
-    try self.markErroneous(copy.var_);
-    if (self.types.resolveVar(copy_tail.var_).var_ != self.types.resolveVar(copy.var_).var_) try self.markErroneous(copy_tail.var_);
     return false;
 }
 
@@ -42624,35 +42628,39 @@ fn appendConstraintSignatures(self: *Self, constraints: StaticDispatchConstraint
 /// nothing (design.md "Deferred requirement callables").
 fn linkPendingMethodChoices(self: *Self) Allocator.Error!void {
     if (self.uses_with_deferred_callables.items.len == 0) return;
-    var linked: usize = 0;
-    while (true) {
-        // Linking a use can record receivers of its own, after these.
-        const receivers = try self.pendingMethodReceivers();
-        if (linked == receivers.len) break;
-        for (linked..receivers.len) |index| {
+    // Linking a use can record receivers of its own.
+    var linked_any = true;
+    while (linked_any) {
+        linked_any = false;
+        const receivers = (try self.pendingMethodReceivers()).len;
+        for (0..receivers) |index| {
             const constraints = switch (self.types.resolveVar(self.pending_method_receivers.items[index]).desc.content) {
                 .flex => |flex| flex.constraints,
                 .rigid => |rigid| rigid.constraints,
                 .alias, .structure, .field_presence, .err => continue,
             };
-            try self.linkConstraintUses(constraints);
+            if (try self.linkConstraintUses(constraints)) linked_any = true;
         }
-        linked = receivers.len;
     }
     var index: usize = 0;
     while (index < self.pending_scheme_requirement_dispatchers.items.len) : (index += 1) {
-        try self.linkConstraintUses(self.instantiation_dispatchers.items[self.pending_scheme_requirement_dispatchers.items[index]].constraints);
+        _ = try self.linkConstraintUses(self.instantiation_dispatchers.items[self.pending_scheme_requirement_dispatchers.items[index]].constraints);
     }
 }
 
-/// Link the deferred callables of every use that owns one of `constraints`.
-fn linkConstraintUses(self: *Self, constraints: StaticDispatchConstraint.SafeList.Range) Allocator.Error!void {
+/// Link the deferred callables of every use that owns one of `constraints`,
+/// and return whether there was one to link.
+fn linkConstraintUses(self: *Self, constraints: StaticDispatchConstraint.SafeList.Range) Allocator.Error!bool {
+    var linked_any = false;
     var remaining = self.types.static_dispatch_constraints.iterRange(constraints);
     while (remaining.next()) |constraint| {
         const use_idx = self.use_instance_by_fn_var.get(constraint.fn_var) orelse continue;
-        if (self.use_instances.items[use_idx].state == .replayed) continue;
+        const use = self.use_instances.items[use_idx];
+        if (use.state == .replayed or use.deferred_linked) continue;
         try self.linkUseCallables(.checker, use_idx);
+        linked_any = true;
     }
+    return linked_any;
 }
 
 /// Append the function type of each static-dispatch constraint `receiver`
@@ -42678,6 +42686,9 @@ fn pendingMethodReceivers(self: *Self) Allocator.Error![]const Var {
         try self.pending_method_receivers.append(self.gpa, candidate.var_);
     }
     self.pending_method_receivers_taken = self.ambiguity_candidates.items.len;
+    // A receiver is recorded each time it gains a constraint.
+    var seen = self.reach_marks.acquire();
+    defer self.reach_marks.release(&seen);
     var kept: usize = 0;
     for (self.pending_method_receivers.items) |receiver| {
         const resolved = self.types.resolveVar(receiver);
@@ -42688,6 +42699,7 @@ fn pendingMethodReceivers(self: *Self) Allocator.Error![]const Var {
             .alias, .structure, .field_presence, .err => false,
         };
         if (!pending) continue;
+        if (try seen.testAndInsert(resolved.var_)) continue;
         self.pending_method_receivers.items[kept] = receiver;
         kept += 1;
     }
@@ -42929,16 +42941,21 @@ fn exhaustivenessAwaitsMethodChoice(
     for (payloads) |payload| {
         if (judgment == .at_site or self.enclosingScopeKeeps(payload, &enclosing, env)) awaits = true;
     }
-    if (result.ext_vars_to_close.len == 0) return awaits;
-    try self.appendPendingMethodChoiceSignatures(&.{scrutinee}, env, &signature_vars);
-    if (signature_vars.items.len == 0) return awaits;
-    var decided: collections.DenseMapUnmanaged(Var, void) = .empty;
-    defer decided.deinit(self.gpa);
-    try self.collectReachedVars(signature_vars.items, &decided);
+    // Every variable any pending method choice decides, collected for the
+    // first row that an enclosing scope's choice does not already decide.
+    var decided: ?collections.DenseMapUnmanaged(Var, void) = null;
+    defer if (decided) |*vars| vars.deinit(self.gpa);
     for (result.ext_vars_to_close) |row| {
-        const resolved = self.types.resolveVar(row);
-        if (!decided.contains(resolved.var_)) continue;
-        if (judgment == .boundary and !self.enclosingScopeKeeps(resolved.var_, &enclosing, env)) continue;
+        const row_root = self.types.resolveVar(row).var_;
+        if (!enclosing.contains(row_root)) {
+            if (judgment == .boundary and !self.enclosingScopeKeeps(row_root, &enclosing, env)) continue;
+            if (decided == null) {
+                decided = .empty;
+                try self.appendPendingMethodChoiceSignatures(&.{scrutinee}, env, &signature_vars);
+                try self.collectReachedVars(signature_vars.items, &decided.?);
+            }
+            if (!decided.?.contains(row_root)) continue;
+        }
         try waiting_rows.append(self.gpa, row);
         awaits = true;
     }
@@ -43107,6 +43124,7 @@ fn judgePostponedExhaustivenessAtBoundary(self: *Self, env: *Env) Allocator.Erro
             if (@backingInt(postponed.rank) >= @backingInt(rank)) break postponed.first_use;
         } else return,
         .by_source = .init(self.gpa),
+        .rejected = .init(self.gpa),
     };
     defer copies.deinit(self.gpa);
     try self.generalizer.adjustEscapes(&env.var_pool);
@@ -43145,7 +43163,7 @@ fn judgePostponedExhaustivenessAtModuleEnd(self: *Self, env: *Env) Allocator.Err
     self.postponed_exhaustiveness.clearRetainingCapacity();
     var first_use: u32 = std.math.maxInt(u32);
     for (self.module_end_exhaustiveness.items) |postponed| first_use = @min(first_use, postponed.first_use);
-    var copies: SchemeUseCopies = .{ .first_use = first_use, .by_source = .init(self.gpa) };
+    var copies: SchemeUseCopies = .{ .first_use = first_use, .by_source = .init(self.gpa), .rejected = .init(self.gpa) };
     defer copies.deinit(self.gpa);
     for (self.module_end_exhaustiveness.items) |postponed| {
         const verdict = try self.judgePostponedSite(postponed, &copies, .module_end, env);
@@ -51259,9 +51277,10 @@ fn nestedTemplateEscapes(
 /// has been decided from the uses' records. Every dispatch the nested body
 /// makes through the template then names the receiver's one published
 /// requirement of that method. The live requirement holds an instance of the
-/// template, so the identification establishes unless a rejected use left that
-/// instance erroneous (`closeRowCopy`). The nested body's dispatch then has no
-/// requirement to name and is rejected with the use.
+/// template, so the identification establishes unless a use whose mismatch is
+/// already reported gave that instance a tag the template's closed row lacks
+/// (`closeRowCopy`). The nested body's dispatch then has no requirement to name
+/// and is rejected too.
 ///
 /// Identifying a template identifies the nested definition's variables its
 /// callable mentions with the ones a use gave them. Such a variable then
@@ -51297,11 +51316,7 @@ fn identifyReplacedTemplates(self: *Self, env: *Env) Allocator.Error!void {
     for (self.replaced_templates.items) |replaced| {
         if (self.types.resolveVar(replaced.template_fn_var).var_ == self.types.resolveVar(replaced.live_fn_var).var_) continue;
         if (try self.unifyEquivalentGeneralizedCallables(replaced.live_fn_var, replaced.template_fn_var, env)) continue;
-        if (builtin.mode == .debug) {
-            var errors = ErroneousTypeMemo.init(self);
-            defer errors.deinit();
-            std.debug.assert(try errors.contains(replaced.live_fn_var));
-        }
+        std.debug.assert(self.problems.problems.items.len != 0);
         try self.markStaticDispatchFnRejected(replaced.template_fn_var);
     }
 

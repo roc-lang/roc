@@ -15924,7 +15924,9 @@ finds them in the recorded substitutions of the uses checked since the site
 was (`ModuleEnv.SchemeUseRecord`), which are read only when a judgment closes
 such a row. A copy that its use already gave a tag the closed row lacks is a
 type mismatch at that use, reported as the type the use needs beside the
-definition's own, and the copy becomes erroneous.
+definition's own. The use becomes erroneous, but its copy keeps the type the
+use gave it: a requirement the use copied may already be one the enclosing
+definition publishes, and that requirement still needs a type.
 
 The callers of the lambdas around a postponed site still choose what those
 lambdas' signatures reach after they have been checked, so the free-payload
@@ -19752,8 +19754,8 @@ Other solved-graph mutations:
   nested scheme's template between it and a live copy
   (`appendTemplatesBetween`, from `nested_template_links`), with its
   live requirement once no use can instantiate it; the relation establishes
-  unless a use whose copy of a closed row was rejected left the live
-  requirement erroneous (`closeRowCopy`), which Debug builds assert, and the
+  unless a use, whose mismatch is then already reported, gave the live
+  requirement a tag the template's closed row lacks (`closeRowCopy`), and the
   template's dispatch is then rejected too. It then relates each requirement
   an identified variable holds from the nested definition to the copy the
   use's scheme-use record pairs it with
@@ -25880,8 +25882,8 @@ Once module checking has decided polymorphic recursion, nothing reads the
 template as a scheme any more, and each replaced template is identified with
 the live requirement that replaced it (`identifyReplacedTemplates`): the
 live requirement holds an instance of the template, so the identification
-establishes unless an already reported error left that instance erroneous, and
-every dispatch in the nested body then names the
+establishes unless an already reported mismatch gave that instance a tag the
+template's closed row lacks, and every dispatch in the nested body then names the
 receiver's one published requirement, as evidence lookup by callable class
 requires. Nesting can be any depth. A definition between the receiver's
 boundary and the one that calls the method (`h1` around
