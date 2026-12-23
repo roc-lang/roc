@@ -19406,10 +19406,9 @@ fn claimPatternBinder(self: *Self, ident: Ident.Idx, region: Region) std.mem.All
 }
 
 /// Whether a pattern binder named `ident` would bind a `var`: the name is
-/// spelled as one, with the `$` prefix, or it names a `var` in scope.
+/// spelled as one, with the `$` or `_$` prefix, or it names a `var` in scope.
 fn bindsVar(self: *Self, ident: Ident.Idx) bool {
-    const name = self.env.getIdent(ident);
-    if (name.len > 0 and name[0] == '$') return true;
+    if (nameIsVarSpelling(self.env.getIdent(ident))) return true;
     const existing = self.scopeFindBinding(.ident, ident) orelse return false;
     return self.isVarPattern(existing.pattern_idx);
 }
@@ -19437,9 +19436,7 @@ fn warnAboutBindingName(
     region: Region,
     mutability: Diagnostic.BindingMutability,
 ) std.mem.Allocator.Error!void {
-    const name = self.env.getIdent(ident);
-    const starts_with_dollar = std.mem.startsWith(u8, name, "$");
-    if (starts_with_dollar == (mutability == .mutable)) return;
+    if (nameIsVarSpelling(self.env.getIdent(ident)) == (mutability == .mutable)) return;
 
     try self.env.pushDiagnostic(.{ .binding_name_does_not_match_mutability = .{
         .ident = ident,
@@ -19448,13 +19445,23 @@ fn warnAboutBindingName(
     } });
 }
 
+/// Whether a name is spelled as a `var`: `$name`, or `_$name` for an
+/// intentionally unused one.
+fn nameIsVarSpelling(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "$") or std.mem.startsWith(u8, name, "_$");
+}
+
 /// Type variables are never reassignable, so the `$` prefix that marks `var`
 /// bindings is not allowed on them. Reported once, where the variable is introduced.
 fn warnAboutDollarTypeVar(self: *Self, ident: Ident.Idx, region: Region) std.mem.Allocator.Error!void {
     const name = self.env.getIdent(ident);
-    if (!std.mem.startsWith(u8, name, "$")) return;
+    if (!nameIsVarSpelling(name)) return;
 
-    const suggested_name = try self.env.insertIdent(Ident.for_text(std.mem.trimStart(u8, name, "$")));
+    const suggested_name = if (std.mem.startsWith(u8, name, "_$")) blk: {
+        const unused_name = try std.fmt.allocPrint(self.env.gpa, "_{s}", .{name[2..]});
+        defer self.env.gpa.free(unused_name);
+        break :blk try self.env.insertIdent(Ident.for_text(unused_name));
+    } else try self.env.insertIdent(Ident.for_text(name[1..]));
     try self.env.pushDiagnostic(.{ .type_var_starting_with_dollar = .{
         .name = ident,
         .suggested_name = suggested_name,

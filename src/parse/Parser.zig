@@ -6576,7 +6576,8 @@ fn runExprStatementKernel(
                         continue :expr_kernel .statement_complete;
                     }
                     self.advance();
-                    if (self.peek() != .LowerIdent) {
+                    // `var _name` parses so the compiler can suggest `_$name`.
+                    if (self.peek() != .LowerIdent and self.peek() != .NamedUnderscore) {
                         last_statement = try self.pushMalformed(AST.Statement.Idx, .var_must_have_ident, self.pos);
                         continue :expr_kernel .statement_complete;
                     }
@@ -7004,7 +7005,8 @@ fn runExprStatementKernel(
                 if (tok == .KwVar) {
                     const start = self.pos;
                     self.advance();
-                    if (self.peek() != .LowerIdent) {
+                    // `var _name` parses so the compiler can suggest `_$name`.
+                    if (self.peek() != .LowerIdent and self.peek() != .NamedUnderscore) {
                         last_pattern = try self.pushMalformed(AST.Pattern.Idx, .var_must_have_ident, self.pos);
                         continue :expr_kernel .pattern_complete;
                     }

@@ -10,11 +10,12 @@ Lowercase names, used by [patterns](pattern-matching) (which include [assignment
 
 - The name is a combination of ASCII letters, numbers, and underscores.
     - Consecutive underscores are allowed, but discouraged stylistically.
-- It must begin with either `_`, `$`, or a lowercase ASCII letter.
+- It must begin with either `_`, `$`, `_$`, or a lowercase ASCII letter.
   - The `$` prefix is only for [reassignment with `var`](statements#reassignment), and must be followed by an ASCII lowercase letter.
   - The `_` prefix is only for naming things that don't actually get used, and must be followed by an ASCII lowercase letter.
     - The compiler will give a warning if a name begins with `_` and is referenced in the same scope.
     - Note that [the `_` pattern](pattern-matching#underscore) is not a name and doesn't actually name anything.
+  - The `_$` prefix combines the two: it's only for a `var` that doesn't actually get used, and must be followed by an ASCII lowercase letter.
 - It can optionally end with `!` if it's naming an [effectful function](functions#effectful-functions).
 
 [Type variables](#type-variables), [record fields](records#fields), and [package shorthands](packages#shorthands) not only follow these rules, but also have the additional restriction that they may not include `$` or `!` anywhere. (All of them may still begin with an underscore to indicate that they are unused.)
@@ -61,6 +62,18 @@ total = |price, _| price * 2
 
 Naming the unused value (as in `_quantity`) can still be worthwhile, because
 the name documents what the value would have been.
+
+A [variable](#variables-with-var) that's never used gets the same warning. Its name
+already begins with `$`, so you put the underscore in front of that:
+
+```roc
+var $count = 0 # Warning: $count is never used
+var _$count = 0 # No warning
+```
+
+The `$` stays, because the name still has to show that it's a `var`. A variable
+that's reassigned but never read is still unused, since nothing ever looks at the
+values it was given.
 
 This warning applies to names inside functions and blocks, including function arguments
 and names introduced by patterns. Top-level names in a module don't get unused warnings.
@@ -184,7 +197,8 @@ type, and giving it a type annotation with a type variable in it is an error. (S
 
 ### `$` prefix
 
-Variable names must begin with `$`. The `$` is part of the name, so `$count` and `count` are
+Variable names must begin with `$`, or with `_$` for a variable that's
+[intentionally unused](#unused-names). The `$` is part of the name, so `$count` and `count` are
 different names.
 
 The `$` prefix makes it easy to tell at a glance which names might have their values

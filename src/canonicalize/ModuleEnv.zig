@@ -3058,7 +3058,11 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
                     try report.headline.addInlineCode("$");
                     try report.headline.addReflowingText(".");
 
-                    const suggested = try std.fmt.allocPrint(allocator, "${s}", .{ident_name});
+                    // An intentionally unused `var` keeps its leading `_` before the `$`.
+                    const suggested = if (std.mem.startsWith(u8, ident_name, "_"))
+                        try std.fmt.allocPrint(allocator, "_${s}", .{ident_name[1..]})
+                    else
+                        try std.fmt.allocPrint(allocator, "${s}", .{ident_name});
                     defer allocator.free(suggested);
                     const owned_suggested = try report.addOwnedString(suggested);
                     try report.document.addReflowingText("Rename this binding and all of its uses to ");
@@ -3076,7 +3080,12 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
                     try report.headline.addKeyword("var");
                     try report.headline.addReflowingText(".");
 
-                    const suggested = if (ident_name.len > 0) ident_name[1..] else ident_name;
+                    // Drop the `$`, keeping the leading `_` of an intentionally unused name.
+                    const suggested = if (std.mem.startsWith(u8, ident_name, "_$"))
+                        try std.fmt.allocPrint(allocator, "_{s}", .{ident_name[2..]})
+                    else
+                        try allocator.dupe(u8, ident_name[1..]);
+                    defer allocator.free(suggested);
                     const owned_suggested = try report.addOwnedString(suggested);
                     try report.document.addReflowingText("Either rename this binding and all of its uses to ");
                     try report.document.addUnqualifiedSymbol(owned_suggested);

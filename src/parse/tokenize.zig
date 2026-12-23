@@ -1841,6 +1841,14 @@ pub const Tokenizer = struct {
                                 tok = .MalformedNamedUnderscoreUnicode;
                             }
                             try self.pushTokenInternedHere(gpa, tok, start, start);
+                        } else if (n == '$' and std.ascii.isLower(self.cursor.peekAt(2) orelse 0)) {
+                            // `_$name`: an intentionally unused `var`
+                            var tag: Token.Tag = .LowerIdent;
+                            self.cursor.pos += 2;
+                            if (!self.cursor.chompIdentGeneral()) {
+                                tag = .MalformedUnicodeIdent;
+                            }
+                            try self.pushTokenInternedHere(gpa, tag, start, start);
                         } else {
                             self.cursor.pos += 1;
                             try self.pushTokenNormalHere(gpa, .Underscore, start);
@@ -2328,6 +2336,12 @@ fn rebuildBufferForTesting(buf: []const u8, tokens: *TokenizedBuffer, alloc: std
                 if (length > 0 and buf[region.start.offset] == '$') {
                     try buf2.append('$');
                     for (1..length) |_| {
+                        try buf2.append('z');
+                    }
+                } else if (length > 2 and buf[region.start.offset] == '_') {
+                    try buf2.append('_');
+                    try buf2.append('$');
+                    for (2..length) |_| {
                         try buf2.append('z');
                     }
                 } else {
@@ -3058,6 +3072,10 @@ test "tokenizer" {
     try testTokenization(gpa, "$123", &[_]Token.Tag{ .MalformedUnknownToken, .Int });
     try testTokenization(gpa, "$ ", &[_]Token.Tag{.MalformedUnknownToken});
     try testTokenization(gpa, "$foo $bar", &[_]Token.Tag{ .LowerIdent, .LowerIdent });
+    try testTokenization(gpa, "_$foo", &[_]Token.Tag{.LowerIdent});
+    try testTokenization(gpa, "_$foo = $bar", &[_]Token.Tag{ .LowerIdent, .OpAssign, .LowerIdent });
+    try testTokenization(gpa, "_$Foo", &[_]Token.Tag{ .Underscore, .UpperIdent });
+    try testTokenization(gpa, "_$", &[_]Token.Tag{ .Underscore, .MalformedUnknownToken });
 
     // Carriage return handling
     try testTokenization(gpa, "a\r\nb", &[_]Token.Tag{ .LowerIdent, .LowerIdent }); // Windows line ending
