@@ -11554,6 +11554,15 @@ does not discard the contract of the local procedure's checked body. Synthetic
 imported schemes and ordinary source bindings retain their producer-authored
 classification through serialization and rechecking.
 
+A method of a body-local type also stays instantiable after that scope closes.
+No source expression names it any more, but the type can leave the scope, in a
+returned value or in a codec requirement the enclosing function captured, and a
+later dispatch on the type selects the method. Its scheme therefore keeps its
+requirements for those uses to copy (`TypeScheme.left_scope`), so a use records
+the same evidence pairs whether it is checked inside the scope or after it.
+Such a scheme is no obligation of its own: its requirements were published when
+the scope closed, and finalization neither publishes nor reports them again.
+
 A generic local declaration binds its own composite evidence parameters. Its
 construction recipe records those entries as `from_scheme`, separately from
 checked callable paths and captured enclosing evidence. Checked use edges
@@ -14858,14 +14867,13 @@ of a body-local type (Body-Local Type Context), as its predeclared scheme does
 (`Check.generatedAnnotationBackup`, `Check.collectEnclosingRigidVars`). Every
 such faithful copy, a predeclared scheme's included, also shares the platform
 abstract types, which belong to the module and which ordinary instantiation
-shares by rank. A binding whose body is rejected takes
-its type from that copy, so a separate copy of the enclosing variable would
-give the binding a type its annotation does not declare: a value's would not
-match the enclosing variable, and a function's would accept every type in
-its place. Identity compares only the flags a copy carries
-(`DescriptorFlags.copied`), so a type whose classes record a defaulting
-decision or a rejection is identical to its own copy and shares it like any
-other.
+shares by rank. A binding whose body is rejected takes its type from that copy,
+so a separate copy of the enclosing variable would give the binding a type its
+annotation does not declare: a value's would not match the enclosing variable,
+and a function's would accept every type in its place. Identity compares only
+the flags a copy carries (`DescriptorFlags.copied`), so a type whose classes
+record a defaulting decision or a rejection is identical to its own copy and
+shares it like any other.
 
 A row the reference itself WRITES as a type argument is decided the same way,
 by composition rather than by inheritance. A declaration's formal stands
@@ -16781,13 +16789,15 @@ methods the ancestor's did, so it requires the relation once more. One such
 step can come from the types a use supplied, so a frame records it
 (`embeds_ancestor`), as ordinary dispatch records its first growth step; a
 relation that takes a second is rejected as Recursive Dispatch
-(`Check.placeCodecDerivation`). Comparing only derivations of one scheme
-requirement is what accepts a format whose methods encode several fixed types,
-each larger than the last: each is a requirement of its own, and the chain
-through them ends. A module has finitely many scheme requirements and type
-constructors, so an endless chain would have to embed the derivations of one
-requirement in each other without end, and every chain is therefore either
-finite or rejected.
+(`Check.placeCodecDerivation`). The scheme's own instance and each of its uses
+walk the chain at variables of their own, so the error is identified by the
+scheme requirement and reported once for it (`Check.reported_codec_chains`).
+Comparing only derivations of one scheme requirement is what accepts a format
+whose methods encode several fixed types, each larger than the last: each is a
+requirement of its own, and the chain through them ends. A module has finitely
+many scheme requirements and type constructors, so an endless chain would have
+to embed the derivations of one requirement in each other without end, and every
+chain is therefore either finite or rejected.
 
 Under `.boxy` the cycle is a dictionary that captures itself: the constructor
 captures its format's local procedures, and the method's own scheme

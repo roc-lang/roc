@@ -12,10 +12,10 @@ fn expectNoErrors(source: []const u8) TestEnv.TestEnvError!void {
     try test_env.assertNoErrors();
 }
 
-fn expectOneError(source: []const u8, title: []const u8) TestEnv.TestEnvError!void {
+fn expectRecursiveDispatches(source: []const u8, comptime count: usize) TestEnv.TestEnvError!void {
     var test_env = try TestEnv.init("Test", source);
     defer test_env.deinit();
-    try test_env.assertOneTypeError(title);
+    try test_env.assertTypeErrorTitles(&@as([count][]const u8, @splat("Recursive Dispatch")));
 }
 
 test "codec derivation chain: parse_str that parses a Str at its own generic state recurs" {
@@ -69,6 +69,13 @@ test "codec derivation chain: a format method that encodes several ever larger f
         \\
         \\R4 : { a : R3 }
         \\
+        \\encode : value, s -> Try(s, [])
+        \\    where [value.encoder_for : Fmt -> (value, s -> Try(s, []))]
+        \\encode = |value, state| {
+        \\    Shape : value
+        \\    (Shape.encoder_for(Fmt.Default))(value, state)
+        \\}
+        \\
         \\Fmt := [Default].{
         \\    rename_field : Fmt, Str -> Str
         \\    rename_field = |_, name| name
@@ -77,18 +84,22 @@ test "codec derivation chain: a format method that encodes several ever larger f
         \\
         \\    encode_str : Str, s -> Try(s, [])
         \\    encode_str = |text, state| {
-        \\        A : R1
-        \\        B : R2
-        \\        C : R3
-        \\        D : R4
+        \\        r1 : R1
+        \\        r1 = { a: "" }
+        \\        r2 : R2
+        \\        r2 = { a: { a: "" } }
+        \\        r3 : R3
+        \\        r3 = { a: { a: { a: "" } } }
+        \\        r4 : R4
+        \\        r4 = { a: { a: { a: { a: "" } } } }
         \\        if text == "a" {
-        \\            (A.encoder_for(Fmt.Default))({ a: "" }, state)
+        \\            encode(r1, state)
         \\        } else if text == "b" {
-        \\            (B.encoder_for(Fmt.Default))({ a: { a: "" } }, state)
+        \\            encode(r2, state)
         \\        } else if text == "c" {
-        \\            (C.encoder_for(Fmt.Default))({ a: { a: { a: "" } } }, state)
+        \\            encode(r3, state)
         \\        } else if text == "d" {
-        \\            (D.encoder_for(Fmt.Default))({ a: { a: { a: { a: "" } } } }, state)
+        \\            encode(r4, state)
         \\        } else {
         \\            Ok(state)
         \\        }
@@ -96,6 +107,7 @@ test "codec derivation chain: a format method that encodes several ever larger f
         \\}
         \\
         \\expect Fmt.encode_str("d", {}) == Ok({})
+        \\expect Fmt.encode_str("a", 1.U8) == Ok(1.U8)
         \\
         \\main! = |_| Ok({})
     );
@@ -134,7 +146,7 @@ test "codec derivation chain: a body-local format method that names the enclosin
 }
 
 test "codec derivation chain: parse_str that parses a Str at an ever larger state is rejected" {
-    try expectOneError(
+    try expectRecursiveDispatches(
         \\Fmt := [Default].{
         \\    parse_str : Fmt, s -> Try({ value : Str, rest : s }, [])
         \\    parse_str = |fmt, state| {
@@ -147,11 +159,11 @@ test "codec derivation chain: parse_str that parses a Str at an ever larger stat
         \\expect Fmt.parse_str(Fmt.Default, {}) == Ok({ value: "", rest: {} })
         \\
         \\main! = |_| Ok({})
-    , "Recursive Dispatch");
+    , 1);
 }
 
 test "codec derivation chain: format methods that encode through each other at an ever larger state are rejected" {
-    try expectOneError(
+    try expectRecursiveDispatches(
         \\Fmt := [Default].{
         \\    encode_str : Str, s -> Try(s, [])
         \\    encode_str = |text, state| {
@@ -169,5 +181,5 @@ test "codec derivation chain: format methods that encode through each other at a
         \\}
         \\
         \\main! = |_| Ok({})
-    , "Recursive Dispatch");
+    , 2);
 }

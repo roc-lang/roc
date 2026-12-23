@@ -525,6 +525,11 @@ int_unbound_vars: collections.DenseMap(Var, void),
 /// constraint failing in multiple passes (or reachable through several aliased
 /// type variables) is reported once.
 reported_constraint_errors: std.AutoHashMap(ReportedConstraintError, void),
+/// The callables of the scheme requirements reported as beginning a chain of
+/// codec derivations that never recurs. The scheme's own instance and each of
+/// its uses walk that chain at variables of their own, so the scheme's
+/// requirement is what identifies the error.
+reported_codec_chains: collections.DenseMapUnmanaged(Var, void) = .empty,
 /// Sparse effect slots for actual expect bodies. Static-dispatch watchers name
 /// these slots; constraint copying and unification therefore cannot manufacture
 /// or lose an expect context.
@@ -1586,6 +1591,9 @@ module_declares_local_methods: ?bool = null,
 /// Names of the methods this module declares in function bodies, gathered
 /// with `module_declares_local_methods`.
 local_method_names: std.ArrayListUnmanaged(Ident.Idx) = .empty,
+/// The declaration of every method a type in a function body declares, filled
+/// with `module_declares_local_methods`.
+local_method_vars: collections.DenseMapUnmanaged(Var, void) = .empty,
 /// The candidate stack where each dispatch constraint was created, keyed by
 /// its constraint callable. Recorded only in a module that declares a method
 /// in a function body, as the sites a promotion dependency is read from.
@@ -2088,6 +2096,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .ident_to_var_map = .scratch,
     .int_unbound_vars = .keyed,
     .reported_constraint_errors = .keyed,
+    .reported_codec_chains = .keyed,
     .expect_effect_slots = .settled,
     .expect_dispatch_effect_watchers = .settled,
     .successful_dispatch_fn_vars = .settled,
@@ -2364,6 +2373,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .component_derivation_by_child_fn_var = .keyed,
     .module_declares_local_methods = .keyed,
     .local_method_names = .keyed,
+    .local_method_vars = .keyed,
     .dispatch_candidate_frames = .keyed,
     .dispatch_candidate_frame_patterns = .keyed,
     .local_type_context_depths = .keyed,
@@ -2718,6 +2728,12 @@ const TypeScheme = struct {
     /// requirement that settles after that is logged in
     /// `late_settled_scheme_requirements`.
     requirements_copied: bool = false,
+    /// Whether the scope that declares this scheme's binding has closed. Its
+    /// requirements are published then, and only a method of a body-local type
+    /// keeps its scheme afterwards: the type can leave the scope that declares
+    /// it, so a dispatch on it can still instantiate the method. Such a scheme
+    /// serves instantiation alone and is itself no pending obligation.
+    left_scope: bool = false,
 };
 
 const StructuralSchemeRequirementOrigin = struct {
@@ -7636,6 +7652,7 @@ fn moduleDeclaresLocalMethods(self: *Self) Allocator.Error!bool {
     if (self.module_declares_local_methods) |declares| return declares;
     for (self.cir.method_defs.entries.items()) |entry| {
         if (self.cir.store.nodes.get(entry.value.type_node_idx).tag != .statement_decl) continue;
+        try self.local_method_vars.put(self.gpa, ModuleEnv.varFrom(entry.value.type_node_idx), {});
         const name = entry.key.methodIdent();
         for (self.local_method_names.items) |existing| {
             if (existing.eql(name)) break;
@@ -7644,6 +7661,15 @@ fn moduleDeclaresLocalMethods(self: *Self) Allocator.Error!bool {
     const declares = self.local_method_names.items.len > 0;
     self.module_declares_local_methods = declares;
     return declares;
+}
+
+/// Whether `scheme` is the scheme of a method declared by a body-local type.
+fn schemeBindsLocalMethod(self: *Self, scheme: *const TypeScheme) Allocator.Error!bool {
+    if (!try self.moduleDeclaresLocalMethods()) return false;
+    for (scheme.indexed_vars.items) |indexed_var| {
+        if (self.local_method_vars.contains(indexed_var)) return true;
+    }
+    return false;
 }
 
 fn moduleDeclaresLocalMethodNamed(self: *Self, name: Ident.Idx) Allocator.Error!bool {
@@ -51649,14 +51675,15 @@ fn appendTemplatesBetween(
 
 /// Whether a definition that holds the creation template `template_root`, or
 /// a copy of it, as a requirement of its own scheme has a type reachable
-/// through the closing boundary's interface. A scheme dropped when its
-/// definition left scope is no longer in the index, and escaped nothing.
+/// through the closing boundary's interface. A scheme whose definition left
+/// scope escaped nothing.
 fn nestedTemplateEscapes(
     self: *Self,
     template_root: Var,
     interface_vars: *const collections.EpochBitSet(Var, .unlisted),
 ) bool {
     for (self.type_schemes.items) |scheme| {
+        if (scheme.left_scope) continue;
         if (!interface_vars.contains(self.types.resolveVar(scheme.root_var).var_)) continue;
         for (scheme.dispatch_requirements.items) |requirement| {
             const fn_var = self.types.resolveVar(requirement.constraint.fn_var);
@@ -52147,6 +52174,10 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
     var scheme_idx: usize = 0;
     while (scheme_idx < self.type_schemes.items.len) {
         const scheme = &self.type_schemes.items[scheme_idx];
+        if (scheme.left_scope) {
+            scheme_idx += 1;
+            continue;
+        }
         const scheme_root_published = published_vars.contains(self.types.resolveVar(scheme.root_var).var_);
         if (!scheme_root_published and
             std.meta.eql(scheme.capture_group_index, self.currentGroupIndex()) and
@@ -52155,8 +52186,11 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
             // This scheme belongs to a nested lexical frame of the closing
             // boundary's own group and its root did not escape through the
             // closing interface. No later source expression can name it, so
-            // retaining checker-only requirements would manufacture an
-            // obligation after the binding left scope. The capture group must
+            // its requirements are no obligation once the binding leaves
+            // scope. A method of a type declared in the frame is still
+            // reached without being named, by a dispatch on a value of that
+            // type or by a codec derived through it, so its scheme stays for
+            // those uses to instantiate (`left_scope`). The capture group must
             // match by identity: ranks are a shared depth counter, so a
             // sibling module-level group checked one rank deeper inside this
             // boundary (resolving a pending dispatch target) owns live
@@ -52176,6 +52210,11 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
                 if (self.staticDispatchConstraintIsInactive(requirement.constraint)) continue;
                 if (requirement.deferred_generated_codec or try self.requirementReachesUnrootedSchemeVar(scheme.root_var, requirement))
                     try self.publishBindingSchemeCodecRequirement(scheme, requirement, .retired);
+            }
+            if (try self.schemeBindsLocalMethod(scheme)) {
+                scheme.left_scope = true;
+                scheme_idx += 1;
+                continue;
             }
             self.removeTypeSchemeAt(scheme_idx);
             continue;
@@ -52300,6 +52339,7 @@ fn finalizeTypeSchemeRequirementsAtCheckedBoundary(self: *Self) Allocator.Error!
     }
 
     for (self.type_schemes.items) |scheme| {
+        if (scheme.left_scope) continue;
         const scheme_is_err = self.types.resolveVar(scheme.root_var).desc.content == .err;
         for (scheme.dispatch_requirements.items) |requirement| {
             if (self.staticDispatchConstraintIsInactive(requirement.constraint)) continue;
@@ -53385,6 +53425,7 @@ fn checkGroundedStoredTypeSchemeRequirementsAtFinalization(
     while (true) {
         var appended = false;
         for (self.type_schemes.items) |scheme| {
+            if (scheme.left_scope) continue;
             for (scheme.dispatch_requirements.items) |requirement| {
                 if (requirement.pristine_codec_is_scheme_only) continue;
                 if (self.settled_static_dispatch_constraint_fns.contains(requirement.constraint.fn_var) or
@@ -67278,8 +67319,8 @@ fn beginImplicitParse(self: *Self, request: ImplicitParseRequest, env: *Env) All
             self.endImplicitParse(run);
             return null;
         },
-        .never_recurs => |ancestor_dispatcher| {
-            try self.rejectRecursiveStaticDispatch(dispatcher_var, constraint, env, failure_expr, ancestor_dispatcher);
+        .never_recurs => |chain| {
+            try self.rejectNeverRecurringCodec(dispatcher_var, constraint, env, failure_expr, chain.ancestor_dispatcher, chain.requirement_fn_var);
             self.endImplicitParse(run);
             return null;
         },
@@ -67440,7 +67481,7 @@ fn satisfyImplicitEncoderForConstraint(
     const embeds_ancestor = switch (try self.placeCodecDerivation(.encoder, required_by, &.{ dispatcher_var, encoding_var, state_var }, &walk)) {
         .begins => |begins| begins.embeds_ancestor,
         .recurs => |frame| return try self.recurCodecDerivation(frame, constraint, shape.runtime_fn, env),
-        .never_recurs => |ancestor_dispatcher| return try self.rejectRecursiveStaticDispatch(dispatcher_var, constraint, env, owner_expr, ancestor_dispatcher),
+        .never_recurs => |chain| return try self.rejectNeverRecurringCodec(dispatcher_var, constraint, env, owner_expr, chain.ancestor_dispatcher, chain.requirement_fn_var),
     };
     // A dispatcher that derives its own codec is validated against the shape
     // that codec is generated from, not against the name in front of it, and
@@ -67536,9 +67577,13 @@ fn codecDerivationFrameKey(frame: *const CodecDerivationFrame) CodecDerivationKe
 const CodecDerivationPlace = union(enum) {
     /// The relation asks again for this derivation of its chain.
     recurs: u32,
-    /// The relation continues a chain that never recurs a derivation. The
-    /// value shape of an ancestor that embeds in it, for reporting.
-    never_recurs: Var,
+    /// The relation continues a chain that never recurs a derivation.
+    never_recurs: struct {
+        /// The value shape of an ancestor that embeds in the relation.
+        ancestor_dispatcher: Var,
+        /// The callable of the scheme requirement the chain repeats.
+        requirement_fn_var: Var,
+    },
     /// The relation begins a derivation of its own.
     begins: struct {
         /// Whether an ancestor of the same requirement embeds in it.
@@ -67590,10 +67635,33 @@ fn placeCodecDerivation(
             if (try self.dispatchReceiverEmbedGrade(ancestor_part, part) == .none) break false;
         } else true;
         if (!embeds) continue;
-        if (frame.embeds_ancestor) return .{ .never_recurs = frame.dispatcher_var };
+        if (frame.embeds_ancestor) return .{ .never_recurs = .{
+            .ancestor_dispatcher = frame.dispatcher_var,
+            .requirement_fn_var = requirement,
+        } };
         embeds_ancestor = true;
     }
     return .{ .begins = .{ .embeds_ancestor = embeds_ancestor } };
+}
+
+/// Reject a relation that continues a chain that never recurs a derivation.
+/// The chain is reported once for the scheme requirement it repeats
+/// (`reported_codec_chains`).
+fn rejectNeverRecurringCodec(
+    self: *Self,
+    dispatcher_var: Var,
+    constraint: StaticDispatchConstraint,
+    env: *Env,
+    failure_expr: ?CIR.Expr.Idx,
+    ancestor_dispatcher: Var,
+    requirement_fn_var: Var,
+) Allocator.Error!void {
+    if ((try self.reported_codec_chains.getOrPut(self.gpa, requirement_fn_var)).found_existing) {
+        try self.poisonConstraintFailure(dispatcher_var, constraint, env, failure_expr);
+        try self.markStaticDispatchRejected(constraint);
+        return;
+    }
+    try self.rejectRecursiveStaticDispatch(dispatcher_var, constraint, env, failure_expr, ancestor_dispatcher);
 }
 
 fn beginCodecDerivationFrame(self: *Self, frame: CodecDerivationFrame) Allocator.Error!u32 {
