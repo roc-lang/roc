@@ -23,9 +23,13 @@
 //! run links that object without the extern builtins object, so the object
 //! may leave nothing but `roc_*` undefined: the host defines those.
 //!
+//! Neither that object nor the builtins object may define an EHABI32
+//! personality routine: libgcc's own are weak, so the first one linked wins.
+//! Both import the routines weakly, for a host with no unwinder.
+//!
 //!     zig build run-check-arm32-link-smoke
 //!
-//! Usage: arm32-link-smoke <zig executable> <arm32 Boxy runtime object> <work directory>
+//! Usage: arm32-link-smoke <zig executable> <arm32 Boxy runtime object> <arm32 builtins object> <work directory>
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -35,7 +39,7 @@ const arm32 = backend.dev.arm32;
 const elf = backend.dev.object.elf;
 const UnitImage = backend.dev.UnitImage;
 
-const usage = "usage: arm32-link-smoke <zig executable> <arm32 Boxy runtime object> <work directory>";
+const usage = "usage: arm32-link-smoke <zig executable> <arm32 Boxy runtime object> <arm32 builtins object> <work directory>";
 
 /// The message the smoke function prints.
 const message = "arm32 link smoke: encoder, ELF writer and relocations work";
@@ -94,12 +98,16 @@ fn run(gpa: Allocator, io: Io, init: std.process.Init, report: Report) !void {
     _ = args.next();
     const zig_exe = args.next() orelse return report.fail(usage, .{});
     const boxy_runtime_obj = args.next() orelse return report.fail(usage, .{});
+    const builtins_obj = args.next() orelse return report.fail(usage, .{});
     const work_dir = args.next() orelse return report.fail(usage, .{});
     if (args.next()) |extra| return report.fail("unexpected argument `{s}`\n" ++ usage, .{extra});
 
     const cwd = Io.Dir.cwd();
     const runtime = try cwd.readFileAlloc(io, boxy_runtime_obj, gpa, .unlimited);
     try checkRuntimeObject(Reader{ .data = runtime, .report = report });
+    try checkPersonalityRoutines(Reader{ .data = runtime, .report = report }, "Boxy runtime");
+    const builtins = try cwd.readFileAlloc(io, builtins_obj, gpa, .unlimited);
+    try checkPersonalityRoutines(Reader{ .data = builtins, .report = report }, "builtins");
 
     const smoke = try buildObject(gpa);
 
@@ -235,9 +243,9 @@ const Reader = struct {
     }
 };
 
-/// Every undefined symbol of the arm32 Boxy runtime object is a `roc_*`
-/// symbol. Anything else, such as a compiler-rt division helper or `memcpy`,
-/// has no definition in a `roc app.roc` run's link.
+/// Every undefined symbol of the arm32 Boxy runtime object is a `roc_*` symbol
+/// or a personality routine. Anything else, such as a compiler-rt division
+/// helper or `memcpy`, has no definition in a `roc app.roc` run's link.
 fn checkRuntimeObject(r: Reader) Failure!void {
     if (r.data.len < @sizeOf(std.elf.Elf32.Ehdr) or !std.mem.eql(u8, r.data[0..4], std.elf.MAGIC)) return r.report.fail("the Boxy runtime object is not ELF", .{});
     if (r.data[std.elf.EI.CLASS] != @backingInt(std.elf.CLASS.@"32")) return r.report.fail("the Boxy runtime object is not ELF32", .{});
@@ -252,7 +260,35 @@ fn checkRuntimeObject(r: Reader) Failure!void {
         while (at + @sizeOf(std.elf.Elf32.Sym) <= offset + size) : (at += @sizeOf(std.elf.Elf32.Sym)) {
             if (try r.field(std.elf.Elf32.Sym, "shndx", at) != std.elf.SHN_UNDEF) continue;
             const name = try r.string(strtab + try r.field(std.elf.Elf32.Sym, "name", at));
+            // `checkPersonalityRoutines` covers these.
+            if (std.mem.startsWith(u8, name, personality_prefix)) continue;
             if (!std.mem.startsWith(u8, name, "roc_")) return r.report.fail("the Boxy runtime object leaves `{s}` undefined; a `roc app.roc` run's link does not define it", .{name});
+        }
+    }
+}
+
+const personality_prefix = "__aeabi_unwind_cpp_pr";
+
+/// The object defines no EHABI32 personality routine. compiler-rt's are empty,
+/// and in a static link they would replace libgcc's weak ones, so its unwinder
+/// could not leave a frame. It imports them weakly, for a host with no
+/// unwinder, and visibly, for one that uses the shared libgcc.
+fn checkPersonalityRoutines(r: Reader, object_name: []const u8) Failure!void {
+    for (0..try r.sectionCount()) |i| {
+        const header = try r.sectionOffset(i);
+        if (try r.field(std.elf.Elf32.Shdr, "type", header) != @backingInt(std.elf.SHT.SYMTAB)) continue;
+        const offset = try r.field(std.elf.Elf32.Shdr, "offset", header);
+        const size = try r.field(std.elf.Elf32.Shdr, "size", header);
+        const strtab = try r.field(std.elf.Elf32.Shdr, "offset", try r.sectionOffset(try r.field(std.elf.Elf32.Shdr, "link", header)));
+        var at: usize = offset;
+        while (at + @sizeOf(std.elf.Elf32.Sym) <= offset + size) : (at += @sizeOf(std.elf.Elf32.Sym)) {
+            const bind = try r.field(std.elf.Elf32.Sym, "info", at) >> 4;
+            // A local symbol takes no reference from another object.
+            if (bind == std.elf.STB_LOCAL) continue;
+            const name = try r.string(strtab + try r.field(std.elf.Elf32.Sym, "name", at));
+            if (!std.mem.startsWith(u8, name, personality_prefix)) continue;
+            if (try r.field(std.elf.Elf32.Sym, "shndx", at) != std.elf.SHN_UNDEF) return r.report.fail("the {s} object defines `{s}`, which would replace libgcc's in a static link", .{ object_name, name });
+            if (bind != std.elf.STB_WEAK or try r.field(std.elf.Elf32.Sym, "other", at) != @backingInt(std.elf.STV.DEFAULT)) return r.report.fail("the {s} object's import of `{s}` is not weak with default visibility", .{ object_name, name });
         }
     }
 }
