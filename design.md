@@ -11502,6 +11502,26 @@ item type is the parts' type, so the caller's descriptor for the parts is
 the item descriptor that dictionary receives, and the iterator is
 constructed at `Iter`'s backing instantiated at that item type.
 
+### Recursive Dispatch Evidence
+
+Checking closes a dispatch that restates the obligation of a dispatch it was
+derived from: `go = |x, n| .. x.go(n - 1)` at one type needs `go` at that type
+again. The closed dispatch's scheme use names the one it repeats
+(`SchemeUseRecord.Slot.recursive_dispatch_target`), and its evidence node is
+`.recursive`, naming that dispatch's node, so the evidence graph has the cycle
+the program has. The repeated node is reserved when a recursive dispatch first
+names it and filled when its own evidence is resolved
+(`EvidencePass.repeatedNode`).
+
+What the repeated dispatch needs can be more than its type says: a derived
+codec's plan, or a method a local procedure implements. Boxy therefore reads a
+recursive node as the node it repeats
+(`StaticDispatchPlanTable.evidenceSource`), and a method's dictionary that is
+needed while it is being built captures itself (`Body.nodeDictionary`).
+Monotype specializes by type and ends the recursion there: it derives the
+evidence of a recursive node from its callable, which checking proved
+possible before closing the dispatch.
+
 ### Derived Comparison Evidence
 
 A derived `is_eq` or `to_hash` compares or hashes a value's components. Where
@@ -11580,8 +11600,9 @@ environment that names its types' variables, once (`overridesOf`).
 A descriptor also holds methods no dispatch in its scope can perform:
 `Set.len` composes the descriptor of `Set(item)`, whose `is_eq` compares
 items, with no evidence for comparing one. Where a type alone supplies such a
-method's requirement, the entry is complete. Where the requirement is a codec
-whose plan only a use's evidence names, the entry crashes when called
+method's requirement, the entry is complete. Where the requirement is one only
+a use's evidence names, a codec with its plan or a method a local procedure
+implements (`RequirementResolution.evidence_only`), the entry crashes when called
 (`StaticDescs.staticDictionaryTree`, `Body.dictionaryOfTree`): every
 comparison that checking accepted takes the method from its override.
 
@@ -25743,7 +25764,17 @@ instantiates the forwarded lookup's own recorded substitution there, alias by
 alias along the chain, which composes the target's substitution exactly.
 A recursive dispatch that checking closed as a backedge (`go = loop`, where
 `loop` calls `x.go(..)`) instantiated no scheme, so its node names the
-procedure alone, whose evidence and substitution its callable determines.
+procedure alone and the node whose evidence it repeats (Recursive Dispatch
+Evidence).
+
+A binding with a monomorphic annotation (`go : Top, U8 -> Str`, `go = loop`)
+instantiates nothing where the method is dispatched, so checking has no
+repeated obligation to close: the lookup's evidence names the method, and the
+method's alias names the lookup. A consumer that composes the alias's evidence
+closes that cycle itself, where the composition reaches the same alias at the
+same types: Monotype derives the repeated edge's evidence from its
+substitution (`BodyContext.repeatsAliasComposition`), and Boxy's dictionary
+captures itself (`Body.nodeDictionary`).
 
 The chain may leave the module that declares the method: `to_inspect =
 Other.render` forwards to another module's procedure, and that module's own

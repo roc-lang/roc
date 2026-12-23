@@ -686,10 +686,11 @@ pub const SchemeUseRecord = extern struct {
         /// The edge shares the definition's vars, so its record has no copy
         /// pairs but still names the exact scheme root used by checking.
         shared_value_use,
-        /// A fully concrete recursive dispatch reuses an ancestor's selected
-        /// method instance. `slot_data` identifies this constraint, and
-        /// `scheme_root` names the reused instance; no fresh pairs are minted.
-        /// Its requirements are determined by the target's callable paths.
+        /// A recursive dispatch restates the obligation of the dispatch it was
+        /// derived from, and reuses that ancestor's selected method instance.
+        /// `slot_data` identifies this constraint, and `scheme_root` names the
+        /// raw fn `Var` of the ancestor's constraint, whose `dispatch_target`
+        /// record holds the evidence of both; no fresh pairs are minted.
         recursive_dispatch_target,
         /// Producer-authored provenance for a reference to a definition in an
         /// on-stack recursive binding group. This record carries no evidence

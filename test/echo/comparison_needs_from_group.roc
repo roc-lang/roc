@@ -1,6 +1,7 @@
 # Derived comparisons of types whose own `is_eq` or `to_hash` calls back into
 # the recursive group that compares them. Such a method shares what the group
-# requires, which its type does not say.
+# requires, which its type does not say, so inside the group its `7` has the
+# type the group is called at, and outside the group it has its default type.
 
 show = |n, v| {
 	if (n == 0)
@@ -16,7 +17,7 @@ Foo := [L(U8)].{
 	to_hash = |Foo.L(_), hasher| show(0, 7).to_hash(hasher)
 }
 
-# Decided by the shared requirement, whichever way
+# The same comparison at the type the group is called at
 Never := [L(U8)].{
 	is_eq = |Never.L(_), Never.L(_)| tell(0, 7) == "{\"v\":7}"
 }

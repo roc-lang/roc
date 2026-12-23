@@ -1260,12 +1260,17 @@ pub const EvidenceNested = union(enum(u8)) {
     /// Checking recorded the target scheme instantiation, so publication
     /// resolved every nested obligation explicitly.
     resolved: artifact_serialize.Span,
-    /// Target selection occurred after checking settled the dispatcher, or
-    /// checking explicitly closed a concrete recursive dispatch. The edge
-    /// derives the target's declared evidence params from their
+    /// Target selection occurred after checking settled the dispatcher. The
+    /// edge derives the target's declared evidence params from their
     /// checker-recorded paths over its concrete callable, and from the
     /// callables of the requirement targets it selects.
     from_callable,
+    /// Checking closed a recursive dispatch: this edge restates the
+    /// obligation of the node named here, whose evidence reaches this edge,
+    /// so its evidence is that node's. Checking also proved the target's
+    /// evidence params derive from this edge's callable as `from_callable`'s
+    /// do, for a consumer that selects methods by type.
+    recursive: EvidenceNodeId,
     /// The edge instantiated the scheme of the exact procedure alias the
     /// target was reached through (`EvidenceTargetInstantiation.alias`), and
     /// publication resolved every obligation of that alias's scheme, in its
@@ -2540,12 +2545,22 @@ pub const StaticDispatchPlanTable = struct {
         return self.evidence_nodes.items()[@backingInt(id)].resolve(self.method_aliases.items());
     }
 
+    /// The node that holds the evidence of `id`: itself, or for a recursive
+    /// dispatch the node it repeats.
+    pub fn evidenceSource(self: *const StaticDispatchPlanTable, id: EvidenceNodeId) EvidenceNodeId {
+        var source = id;
+        while (true) switch (self.evidence_nodes.items()[@backingInt(source)].nested) {
+            .recursive => |repeated| source = repeated,
+            .resolved, .from_callable, .through_alias => return source,
+        };
+    }
+
     /// The evidence node's nested evidence, in the target scheme's canonical
     /// evidence-param order.
     pub fn nestedEvidence(self: *const StaticDispatchPlanTable, node: EvidenceNode) []const CheckedEvidence {
         const span = switch (node.nested) {
             .resolved => |resolved| resolved,
-            .from_callable => {
+            .from_callable, .recursive => {
                 base.invariant("callable-derived target evidence has no resolved checked-evidence span", .{});
             },
             .through_alias => {
@@ -2560,7 +2575,7 @@ pub const StaticDispatchPlanTable = struct {
     pub fn aliasScopeEvidence(self: *const StaticDispatchPlanTable, node: EvidenceNode) []const CheckedEvidence {
         const span = switch (node.nested) {
             .through_alias => |through_alias| through_alias,
-            .resolved, .from_callable => {
+            .resolved, .from_callable, .recursive => {
                 base.invariant("target evidence was read as an alias scope's evidence", .{});
             },
         };

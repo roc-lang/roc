@@ -963,12 +963,12 @@ pub const StaticDescs = struct {
                         nodes[position] = try self.staticCallableOf(owner, 16 + self.extra_nodes, worker.proc, &.{.{ .table = (try self.table(structural_id, &.{.{ .desc = structural.over }})).node }});
                     },
                     .crash => |kind| nodes[position] = try self.crashDictionary(owner, modules[position], kind),
-                    // The method needs a codec whose plan only a use's
-                    // evidence names. A dispatch that performs it takes
-                    // the method from that evidence, in the descriptor's
-                    // override scope, so nothing calls it through this
-                    // descriptor (design.md "Derived Comparison Evidence").
-                    .derived => nodes[position] = try self.crashDictionary(owner, modules[position], .checked_error),
+                    // The method needs one only a use's evidence names. A
+                    // dispatch that performs it takes the method from that
+                    // evidence, in the descriptor's override scope, so
+                    // nothing calls it through this descriptor (design.md
+                    // "Derived Comparison Evidence").
+                    .evidence_only => nodes[position] = try self.crashDictionary(owner, modules[position], .checked_error),
                     .scope_variable => types.invariant("a closed requirement tree names a scope variable"),
                     .target, .callable_eval => types.invariant("a dictionary's target requirement is not a resolved node"),
                 },

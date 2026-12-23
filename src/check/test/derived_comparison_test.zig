@@ -3,10 +3,7 @@
 //! `to_hash` is checked as if the program had compared it itself.
 
 const std = @import("std");
-const can = @import("can");
 const TestEnv = @import("TestEnv.zig");
-
-const CIR = can.CIR;
 
 test "a derived marker's component needs what the component's own method requires" {
     var test_env = try TestEnv.init("Test",
@@ -20,7 +17,7 @@ test "a derived marker's component needs what the component's own method require
     );
     defer test_env.deinit();
 
-    try test_env.assertOneTypeError("missing method");
+    try test_env.assertOneTypeError("Missing Method");
 }
 
 test "a derived marker's component compares through the payload's method" {
@@ -51,7 +48,7 @@ test "a function comparing a derived marker requires what its component requires
     );
     defer test_env.deinit();
 
-    try test_env.assertOneTypeError("missing method");
+    try test_env.assertOneTypeError("Missing Method");
 }
 
 test "a comparison stays a dispatch only while its components need evidence" {
@@ -76,25 +73,25 @@ test "a comparison stays a dispatch only while its components need evidence" {
 
     try test_env.assertNoErrors();
     const env = test_env.module_env;
-    const Expected = struct { name: []const u8, dispatches: bool };
-    const expected = [_]Expected{
-        .{ .name = "plain", .dispatches = false },
-        .{ .name = "closed", .dispatches = false },
-        .{ .name = "grouped", .dispatches = true },
-        .{ .name = "needs", .dispatches = true },
-        .{ .name = "payload_free", .dispatches = false },
-    };
-    var found: usize = 0;
+    var forms: std.ArrayListUnmanaged(u8) = .empty;
+    defer forms.deinit(std.testing.allocator);
     for (env.store.sliceDefs(env.all_defs)) |def_idx| {
         const def = env.store.getDef(def_idx);
         const pattern = env.store.getPattern(def.pattern);
         if (pattern != .assign) continue;
-        for (expected) |want| {
-            if (!std.mem.eql(u8, env.getIdent(pattern.assign.ident), want.name)) continue;
-            found += 1;
-            const form: CIR.Expr.Kind = if (want.dispatches) .e_method_eq else .e_structural_eq;
-            try std.testing.expectEqual(form, env.store.exprKind(def.expr));
-        }
+        const form = switch (env.store.exprKind(def.expr)) {
+            .e_method_eq => "dispatch",
+            .e_structural_eq => "structural",
+            else => continue,
+        };
+        try forms.print(std.testing.allocator, "{s}: {s}\n", .{ env.getIdent(pattern.assign.ident), form });
     }
-    try std.testing.expectEqual(expected.len, found);
+    try std.testing.expectEqualStrings(
+        \\plain: structural
+        \\closed: structural
+        \\grouped: dispatch
+        \\needs: dispatch
+        \\payload_free: structural
+        \\
+    , forms.items);
 }

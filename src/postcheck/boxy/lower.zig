@@ -967,10 +967,10 @@ pub const RequirementResolution = union(enum) {
     /// whose own requirements remain, and the erased entry calling the
     /// wrapper's value (`WorkerKey.callable_eval_entry`).
     callable_eval: struct { wrapper: WorkerId, entry: WorkerId },
-    /// A derived codec or map, which checking selects with its plan at the
-    /// dispatch it serves: a requirement resolved from a type alone only
-    /// names it.
-    derived: static_dispatch.StructuralKind,
+    /// A method only the evidence of the dispatch it serves supplies: a
+    /// derived codec or map, whose plan checking records there, or a method a
+    /// local procedure implements, which its declaring body instantiates.
+    evidence_only,
 };
 
 /// A method target instantiated at a requirement's callable: the types its
@@ -3930,7 +3930,7 @@ pub const Program = struct {
                 // The wrapper's value is the method: the wrapper takes the
                 // instantiation relating the entry's type to the callable.
                 .callable_eval => |eval| try self.enter(requirement, eval.wrapper, eval.entry, try self.program.instantiateTarget(eval.wrapper, try self.program.entryFormal(eval.entry), requirement.callable)),
-                .structural, .crash, .scope_variable, .derived => _ = try self.add(.{ .requirement = requirement, .kind = .{ .resolved = resolution } }),
+                .structural, .crash, .scope_variable, .evidence_only => _ = try self.add(.{ .requirement = requirement, .kind = .{ .resolved = resolution } }),
             }
         }
 
@@ -4074,7 +4074,7 @@ pub const Program = struct {
                 const callable = try self.converter().convert(module_index, param.callable_ty, env);
                 const method_target = switch (try self.resolveRequirement(.{ .module = module_index, .method = param.method, .structural = param.structural.get(), .dispatcher = dispatcher, .callable = callable })) {
                     .target => |method_target| method_target,
-                    .structural, .crash, .scope_variable, .derived, .callable_eval => continue,
+                    .structural, .crash, .scope_variable, .evidence_only, .callable_eval => continue,
                 };
                 // The method's own type at the requirement's callable: its
                 // variables the callable determines take those types, the
@@ -4260,7 +4260,7 @@ pub const Program = struct {
                         const entry = try self.callableEvalEntryWorker(requirement.module, self.callableEvalBinding(binding));
                         return .{ .callable_eval = .{ .wrapper = self.callableEvalWrapperId(self.callableEvalBinding(binding)), .entry = entry } };
                     },
-                    .local_proc => invariant("a method a local procedure implements belongs to a type declared in a function body, which no type-resolved requirement outside that body names"),
+                    .local_proc => return .evidence_only,
                 },
             };
         }
@@ -4287,7 +4287,7 @@ pub const Program = struct {
     fn structuralResolution(kind: static_dispatch.StructuralKind, dispatcher: TypeId) RequirementResolution {
         return switch (kind) {
             .equality, .hash => .{ .structural = .{ .method = structuralMethodOf(kind), .over = dispatcher } },
-            .parser, .encoder, .map, .map_effectful => .{ .derived = kind },
+            .parser, .encoder, .map, .map_effectful => .evidence_only,
         };
     }
 

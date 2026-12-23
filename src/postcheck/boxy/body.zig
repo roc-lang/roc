@@ -852,6 +852,8 @@ pub const Builder = struct {
     codec_compositions: std.ArrayList(CodecComposition) = .empty,
     /// The overrides of each derived comparison this body has read.
     comparison_overrides: std.AutoHashMapUnmanaged(ComparisonKey, []const Tables.ScopedOverride) = .empty,
+    /// The dictionaries of evidence nodes being built, innermost first.
+    open_dictionaries: ?*OpenDictionary = null,
     /// Active immutable callable constructions, reserved before capture edges.
     static_callables: std.ArrayList(StaticCallable) = .empty,
     /// Expressions whose value is built at a row coercion's destination
@@ -2336,7 +2338,7 @@ pub const Builder = struct {
                 },
                 .checked_error, .direct => {
                     const node: ?static_dispatch.EvidenceNode = switch (evidence.resolution) {
-                        .direct => |id| table.evidenceNode(id),
+                        .direct => |id| table.evidenceNode(table.evidenceSource(id)),
                         .checked_error, .constraint, .structural, .from_callable, .from_scheme, .unreachable_value => null,
                     };
                     if (node) |known| if (known.determined_by_type) continue;
@@ -2354,6 +2356,7 @@ pub const Builder = struct {
                     const nested = switch (container.nested) {
                         .resolved => table.nestedEvidence(container),
                         .from_callable, .through_alias => continue,
+                        .recursive => invariant("a recursive dispatch's evidence was read from its own node, not the one it repeats"),
                     };
                     switch (container.target.kind) {
                         .procedure => |procedure| {
@@ -4376,6 +4379,7 @@ pub const Builder = struct {
                                     break :blk switch (node.nested) {
                                         .resolved => try self.callInstanceBound(callee, arena_bound, table.nestedEvidence(node), .{ .node = node_id }),
                                         .from_callable => try self.typesDerivedInstance(callee, arena_bound),
+                                        .recursive => invariant("a recursive dispatch's evidence was read from its own node, not the one it repeats"),
                                         .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
                                     };
                                 },
@@ -5957,7 +5961,7 @@ pub const Builder = struct {
                             .subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len],
                             .evidence = switch (node.nested) {
                                 .resolved => table.nestedEvidence(node),
-                                .from_callable => invariant("callable-derived evidence carries no substitution, so checking records no literal edge for it"),
+                                .from_callable, .recursive => invariant("callable-derived evidence carries no substitution, so checking records no literal edge for it"),
                                 .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
                             },
                         });
@@ -5974,7 +5978,7 @@ pub const Builder = struct {
                             .monomorphic => .none,
                             .alias => unreachable, // the enclosing switch entered the alias-chain branch
                         }),
-                        .from_callable => invariant("callable-derived evidence carries no substitution, so checking records no literal edge for it"),
+                        .from_callable, .recursive => invariant("callable-derived evidence carries no substitution, so checking records no literal edge for it"),
                         .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
                     },
                 };
@@ -6888,6 +6892,7 @@ pub const Builder = struct {
             .evidence = switch (node.nested) {
                 .resolved => table.nestedEvidence(node),
                 .from_callable => null,
+                .recursive => invariant("a recursive dispatch's evidence was read from its own node, not the one it repeats"),
                 .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
             },
             // Callable-derived evidence carries no substitution, so checking
@@ -7104,7 +7109,7 @@ pub const Builder = struct {
                     }
                     const nested = switch (node.nested) {
                         .resolved => table.nestedEvidence(node),
-                        .from_callable, .through_alias => invariant("a forwarding dispatch edge's evidence is not resolved at the edge"),
+                        .from_callable, .recursive, .through_alias => invariant("a forwarding dispatch edge's evidence is not resolved at the edge"),
                     };
                     const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
                     break .{ .callee = callee, .instance = try self.callInstanceAt(callee, subst, nested, try self.instantiationCallable(node.instantiation), .{ .node = node_id }), .param = requirement.forwarded.callee_param };
@@ -8898,76 +8903,7 @@ pub const Builder = struct {
                 const own = try self.program.dictionaryTypeAtEdge(self.allocator, declared, expected);
                 return try self.adaptDictionary(dictionary, own, expected);
             },
-            .direct => |node_id| {
-                const node = table.evidenceNode(node_id);
-                if (node.target.kind == .local_proc) {
-                    const fn_ty = (try self.instantiationCallable(node.instantiation)) orelse try self.convert(node.target.callable_ty);
-                    return try self.localMethodWord(node_id, fn_ty);
-                }
-                if (node.target.kind == .callable_binding) {
-                    // The entry restores the value when called, so the
-                    // dictionary holds the entry at the instance of the
-                    // binding's entry wrapper this edge names, adapted to
-                    // the callable type it is called at.
-                    const binding = self.program.callableEvalBinding(node.target.kind.callable_binding);
-                    const entry = try self.program.callableEvalEntryWorker(self.module, binding);
-                    const wrapper = self.program.callableEvalWrapperId(binding);
-                    const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
-                    const callable = try self.instantiationCallable(node.instantiation);
-                    // The wrapper takes no arguments and returns the method.
-                    const wrapper_fn: ?TypeId = if (callable) |method| try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = method, .effectful = false } }) else null;
-                    const hidden = switch (node.nested) {
-                        .resolved => try self.hiddenArgsAt(wrapper, subst, table.nestedEvidence(node), wrapper_fn, .{ .node = node_id }),
-                        .from_callable => try self.callableDerivedHidden(wrapper, subst, wrapper_fn),
-                        .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
-                    };
-                    defer self.allocator.free(hidden);
-                    const dictionary = try self.composeDictionary(entry, hidden);
-                    const expected = interface orelse callable orelse return dictionary;
-                    const bound = try self.boundTypesAt(wrapper, subst, wrapper_fn);
-                    defer self.allocator.free(bound);
-                    return try self.adaptDictionary(dictionary, try self.program.signatureAt(wrapper, try self.program.entryFormal(entry), bound), expected);
-                }
-                const target = try self.methodTargetWorker(node.target);
-                const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
-                switch (node.instantiation) {
-                    // The target takes the instantiation its callable or its
-                    // alias chain gives it, and its dictionary is adapted
-                    // from the target's own type there to the type its
-                    // consumer calls it at, as any other target's is.
-                    .derived_from_callable, .alias => |callable| {
-                        const instance = if (node.instantiation == .alias)
-                            try self.aliasTargetInstance(node, target, .{ .node = node_id })
-                        else
-                            try self.callableDerivedInstance(target, &.{}, try self.convert(callable));
-                        defer self.allocator.free(instance.hidden);
-                        const dictionary = try self.composeDictionary(try self.program.methodEntryWorker(target), instance.hidden);
-                        const target_worker = self.program.worker(target).*;
-                        const own_fn = try self.program.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
-                        return try self.adaptDictionary(dictionary, try self.program.substitute(self.allocator, own_fn, instance.bound), interface orelse try self.convert(callable));
-                    },
-                    .monomorphic, .callable => {},
-                }
-                const callable = try self.instantiationCallable(node.instantiation);
-                const hidden = switch (node.nested) {
-                    .resolved => try self.hiddenArgsAt(target, subst, table.nestedEvidence(node), callable, .{ .node = node_id }),
-                    .from_callable => try self.callableDerivedHidden(target, subst, callable),
-                    .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
-                };
-                defer self.allocator.free(hidden);
-                const entry = try self.program.methodEntryWorker(target);
-                const dictionary = try self.composeDictionary(entry, hidden);
-                // A method whose signature stores record fields in presence
-                // slots, or holds rows its consumers' type widens, is adapted
-                // to the representation they call it with (design.md "Field
-                // Kinds", "Row Coercion Primitive").
-                const expected = interface orelse callable orelse return dictionary;
-                const target_worker = self.program.worker(target).*;
-                const bound = try self.boundTypesAt(target, subst, callable);
-                defer self.allocator.free(bound);
-                const own_fn = try self.program.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
-                return try self.adaptDictionary(dictionary, try self.program.signatureAt(target, own_fn, bound), expected);
-            },
+            .direct => |node_id| return try self.nodeDictionary(table.evidenceSource(node_id), interface),
             .structural => |structural| {
                 const method: lower.StructuralMethod = switch (structural.derivation) {
                     .equality => .is_eq,
@@ -8989,6 +8925,153 @@ pub const Builder = struct {
             .unreachable_value, .from_scheme => return try self.composeDictionary(try self.program.crashDictionaryWorker(self.module, .unreachable_value), &.{}),
             .from_callable => invariant("callable-derived evidence is resolved with the parameter it stands for (`paramDictionary`)"),
         }
+    }
+
+    /// The dictionary of a method an evidence node selects, while it is built.
+    const OpenDictionary = struct {
+        module: ModuleIndex,
+        node: static_dispatch.EvidenceNodeId,
+        env: types.Env,
+        /// The callable type the dictionary is of, where the node or its
+        /// consumer names one.
+        callable: ?TypeId,
+        /// The dictionary's recipe, reserved by the first entry that reads it.
+        recipe: ?Tables.RecipeId = null,
+        outer: ?*OpenDictionary,
+    };
+
+    /// The dictionary of the method evidence node `node_id` selects, adapted
+    /// to `interface` (`dictionaryOfAt`). A method whose evidence leads back
+    /// to itself holds its own dictionary: at the node a recursive dispatch
+    /// repeats, or, where the method is an exact procedure alias, at a node
+    /// that selects the alias again at the same types.
+    fn nodeDictionary(self: *Builder, node_id: static_dispatch.EvidenceNodeId, interface: ?TypeId) Allocator.Error!Word {
+        const node = self.view.view.static_dispatch_plans.evidenceNode(node_id);
+        const callable = switch (node.target.kind) {
+            .local_proc => try self.instantiationCallable(node.instantiation),
+            .procedure, .callable_binding, .structural => interface orelse try self.instantiationCallable(node.instantiation),
+        };
+        var next = self.open_dictionaries;
+        while (next) |open| : (next = open.outer) {
+            if (!try self.repeatsDictionary(open, node_id, node)) continue;
+            const recipe = open.recipe orelse reserved: {
+                open.recipe = try self.recipes.reserve();
+                break :reserved open.recipe.?;
+            };
+            return try self.adaptDictionary(.{ .recipe = recipe }, open.callable orelse callable orelse return .{ .recipe = recipe }, callable orelse open.callable.?);
+        }
+        var open: OpenDictionary = .{ .module = self.module, .node = node_id, .env = self.env, .callable = callable, .outer = self.open_dictionaries };
+        self.open_dictionaries = &open;
+        defer self.open_dictionaries = open.outer;
+        const dictionary = try self.selectedDictionary(node_id, interface);
+        if (open.recipe) |reserved| switch (dictionary) {
+            .recipe => |recipe| self.recipes.setSame(reserved, recipe),
+            .static => invariant("a method's dictionary has no callable recipe"),
+        };
+        return dictionary;
+    }
+
+    /// Whether node `node_id` of this body's module selects the method whose
+    /// dictionary `open` is, at the same types.
+    fn repeatsDictionary(self: *Builder, open: *const OpenDictionary, node_id: static_dispatch.EvidenceNodeId, node: static_dispatch.EvidenceNode) Allocator.Error!bool {
+        const opener = self.program.module(open.module).view.static_dispatch_plans;
+        const opened = opener.evidenceNode(open.node);
+        if (open.module != self.module or open.node != node_id) {
+            const alias = node.target.alias orelse return false;
+            if (!std.meta.eql(alias, opened.target.alias orelse return false)) return false;
+        }
+        const converter = self.program.converter();
+        const own = self.view.view.static_dispatch_plans.site_substitutions.items()[node.subst.start..][0..node.subst.len];
+        const others = opener.site_substitutions.items()[opened.subst.start..][0..opened.subst.len];
+        if (own.len != others.len) return false;
+        for (own, others) |ty, other| {
+            if (try self.convert(ty) != try converter.convert(open.module, other, open.env)) return false;
+        }
+        const callable = instantiatedCallable(node.instantiation) orelse return instantiatedCallable(opened.instantiation) == null;
+        const other = instantiatedCallable(opened.instantiation) orelse return false;
+        return try self.convert(callable) == try converter.convert(open.module, other, open.env);
+    }
+
+    fn instantiatedCallable(instantiation: static_dispatch.EvidenceTargetInstantiation) ?checked.CheckedTypeId {
+        return switch (instantiation) {
+            .monomorphic => null,
+            .callable, .alias, .derived_from_callable => |callable| callable,
+        };
+    }
+
+    /// `nodeDictionary` built from the node's own evidence.
+    fn selectedDictionary(self: *Builder, node_id: static_dispatch.EvidenceNodeId, interface: ?TypeId) Allocator.Error!Word {
+        const table = self.view.view.static_dispatch_plans;
+        const node = table.evidenceNode(node_id);
+        if (node.target.kind == .local_proc) {
+            const fn_ty = (try self.instantiationCallable(node.instantiation)) orelse try self.convert(node.target.callable_ty);
+            return try self.localMethodWord(node_id, fn_ty);
+        }
+        if (node.target.kind == .callable_binding) {
+            // The entry restores the value when called, so the
+            // dictionary holds the entry at the instance of the
+            // binding's entry wrapper this edge names, adapted to
+            // the callable type it is called at.
+            const binding = self.program.callableEvalBinding(node.target.kind.callable_binding);
+            const entry = try self.program.callableEvalEntryWorker(self.module, binding);
+            const wrapper = self.program.callableEvalWrapperId(binding);
+            const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
+            const callable = try self.instantiationCallable(node.instantiation);
+            // The wrapper takes no arguments and returns the method.
+            const wrapper_fn: ?TypeId = if (callable) |method| try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = method, .effectful = false } }) else null;
+            const hidden = switch (node.nested) {
+                .resolved => try self.hiddenArgsAt(wrapper, subst, table.nestedEvidence(node), wrapper_fn, .{ .node = node_id }),
+                .from_callable => try self.callableDerivedHidden(wrapper, subst, wrapper_fn),
+                .recursive => invariant("a recursive dispatch's evidence was read from its own node, not the one it repeats"),
+                .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
+            };
+            defer self.allocator.free(hidden);
+            const dictionary = try self.composeDictionary(entry, hidden);
+            const expected = interface orelse callable orelse return dictionary;
+            const bound = try self.boundTypesAt(wrapper, subst, wrapper_fn);
+            defer self.allocator.free(bound);
+            return try self.adaptDictionary(dictionary, try self.program.signatureAt(wrapper, try self.program.entryFormal(entry), bound), expected);
+        }
+        const target = try self.methodTargetWorker(node.target);
+        const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
+        switch (node.instantiation) {
+            // The target takes the instantiation its callable or its
+            // alias chain gives it, and its dictionary is adapted
+            // from the target's own type there to the type its
+            // consumer calls it at, as any other target's is.
+            .derived_from_callable, .alias => |callable| {
+                const instance = if (node.instantiation == .alias)
+                    try self.aliasTargetInstance(node, target, .{ .node = node_id })
+                else
+                    try self.callableDerivedInstance(target, &.{}, try self.convert(callable));
+                defer self.allocator.free(instance.hidden);
+                const dictionary = try self.composeDictionary(try self.program.methodEntryWorker(target), instance.hidden);
+                const target_worker = self.program.worker(target).*;
+                const own_fn = try self.program.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
+                return try self.adaptDictionary(dictionary, try self.program.substitute(self.allocator, own_fn, instance.bound), interface orelse try self.convert(callable));
+            },
+            .monomorphic, .callable => {},
+        }
+        const callable = try self.instantiationCallable(node.instantiation);
+        const hidden = switch (node.nested) {
+            .resolved => try self.hiddenArgsAt(target, subst, table.nestedEvidence(node), callable, .{ .node = node_id }),
+            .from_callable => try self.callableDerivedHidden(target, subst, callable),
+            .recursive => invariant("a recursive dispatch's evidence was read from its own node, not the one it repeats"),
+            .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
+        };
+        defer self.allocator.free(hidden);
+        const entry = try self.program.methodEntryWorker(target);
+        const dictionary = try self.composeDictionary(entry, hidden);
+        // A method whose signature stores record fields in presence
+        // slots, or holds rows its consumers' type widens, is adapted
+        // to the representation they call it with (design.md "Field
+        // Kinds", "Row Coercion Primitive").
+        const expected = interface orelse callable orelse return dictionary;
+        const target_worker = self.program.worker(target).*;
+        const bound = try self.boundTypesAt(target, subst, callable);
+        defer self.allocator.free(bound);
+        const own_fn = try self.program.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
+        return try self.adaptDictionary(dictionary, try self.program.signatureAt(target, own_fn, bound), expected);
     }
 
     /// The evidence parameters a dictionary vector stands for, and the types
@@ -9127,12 +9210,11 @@ pub const Builder = struct {
                         .invariant => invariant("a scope variable's method requirement has no dictionary in its scope, which checking requires"),
                         .checked_error => try self.composeDictionary(try self.program.crashDictionaryWorker(self.module, .checked_error), &.{}),
                     },
-                    // A nominal's own override can require a codec, whose
-                    // plan only a use's evidence names: a comparison or
-                    // hash this body makes takes the method from that
-                    // evidence instead (`descWordIn`).
-                    .derived => switch (missing) {
-                        .invariant => invariant("a derived codec or map dictionary is resolved from a type alone, but checking records each with its plan at the dispatch it serves"),
+                    // A nominal's own override can require a method only a
+                    // use's evidence names: a comparison or hash this body
+                    // makes takes the override from that evidence instead (`descWordIn`).
+                    .evidence_only => switch (missing) {
+                        .invariant => invariant("a derived codec or map, or a method a local procedure implements, is resolved from a type alone, but checking records each at the dispatch it serves"),
                         .checked_error => try self.composeDictionary(try self.program.crashDictionaryWorker(self.module, .checked_error), &.{}),
                     },
                     .target, .callable_eval => invariant("a dictionary's target requirement is not a resolved node"),
@@ -9975,7 +10057,7 @@ pub const Builder = struct {
                 if (below.composed[slot] == null) try demands.append(self.allocator, read);
             },
             .direct => |node_id| {
-                const node = table.evidenceNode(node_id);
+                const node = table.evidenceNode(table.evidenceSource(node_id));
                 switch (node.target.kind) {
                     .procedure => {},
                     .local_proc, .callable_binding, .structural => continue,
@@ -9987,6 +10069,7 @@ pub const Builder = struct {
                 const nested = switch (node.nested) {
                     .resolved => table.nestedEvidence(node),
                     .from_callable, .through_alias => continue,
+                    .recursive => invariant("a recursive dispatch's evidence was read from its own node, not the one it repeats"),
                 };
                 const target = self.program.worker(try self.methodTargetWorker(node.target)).*;
                 for (target.dictionary_params) |param_index| {
@@ -10417,12 +10500,13 @@ pub const Builder = struct {
         if (operand_types.len != operands.len) invariant("a dispatch's operand count differs from its callable type");
         switch (call_plan.resolution) {
             .direct_closed, .direct_parametric => |direct| {
-                const node = table.evidenceNode(direct.evidence);
+                const node_id = table.evidenceSource(direct.evidence);
+                const node = table.evidenceNode(node_id);
                 if (node.target.kind == .local_proc) {
                     // A method declared in a function body is a call of
                     // its local procedure's function value.
                     const fn_ty = try self.dispatchCallable(call_plan.resolution, call_plan.callable_ty);
-                    const value = try self.localMethodValue(direct.evidence, fn_ty);
+                    const value = try self.localMethodValue(node_id, fn_ty);
                     switch (call_plan.result_mode) {
                         .value, .parser_for, .encoder_for, .hash, .map, .map_effectful => {},
                         .equality => |equality| if (equality.negated) {
@@ -10455,7 +10539,7 @@ pub const Builder = struct {
                         try self.pushOperand(operands[index], operand_types[index]);
                     }
                     const binding = self.program.callableEvalBinding(node.target.kind.callable_binding);
-                    try self.push(.{ .restore_callable_eval = .{ .module = binding.module, .template = binding.template, .ty = fn_ty, .read = .{ .dispatch = direct.evidence } } });
+                    try self.push(.{ .restore_callable_eval = .{ .module = binding.module, .template = binding.template, .ty = fn_ty, .read = .{ .dispatch = node_id } } });
                     return;
                 }
                 const callee = try self.methodTargetWorker(node.target);
@@ -10463,12 +10547,13 @@ pub const Builder = struct {
                 const instance = switch (node.instantiation) {
                     // Reached through a procedure alias, the target takes the
                     // instantiation the call's callable type gives it.
-                    .alias => try self.aliasTargetInstance(node, callee, .{ .node = direct.evidence }),
+                    .alias => try self.aliasTargetInstance(node, callee, .{ .node = node_id }),
                     .monomorphic, .callable, .derived_from_callable => blk: {
                         const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
                         break :blk switch (node.nested) {
-                            .resolved => try self.callInstanceAt(callee, subst, table.nestedEvidence(node), call_fn, .{ .node = direct.evidence }),
+                            .resolved => try self.callInstanceAt(callee, subst, table.nestedEvidence(node), call_fn, .{ .node = node_id }),
                             .from_callable => try self.callableDerivedInstance(callee, subst, call_fn),
+                            .recursive => invariant("a recursive dispatch's evidence was read from its own node, not the one it repeats"),
                             .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
                         };
                     },
@@ -12727,24 +12812,26 @@ pub const Builder = struct {
         const table = self.view.view.static_dispatch_plans;
         switch (resolution) {
             .direct_closed, .direct_parametric => |direct| {
-                const node = table.evidenceNode(direct.evidence);
+                const node_id = table.evidenceSource(direct.evidence);
+                const node = table.evidenceNode(node_id);
                 if (node.target.kind == .local_proc) {
                     const fn_ty = try self.dispatchCallable(resolution, callable_ty);
-                    return try self.emitErasedCall(try self.localMethodValue(direct.evidence, fn_ty), fn_ty, args, result_ty);
+                    return try self.emitErasedCall(try self.localMethodValue(node_id, fn_ty), fn_ty, args, result_ty);
                 }
                 if (node.target.kind == .callable_binding) {
                     const fn_ty = try self.dispatchCallable(resolution, callable_ty);
                     const binding = self.program.callableEvalBinding(node.target.kind.callable_binding);
-                    return try self.emitErasedCall(try self.callableEvalValueAt(binding, fn_ty, .{ .dispatch = direct.evidence }), fn_ty, args, result_ty);
+                    return try self.emitErasedCall(try self.callableEvalValueAt(binding, fn_ty, .{ .dispatch = node_id }), fn_ty, args, result_ty);
                 }
                 const callee = try self.methodTargetWorker(node.target);
                 const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
                 const call_fn = try self.dispatchCallable(resolution, callable_ty);
                 // Reached through a procedure alias, the target takes the
                 // instantiation the call's callable type gives it.
-                const instance = if (node.instantiation == .alias) try self.aliasTargetInstance(node, callee, .{ .node = direct.evidence }) else switch (node.nested) {
-                    .resolved => try self.callInstanceAt(callee, subst, table.nestedEvidence(node), call_fn, .{ .node = direct.evidence }),
+                const instance = if (node.instantiation == .alias) try self.aliasTargetInstance(node, callee, .{ .node = node_id }) else switch (node.nested) {
+                    .resolved => try self.callInstanceAt(callee, subst, table.nestedEvidence(node), call_fn, .{ .node = node_id }),
                     .from_callable => try self.callableDerivedInstance(callee, subst, call_fn),
+                    .recursive => invariant("a recursive dispatch's evidence was read from its own node, not the one it repeats"),
                     .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
                 };
                 defer self.allocator.free(instance.hidden);

@@ -12710,10 +12710,10 @@ const local_method_aliases_stdout =
 
 /// `test/echo/comparison_needs_from_group.roc`'s output.
 const comparison_needs_from_group_stdout =
-    \\{"v":3} same {"v":3}
-    \\differs
-    \\same True True
+    \\{"v":3} differs
     \\same
+    \\differs True True
+    \\differs
     \\1
     \\
 ;

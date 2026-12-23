@@ -62216,7 +62216,7 @@ fn closeRecursiveDispatch(
         if (constraintIntroExpr(constraint)) |expr| @backingInt(expr) else 0,
         .recursive_dispatch_target,
         @backingInt(constraint.fn_var),
-        ancestor.method_var,
+        ancestor.constraint_fn_var,
         &.{},
     );
     const raw_index: u32 = @intCast(self.dispatch_target_instantiations.items.len);

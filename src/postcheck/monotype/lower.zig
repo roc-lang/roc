@@ -2663,6 +2663,7 @@ fn appendCodecNodeConstraintRefs(
             const node = table.evidenceNode(node_id);
             switch (node.nested) {
                 .from_callable => {},
+                .recursive => |repeated| try stack.append(allocator, .{ .node = repeated }),
                 .resolved, .through_alias => |span| try stack.append(allocator, .{ .span = span }),
             }
         },
@@ -3453,7 +3454,8 @@ fn localScopeFrame(
     edge: EdgeEvidence,
     parent: ?*const EvidenceChain,
 ) EvidenceChain {
-    const scope_record = view.templates.dispatch_scopes.items()[@backingInt(scope_id)];
+    const raw_scope = @backingInt(scope_id);
+    const scope_record = view.templates.dispatch_scopes.items()[raw_scope];
     if (scope_record.checked_expr != checked_expr) {
         Common.invariant("local procedure evidence scope did not own the checked local expression");
     }
@@ -20752,6 +20754,8 @@ const BodyDraftStore = struct {
     prepared_codec_transitions: std.ArrayList(DraftNestedCodecTransition),
     prepared_field_defaults: std.ArrayList(DraftPreparedFieldDefault),
     local_proc_contexts: std.ArrayList(LocalProcContext),
+    /// The alias edges whose evidence is being composed, innermost first.
+    alias_compositions: ?*const BodyContext.OpenAliasComposition = null,
     deferred_inspects: std.ArrayList(DraftDeferredInspect),
     /// Codec types instantiated before their shape was a decided record or tag
     /// union. Each whose shape closes to one by relation freeze takes its
@@ -29114,7 +29118,7 @@ const BodyContext = struct {
         return switch (node.nested) {
             .resolved => .{ .checked = .{ .view = view, .entries = plans.nestedEvidence(node) } },
             .through_alias => .{ .alias_scope = .{ .view = view, .entries = plans.aliasScopeEvidence(node) } },
-            .from_callable => .derive,
+            .from_callable, .recursive => .derive,
         };
     }
 
@@ -29613,6 +29617,17 @@ const BodyContext = struct {
         if (self.loop_contexts.items.len != 0) {
             try out.loop_contexts.appendSlice(out.allocator, self.loop_contexts.items);
         }
+    }
+
+    /// Give this fresh context the local procedures visible in `source`.
+    fn inheritLocalProcContexts(self: *BodyContext, source: *const BodyContext) void {
+        self.local_proc_contexts.deinit();
+        self.local_proc_contexts = source.local_proc_contexts.fork();
+        self.restored_local_proc_scope = source.restored_local_proc_scope;
+        self.restored_const_fn = source.restored_const_fn;
+        self.restored_declaring_evidence = source.restored_declaring_evidence;
+        self.may_see_other_template_local_procs = source.may_see_other_template_local_procs;
+        self.visible_local_method_contexts = source.visible_local_method_contexts;
     }
 
     fn enterRestoredLocalProcScope(
@@ -59134,7 +59149,7 @@ const BodyContext = struct {
             .nested = &.{},
         };
         const refs, const params = switch (node.nested) {
-            .from_callable => .{ &[_]static_dispatch.CheckedEvidence{}, schema.params },
+            .from_callable, .recursive => .{ &[_]static_dispatch.CheckedEvidence{}, schema.params },
             .resolved => .{ site_view.static_dispatch_plans.nestedEvidence(node), schema.params },
             // The edge resolved the requirements of the alias the target was
             // reached through; the target's own vector composes through the
@@ -59145,7 +59160,11 @@ const BodyContext = struct {
                     Common.invariant("alias-scope evidence named a target with no alias binding"))).params,
             },
         };
-        if (node.nested != .from_callable and refs.len != params.len) {
+        const derives = switch (node.nested) {
+            .from_callable, .recursive => true,
+            .resolved, .through_alias => false,
+        };
+        if (!derives and refs.len != params.len) {
             Common.invariant("checked target nested evidence length differed from its requirement schema");
         }
         if (refs.len != 0) {
@@ -59164,10 +59183,14 @@ const BodyContext = struct {
     ) Allocator.Error!*const SpecEvidenceTarget {
         const substitution = checkedTargetSubstitution(site_view, self.builder, frame.node);
         const nested: []const SpecEvidence = switch (frame.node.nested) {
-            .resolved, .from_callable => frame.nested,
+            .resolved, .from_callable, .recursive => frame.nested,
             .through_alias => blk: {
                 const recorded = substitution.?;
                 const alias_subst = try self.substitutionFromCheckedTypes(recorded.view, recorded.tys);
+                // The aliased procedure's evidence can lead back to the
+                // method bound to it. The repeated edge derives from its
+                // substitution what the composition it repeats resolves.
+                if (try self.repeatsAliasComposition(recorded.alias.?, alias_subst)) break :blk &.{};
                 break :blk (try self.edgeThroughAlias(recorded.alias.?, .{ .subst = alias_subst, .vector = frame.nested }, purpose)).vector;
             },
         };
@@ -59895,7 +59918,7 @@ const BodyContext = struct {
         const node = self.view.static_dispatch_plans.evidenceNode(node_id);
         return switch (node.nested) {
             .through_alias => .{ .view = self.view, .entries = self.view.static_dispatch_plans.aliasScopeEvidence(node) },
-            .resolved, .from_callable => null,
+            .resolved, .from_callable, .recursive => null,
         };
     }
 
@@ -59948,7 +59971,7 @@ const BodyContext = struct {
                 const node = self.view.static_dispatch_plans.evidenceNode(direct.evidence);
                 break :blk switch (node.nested) {
                     .resolved => .{ .view = self.view, .entries = self.view.static_dispatch_plans.nestedEvidence(node) },
-                    .from_callable, .through_alias => null,
+                    .from_callable, .recursive, .through_alias => null,
                 };
             },
             .evidence_dependent, .structural, .checked_error, .@"unreachable" => null,
@@ -60143,6 +60166,26 @@ const BodyContext = struct {
         vector: ?[]const SpecEvidence,
     };
 
+    /// An alias edge whose evidence is being composed (`composeThroughAlias`).
+    const OpenAliasComposition = struct {
+        alias: static_dispatch.MethodAlias,
+        subst: SpecSubstitution,
+        outer: ?*const OpenAliasComposition,
+    };
+
+    /// Whether the evidence being composed is that of a method bound to
+    /// `target_alias` at the types `subst`.
+    fn repeatsAliasComposition(self: *BodyContext, target_alias: TargetAlias, subst: SpecSubstitution) Allocator.Error!bool {
+        var next = self.draft.alias_compositions;
+        while (next) |open| : (next = open.outer) {
+            if (!std.meta.eql(open.alias, target_alias.alias) or open.subst.len != subst.len) continue;
+            for (open.subst, subst) |opened, repeated| {
+                if (!try self.graph.sameType(opened, repeated)) break;
+            } else return true;
+        }
+        return false;
+    }
+
     /// Each alias's forwarded lookup recorded its own substitution and
     /// evidence over that alias's scope, so instantiating the lookup in the
     /// scope seeded with the alias's substitution, and with its evidence when
@@ -60163,6 +60206,9 @@ const BodyContext = struct {
             .top_level => |binding| .{ .callable_eval = self.builder.callableEvalForAliasBinding(target_alias.view, binding) },
             .local => |local| .{ .local = .{ .view = target_alias.view, .lookup = local.lookup, .dispatch_scope = local.dispatch_scope } },
         };
+        const open: OpenAliasComposition = .{ .alias = target_alias.alias, .subst = alias_subst, .outer = self.draft.alias_compositions };
+        if (alias_vector != null) self.draft.alias_compositions = &open;
+        defer self.draft.alias_compositions = open.outer;
         var subst = alias_subst;
         var vector = alias_vector;
         while (true) {
@@ -60188,6 +60234,9 @@ const BodyContext = struct {
             };
             var alias_ctx = try BodyContext.init(self.allocator, self.builder, view, owner_template, self.graph, self.draft);
             defer alias_ctx.deinit();
+            // The lookup's evidence can name methods declared beside the
+            // alias, whose declaration contexts this body holds.
+            alias_ctx.inheritLocalProcContexts(self);
             if (subst.len != schema.scheme_vars.len) {
                 Common.invariant("procedure alias substitution length differed from its scope's quantified variables");
             }
@@ -60268,7 +60317,7 @@ const BodyContext = struct {
                 const node = self.view.static_dispatch_plans.evidenceNode(direct.evidence);
                 break :blk switch (node.nested) {
                     .resolved => .{ .view = self.view, .entries = self.view.static_dispatch_plans.nestedEvidence(node) },
-                    .from_callable, .through_alias => null,
+                    .from_callable, .recursive, .through_alias => null,
                 };
             },
             .evidence_dependent, .structural, .checked_error, .@"unreachable" => null,
