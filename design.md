@@ -7886,7 +7886,8 @@ reach are answered for the same way, since they run wherever the methods do
 makes over a variable it shares with the group, such as the codec of `{ y: y }`
 where `y` is what a member returned, was captured by the method's scheme at the
 method's own boundary, and is collected from that scheme as a definition's are
-from its own. A type variable an annotation of the
+from its own. The group's boundary is the first to quantify `y`, so it is what
+makes the method's relation a template for each use to instantiate. A type variable an annotation of the
 enclosing function introduces is the one thing they take from around them: the
 type depends on it, and lists it.
 
@@ -17480,7 +17481,10 @@ type variables and its result with `Str`, and satisfies every requirement the
 copy carries exactly as the dispatch pass does, repeating as satisfying one
 binds further variables—a numeral by a builtin number type that fits it, a
 quote or interpolation conversion by `Str` (an interpolation's parts by
-becoming `Str`), any other requirement by its receiver's method. A method
+becoming `Str`), any other requirement by its receiver's method. A generated
+codec relation that names one of the owner's type variables is a requirement on
+that variable, so the method is no override. A literal the instance copies
+takes its default once the instance is made, since no other use pins it. A method
 whose scheme is generalized keeps its own type; a method whose type is not
 generalized (a value computed by a call) is its own instance, so when it
 qualifies its argument and result become the owner and `Str`, and when it
@@ -17503,7 +17507,10 @@ the instance is `T -> Str`, and `inspect_evidence` is
 the use's evidence node, produced by the evidence pass. Monotype and Boxy
 lowering select the declaring view exactly as method dispatch does
 and consume that decision through `MethodRegistry.inspectOverride`; they
-never re-examine the method's type. Monotype requests the method at `T -> Str`.
+never re-examine the method's type. Monotype requests the method at `T -> Str`:
+it instantiates the use in a context of its own, relates it to the inspected
+type, and reads the use's evidence there, because a requirement on a variable
+the method's type does not reach has no other source.
 Boxy lowers the override's worker once and supplies its hidden descriptors
 and dictionaries from the use's evidence, as it does for a resolved
 dispatch. The use leaves the owner's type variables free, so each inspected
