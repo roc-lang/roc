@@ -90,6 +90,15 @@ extern fn ZigLLDLinkELF(argc: c_int, argv: [*]const [*:0]const u8, can_exit_earl
 extern fn ZigLLDLinkMachO(argc: c_int, argv: [*]const [*:0]const u8, can_exit_early: bool, disable_output: bool, diagnostics: *?[*]const u8, diagnostics_len: *usize) bool;
 extern fn ZigLLDLinkWasm(argc: c_int, argv: [*]const [*:0]const u8, can_exit_early: bool, disable_output: bool, diagnostics: *?[*]const u8, diagnostics_len: *usize) bool;
 extern fn ZigLLDFreeDiagnostics(diagnostics: ?[*]const u8) void;
+extern fn ZigLLDReleaseFreedMemory() void;
+
+/// Return the C allocator's free pages to the system. A link frees all it
+/// allocated there, which the allocator otherwise keeps for allocations the
+/// compiler makes elsewhere, so a link that ends while the compiler works on
+/// would count toward its peak memory.
+pub fn releaseFreedMemory() void {
+    ZigLLDReleaseFreedMemory();
+}
 
 /// Link using the embedded LLD entrypoint for `format`. The linker's own
 /// output file is the link's result; the returned outcome says whether it was

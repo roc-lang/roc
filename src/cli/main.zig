@@ -12590,7 +12590,10 @@ const FastDevLink = struct {
                 .coff => .coff,
             }, said, null) catch |err| {
                 reporter.fail();
-                return if (err == error.OutOfMemory) error.OutOfMemory else failLink(ctx, err, target_name);
+                return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.LinkFailed, error.InvalidArguments, error.LLVMNotAvailable, error.UndefinedCompilerSymbols => |link_err| failLink(ctx, link_err, target_name),
+                };
             };
         }
         switch (self.job.outcome) {
