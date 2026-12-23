@@ -68,6 +68,17 @@ tree = |a, b, c| Tree.Node(Coded.L(a), [Tree.Leaf, Tree.Node(Coded.L(b), [Tree.N
 
 held = { check: |x, y| lists_same(Marked.M(Shown.S(x), 1), Marked.M(Shown.S(y), 1)) and x != 9.U8 }
 
+Steps(a) := [X(List(Steps(U8)), Coded(a)), E].{
+	is_eq : _
+}
+
+option : a -> [Some(Coded(a)), None]
+option = |a| Some(Coded.L(a))
+
+left = { x: Coded.L(1.U8), y: "s" }
+other = { x: Coded.L(2.U8), y: "s" }
+known = [left == left, left == other]
+
 line! = |label, bools| echo!("${label}: ${Str.join_with(bools.map(Str.inspect), " ")}\n")
 
 main! = |_| {
@@ -93,8 +104,18 @@ main! = |_| {
 	check = held.check
 	line!("constant", [check(1, 1), check(1, 2)])
 
+	some = option(3.U8)
+	none : [Some(Coded(U8)), None]
+	none = None
+	line!("no payload", [some == None, None == none, some != None, some == some, none == some])
+
+	steps = |n| Steps.X([Steps.X([Steps.E], Coded.L(n))], Coded.L("s"))
+	line!("changing list", [steps(3) == steps(3), steps(3) == steps(4)])
+	line!("compile time", known)
+
 	keyed = Dict.empty().insert({ k: Coded.L(1.U8) }, "one").insert({ k: Coded.L(2) }, "two").insert({ k: Coded.L(1) }, "uno")
 	echo!("keys: ${keyed.len().to_str()} ${Str.inspect(keyed.get({ k: Coded.L(1) }))}\n")
+	echo!("own keys: ${Set.from_list([Coded.L(1.U8), Coded.L(2), Coded.L(1)]).len().to_str()} ${Dict.single(Coded.L("s"), 1.U8).len().to_str()}\n")
 	trees = Set.empty().insert(tree(1.U8, 2, 3)).insert(tree(1, 2, 4)).insert(tree(1, 2, 3))
 	both = |n| Both.Both(Coded.L(n), { inner: Coded.L("t") })
 	echo!("sizes: ${trees.len().to_str()} ${count([both(1.U8), both(2), both(1)]).to_str()} ${nested_count([both("a"), both("a"), both("b")]).to_str()}\n")

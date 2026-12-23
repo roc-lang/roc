@@ -23,6 +23,13 @@ Called(a) := { items : List(a) }.{
 
 show = |x| Str.inspect({ items: [x] })
 
+# Inspected in generic code at types only its callers fix
+nested : a -> Str
+nested = |x| Str.inspect([Annotated.({ items: [x, x] })])
+
+deeper : a -> Str
+deeper = |x| nested(Unannotated.({ items: [x], n: 1 }))
+
 main! = |_| {
 	u : Unannotated(Str)
 	u = { items: ["s"], n: 4 }
@@ -34,5 +41,6 @@ main! = |_| {
 	c = { items: [1, 2, 3] }
 	echo!("${Str.inspect(u)} ${Str.inspect([v])} ${show(a)}\n")
 	echo!("${c.to_inspect()} ${Str.inspect(c)} ${show(c)} ${show(v)}\n")
+	echo!("${nested("s")} ${nested(1.U8)} ${deeper("q")} ${deeper({ a: 1.U8 })}\n")
 	Ok({})
 }

@@ -3099,6 +3099,14 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "echo platform: another module calls recursive definitions that share requirements (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/recursive_group_import.roc", .exit = .success, .stdout_exact = recursive_group_import_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: another module calls recursive definitions that share requirements (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/recursive_group_import.roc", .exit = .success, .stdout_exact = recursive_group_import_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: another module calls recursive definitions that share requirements (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/recursive_group_import.roc", .exit = .success, .stdout_exact = recursive_group_import_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method a local type binds to a function works wherever it is called (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_method_aliases.roc", .exit = .success, .stdout_exact = local_method_aliases_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method a local type binds to a function works wherever it is called (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_method_aliases.roc", .exit = .success, .stdout_exact = local_method_aliases_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method a local type binds to a function works wherever it is called (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_method_aliases.roc", .exit = .success, .stdout_exact = local_method_aliases_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method a local type binds to a function works wherever it is called (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_method_aliases.roc", .exit = .success, .stdout_exact = local_method_aliases_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a comparison method shares what its recursive group requires (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/comparison_needs_from_group.roc", .exit = .success, .stdout_exact = comparison_needs_from_group_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a comparison method shares what its recursive group requires (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/comparison_needs_from_group.roc", .exit = .success, .stdout_exact = comparison_needs_from_group_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a comparison method shares what its recursive group requires (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/comparison_needs_from_group.roc", .exit = .success, .stdout_exact = comparison_needs_from_group_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a comparison method shares what its recursive group requires (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/comparison_needs_from_group.roc", .exit = .success, .stdout_exact = comparison_needs_from_group_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a rejected polymorphic value annotation runs until the binding is reached (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/echo/value_annotation_not_polymorphic.roc", .exit = .{ .code = 1 }, .stdout_exact = "1 1\nreaching empty\n", .contains = &.{ .{ .stream = .stderr, .text = "value is not polymorphic" }, .{ .stream = .stderr, .text = "3 errors and 0 warnings" }, .{ .stream = .stderr, .text = "Roc application crashed" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a rejected polymorphic value annotation runs until the binding is reached (dev backend)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/echo/value_annotation_not_polymorphic.roc", .exit = .{ .code = 1 }, .stdout_exact = "1 1\nreaching empty\n", .contains = &.{ .{ .stream = .stderr, .text = "value is not polymorphic" }, .{ .stream = .stderr, .text = "3 errors and 0 warnings" }, .{ .stream = .stderr, .text = "Roc application crashed" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a rejected polymorphic value annotation runs until the binding is reached (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/value_annotation_not_polymorphic.roc", .exit = .{ .code = 1 }, .stdout_exact = "1 1\nreaching empty\n", .contains = &.{ .{ .stream = .stderr, .text = "value is not polymorphic" }, .{ .stream = .stderr, .text = "3 errors and 0 warnings" }, .{ .stream = .stderr, .text = "Roc application crashed" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
@@ -12584,7 +12592,11 @@ const derived_component_evidence_stdout =
     \\containers: True False
     \\changing: True False
     \\constant: True False
+    \\no payload: False True True True False
+    \\changing list: True False
+    \\compile time: True False
     \\keys: 2 Ok("uno")
+    \\own keys: 2 1
     \\sizes: 2 2 2
     \\
 ;
@@ -12593,6 +12605,7 @@ const derived_component_evidence_stdout =
 const to_inspect_reads_polymorphic_constant_stdout =
     \\U(1 5) [U(2 6)] { items: [A(1 1)] }
     \\C(3) C(3) { items: [C(3)] } { items: [U(2 6)] }
+    \\[A(2 2)] [A(2 2)] [A(2 2)] [A(2 2)]
     \\
 ;
 
@@ -12681,6 +12694,26 @@ const inspect_override_needs_stdout =
     \\{"v":3} { i: {"v":7.0}, l: [{"v":7.0}] }{"v":3}
     \\[N(4)] { e: {"inner":{"x":1},"n":2.0} } G(5)
     \\{"v":3} [{"v":7.0}]{"v":3}
+    \\
+;
+
+/// `test/echo/local_method_aliases.roc`'s output.
+const local_method_aliases_stdout =
+    \\shown 1 shown 1 [shown 1]
+    \\shown 2 shown 2 [shown 2]
+    \\shown 3 shown 3 { l: shown 3, other: "s" } shown 4 shown 4 { l: shown 4, other: 5 }
+    \\pair 7 ignored pair 7 pair 7 pair 7 pair s
+    \\pair 9.0 ignored pair 9.0 pair 9.0 pair 9.0 pair s
+    \\
+;
+
+/// `test/echo/comparison_needs_from_group.roc`'s output.
+const comparison_needs_from_group_stdout =
+    \\{"v":3} same {"v":3}
+    \\differs
+    \\same True True
+    \\same
+    \\1
     \\
 ;
 
