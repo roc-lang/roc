@@ -236,11 +236,11 @@ pub const TargetConfig = struct {
     /// A `.boxy` lowering of a compile-time evaluator's roots
     /// (`postcheck.Boxy.Lower.Input.compile_time`).
     boxy_compile_time: bool = false,
-    /// With `boxy_compile_time`, the roots hold function values
-    /// (`postcheck.Boxy.Lower.Input.stored_functions`).
+    /// The function values a `.boxy` program makes are read back from its
+    /// memory (`postcheck.Boxy.Lower.Input.stored_functions`): a compile-time
+    /// program whose roots hold function values, and every module unit such a
+    /// program can run.
     boxy_stored_functions: bool = false,
-    /// Content identity of a compiler-only module unit's function/type metadata.
-    boxy_function_unit: ?[32]u8 = null,
     /// The compilation session evaluates the program's literal roots.
     literal_roots: bool = false,
     inline_mode: InlineMode = .none,
@@ -2627,7 +2627,6 @@ pub const PreparedBoxy = struct {
             .host_boundary_digests = target.host_boundary_digests,
             .compile_time = target.boxy_compile_time,
             .stored_functions = target.boxy_stored_functions,
-            .function_unit = target.boxy_function_unit,
             .unit = if (target.boxy_unit) |unit| .{ .module = unit } else .program,
             .timing = if (boxy_detail) |*detail| detail else null,
         });

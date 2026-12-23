@@ -64,12 +64,11 @@ pub const Input = struct {
     /// parameter is a dictionary (`Program.runtimeDictionary`) and each
     /// instance-dependent literal is converted where it is.
     compile_time: bool = false,
-    /// The program evaluates roots holding function values: each type table
-    /// names itself (`StaticDescs.table_identities`), and the lowering keeps
-    /// the program for reading those values (`Output.retained`).
+    /// Function values this program makes are read back from its memory: the
+    /// data they capture is recorded (`StaticDescs.records_captures`), and
+    /// the lowering keeps the program for describing them
+    /// (`Output.retained`). Neither changes what the program emits.
     stored_functions: bool = false,
-    /// Only a demanded compiler-only unit has persistent capture/type metadata.
-    function_unit: ?[32]u8 = null,
     /// What this lowering emits: one program, or one module's object.
     unit: Unit = .program,
     /// Receives step durations and worker counts when detailed timing is
@@ -5602,8 +5601,7 @@ fn createProgram(allocator: Allocator, input: Input) Allocator.Error!*Program {
         .layouts = &program.result.layouts,
     };
     program.static_descs = StaticDescs.init(allocator, &program.store, &program.layouts, &program.result, input.target_usize);
-    program.static_descs.table_identities = input.stored_functions;
-    program.static_descs.table_owner = input.function_unit orelse @splat(0);
+    program.static_descs.records_captures = input.stored_functions;
     return program;
 }
 

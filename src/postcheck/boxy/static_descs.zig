@@ -98,11 +98,10 @@ pub const StaticDescs = struct {
     next_unfilled: usize = 0,
     /// The root callable of each static dictionary tree, by its root.
     dictionary_trees: std.StringHashMapUnmanaged(ExportIndex) = .empty,
-    /// Whether each type table ends with its position among the reserved
-    /// tables, which reading a stored function value's table names
-    /// (`StoredFn.Retained`), in a program that stores function values.
-    table_identities: bool = false,
-    table_owner: [32]u8 = @splat(0),
+    /// Whether the immutable data function values capture is recorded, for
+    /// reading stored function values (`StoredFn.Retained`): what each
+    /// static callable and each dynamic capture record's descriptor holds.
+    records_captures: bool = false,
     /// The words of each cyclic recipe group a table evaluated, by the
     /// group's content (`tables.Evaluation`), in the group's own order.
     groups: std.StringHashMapUnmanaged([]const CaptureWord) = .empty,
@@ -452,14 +451,15 @@ pub const StaticDescs = struct {
     /// declared order. `scope_id` supplies the overrides of the nominal types
     /// in the elements' reach that no static descriptor holds on its own.
     pub fn argsDescriptor(self: *StaticDescs, leading: u32, elems: []const TypeId, scope_id: ScopeId, capture_record: bool) Allocator.Error!Reserved {
-        const retain_capture = capture_record and self.table_identities;
         var key: std.ArrayList(u8) = .empty;
         defer key.deinit(self.allocator);
         try appendKeyWord(self.allocator, &key, leading);
-        if (self.table_identities) try appendKeyWord(self.allocator, &key, @intFromBool(capture_record));
         try appendKeyWord(self.allocator, &key, @backingInt(scope_id));
         for (elems) |ty| try appendKeyWord(self.allocator, &key, @backingInt(ty));
-        if (self.args_descs.get(key.items)) |existing| return existing;
+        if (self.args_descs.get(key.items)) |existing| {
+            if (capture_record) try self.recordCapturedValues(existing.node, leading, elems, scope_id);
+            return existing;
+        }
 
         const count = leading + @as(u32, @intCast(elems.len));
         const fields = try self.allocator.alloc(layout.StructField, count);
@@ -470,20 +470,8 @@ pub const StaticDescs = struct {
         };
         const committed = try self.result.layouts.putNominalStructFields(fields);
         const desc_layout = desc_format.TypeDesc.layout(self.width);
-        const reserved = try self.addSlotWithNode(desc_layout.size + @as(u32, if (retain_capture) 36 else 0), desc_layout.alignment);
-        if (retain_capture) {
-            const words = try self.allocator.alloc(CaptureWord, elems.len);
-            errdefer self.allocator.free(words);
-            for (elems, words) |ty, *word| {
-                const scope = try self.restrictScope(scope_id, ty);
-                word.* = if (scope == .none) .{ .desc = ty } else .{ .scoped_desc = .{ .ty = ty, .scope = scope } };
-            }
-            const ordinal: u32 = @intCast(self.captured_records.items.len);
-            try self.captured_records.append(self.allocator, .{ .leading = leading, .elems = words });
-            const bytes = @constCast(self.exports.items[reserved.node].bytes);
-            @memcpy(bytes[desc_layout.size..][0..32], &self.table_owner);
-            writeU32(bytes, desc_layout.size + 32, ordinal);
-        }
+        const reserved = try self.addSlotWithNode(desc_layout.size, desc_layout.alignment);
+        if (capture_record) try self.recordCapturedValues(reserved.node, leading, elems, scope_id);
         var pointers: std.ArrayList(Pointer) = .empty;
         defer pointers.deinit(self.allocator);
         var recursive = false;
@@ -506,6 +494,22 @@ pub const StaticDescs = struct {
         try self.args_descs.put(self.allocator, owned_key, reserved);
         try self.args_desc_sizes.put(self.allocator, reserved.node, self.layouts.layouts.layoutSize(committed_layout));
         return reserved;
+    }
+
+    /// Record what the dynamic capture record whose descriptor is at `node`
+    /// holds, once. The descriptor's key gives its elements and their scope,
+    /// so a descriptor that also describes argument records has one record.
+    fn recordCapturedValues(self: *StaticDescs, node: ExportIndex, leading: u32, elems: []const TypeId, scope_id: ScopeId) Allocator.Error!void {
+        if (!self.records_captures or self.exports.items[node].capture_record != .none) return;
+        try self.captured_records.ensureUnusedCapacity(self.allocator, 1);
+        const words = try self.allocator.alloc(CaptureWord, elems.len);
+        errdefer self.allocator.free(words);
+        for (elems, words) |ty, *word| {
+            const scope = try self.restrictScope(scope_id, ty);
+            word.* = if (scope == .none) .{ .desc = ty } else .{ .scoped_desc = .{ .ty = ty, .scope = scope } };
+        }
+        self.exports.items[node].capture_record = .{ .values = @intCast(self.captured_records.items.len) };
+        self.captured_records.appendAssumeCapacity(.{ .leading = leading, .elems = words });
     }
 
     /// The byte size of the record the argument-record descriptor at `node`
@@ -535,7 +539,9 @@ pub const StaticDescs = struct {
         errdefer self.allocator.free(owned_key);
         try self.tables.put(self.allocator, owned_key, reserved);
         self.unfilled_tables.appendAssumeCapacity(.{ .worker = worker, .inputs = owned_inputs, .reserved = reserved, .index = @intCast(self.unfilled_tables.items.len) });
-        self.captured_tables.putAssumeCapacity(reserved.node, @intCast(self.unfilled_tables.items.len - 1));
+        const position: u32 = @intCast(self.unfilled_tables.items.len - 1);
+        self.captured_tables.putAssumeCapacity(reserved.node, position);
+        self.exports.items[reserved.node].capture_record = .{ .table = position };
         return reserved;
     }
 
@@ -553,21 +559,15 @@ pub const StaticDescs = struct {
     }
 
     /// Fill the reserved table `unfilled` with `words`, word `index` at
-    /// `tables.entryOffset(index, pointer width)`. With `table_identities`,
-    /// a trailer names the producing unit's content key (zero for the current
-    /// root program) and its explicit table ordinal. Ordinary runtime tables
-    /// have no trailer.
+    /// `tables.entryOffset(index, pointer width)`. A table with no words
+    /// still takes one, so that its address names it alone
+    /// (`StaticDataExport.capture_record`).
     pub fn fillTable(self: *StaticDescs, unfilled: UnfilledTable, words: []const CaptureWord) Allocator.Error!void {
         const node = unfilled.reserved.node;
         const item = &self.exports.items[node];
         if (item.bytes.len != 0) types.invariant("a type table was filled twice");
-        const ordinary_bytes = words.len * self.ptrSize();
-        const bytes = try self.allocator.alloc(u8, ordinary_bytes + @as(usize, if (self.table_identities) 36 else 0));
+        const bytes = try self.allocator.alloc(u8, @max(words.len, 1) * self.ptrSize());
         @memset(bytes, 0);
-        if (self.table_identities) {
-            @memcpy(bytes[ordinary_bytes..][0..32], &self.table_owner);
-            writeU32(bytes, @intCast(ordinary_bytes + 32), unfilled.index);
-        }
         self.allocator.free(item.bytes);
         item.bytes = bytes;
         var pointers: std.ArrayList(Pointer) = .empty;
@@ -1049,7 +1049,7 @@ pub const StaticDescs = struct {
         const known = try self.callable_procs.getOrPut(self.allocator, node);
         if (known.found_existing and known.value_ptr.* != proc) types.invariant("a static callable was reserved for another procedure");
         known.value_ptr.* = proc;
-        if (self.table_identities) {
+        if (self.records_captures) {
             const owned = try self.allocator.dupe(CaptureWord, words);
             errdefer self.allocator.free(owned);
             const entry = try self.captured_callables.getOrPut(self.allocator, node);
@@ -2570,23 +2570,21 @@ const TestFixture = struct {
     }
 };
 
-test "only function-storing capture record descriptors retain producer metadata" {
-    for ([_]base.target.TargetUsize{ .u32, .u64 }) |width| for ([_]bool{ false, true }) |storing| {
+test "a capture record descriptor is recorded once, only when captures are recorded" {
+    for ([_]base.target.TargetUsize{ .u32, .u64 }) |width| for ([_]bool{ false, true }) |recording| {
         var fixture: TestFixture = undefined;
         try fixture.init(width);
         defer fixture.deinit();
-        fixture.descs.table_identities = storing;
+        fixture.descs.records_captures = recording;
         const ty = try fixture.store.primitive(.u64);
-        // Identical shapes cannot confer capture-record purpose.
+        // Describing an argument record gives a descriptor no capture record.
         const arguments = try fixture.descs.argsDescriptor(3, &.{ty}, .none, false);
         try std.testing.expectEqual(@as(usize, 0), fixture.descs.captured_records.items.len);
         const capture = try fixture.descs.argsDescriptor(3, &.{ty}, .none, true);
-        const size = desc_format.TypeDesc.layout(fixture.descs.width).size;
-        try std.testing.expectEqual(@as(usize, size), fixture.descs.exports.items[arguments.node].bytes.len);
-        try std.testing.expectEqual(@as(usize, size + @as(u32, if (storing) 36 else 0)), fixture.descs.exports.items[capture.node].bytes.len);
-        try std.testing.expectEqual(@as(usize, @intFromBool(storing)), fixture.descs.captured_records.items.len);
-        if (!storing) try std.testing.expectEqual(arguments, capture);
+        try std.testing.expectEqual(arguments, capture);
         try std.testing.expectEqual(capture, try fixture.descs.argsDescriptor(3, &.{ty}, .none, true));
+        try std.testing.expectEqual(@as(usize, @intFromBool(recording)), fixture.descs.captured_records.items.len);
+        try std.testing.expectEqual(@as(@import("lir_core").Program.CaptureRecord, if (recording) .{ .values = 0 } else .none), fixture.descs.exports.items[capture.node].capture_record);
     };
 }
 

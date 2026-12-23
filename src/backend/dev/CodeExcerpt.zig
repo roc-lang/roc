@@ -175,6 +175,10 @@ pub const DataItem = struct {
     /// (`lir.Program.StaticDataExport.pool_image`): a unit image leaves it to
     /// the constant pool and imports it (design.md "Constant Pool").
     pool_image: bool = false,
+    /// The immutable capture record of stored function values the datum is
+    /// (`lir.Program.CaptureRecord`). Only data of the program being compiled
+    /// carries one; encoded pieces do not.
+    capture_record: lir.Program.CaptureRecord = .none,
 };
 
 /// Immutable catalog storage, shared by worker fragments and assembled sets.
@@ -452,6 +456,7 @@ fn copyData(a: Allocator, item: DataItem) Allocator.Error!DataItem {
         .relocations = relocations,
         .program_local_name = item.program_local_name,
         .pool_image = item.pool_image,
+        .capture_record = item.capture_record,
     };
 }
 
@@ -767,6 +772,11 @@ pub const ExtractError = Allocator.Error || error{
 /// itself through a cycle; the walk writes a back-reference by relative
 /// stack depth, as the procedure identity renderer does, and remembers every
 /// node whose rendering refers to nothing above its own frame.
+///
+/// Two constants that hold different capture records
+/// (`DataItem.capture_record`) keep different names even when they render the
+/// same: a stored function value's reader finds a record by its datum's
+/// address, so the two must stay two data.
 pub const ContentNames = struct {
     allocator: Allocator,
     arena: collections.SingleThreadArena,
@@ -776,6 +786,9 @@ pub const ContentNames = struct {
     names: std.StringHashMapUnmanaged([]const u8) = .empty,
     digests: std.StringHashMapUnmanaged([32]u8) = .empty,
     active: std.StringHashMapUnmanaged(u32) = .empty,
+    /// What tells a capture record's datum apart from the ones before it
+    /// that render the same: how many of those there are.
+    twins: std.StringHashMapUnmanaged(u32) = .empty,
     depth: u32 = 0,
 
     const domain = "roc.static.data.v2";
@@ -792,7 +805,7 @@ pub const ContentNames = struct {
         defer collector.deinit();
         for (set.excerpts) |excerpt| try collector.add(excerpt);
         for (collector.items.items) |item| try self.items.put(allocator, item.name, item);
-        for (collector.items.items) |item| try self.nameItem(item);
+        try self.nameItems(collector.items.items);
         return self;
     }
 
@@ -802,7 +815,7 @@ pub const ContentNames = struct {
         var self = ContentNames{ .allocator = allocator, .arena = collections.SingleThreadArena.init(allocator) };
         errdefer self.deinit();
         for (items) |item| try self.items.put(allocator, item.name, item);
-        for (items) |item| try self.nameItem(item);
+        try self.nameItems(items);
         return self;
     }
 
@@ -842,11 +855,44 @@ pub const ContentNames = struct {
                 .relocations = relocations,
                 .program_local_name = !data_export.is_exported and !data_export.pool_image,
                 .pool_image = data_export.pool_image,
+                .capture_record = data_export.capture_record,
             };
         }
         for (items) |item| try self.items.put(allocator, item.name, item);
-        for (items) |item| try self.nameItem(item);
+        try self.nameItems(items);
         return self;
+    }
+
+    /// Give every program-local item of `items` its content name.
+    fn nameItems(self: *ContentNames, items: []const DataItem) Allocator.Error!void {
+        for (items) |item| try self.nameItem(item);
+        if (!try self.findTwins(items)) return;
+        // What names a twin is also part of what names the data that refer to
+        // it, so every name is rendered again.
+        self.names.clearRetainingCapacity();
+        self.digests.clearRetainingCapacity();
+        for (items) |item| try self.nameItem(item);
+    }
+
+    /// Find the capture records' data that share a content name with an
+    /// earlier record's (`twins`). False when there are none.
+    fn findTwins(self: *ContentNames, items: []const DataItem) Allocator.Error!bool {
+        var sharing: std.StringHashMapUnmanaged(u32) = .empty;
+        defer sharing.deinit(self.allocator);
+        var counted: std.StringHashMapUnmanaged(void) = .empty;
+        defer counted.deinit(self.allocator);
+        for (items) |item| {
+            if (item.capture_record == .none or !item.program_local_name) continue;
+            if ((try counted.getOrPut(self.allocator, item.name)).found_existing) continue;
+            const entry = try sharing.getOrPut(self.allocator, self.names.get(item.name).?);
+            if (!entry.found_existing) {
+                entry.value_ptr.* = 0;
+                continue;
+            }
+            entry.value_ptr.* += 1;
+            try self.twins.put(self.allocator, item.name, entry.value_ptr.*);
+        }
+        return self.twins.count() != 0;
     }
 
     /// Give `item` its content name, when its program named it for itself.
@@ -861,6 +907,7 @@ pub const ContentNames = struct {
 
     pub fn deinit(self: *ContentNames) void {
         self.active.deinit(self.allocator);
+        self.twins.deinit(self.allocator);
         self.digests.deinit(self.allocator);
         self.names.deinit(self.allocator);
         self.items.deinit(self.allocator);
@@ -930,6 +977,10 @@ pub const ContentNames = struct {
         sub.update(item.bytes);
         writeWord(&sub, item.alignment);
         writeWord(&sub, item.symbol_offset);
+        if (self.twins.get(item.name)) |position| {
+            sub.update("twin");
+            writeWord(&sub, position);
+        }
         var low: u32 = no_back_reference;
         // Relocations are rendered in offset order; ones already in that
         // order are read in place.
@@ -1173,6 +1224,7 @@ pub const PreparedData = struct {
                 .relocations = relocations,
                 .program_local_name = !constant.is_exported and !constant.pool_image,
                 .pool_image = constant.pool_image,
+                .capture_record = constant.capture_record,
             };
             try items.put(a, item.name, .{ .item = item });
         }
@@ -2134,6 +2186,7 @@ pub fn renamedData(a: Allocator, item: DataItem, names: *const ContentNames) All
         .relocations = relocations,
         .program_local_name = false,
         .pool_image = item.pool_image,
+        .capture_record = item.capture_record,
     };
 }
 
@@ -3159,6 +3212,32 @@ test "constants are named by content across programs, through cycles, and never 
     // The leaf's program-local name is the same in both programs, and its
     // content name is not.
     try testing.expect(!std.mem.eql(u8, one_leaf, names_three.of("roc__d0_2")));
+}
+
+test "constants that hold different capture records keep different names, as do the constants naming them" {
+    const allocator = std.testing.allocator;
+    var items = [_]DataItem{
+        testItem("roc__d0", "same", &.{}, true),
+        testItem("roc__d1", "same", &.{}, true),
+        testItem("roc__d2", "same", &.{}, true),
+        testItem("roc__d3", "\x00" ** 8, &.{.{ .offset = 0, .name = "roc__d0", .addend = 0, .function = false }}, true),
+        testItem("roc__d4", "\x00" ** 8, &.{.{ .offset = 0, .name = "roc__d1", .addend = 0, .function = false }}, true),
+        testItem("roc__d5", "\x00" ** 8, &.{.{ .offset = 0, .name = "roc__d2", .addend = 0, .function = false }}, true),
+    };
+    var plain = try ContentNames.initItems(allocator, &items);
+    defer plain.deinit();
+    items[0].capture_record = .{ .table = 4 };
+    items[1].capture_record = .{ .table = 9 };
+    var recorded = try ContentNames.initItems(allocator, &items);
+    defer recorded.deinit();
+    // The first record, and a constant that holds none, are named as they
+    // are without records.
+    try std.testing.expectEqualStrings(plain.of("roc__d0"), recorded.of("roc__d0"));
+    try std.testing.expectEqualStrings(plain.of("roc__d2"), recorded.of("roc__d2"));
+    try std.testing.expectEqualStrings(plain.of("roc__d3"), recorded.of("roc__d3"));
+    try std.testing.expect(!std.mem.eql(u8, recorded.of("roc__d0"), recorded.of("roc__d1")));
+    try std.testing.expect(!std.mem.eql(u8, recorded.of("roc__d3"), recorded.of("roc__d4")));
+    try std.testing.expectEqualStrings(recorded.of("roc__d3"), recorded.of("roc__d5"));
 }
 
 test "combined sets keep the program-local constants of each set apart" {

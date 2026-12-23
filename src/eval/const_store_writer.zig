@@ -87,7 +87,7 @@ pub const BoxyFunctions = struct {
 /// Resolves erased-callable runtime data for the active evaluator.
 pub const ErasedCallableResolver = struct {
     context: ?*anyopaque = null,
-    resolve: *const fn (?*anyopaque, [*]u8) error{RuntimeError}!ErasedCallableResolution = interpreterErasedCallable,
+    resolve: *const fn (?*anyopaque, [*]u8) error{ RuntimeError, OutOfMemory }!ErasedCallableResolution = interpreterErasedCallable,
 };
 
 const TagBase = struct {
@@ -1371,7 +1371,7 @@ pub const Writer = struct {
     }
 };
 
-fn interpreterErasedCallable(_: ?*anyopaque, data_ptr: [*]u8) error{RuntimeError}!ErasedCallableResolution {
+fn interpreterErasedCallable(_: ?*anyopaque, data_ptr: [*]u8) error{ RuntimeError, OutOfMemory }!ErasedCallableResolution {
     return .{
         .proc = Interpreter.erasedCallableInterpreterProcId(data_ptr),
         .capture_ptr = Interpreter.erasedCallableInterpreterCaptureValuePtr(data_ptr),

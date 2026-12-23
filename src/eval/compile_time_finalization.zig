@@ -130,7 +130,6 @@ pub const Options = struct {
     boxy_objects: ?BoxyObjectSource = null,
     /// The loaded objects a native program links against.
     boxy_linked_images: ?*BoxyLinkedImages = null,
-    boxy_function_objects: ?FunctionObjectSource = null,
     /// A program of `ModuleEvaluation.startFunctions`: a root reading a value not yet
     /// complete stays pending for its next program.
     function_roots: bool = false,
@@ -1581,8 +1580,6 @@ pub const boxy_object_code: BoxyObjectCode = if (backend.dev.UnitImageLoader != 
 
 /// One imported module's object, loaded into the compiler's process.
 pub const BoxyObject = struct {
-    function_owner: ?[32]u8 = null,
-    function_metadata: []const u8 = &.{},
     /// The module's checked key.
     module: [32]u8,
     /// The module's code, in the form this host loads (`boxy_object_code`):
@@ -1595,13 +1592,16 @@ pub const BoxyObject = struct {
     hosted_symbols: []const []const u8,
 };
 
-/// A module's unit image and its code locations, both kept alive by the
-/// evaluation's object source.
+/// A module's unit image, its code locations and its function metadata, all
+/// kept alive by the evaluation's object source.
 pub const BoxyImage = struct {
     bytes: []align(backend.dev.UnitImage.alignment.toByteUnits()) const u8,
     /// `backend.dev.CodeLocations` over offsets from the start of the
     /// image's text.
     code_locations: []const u8,
+    /// What describes the function values the image's code makes
+    /// (`lir.CheckedPipeline.BoxyFunctionMetadata`).
+    function_metadata: []const u8,
 };
 
 /// A module's imports as objects, and as the views its unit lowers against.
@@ -1609,14 +1609,6 @@ pub const BoxyObjectSet = struct {
     /// Every transitive import's object, each before those of its importers.
     objects: []const BoxyObject,
     views: []const checked.ImportedModuleView,
-};
-
-/// An immutable producer snapshot. A worker requests exactly the module
-/// objects its emitted native references demand, before linking its program.
-pub const FunctionObjectSource = struct {
-    context: *anyopaque,
-    views: []const checked.ImportedModuleView,
-    prepare: *const fn (*anyopaque, Allocator, []const []const u8) FinalizeError![]const BoxyObject,
 };
 
 /// Where a `.boxy` evaluation gets the objects of a module's imports, and
@@ -1631,7 +1623,6 @@ pub const BoxyObjectSource = struct {
     /// The objects of `module`'s import closure, which `ready` reported
     /// known. Null when an import has no standalone object in this compilation.
     objects: *const fn (context: *anyopaque, module: *const checked.CheckedModuleArtifact) FinalizeError!?BoxyObjectSet,
-    functions: *const fn (context: *anyopaque, module: *const checked.CheckedModuleArtifact) FinalizeError!?FunctionObjectSource,
     /// Every compile-time root of `module` is complete, so its object can
     /// be built: the evaluation of a module importing it may need it.
     completed: *const fn (context: *anyopaque, module: *const checked.CheckedModuleArtifact) FinalizeError!void,
@@ -1705,8 +1696,10 @@ const BoxyLinkedImages = struct {
     registered: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
     candidates: std.ArrayList(Candidate) = .empty,
     providers: std.StringHashMapUnmanaged(usize) = .empty,
-    function_metadata: std.AutoHashMapUnmanaged([32]u8, []const u8) = .empty,
-    function_addresses: std.AutoHashMapUnmanaged(usize, FunctionOrigin) = .empty,
+    /// The candidate of each registered module's unit image.
+    owners: std.AutoHashMapUnmanaged([32]u8, usize) = .empty,
+    /// The candidate each loaded image is, in `images` order.
+    loaded_candidates: std.ArrayList(usize) = .empty,
     /// The constant stores of the modules whose objects are registered, by
     /// image digest, and the stored images the loaded images' pool imports
     /// name, placed once each (design.md "Constant Pool").
@@ -1722,11 +1715,40 @@ const BoxyLinkedImages = struct {
     const FunctionOrigin = struct { owner: [32]u8, identity: lir.LIR.ProcIdentity };
 
     const Candidate = struct {
+        /// The module's checked key.
+        module: [32]u8,
         object: BoxyImage,
-        function_owner: ?[32]u8 = null,
         view: backend.dev.UnitImage.View,
         dependencies: []const usize,
         loaded_index: ?usize = null,
+        /// What the loaded image's function metadata describes, by address:
+        /// made for the first function value read from the image.
+        described: ?Described = null,
+    };
+
+    /// The callable procedures and captured data of one loaded image.
+    const Described = struct {
+        functions: std.AutoHashMapUnmanaged(usize, lir.LIR.ProcIdentity) = .empty,
+        captures: std.AutoHashMapUnmanaged(usize, LirProgram.CaptureRecord) = .empty,
+
+        fn init(allocator: Allocator, candidate: *const Candidate, image: *const LoadedObject) Allocator.Error!Described {
+            const metadata = lir.CheckedPipeline.BoxyFunctionMetadata.MetadataView.init(candidate.object.function_metadata) catch unreachable; // Debug builds checked the metadata when its unit's entry was restored, and this compiler wrote it
+            const symbols = candidate.view.symbols();
+            var described: Described = .{};
+            errdefer described.deinit(allocator);
+            try described.functions.ensureTotalCapacity(allocator, metadata.function_count);
+            var functions = metadata.functions();
+            while (functions.next()) |function| described.functions.putAssumeCapacity(image.symbolAddress(symbols[function.symbol]), function.identity);
+            try described.captures.ensureTotalCapacity(allocator, metadata.table_count + metadata.record_count);
+            var captures = metadata.captures();
+            while (captures.next()) |capture| described.captures.putAssumeCapacity(image.symbolAddress(symbols[capture.symbol]), capture.record);
+            return described;
+        }
+
+        fn deinit(self: *Described, allocator: Allocator) void {
+            self.functions.deinit(allocator);
+            self.captures.deinit(allocator);
+        }
     };
 
     /// Owned by one program. Neither array changes when other workers load
@@ -1780,11 +1802,14 @@ const BoxyLinkedImages = struct {
         while (names.next()) |name| self.allocator.free(name.*);
         self.hosted.deinit(self.allocator);
         self.registered.deinit(self.allocator);
-        for (self.candidates.items) |candidate| self.allocator.free(candidate.dependencies);
+        for (self.candidates.items) |*candidate| {
+            self.allocator.free(candidate.dependencies);
+            if (candidate.described) |*described| described.deinit(self.allocator);
+        }
         self.candidates.deinit(self.allocator);
         self.providers.deinit(self.allocator);
-        self.function_metadata.deinit(self.allocator);
-        self.function_addresses.deinit(self.allocator);
+        self.owners.deinit(self.allocator);
+        self.loaded_candidates.deinit(self.allocator);
     }
 
     fn lock(self: *BoxyLinkedImages) void {
@@ -1840,12 +1865,12 @@ const BoxyLinkedImages = struct {
                 }
             }
             const owned_dependencies = try self.allocator.dupe(usize, dependencies.keys());
-            self.candidates.append(self.allocator, .{ .object = object.code.image, .view = view, .dependencies = owned_dependencies, .function_owner = object.function_owner }) catch |err| {
+            self.candidates.append(self.allocator, .{ .module = object.module, .object = object.code.image, .view = view, .dependencies = owned_dependencies }) catch |err| {
                 self.allocator.free(owned_dependencies);
                 return err;
             };
-            if (object.function_owner) |owner| try self.function_metadata.put(self.allocator, owner, object.function_metadata);
             const index = self.candidates.items.len - 1;
+            try self.owners.put(self.allocator, object.module, index);
             const symbols = view.symbols();
             for (view.exports()) |export_index| {
                 const entry = try self.providers.getOrPut(self.allocator, view.name(symbols[export_index].name));
@@ -1891,7 +1916,9 @@ const BoxyLinkedImages = struct {
                 try self.images.ensureUnusedCapacity(self.allocator, 1);
                 try self.code.ensureUnusedCapacity(self.allocator, 1);
                 try self.locations.ensureUnusedCapacity(self.allocator, 1);
+                try self.loaded_candidates.ensureUnusedCapacity(self.allocator, 1);
                 try self.loadImage(candidate, index, timing);
+                self.loaded_candidates.appendAssumeCapacity(index);
                 candidate.loaded_index = self.images.items.len - 1;
                 newly_loaded += 1;
             }
@@ -1949,17 +1976,6 @@ const BoxyLinkedImages = struct {
         (backend.dev.CodeLocations{ .bytes = object.code_locations }).dumpAllocationMap(@intFromPtr(image.text().ptr));
         const symbols = view.symbols();
         try self.exports.ensureUnusedCapacity(self.allocator, @intCast(view.exports().len));
-        if (candidate.function_owner) |owner| {
-            const metadata = lir.CheckedPipeline.BoxyFunctionMetadata.MetadataView.init(self.function_metadata.get(owner).?) catch unreachable; // cache admission validated this retained metadata before registering the image
-            // Cache admission checked these indices against the image. Reserve
-            // before publishing any addresses so allocation failure leaves no
-            // pointers into an image that is about to be unloaded.
-            try self.function_addresses.ensureUnusedCapacity(self.allocator, metadata.function_count);
-            var functions = metadata.functions();
-            while (functions.next()) |function| {
-                self.function_addresses.putAssumeCapacity(image.symbolAddress(symbols[function.symbol]), .{ .owner = owner, .identity = function.identity });
-            }
-        }
         for (view.exports()) |index| {
             const symbol = symbols[index];
             if (self.providers.get(view.name(symbol.name)).? != provider) continue;
@@ -1973,17 +1989,42 @@ const BoxyLinkedImages = struct {
         if (timing) |active| active.finishUnitStep(load_started_ns, &active.unit_load_ns);
     }
 
-    fn metadataFor(raw: *anyopaque, owner: [32]u8) []const u8 {
-        const self: *BoxyLinkedImages = @ptrCast(@alignCast(raw));
+    /// The function metadata of the module with checked key `owner`.
+    fn metadataFor(self: *BoxyLinkedImages, owner: [32]u8) []const u8 {
         self.lock();
         defer self.mutex.unlock();
-        return self.function_metadata.get(owner) orelse finalizationInvariant("a loaded function unit has no producer metadata");
+        const index = self.owners.get(owner) orelse finalizationInvariant("a function value's module has no registered unit image");
+        return self.candidates.items[index].object.function_metadata;
     }
 
-    fn functionAt(self: *BoxyLinkedImages, address: usize) ?FunctionOrigin {
+    /// The candidate whose loaded image holds `address`, with what its
+    /// metadata describes, under the lock.
+    fn describedAt(self: *BoxyLinkedImages, address: usize) Allocator.Error!?*const Candidate {
+        if (comptime boxy_object_code == .pieces) return null;
+        for (self.images.items, self.loaded_candidates.items) |*image, index| {
+            const start = @intFromPtr(image.memory.ptr);
+            if (address < start or address - start >= image.memory.len) continue;
+            const candidate = &self.candidates.items[index];
+            if (candidate.described == null) candidate.described = try Described.init(self.allocator, candidate, image);
+            return candidate;
+        }
+        return null;
+    }
+
+    /// The callable procedure of a loaded image at `address`.
+    fn functionAt(self: *BoxyLinkedImages, address: usize) Allocator.Error!?FunctionOrigin {
         self.lock();
         defer self.mutex.unlock();
-        return self.function_addresses.get(address);
+        const candidate = try self.describedAt(address) orelse return null;
+        return .{ .owner = candidate.module, .identity = candidate.described.?.functions.get(address) orelse return null };
+    }
+
+    /// The capture record of a loaded image's datum at `address`.
+    fn captureAt(self: *BoxyLinkedImages, address: usize) Allocator.Error!?lir.CheckedPipeline.BoxyFunctionMetadata.CaptureOrigin {
+        self.lock();
+        defer self.mutex.unlock();
+        const candidate = try self.describedAt(address) orelse return null;
+        return .{ .owner = candidate.module, .record = candidate.described.?.captures.get(address) orelse return null };
     }
 
     /// Compose a unit's pieces into an object and load it. The object holds
@@ -2503,10 +2544,7 @@ fn evaluateRootsBoxy(
     // programs that follow it (`EarlyEvaluation.resetImages`).
     var own_images = BoxyLinkedImages{ .allocator = allocator };
     defer own_images.deinit();
-    var own_function_images = BoxyLinkedImages{ .allocator = allocator };
-    defer own_function_images.deinit();
     const images = if (options.early_evaluation) |early| &early.images else &own_images;
-    const function_images = if (options.early_evaluation) |early| &early.function_images else &own_function_images;
     // A compilation that links module objects compiles each module's code
     // once, in its object, so each module's roots run as a program of their
     // own against its imports' objects. Without objects, a module's program
@@ -2528,7 +2566,6 @@ fn evaluateRootsBoxy(
         .specialized = specialized,
         .options = evaluation_options,
         .images = images,
-        .function_images = function_images,
     };
     evaluations.run(shared) catch |err| {
         if (source) |objects| objects.abort(objects.context, err);
@@ -2558,7 +2595,6 @@ pub const EarlyEvaluation = struct {
     debug_events: DebugEvents,
     progress: DevProgressReporter,
     images: BoxyLinkedImages,
-    function_images: BoxyLinkedImages,
     function_types: checked_root_graph.FunctionTypeMemo = .{},
     /// The value schema of every module taken so far, once one has a
     /// value-form root.
@@ -2610,7 +2646,6 @@ pub const EarlyEvaluation = struct {
                 .specialized = self.specialized,
                 .options = early.options,
                 .images = &early.images,
-                .function_images = &early.function_images,
             };
         }
 
@@ -2638,7 +2673,6 @@ pub const EarlyEvaluation = struct {
             .debug_events = .{ .allocator = allocator },
             .progress = undefined,
             .images = .{ .allocator = allocator },
-            .function_images = .{ .allocator = allocator },
         };
         self.options.strategy = .boxy;
         self.options.debug_events = &self.debug_events;
@@ -2658,8 +2692,6 @@ pub const EarlyEvaluation = struct {
         std.debug.assert(!self.running());
         self.images.deinit();
         self.images = .{ .allocator = self.allocator };
-        self.function_images.deinit();
-        self.function_images = .{ .allocator = self.allocator };
     }
 
     pub fn destroy(self: *EarlyEvaluation) void {
@@ -2669,7 +2701,6 @@ pub const EarlyEvaluation = struct {
         self.completed.deinit(allocator);
         self.function_types.deinit(allocator);
         if (self.schema) |*schema| schema.deinit();
-        self.function_images.deinit();
         self.images.deinit();
         self.progress.deinit();
         self.debug_events.deinit();
@@ -3119,7 +3150,6 @@ const ModuleEvaluation = struct {
         specialized: []const bool,
         options: Options,
         images: *BoxyLinkedImages,
-        function_images: *BoxyLinkedImages,
     };
 
     fn deinit(self: *ModuleEvaluation, allocator: Allocator) void {
@@ -3279,10 +3309,10 @@ const ModuleEvaluation = struct {
         if (comptime !compilerHostMustUseInterpreterForCtfe() and boxy_object_code == .image) {
             if (self.links(shared)) {
                 const source = shared.options.boxy_objects.?;
-                if (try source.functions(source.context, self.artifact(shared))) |objects| {
-                    try shared.function_images.addStores(objects.views);
-                    options.boxy_function_objects = objects;
-                    options.boxy_linked_images = shared.function_images;
+                if (try source.objects(source.context, self.artifact(shared))) |objects| {
+                    try shared.images.addStores(objects.views);
+                    try shared.images.prepare(objects.objects, shared.options.timing);
+                    options.boxy_linked_images = shared.images;
                     modules = .{ .root = checked.loweringViewWithRelations(self.artifact(shared), &.{}), .imports = objects.views };
                     target = boxyLinkedCompileTimeTarget(source, shared.options);
                     linked = true;
@@ -6395,7 +6425,7 @@ const InterpreterProgram = struct {
         return resolveInterpreterCallable(data_ptr);
     }
 
-    fn resolveStoredCallable(raw: ?*anyopaque, data_ptr: [*]u8) error{RuntimeError}!ConstStoreWriter.ErasedCallableResolution {
+    fn resolveStoredCallable(raw: ?*anyopaque, data_ptr: [*]u8) error{ RuntimeError, OutOfMemory }!ConstStoreWriter.ErasedCallableResolution {
         const callable = try resolveCallable(raw, data_ptr);
         return .{ .proc = callable.proc, .capture_ptr = callable.capture_ptr };
     }
@@ -6567,6 +6597,9 @@ const StaticSlotEnvironment = struct {
     /// Where each failed producer failed. A read of its failed value that
     /// reports the failure reports it there.
     producer_origins: std.AutoHashMapUnmanaged(ProducerOriginKey, lir.LIR.ComptimeFailureOrigin) = .empty,
+    /// The capture records of the program's own data by address, made for
+    /// the first function value read from the program.
+    captures: ?std.AutoHashMapUnmanaged(usize, LirProgram.CaptureRecord) = null,
 
     const ProducerOriginKey = struct {
         module: [32]u8,
@@ -6806,6 +6839,19 @@ const StaticSlotEnvironment = struct {
         }
     }
 
+    /// The capture record of the program's own datum at `address`.
+    fn captureAt(self: *StaticSlotEnvironment, address: usize) Allocator.Error!?LirProgram.CaptureRecord {
+        if (self.captures == null) {
+            var captures: std.AutoHashMapUnmanaged(usize, LirProgram.CaptureRecord) = .empty;
+            errdefer captures.deinit(self.allocator);
+            for (self.materialized) |item| if (item.capture_record != .none) {
+                try captures.put(self.allocator, self.image.symbolAddress(item.symbol_name).?, item.capture_record);
+            };
+            self.captures = captures;
+        }
+        return self.captures.?.get(address);
+    }
+
     fn freezeCompleted(self: *StaticSlotEnvironment) Allocator.Error!LirProgram.FrozenStaticData {
         var all = std.ArrayList(static_data_exports.StaticDataExport).empty;
         errdefer {
@@ -6843,6 +6889,9 @@ const StaticSlotEnvironment = struct {
             all.items[index] = cloned[0];
             all.appendSliceAssumeCapacity(cloned[1..]);
         }
+        // Capture records name data of the running program, which these are
+        // copies of.
+        for (all.items) |*item| item.capture_record = .none;
         return .{ .allocator = self.allocator, .exports = try static_data_exports.mergeIdenticalNodes(self.allocator, try all.toOwnedSlice(self.allocator)) };
     }
 
@@ -6850,6 +6899,7 @@ const StaticSlotEnvironment = struct {
         for (self.completed_roots.items) |*root| root.deinit(self.allocator);
         self.completed_roots.deinit(self.allocator);
         self.producer_origins.deinit(self.allocator);
+        if (self.captures) |*captures| captures.deinit(self.allocator);
         self.publication.deinit(self.allocator);
         self.export_positions.deinit(self.allocator);
         self.allocator.free(self.addresses);
@@ -6999,11 +7049,6 @@ const DevProgram = struct {
         if (options.boxy_linked_images) |images| {
             const references = try splice.externalReferences(&codegen, materialized);
             defer allocator.free(references);
-            if (options.boxy_function_objects) |source| {
-                const objects = try source.prepare(source.context, allocator, references);
-                defer allocator.free(objects);
-                try images.prepare(objects, options.timing);
-            }
             image_selection = try images.select(allocator, references, options.timing);
         }
         Timing.finishStep(options.timing, image_selection_started, .image_selection);
@@ -7106,6 +7151,22 @@ const DevProgram = struct {
         });
         if (options.timing) |timing| timing.addNativeEmission(metrics);
         return artifacts;
+    }
+
+    /// The function metadata of a module whose unit image this program runs.
+    fn functionMetadata(raw: *anyopaque, owner: [32]u8) []const u8 {
+        const self: *DevProgram = @ptrCast(@alignCast(raw));
+        const images = self.linked_images orelse finalizationInvariant("a program that runs no unit image read a module's function metadata");
+        return images.metadataFor(owner);
+    }
+
+    /// The capture record of the datum at `address`, this program's own or a
+    /// unit image's.
+    fn captureAt(raw: *anyopaque, address: usize) Allocator.Error!?lir.CheckedPipeline.BoxyFunctionMetadata.CaptureOrigin {
+        const self: *DevProgram = @ptrCast(@alignCast(raw));
+        if (try self.slots.captureAt(address)) |record| return .{ .owner = null, .record = record };
+        const images = self.linked_images orelse return null;
+        return try images.captureAt(address);
     }
 
     fn resolveCallable(raw: ?*anyopaque, data_ptr: [*]u8) error{RuntimeError}!NativeRootExport.CallableResolution {
@@ -7394,7 +7455,7 @@ fn evalDevProgramRoots(
         capture_prefix: u32,
         images: ?*BoxyLinkedImages,
 
-        fn resolve(raw: ?*anyopaque, data_ptr: [*]u8) error{RuntimeError}!ConstStoreWriter.ErasedCallableResolution {
+        fn resolve(raw: ?*anyopaque, data_ptr: [*]u8) error{ RuntimeError, OutOfMemory }!ConstStoreWriter.ErasedCallableResolution {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             const payload = builtins.erased_callable.payloadPtr(data_ptr);
             const runtime_addr = @intFromPtr(payload.callable_fn_ptr);
@@ -7411,7 +7472,7 @@ fn evalDevProgramRoots(
                     };
                 }
             }
-            if (self.images) |images| if (images.functionAt(runtime_addr)) |origin| return .{
+            if (self.images) |images| if (try images.functionAt(runtime_addr)) |origin| return .{
                 .external = .{ .owner = origin.owner, .identity = origin.identity },
                 .capture_ptr = builtins.erased_callable.capturePtr(data_ptr) + self.capture_prefix,
             };
@@ -7437,7 +7498,7 @@ fn evalDevProgramRoots(
         .resolve = DevResolver.resolve,
     });
     if (lowered.boxy_functions) |retained| {
-        if (native.linked_images) |images| retained.metadata = .{ .context = images, .get = BoxyLinkedImages.metadataFor };
+        retained.sources = .{ .context = native, .metadata = DevProgram.functionMetadata, .record = DevProgram.captureAt };
         writer.setBoxyFunctions(.{ .retained = retained, .result = &lowered.lir_result, .store_module = module.key.digest() });
     }
 

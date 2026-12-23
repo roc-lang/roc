@@ -46,8 +46,23 @@ pub const StaticDataExport = struct {
     /// constant pool (design.md "Constant Pool"). Never set with
     /// `is_exported`.
     pool_image: bool = false,
+    /// The immutable capture record of stored function values this datum is.
+    capture_record: CaptureRecord = .none,
     /// Pointer relocations from this symbol's bytes to other symbols.
     relocations: []const StaticDataRelocation = &.{},
+};
+
+/// An immutable datum a function value captures, named by its position among
+/// the records of the lowering that emitted it. Reading a stored function
+/// value finds the record of a captured datum by the datum's address
+/// (design.md "Cached Function-Value Evaluation").
+pub const CaptureRecord = union(enum) {
+    none,
+    /// A type table, whose record holds the inputs it was filled from.
+    table: u32,
+    /// The descriptor of a dynamic capture record, whose record holds its
+    /// items' descriptors.
+    values: u32,
 };
 
 /// One explicit pointer relocation inside a readonly static-data symbol.
