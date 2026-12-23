@@ -65,6 +65,44 @@ Lit := {
 ## A row: the literal and the decimal digits it stands for.
 Row : { name : Str, lit : Lit, neg : Bool, whole : Str, fraction : Str }
 
+Phantom(a) := [Marker]
+
+SealedTagNum(a) := { before : List(U8), neg : Bool }.{
+	from_numeral : Numeral -> Try(SealedTagNum(a), [InvalidNumeral(Str)])
+	from_numeral = |n| Ok(SealedTagNum.{ before: n.digits_before_pt(), neg: n.is_negative() })
+}
+
+sealed_numeral : {} -> { lit : Lit, marker : Phantom(a) }
+sealed_numeral = |_| { lit: 256, marker: Marker }
+
+sealed_numeral_const : { lit : Lit, marker : Phantom(a) }
+sealed_numeral_const = { lit: -128, marker: Marker }
+
+sealed_custom_numeral : {} -> SealedTagNum(a)
+sealed_custom_numeral = |_| -356
+
+poly_num_src = { lit: 356.5170, tag: TagA }
+
+poly_num_lit = poly_num_src.lit
+
+guarded_numeral : U64 -> Lit
+guarded_numeral = |z| if (z != 0) crash "convNumeral: nonzero guard" else 1.5e-2
+
+rt_num : U8, a -> a
+rt_num = |idx, v| if (idx == 255) v else v
+
+lit_eq : Lit, Lit -> Bool
+lit_eq = |a, b|
+	a.neg == b.neg
+		and a.before == b.before
+		and a.after == b.after
+		and a.count == b.count
+		and a.u8 == b.u8
+		and a.i64 == b.i64
+		and a.u128 == b.u128
+		and a.i128 == b.i128
+		and a.dec == b.dec
+
 zeros : U64 -> Str
 zeros = |n| Str.from_utf8(List.repeat('0', n)) ?? ""
 
@@ -275,6 +313,27 @@ test! = |index| {
 			}
 		}
 	}
+	if index == 0 {
+		z = if (index == 255) 1.U64 else 0.U64
+		s_dyn = sealed_numeral({})
+		s_con = rt_num(index, sealed_numeral_const)
+		s_cus = rt_num(index, sealed_custom_numeral({}))
+		row_256 = (rows.get(2) ?? row).lit
+		row_neg128 = (rows.get(10) ?? row).lit
+		row_356 = (rows.get(3) ?? row).lit
+		row_15e_2 = (rows.get(9) ?? row).lit
+		if !lit_eq(s_dyn.lit, row_256) or !lit_eq(s_con.lit, row_neg128) or s_cus.before != [1, 100] or !s_cus.neg {
+			crash "sealed polymorphic numeral literal mismatch"
+		}
+		if !lit_eq(rt_num(index, poly_num_lit), row_356) {
+			crash "chained polymorphic numeral constant mismatch"
+		}
+		Star.mark!("sealed polymorphic numeral literal")
+		if !lit_eq(guarded_numeral(z), row_15e_2) {
+			crash "guarded hoisted numeral literal mismatch"
+		}
+		Star.mark!("guarded hoisted numeral literal")
+	}
 	Fuzz.keep
 }
 
@@ -300,6 +359,8 @@ target = Fuzz.target_with!({
 	"F64 underflow",
 	"F32 overflow",
 	"F64 overflow",
+	"sealed polymorphic numeral literal",
+	"guarded hoisted numeral literal",
 	"mutant:base-256 digits reversed",
 	"mutant:zero as a digit",
 	"mutant:count of base-256 digits",
