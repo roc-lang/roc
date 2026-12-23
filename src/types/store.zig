@@ -1693,6 +1693,7 @@ pub const Store = struct {
         static_dispatch_constraints_len: usize,
         static_dispatch_relation_merges_len: usize,
         pattern_only_tag_copies_len: usize,
+        frozen_anchors_count: usize,
     };
 
     /// Full store copy a test compares the store against (`TestCopy`).
@@ -1747,6 +1748,7 @@ pub const Store = struct {
             .static_dispatch_constraints_len = self.static_dispatch_constraints.items().len,
             .static_dispatch_relation_merges_len = self.static_dispatch_relation_merges.items.len,
             .pattern_only_tag_copies_len = self.pattern_only_tag_copies.items.len,
+            .frozen_anchors_count = self.frozen_anchors.count(),
         };
     }
 
@@ -1800,7 +1802,11 @@ pub const Store = struct {
 
         // Drop everything appended since the mark. The slot/desc baselines are
         // the store fields (also the journaling threshold); the rest come from
-        // the mark.
+        // the mark. Only a class made since the mark can have been frozen since.
+        if (self.frozen_anchors.count() != mark.frozen_anchors_count) {
+            for (self.probe_baseline_slots..self.slots.len()) |index| _ = self.frozen_anchors.remove(@fromBackingInt(@intCast(index)));
+            std.debug.assert(self.frozen_anchors.count() == mark.frozen_anchors_count);
+        }
         self.slots.shrinkRetainingCapacity(self.probe_baseline_slots);
         self.descs.backing.shrinkRetainingCapacity(self.probe_baseline_descs);
         self.root_metas.shrinkRetainingCapacity(self.probe_baseline_descs);
@@ -1945,6 +1951,7 @@ pub const Store = struct {
         try std.testing.expectEqual(copy.mark.static_dispatch_constraints_len, now.static_dispatch_constraints_len);
         try std.testing.expectEqual(copy.mark.static_dispatch_relation_merges_len, now.static_dispatch_relation_merges_len);
         try std.testing.expectEqual(copy.mark.pattern_only_tag_copies_len, now.pattern_only_tag_copies_len);
+        try std.testing.expectEqual(copy.mark.frozen_anchors_count, now.frozen_anchors_count);
         try std.testing.expectEqualSlices(DescStore.Idx, copy.free_descs, self.free_descs.items);
         try std.testing.expectEqualSlices(TagTailClosingEntry, copy.tag_tail_closings, self.tag_tail_closings.items);
         try std.testing.expectEqual(@as(usize, 0), self.pending_free_descs.items.len);
@@ -2819,6 +2826,9 @@ pub const Store = struct {
         const storage = self.resolveStorageRoot(var_);
         std.debug.assert(!storage.desc.flags.frozen);
         std.debug.assert(storage.meta.checked_var == var_);
+        if (std.debug.runtime_safety and self.mayStillLift(self.resolveVar(var_))) {
+            base.invariant("a row that may still lift was frozen: type {d}", .{@backingInt(var_)});
+        }
         var word = self.descs.getWord(storage.desc_idx);
         word.setFlag(.frozen, true);
         word.rank = .outermost;

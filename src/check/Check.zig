@@ -120,8 +120,14 @@ const PlatformRequiredDef = struct {
     is_function: bool,
     /// The annotated definition is a scheme and its requirement relation to
     /// an instance of that scheme was established. The platform's invocation
-    /// instance is then related to the requirement the same way.
-    relates_scheme_instances: bool = false,
+    /// instance is then related to the requirement the same way, unless the
+    /// relation rejected one of the scheme's own requirements.
+    scheme_instance: ?struct {
+        /// The `instantiation_dispatchers` that hold the related instance's
+        /// copies of those requirements.
+        dispatchers_start: usize,
+        dispatchers_end: usize,
+    } = null,
 };
 
 /// A platform requirement type instantiated into this module's store, plus
@@ -13893,6 +13899,8 @@ fn instantiateVarPolarized(
     if (shares) {
         var marks = try self.computeGroundMarksKnowing(&.{instantiated}, null, .any);
         defer self.releaseGroundMarks(&marks);
+        // Discarding a probe would drop the variables these keep.
+        std.debug.assert(!self.types.probeOpen());
         if (opened_marker_exts.items.len == 0 and marks.isGround(self.types.resolveVar(instantiated).var_)) {
             try self.freezeGroundClasses(&marks);
             try self.ground_polarized_instances.put(self.gpa, instance_key, self.types.resolveVar(instantiated).var_);
@@ -23822,6 +23830,17 @@ fn instantiatePlatformRequirementUses(self: *Self, env: *Env) Allocator.Error!vo
         if (!solution.is_function) continue;
         const def = self.cir.store.getDef(solution.def);
         if (self.erroneous_value_exprs.contains(def.expr) or self.erroneous_value_patterns.contains(def.pattern)) continue;
+        const required = self.platform_required_defs.get(solution.def).?;
+        // The definition and its invocation are one use of the scheme, so a
+        // requirement that use rejects is one failure, reported on the
+        // instance `finishDef` related. The definition does not satisfy the
+        // platform's requirement, and the invocation has nothing to call.
+        if (required.scheme_instance) |related| {
+            if (self.instanceHasRejectedRequirement(self.instantiation_dispatchers.items[related.dispatchers_start..related.dispatchers_end])) {
+                try self.markErroneousValueExpr(def.expr);
+                continue;
+            }
+        }
         self.instantiation_source_expr = def.expr;
         const binding = ModuleEnv.varFrom(solution.def);
         const shared_binding = !self.isBindingSchemeVar(binding) and self.types.resolveVar(binding).desc.rank != .generalized;
@@ -23855,8 +23874,7 @@ fn instantiatePlatformRequirementUses(self: *Self, env: *Env) Allocator.Error!vo
         // instance of its scheme (`finishDef`). This invocation is another
         // instance, so the requirement constrains it the same way; the
         // relation already held for an alpha-equivalent instance.
-        const required = self.platform_required_defs.get(solution.def).?;
-        if (required.relates_scheme_instances) {
+        if (required.scheme_instance != null) {
             const relation = try self.unifyInContext(
                 solution.solved_var,
                 instance,
@@ -23867,6 +23885,17 @@ fn instantiatePlatformRequirementUses(self: *Self, env: *Env) Allocator.Error!vo
         }
         solution.solved_var = instance;
     }
+}
+
+/// Whether checking rejected one of the requirements an instance copied from
+/// its scheme, which `dispatchers` hold.
+fn instanceHasRejectedRequirement(self: *const Self, dispatchers: []const InstantiationDispatcher) bool {
+    for (dispatchers) |dispatcher| {
+        for (self.types.sliceStaticDispatchConstraints(dispatcher.constraints)) |constraint| {
+            if (self.types.varStaticDispatchRejected(constraint.fn_var)) return true;
+        }
+    }
+    return false;
 }
 
 fn instantiatePlatformRequiredType(
@@ -24500,12 +24529,14 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: Fx, env: *Env) std.m
             const definition_var = ModuleEnv.varFrom(def.expr);
             const previous_source = self.instantiation_source_expr;
             self.instantiation_source_expr = def.expr;
+            const dispatchers_start = self.instantiation_dispatchers.items.len;
             const definition_use = try self.instantiateBindingVar(
                 definition_var,
                 env,
                 .use_root_instantiated,
                 .none,
             );
+            const dispatchers_end = self.instantiation_dispatchers.items.len;
             self.instantiation_source_expr = previous_source;
             const relation = try self.unifyInContext(
                 required.expected_var,
@@ -24520,7 +24551,10 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: Fx, env: *Env) std.m
             if (!relation.isEstablished()) {
                 try self.markErroneousValueExpr(def.expr);
             } else if (definition_use != definition_var) {
-                self.platform_required_defs.getPtr(def_idx).?.relates_scheme_instances = true;
+                self.platform_required_defs.getPtr(def_idx).?.scheme_instance = .{
+                    .dispatchers_start = dispatchers_start,
+                    .dispatchers_end = dispatchers_end,
+                };
             }
         }
     }
@@ -57966,7 +58000,7 @@ noinline fn recordDispatchReplaySource(self: *Self, fn_var: Var) Allocator.Error
 /// Freeze a copy of a settled source's ground instance for replayed edges to
 /// share (design.md "Concrete dispatch replay"), and name that copy in the
 /// source's scheme-use substitution. Null when the instance holds a row that
-/// is not closed directly, or the substitution names a variable that is
+/// `freezeTypeGraphRoots` rejects, or the substitution names a variable that is
 /// neither in the instance nor one of the source's own nested requirements.
 fn freezeDispatchReplaySource(
     self: *Self,
@@ -57998,7 +58032,7 @@ fn freezeDispatchReplaySource(
 
 /// Copy the ground type graph at `root` into fresh outermost-rank classes and
 /// freeze them; `scratch_freeze_map` maps each original class to its copy.
-/// Null when the graph holds a row that is not closed directly.
+/// Null when `freezeTypeGraphRoots` rejects the graph.
 fn freezeTypeGraph(self: *Self, root: Var) Allocator.Error!?Var {
     if (!try self.freezeTypeGraphRoots(&.{root}, .ground)) return null;
     return self.scratch_freeze_map.get(self.types.resolveVar(root).var_).?;
@@ -58016,8 +58050,8 @@ const FreezeFunctions = enum {
 /// Copy the type graph reachable from `roots` into fresh outermost-rank
 /// classes and freeze them; `scratch_freeze_map` maps each original class to
 /// its copy. False when the graph holds a variable, a row that is not closed
-/// directly, or a function whose effect is open where `functions` rules it
-/// out.
+/// directly or may still lift into a nominal type, or a function whose effect
+/// is open where `functions` rules it out.
 fn freezeTypeGraphRoots(self: *Self, roots: []const Var, functions: FreezeFunctions) Allocator.Error!bool {
     self.scratch_freeze_map.clearRetainingCapacity();
     self.scratch_freeze_order.clearRetainingCapacity();
@@ -58028,6 +58062,7 @@ fn freezeTypeGraphRoots(self: *Self, roots: []const Var, functions: FreezeFuncti
         const resolved = self.types.resolveVar(next);
         const entry = try self.scratch_freeze_map.getOrPut(self.gpa, resolved.var_);
         if (entry.found_existing) continue;
+        if (self.types.mayStillLift(resolved)) return false;
         // A frozen copy has its original's region and joins no solver
         // environment, so no generalization boundary ever reaches it.
         const frozen_var = try self.types.freshFromContentWithRank(.{ .flex = types_mod.Flex.init() }, .outermost);
