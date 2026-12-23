@@ -1586,6 +1586,19 @@ formula into the caller's scheme, so nested definitions that each call the
 next would carry formulas whose total size grows with the square of the
 nesting depth.
 
+A boundary gives each function it generalizes the smallest formula with the
+same meaning (`reduceBoundaryEffectFormulas`): each dependency once, and none
+already pure. Two calls record the same dependency when both reach one
+callback or one method requirement, and since a call contributes a copy of the
+callee's dependencies, a repeated one would double in every function that
+calls the previous one twice. A dependency on a function of the same boundary,
+which a recursive call records, is replaced by that function's own
+dependencies, because each use of the scheme would otherwise hold its own copy
+of the function. A function that the scheme's types also reach (one passed to a
+method it requires, say) stays a dependency: a use can relate its copy of those
+types to an effectful function. The boundary does this once every relation that
+can make two dependencies the same has settled.
+
 Effect solving assigns sparse, dense slots to the reachable formula graph and
 propagates unresolved and effectful states along reverse caller edges using an
 iterative worklist. Each slot advances at most twice; recursive cycles without

@@ -26221,9 +26221,8 @@ fn reduceBoundaryEffectFormulas(self: *Self, roots: []const BoundaryRoot) Alloca
             }
         }
         if (is_smallest) continue;
-        // The effect is unresolved, so a dependency that leaves it unresolved
-        // is among the ones collected.
-        std.debug.assert(reduced.items.len != 0);
+        // A root with no dependencies of its own adds none, just as a call of
+        // it outside the boundary records none.
         const effect_deps = try self.types.appendVars(reduced.items);
         try self.types.setVarContent(function, .{ .structure = .{ .fn_unbound = .{ .args = func.args, .ret = func.ret, .effect_deps = effect_deps } } });
     }
