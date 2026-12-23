@@ -2545,10 +2545,13 @@ const MethodLookup = struct {
     /// environment in which that declaration was lowered.
     local_proc_context: ?DraftLocalProcContextId = null,
     /// For inspection's lookup of an owner's `to_inspect` override, the use
-    /// inspection makes of it, in `view` (`MethodRegistry.inspectOverride`).
+    /// inspection makes of it (`MethodRegistry.inspectOverride`).
     inspect_override: ?InspectUse = null,
 
     const InspectUse = struct {
+        /// The module that declares the owner, which recorded the use. The
+        /// method itself can be another module's.
+        view: ModuleView,
         /// The checked `T -> Str` instance inspection calls the method at.
         callable_ty: checked.CheckedTypeId,
         /// The use's evidence, at that instance.
@@ -14080,7 +14083,7 @@ const Builder = struct {
 
         pub fn found(views: InspectOverrideViews, candidate: ModuleView, _: static_dispatch.MethodKey, override: static_dispatch.InspectOverride) MethodLookup {
             var lookup = views.builder.registryMethodLookup(candidate, override.target);
-            lookup.inspect_override = .{ .callable_ty = override.callable_ty, .evidence = override.evidence };
+            lookup.inspect_override = .{ .view = candidate, .callable_ty = override.callable_ty, .evidence = override.evidence };
             return lookup;
         }
     };
@@ -29053,14 +29056,14 @@ const BodyContext = struct {
     /// its evidence is read there (design.md "Inspect Overrides").
     fn inspectOverrideCalleeAtNode(self: *BodyContext, lookup: MethodLookup, request_fn_node: NodeId) Allocator.Error!DraftFnSlot {
         const use = lookup.inspect_override orelse Common.invariant("inspection called a method that is no inspect override");
-        var use_ctx = try self.methodTargetContext(lookup);
+        var use_ctx = try BodyContext.init(self.allocator, self.builder, use.view, self.owner_template, self.graph, self.draft);
         defer use_ctx.deinit();
         const use_node = try use_ctx.instNode(use.callable_ty);
-        try self.relateEvidenceTargetRootToRequest(lookup.view, use.callable_ty, use_node, request_fn_node);
-        const node = lookup.view.static_dispatch_plans.evidenceNode(use.evidence);
+        try self.relateEvidenceTargetRootToRequest(use.view, use.callable_ty, use_node, request_fn_node);
+        const node = use.view.static_dispatch_plans.evidenceNode(use.evidence);
         var target = lookup;
-        if (checkedTargetSubstitution(lookup.view, self.builder, node)) |substitution| target.substitution = .{ .own_body = substitution };
-        return try use_ctx.methodTargetCalleeAtNodeWithEvidence(target, request_fn_node, evidenceNodeSource(lookup.view, node));
+        if (checkedTargetSubstitution(use.view, self.builder, node)) |substitution| target.substitution = .{ .own_body = substitution };
+        return try use_ctx.methodTargetCalleeAtNodeWithEvidence(target, request_fn_node, evidenceNodeSource(use.view, node));
     }
 
     /// The evidence a checked edge recorded for its target's requirements.
