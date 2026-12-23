@@ -4620,6 +4620,14 @@ construct as a declaration. Identifier references do not report this warning,
 and neither parsing nor identifier interning treats `$` as a mutability marker.
 Lowering reads a binder's reassignability directly from its CIR pattern tag.
 
+Canonicalization reports a read of a `var` that some path to it has not
+assigned, and replaces that read with a runtime error
+(`DefiniteInitAnalyzer`). A closure reads the variables it captures when it is
+created, so creating one that captures an unassigned `var` is such a read,
+whichever lookups its body reaches: every lookup of the `var` in the closure's
+body, unreachable ones included, is reported and replaced, and the `var` leaves
+the capture list of the closure and of every closure nested in it.
+
 Canonicalization also outputs two exact module-global value-definition lists.
 The selected-name list contains one definition for each source-visible value
 name, plus every global definition whose pattern has no single source name. The
@@ -4696,6 +4704,19 @@ an imported lookup, a qualified associated read, and a method dispatch alike, so
 no reference to a valueless declaration survives checking. Post-check stages
 therefore never see one, and their rule that a procedure use carries a
 function-shaped request node needs no exception for it.
+
+A declaration with no implementation in a function body, which is either an
+annotation-only declaration or an `e_derived_method` marker of a type declared
+there, is a statement of its block and is in none of the module's definition
+lists. Canonicalization records each one's definition in
+`ModuleEnv.bodyless_local_defs`, and checking resolves a lookup of its pattern
+through that list, exactly as it resolves a lookup of a top-level one: an
+annotation-only declaration is reported at the reference, and a derived
+method's call becomes a dispatch. Neither names a value, so canonicalization
+never lists one as a closure capture. A reference ahead of an associated
+declaration knows this from the parser's declaration inventory, which records
+whether an annotation is paired with an implementation. Lowering binds nothing
+for such a statement, and no runtime capture names its pattern.
 
 The `Scope.type_bindings` table has one ordinary mutation API for type names.
 It accepts the full scope slice, the target scope index, the introduced name,
@@ -9531,7 +9552,8 @@ dispatch is a reference to the local procedure it selects: once targets
 settle, each lineage selecting one adds that reference for the candidates
 enclosing the lineage's outermost dispatch site, recorded when the site's
 constraint was created. The capture list is not that proof: canonicalization omits
-local functions and globally resolvable patterns from captures. A
+local functions, globally resolvable patterns and declarations with no
+implementation from captures. A
 declaration is a local function by the parser's declaration form: its body is
 a lambda, with grouping parentheses transparent, so `f = (|x| x)` is one. This
 is the same classification the checked local-procedure role makes from the
@@ -9657,7 +9679,16 @@ instantiating a method of the declaration for a dispatch on an application,
 a source dispatch or a generated codec's call of a format method alike
 (`receiverContext`): the method's scheme names the context variables as the
 enclosing functions' own, and its instance reads them as the receiver's
-context arguments. A method of a type an imported module declares in a
+context arguments. Where a context argument is a determined type, the
+instance also gets its own copy of each requirement the variable's where
+clause declares, on that argument (`copyContextRequirements`), as any
+instantiation of the variable does: the copy is checked like any other
+requirement, and the instance's evidence names its callable, so the method's
+target, its instantiation and its rejection are all recorded facts. The use of
+the enclosing function that fixed the argument carries the same requirement, so
+a failure is reported there and the copy is rejected without a second report. A
+context argument that is itself a variable carries its own requirements, and
+the instance's evidence resolves through that variable. A method of a type an imported module declares in a
 function body is copied with the importing module's copy of the
 declaration's context formals in place of the context variables
 (`importedOwnerContextSubstitutions`), so its instance reads them as the
@@ -27457,8 +27488,9 @@ against the program's expressions.
 ### First-Order Functions
 
 Most functions of a program never touch a function value: no function type
-occurs in their arguments, capture slots or result, or in the type of any
-expression of their bodies, and no `fn_ref` anywhere names them. Solving
+occurs in their arguments, capture slots or result, in the type of any
+expression of their bodies, or in that of any `var` their bodies declare
+without a value, and no `fn_ref` anywhere names them. Solving
 such a function's body cannot change any type. Every type it relates is
 callable-free, and a callable-free type whose tag rows no row join can
 change is one shared clone wherever it occurs (Row Joins), so each relation

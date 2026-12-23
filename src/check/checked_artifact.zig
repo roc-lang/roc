@@ -18047,19 +18047,7 @@ const EvidencePass = struct {
                     .resolved => |resolution| frame.entries.appendAssumeCapacity(self.evidenceFromResolution(context, resolution orelse
                         checkedArtifactInvariant("committed evidence resolution was not total", .{}))),
                     .node => |request| {
-                        // A body-local method record instantiated via `receiverContext`
-                        // substitutes enclosing rigid context variables directly in `pairs`
-                        // without copying the enclosing `where` clause's `fn_var`, leaving
-                        // checking to discharge that requirement on the enclosing call site.
-                        const source_dispatcher = param.constraint.openRowValue() orelse param.dispatcher_var;
-                        const node_selection: MethodTargetSelection = if (request.selection == .dispatch_edge and
-                            param.constraint.origin == .where_clause and
-                            self.pairForResolved(frame.pairs, self.types.resolveVar(param.constraint.fn_var).var_) == null and
-                            self.types.resolveVar(context.var_).var_ != self.types.resolveVar(source_dispatcher).var_)
-                            .publication
-                        else
-                            request.selection;
-                        switch (try self.beginEvidenceNode(request.target, request.dispatcher_ty, request.constraint_fn_var, null, frame.renamings, node_selection)) {
+                        switch (try self.beginEvidenceNode(request.target, request.dispatcher_ty, request.constraint_fn_var, null, frame.renamings, request.selection)) {
                             .done => |node_id| frame.entries.appendAssumeCapacity(self.evidenceFromResolution(context, .{ .direct_pending = node_id })),
                             .record => |nested| {
                                 frame.pending = context;
