@@ -25764,7 +25764,6 @@ const BodyContext = struct {
         /// Structural hash types currently being expanded in this context.
         hash_expansion_stack: collections.DenseMap(Type.TypeId, void),
         /// Cursors on the current path of a structural codec support check.
-        codec_support_path: std.AutoHashMap(CheckedCodecCursorKey, void),
         inspect_defs: std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry),
         equality_defs: std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry),
         hash_defs: std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry),
@@ -25775,7 +25774,6 @@ const BodyContext = struct {
             return .{
                 .equality_expansion_stack = collections.DenseMap(Type.TypeId, void).init(allocator),
                 .hash_expansion_stack = collections.DenseMap(Type.TypeId, void).init(allocator),
-                .codec_support_path = std.AutoHashMap(CheckedCodecCursorKey, void).init(allocator),
                 .inspect_defs = std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
                 .equality_defs = std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
                 .hash_defs = std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
@@ -25792,7 +25790,6 @@ const BodyContext = struct {
             self.inspect_defs.deinit();
             self.hash_expansion_stack.deinit();
             self.equality_expansion_stack.deinit();
-            self.codec_support_path.deinit();
         }
     };
 
@@ -61629,9 +61626,7 @@ const BodyContext = struct {
         const runtime_arg_tys = TypeSpanReader.of(self.typeStore(), runtime_fn.args);
         if (runtime_arg_tys.len != 1) Common.invariant("structural parser runtime function must have one state argument");
 
-        if (!try self.codecFieldTypeIsSupported(.parser, shape_ty, root_cursor, true, false)) {
-            Common.invariant("structural parser dispatcher was not a supported structural type");
-        }
+        try self.assertCodecTypeIsSupported(.parser, shape_ty, root_cursor, "structural parser dispatcher was not a supported structural type");
 
         const encoding_value = self.preLoweredOperandAt(pre_lowered, 0) orelse
             try arg_ctx.lowerDispatchOperandAtType(plan_args[0], arg_tys.get(0));
@@ -61737,7 +61732,7 @@ const BodyContext = struct {
         defer self.allocator.free(runtime_arg_tys);
         if (runtime_arg_tys.len != 2) Common.invariant("structural encoder_for runtime function must have value and state arguments");
 
-        if (!try self.codecFieldTypeIsSupported(.encoder, shape_ty, root_cursor, true, false)) Common.invariant("structural encoder_for dispatcher was not a supported structural type");
+        try self.assertCodecTypeIsSupported(.encoder, shape_ty, root_cursor, "structural encoder_for dispatcher was not a supported structural type");
 
         const encoding_value = self.preLoweredOperandAt(pre_lowered, 0) orelse
             try arg_ctx.lowerDispatchOperandAtType(plan_args[0], arg_tys.get(0));
@@ -64064,25 +64059,19 @@ const BodyContext = struct {
         };
     }
 
-    /// A pending step of a codec support check: a type/cursor to check, or a
-    /// cursor key to take back off `codec_support_path` once its components
-    /// pass. A cursor already on the path is assumed supported, which closes
-    /// recursive types. An encoder's `field` is a record field type whose
-    /// payload type is read when the check reaches it.
+    /// A type and cursor a codec support check has still to look at. An
+    /// encoder's `field` is a record field type whose payload type is read
+    /// when the check reaches it.
     const CodecSupportStep = union(enum) {
         check: struct { ty: Type.TypeId, cursor: CheckedCodecCursor, enter_contract: bool = false, allow_missing: bool = false },
         field: struct { ty: Type.TypeId, cursor: CheckedCodecCursor },
-        leave: CheckedCodecCursorKey,
     };
 
-    /// Take every cursor the unfinished steps hold back off the support path.
-    fn abandonCodecSupportCheck(self: *BodyContext, pending: []const CodecSupportStep) void {
-        const helpers = self.generated_helpers orelse return;
-        for (pending) |step| switch (step) {
-            .leave => |key| _ = helpers.codec_support_path.remove(key),
-            .check, .field => {},
-        };
-    }
+    /// The cursors a codec support check has reached, by whether a parsed
+    /// value may be missing there. Each is looked at once: the check ends at
+    /// the first unsupported type, so a cursor reached again is supported or
+    /// is still being looked at, which closes recursive types.
+    const CodecSupportSeen = std.AutoHashMap(struct { cursor: CheckedCodecCursorKey, allow_missing: bool }, void);
 
     /// Push `tys` with tuple item cursors so they are checked in order.
     fn pushCodecTupleSupportChecks(
@@ -64127,25 +64116,25 @@ const BodyContext = struct {
         return true;
     }
 
-    /// Whether a structural codec of `kind` supports `(root_ty, root_cursor)`.
-    /// A parser field may be missing exactly when `root_allow_missing` holds.
-    fn codecFieldTypeIsSupported(
+    /// Debug-only check that a structural codec of `kind` supports every type
+    /// reachable from `(root_ty, root_cursor)`, entering the root's contract.
+    /// Checking permits a structural codec only for such a type.
+    fn assertCodecTypeIsSupported(
         self: *BodyContext,
         comptime kind: CodecKind,
         root_ty: Type.TypeId,
         root_cursor: CheckedCodecCursor,
-        root_enter_contract: bool,
-        root_allow_missing: bool,
-    ) Allocator.Error!bool {
-        const helpers = try self.ensureGeneratedHelpers();
+        comptime message: []const u8,
+    ) Allocator.Error!void {
+        if (!std.debug.runtime_safety) return;
+        var seen = CodecSupportSeen.init(self.allocator);
+        defer seen.deinit();
         var pending = std.ArrayList(CodecSupportStep).empty;
         defer pending.deinit(self.allocator);
-        errdefer self.abandonCodecSupportCheck(pending.items);
         try pending.append(self.allocator, .{ .check = .{
             .ty = root_ty,
             .cursor = root_cursor,
-            .enter_contract = root_enter_contract,
-            .allow_missing = root_allow_missing,
+            .enter_contract = true,
         } });
         while (pending.pop()) |step| {
             const check_step: @FieldType(CodecSupportStep, "check") = switch (step) {
@@ -64160,17 +64149,9 @@ const BodyContext = struct {
                             field.cursor,
                     },
                 },
-                .leave => |key| {
-                    _ = helpers.codec_support_path.remove(key);
-                    continue;
-                },
             };
-            if (!try self.stepCodecFieldSupport(kind, &pending, check_step.ty, check_step.cursor, check_step.enter_contract, check_step.allow_missing)) {
-                self.abandonCodecSupportCheck(pending.items);
-                return false;
-            }
+            if (!try self.stepCodecFieldSupport(kind, &pending, &seen, check_step.ty, check_step.cursor, check_step.enter_contract, check_step.allow_missing)) Common.invariant(message);
         }
-        return true;
     }
 
     /// Check `(raw_ty, raw_cursor)` itself, pushing its components; false when
@@ -64179,6 +64160,7 @@ const BodyContext = struct {
         self: *BodyContext,
         comptime kind: CodecKind,
         pending: *std.ArrayList(CodecSupportStep),
+        seen: *CodecSupportSeen,
         raw_ty: Type.TypeId,
         raw_cursor: CheckedCodecCursor,
         enter_contract: bool,
@@ -64198,14 +64180,8 @@ const BodyContext = struct {
                 cursor = stepCursorNominalBody(cursor);
             }
         }
-        const helpers = self.generated_helpers.?;
-        const cursor_key = try cursor.key(self.allocator);
-        if (helpers.codec_support_path.contains(cursor_key)) return true;
-        try helpers.codec_support_path.put(cursor_key, {});
-        pending.append(self.allocator, .{ .leave = cursor_key }) catch |err| {
-            _ = helpers.codec_support_path.remove(cursor_key);
-            return err;
-        };
+        const reached = try seen.getOrPut(.{ .cursor = try cursor.key(self.allocator), .allow_missing = allow_missing });
+        if (reached.found_existing) return true;
         // An encoder never runs on a value of a proven-uninhabited type: the
         // checker discharged that dispatch as statically unreachable
         // (`unpinnedDispatchResolution`), and the enclosing tag union gives
