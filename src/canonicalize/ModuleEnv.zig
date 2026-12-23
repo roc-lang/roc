@@ -1465,6 +1465,9 @@ pub const HostedEntry = struct {
         resolved,
         missing_module,
         missing_value,
+        /// The target's module has no source file, which the import that names
+        /// the module reports.
+        source_not_found,
     };
 
     /// The type module name (e.g., "Stdout"); null for unqualified functions
@@ -2222,9 +2225,8 @@ pub fn replaceExprWithRuntimeError(self: *Self, expr_idx: CIR.Expr.Idx, reason: 
 }
 
 /// Settles a deferred import reference expression that resolves to nothing
-/// as a runtime error and records the diagnostic.
-pub fn settleDeferredExprAsRuntimeError(self: *Self, expr_idx: CIR.Expr.Idx, reason: CIR.Diagnostic) std.mem.Allocator.Error!void {
-    const diag_idx = try self.addDiagnostic(reason);
+/// as a runtime error whose recovery reason is `diag_idx`.
+pub fn settleDeferredExprAsRuntimeError(self: *Self, expr_idx: CIR.Expr.Idx, diag_idx: CIR.Diagnostic.Idx) void {
     self.store.settleDeferredExprAsRuntimeError(expr_idx, diag_idx);
     self.debugAssertArraysInSync();
 }
@@ -5722,6 +5724,14 @@ pub fn addDiagnostic(self: *Self, reason: CIR.Diagnostic) std.mem.Allocator.Erro
     std.debug.assert(@backingInt(expr_idx) != 0);
     self.debugAssertArraysInSync();
     return expr_idx;
+}
+
+/// Creates a diagnostic that is a node's recovery reason without being one of
+/// the module's reported diagnostics.
+pub fn addUnreportedDiagnostic(self: *Self, reason: CIR.Diagnostic) std.mem.Allocator.Error!CIR.Diagnostic.Idx {
+    const diag_idx = try self.store.addDiagnosticUnregistered(reason);
+    self.debugAssertArraysInSync();
+    return diag_idx;
 }
 
 /// Add a new malformed node to the node store.
