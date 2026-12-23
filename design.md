@@ -16238,7 +16238,10 @@ the enclosing row. Body inclusion is pinned by
 `test/snapshots/issue/issue_11469_higher_order_try_error_row.md`, and the
 return-boundary crossing at runtime on every backend by
 `test/fx-open/issue_11469_higher_order_try_error_row.roc` and
-`test/fx-open/issue_11097_bare_and_wrapped_try_runtime.roc`. The rejected side
+`test/fx-open/issue_11097_bare_and_wrapped_try_runtime.roc`. Ordinary returns
+that settled the body crossing the boundary are pinned by
+`src/compile/test/issue_14331_test.zig` and
+`src/compile/test/issue_14333_test.zig`. The rejected side
 is pinned by `test/snapshots/issue/issue_11097_wrapped_try_overlap.md` and the
 issue #9798 integration test cited above.
 

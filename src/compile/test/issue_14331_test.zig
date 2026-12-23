@@ -5,6 +5,7 @@
 //! it gives both paths the function's one result type, so the program lowers
 //! and every path returns its own value.
 const std = @import("std");
+const base = @import("base");
 const eval = @import("eval");
 const lir = @import("lir");
 const harness = @import("lower_to_lir_harness.zig");
@@ -97,7 +98,7 @@ test "issue 14331: an early return of an infallible generic call keeps an error 
 }
 
 test "issue 14331: early returns of every shape cross into a wider composed result" {
-    try harness.runLoweredInspection(
+    const source =
         \\check = |n| if n > 3.I64 { Err(TooBig(n)) } else { Ok(n) }
         \\
         \\same = |x| x
@@ -186,5 +187,8 @@ test "issue 14331: early returns of every shape cross into a wider composed resu
         \\    ]
         \\    if out == expected { Ok({}) } else { Err(Exit(1)) }
         \\}
-    , .{ .specialization_strategy = .lss }, expectAppRuns);
+    ;
+    for ([_]base.SpecializationStrategy{ .lss, .boxy }) |strategy| {
+        try harness.runLoweredInspection(source, .{ .specialization_strategy = strategy }, expectAppRuns);
+    }
 }
