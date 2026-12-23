@@ -67,6 +67,26 @@ IterModel :: {}.{
 	text : U64 -> Str
 	text = |c| "${c.to_str()}:iter oracle heap payload"
 
+	## Runtime strings straddling the 23/24-byte inline/heap boundary (`len == 23`
+	## vs `len == 24`) plus a seamless-sliced string whose parent stays alive.
+	boundary_str : U64, U64 -> Str
+	boundary_str = |seed, target_len| {
+		ch = Str.from_utf8([('a' + (seed % 26).to_u8_wrap())]) ?? "a"
+		Str.with_capacity(target_len).concat(ch.repeat(target_len))
+	}
+
+	sliced_capture : U64 -> { owner : Str, slice : Str, expected : Str }
+	sliced_capture = |seed| {
+		tag = boundary_str(seed, 24)
+		owner = "<parent-prefix:${tag}:parent-suffix>"
+		rest = owner.drop_first_bytes(15) ?? crash "slice prefix"
+		slice = rest.drop_last_bytes(15) ?? crash "slice suffix"
+		if slice != tag {
+			crash "sliced_capture mismatch"
+		}
+		{ owner, slice, expected: tag }
+	}
+
 	parse : Str -> U64
 	parse = |s| {
 		var $n = 0.U64

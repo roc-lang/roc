@@ -19,6 +19,9 @@ import StrKit
 ## * reserving within known room, and releasing an inline or exact string,
 ##   allocate nothing; any other step copies at most once, and a step on a
 ##   shared string leaves the alias intact.
+static_capacity : Str
+static_capacity = Str.with_capacity(64)
+
 with_capacity : U64 -> Str
 with_capacity = |capacity| Str.with_capacity(capacity)
 
@@ -244,6 +247,7 @@ test! = |input| {
 		crash "the final string differs from the model"
 	}
 	controls!($model)
+	capacity_edge_probes!(input)
 	Fuzz.keep
 }
 
@@ -294,7 +298,78 @@ literal! = |{}| {
 	tail = StrKit.fresh(List.repeat('!', 16))
 	filled = Star.measure!("fill reserved literal copy", || room.concat(tail))
 	StrKit.check_budget("fill reserved literal copy", StrKit.none, filled.stats)
+	# No-op `reserve(0)` on a static literal must not break CoW (`result_unique`).
+	noop_lit = source.reserve(0)
+	mutated_lit = noop_lit.with_ascii_uppercased().concat("!")
+	if StrKit.bytes_of(source) != snapshot or StrKit.bytes_of(mutated_lit) != snapshot.map(StrKit.upper_byte).append('!') {
+		crash "reserve(0) on a static literal corrupted it"
+	}
 	Star.mark!("static literal")
+}
+
+## Static `Str.with_capacity(N)` keeps its recorded capacity on the first
+## runtime CoW copy (`design.md` "Static Lists And Strings Keep Their Capacity"),
+## and no-op `reserve(0)` preserves aliases on shared/spare/slice inputs.
+capacity_edge_probes! : Input => {}
+capacity_edge_probes! = |input| {
+	if input.text.is_empty() and input.ops.is_empty() {
+		# Derive counts from the runtime input length (`0`) so CTFE does not
+		# evaluate the intentionally overflowing capacity at compile time.
+		runtime_zero = input.text.len()
+		huge_cap = U64.highest - 8 - runtime_zero
+		huge_reserve = I64.highest.to_u64_wrap() - runtime_zero
+		runtime_one = StrKit.fresh("a".to_utf8().concat(input.text))
+		runtime_heap = StrKit.fresh("a heap string that is forty bytes long".to_utf8().concat(input.text))
+		Star.expect_crash!("with_capacity U64.highest - 8", || Str.with_capacity(huge_cap))
+		Star.expect_crash!("reserve I64.highest non-empty", || runtime_one.reserve(huge_reserve))
+		Star.expect_crash!("reserve I64.highest heap", || runtime_heap.reserve(huge_reserve))
+		Star.mark!("capacity overflow crash probes")
+	}
+
+	read_static = Star.measure!("read static with_capacity", || static_capacity.count_utf8_bytes())
+	StrKit.check_budget("read static with_capacity", StrKit.none, read_static.stats)
+	if read_static.value != 0 {
+		crash "static_capacity was not empty"
+	}
+	fill_a = List.repeat((input.begin % 26) + 'a', 32)
+	fill_b = List.repeat(((input.begin + 1) % 26) + 'a', 32)
+	tail_a = StrKit.fresh(fill_a)
+	tail_b = StrKit.fresh(fill_b)
+	w1 = Star.start_measure!("static with_capacity CoW")
+	first = static_capacity.concat(tail_a)
+	s1 = w1.finish!()
+	StrKit.check_budget("static with_capacity CoW", { calls: 1, bytes: 64 + 8, live: 1 }, s1)
+	w2 = Star.start_measure!("static with_capacity preserved")
+	second = first.concat(tail_b)
+	s2 = w2.finish!()
+	StrKit.check_budget("static with_capacity preserved", StrKit.none, s2)
+	if StrKit.bytes_of(static_capacity) != [] or StrKit.bytes_of(second) != fill_a.concat(fill_b) {
+		crash "static with_capacity(64) CoW lost bytes or mutated static data"
+	}
+	unpreserved = Star.measure!("unpreserved capacity control", || StrKit.fresh(fill_a).concat(tail_b))
+	if StrKit.over(StrKit.none, unpreserved.stats) == Within {
+		crash "losing static capacity on CoW went undetected"
+	}
+	Star.mark!("static with_capacity CoW")
+	Star.mark!("mutant:static capacity lost")
+
+	if input.text.len() >= 24 {
+		# Shared spare-capacity string + reserve(0) -> immediate in-place ops.
+		spare_shared = Str.with_capacity(input.text.len() + 32).concat(StrKit.fresh(input.text))
+		kept_spare = spare_shared
+		after_zero = spare_shared.reserve(0)
+		mutated_spare = after_zero.with_ascii_uppercased().concat("!")
+		if StrKit.bytes_of(kept_spare) != input.text or StrKit.bytes_of(mutated_spare) != input.text.map(StrKit.upper_byte).append('!') {
+			crash "reserve(0) on shared spare string mutated alias"
+		}
+		{ owner, slice } = StrKit.window(input.text)
+		owner_snap = StrKit.bytes_of(owner)
+		mutated_slice = slice.reserve(0).with_ascii_uppercased().concat("!")
+		if StrKit.bytes_of(owner) != owner_snap or StrKit.bytes_of(mutated_slice) != input.text.map(StrKit.upper_byte).append('!') {
+			crash "reserve(0) on shared slice mutated parent"
+		}
+		Star.mark!("noop reserve alias")
+	}
 }
 
 property! : Input => Fuzz.Outcome
@@ -342,6 +417,9 @@ property = Fuzz.target_with!({
 }).with_goals(
 	StrKit.boundary_goals.concat(StrKit.shape_goals).concat([
 		"static literal",
+		"capacity overflow crash probes",
+		"static with_capacity CoW",
+		"noop reserve alias",
 		"reserve within room",
 		"heap reserve within room",
 		"reserve grows",
@@ -357,6 +435,7 @@ property = Fuzz.target_with!({
 		"mutant:write through alias",
 		"mutant:reserve ignores size",
 		"mutant:release keeps capacity",
+		"mutant:static capacity lost",
 		"mutant:extra copy",
 	]),
 )

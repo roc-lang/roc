@@ -3,6 +3,7 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 import pf.Bench
 import pf.Fuzz
 import pf.Star
+import OraclePolicy
 import StrKit
 
 ## The byte views of a string against the generator's own byte list:
@@ -166,6 +167,33 @@ test! = |input| {
 	# A known length lets the collector request one exact buffer.
 	StrKit.check_budget("collect", if (n == 0) StrKit.none else { calls: 1, bytes: n + 8, live: 1 }, collected.stats)
 
+	# Direct `for`-loop stepping over `value.iter_utf8()` via `start_measure!` /
+	# `finish!` avoids measurement closures and uses loop step slots even when
+	# `OraclePolicy.boxy_closures` is True.
+	var $direct_acc = 0.U64
+	for_window = Star.start_measure!("for iter_utf8")
+	for byte in value.iter_utf8() {
+		$direct_acc = $direct_acc.times_wrap(31).plus_wrap(byte.to_u64() + 1)
+	}
+	for_stats = for_window.finish!()
+	if $direct_acc != model_checksum(bytes) {
+		crash "direct for iter_utf8 checksum disagreed with ${Str.inspect(bytes)}"
+	}
+	if for_stats.allocs + for_stats.reallocs + for_stats.deallocs != 0 or for_stats.requested_bytes != 0 or for_stats.exit_live_allocs != for_stats.entry_live_allocs {
+		crash "direct for iter_utf8 allocated (boxy_closures=${Str.inspect(OraclePolicy.boxy_closures)}): ${Str.inspect(for_stats)}"
+	}
+	Star.mark!("direct for iter_utf8 zero-alloc")
+
+	# `Str.inspect(value.iter_utf8().collect())` with concrete `List(U8)` type
+	# (unannotated `#13705` is an intentional type error cleanly rejected by `roc build`).
+	collected_method : List(U8)
+	collected_method = value.iter_utf8().collect()
+	inspected_bytes = Str.inspect(collected_method)
+	if inspected_bytes != Str.inspect(bytes) {
+		crash "Str.inspect(iter_utf8().collect()) gave ${inspected_bytes}, expected ${Str.inspect(bytes)}"
+	}
+	Star.mark!("inspect iter_utf8 collect")
+
 	check_to_utf8!(bytes, kind)
 	check_live_list!(bytes)
 
@@ -289,6 +317,8 @@ property = Fuzz.target_with!({
 		"cut nothing last",
 		"cut at boundary first",
 		"cut at boundary last",
+		"direct for iter_utf8 zero-alloc",
+		"inspect iter_utf8 collect",
 		"mutant:list writes through",
 		"mutant:count scalars",
 		"mutant:iterator skips last byte",

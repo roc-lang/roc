@@ -113,6 +113,9 @@ target = Fuzz.target_with!({
 		Fuzz.example({ name: "second double rounding in F64", revision: "1", make: || raw(49, 12977820137690937815) }),
 		Fuzz.example({ name: "2^53 + 1 attos", revision: "1", make: || raw(0, 9007199254740993) }),
 		Fuzz.example({ name: "a tenth", revision: "1", make: || raw(0, 100000000000000000) }),
+		# Non-power-of-two Dec.to_f64 boundaries (#13919): 4027.0 and 612.39.
+		Fuzz.example({ name: "4027 non-power-of-two", revision: "1", make: || raw(218, 5609791931317747712) }),
+		Fuzz.example({ name: "612.39", revision: "1", make: || raw(33, 3647445567584796672) }),
 		# One atto above the F32 midpoint 1 + 2^-24: through F64 it is the tie.
 		Fuzz.example({ name: "just above an F32 midpoint", revision: "1", make: || raw(0, 1000000059604644776) }),
 	]),

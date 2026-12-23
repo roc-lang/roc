@@ -107,6 +107,16 @@ test! = |input| {
 		}
 		TextProbe.check(thb, th)
 		TextProbe.check(dhb, dh)
+		for field in shaped.value {
+			field_bytes = TextProbe.bytes(field)
+			if TextProbe.bytes(field.concat("").with_ascii_uppercased()) != TextProbe.bytes(field.with_ascii_uppercased()) {
+				crash "split_on field concat(\"\") disagreed on ${Str.inspect(kind)}"
+			}
+			if TextProbe.bytes(field) != field_bytes {
+				crash "split_on field mutated after concat(\"\")"
+			}
+		}
+		TextProbe.check(thb, th)
 	}
 	static_src = "static-literal--abc--static-literal--def--end"
 	static_delim = "static-literal--"
