@@ -32552,7 +32552,7 @@ const BodyContext = struct {
                     !try entry.request.eql(request, self.typeStore(), self.nameStore())) continue;
                 const expanded = entry.local.?;
                 if (!expanded.cells.sameCells(self.graph, local.cells)) continue;
-                if (local.evidence_is_graph_bound and
+                if ((expanded.evidence_is_graph_bound or local.evidence_is_graph_bound) and
                     !try evidenceChainsBindSameGraphCells(self.allocator, expanded.evidence, evidence)) continue;
                 self.builder.count("interface_replay_hits");
                 if (entry.status == .expanded) if (replay_state.current) |current| {
