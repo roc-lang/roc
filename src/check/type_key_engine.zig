@@ -23,6 +23,12 @@
 //!   remaining variables are defined by the reference, in the child's own
 //!   order.
 //!
+//! A walk numbers its variables in order, with gaps: a child reference takes
+//! as many indices as the child has, whether or not they define a variable. A
+//! type that holds one child twice at every level would double its indices per
+//! level, so a walk whose indices pass `index_limit` and are mostly gaps
+//! renumbers its variables without gaps, in the same order.
+//!
 //! Every choice depends only on the type itself, so two types equal up to
 //! renaming produce identical bytes, and a reference's key stands for exactly
 //! the bytes it replaces.
@@ -457,7 +463,8 @@ pub fn appendIdentityOrder(
 /// identity variables, their order in its own encoding.
 pub const Summary = struct {
     key: [32]u8,
-    /// Identity variables the class's encoding defines.
+    /// The indices the class's encoding numbers its identity variables
+    /// within.
     nvars: u32,
     /// Each defined variable's class to its index in that order.
     order: PersistentMap.Handle,
@@ -467,6 +474,9 @@ pub const Summary = struct {
     /// composed references.
     composable: bool,
 };
+
+/// `Engine.index_limit` of every key a compilation compares or stores.
+const default_index_limit: u32 = 1 << 16;
 
 /// Tags the engine itself writes, taken from the adapter's encoding.
 pub const Tags = struct {
@@ -520,6 +530,9 @@ pub fn Engine(comptime Adapter: type) type {
         summaries: std.ArrayListUnmanaged(Summary) = .empty,
         scc_cyclic: std.ArrayListUnmanaged(bool) = .empty,
         maps: PersistentMap = .{},
+        /// The indices a walk may use before it renumbers mostly unused ones.
+        /// It is part of the encoding: keys compare only under one limit.
+        index_limit: u32 = default_index_limit,
         /// Steps every walk has taken: items written and variable-map entries
         /// visited. A deterministic measure of keying cost for tests.
         work: u64 = 0,
@@ -1420,6 +1433,25 @@ pub fn Engine(comptime Adapter: type) type {
             }
             self.work += self.entries.items.len;
             state.defined += summary.nvars;
+            if (state.defined > self.index_limit and state.defined / 2 > self.maps.count(state.order)) try self.renumber(state);
+        }
+
+        /// Number the walk's variables from zero without gaps, in the order
+        /// they have.
+        fn renumber(self: *Self, state: *WalkState) Allocator.Error!void {
+            self.entries.clearRetainingCapacity();
+            try self.maps.appendEntries(self.gpa, state.order, &self.entries);
+            std.mem.sort(PersistentMap.Entry, self.entries.items, {}, struct {
+                fn lessThan(_: void, a: PersistentMap.Entry, b: PersistentMap.Entry) bool {
+                    return a.value < b.value;
+                }
+            }.lessThan);
+            state.order = .{};
+            for (self.entries.items, 0..) |entry, index| {
+                state.order = try self.maps.put(self.gpa, state.order, entry.key, @intCast(index));
+            }
+            state.defined = @intCast(self.entries.items.len);
+            self.work += self.entries.items.len;
         }
 
         /// Call only while the owning writer is idle or locked. Counts owned

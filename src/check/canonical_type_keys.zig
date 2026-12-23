@@ -2542,7 +2542,10 @@ test "keys are equal exactly when types are equal up to renaming, over random sh
     var rng = std.Random.DefaultPrng.init(11801);
     const random = rng.random();
     var equal_pairs: usize = 0;
-    for (0..300) |_| {
+    // Half the graphs are keyed with an index limit their walks pass, so
+    // renumbering a walk's variables is exercised as often as not.
+    for (0..600) |round| {
+        const index_limit: ?u32 = if (round % 2 == 0) null else 1;
         var env = try ModuleEnv.init(gpa, "");
         defer env.deinit();
         const names = [_]Ident.Idx{
@@ -2597,6 +2600,7 @@ test "keys are equal exactly when types are equal up to renaming, over random sh
         var writer = TypeWriter.init(gpa, &store, &env);
         defer writer.deinit();
         writer.retainComposedKeys();
+        if (index_limit) |limit| writer.digester.engine.index_limit = limit;
         for (0..24) |_| {
             const left = pool[random.uintLessThan(usize, pool.len)];
             const right = pool[random.uintLessThan(usize, pool.len)];
@@ -2605,7 +2609,10 @@ test "keys are equal exactly when types are equal up to renaming, over random sh
             const same = try oracle.equal(left, right);
             const keys_equal = std.meta.eql((try writer.fromVar(left)).key, (try writer.fromVar(right)).key);
             // A fresh, non-retaining key must agree with the retained one.
-            try std.testing.expectEqualDeep((try writer.fromVar(left)).key, try fromVar(gpa, &store, &env, left));
+            var fresh = TypeWriter.init(gpa, &store, &env);
+            defer fresh.deinit();
+            if (index_limit) |limit| fresh.digester.engine.index_limit = limit;
+            try std.testing.expectEqualDeep((try writer.fromVar(left)).key, (try fresh.fromVar(left)).key);
             if (same != keys_equal) {
                 std.debug.print("oracle says {} but keys say {} for {} vs {}; shapes {any} children {any}\n", .{ same, keys_equal, left, right, shapes, children });
                 return error.TestUnexpectedResult;
@@ -2614,9 +2621,48 @@ test "keys are equal exactly when types are equal up to renaming, over random sh
         }
     }
     // The generator must exercise both outcomes substantially.
-    if (equal_pairs <= 500) {
+    if (equal_pairs <= 1000) {
         std.debug.print("only {} equal pairs\n", .{equal_pairs});
         return error.TestUnexpectedResult;
+    }
+}
+
+// Repro for https://github.com/roc-lang/roc/issues/14365: a type holding the one
+// before it twice per level names few variables, however many paths reach them.
+test "issue 14365: keys of types that hold a shared type twice per level follow their variables" {
+    const gpa = std.testing.allocator;
+    var env = try ModuleEnv.init(gpa, "");
+    defer env.deinit();
+    var store = try TypeStore.initCapacity(gpa, 1024, 64);
+    defer store.deinit();
+    const doubled = struct {
+        /// Each level holds the one before it twice, and the innermost holds
+        /// `a` and `b`. With `fresh`, each level also names a variable of its
+        /// own, which `last` replaces at the outermost.
+        fn of(s: *TypeStore, a: Var, b: Var, fresh: bool, last: ?Var) Allocator.Error!Var {
+            const levels = 70;
+            var root = try tuple(s, &.{ a, b });
+            for (0..levels) |level| {
+                const second = if (fresh)
+                    try tuple(s, &.{ root, if (level + 1 == levels) last orelse try s.fresh() else try s.fresh() })
+                else
+                    root;
+                root = try tuple(s, &.{ root, second });
+            }
+            return try tuple(s, &.{ root, a });
+        }
+
+        fn tuple(s: *TypeStore, elems: []const Var) Allocator.Error!Var {
+            return try s.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = try s.appendVars(elems) } } });
+        }
+    }.of;
+    const a = try store.fresh();
+    const b = try store.fresh();
+    for ([_]bool{ false, true }) |fresh| {
+        const key = try fromVar(gpa, &store, &env, try doubled(&store, a, b, fresh, null));
+        try std.testing.expectEqualDeep(key, try fromVar(gpa, &store, &env, try doubled(&store, try store.fresh(), try store.fresh(), fresh, null)));
+        try std.testing.expect(!std.meta.eql(key, try fromVar(gpa, &store, &env, try doubled(&store, a, a, fresh, null))));
+        if (fresh) try std.testing.expect(!std.meta.eql(key, try fromVar(gpa, &store, &env, try doubled(&store, a, b, fresh, b))));
     }
 }
 

@@ -6689,7 +6689,8 @@ test "issue 14365: walking two types in step stays bounded by their shared graph
         var filled = [_]Related{.none};
         try std.testing.expect(try program.relatePlaceholders(&.{.{ placeholder, actual }}, &filled));
         try std.testing.expectEqual(number, filled[0].get().?);
-        try std.testing.expectEqual(count, program.test_type_pairs);
+        // The placeholder and its type are the last pair.
+        try std.testing.expectEqual(count + 1, program.test_type_pairs);
 
         program.test_type_pairs = 0;
         try std.testing.expectEqual(Program.StorageDifference.rows, try program.storageDifference(narrow, wide));

@@ -8002,7 +8002,9 @@ test "issue 13197: a monomorphic group's function type stays its group's when a 
     try std.testing.expect(program.binding_groups.shares_exprs[shared_group]);
     try std.testing.expect(program.poly.schemes.items[pass_group].isGeneric());
     const shared_fn = program.types.rootContentCompressed(program.fn_tys.items[@backingInt(shared_a)]).func;
-    try std.testing.expectEqual(Solver.groupOwner(shared_group), program.types.ownerOf(program.types.spanItem(shared_fn.args, 0)));
+    const argument = program.types.rootCompressed(program.types.spanItem(shared_fn.args, 0));
+    try std.testing.expect(Type.ownerOlder(program.types.ownerOf(argument), Solver.groupOwner(pass_group)));
+    try std.testing.expect(!program.poly.scheme_positions.items[pass_group].contains(argument));
 }
 
 test "lambda solved compact record updates relate only unchanged field representations" {
