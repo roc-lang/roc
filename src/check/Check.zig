@@ -52264,6 +52264,11 @@ fn activateSchemeDeferredCodecConstraints(
 /// definition nothing uses has no other way to reach the enclosing scheme,
 /// whose uses validate the copy at their own types.
 ///
+/// A variable the definition's annotation declares is rigid in the copy, with
+/// its `where` clause, and belongs to no scheme: only a use of the definition
+/// chooses its type, so a use of the enclosing scope validates the copy for
+/// every type the clause admits.
+///
 /// A relation that reaches only rigid variables of the enclosing scopes says
 /// nothing about them that their annotations do not: the definition's private
 /// final instance keeps them rigid (`finalCodecRelationInstance`), so it
@@ -52281,6 +52286,20 @@ fn copyRelationToEnclosingScope(
     if (!self.enclosingVarsAwaitInference(&relation_vars, rank)) return;
 
     self.var_map.clearRetainingCapacity();
+    var declared_instantiator = self.baseInstantiator(.outermost, .fresh_rigid);
+    declared_instantiator.polarity_var_behavior = .close;
+    var relation_iter = relation_vars.constKeyIterator();
+    while (relation_iter.next()) |var_| {
+        const resolved = self.types.resolveVar(var_);
+        const rigid = switch (resolved.desc.content) {
+            .rigid => |rigid| rigid,
+            .flex, .alias, .structure, .field_presence, .err => continue,
+        };
+        if (resolved.desc.rank != .generalized) continue;
+        // A row marker is no variable a use chooses.
+        if (rigid.name.eql(self.cir.idents.polarity_var) or rigid.name.eql(self.cir.idents.open_ext)) continue;
+        _ = try declared_instantiator.instantiateVar(var_);
+    }
     var instantiator = self.baseInstantiator(@fromBackingInt(@backingInt(rank) - 1), .fresh_flex);
     instantiator.polarity_var_behavior = .close;
     const copy = (try self.copySchemeDispatchRequirement(requirement, &instantiator, false)) orelse

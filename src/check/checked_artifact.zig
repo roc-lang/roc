@@ -24379,7 +24379,13 @@ fn publishLiteralArgumentRoots(
     }
 
     // The edges: every instantiation of a scheme inside this module.
-    const CalleeRef = union(enum) { template: canonical.ProcedureTemplateRef, scope: DispatchScopeId };
+    const CalleeRef = union(enum) {
+        template: canonical.ProcedureTemplateRef,
+        scope: DispatchScopeId,
+        /// A generalized local of another module: a method of a type that
+        /// module declares in a function body.
+        imported_scope: struct { artifact: canonical.ArtifactRef, id: DispatchScopeId },
+    };
     const EdgeRec = struct {
         key: LiteralEdge,
         callee: CalleeRef,
@@ -24413,6 +24419,7 @@ fn publishLiteralArgumentRoots(
         top_level_procedure_bindings: *const TopLevelProcedureBindingTable,
         import_views: CheckedImportViews,
         owner: canonical.ArtifactRef,
+        module_idx: u32,
         edges: *std.ArrayListUnmanaged(EdgeRec),
         keys: *std.AutoHashMapUnmanaged(LiteralEdge, u32),
         /// The templates whose bodies hold each edge: a hoisted root's
@@ -24492,10 +24499,20 @@ fn publishLiteralArgumentRoots(
                         }),
                         .monomorphic, .alias, .derived_from_callable => {},
                     },
-                    // A method declared in a function body is called through
-                    // its function value, whose scheme its construction or
-                    // use instantiates.
-                    .local_proc, .structural => {},
+                    // A method declared in a function body is a generalized
+                    // local, whose scheme the dispatch instantiates as a use
+                    // of the local by name does.
+                    .local_proc => |local| if (local.dispatch_scope) |scope_id| try self.add(.{
+                        .key = .{ .node = id },
+                        .callee = if (self.importedModuleKey(node.target.module_idx)) |artifact|
+                            .{ .imported_scope = .{ .artifact = artifact, .id = scope_id } }
+                        else
+                            .{ .scope = scope_id },
+                        .subst = self.plans.site_substitutions.items()[node.subst.start..][0..node.subst.len],
+                        .scope = scope,
+                        .owner_expr = owner_expr,
+                    }),
+                    .structural => {},
                 }
                 switch (node.nested) {
                     .resolved => try self.entries(self.plans.nestedEvidence(node)),
@@ -24503,6 +24520,15 @@ fn publishLiteralArgumentRoots(
                     .from_callable => {},
                 }
             }
+        }
+
+        /// The checked module at `module_idx`, or null when it is this one.
+        fn importedModuleKey(self: *const @This(), module_idx: u32) ?canonical.ArtifactRef {
+            if (module_idx == self.module_idx) return null;
+            for (self.import_views.index.entries) |entry| {
+                if (entry.view.module_identity.module_idx == module_idx) return entry.key;
+            }
+            checkedArtifactInvariant("a dispatch selects a method of a module publication has no view of", .{});
         }
 
         fn entries(self: *@This(), evidence: []const static_dispatch.CheckedEvidence) Allocator.Error!void {
@@ -24852,6 +24878,7 @@ fn publishLiteralArgumentRoots(
         .top_level_procedure_bindings = top_level_procedure_bindings,
         .import_views = import_views,
         .owner = owner_artifact,
+        .module_idx = module.moduleIndex(),
         .edges = &edges,
         .keys = &edge_keys,
         .edge_templates = &edge_templates,
@@ -25082,6 +25109,17 @@ fn publishLiteralArgumentRoots(
                         .artifact = null,
                     };
                 },
+                .imported_scope => |imported| {
+                    const view = views.viewForKey(imported.artifact) orelse return null;
+                    const table = view.checked_procedure_templates;
+                    const scope = &table.dispatch_scopes.items()[@backingInt(imported.id)];
+                    return .{
+                        .key = null,
+                        .obligations = table.scopeLiteralRequirements(scope),
+                        .vars = table.scopeSchemeVars(scope),
+                        .artifact = imported.artifact,
+                    };
+                },
             }
         }
     }.get;
@@ -25113,6 +25151,7 @@ fn publishLiteralArgumentRoots(
         const key: SchemeKey = switch (edge.callee) {
             .template => |tref| if (tref.artifact.eql(owner_artifact)) .{ .template = @backingInt(tref.template) } else continue,
             .scope => |id| .{ .scope = @backingInt(id) },
+            .imported_scope => continue,
         };
         const entry = try callers.getOrPut(allocator, key);
         if (!entry.found_existing) entry.value_ptr.* = .empty;

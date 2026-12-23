@@ -667,6 +667,15 @@ const ReadingScope = struct {
     foreign_scopes: ?usize,
     /// The innermost scope in reach (`AliasScopes.innermost`).
     innermost: ?u32,
+
+    /// This scope read in `view`, when there is one (`localProcInstanceValue`).
+    fn inView(self: ReadingScope, view: ?*const types.ModuleView) ReadingScope {
+        const site = view orelse return self;
+        var read = self;
+        read.module = site.index;
+        read.view = site;
+        return read;
+    }
 };
 
 /// A scope a local procedure is declared in: that of a worker of this
@@ -6383,10 +6392,11 @@ pub const Builder = struct {
         const declaring = self.program.worker(scope_worker).*;
         const per_call_worker = self.program.worker(scope.worker).*;
         const outer_count = declaring.scheme_vars.len;
-        // Built from a declaration context, the procedure's types are read in
-        // its callee's scope, whose dictionaries the evidence of its scheme
-        // can name, and its function value is a dictionary's method, an
-        // immortal composition.
+        // What the use recorded is read in the scope the use stands in, and
+        // what is derived from the procedure's types in the scope that
+        // declares it.
+        const use_site = self.readingScope();
+        const recorded_site = use_site.inView(site);
         const saved_env = self.env;
         const saved_foreign = self.foreign_scopes;
         const saved_scopes = self.alias_scopes.mark();
@@ -6412,21 +6422,25 @@ pub const Builder = struct {
                 value.* = try self.localProcCaptureValue(capture, if (declared) |captured| captured[index] else null, scope.declaration);
             }
         }
-        const own_types = try self.localSchemeOwnTypes(scheme, lambda_ty, related[outer_count..], subst, site);
+        const own_types = try self.localSchemeOwnTypes(scheme, lambda_ty, related[outer_count..], subst, recorded_site);
         defer self.allocator.free(own_types);
         const own_descs = try self.descWords(own_types);
         const context = try self.scopeParamContext(scope_id, scheme.scheme_vars, own_types);
-        // The procedure's own scheme's literal arguments, then the
-        // declaring scope's.
+        // The literal arguments of the procedure's own scheme; the declaring
+        // scope's are in its table.
         const literals = try arena.alloc(Word, scheme.literal_requirements.len);
         if (edge) |use_edge| {
+            const declared_site = self.readingScope();
+            defer self.setReadingScope(declared_site);
+            self.setReadingScope(recorded_site);
             try self.fillLiteralArgs(null, use_edge, literals);
-        } else {
-            const bound_all = try std.mem.concat(self.allocator, TypeId, &.{ scope.bound, own_types });
-            defer self.allocator.free(bound_all);
-            try self.derivedLiteralArgs(callee, bound_all, literals);
+        } else if (literals.len != 0) {
+            const bound_all = try std.mem.concat(arena, TypeId, &.{ scope.bound, own_types });
+            for (literals, 0..) |*literal, index| {
+                literal.* = try self.composeDictionary(try self.program.literalThunkWorker(callee, bound_all, @intCast(index)), &.{});
+            }
         }
-        const dicts = try self.localSchemeDictionaries(scope, scope_id, scheme, context, own_types, .{ .descs = own_descs, .literals = literals }, evidence, site);
+        const dicts = try self.localSchemeDictionaries(scope, scope_id, scheme, context, own_types, .{ .descs = own_descs, .literals = literals }, evidence, if (evidence == null) self.readingScope() else use_site, site);
         const inputs = try self.lambdaInputs(callee, scope.table, try std.mem.concat(arena, Word, &.{ own_descs, dicts, literals }));
         // The procedure's type at this use, in this worker's variables.
         const use_bound = try self.allocator.alloc(TypeId, vars.len);
@@ -6469,17 +6483,16 @@ pub const Builder = struct {
 
     /// The types of a generalized-local scope's own variables at a use, from
     /// what the use relates to them (`own_related`): where it relates
-    /// nothing, the use's checked substitution `subst` (read in `site`'s
-    /// view, when there is one), or the variable sealed. Caller frees.
-    fn localSchemeOwnTypes(self: *Builder, scheme: lower.LocalScheme, lambda_ty: checked.CheckedTypeId, own_related: []const lower.Related, subst: []const checked.CheckedTypeId, site: ?*const types.ModuleView) Allocator.Error![]TypeId {
+    /// nothing, the use's checked substitution `subst`, read in `site`, or
+    /// the variable sealed. Caller frees.
+    fn localSchemeOwnTypes(self: *Builder, scheme: lower.LocalScheme, lambda_ty: checked.CheckedTypeId, own_related: []const lower.Related, subst: []const checked.CheckedTypeId, site: ReadingScope) Allocator.Error![]TypeId {
         const own_types = try self.allocator.alloc(TypeId, scheme.scheme_vars.len);
         errdefer self.allocator.free(own_types);
-        const declaring_module = self.module;
-        const declaring_view = self.view;
         for (own_types, own_related, scheme.scheme_vars, 0..) |*own_ty, ty, variable, index| {
-            own_ty.* = ty.get() orelse if (index < subst.len and (site orelse declaring_view).types().payloadTag(subst[index]) != .err) blk: {
-                self.enterSiteView(site);
-                defer self.leaveSiteView(declaring_module, declaring_view);
+            own_ty.* = ty.get() orelse if (index < subst.len and site.view.types().payloadTag(subst[index]) != .err) blk: {
+                const declared_site = self.readingScope();
+                defer self.setReadingScope(declared_site);
+                self.setReadingScope(site);
                 break :blk try self.convert(subst[index]);
             } else try self.program.converter().sealedScheme(self.module, variable);
         }
@@ -6489,15 +6502,16 @@ pub const Builder = struct {
 
     /// The dictionaries of the own scheme of a generalized local procedure
     /// declared in `scope`, at a use whose requirements `context` reads at the
-    /// use's types: from the use's `evidence` (read in `site`'s view, when
-    /// there is one), or, when checking recorded none, resolved from those
-    /// types. They are built in the use's declaration context, since one can
-    /// call local procedures of the procedure's body. `own_types` and `words`
+    /// use's types: from the use's `evidence` (read in `view`, when there is
+    /// one), or, when checking recorded none, resolved from those types.
+    /// Either is read in the scope `site`. They are built in the use's
+    /// declaration context, since one can call local procedures of the
+    /// procedure's body. `own_types` and `words`
     /// are the use's types of the scheme's variables, with their descriptors
     /// and the scheme's literal arguments.
-    fn localSchemeDictionaries(self: *Builder, scope: LocalProcScope, scope_id: checked.DispatchScopeId, scheme: lower.LocalScheme, context: ParamContext, own_types: []const TypeId, words: Declaration.Words, evidence: ?[]const static_dispatch.CheckedEvidence, site: ?*const types.ModuleView) Allocator.Error![]const Word {
+    fn localSchemeDictionaries(self: *Builder, scope: LocalProcScope, scope_id: checked.DispatchScopeId, scheme: lower.LocalScheme, context: ParamContext, own_types: []const TypeId, words: Declaration.Words, evidence: ?[]const static_dispatch.CheckedEvidence, site: ReadingScope, view: ?*const types.ModuleView) Allocator.Error![]const Word {
         if (scheme.dictionaries.len == 0) return &.{};
-        const declaration = try self.localDeclaration(.{ .id = scope_id, .scheme = scheme, .outer = scope.lexical() }, scope.worker, scope.bound, own_types, words, .{ .local_use = .{ .evidence = evidence, .context = context, .view = site, .site = self.readingScope() } });
+        const declaration = try self.localDeclaration(.{ .id = scope_id, .scheme = scheme, .outer = scope.lexical() }, scope.worker, scope.bound, own_types, words, .{ .local_use = .{ .evidence = evidence, .context = context, .view = view, .site = site } });
         return try self.declarationDictionaries(declaration);
     }
 
@@ -6546,27 +6560,29 @@ pub const Builder = struct {
         self.alias_scopes.innermost = scope.innermost;
     }
 
-    /// The function value of the local procedure a dispatch edge `node`
+    /// The function value of the local procedure dispatch edge `node_id`
     /// selected, at the function type `fn_ty`. A method of a type declared
     /// in a function body is a local procedure of that body, which this
     /// body is, or is nested in.
-    pub fn localMethodValue(self: *Builder, node: static_dispatch.EvidenceNode, fn_ty: TypeId) Allocator.Error!LocalId {
+    pub fn localMethodValue(self: *Builder, node_id: static_dispatch.EvidenceNodeId, fn_ty: TypeId) Allocator.Error!LocalId {
+        const node = self.view.view.static_dispatch_plans.evidenceNode(node_id);
         const method = try self.localMethod(node);
         const site = self.view;
         const declaring = self.program.moduleByIdx(node.target.module_idx);
         self.enterSiteView(declaring);
         defer self.leaveSiteView(site.index, site);
-        return try self.localProcInstanceValue(method.local, fn_ty, method.evidence, null, method.subst, site);
+        return try self.localProcInstanceValue(method.local, fn_ty, method.evidence, .{ .node = node_id }, method.subst, site);
     }
 
     /// `localMethodValue` as an immortal callable, which a dictionary holds.
-    pub fn localMethodWord(self: *Builder, node: static_dispatch.EvidenceNode, fn_ty: TypeId) Allocator.Error!Word {
+    pub fn localMethodWord(self: *Builder, node_id: static_dispatch.EvidenceNodeId, fn_ty: TypeId) Allocator.Error!Word {
+        const node = self.view.view.static_dispatch_plans.evidenceNode(node_id);
         const method = try self.localMethod(node);
         const site = self.view;
         const declaring = self.program.moduleByIdx(node.target.module_idx);
         self.enterSiteView(declaring);
         defer self.leaveSiteView(site.index, site);
-        return try self.localProcWord(method.local, fn_ty, method.evidence, null, method.subst, site);
+        return try self.localProcWord(method.local, fn_ty, method.evidence, .{ .node = node_id }, method.subst, site);
     }
 
     /// The local procedure a dispatch edge `node` selected, and the edge's
@@ -7152,7 +7168,7 @@ pub const Builder = struct {
         defer self.allocator.free(vars);
         const relation = try self.localSchemeRelation(scheme, lambda_expr, vars, outer_bound, use.ty);
         defer self.allocator.free(relation.related);
-        const own_types = try self.localSchemeOwnTypes(scheme, self.bodies().exprType(lambda_expr), relation.related[outer_bound.len..], use.subst, null);
+        const own_types = try self.localSchemeOwnTypes(scheme, self.bodies().exprType(lambda_expr), relation.related[outer_bound.len..], use.subst, self.readingScope());
         defer self.allocator.free(own_types);
         const literals = try arena.alloc(Word, scheme.literal_requirements.len);
         try self.fillLiteralArgs(null, use.edge, literals);
@@ -7631,7 +7647,7 @@ pub const Builder = struct {
         try self.fillLiteralArgs(null, .{ .use = call.func }, literals);
         if (scheme.dictionaries.len != 0) {
             const scope = try self.localProcWorker(local, try self.localProcDeclaration(lambda_expr));
-            const dicts = try self.localSchemeDictionaries(scope, scope_id, scheme, context, own_types, .{ .descs = words[0..own_types.len], .literals = literals }, evidence, null);
+            const dicts = try self.localSchemeDictionaries(scope, scope_id, scheme, context, own_types, .{ .descs = words[0..own_types.len], .literals = literals }, evidence, self.readingScope(), null);
             @memcpy(words[own_types.len..][0..scheme.dictionaries.len], dicts);
         }
         // The call passes the procedure's table: its inputs are the
@@ -8888,7 +8904,7 @@ pub const Builder = struct {
                 const node = table.evidenceNode(node_id);
                 if (node.target.kind == .local_proc) {
                     const fn_ty = (try self.instantiationCallable(node.instantiation)) orelse try self.convert(node.target.callable_ty);
-                    return try self.localMethodWord(node, fn_ty);
+                    return try self.localMethodWord(node_id, fn_ty);
                 }
                 if (node.target.kind == .callable_binding) {
                     // The entry restores the value when called, so the
@@ -10385,7 +10401,7 @@ pub const Builder = struct {
                     // A method declared in a function body is a call of
                     // its local procedure's function value.
                     const fn_ty = try self.dispatchCallable(call_plan.resolution, call_plan.callable_ty);
-                    const value = try self.localMethodValue(node, fn_ty);
+                    const value = try self.localMethodValue(direct.evidence, fn_ty);
                     switch (call_plan.result_mode) {
                         .value, .parser_for, .encoder_for, .hash, .map, .map_effectful => {},
                         .equality => |equality| if (equality.negated) {
@@ -12692,7 +12708,7 @@ pub const Builder = struct {
                 const node = table.evidenceNode(direct.evidence);
                 if (node.target.kind == .local_proc) {
                     const fn_ty = try self.dispatchCallable(resolution, callable_ty);
-                    return try self.emitErasedCall(try self.localMethodValue(node, fn_ty), fn_ty, args, result_ty);
+                    return try self.emitErasedCall(try self.localMethodValue(direct.evidence, fn_ty), fn_ty, args, result_ty);
                 }
                 if (node.target.kind == .callable_binding) {
                     const fn_ty = try self.dispatchCallable(resolution, callable_ty);

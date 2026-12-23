@@ -281,6 +281,9 @@ LocalTypeNestedScopesLib :: [].{
 	through_caller : a, b -> (Str -> Try(Str, [])) where [a.label : () -> Str, b.label : () -> Str]
 	through_caller = |a, b| LocalTypeNestedScopesLib.reads_both(a, b)
 
+	through_caller_swapped : a, b -> (Str -> Try(Str, [])) where [a.label : () -> Str, b.label : () -> Str]
+	through_caller_swapped = |a, b| LocalTypeNestedScopesLib.reads_both(b, a)
+
 	# The local type's value leaves the generic function declaring it, and the
 	# outer function calls the type's methods.
 	leaves_declarer : a -> Str where [a.label : () -> Str]
@@ -395,6 +398,28 @@ LocalTypeNestedScopesLib :: [].{
 		inner("x").show()
 	}
 
+	# A method, and a local function it calls, convert literals at the
+	# enclosing function's variable.
+	converts_literals : a -> Str where [a.from_numeral : Numeral -> Try(a, [InvalidNumeral(Str)]), a.plus : a, a -> a, a.to_str : a -> Str]
+	converts_literals = |_a| {
+		helper = |n| {
+			seven : a
+			seven = 7
+			if (n == 0.U64) "" else (seven + seven).to_str()
+		}
+		Local := [Default].{
+			show : Local -> Str
+			show = |_| {
+				one : a
+				one = 1
+				Str.concat(helper(1), one.to_str())
+			}
+		}
+		l : Local
+		l = Local.Default
+		l.show()
+	}
+
 	# The local type's value leaves two generic functions, and its method calls
 	# a local function of each.
 	leaves_two : a, b -> Str where [a.label : () -> Str, b.label : () -> Str]
@@ -456,13 +481,15 @@ expect LocalTypeNestedScopesLib.reads_first_third(apple, Pear.Pear, fig)("s") ==
 expect LocalTypeNestedScopesLib.reads_all(apple, Pear.Pear, fig)("s") == Ok("shiapplepearfig")
 expect LocalTypeNestedScopesLib.reads_both_twice(apple, Pear.Pear, fig) == "1hiapplepear2hiapplefig"
 expect LocalTypeNestedScopesLib.through_caller(apple, fig)("s") == Ok("shiapplefig")
+expect LocalTypeNestedScopesLib.through_caller_swapped(apple, fig)("s") == Ok("shifigapple")
 expect LocalTypeNestedScopesLib.leaves_declarer(apple) == "apple"
 expect LocalTypeNestedScopesLib.leaves_declarer(Pear.Pear) == "pear"
 expect LocalTypeNestedScopesLib.leaves_with_helper(Pear.Pear) == "pearpearpearpearpearpear"
 expect LocalTypeNestedScopesLib.leaves_with_equality(apple)
-expect !LocalTypeNestedScopesLib.leaves_with_equality(Pear.Pear)
+expect LocalTypeNestedScopesLib.leaves_with_equality(Pear.Pear) == False
 expect LocalTypeNestedScopesLib.leaves_with_type(apple) == "apple"
 expect LocalTypeNestedScopesLib.leaves_with_literal(1.U64) == "141"
 expect LocalTypeNestedScopesLib.leaves_with_literal(1.Dec) == "14.01.0"
+expect LocalTypeNestedScopesLib.converts_literals(1.U64) == "141"
 expect LocalTypeNestedScopesLib.leaves_two(apple, Pear.Pear) == "applepear"
 expect LocalTypeNestedScopesLib.leaves_two(Pear.Pear, fig) == "pearfig"

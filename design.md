@@ -11227,8 +11227,10 @@ callee whose body hands such a requirement on from a procedure it calls has
 that procedure's instance reached through the recorded edge (Sealed Result
 Rows). The procedure's worker is then a lambda of the declaring procedure's
 worker,
-capturing the instance's words; a procedure with its own scheme resolves its
-own dictionaries in the callee's scope. A method captures no value of its
+capturing the instance's words. What a use of a procedure with its own scheme
+recorded for it (evidence, substitution, and literal arguments) is read in the
+scope the use stands in, not in the declaration context; where checking
+recorded none, they are derived from the use's types in that context. A method captures no value of its
 body other than the body's local procedures it refers to (a sibling method
 it calls), and built from a declaration context each of those is itself
 built from the same context. A body building the dictionaries of a
@@ -16964,11 +16966,19 @@ its own quantified variables fresh, the enclosing scope's shared. The enclosing
 scheme then validates it at each of its own uses, so a function whose dead
 local parser captures its argument is rejected at a `Str` call exactly as it
 would be if the local were called.
-The boundary makes no copy of a relation that reaches only rigid variables of
-the enclosing scopes. The definition's private instance keeps those rigid, so
-validating it proves the relation at every type the enclosing annotations let a
-use choose, and an enclosing use could answer no requirement of the copy's own
-quantified variables: only a use of the definition chooses their types.
+A variable the definition's annotation declares (`b` in a local
+`middle : b -> Str where [b.encoder_for : ...]`) is not one the enclosing
+scheme's uses can choose: only a use of the definition does. The boundary's
+copy therefore keeps it rigid, with its `where` clause, at the outermost rank,
+which no scheme quantifies, so each use of the enclosing scheme shares it and
+validates the relation at its own state for every type the clause admits. The
+clause's evidence comes from the definition's scope, which no use of the
+enclosing scheme enters, so the evidence publication records for that
+validation names it as unreachable (`static_dispatch.unpinnedDispatchResolution`).
+The boundary makes no copy at all of a relation that reaches only rigid
+variables of the enclosing scopes. The definition's private instance keeps
+those rigid, so validating it proves the relation at every type the enclosing
+annotations let a use choose.
 
 A relation whose state is known at the boundary is unaffected: it is validated
 there, before generalization, so its constraints enter the definition's type
@@ -21181,7 +21191,9 @@ is filed per strategy only because of its stored images, Stored Images).
   variable its own instance, so `inner = |x| [other, (holder.run)(x)]`,
   whose read of the polymorphic constant `holder` names only the enclosing
   function's variable, forwards that read's requirement to the enclosing
-  scheme at each call of `inner`), recording the type after the edge's
+  scheme at each call of `inner`; a dispatch that selects a method of a type
+  declared in a function body, which is such a generalized local function,
+  of this module or of an imported one), recording the type after the edge's
   substitution, the edge, and the callee's literal requirement index. Literal requirements are
   computed to a fixpoint over the module's schemes and deduplicated by
   literal, type key, and the type's variables, so a recursive call at the same
