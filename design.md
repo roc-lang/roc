@@ -22702,8 +22702,11 @@ Identity by address needs one address per record. A table with no words
 still takes one, and content naming keeps two data with different records apart
 even when their bytes and relocations agree, along with everything that refers to
 them (`CodeExcerpt.ContentNames`): two types can share every descriptor and still
-be different types. A record that shares its rendering with none keeps the name
-it would have without one, so units still share equal constants. Frozen copies of
+be different types. The first of several records that render the same keeps the
+name it would have without one, so units still share equal constants; each later
+one is told apart as its digest is settled, before anything that refers to it is
+named. Images bind every constant they define to their own copy, so equal names
+in two modules' images never make one module's record stand for the other's. Frozen copies of
 an evaluated program's data carry no records, since no address in the program
 names them.
 

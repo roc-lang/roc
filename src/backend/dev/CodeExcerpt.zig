@@ -786,9 +786,9 @@ pub const ContentNames = struct {
     names: std.StringHashMapUnmanaged([]const u8) = .empty,
     digests: std.StringHashMapUnmanaged([32]u8) = .empty,
     active: std.StringHashMapUnmanaged(u32) = .empty,
-    /// What tells a capture record's datum apart from the ones before it
-    /// that render the same: how many of those there are.
-    twins: std.StringHashMapUnmanaged(u32) = .empty,
+    /// How many capture records' data have each rendering's digest, which is
+    /// what tells the next one that renders the same apart from them.
+    records: std.AutoHashMapUnmanaged([32]u8, u32) = .empty,
     depth: u32 = 0,
 
     const domain = "roc.static.data.v2";
@@ -805,7 +805,7 @@ pub const ContentNames = struct {
         defer collector.deinit();
         for (set.excerpts) |excerpt| try collector.add(excerpt);
         for (collector.items.items) |item| try self.items.put(allocator, item.name, item);
-        try self.nameItems(collector.items.items);
+        for (collector.items.items) |item| try self.nameItem(item);
         return self;
     }
 
@@ -815,7 +815,7 @@ pub const ContentNames = struct {
         var self = ContentNames{ .allocator = allocator, .arena = collections.SingleThreadArena.init(allocator) };
         errdefer self.deinit();
         for (items) |item| try self.items.put(allocator, item.name, item);
-        try self.nameItems(items);
+        for (items) |item| try self.nameItem(item);
         return self;
     }
 
@@ -859,40 +859,8 @@ pub const ContentNames = struct {
             };
         }
         for (items) |item| try self.items.put(allocator, item.name, item);
-        try self.nameItems(items);
+        for (items) |item| try self.nameItem(item);
         return self;
-    }
-
-    /// Give every program-local item of `items` its content name.
-    fn nameItems(self: *ContentNames, items: []const DataItem) Allocator.Error!void {
-        for (items) |item| try self.nameItem(item);
-        if (!try self.findTwins(items)) return;
-        // What names a twin is also part of what names the data that refer to
-        // it, so every name is rendered again.
-        self.names.clearRetainingCapacity();
-        self.digests.clearRetainingCapacity();
-        for (items) |item| try self.nameItem(item);
-    }
-
-    /// Find the capture records' data that share a content name with an
-    /// earlier record's (`twins`). False when there are none.
-    fn findTwins(self: *ContentNames, items: []const DataItem) Allocator.Error!bool {
-        var sharing: std.StringHashMapUnmanaged(u32) = .empty;
-        defer sharing.deinit(self.allocator);
-        var counted: std.StringHashMapUnmanaged(void) = .empty;
-        defer counted.deinit(self.allocator);
-        for (items) |item| {
-            if (item.capture_record == .none or !item.program_local_name) continue;
-            if ((try counted.getOrPut(self.allocator, item.name)).found_existing) continue;
-            const entry = try sharing.getOrPut(self.allocator, self.names.get(item.name).?);
-            if (!entry.found_existing) {
-                entry.value_ptr.* = 0;
-                continue;
-            }
-            entry.value_ptr.* += 1;
-            try self.twins.put(self.allocator, item.name, entry.value_ptr.*);
-        }
-        return self.twins.count() != 0;
     }
 
     /// Give `item` its content name, when its program named it for itself.
@@ -907,7 +875,7 @@ pub const ContentNames = struct {
 
     pub fn deinit(self: *ContentNames) void {
         self.active.deinit(self.allocator);
-        self.twins.deinit(self.allocator);
+        self.records.deinit(self.allocator);
         self.digests.deinit(self.allocator);
         self.names.deinit(self.allocator);
         self.items.deinit(self.allocator);
@@ -977,10 +945,6 @@ pub const ContentNames = struct {
         sub.update(item.bytes);
         writeWord(&sub, item.alignment);
         writeWord(&sub, item.symbol_offset);
-        if (self.twins.get(item.name)) |position| {
-            sub.update("twin");
-            writeWord(&sub, position);
-        }
         var low: u32 = no_back_reference;
         // Relocations are rendered in offset order; ones already in that
         // order are read in place.
@@ -1020,12 +984,46 @@ pub const ContentNames = struct {
                 sub.update(relocation.name);
             }
         }
-        const digest = sub.finalResult();
-        if (low >= depth) {
-            try self.digests.put(self.allocator, item.name, digest);
-            return .{ .naming = .{ .data = digest }, .low = no_back_reference };
+        const rendering = sub.finalResult();
+        if (low < depth) return .{ .naming = .{ .data = recordWithinCycle(rendering, item.capture_record) }, .low = low };
+        const digest = if (item.capture_record == .none) rendering else try self.recordDigest(rendering);
+        try self.digests.put(self.allocator, item.name, digest);
+        return .{ .naming = .{ .data = digest }, .low = no_back_reference };
+    }
+
+    /// The digest of a capture record's datum whose rendering is `rendering`:
+    /// the rendering's own for the first such datum, and one that counts the
+    /// data before it for each later one. A referring constant is digested
+    /// after its targets, so it is told apart with them.
+    fn recordDigest(self: *ContentNames, rendering: [32]u8) Allocator.Error![32]u8 {
+        const entry = try self.records.getOrPut(self.allocator, rendering);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = 1;
+            return rendering;
         }
-        return .{ .naming = .{ .data = digest }, .low = low };
+        const position = entry.value_ptr.*;
+        entry.value_ptr.* += 1;
+        var hasher = Sha256.init(.{});
+        hasher.update("twin");
+        hasher.update(&rendering);
+        writeWord(&hasher, position);
+        return hasher.finalResult();
+    }
+
+    /// How a constant is named inside the rendering of one that a cycle leads
+    /// back to. A capture record met there has no digest of its own yet, so
+    /// its position among the program's records tells it apart.
+    fn recordWithinCycle(rendering: [32]u8, record: lir.Program.CaptureRecord) [32]u8 {
+        const position = switch (record) {
+            .none => return rendering,
+            .table, .values => |index| index,
+        };
+        var hasher = Sha256.init(.{});
+        hasher.update("record");
+        hasher.update(&rendering);
+        hasher.update(&.{@intFromBool(record == .table)});
+        writeWord(&hasher, position);
+        return hasher.finalResult();
     }
 
     fn relocationOffsetBefore(_: void, a: DataRelocation, b: DataRelocation) bool {
@@ -3238,6 +3236,25 @@ test "constants that hold different capture records keep different names, as do 
     try std.testing.expect(!std.mem.eql(u8, recorded.of("roc__d0"), recorded.of("roc__d1")));
     try std.testing.expect(!std.mem.eql(u8, recorded.of("roc__d3"), recorded.of("roc__d4")));
     try std.testing.expectEqualStrings(recorded.of("roc__d3"), recorded.of("roc__d5"));
+}
+
+test "cycles through different capture records keep every constant's name apart" {
+    const blank = &@as([8]u8, @splat('\x00'));
+    var items = [_]DataItem{
+        testItem("roc__d0", "a" ++ blank, &.{testReloc(1, "roc__d1", 0)}, true),
+        testItem("roc__d1", "b" ++ blank, &.{testReloc(1, "roc__d0", 0)}, true),
+        testItem("roc__d2", "a" ++ blank, &.{testReloc(1, "roc__d3", 0)}, true),
+        testItem("roc__d3", "b" ++ blank, &.{testReloc(1, "roc__d2", 0)}, true),
+    };
+    var plain = try ContentNames.initItems(std.testing.allocator, &items);
+    defer plain.deinit();
+    try std.testing.expectEqualStrings(plain.of("roc__d0"), plain.of("roc__d2"));
+    items[1].capture_record = .{ .table = 0 };
+    items[3].capture_record = .{ .table = 1 };
+    var recorded = try ContentNames.initItems(std.testing.allocator, &items);
+    defer recorded.deinit();
+    try std.testing.expect(!std.mem.eql(u8, recorded.of("roc__d0"), recorded.of("roc__d2")));
+    try std.testing.expect(!std.mem.eql(u8, recorded.of("roc__d1"), recorded.of("roc__d3")));
 }
 
 test "combined sets keep the program-local constants of each set apart" {
