@@ -40545,26 +40545,31 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
 /// and `enclosing_lambdas` are a postponed match's own (`PostponedExhaustiveness`).
 fn judgeMatchExhaustiveness(self: *Self, expr_idx: CIR.Expr.Idx, enclosing_lambdas: []const CIR.Expr.Idx, env: *Env, judgment: ExhaustivenessJudgment) Allocator.Error!ExhaustivenessVerdict {
     std.debug.assert(judgment != .settled);
-    const match = self.cir.store.getExpr(expr_idx).e_match;
-    const cond_var = ModuleEnv.varFrom(match.cond);
-    const branch_idxs = self.cir.store.sliceMatchBranches(match.branches);
-    const match_region = self.cir.store.getExprRegion(expr_idx);
     const source: ProblemStore.ExhaustivenessSiteSource = .{ .match_expr = expr_idx };
 
-    switch (judgment) {
-        .at_site, .settled => {},
-        // A postponed match judges its binds again, since its scrutinee's
-        // rows have changed since it was checked. A match a later relation
-        // retired, or whose scrutinee became erroneous, has a type error of
-        // its own and is no longer analyzed.
-        .boundary, .module_end => {
-            try self.judgeRecordDestructBinds(env);
-            if (self.erroneous_value_exprs.contains(expr_idx) or self.types.resolveVar(cond_var).desc.content == .err) {
-                self.problems.settlePendingStaticExhaustiveness(source, null);
-                return .covered;
-            }
-        },
+    // A postponed match judges its binds again, since its scrutinee's rows
+    // have changed since it was checked. A match a later relation retired,
+    // which may no longer be a match expression, or whose scrutinee became
+    // erroneous, has a type error of its own and is no longer analyzed.
+    const postponed = switch (judgment) {
+        .at_site, .settled => false,
+        .boundary, .module_end => true,
+    };
+    if (postponed) {
+        try self.judgeRecordDestructBinds(env);
+        if (self.cir.store.exprKind(expr_idx) == .e_runtime_error or self.erroneous_value_exprs.contains(expr_idx)) {
+            self.problems.settlePendingStaticExhaustiveness(source, null);
+            return .covered;
+        }
     }
+    const match = self.cir.store.getExpr(expr_idx).e_match;
+    const cond_var = ModuleEnv.varFrom(match.cond);
+    if (postponed and self.types.resolveVar(cond_var).desc.content == .err) {
+        self.problems.settlePendingStaticExhaustiveness(source, null);
+        return .covered;
+    }
+    const branch_idxs = self.cir.store.sliceMatchBranches(match.branches);
+    const match_region = self.cir.store.getExprRegion(expr_idx);
 
     const cond_constructed_tags = try self.scrutineeConstructedTags(match.cond);
 
