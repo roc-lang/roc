@@ -96,9 +96,9 @@ dict_drop_if = |capacity, count| {
 
 probe : { capacity : U64, count : U64, form : U64 } -> U64
 probe = |{ capacity, count, form }|
-	if form == 0 set_intersection(capacity, count)
-	else if form == 1 set_difference(capacity, count)
-	else if form == 2 set_keep_if(capacity, count)
-	else if form == 3 set_drop_if(capacity, count)
-	else if form == 4 dict_keep_if(capacity, count)
+	if (form == 0) set_intersection(capacity, count)
+	else if (form == 1) set_difference(capacity, count)
+	else if (form == 2) set_keep_if(capacity, count)
+	else if (form == 3) set_drop_if(capacity, count)
+	else if (form == 4) dict_keep_if(capacity, count)
 	else dict_drop_if(capacity, count)
