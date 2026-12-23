@@ -141,7 +141,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-dispatch-call (method "first") (constraint-fn-var 261)
+								(e-dispatch-call (method "first") (constraint-fn-var 248)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "args"))))

@@ -2919,6 +2919,9 @@ pub const BuildEnv = struct {
                     const module_env = mod.moduleEnv() orelse continue;
                     try self.appendFileDependencyWatchInputStates(&inputs, &seen, mod.canonicalSourceDir(), module_env);
                 }
+                for (pkg.missing_import_sources.items) |path| {
+                    try self.appendWatchInputState(&inputs, &seen, path, .missing);
+                }
             }
         }
 
@@ -2963,6 +2966,7 @@ pub const BuildEnv = struct {
                         try Owned.append(allocator, &inputs, path, state);
                     };
                 }
+                for (pkg.*.missing_import_sources.items) |path| try Owned.append(allocator, &inputs, path, .missing);
             }
         }
         return inputs.toOwnedSlice(allocator);
