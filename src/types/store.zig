@@ -4824,11 +4824,14 @@ pub const Store = struct {
             const func = self.resolveVar(other.storage_var).desc.content.unwrapFunc() orelse unreachable; // `other`'s kind is a function's
             const decided: types.Func = .{ .args = func.args, .ret = func.ret };
             return self.setDesc(family, other.desc_idx, .{
-                .content = .{ .structure = switch (frozen_word.kind) {
-                    .fn_pure => .{ .fn_pure = decided },
-                    .fn_effectful => .{ .fn_effectful = decided },
-                    else => .{ .fn_unbound = func },
-                } },
+                .content = .{
+                    .structure = switch (frozen_word.kind) {
+                        .fn_pure => .{ .fn_pure = decided },
+                        .fn_effectful => .{ .fn_effectful = decided },
+                        .fn_unbound => .{ .fn_unbound = func },
+                        .flex, .rigid, .field_presence, .err, .alias, .record, .tuple, .nominal_type, .empty_record, .tag_union, .empty_tag_union => unreachable, // `kindIsFunction` holds for `frozen_word.kind`
+                    },
+                },
                 .rank = Rank.min(other_word.rank, frozen_word.rank),
                 .flags = merged,
             });
