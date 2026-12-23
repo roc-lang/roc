@@ -7563,9 +7563,9 @@ a flex or rigid, and an uncommitted record tail drops it, being a record row
 already. A rigid relates to no structure, so within its definition it needs no
 check; only its copies, which are flexes, are checked against what they meet.
 A flex is never both a record row and a tag row. A rigid an annotation writes
-as both a record's and a tag union's `..` holds both marks, and the checker
-rejects each such tag row once, when it generates the annotation
-(`rejectTagRowsOfRecordVariables`). The annotation is then erroneous, so its
+as both a record's and a tag union's `..`, its `where` signatures included,
+holds both marks, and the checker rejects each such tag row once, when it
+generates the annotation (`rejectTagRowsOfRecordVariables`). The annotation is then erroneous, so its
 definition and uses are retired rather than checked against it (Every
 Rejection Is Explicit Recovery). A copy of a rigid holding both marks
 is a record row.

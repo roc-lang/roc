@@ -27392,7 +27392,7 @@ fn generateAnnotationType(self: *Self, annotation_idx: CIR.Annotation.Idx, env: 
     // none of them ever joins a wider row (design.md "Row Joins").
     if (opening == .as_written) try self.markHostFixedRows(ModuleEnv.varFrom(annotation.anno));
 
-    try self.stateRowVariableRequirementsOnTheirValues(ModuleEnv.varFrom(annotation.anno), env);
+    try self.stateRowVariableRequirementsOnTheirValues(ModuleEnv.varFrom(annotation.anno), annotation.where, env);
 
     // Redirect the root annotation to inner annotation
     _ = try self.unify(annotation_var, ModuleEnv.varFrom(annotation.anno), env);
@@ -27438,10 +27438,10 @@ fn whereSignaturesContainError(self: *Self, where: ?CIR.WhereClause.Span) Alloca
 /// reads one an inferred open row holds. Runs once per annotation, after its
 /// type is generated and before anything is related to it.
 ///
-/// The same walk finds a variable the annotation writes as both a record's and
-/// a tag union's extension, and rejects its tag rows
-/// (`rejectTagRowsOfRecordVariables`).
-fn stateRowVariableRequirementsOnTheirValues(self: *Self, root: Var, env: *Env) Allocator.Error!void {
+/// The same walk, continued over the `where` clause's method signatures, finds
+/// a variable the annotation writes as both a record's and a tag union's
+/// extension, and rejects its tag rows (`rejectTagRowsOfRecordVariables`).
+fn stateRowVariableRequirementsOnTheirValues(self: *Self, root: Var, where: ?CIR.WhereClause.Span, env: *Env) Allocator.Error!void {
     var endings: std.ArrayListUnmanaged(AnnotatedRowEnding) = .empty;
     defer endings.deinit(self.gpa);
     var both_kinds: std.ArrayListUnmanaged(AnnotatedRowEnding) = .empty;
@@ -27451,7 +27451,21 @@ fn stateRowVariableRequirementsOnTheirValues(self: *Self, root: Var, env: *Env) 
     var pending: std.ArrayListUnmanaged(Var) = .empty;
     defer pending.deinit(self.gpa);
     try pending.append(self.gpa, root);
-    while (pending.pop()) |var_| {
+    // A record or tag union only a signature names has no value to state a
+    // requirement on.
+    var in_signature = false;
+    while (true) {
+        const var_ = pending.pop() orelse {
+            if (in_signature) break;
+            in_signature = true;
+            if (where) |where_span| for (self.cir.store.sliceWhereClauses(where_span)) |where_idx| {
+                switch (self.cir.store.getWhereClause(where_idx)) {
+                    .w_method => |method| try pending.append(self.gpa, ModuleEnv.varFrom(method.anno)),
+                    .w_alias, .w_malformed => {},
+                }
+            };
+            continue;
+        };
         const resolved = self.types.resolveVar(var_);
         if ((try seen.getOrPut(self.gpa, resolved.var_)).found_existing) continue;
         switch (resolved.desc.content) {
@@ -27488,7 +27502,7 @@ fn stateRowVariableRequirementsOnTheirValues(self: *Self, root: Var, env: *Env) 
                             .rigid => |rigid| {
                                 const ending: AnnotatedRowEnding = .{ .row = current.var_, .value = resolved.var_ };
                                 if (current.desc.flags.requires_tag_row and current.desc.flags.requires_record_row) try both_kinds.append(self.gpa, ending);
-                                if (self.holdsRowVariableWhereClause(rigid.constraints)) try endings.append(self.gpa, ending);
+                                if (!in_signature and self.holdsRowVariableWhereClause(rigid.constraints)) try endings.append(self.gpa, ending);
                             },
                             .flex, .err, .field_presence => {},
                         }

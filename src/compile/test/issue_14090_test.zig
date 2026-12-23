@@ -34,6 +34,19 @@ test "issue 14090: a variable that is both a tag row and a record row is reporte
     try expectLowersToLirWithOptions(source, .{ .allow_user_errors = true, .expected_report_title = "Type Mismatch", .expected_report_count = 1, .specialization_strategy = .boxy });
 }
 
+test "issue 14090: a variable that is a record row and a where signature's tag row is reported once" {
+    const source =
+        \\f : { a : U64, ..r } -> {} where [r.m : r, [B, ..r] -> {}]
+        \\f = |x| x.m(B)
+        \\
+        \\g = |y| f(y)
+        \\
+        \\main! = |_args| Ok({})
+    ;
+    try expectLowersToLirWithOptions(source, .{ .allow_user_errors = true, .expected_report_title = "Type Mismatch", .expected_report_count = 1, .specialization_strategy = .lss });
+    try expectLowersToLirWithOptions(source, .{ .allow_user_errors = true, .expected_report_title = "Type Mismatch", .expected_report_count = 1, .specialization_strategy = .boxy });
+}
+
 test "issue 14090: a requirement about a record rejected for a conflicting field is no evidence parameter" {
     const source =
         \\g = |x| {
