@@ -17628,8 +17628,9 @@ at an anchor is an invariant violation. A type error in one use therefore
 poisons that use's own occurrences and never the instance other uses share.
 Checking a module ends by thawing every frozen class, so no later stage,
 serialized store, or import sees the mark. Builds with runtime safety check
-the mechanism against what it replaces: every replay first relates a fresh
-copy of the method's scheme to the edge's callable in a discarded probe and requires
+the mechanism against what it replaces: every replay first instantiates the
+method's scheme with the `Instantiator`, as selecting the target afresh does,
+relates that instance to the edge's callable in a discarded probe and requires
 the result to equal the frozen instance exactly, expanding transparent aliases
 at every depth (including row extensions) and comparing each record or tag
 union row as its fields or tags sorted by name, however many extensions store
@@ -19684,8 +19685,8 @@ Other solved-graph mutations:
   frozen class keeps its descriptor, its rank never changes, and every write
   aimed at one of its variables detaches that variable first; none of this
   changes a type any use observes, and it ends when module checking does.
-  `freezeTypeGraph` and the runtime-safety check `copySchemeForReplayCheck`
-  write descriptors only of the fresh classes they themselves create.
+  `freezeTypeGraph` writes descriptors only of the fresh classes it itself
+  creates.
 - `resumeStaticDispatchDrain` settling a use (`finishUseSettling`)—rule: a
   use's relations settle as one unit (Pending Dispatch Requirements In Type
   Schemes, above). It changes only the order in which queued relations are
