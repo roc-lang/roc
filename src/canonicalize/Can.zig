@@ -2355,6 +2355,17 @@ fn associatedValueExists(
     return false;
 }
 
+/// Whether the declaration an associated item's name refers to is an
+/// annotation with no body: a derived method marker, or a declaration with no
+/// implementation. A later declaration of the same name is rejected as a
+/// redeclaration, so the first one decides.
+fn associatedItemNamesNoValue(self: *const Self, key: AST.DeclIndex.AssocValue) bool {
+    var iter = self.parse_ir.decl_index.assocValueDecls(key.owner, key.item).iter();
+    const first = iter.next() orelse return false;
+    const decl = self.parse_ir.decl_index.decls.items[@backingInt(first)];
+    return decl.kind == .value_anno and decl.paired_decl == .none;
+}
+
 fn associatedOwnerIsModuleVisible(
     self: *const Self,
     owner_type_path: ?AST.DeclIndex.TypePathIdx,
@@ -2383,7 +2394,7 @@ fn getOrCreateAssocForwardPattern(
         break :blk new_pattern_idx;
     };
 
-    if (globally_resolvable) {
+    if (globally_resolvable or self.associatedItemNamesNoValue(key)) {
         try self.markGloballyResolvablePattern(pattern_idx);
     }
     try self.assoc_forward_pattern_keys.put(pattern_idx, key);
@@ -4285,6 +4296,16 @@ fn associatedValueWasRedeclared(
     return true;
 }
 
+/// Record a declaration written in a function body that names no value: a
+/// derived method marker, or an annotation with no body. It evaluates nothing
+/// and nothing captures it, so it is a definition of the module rather than a
+/// statement of the body, and checking finds what a use of it means from that
+/// definition wherever the use is written.
+fn recordValuelessLocalDef(self: *Self, def_idx: CIR.Def.Idx) std.mem.Allocator.Error!void {
+    try self.env.store.addScratchDef(def_idx);
+    try self.markGloballyResolvablePattern(self.env.store.getDef(def_idx).pattern);
+}
+
 fn recordAssociatedValue(
     self: *Self,
     associated_def: AssociatedValueDef,
@@ -4298,6 +4319,15 @@ fn recordAssociatedValue(
     if (owner_is_module_visible) {
         try self.env.store.addScratchDef(def_idx);
         try self.recordGlobalValueDef(def_idx);
+        return .{
+            .type_node_idx = ModuleEnv.nodeIdxFrom(def_idx),
+            .def_idx = def_idx,
+        };
+    }
+
+    const def_expr_kind = self.env.store.exprKind(def.expr);
+    if (def_expr_kind == .e_derived_method or def_expr_kind == .e_anno_only) {
+        try self.recordValuelessLocalDef(def_idx);
         return .{
             .type_node_idx = ModuleEnv.nodeIdxFrom(def_idx),
             .def_idx = def_idx,
@@ -11533,25 +11563,15 @@ const DefiniteInitAnalyzer = struct {
     }
 };
 
-fn createBlockAnnoOnlyStatement(
+fn createBlockAnnoOnlyDef(
     self: *Self,
     ident: Ident.Idx,
     type_anno_idx: TypeAnno.Idx,
     where_clauses: ?WhereClause.Span,
     region: Region,
     name_region: Region,
-) std.mem.Allocator.Error!CanonicalizedStatement {
-    const def_idx = try self.createAnnotationDef(ident, ident, name_region, type_anno_idx, .ordinary, where_clauses, region, null);
-    try self.env.store.addScratchDef(def_idx);
-
-    const def = self.env.store.getDef(def_idx);
-    const stmt_idx = try self.env.addStatement(Statement{ .s_decl = .{
-        .pattern = def.pattern,
-        .expr = def.expr,
-        .anno = def.annotation,
-    } }, region);
-
-    return CanonicalizedStatement{ .idx = stmt_idx, .free_vars = DataSpan.empty(), .diverges = false };
+) std.mem.Allocator.Error!void {
+    try self.recordValuelessLocalDef(try self.createAnnotationDef(ident, ident, name_region, type_anno_idx, .ordinary, where_clauses, region, null));
 }
 
 /// Whether a write to the `var` binding `binding` of `ident`, written at
@@ -14313,15 +14333,15 @@ fn runExprKernel(
                         }
                     }
 
-                    const stmt = if (ta.is_var) blk: {
+                    if (ta.is_var) {
                         const annotation_idx = try self.env.addAnnotation(CIR.Annotation{
                             .anno = type_anno_idx,
                             .where = where_clauses,
                             .name_region = self.parse_ir.tokens.resolve(@intCast(ta.name)),
                         }, region);
-                        break :blk try self.createUninitializedVarStatement(name_ident, annotation_idx, region, self.parse_ir.tokens.resolve(ta.name));
-                    } else try self.createBlockAnnoOnlyStatement(name_ident, type_anno_idx, where_clauses, region, self.parse_ir.tokens.resolve(ta.name));
-                    try self.addOwnBlockStatement(work, stmt);
+                        const stmt = try self.createUninitializedVarStatement(name_ident, annotation_idx, region, self.parse_ir.tokens.resolve(ta.name));
+                        try self.addOwnBlockStatement(work, stmt);
+                    } else try self.createBlockAnnoOnlyDef(name_ident, type_anno_idx, where_clauses, region, self.parse_ir.tokens.resolve(ta.name));
                     try stacks.push(.block_next, frame_allocator, .{ .block = work, .next = next });
                 },
                 .import => |import_stmt| {

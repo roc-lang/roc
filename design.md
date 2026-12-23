@@ -11112,7 +11112,12 @@ type declaration that owns it. An ordinary annotation without a body remains
 `e_anno_only`; in a platform package, only that ordinary form may be rewritten
 into a hosted declaration. Checking and insertion into the checked method
 registry consume the explicit derived-method kind and must not recover compiler
-intent from identifier text or the annotation shape.
+intent from identifier text or the annotation shape. Neither form names a
+value, so in a function body (an associated item of a type declared there, or a
+block's own annotation without a body) it is a definition of the module and not
+a statement of the body (`Can.recordValuelessLocalDef`). It evaluates nothing, no
+closure captures it, and a use written before it finds the same definition as a
+use written after it.
 
 A derived method names a dispatch, not a value. When source calls one through
 its owner type (`Flag.encoder_for(encoding)`, whether the owner is local,
