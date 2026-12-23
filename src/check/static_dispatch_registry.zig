@@ -1134,17 +1134,6 @@ pub const StructuralDerivation = union(enum(u8)) {
     }
 };
 
-/// A structural implementation together with the component evidence its site
-/// or evidence entry owns.
-pub const StructuralCall = struct {
-    derivation: StructuralDerivation,
-    /// Range into `StaticDispatchPlanTable.evidence_refs`: for a derived
-    /// `is_eq` or `to_hash`, how each component comparison whose answer the
-    /// component's type does not determine was satisfied (design.md "Derived
-    /// Comparison Evidence"). An entry's `dispatcher_ty` is the component.
-    components: artifact_serialize.Span = .{},
-};
-
 /// Public `structural_method_kinds` declaration.
 ///
 /// The one table mapping the method names that can discharge structurally to
@@ -1214,16 +1203,6 @@ pub const CheckedEvidence = struct {
     /// Independent callable contracts in `evidence_refs`, sharing one target slot.
     callable_contracts: artifact_serialize.Span = .{},
 
-    /// The ranges of `evidence_refs` this entry owns: its callable contracts
-    /// and, for a structural entry, its component evidence. Either can be
-    /// empty.
-    pub fn ownedRefs(self: CheckedEvidence) [2]artifact_serialize.Span {
-        return .{ self.callable_contracts, switch (self.resolution) {
-            .structural => |structural| structural.components,
-            .direct, .constraint, .from_callable, .from_scheme, .checked_error, .unreachable_value => .{},
-        } };
-    }
-
     pub const Resolution = union(enum) {
         direct: EvidenceNodeId,
         constraint: ConstraintEvidenceRef,
@@ -1250,9 +1229,6 @@ pub const StructuralEvidence = struct {
     dispatcher_ty: CheckedTypeId,
     callable_ty: CheckedTypeId,
     generated_codec_derivation: ?GeneratedCodecDerivationId = null,
-    /// Component evidence of a derived `is_eq` or `to_hash`
-    /// (`StructuralCall.components`).
-    components: artifact_serialize.Span = .{},
 };
 
 /// Public `EvidenceNode` declaration.
@@ -1312,10 +1288,6 @@ pub const EvidenceNode = struct {
     /// this edge, in the target scheme's `scheme_vars` order. Empty for a
     /// monomorphic target.
     subst: artifact_serialize.Span = .{},
-    /// Whether a consumer that knows only the dispatcher's type reaches this
-    /// target and evidence: nothing in it is recorded only here (design.md
-    /// "Derived Comparison Evidence").
-    determined_by_type: bool = false,
 };
 
 /// An `EvidenceNode` as a published plan table stores it: its target's alias
@@ -1327,7 +1299,6 @@ pub const StoredEvidenceNode = struct {
     instantiation: EvidenceTargetInstantiation,
     nested: EvidenceNested = .{ .resolved = .{} },
     subst: artifact_serialize.Span = .{},
-    determined_by_type: bool = false,
 
     /// Store `node`, appending its target's alias, if it has one, to `aliases`.
     pub fn store(allocator: Allocator, aliases: *std.ArrayList(MethodAlias), node: EvidenceNode) Allocator.Error!StoredEvidenceNode {
@@ -1338,7 +1309,6 @@ pub const StoredEvidenceNode = struct {
             .instantiation = node.instantiation,
             .nested = node.nested,
             .subst = node.subst,
-            .determined_by_type = node.determined_by_type,
         };
     }
 
@@ -1351,7 +1321,6 @@ pub const StoredEvidenceNode = struct {
             .instantiation = self.instantiation,
             .nested = self.nested,
             .subst = self.subst,
-            .determined_by_type = self.determined_by_type,
         };
     }
 };
@@ -1579,7 +1548,7 @@ pub const CheckedCallResolution = union(enum) {
         callable_contract: ?u32 = null,
     },
     /// The checker chose a compiler-derived structural implementation.
-    structural: StructuralCall,
+    structural: StructuralDerivation,
     /// Checking rejected this site; lowering must never consume the plan.
     checked_error,
     /// The dispatcher is a constrained var no specialization edge can ever
@@ -2530,11 +2499,6 @@ pub const StaticDispatchPlanTable = struct {
 
     pub fn evidenceNode(self: *const StaticDispatchPlanTable, id: EvidenceNodeId) EvidenceNode {
         return self.evidence_nodes.items()[@backingInt(id)].resolve(self.method_aliases.items());
-    }
-
-    /// The evidence entries of `span`.
-    pub fn evidenceRefs(self: *const StaticDispatchPlanTable, span: artifact_serialize.Span) []const CheckedEvidence {
-        return self.evidence_refs.items()[span.start..][0..span.len];
     }
 
     /// The evidence node's nested evidence, in the target scheme's canonical

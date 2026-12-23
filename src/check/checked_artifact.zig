@@ -15357,14 +15357,6 @@ const EvidencePass = struct {
     /// each pair's scheme-side var; the first pair recorded for a root wins.
     /// The store is read-only during this pass, so resolved roots are fixed.
     fresh_by_pair_root: std.AutoHashMapUnmanaged(PairRootKey, Var) = .empty,
-    /// The first component each derived `is_eq` or `to_hash` published, by the
-    /// settled root of its callable: an index in the module's
-    /// `structural_components`. Relations in one class compare one type, so
-    /// the first relation recorded answers for its class.
-    first_component_by_fn_root: collections.DenseMapUnmanaged(Var, u32) = .empty,
-    /// The next component of the same relation, parallel to the module's
-    /// `structural_components`.
-    next_component: []collections.OptionalU32 = &.{},
     /// Memoized evidence node per dispatch_target record.
     node_by_record: collections.DenseMap(u32, static_dispatch.EvidenceNodeId),
     /// Hash buckets and collision chains for structurally interned evidence
@@ -15372,9 +15364,6 @@ const EvidencePass = struct {
     /// identity, independent of which checker record requested it.
     evidence_node_buckets: std.AutoHashMap(u64, static_dispatch.EvidenceNodeId),
     evidence_node_next: std.ArrayList(collections.OptionalId(static_dispatch.EvidenceNodeId)),
-    /// Whether a derived comparison in each evidence node's nested evidence
-    /// carries component evidence, parallel to `evidence_nodes`.
-    evidence_node_holds_components: std.ArrayListUnmanaged(bool) = .empty,
     record_in_progress: collections.DenseMap(u32, void),
     /// Site-evidence dedupe (a checked expr can be reachable from two
     /// templates, e.g. a const body and its entry wrapper).
@@ -15567,9 +15556,6 @@ const EvidencePass = struct {
         self.node_by_record.deinit();
         self.evidence_node_buckets.deinit();
         self.evidence_node_next.deinit(self.allocator);
-        self.evidence_node_holds_components.deinit(self.allocator);
-        self.first_component_by_fn_root.deinit(self.allocator);
-        self.allocator.free(self.next_component);
         self.record_in_progress.deinit();
         self.site_seen.deinit();
         self.evidence_nodes.deinit(self.allocator);
@@ -15609,7 +15595,6 @@ const EvidencePass = struct {
         @memset(self.iterator_plan_resolved, false);
 
         try self.buildIndexes();
-        try self.indexStructuralComponents();
         try self.linkGeneratedCodecCalls();
 
         var params = std.ArrayListUnmanaged(EvidenceParam).empty;
@@ -16573,7 +16558,7 @@ const EvidencePass = struct {
                 );
                 const resolution = switch (step) {
                     .resolved => |resolution| resolution orelse continue,
-                    .node, .components => checkedArtifactInvariant("a forwarded generated codec call resolved to a method target", .{}),
+                    .node => checkedArtifactInvariant("a forwarded generated codec call resolved to a method target", .{}),
                 };
                 const dependent = switch (resolution) {
                     .evidence_dependent => |dependent| dependent,
@@ -16624,7 +16609,7 @@ const EvidencePass = struct {
                         },
                         .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
                     }
-                    for (ref.ownedRefs()) |owned| if (owned.len != 0) try spans.append(self.allocator, owned);
+                    if (ref.callable_contracts.len != 0) try spans.append(self.allocator, ref.callable_contracts);
                 }
             }
         }
@@ -17351,28 +17336,6 @@ const EvidencePass = struct {
         return .independent_per_use;
     }
 
-    fn indexStructuralComponents(self: *EvidencePass) Allocator.Error!void {
-        const components = self.module.moduleEnvConst().structural_components.items();
-        if (components.len == 0) return;
-        self.next_component = try self.allocator.alloc(collections.OptionalU32, components.len);
-        @memset(self.next_component, .none);
-        var last = collections.DenseMap(Var, u32).init(self.allocator);
-        defer last.deinit();
-        for (components, 0..) |component, i| {
-            const index: u32 = @intCast(i);
-            const root = self.types.resolveVar(@fromBackingInt(@intCast(component.parent_fn_var))).var_;
-            const entry = try last.getOrPut(root);
-            if (entry.found_existing) {
-                const previous = entry.value_ptr.*;
-                if (components[previous].parent_fn_var != component.parent_fn_var) continue;
-                self.next_component[previous] = .some(index);
-            } else {
-                try self.first_component_by_fn_root.put(self.allocator, root, index);
-            }
-            entry.value_ptr.* = index;
-        }
-    }
-
     fn resolvePlan(self: *EvidencePass, plan_id: static_dispatch.StaticDispatchPlanId, chain: []const ChainLevel, policy: UnpinnedPolicy) Allocator.Error!void {
         const raw = @backingInt(plan_id);
         const plan = &self.plan_table.plans.items()[raw];
@@ -17406,7 +17369,6 @@ const EvidencePass = struct {
                 try self.drainPendingCodecLinks(chain);
                 break :blk resolution orelse return;
             },
-            .components => |request| try self.structuralCallWithComponents(request, policy) orelse return,
             .node => |request| .{ .direct_pending = try self.evidenceNodeForTarget(
                 request.target,
                 request.dispatcher_ty,
@@ -17417,7 +17379,7 @@ const EvidencePass = struct {
             ) },
         };
         plan.generated_codec_derivation = .of(switch (plan.resolution) {
-            .structural => |call| switch (call.derivation.kind()) {
+            .structural => |derivation| switch (derivation.kind()) {
                 .parser => self.generatedCodecDerivationForSourceConstraint(
                     src.constraint_fn_var orelse
                         checkedArtifactInvariant("structural parser plan had no source constraint", .{}),
@@ -17533,7 +17495,6 @@ const EvidencePass = struct {
     ) Allocator.Error!?static_dispatch.CheckedCallResolution {
         const result: ?static_dispatch.CheckedCallResolution = switch (try self.resolveObligationStep(dispatcher_var, dispatcher_ty, method, structural_kind, constraint_fn_var, literal_kind, chain, policy)) {
             .resolved => |resolution| resolution,
-            .components => |request| try self.structuralCallWithComponents(request, policy),
             .node => |request| .{ .direct_pending = try self.evidenceNodeForTarget(request.target, request.dispatcher_ty, request.constraint_fn_var, null, request.selection, policy) },
         };
         try self.drainPendingCodecLinks(chain);
@@ -17548,55 +17509,13 @@ const EvidencePass = struct {
         selection: MethodTargetSelection,
     };
 
-    /// A derived `is_eq` or `to_hash` whose component evidence the obligation
-    /// carries.
-    const ComponentsRequest = struct {
-        derivation: static_dispatch.StructuralDerivation,
-        /// The derived relation's callable.
-        fn_var: Var,
-        /// Its first component, an index in the module's
-        /// `structural_components`.
-        first: u32,
-    };
-
     /// An obligation's resolution, or the procedure target whose evidence
-    /// node is its direct resolution, or the derived comparison whose
-    /// component evidence completes it. The caller builds the node or the
-    /// components, so nested evidence never nests native calls.
+    /// node is its direct resolution. The node is built by the caller, so a
+    /// target's nested evidence never nests native calls.
     const ObligationStep = union(enum) {
         resolved: ?static_dispatch.CheckedCallResolution,
         node: EvidenceNodeRequest,
-        components: ComponentsRequest,
     };
-
-    /// The step of an obligation the derived structural implementation
-    /// discharges.
-    fn structuralStep(
-        self: *EvidencePass,
-        kind: static_dispatch.StructuralKind,
-        constraint_fn_var: ?Var,
-    ) Allocator.Error!ObligationStep {
-        const derivation = try self.structuralDerivation(kind, constraint_fn_var);
-        switch (kind) {
-            .equality, .hash => if (constraint_fn_var) |fn_var| {
-                if (self.first_component_by_fn_root.get(self.types.resolveVar(fn_var).var_)) |first| {
-                    return .{ .components = .{ .derivation = derivation, .fn_var = fn_var, .first = first } };
-                }
-            },
-            .parser, .encoder, .map, .map_effectful => {},
-        }
-        return .{ .resolved = .{ .structural = .{ .derivation = derivation } } };
-    }
-
-    /// The resolution of a derived comparison or hash with its component
-    /// evidence, or null when `policy` leaves a component to a later walk.
-    fn structuralCallWithComponents(
-        self: *EvidencePass,
-        request: ComponentsRequest,
-        policy: UnpinnedPolicy,
-    ) Allocator.Error!?static_dispatch.CheckedCallResolution {
-        return try self.buildEvidence(try self.componentsFrame(request, &.{}), policy);
-    }
 
     fn resolveObligationStep(
         self: *EvidencePass,
@@ -17653,7 +17572,7 @@ const EvidencePass = struct {
                     if (constraint_fn_var) |fn_var| {
                         if (self.generatedCodecDerivationForSourceConstraint(fn_var, expected_kind)) |derivation_id| {
                             try self.queueForwardedCodecLink(derivation_id);
-                            return .{ .resolved = .{ .structural = .{ .derivation = try self.structuralDerivation(kind, constraint_fn_var) } } };
+                            return .{ .resolved = .{ .structural = try self.structuralDerivation(kind, constraint_fn_var) } };
                         }
                     }
                 }
@@ -17754,11 +17673,11 @@ const EvidencePass = struct {
                         // structurally, so a miss there is a publication bug
                         // (every view the checker resolved against is searched
                         // above).
-                        if (structural_kind) |kind| return try self.structuralStep(kind, constraint_fn_var);
+                        if (structural_kind) |kind| return .{ .resolved = .{ .structural = try self.structuralDerivation(kind, constraint_fn_var) } };
                         base.invariant("publication could not resolve a checked dispatch target for an owned method", .{});
                     }
                     // No owner head: a genuinely structural shape.
-                    if (structural_kind) |kind| return try self.structuralStep(kind, constraint_fn_var);
+                    if (structural_kind) |kind| return .{ .resolved = .{ .structural = try self.structuralDerivation(kind, constraint_fn_var) } };
                     checkedArtifactInvariant("ownerless non-structural dispatch reached publication without an explicit rejection", .{});
                 },
             }
@@ -17852,10 +17771,10 @@ const EvidencePass = struct {
         // method does not take.
         // Generated codecs require the explicit checker snapshot handled
         // above; without one, the unpinned-dispatch rule decides.
-        return switch (static_dispatch.unpinnedDispatchResolution(structural_kind)) {
-            .structural => try self.structuralStep(structural_kind.?, constraint_fn_var),
-            .unreachable_value => .{ .resolved = .@"unreachable" },
-        };
+        return .{ .resolved = switch (static_dispatch.unpinnedDispatchResolution(structural_kind)) {
+            .structural => .{ .structural = try self.structuralDerivation(structural_kind.?, constraint_fn_var) },
+            .unreachable_value => .@"unreachable",
+        } };
     }
 
     fn structuralDerivation(
@@ -17982,7 +17901,7 @@ const EvidencePass = struct {
                 if (structural_kind == null or structural_kind.? != kind) {
                     checkedArtifactInvariant("structural method registry result did not match the checked dispatch result mode", .{});
                 }
-                break :blk try self.structuralStep(kind, constraint_fn_var);
+                break :blk .{ .resolved = .{ .structural = try self.structuralDerivation(kind, constraint_fn_var) } };
             },
             .procedure, .local_proc, .callable_binding => .{ .node = .{
                 .target = target,
@@ -18117,217 +18036,73 @@ const EvidencePass = struct {
         selection: MethodTargetSelection,
         policy: UnpinnedPolicy,
     ) Allocator.Error!static_dispatch.EvidenceNodeId {
-        const frame: EvidenceRecordFrame = switch (try self.beginEvidenceNode(target, dispatcher_ty, constraint_fn_var, if (contract) |named| named.callable_ty else null, if (contract) |named| named.renamings else &.{}, selection)) {
-            .done => |node_id| return node_id,
-            .record => |frame| frame,
-        };
-        const resolution = (try self.buildEvidence(.{ .record = frame }, policy)) orelse
-            checkedArtifactInvariant("an evidence node was left unresolved", .{});
-        return switch (resolution) {
-            .direct_pending => |node_id| node_id,
-            .direct_closed, .direct_parametric, .evidence_dependent, .structural, .checked_error, .@"unreachable" => checkedArtifactInvariant("an evidence node frame resolved to something other than its node", .{}),
-        };
-    }
-
-    /// Resolve the evidence `first` and everything it nests holds: the
-    /// `direct_pending` node of a record frame, or the structural call of a
-    /// components frame. Null when `policy` leaves one of `first`'s own
-    /// components to a later walk; every other obligation is resolved
-    /// totally. Takes ownership of `first`.
-    fn buildEvidence(
-        self: *EvidencePass,
-        first: EvidenceFrame,
-        policy: UnpinnedPolicy,
-    ) Allocator.Error!?static_dispatch.CheckedCallResolution {
+        // Every nested obligation of a node is resolved totally.
         const nested_policy = policy.committed();
-        var frames = std.ArrayList(EvidenceFrame).empty;
+        var frames = std.ArrayList(EvidenceRecordFrame).empty;
         defer {
-            for (frames.items) |*frame| self.abandonEvidenceFrame(frame);
+            for (frames.items) |*frame| {
+                _ = self.record_in_progress.remove(frame.record_idx);
+                frame.deinit(self.allocator);
+            }
             frames.deinit(self.allocator);
         }
-        {
-            var owned = first;
-            errdefer self.abandonEvidenceFrame(&owned);
-            try frames.append(self.allocator, owned);
+        switch (try self.beginEvidenceNode(target, dispatcher_ty, constraint_fn_var, if (contract) |named| named.callable_ty else null, if (contract) |named| named.renamings else &.{}, selection)) {
+            .done => |node_id| return node_id,
+            .record => |frame| try frames.append(self.allocator, frame),
         }
-        // The resolution of the frame that just finished, for the pending
-        // obligation of the frame below it.
-        var delivered: ?static_dispatch.CheckedCallResolution = null;
+        // The node of a nested target that just finished, for the pending
+        // parameter of the frame below it.
+        var delivered: ?static_dispatch.EvidenceNodeId = null;
         while (true) {
             const top = frames.items.len - 1;
             const frame = &frames.items[top];
-            if (delivered) |resolution| {
-                try self.appendFrameEvidence(frame, frame.pending(), resolution);
+            if (delivered) |node_id| {
+                frame.entries.appendAssumeCapacity(self.evidenceFromResolution(frame.pending, .{ .direct_pending = node_id }));
                 delivered = null;
             }
-            if (try self.nextFrameObligation(frame)) |context| {
-                const obligation_policy = if (top == 0 and frame.* == .components) policy else nested_policy;
-                const nested: EvidenceFrame = switch (try self.resolveObligationStep(context.var_, context.dispatcher_ty, context.method, context.structural_kind, context.fn_var, context.literal_kind, self.current_chain, obligation_policy)) {
-                    .resolved => |resolution| {
-                        try self.appendFrameEvidence(frame, context, resolution orelse switch (obligation_policy) {
-                            .defer_resolution => return null,
-                            .commit, .root_default => checkedArtifactInvariant("committed evidence resolution was not total", .{}),
-                        });
-                        continue;
+            if (frame.next < frame.params.items.len) {
+                const param = frame.params.items[frame.next];
+                frame.next += 1;
+                const context = try self.evidenceContextForRecordParam(frame.pairs, frame.renamings, param);
+                switch (try self.resolveObligationStep(context.var_, context.dispatcher_ty, context.method, context.structural_kind, context.fresh_fn_var, context.literal_kind, self.current_chain, nested_policy)) {
+                    .resolved => |resolution| frame.entries.appendAssumeCapacity(self.evidenceFromResolution(context, resolution orelse
+                        checkedArtifactInvariant("committed evidence resolution was not total", .{}))),
+                    .node => |request| {
+                        // A body-local method record instantiated via `receiverContext`
+                        // substitutes enclosing rigid context variables directly in `pairs`
+                        // without copying the enclosing `where` clause's `fn_var`, leaving
+                        // checking to discharge that requirement on the enclosing call site.
+                        const source_dispatcher = param.constraint.openRowValue() orelse param.dispatcher_var;
+                        const node_selection: MethodTargetSelection = if (request.selection == .dispatch_edge and
+                            param.constraint.origin == .where_clause and
+                            self.pairForResolved(frame.pairs, self.types.resolveVar(param.constraint.fn_var).var_) == null and
+                            self.types.resolveVar(context.var_).var_ != self.types.resolveVar(source_dispatcher).var_)
+                            .publication
+                        else
+                            request.selection;
+                        switch (try self.beginEvidenceNode(request.target, request.dispatcher_ty, request.constraint_fn_var, null, frame.renamings, node_selection)) {
+                            .done => |node_id| frame.entries.appendAssumeCapacity(self.evidenceFromResolution(context, .{ .direct_pending = node_id })),
+                            .record => |nested| {
+                                frame.pending = context;
+                                try frames.append(self.allocator, nested);
+                            },
+                        }
                     },
-                    .components => |request| try self.componentsFrame(request, frame.renamings()),
-                    .node => |request| switch (try self.beginEvidenceNode(request.target, request.dispatcher_ty, request.constraint_fn_var, null, frame.renamings(), self.nestedTargetSelection(frame, context, request))) {
-                        .done => |node_id| {
-                            try self.appendFrameEvidence(frame, context, .{ .direct_pending = node_id });
-                            continue;
-                        },
-                        .record => |record| .{ .record = record },
-                    },
-                };
-                frame.setPending(context);
-                var owned = nested;
-                errdefer self.abandonEvidenceFrame(&owned);
-                try frames.append(self.allocator, owned);
+                }
                 continue;
             }
-            const resolution: static_dispatch.CheckedCallResolution = switch (frame.*) {
-                .record => |*record| .{ .direct_pending = try self.finishEvidenceNode(record) },
-                .components => |*components| .{ .structural = .{
-                    .derivation = components.derivation,
-                    .components = if (components.entries.items.len == 0) .{} else try self.internCallableContracts(components.entries.items),
-                } },
+            var finished = frames.pop().?;
+            defer finished.deinit(self.allocator);
+            const node_id = self.finishEvidenceNode(&finished) catch |err| {
+                _ = self.record_in_progress.remove(finished.record_idx);
+                return err;
             };
-            self.abandonEvidenceFrame(frame);
-            _ = frames.pop();
             if (frames.items.len == 0) {
                 try self.drainPendingCodecLinks(self.current_chain);
-                return resolution;
+                return node_id;
             }
-            delivered = resolution;
+            delivered = node_id;
         }
-    }
-
-    /// Release a frame's storage, and its record if it holds one.
-    fn abandonEvidenceFrame(self: *EvidencePass, frame: *EvidenceFrame) void {
-        switch (frame.*) {
-            .record => |*record| {
-                _ = self.record_in_progress.remove(record.record_idx);
-                record.deinit(self.allocator);
-            },
-            .components => |*components| components.entries.deinit(self.allocator),
-        }
-    }
-
-    /// The next obligation `frame` resolves, or null when it has none left.
-    fn nextFrameObligation(self: *EvidencePass, frame: *EvidenceFrame) Allocator.Error!?EvidenceContext {
-        switch (frame.*) {
-            .record => |*record| {
-                if (record.next == record.params.items.len) return null;
-                const param = record.params.items[record.next];
-                record.next += 1;
-                return try self.evidenceContextForRecordParam(record.pairs, record.renamings, param);
-            },
-            .components => |*components| {
-                const index = components.next.get() orelse return null;
-                components.next = self.next_component[index];
-                const module_env = self.module.moduleEnvConst();
-                const component = module_env.structural_components.items()[index];
-                const common = self.module.commonIdents();
-                return try self.evidenceContextFor(
-                    switch (components.derivation) {
-                        .equality => common.is_eq,
-                        .hash => common.to_hash,
-                        .parser, .encoder, .map, .map_effectful => checkedArtifactInvariant("a structural method with no component comparisons had components", .{}),
-                    },
-                    null,
-                    module_env.structuralComponentVar(component),
-                    @fromBackingInt(@intCast(component.child_fn_var)),
-                    components.renamings,
-                );
-            },
-        }
-    }
-
-    /// Append how `frame`'s obligation `context` was satisfied. A component
-    /// whose type determines its answer is left out: a consumer reads that
-    /// answer from the type.
-    fn appendFrameEvidence(
-        self: *EvidencePass,
-        frame: *EvidenceFrame,
-        context: EvidenceContext,
-        resolution: static_dispatch.CheckedCallResolution,
-    ) Allocator.Error!void {
-        const evidence = self.evidenceFromResolution(context, resolution);
-        switch (frame.*) {
-            .record => |*record| record.entries.appendAssumeCapacity(evidence),
-            .components => |*components| if (!self.evidenceContents(evidence).derives_from_type) {
-                try components.entries.append(self.allocator, evidence);
-            },
-        }
-    }
-
-    /// How the target of a frame's nested obligation was selected.
-    fn nestedTargetSelection(
-        self: *EvidencePass,
-        frame: *const EvidenceFrame,
-        context: EvidenceContext,
-        request: EvidenceNodeRequest,
-    ) MethodTargetSelection {
-        const record = switch (frame.*) {
-            .record => |*record| record,
-            .components => return request.selection,
-        };
-        // A body-local method record instantiated via `receiverContext`
-        // substitutes enclosing rigid context variables directly in `pairs`
-        // without copying the enclosing `where` clause's `fn_var`, leaving
-        // checking to discharge that requirement on the enclosing call site.
-        const param = record.params.items[record.next - 1];
-        const source_dispatcher = param.constraint.openRowValue() orelse param.dispatcher_var;
-        return if (request.selection == .dispatch_edge and
-            param.constraint.origin == .where_clause and
-            self.pairForResolved(record.pairs, self.types.resolveVar(param.constraint.fn_var).var_) == null and
-            self.types.resolveVar(context.var_).var_ != self.types.resolveVar(source_dispatcher).var_)
-            .publication
-        else
-            request.selection;
-    }
-
-    /// Evidence still being resolved, one obligation at a time.
-    const EvidenceFrame = union(enum) {
-        record: EvidenceRecordFrame,
-        components: EvidenceComponentsFrame,
-
-        fn pending(frame: *const EvidenceFrame) EvidenceContext {
-            return switch (frame.*) {
-                inline .record, .components => |*inner| inner.pending,
-            };
-        }
-
-        fn setPending(frame: *EvidenceFrame, context: EvidenceContext) void {
-            switch (frame.*) {
-                inline .record, .components => |*inner| inner.pending = context,
-            }
-        }
-
-        fn renamings(frame: *const EvidenceFrame) []const ModuleEnv.GeneratedCodecRenaming {
-            return switch (frame.*) {
-                inline .record, .components => |*inner| inner.renamings,
-            };
-        }
-    };
-
-    /// A derived `is_eq` or `to_hash` whose component evidence is still being
-    /// resolved, in the order checking derived the components.
-    const EvidenceComponentsFrame = struct {
-        derivation: static_dispatch.StructuralDerivation,
-        next: collections.OptionalU32,
-        renamings: []const ModuleEnv.GeneratedCodecRenaming,
-        entries: std.ArrayListUnmanaged(static_dispatch.CheckedEvidence) = .empty,
-        /// The component whose evidence the frame above is building.
-        pending: EvidenceContext = undefined,
-    };
-
-    fn componentsFrame(
-        _: *const EvidencePass,
-        request: ComponentsRequest,
-        renamings: []const ModuleEnv.GeneratedCodecRenaming,
-    ) Allocator.Error!EvidenceFrame {
-        return .{ .components = .{ .derivation = request.derivation, .next = .some(request.first), .renamings = renamings } };
     }
 
     /// A target's evidence node whose recorded nested evidence is still being
@@ -18346,7 +18121,7 @@ const EvidencePass = struct {
         params: std.ArrayListUnmanaged(EvidenceParam) = .empty,
         entries: std.ArrayListUnmanaged(static_dispatch.CheckedEvidence) = .empty,
         next: usize = 0,
-        /// The parameter whose evidence the frame above is building.
+        /// The parameter whose target node the frame above is building.
         pending: EvidenceContext = undefined,
 
         fn deinit(frame: *EvidenceRecordFrame, allocator: Allocator) void {
@@ -18390,6 +18165,7 @@ const EvidencePass = struct {
             .subst = nested.subst,
         });
         try self.node_by_record.put(frame.record_idx, node_id);
+        _ = self.record_in_progress.remove(frame.record_idx);
         return node_id;
     }
 
@@ -18592,11 +18368,7 @@ const EvidencePass = struct {
         }
 
         const node_id: static_dispatch.EvidenceNodeId = @fromBackingInt(@intCast(@as(u32, @intCast(self.evidence_nodes.items.len))));
-        const contents = self.evidenceNodeContents(candidate);
-        var node = candidate;
-        node.determined_by_type = contents.derives_from_type;
-        try self.evidence_nodes.append(self.allocator, node);
-        try self.evidence_node_holds_components.append(self.allocator, contents.holds_components);
+        try self.evidence_nodes.append(self.allocator, candidate);
         try self.evidence_node_next.append(self.allocator, .of(self.evidence_node_buckets.get(hash)));
         try self.evidence_node_buckets.put(hash, node_id);
         return node_id;
@@ -18760,7 +18532,7 @@ const EvidencePass = struct {
         policy: UnpinnedPolicy,
     ) Allocator.Error!?static_dispatch.CheckedEvidence {
         const context = try self.evidenceContextForRecordParam(pairs, &.{}, param);
-        const resolution = (try self.resolveObligation(context.var_, context.dispatcher_ty, context.method, context.structural_kind, context.fn_var, context.literal_kind, self.current_chain, policy)) orelse return null;
+        const resolution = (try self.resolveObligation(context.var_, context.dispatcher_ty, context.method, context.structural_kind, context.fresh_fn_var, context.literal_kind, self.current_chain, policy)) orelse return null;
         var evidence = self.evidenceFromResolution(context, resolution);
         if (param.callable_contracts.len != 0) {
             // A non-structural method on one settled receiver has one target.
@@ -18850,10 +18622,9 @@ const EvidencePass = struct {
 
     /// One obligation of an instantiated scheme, ready to resolve.
     const EvidenceContext = struct {
-        method_ident: Ident.Idx,
+        param: EvidenceParam,
         var_: Var,
-        /// The obligation's callable.
-        fn_var: Var,
+        fresh_fn_var: ?Var,
         renamings: []const ModuleEnv.GeneratedCodecRenaming,
         /// The kind of source literal the obligation converts, if any.
         literal_kind: ?LiteralKind,
@@ -18866,88 +18637,21 @@ const EvidencePass = struct {
         self: *EvidencePass,
         param: EvidenceParam,
         var_: Var,
-        fn_var: Var,
+        fresh_fn_var: ?Var,
         renamings: []const ModuleEnv.GeneratedCodecRenaming,
     ) Allocator.Error!EvidenceContext {
-        return self.evidenceContextFor(param.constraint.fn_name, param.constraint.origin.literalKind(), var_, fn_var, renamings);
-    }
-
-    fn evidenceContextFor(
-        self: *EvidencePass,
-        method_ident: Ident.Idx,
-        literal_kind: ?LiteralKind,
-        var_: Var,
-        fn_var: Var,
-        renamings: []const ModuleEnv.GeneratedCodecRenaming,
-    ) Allocator.Error!EvidenceContext {
+        const idents = self.module.identStoreConst();
         return .{
-            .method_ident = method_ident,
+            .param = param,
             .var_ = var_,
-            .fn_var = fn_var,
+            .fresh_fn_var = fresh_fn_var,
             .renamings = renamings,
-            .literal_kind = literal_kind,
-            .method = try self.names.internMethodIdent(self.module.identStoreConst(), method_ident),
-            .structural_kind = self.structuralKindForMethodIdent(method_ident),
+            .literal_kind = param.constraint.origin.literalKind(),
+            .method = try self.names.internMethodIdent(idents, param.constraint.fn_name),
+            .structural_kind = self.structuralKindForMethodIdent(param.constraint.fn_name),
             .dispatcher_ty = self.checked_types.rootForSourceVar(self.module, self.renamedVar(renamings, var_)) orelse
                 checkedArtifactInvariant("checked scheme evidence dispatcher type was not published", .{}),
         };
-    }
-
-    /// What a piece of evidence and the evidence it nests hold.
-    const EvidenceContents = packed struct {
-        /// Whether a consumer that knows only the dispatcher's type reaches
-        /// the same answer: a target whose evidence its callable determines,
-        /// or a derived comparison without component evidence.
-        derives_from_type: bool,
-        /// Whether a derived comparison in it carries component evidence.
-        holds_components: bool,
-    };
-
-    fn evidenceContents(self: *const EvidencePass, evidence: static_dispatch.CheckedEvidence) EvidenceContents {
-        return switch (evidence.resolution) {
-            .direct => |id| .{
-                .derives_from_type = self.evidence_nodes.items[@backingInt(id)].determined_by_type,
-                .holds_components = self.evidence_node_holds_components.items[@backingInt(id)],
-            },
-            .structural => |structural| .{
-                .derives_from_type = structural.components.len == 0 and switch (structural.derivation) {
-                    .equality, .hash => true,
-                    .parser, .encoder, .map, .map_effectful => false,
-                },
-                .holds_components = structural.components.len != 0,
-            },
-            .constraint, .from_callable, .from_scheme, .checked_error, .unreachable_value => .{ .derives_from_type = false, .holds_components = false },
-        };
-    }
-
-    fn evidenceNodeContents(self: *EvidencePass, node: static_dispatch.EvidenceNode) EvidenceContents {
-        var contents: EvidenceContents = .{
-            .derives_from_type = switch (node.target.kind) {
-                .procedure => switch (self.procedureEvidenceSchema(node.target)) {
-                    .none, .from_callable => self.procedureEvidenceView(node.target).template.callable_determines_scheme,
-                    .from_target, .requires_record => false,
-                },
-                .local_proc, .structural, .callable_binding => false,
-            },
-            .holds_components = false,
-        };
-        const span = switch (node.nested) {
-            .from_callable => return contents,
-            .resolved => |span| span,
-            .through_alias => |span| blk: {
-                contents.derives_from_type = false;
-                break :blk span;
-            },
-        };
-        for (self.evidence_refs.items[span.start..][0..span.len]) |ref| {
-            const nested = self.evidenceContents(ref);
-            contents.derives_from_type = contents.derives_from_type and nested.derives_from_type;
-            contents.holds_components = contents.holds_components or nested.holds_components;
-            for (self.evidence_refs.items[ref.callable_contracts.start..][0..ref.callable_contracts.len]) |contract| {
-                contents.holds_components = contents.holds_components or self.evidenceContents(contract).holds_components;
-            }
-        }
-        return contents;
     }
 
     /// Callable-only target schemas need no per-use payload. Forwarded,
@@ -18957,8 +18661,7 @@ const EvidencePass = struct {
             .direct => |id| switch (self.evidence_nodes.items[@backingInt(id)].target.kind) {
                 .procedure => switch (self.procedureEvidenceSchema(self.evidence_nodes.items[@backingInt(id)].target)) {
                     .none => !self.procedureEvidenceView(self.evidence_nodes.items[@backingInt(id)].target).template.callable_determines_scheme,
-                    .from_callable => self.evidence_node_holds_components.items[@backingInt(id)] or
-                        self.procedureHasCodecEvidenceParam(self.evidence_nodes.items[@backingInt(id)].target) or
+                    .from_callable => self.procedureHasCodecEvidenceParam(self.evidence_nodes.items[@backingInt(id)].target) or
                         !self.procedureEvidenceView(self.evidence_nodes.items[@backingInt(id)].target).template.callable_determines_scheme,
                     .from_target, .requires_record => true,
                 },
@@ -18983,8 +18686,7 @@ const EvidencePass = struct {
         return false;
     }
 
-    /// Intern only sparse side vectors: callable contracts and the component
-    /// evidence of derived comparisons. Children have already been interned,
+    /// Intern only sparse side vectors. Children have already been interned,
     /// so their spans are canonical and equality needs no recursive traversal.
     fn internCallableContracts(self: *EvidencePass, entries: []const static_dispatch.CheckedEvidence) Allocator.Error!artifact_serialize.Span {
         var hasher = std.hash.Wyhash.init(0);
@@ -19028,11 +18730,11 @@ const EvidencePass = struct {
         self: *EvidencePass,
         param: EvidenceParam,
         var_: Var,
-        fn_var: Var,
+        fresh_fn_var: ?Var,
         policy: UnpinnedPolicy,
     ) Allocator.Error!?static_dispatch.CheckedEvidence {
-        const context = try self.evidenceContext(param, var_, fn_var, &.{});
-        const resolution = (try self.resolveObligation(var_, context.dispatcher_ty, context.method, context.structural_kind, fn_var, context.literal_kind, self.current_chain, policy)) orelse return null;
+        const context = try self.evidenceContext(param, var_, fresh_fn_var, &.{});
+        const resolution = (try self.resolveObligation(var_, context.dispatcher_ty, context.method, context.structural_kind, fresh_fn_var, context.literal_kind, self.current_chain, policy)) orelse return null;
         return self.evidenceFromResolution(context, resolution);
     }
 
@@ -19041,7 +18743,9 @@ const EvidencePass = struct {
         context: EvidenceContext,
         resolution: static_dispatch.CheckedCallResolution,
     ) static_dispatch.CheckedEvidence {
+        const param = context.param;
         const var_ = context.var_;
+        const fresh_fn_var = context.fresh_fn_var;
         const dispatcher_ty = context.dispatcher_ty;
         return .{
             .dispatcher_ty = dispatcher_ty,
@@ -19055,16 +18759,15 @@ const EvidencePass = struct {
                     .reuse_slot_nested_evidence = dependent.reuse_slot_nested_evidence,
                     .callable_contract = dependent.callable_contract,
                 } },
-                .structural => |call| blk: {
-                    const callable_var = self.codecRelationCallable(context.fn_var);
+                .structural => |kind| blk: {
+                    const callable_var = self.codecRelationCallable(fresh_fn_var orelse param.constraint.fn_var);
                     const callable_ty = self.checked_types.rootForSourceVar(self.module, self.renamedVar(context.renamings, callable_var)) orelse
                         checkedArtifactInvariant("checked structural evidence callable type was not published", .{});
                     break :blk .{ .structural = .{
-                        .derivation = call.derivation,
+                        .derivation = kind,
                         .dispatcher_ty = dispatcher_ty,
                         .callable_ty = callable_ty,
-                        .components = call.components,
-                        .generated_codec_derivation = switch (call.derivation) {
+                        .generated_codec_derivation = switch (kind) {
                             .parser => self.generatedCodecDerivationForSourceConstraint(
                                 callable_var,
                                 .parser,
@@ -19086,7 +18789,7 @@ const EvidencePass = struct {
                 .checked_error => blk: {
                     if (@import("builtin").mode == .debug) {
                         std.log.scoped(.checked_evidence).debug("evidence entry checked_error: method={s} content={s}", .{
-                            self.module.identStoreConst().getText(context.method_ident),
+                            self.module.identStoreConst().getText(param.constraint.fn_name),
                             @tagName(self.types.resolveVar(var_).desc.content),
                         });
                     }
@@ -23938,10 +23641,8 @@ fn directEvidenceIsClosed(
         }
         const evidence = frame.refs[frame.next];
         frame.next += 1;
-        for (evidence.ownedRefs()) |owned| {
-            if (owned.len == 0) continue;
-            try frames.append(allocator, .{ .node = null, .refs = plans.evidence_refs.items()[owned.start..][0..owned.len] });
-        }
+        const contracts = plans.evidence_refs.items()[evidence.callable_contracts.start..][0..evidence.callable_contracts.len];
+        if (contracts.len != 0) try frames.append(allocator, .{ .node = null, .refs = contracts });
         switch (evidence.resolution) {
             .direct => |child| switch (directEvidenceEnter(plans, child, states)) {
                 .decided => |closed| result = closed,
@@ -24781,21 +24482,18 @@ fn publishLiteralArgumentRoots(
         }
 
         fn entries(self: *@This(), evidence: []const static_dispatch.CheckedEvidence) Allocator.Error!void {
-            var pending: std.ArrayListUnmanaged([]const static_dispatch.CheckedEvidence) = .empty;
-            defer pending.deinit(self.allocator);
-            var current = evidence;
-            while (true) {
-                for (current) |entry| {
-                    switch (entry.resolution) {
-                        .direct => |nested| try self.stack.append(self.allocator, nested),
-                        .structural => |structural| if (structural.generated_codec_derivation) |id| try self.derivationNodes(id),
-                        .constraint, .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
-                    }
-                    for (entry.ownedRefs()) |owned| {
-                        if (owned.len != 0) try pending.append(self.allocator, self.plans.evidenceRefs(owned));
-                    }
+            for (evidence) |entry| {
+                switch (entry.resolution) {
+                    .direct => |nested| try self.stack.append(self.allocator, nested),
+                    .structural => |structural| if (structural.generated_codec_derivation) |id| try self.derivationNodes(id),
+                    .constraint, .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
                 }
-                current = pending.pop() orelse return;
+                const contracts = entry.callable_contracts;
+                for (self.plans.evidence_refs.items()[contracts.start..][0..contracts.len]) |contract| switch (contract.resolution) {
+                    .direct => |nested| try self.stack.append(self.allocator, nested),
+                    .structural => |structural| if (structural.generated_codec_derivation) |id| try self.derivationNodes(id),
+                    .constraint, .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
+                };
             }
         }
 
@@ -25203,9 +24901,8 @@ fn publishLiteralArgumentRoots(
                 .direct_closed, .direct_parametric => |direct| try collector.nodes(direct.evidence, scope, @fromBackingInt(@intCast(plan.node))),
                 // A generated codec's calls are edges of the scope that
                 // reaches the codec.
-                .structural => |call| {
-                    if (plan.generated_codec_derivation.get()) |id| try collector.derivationNodes(id);
-                    try collector.entries(plans.evidenceRefs(call.components));
+                .structural => if (plan.generated_codec_derivation.get()) |id| {
+                    try collector.derivationNodes(id);
                     while (collector.stack.pop()) |node_id| try collector.nodes(node_id, scope, @fromBackingInt(@intCast(plan.node)));
                 },
                 .evidence_dependent, .checked_error, .@"unreachable", .direct_pending => {},
@@ -34175,13 +33872,8 @@ const PublicApiClosureDependencyCollector = struct {
                     switch (plans.plans.items()[@backingInt(plan_id)].resolution) {
                         .direct_closed, .direct_parametric => |direct| try pending.append(gpa, .{ .evidence_node = direct.evidence }),
                         .direct_pending => |evidence| try pending.append(gpa, .{ .evidence_node = evidence }),
-                        // Component evidence selects methods the dispatcher's
-                        // type does not determine.
-                        .structural => |call| for (plans.evidenceRefs(call.components)) |component| {
-                            try pending.append(gpa, .{ .checked_evidence = component });
-                        },
                         // Site evidence or the dispatcher's type selects these.
-                        .evidence_dependent, .checked_error, .@"unreachable" => {},
+                        .evidence_dependent, .structural, .checked_error, .@"unreachable" => {},
                     }
                 }
             },
@@ -34204,8 +33896,8 @@ const PublicApiClosureDependencyCollector = struct {
             },
             .checked_evidence => |evidence| {
                 const plans = self.static_dispatch_plans;
-                for (evidence.ownedRefs()) |owned| {
-                    for (plans.evidenceRefs(owned)) |ref| try pending.append(gpa, .{ .checked_evidence = ref });
+                for (plans.evidence_refs.items()[evidence.callable_contracts.start..][0..evidence.callable_contracts.len]) |contract| {
+                    try pending.append(gpa, .{ .checked_evidence = contract });
                 }
                 switch (evidence.resolution) {
                     .direct => |node_id| try pending.append(gpa, .{ .evidence_node = node_id }),
@@ -35900,7 +35592,6 @@ pub const DispatchEvidenceFailure = struct {
         plan_unfinalized_direct,
         plan_evidence_node_out_of_bounds,
         plan_generated_codec_derivation_invalid,
-        plan_components_out_of_bounds,
         generated_codec_derivation_calls_out_of_bounds,
         generated_codec_derivation_type_out_of_bounds,
         generated_codec_call_type_out_of_bounds,
@@ -37165,13 +36856,10 @@ pub const CheckedModuleArtifact = struct {
                             return .{ .kind = .evidence_scheme_param_invalid, .index = @intCast(i) };
                     }
                 },
-                .structural => |call| if (@as(u64, call.components.start) + call.components.len > table.evidence_refs.items().len) {
-                    return .{ .kind = .plan_components_out_of_bounds, .node = plan.node, .index = @intCast(i), .method = plan.method };
-                },
-                .checked_error, .@"unreachable" => {},
+                .structural, .checked_error, .@"unreachable" => {},
             }
             const expected_codec_kind: ?static_dispatch.GeneratedCodecDerivationKind = switch (plan.resolution) {
-                .structural => |call| switch (call.derivation.kind()) {
+                .structural => |derivation| switch (derivation.kind()) {
                     .parser => .parser,
                     .encoder => .encoder,
                     .equality, .hash, .map, .map_effectful => null,
@@ -37382,12 +37070,10 @@ pub const CheckedModuleArtifact = struct {
             }
         }
         for (table.evidence_refs.items(), 0..) |ref, i| {
-            // Owned ranges are emitted before their owner; this also proves
-            // that recursive traversal of them cannot encounter a cycle.
-            for (ref.ownedRefs()) |owned| {
-                if (owned.len != 0 and @as(u64, owned.start) + owned.len > i) {
-                    return .{ .kind = .callable_contract_out_of_bounds, .index = @intCast(i) };
-                }
+            // Side contracts are emitted before their owner; this also proves
+            // that recursive contract traversal cannot encounter a cycle.
+            if (ref.callable_contracts.len != 0 and @as(u64, ref.callable_contracts.start) + ref.callable_contracts.len > i) {
+                return .{ .kind = .callable_contract_out_of_bounds, .index = @intCast(i) };
             }
             switch (ref.resolution) {
                 .direct => |node| if (@backingInt(node) >= table.evidence_nodes.items().len) {

@@ -245,7 +245,7 @@ const ContentDigester = struct {
                     .structural => |structural| if (structural.generated_codec_derivation) |nested| try self.appendNestedCodec(@backingInt(nested)),
                     .constraint, .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
                 }
-                for (ref.ownedRefs()) |owned| try self.tasks.append(self.allocator, .{ .refs = owned });
+                try self.tasks.append(self.allocator, .{ .refs = ref.callable_contracts });
             },
         };
     }
@@ -422,7 +422,6 @@ const ContentDigester = struct {
                     try self.writeType(structural.callable_ty);
                     self.writeU8(@intFromBool(structural.generated_codec_derivation != null));
                     if (structural.generated_codec_derivation) |nested| try self.children.append(self.allocator, .{ .codec = @backingInt(nested) });
-                    try self.children.append(self.allocator, .{ .refs = structural.components });
                 },
                 .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
             }
@@ -591,7 +590,6 @@ const Comparer = struct {
                     try self.typesPair(value.dispatcher_ty, other.dispatcher_ty);
                     try self.typesPair(value.callable_ty, other.callable_ty);
                     if (!try self.codecs(value.generated_codec_derivation, other.generated_codec_derivation)) return false;
-                    try pending.append(self.allocator, .{ value.components, other.components });
                 },
                 .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
             }
