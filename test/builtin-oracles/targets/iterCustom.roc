@@ -4,6 +4,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import PullTrace
+import OraclePolicy
 
 ## Iter.custom accepts an upper bound. Underestimates violate the
 ## documented precondition and have no defined result to compare.
@@ -33,7 +34,7 @@ check! = |case| {
 	if mapped.value != xs {
 		crash "mapped iterator changed the payloads"
 	}
-	if mapped.stats.allocs + mapped.stats.reallocs > 12 * n + 16 or mapped.stats.requested_bytes > 1280 * n + 64 * (case.hint ?? 0) + 1024 {
+	if OraclePolicy.lss_violated(mapped.stats.allocs + mapped.stats.reallocs > 12 * n + 16 or mapped.stats.requested_bytes > 1280 * n + 64 * (case.hint ?? 0) + 1024) {
 		crash "mapped iterator exceeded its budget"
 	}
 	var $rest = source(case)
