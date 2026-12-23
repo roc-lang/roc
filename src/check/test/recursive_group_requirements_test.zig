@@ -137,7 +137,7 @@ test "a local type's method calls back into the function that declares the type"
         \\    if n == 0 Json.to_str({ v: v }) else Json.to_str({ inner: Local.L, v: v })
         \\}
         \\relay = |n| show(n, 41)
-        \\main = show(1.U8, "s")
+        \\main = show(1.U8, 2.U64)
     );
     defer test_env.deinit();
 

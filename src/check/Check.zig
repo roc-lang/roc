@@ -1219,13 +1219,18 @@ promoted_local_procedure_patterns: collections.DenseMapUnmanaged(CIR.Pattern.Idx
 /// Constraint callables of dispatch edges that need the context of the
 /// definition they appear in (`finalizeContextualDispatches`): edges whose
 /// selected target, or the target of a dispatch derived from them, is a local
-/// procedure that was not promoted, and requirements published on a binding's
-/// scheme. Settled with `promoted_local_procedure_patterns`.
+/// procedure that was not promoted, requirements published on a binding's
+/// scheme, and dispatches in `scheme_supplied_references`. Settled with `promoted_local_procedure_patterns`.
 contextual_dispatch_fn_vars: collections.DenseMapUnmanaged(Var, void) = .empty,
 /// Expressions whose evaluation dispatches an edge in
 /// `contextual_dispatch_fn_vars`: each edge's introducing expression,
-/// and each lookup that instantiated a scheme requirement it resolves.
+/// each lookup that instantiated a scheme requirement it resolves, and each
+/// lookup in `scheme_supplied_references`.
 contextual_dispatch_exprs: collections.DenseMapUnmanaged(CIR.Expr.Idx, void) = .empty,
+/// The in-flight references that take a requirement of their target from the
+/// scheme of the definition or local function around them
+/// (`shareAcrossReference`).
+scheme_supplied_references: std.ArrayListUnmanaged(InFlightReference.Use) = .empty,
 /// Top-level defs whose zero-arg function result will be observed as an
 /// executable/eval root. Ordinary thunks may stay polymorphic; these roots may
 /// not leave static-dispatch obligations in their immediate result.
@@ -2251,6 +2256,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .promoted_local_procedure_patterns = .keyed,
     .contextual_dispatch_fn_vars = .keyed,
     .contextual_dispatch_exprs = .keyed,
+    .scheme_supplied_references = .settled,
     .executable_root_defs = .input,
     .compile_time_executable_roots = .input,
     .executable_root_def_set = .input,
@@ -6769,9 +6775,10 @@ fn reportGeneralizationNestingLimit(self: *Self, region: Region) Allocator.Error
 /// appears in, together with each edge it was derived from: evaluating the
 /// ancestor evaluates the derived dispatch. An edge needs its definition's
 /// context when it selected an unpromoted local procedure, which only that
-/// procedure's declaration context can call, or when its relation is a
+/// procedure's declaration context can call, when its relation is a
 /// requirement published on a binding's scheme, whose evidence is a parameter
-/// that each use of the binding supplies.
+/// that each use of the binding supplies, or when it refers to a definition of
+/// its own recursive group and passes on such a parameter.
 fn finalizeContextualDispatches(self: *Self) Allocator.Error!void {
     self.contextual_dispatch_fn_vars.clearRetainingCapacity();
     self.contextual_dispatch_exprs.clearRetainingCapacity();
@@ -6783,6 +6790,10 @@ fn finalizeContextualDispatches(self: *Self) Allocator.Error!void {
     for (self.cir.binding_scheme_codec_requirements.items()) |requirement| {
         try self.markContextualDispatch(self.types.getStaticDispatchConstraintAt(requirement.constraint_index).fn_var);
     }
+    for (self.scheme_supplied_references.items) |use| switch (use) {
+        .value => |expr| try self.contextual_dispatch_exprs.put(self.gpa, expr, {}),
+        .dispatch => |fn_var| try self.markContextualDispatch(fn_var),
+    };
     // A lookup that instantiated a scheme requirement supplies its evidence,
     // so evaluating the lookup evaluates the dispatch.
     for (self.instantiation_dispatchers.items) |dispatcher| {
@@ -6798,6 +6809,31 @@ fn finalizeContextualDispatches(self: *Self) Allocator.Error!void {
         if (!self.contextual_dispatch_fn_vars.contains(copied.fn_var)) continue;
         try self.contextual_dispatch_exprs.put(self.gpa, copied.use_expr, {});
     }
+}
+
+/// Whether evaluating `root` evaluates an expression of
+/// `contextual_dispatch_exprs`.
+fn exprReachesContextualDispatch(self: *Self, root: CIR.Expr.Idx) Allocator.Error!bool {
+    const Collector = struct {
+        work: *std.ArrayListUnmanaged(CIR.Expr.Idx),
+        gpa: Allocator,
+
+        fn expr(collector: @This(), child: CIR.Expr.Idx) Allocator.Error!void {
+            try collector.work.append(collector.gpa, child);
+        }
+
+        fn boundPattern(_: @This(), _: CIR.Pattern.Idx) Allocator.Error!void {}
+
+        fn reassignTarget(_: @This(), _: CIR.Pattern.Idx) Allocator.Error!void {}
+    };
+    var work: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
+    defer work.deinit(self.gpa);
+    try work.append(self.gpa, root);
+    while (work.pop()) |expr| {
+        if (self.contextual_dispatch_exprs.contains(expr)) return true;
+        try self.visitExprChildren(expr, Collector{ .work = &work, .gpa = self.gpa });
+    }
+    return false;
 }
 
 /// Mark the dispatch edge of `constraint_fn_var` and each edge it was derived
@@ -7424,11 +7460,12 @@ fn emitComptimeCondition(self: *Self, expr: CIR.Expr.Idx, kind: @FieldType(probl
 }
 
 /// A condition's type can be Bool even when evaluation of a required
-/// operand fails. Filter only warning candidates, and only in modules with
-/// rejections. A diagnostic on a skipped operand remains a source error
+/// operand fails, or when its value depends on evidence that each use of the
+/// definition around it supplies. Filter only warning candidates, and only in
+/// modules with rejections or references that take such evidence. A diagnostic on a skipped operand remains a source error
 /// without preventing the operator itself from returning a value.
 fn withdrawUnavailableConditionWarnings(self: *Self) Allocator.Error!void {
-    if (self.erroneous_value_exprs.count() == 0) return;
+    if (self.erroneous_value_exprs.count() == 0 and self.scheme_supplied_references.items.len == 0) return;
     const items = self.problems.problems.items;
     var outcomes = std.AutoHashMapUnmanaged(CIR.Expr.Idx, ConditionOutcome).empty;
     defer outcomes.deinit(self.gpa);
@@ -7436,6 +7473,7 @@ fn withdrawUnavailableConditionWarnings(self: *Self) Allocator.Error!void {
     for (items, 0..) |item, i| {
         if (item == .comptime_condition) {
             const condition = item.comptime_condition;
+            if (self.scheme_supplied_references.items.len != 0 and try self.exprReachesContextualDispatch(condition.expr)) continue;
             const boolean = condition.kind != .match_scrutinee or bool_scrutinee: {
                 const nominal = self.resolvedNominalOrNull(ModuleEnv.varFrom(condition.expr)) orelse break :bool_scrutinee false;
                 break :bool_scrutinee self.nominalIsBuiltinBoolType(nominal);
@@ -52627,6 +52665,7 @@ fn shareAcrossReference(
                 self.scratch_evidence_pairs.clearRetainingCapacity();
             }
             if (reference.binding == .none) try self.noteSharedRequirementForLocalProcedures(sharing, reference, sharing.shared.items[user_requirement], sharing.members.keys()[user_index]);
+            try self.scheme_supplied_references.append(self.gpa, reference.use);
             try sharing.need(self.gpa, user_requirement, user_index);
         },
         .undetermined => try sharing.leaveToReference(self.gpa, supplier, shared.requirement),

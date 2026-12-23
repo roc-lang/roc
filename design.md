@@ -7923,6 +7923,21 @@ group's boundary quantifies them, so it retires the finished definitions' copies
 of attached relations as it retires its own (`retireFinishedMemberRequirements`)
 before it shares anything.
 
+A reference that takes a requirement from the scheme around it passes on
+evidence that each use of that scheme supplies. In
+
+```roc
+show = |n, v| if n == 0.U8 Json.to_str({ v: v }) else relay(0)
+
+relay = |n| show(n, 41)
+```
+
+`relay(0)` names nothing local and has a concrete type, yet the codec it needs
+is that of `show`'s own `{ v : a }`. The boundary records such references
+(`Check.scheme_supplied_references`), and an expression that evaluates one is
+never a compile-time root or a condition known at compile time
+(`finalizeContextualDispatches`).
+
 Every definition of the group takes the requirements in the order the boundary
 collected them, so evidence parameters do not depend on which reference was
 checked first.

@@ -12439,7 +12439,7 @@ fn customDefaultPlatformBuild(
 const local_type_codecs_stdout =
     \\"l" ["l"] {"v":3} {"v":"s"}
     \\{"inner":"b","v":3} {"inner":"b","v":"s"}
-    \\{"v":3} {"inner":"{\"v\":41}","v":3} {"inner":"{\"v\":41}","v":2} {"inner":"{\"v\":41.0}","v":41.0}
+    \\{"v":3} {"inner":"{\"v\":41.0}","v":3} {"inner":"{\"v\":41.0}","v":2} {"inner":"{\"v\":41.0}","v":41.0}
     \\Ok(3) Ok("s")
     \\{"a":3} {"a":"s"} {"a":"t"}
     \\{"v":3} {"inner":"{\"v\":41.0}"} ["{\"inner\":\"{\\\"v\\\":41.0}\"}"]
