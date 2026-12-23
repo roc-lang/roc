@@ -52450,6 +52450,9 @@ const RequirementSharing = struct {
     /// A dispatch outside the function can select such a method, so each of
     /// them states what it needs as a definition does.
     local_type_parts: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty,
+    /// The relations a definition's scheme captured from the body of a local
+    /// type part whose own scheme answers for them.
+    held_for_parts: std.ArrayListUnmanaged(Need) = .empty,
     references: []const InFlightReference,
     /// Each reference's scheme-use record, if checking wrote one.
     records: []?u32 = &.{},
@@ -52489,6 +52492,7 @@ const RequirementSharing = struct {
     fn deinit(self: *RequirementSharing, gpa: Allocator) void {
         self.members.deinit(gpa);
         self.local_type_parts.deinit(gpa);
+        self.held_for_parts.deinit(gpa);
         gpa.free(self.records);
         gpa.free(self.changes_types);
         self.images.deinit(gpa);
@@ -52664,6 +52668,11 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
                 },
             }
         }
+    }
+
+    for (sharing.held_for_parts.items) |held| {
+        if (sharing.needed.items[sharing.cell(held.requirement, held.member)]) continue;
+        self.removeSharedRequirement(self.defTypeSchemeIndex(sharing.members.keys()[held.member].def), sharing.shared.items[held.requirement]);
     }
 
     for (sharing.own_copies.keys(), sharing.own_copies.values()) |reference_index, requirements| {
@@ -53188,8 +53197,18 @@ fn collectSharedRequirements(self: *Self, sharing: *RequirementSharing) Allocato
     try self.judgeSharedRequirements(sharing, 0);
 
     for (holders.items) |holder| {
-        if (sharing.standings.items[sharing.cell(holder.requirement, holder.member)] == .undetermined) {
-            try sharing.undetermined.append(self.gpa, sharing.shared.items[holder.requirement].requirement);
+        const requirement = sharing.shared.items[holder.requirement].requirement;
+        if (self.localTypePartStating(sharing, holder.requirement)) |part| {
+            // The part's own scheme answers for its body, so the definition
+            // needs the relation only when a reference carries it there.
+            if (sharing.standings.items[sharing.cell(holder.requirement, part)] == .undetermined) {
+                try sharing.undetermined.append(self.gpa, requirement);
+            } else {
+                try sharing.need(self.gpa, holder.requirement, part);
+            }
+            try sharing.held_for_parts.append(self.gpa, holder);
+        } else if (sharing.standings.items[sharing.cell(holder.requirement, holder.member)] == .undetermined) {
+            try sharing.undetermined.append(self.gpa, requirement);
         } else {
             try sharing.need(self.gpa, holder.requirement, holder.member);
         }
@@ -53199,6 +53218,30 @@ fn collectSharedRequirements(self: *Self, sharing: *RequirementSharing) Allocato
             if (sharing.standings.items[sharing.cell(requirement, member)] == .held) try sharing.need(self.gpa, requirement, member);
         }
     }
+}
+
+/// The innermost local type part whose body made the explicit relation
+/// `requirement` and whose own scheme answers for it. The relation's site is
+/// recorded where the outermost dispatch it derives from was written
+/// (`recordDispatchCandidateFrames`).
+fn localTypePartStating(self: *const Self, sharing: *const RequirementSharing, requirement: u32) ?u32 {
+    if (sharing.local_type_parts.count() == 0) return null;
+    var frames: ?CandidateFrames = null;
+    var current: ?Var = sharing.shared.items[requirement].requirement.constraint.fn_var;
+    while (current) |fn_var| {
+        if (self.dispatch_candidate_frames.get(fn_var)) |recorded| frames = recorded;
+        current = self.dispatchDerivationParent(fn_var);
+    }
+    const site = frames orelse return null;
+    var depth = site.len;
+    while (depth > 0) {
+        depth -= 1;
+        const pattern = self.dispatch_candidate_frame_patterns.items[site.start + depth];
+        if (!sharing.local_type_parts.contains(pattern)) continue;
+        const member = sharing.members.getIndex(.{ .local = pattern }).?;
+        if (sharing.standings.items[sharing.cell(requirement, member)] != .enclosing) return @intCast(member);
+    }
+    return null;
 }
 
 /// Fill the rows of `standings` and `needed` for the requirements from
