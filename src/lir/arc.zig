@@ -6743,6 +6743,21 @@ const Inserter = struct {
         return shared[position];
     }
 
+    /// Whether another operand of `span` borrows from the place of the
+    /// operand at `position` through an extra anchor of a borrow with several
+    /// lenders (design.md "Borrows Beyond One Lender").
+    fn otherOperandBorrowsThroughExtraAnchor(self: *Inserter, span: LIR.LocalSpan, position: usize) bool {
+        const locals = self.store.getLocalSpan(span);
+        const place = self.ownershipPlaceLeader(GuardedList.at(locals, position));
+        for (0..GuardedList.borrowLen(locals)) |i| {
+            if (i == position) continue;
+            for (self.solution.extraAnchorsOf(GuardedList.at(locals, i))) |anchor| {
+                if (self.ownershipPlaceLeader(anchor) == place) return true;
+            }
+        }
+        return false;
+    }
+
     /// True when an owned call argument's place is still read by the call
     /// after the callee takes this argument's unit, so the caller's unit
     /// cannot move into it: a borrowed parameter of the same call lends from
@@ -8676,10 +8691,14 @@ const Inserter = struct {
         // in the same step that records the site, and an owned-only
         // container is in the owned set only in emissions that own it.
         const container = self.dismantleFor(root) orelse arcInvariant("ARC whole-move residual had no committed container");
-        // Another position lending the same value reads the callee's unit
-        // of these fields, which the callee may release first.
+        // The site's mask leaves out every field another operand reads
+        // through a borrow the container lends, so the container keeps its
+        // own unit of those while the receiver runs. A borrow with several
+        // lenders reaches the container through an extra anchor, outside the
+        // lender chains dismantle analysis follows, so the fields it reads
+        // are unknown there.
         if (span) |operands| {
-            if (try self.groupSharesOtherOperand(operands, position)) return null;
+            if (self.otherOperandBorrowsThroughExtraAnchor(operands, position)) return null;
         }
         if (owned.residualMask(root) != container.full_mask) return null;
         try owned.takeResidualField(root, plan.field_mask);
