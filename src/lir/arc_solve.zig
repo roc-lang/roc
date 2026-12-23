@@ -88,6 +88,8 @@ pub var outcome_scratch_entries: u64 = 0;
 const UseOrder = @import("use_order.zig").UseOrder;
 const UseAnswers = @import("use_order.zig").UseAnswers;
 threadlocal var uniqueness_analysis_rounds: usize = 0;
+/// Place members the dead-lender queries visit, counted for scaling tests.
+threadlocal var dead_lender_members: usize = 0;
 
 /// Exact work performed by uniqueness settlements, accumulated by the coordinator.
 pub const UniquenessMetrics = struct {
@@ -4296,14 +4298,16 @@ fn withdrawUnlentReturns(solver: *Solver, binding: *const BindingResult) SolveEr
 fn demandDeadLenderBorrows(solver: *Solver, updates: *BindingUpdates, binding: *BindingResult) SolveError!void {
     if (solver.lender_borrows.items.len == 0) return;
     const allocator = solver.allocator;
+    var inputs = try lenderBorrowInputs(solver);
+    defer inputs.deinit(allocator);
     var demanded = std.ArrayList(u32).empty;
     defer demanded.deinit(allocator);
+    // Locals holding the unit of a borrow this round demanded.
+    var units = std.ArrayList(struct { local: u32, lender: u32 }).empty;
+    defer units.deinit(allocator);
     while (true) {
-        var places = try EdgeRows.build(allocator, binding.leader.len, binding.leader);
+        var places = try BorrowPlaces.init(solver, binding);
         defer places.deinit(allocator);
-        var order: ?UseOrder = null;
-        defer if (order) |*active| active.deinit();
-        var order_proc: u32 = 0;
         demanded.clearRetainingCapacity();
         for (solver.lender_borrows.items) |slice| {
             const target = solver.domain.indexOf(slice.flow.target) orelse continue;
@@ -4312,31 +4316,79 @@ fn demandDeadLenderBorrows(solver: *Solver, updates: *BindingUpdates, binding: *
             if (binding.borrowed.isSet(lender)) continue;
             if (binding.extrasOf(target).len != 0) continue;
             if (!unitIsLenders(solver, slice.flow.source, lender)) continue;
-            if (order == null or order_proc != slice.proc) {
-                if (order) |*active| active.deinit();
-                order = null;
-                order = try UseOrder.initFromStore(allocator, solver.store, @as(LIR.LirProcSpecId, @fromBackingInt(slice.proc)));
-                order_proc = slice.proc;
-            }
-            if (!try borrowOutlivesLender(solver, binding, places, &order.?, slice.stmt, lender, target)) continue;
-            // The demand flows exactly as the ownership-flow edges carry it:
-            // into the consumed input and along its pure aliases to the
-            // lender, which is already owned, so no signature changes and a
-            // lender read after the slice is retained for it.
-            solver.demand[target] = true;
-            try demanded.append(allocator, target);
-            var cursor = solver.domain.indexOf(slice.flow.source).?;
-            while (true) {
-                if (!solver.demand[cursor]) {
-                    solver.demand[cursor] = true;
-                    try demanded.append(allocator, cursor);
+            if (!try places.borrowOutlivesLender(slice, lender, target)) continue;
+            try demandUnit(solver, &demanded, slice, lender, target);
+
+            // The demanded borrow owns the unit from here on, so it is the
+            // lender of the borrows that take their input from it, and the
+            // same question decides each of them. Its place is its part of
+            // the lender's, and a merge, which may leave that part, still
+            // counts as a reader. That can only withhold a demand, which the
+            // next round then makes. Asking here rather than in the next
+            // round hands a unit down a chain of nested borrows in one round
+            // instead of one round per link.
+            units.clearRetainingCapacity();
+            if (ownsOnceDemanded(solver, target)) try units.append(allocator, .{ .local = target, .lender = target });
+            while (units.pop()) |unit| {
+                for (inputs.row(unit.local)) |index| {
+                    const nested = solver.lender_borrows.items[index];
+                    const nested_target = solver.domain.indexOf(nested.flow.target) orelse continue;
+                    // A join parameter's other definitions decide with it.
+                    if (solver.join_param.isSet(nested_target)) continue;
+                    if (solver.demand[nested_target] or !binding.borrowed.isSet(nested_target)) continue;
+                    if (binding.extrasOf(nested_target).len != 0) continue;
+                    if (!try places.borrowOutlivesLender(nested, unit.lender, nested_target)) continue;
+                    try demandUnit(solver, &demanded, nested, unit.lender, nested_target);
+                    if (ownsOnceDemanded(solver, nested_target)) try units.append(allocator, .{ .local = nested_target, .lender = nested_target });
                 }
-                if (cursor == lender) break;
-                cursor = solver.alias_source[cursor].get().?;
+                for (places.borrowers.row(unit.local)) |borrower| {
+                    if (solver.alias_source[borrower] == OptionalU32.some(unit.local)) {
+                        try units.append(allocator, .{ .local = borrower, .lender = unit.lender });
+                    }
+                }
             }
         }
         if (demanded.items.len == 0) return;
         try updateBindings(solver, updates, binding, demanded.items);
+    }
+}
+
+/// The indices of `solver.lender_borrows` by the input each borrows.
+fn lenderBorrowInputs(solver: *const Solver) Allocator.Error!EdgeRows {
+    const local_count = solver.domain.arc_to_local.len;
+    const keys = try solver.allocator.alloc(u32, solver.lender_borrows.items.len);
+    defer solver.allocator.free(keys);
+    // An input outside the ARC domain lends nothing; its borrows take the
+    // row past the last local.
+    for (solver.lender_borrows.items, keys) |slice, *key| {
+        key.* = solver.domain.indexOf(slice.flow.source) orelse @intCast(local_count);
+    }
+    return EdgeRows.build(solver.allocator, local_count + 1, keys);
+}
+
+/// Whether demanding the borrowed `local` makes it an owned lender: a
+/// dynamic view stays a borrow whatever demands it, and a local that cannot
+/// anchor borrows lends to none.
+fn ownsOnceDemanded(solver: *const Solver, local: u32) bool {
+    return !isDynamicView(solver, local) and anchorCapable(solver, local);
+}
+
+/// Demands the borrow `target` that `slice` makes of `lender`'s unit. The
+/// demand flows exactly as the ownership-flow edges carry it: into the
+/// consumed input and along its pure aliases to the lender, which is already
+/// owned, so no signature changes and a lender read after the slice is
+/// retained for it.
+fn demandUnit(solver: *Solver, demanded: *std.ArrayList(u32), slice: LenderBorrow, lender: u32, target: u32) Allocator.Error!void {
+    solver.demand[target] = true;
+    try demanded.append(solver.allocator, target);
+    var cursor = solver.domain.indexOf(slice.flow.source).?;
+    while (true) {
+        if (!solver.demand[cursor]) {
+            solver.demand[cursor] = true;
+            try demanded.append(solver.allocator, cursor);
+        }
+        if (cursor == lender) break;
+        cursor = solver.alias_source[cursor].get().?;
     }
 }
 
@@ -4350,63 +4402,111 @@ fn unitIsLenders(solver: *const Solver, source: LIR.LocalId, lender: u32) bool {
     return true;
 }
 
-/// Whether the borrow `slice`, or a borrow anchored through it, has a read
-/// (or its definition at `stmt`) after which no other member of the lender's
-/// place is read, so that the borrow would keep the lender live past its own
-/// last use.
-fn borrowOutlivesLender(
+/// The places of one binding solution, each lender's borrows as a tree that
+/// a query walks only as far as it needs.
+const BorrowPlaces = struct {
     solver: *const Solver,
     binding: *const BindingResult,
-    places: EdgeRows,
-    order: *UseOrder,
-    stmt: LIR.CFStmtId,
-    lender: u32,
-    slice: u32,
-) SolveError!bool {
-    const allocator = solver.allocator;
-    var slice_members: std.ArrayList(u32) = .empty;
-    defer slice_members.deinit(allocator);
-    var lender_members: std.ArrayList(u32) = .empty;
-    defer lender_members.deinit(allocator);
-    members: for (places.row(lender)) |member| {
-        std.debug.assert(binding.leader[member] == lender);
-        var cursor = member;
-        while (cursor != lender) {
-            if (cursor == slice) {
-                try slice_members.append(allocator, member);
-                continue :members;
-            }
-            // A borrow that merges several lenders reads through more than
-            // the slice, so it counts as a read of the lender's place.
-            if (solver.join_param.isSet(cursor)) break;
-            cursor = switch (solver.defs[cursor]) {
-                .borrow_capable => |source| source,
-                .borrow_many => break,
-                .none, .multi, .fresh, .immortal => solveInvariant("ARC borrowed binding had no lender link"),
-            };
-        }
-        try lender_members.append(allocator, member);
-    }
-    if (!try lenderReadAfter(solver, order, lender_members.items, @backingInt(stmt), false)) return true;
-    for (slice_members.items) |member| {
-        const local: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(member)));
-        for (order.topology.reads_of.row(local)) |read| {
-            if (!try lenderReadAfter(solver, order, lender_members.items, read, true)) return true;
-        }
-    }
-    return false;
-}
+    /// The bindings that borrow through each local alone.
+    borrowers: EdgeRows,
+    /// The borrows of each lender's place that merge several lenders.
+    merges: EdgeRows,
+    /// The ordered uses of the procedure a query last asked about.
+    order: ?UseOrder = null,
+    order_proc: u32 = 0,
+    rest: std.ArrayList(u32) = .empty,
+    through: std.ArrayList(u32) = .empty,
 
-/// Whether a member of `lender_members` is read after the statement `from`,
-/// or, when `inclusive`, by `from` itself.
-fn lenderReadAfter(solver: *const Solver, order: *UseOrder, lender_members: []const u32, from: u32, inclusive: bool) SolveError!bool {
-    for (lender_members) |member| {
-        const local: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(member)));
-        if (inclusive and order.reads(from, local)) return true;
-        if (try order.usesAfter(from, local)) return true;
+    fn init(solver: *const Solver, binding: *const BindingResult) SolveError!BorrowPlaces {
+        const allocator = solver.allocator;
+        const local_count = binding.leader.len;
+        // A local in neither table takes the row past the last local.
+        const absent: u32 = @intCast(local_count);
+        const lenders = try allocator.alloc(u32, local_count);
+        defer allocator.free(lenders);
+        const merged = try allocator.alloc(u32, local_count);
+        defer allocator.free(merged);
+        for (lenders, merged, 0..) |*lender, *merge, index| {
+            const local: u32 = @intCast(index);
+            lender.* = absent;
+            merge.* = absent;
+            if (!binding.borrowed.isSet(local) or paramIsBorrowed(solver, local)) continue;
+            // A borrow that merges several lenders reads through more than
+            // any one of them, so it counts as a read of the whole place.
+            if (solver.join_param.isSet(local)) {
+                merge.* = binding.leader[local];
+                continue;
+            }
+            switch (solver.defs[local]) {
+                .borrow_capable => |source| lender.* = source,
+                .borrow_many => merge.* = binding.leader[local],
+                .immortal => {},
+                .none, .multi, .fresh => solveInvariant("ARC borrowed binding had no lender link"),
+            }
+        }
+        var borrowers = try EdgeRows.build(allocator, local_count + 1, lenders);
+        errdefer borrowers.deinit(allocator);
+        return .{
+            .solver = solver,
+            .binding = binding,
+            .borrowers = borrowers,
+            .merges = try EdgeRows.build(allocator, local_count + 1, merged),
+        };
     }
-    return false;
-}
+
+    fn deinit(self: *BorrowPlaces, allocator: Allocator) void {
+        if (self.order) |*order| order.deinit();
+        self.borrowers.deinit(allocator);
+        self.merges.deinit(allocator);
+        self.rest.deinit(allocator);
+        self.through.deinit(allocator);
+    }
+
+    /// Whether the borrow `target` that `slice` makes of `lender`, or a
+    /// borrow anchored through it, has a read (or its definition) after
+    /// which no other member of the lender's place is read, so that the
+    /// borrow would keep the lender live past its own last use.
+    fn borrowOutlivesLender(self: *BorrowPlaces, slice: LenderBorrow, lender: u32, target: u32) SolveError!bool {
+        const allocator = self.solver.allocator;
+        if (self.order == null or self.order_proc != slice.proc) {
+            if (self.order) |*order| order.deinit();
+            self.order = null;
+            self.order = try UseOrder.initFromStore(allocator, self.solver.store, @as(LIR.LirProcSpecId, @fromBackingInt(slice.proc)));
+            self.order_proc = slice.proc;
+        }
+        if (!try self.restReadAfter(lender, target, @backingInt(slice.stmt), false)) return true;
+        self.through.clearRetainingCapacity();
+        try self.through.append(allocator, target);
+        while (self.through.pop()) |member| {
+            if (builtin.is_test) dead_lender_members += 1;
+            const local: LIR.LocalId = @fromBackingInt(@intCast(self.solver.domain.localAt(member)));
+            for (self.order.?.topology.reads_of.row(local)) |read| {
+                if (!try self.restReadAfter(lender, target, read, true)) return true;
+            }
+            try self.through.appendSlice(allocator, self.borrowers.row(member));
+        }
+        return false;
+    }
+
+    /// Whether a member of `lender`'s place that does not borrow through
+    /// `target` is read after the statement `from`, or, when `inclusive`, by
+    /// `from` itself.
+    fn restReadAfter(self: *BorrowPlaces, lender: u32, target: u32, from: u32, inclusive: bool) SolveError!bool {
+        const allocator = self.solver.allocator;
+        self.rest.clearRetainingCapacity();
+        try self.rest.appendSlice(allocator, self.merges.row(self.binding.leader[target]));
+        try self.rest.append(allocator, lender);
+        while (self.rest.pop()) |member| {
+            if (member == target) continue;
+            if (builtin.is_test) dead_lender_members += 1;
+            const local: LIR.LocalId = @fromBackingInt(@intCast(self.solver.domain.localAt(member)));
+            if (inclusive and self.order.?.reads(from, local)) return true;
+            if (try self.order.?.usesAfter(from, local)) return true;
+            try self.rest.appendSlice(allocator, self.borrowers.row(member));
+        }
+        return false;
+    }
+};
 
 /// Whether a local bound more than once must own its unit whatever its
 /// occurrences demand: a rebound local, or a join parameter that a fresh
@@ -8891,6 +8991,55 @@ test "binding: a borrow chain from a twice-bound local anchors on its first link
     try testing.expect(!solution.isBorrowed(view));
     try testing.expect(solution.isBorrowed(result));
     try testing.expectEqual(view, solution.leaderOf(result));
+}
+
+/// Solves a procedure that wraps a list in `depth` nested one-field
+/// aggregates and reads only the outermost, checks that each takes the unit
+/// of the one inside it, and returns the place members visited.
+fn nestedBorrowMembers(depth: usize) (SolveError || error{TestUnexpectedResult})!usize {
+    const allocator = std.testing.allocator;
+    var f = try UniquenessTest.init();
+    defer f.deinit();
+    const wrapper = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = f.list }});
+    const param = try f.local(wrapper);
+    const reader = try f.proc(&.{param}, try f.ret(param), wrapper);
+
+    const wrapped = try allocator.alloc(LIR.LocalId, depth + 1);
+    defer allocator.free(wrapped);
+    wrapped[0] = try f.local(f.list);
+    for (wrapped[1..]) |*local| local.* = try f.local(wrapper);
+    const result = try f.local(.u64);
+    var body = try f.ret(result);
+    body = try f.store.addCFStmt(.{ .assign_literal = .{ .target = result, .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } }, .next = body } }, .test_fixture);
+    const read = try f.local(wrapper);
+    body = try f.call(read, reader, &.{wrapped[depth]}, body);
+    var level = depth;
+    while (level > 0) : (level -= 1) {
+        body = try f.store.addCFStmt(.{ .assign_struct = .{
+            .target = wrapped[level],
+            .fields = try f.store.addLocalSpan(&.{wrapped[level - 1]}),
+            .next = body,
+        } }, .test_fixture);
+    }
+    body = try f.store.addCFStmt(.{ .assign_list = .{ .target = wrapped[0], .elems = LIR.LocalSpan.empty(), .next = body } }, .test_fixture);
+    const root = try f.proc(&.{}, body, .u64);
+
+    const rc_local = try allocator.alloc(bool, f.store.localCount());
+    defer allocator.free(rc_local);
+    @memset(rc_local, true);
+    rc_local[@backingInt(result)] = false;
+    const before = dead_lender_members;
+    var solution = try solve(allocator, &f.store, &f.layouts, rc_local, &.{root}, true);
+    defer solution.deinit();
+    for (wrapped) |local| try std.testing.expect(!solution.isBorrowed(local));
+    return dead_lender_members - before;
+}
+
+test "binding: a unit passes down a chain of nested borrows in work linear in the chain" {
+    const small = try nestedBorrowMembers(32);
+    const large = try nestedBorrowMembers(256);
+    try std.testing.expect(small > 0);
+    try std.testing.expect(large <= small * 9);
 }
 
 test "ordered-use inventory transfer cleans up on allocation failure" {

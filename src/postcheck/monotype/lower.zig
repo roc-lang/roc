@@ -20655,6 +20655,9 @@ const BodyDraftStore = struct {
     impossibility_proofs: std.ArrayList(RuntimeImpossibilityProof),
     impossibility_proof_ids: std.ArrayList(RuntimeImpossibilityProofId),
     expr_impossibility_proofs: ImpossibilityProofColumn,
+    /// What `exprEvaluationIsUnobservable` settled for a constructor it
+    /// looked inside.
+    unobservable_exprs: collections.DenseMap(DraftExprId, bool),
     pat_impossibility_proofs: ImpossibilityProofColumn,
     stmt_impossibility_proofs: ImpossibilityProofColumn,
     nested_specs: std.ArrayList(DraftNestedSpec),
@@ -20854,6 +20857,7 @@ const BodyDraftStore = struct {
             .impossibility_proofs = .empty,
             .impossibility_proof_ids = .empty,
             .expr_impossibility_proofs = .{},
+            .unobservable_exprs = collections.DenseMap(DraftExprId, bool).init(allocator),
             .pat_impossibility_proofs = .{},
             .stmt_impossibility_proofs = .{},
             .nested_specs = .empty,
@@ -21050,6 +21054,7 @@ const BodyDraftStore = struct {
         self.stmt_impossibility_proofs.deinit(self.allocator);
         self.pat_impossibility_proofs.deinit(self.allocator);
         self.expr_impossibility_proofs.deinit(self.allocator);
+        self.unobservable_exprs.deinit();
         self.impossibility_proof_ids.deinit(self.allocator);
         self.impossibility_proofs.deinit(self.allocator);
         if (self.program_type_relocation) |*relocation| relocation.deinit();
@@ -21973,6 +21978,7 @@ const BodyDraftStore = struct {
         self.impossibility_proofs.clearRetainingCapacity();
         self.impossibility_proof_ids.clearRetainingCapacity();
         self.expr_impossibility_proofs.clearRetainingCapacity();
+        self.unobservable_exprs.clearRetainingCapacity();
         self.pat_impossibility_proofs.clearRetainingCapacity();
         self.stmt_impossibility_proofs.clearRetainingCapacity();
 
@@ -24283,6 +24289,9 @@ const InstantiatingNodeMap = struct {
     building_inline: [inline_building_cap]BuildingEntry = undefined,
     building_len: u32 = 0,
     building_overflow: std.ArrayListUnmanaged(BuildingEntry) = .empty,
+    /// Each overflow entry's position by key. A type nested deep in another
+    /// keeps every level building at once, so the overflow is not scanned.
+    overflow_index: collections.DenseMapUnmanaged(checked.CheckedTypeId, u32) = .empty,
 
     fn init(allocator: Allocator) InstantiatingNodeMap {
         return .{
@@ -24292,6 +24301,7 @@ const InstantiatingNodeMap = struct {
 
     fn deinit(self: *InstantiatingNodeMap) void {
         self.building_overflow.deinit(self.completed.allocator);
+        self.overflow_index.deinit(self.completed.allocator);
         self.completed.deinit();
     }
 
@@ -24304,6 +24314,7 @@ const InstantiatingNodeMap = struct {
     fn clearRetainingCapacity(self: *InstantiatingNodeMap) void {
         self.building_len = 0;
         self.building_overflow.clearRetainingCapacity();
+        self.overflow_index.clearRetainingCapacity();
         self.completed.clearRetainingCapacity();
     }
 
@@ -24322,19 +24333,20 @@ const InstantiatingNodeMap = struct {
         return self.building_inline[0..self.building_len];
     }
 
-    inline fn buildingSliceMut(self: *InstantiatingNodeMap) []BuildingEntry {
-        if (self.usingOverflow()) return self.building_overflow.items;
-        return self.building_inline[0..self.building_len];
+    /// The position of `key`'s building entry in `buildingSlice`.
+    fn buildingPosition(self: *const InstantiatingNodeMap, key: checked.CheckedTypeId) ?usize {
+        if (self.usingOverflow()) return if (self.overflow_index.get(key)) |position| position else null;
+        var i: usize = self.building_len;
+        while (i > 0) {
+            i -= 1;
+            if (self.building_inline[i].key == key) return i;
+        }
+        return null;
     }
 
     fn get(self: *const InstantiatingNodeMap, key: checked.CheckedTypeId) ?InstantiatingNode {
         if (self.building_len != 0) {
-            const slice = self.buildingSlice();
-            var i = slice.len;
-            while (i > 0) {
-                i -= 1;
-                if (slice[i].key == key) return .{ .building = slice[i].value };
-            }
+            if (self.buildingPosition(key)) |position| return .{ .building = self.buildingSlice()[position].value };
         }
         return .{ .node = self.completed.get(key) orelse return null };
     }
@@ -24344,27 +24356,29 @@ const InstantiatingNodeMap = struct {
     }
 
     fn putBuilding(self: *InstantiatingNodeMap, key: checked.CheckedTypeId, reserved: ?NodeId) Allocator.Error!void {
-        const slice = self.buildingSliceMut();
-        var i = slice.len;
-        while (i > 0) {
-            i -= 1;
-            if (slice[i].key == key) {
-                slice[i].value = reserved;
-                return;
+        const allocator = self.completed.allocator;
+        if (self.buildingPosition(key)) |position| {
+            if (self.usingOverflow()) {
+                self.building_overflow.items[position].value = reserved;
+            } else {
+                self.building_inline[position].value = reserved;
             }
-        }
-        if (self.usingOverflow()) {
-            try self.building_overflow.append(self.completed.allocator, .{ .key = key, .value = reserved });
-            self.building_len += 1;
             return;
         }
-        if (self.building_len < inline_building_cap) {
+        if (!self.usingOverflow() and self.building_len < inline_building_cap) {
             self.building_inline[self.building_len] = .{ .key = key, .value = reserved };
             self.building_len += 1;
             return;
         }
-        try self.building_overflow.ensureTotalCapacity(self.completed.allocator, inline_building_cap + 1);
-        self.building_overflow.appendSliceAssumeCapacity(self.building_inline[0..inline_building_cap]);
+        try self.building_overflow.ensureUnusedCapacity(allocator, inline_building_cap + 1);
+        if (!self.usingOverflow()) {
+            for (self.building_inline[0..inline_building_cap], 0..) |entry, position| {
+                try self.overflow_index.put(allocator, entry.key, @intCast(position));
+            }
+        }
+        const position: usize = if (self.usingOverflow()) self.building_overflow.items.len else inline_building_cap;
+        try self.overflow_index.put(allocator, key, @intCast(position));
+        if (!self.usingOverflow()) self.building_overflow.appendSliceAssumeCapacity(self.building_inline[0..inline_building_cap]);
         self.building_overflow.appendAssumeCapacity(.{ .key = key, .value = reserved });
         self.building_len += 1;
     }
@@ -24372,17 +24386,14 @@ const InstantiatingNodeMap = struct {
     fn removeBuilding(self: *InstantiatingNodeMap, key: checked.CheckedTypeId) bool {
         if (self.building_len == 0) return false;
         if (self.usingOverflow()) {
-            const items = self.building_overflow.items;
-            var i = items.len;
-            while (i > 0) {
-                i -= 1;
-                if (items[i].key == key) {
-                    _ = self.building_overflow.swapRemove(i);
-                    self.building_len -= 1;
-                    return true;
-                }
+            const removed = self.overflow_index.fetchRemove(key) orelse return false;
+            _ = self.building_overflow.swapRemove(removed.value);
+            if (removed.value < self.building_overflow.items.len) {
+                const moved = self.building_overflow.items[removed.value].key;
+                self.overflow_index.getPtr(moved).?.* = removed.value;
             }
-            return false;
+            self.building_len -= 1;
+            return true;
         }
         var i: usize = self.building_len;
         while (i > 0) {
@@ -24414,7 +24425,7 @@ const InstantiatingNodeMap = struct {
     /// Record a completed node that was never registered as `.building`.
     fn putCompletedOnly(self: *InstantiatingNodeMap, key: checked.CheckedTypeId, node: NodeId) Allocator.Error!void {
         if (std.debug.runtime_safety) {
-            for (self.buildingSlice()) |entry| std.debug.assert(entry.key != key);
+            std.debug.assert(self.buildingPosition(key) == null);
         }
         try self.completed.putPermanent(key, node);
     }
@@ -55819,23 +55830,21 @@ const BodyContext = struct {
     ) Allocator.Error![]RecordFieldBind {
         const source_index_of_slot = try self.allocator.alloc(?usize, lowered.len);
         defer self.allocator.free(source_index_of_slot);
-        var in_source_order = true;
-        var previous: ?usize = null;
         var supplied: usize = 0;
         for (lowered, source_index_of_slot) |field, *source_index| {
-            const index = for (source_names, 0..) |name, position| {
+            source_index.* = for (source_names, 0..) |name, position| {
                 if (name == field.name) break position;
             } else null;
-            if (index != null) supplied += 1;
-            source_index.* = if (index != null and !(try self.exprEvaluationIsUnobservable(field.value))) index else null;
-            const ordered_index = source_index.* orelse continue;
-            if (previous) |prev| {
-                if (ordered_index < prev) in_source_order = false;
-            }
-            previous = ordered_index;
+            if (source_index.* != null) supplied += 1;
         }
         if (supplied != source_names.len) Common.invariant("record constructor did not lay out every supplied field");
-        if (in_source_order) return &.{};
+        // When the whole layout order follows the source, so does every part
+        // of it, whichever values are observable.
+        if (slotsFollowSource(source_index_of_slot)) return &.{};
+        for (lowered, source_index_of_slot) |field, *source_index| {
+            if (source_index.* != null and try self.exprEvaluationIsUnobservable(field.value)) source_index.* = null;
+        }
+        if (slotsFollowSource(source_index_of_slot)) return &.{};
 
         const by_source = try self.allocator.alloc(?RecordFieldBind, source_names.len);
         defer self.allocator.free(by_source);
@@ -55859,15 +55868,40 @@ const BodyContext = struct {
         return binds;
     }
 
+    /// Whether the slots that hold a source index hold them in ascending
+    /// order.
+    fn slotsFollowSource(source_index_of_slot: []const ?usize) bool {
+        var previous: usize = 0;
+        for (source_index_of_slot) |maybe_index| {
+            const index = maybe_index orelse continue;
+            if (index < previous) return false;
+            previous = index;
+        }
+        return true;
+    }
+
     /// Whether evaluating `root` can have no observable effect: it reads
     /// locals and builds values from literals and closures, and so cannot
     /// crash, call, print, or diverge. Moving such
     /// an evaluation before or after any other cannot be observed.
+    ///
+    /// Every record around a constructor asks about it again, so the answer
+    /// for each `root` is kept and nested constructors are looked inside
+    /// once. An answer that rests on a reservation another phase has yet to
+    /// fill is not kept. A kept `true` stays true: nothing it looked at is a
+    /// reservation or carries statements, so an in-place rewrite of one can
+    /// only make it a read of a local. A kept `false` may outlast such a
+    /// rewrite, which keeps an order nothing can observe.
     fn exprEvaluationIsUnobservable(self: *BodyContext, root: DraftExprId) Allocator.Error!bool {
         var work: std.ArrayList(DraftExprId) = .empty;
         defer work.deinit(self.allocator);
         try work.append(self.allocator, root);
         while (work.pop()) |expr_id| {
+            if (self.draft.unobservable_exprs.get(expr_id)) |unobservable| {
+                if (unobservable) continue;
+                try self.draft.unobservable_exprs.put(root, false);
+                return false;
+            }
             switch (self.draft.exprs.items[@backingInt(expr_id)].data) {
                 .local,
                 .unit,
@@ -55890,6 +55924,7 @@ const BodyContext = struct {
                 },
                 .pending_deferred,
                 .@"unreachable",
+                => return false,
                 .def_ref,
                 .static_data_candidate,
                 .comptime_value,
@@ -55924,9 +55959,13 @@ const BodyContext = struct {
                 .expect_err,
                 .expect,
                 .literal_rejected,
-                => return false,
+                => {
+                    try self.draft.unobservable_exprs.put(root, false);
+                    return false;
+                },
             }
         }
+        try self.draft.unobservable_exprs.put(root, true);
         return true;
     }
 
