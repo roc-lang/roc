@@ -16106,7 +16106,7 @@ the body's value crosses the explicit return boundary exactly as a `?` return
 does: the checker records the composed `Try` as what the body delivers at
 the return (`lambdaDeliveredReturnType`), Monotype
 lowers such a body at its own type inside the same explicit return node a `?`
-return uses (`BodyContext.lowerLambdaBodyAtCell`), Lambda Solved relates that
+return uses (`BodyContext.returnedValueOwnCell`), Lambda Solved relates that
 value to the return as it relates any return, and `.boxy` joins the two
 checked types' rows (Row Joins). No lowering stage reconstructs the relation
 from the two types on its own.
@@ -16215,9 +16215,16 @@ flows no value across the return boundary.
 Monotype dispatches on the checked return context: a `try_suffix` return lowers
 its value at the source's checked type and retains the active specialization's
 return cell as the boundary target. Constructor preparation must not propagate
-that wider target into the source error payload. Ordinary returns continue to
-lower with the active return cell as their expected type. Lambda Solved and LIR
-consume the retained source/target relation to convert the returned value.
+that wider target into the source error payload. An ordinary return follows the
+rule a composed body does (`BodyContext.returnedValueOwnCell`). When its checked
+type is the function's checked result, it lowers with the active return cell as
+its expected type. Ordinary returns that settled the body have the body's type,
+which the composed result includes rather than equals, so relating such a value
+to the return cell would write the composed tags back into its row. It lowers at
+its own checked type and crosses the return boundary, unless every value it ends
+in takes the result's row (Closed Result Rows At Template Boundaries). Lambda
+Solved and LIR consume the retained source/target relation to convert the
+returned value.
 
 The accepted side is pinned by
 `test/snapshots/try_tag_wrapped_shared_err_var.md`,

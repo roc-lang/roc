@@ -34675,29 +34675,37 @@ const BodyContext = struct {
             ) };
             return lowering;
         }
-        // A body whose checked type is not the
-        // function's checked result is a composed `?` result (design.md "Try
-        // Return-Row Composition"). When every value it ends in takes the
-        // result's row—a direct call whose callee is specialized at that
-        // row, or a construction—it is lowered at the result's cell; otherwise
-        // it is lowered at its own type's cell and returned across the
-        // function's return boundary.
-        if (try self.checkedExprDivergesInLoweredRuntime(ExprSite.read(checked_body))) {
-            lowering.body = .{ .child = .{ .cell = body_ret_cell, .return_boundary = false } };
-            return lowering;
-        }
-        const body_ty = checkedExpr(self.view, ExprSite.read(checked_body)).ty;
-        if (resolvedPayload(self.view, body_ty).root == resolvedPayload(self.view, fn_ret_ty).root or
-            try self.coercedValueTakesRow(ExprSite.read(checked_body), lowering.declared_ret_node))
-        {
-            lowering.body = .{ .child = .{ .cell = body_ret_cell, .return_boundary = false } };
-            return lowering;
-        }
+        const own_cell = try self.returnedValueOwnCell(ExprSite.read(checked_body), lambda_id, body_ret_cell);
         lowering.body = .{ .child = .{
-            .cell = DraftTypeCell.fromGraphNode(try self.lowerTypeNode(body_ty)),
-            .return_boundary = true,
+            .cell = own_cell orelse body_ret_cell,
+            .return_boundary = own_cell != null,
         } };
         return lowering;
+    }
+
+    /// The cell a value delivered to its lambda's result lowers at when that
+    /// is not the result's own cell: the cell of the value's checked type,
+    /// from which it crosses the function's explicit return boundary.
+    ///
+    /// The body and every ordinary `return` can have a checked type that is
+    /// not the function's checked result: a composed `?` result includes their
+    /// row rather than equals it (design.md "Try Return-Row Composition").
+    /// When every value such an expression ends in takes the result's row—a
+    /// direct call whose callee is specialized at that row, or a
+    /// construction—it lowers at the result's cell all the same. So does a
+    /// diverging expression, which delivers nothing.
+    fn returnedValueOwnCell(
+        self: *BodyContext,
+        value: ExprSite,
+        lambda_id: ExprSite,
+        ret_cell: DraftTypeCell,
+    ) Allocator.Error!?DraftTypeCell {
+        const value_ty = checkedExpr(self.view, value).ty;
+        const fn_ret_ty = self.checkedFunctionType(checkedExpr(self.view, lambda_id).ty).ret;
+        if (resolvedPayload(self.view, value_ty).root == resolvedPayload(self.view, fn_ret_ty).root) return null;
+        if (try self.checkedExprDivergesInLoweredRuntime(value)) return null;
+        if (try self.coercedValueTakesRow(value, try ret_cell.toGraphNode(self.graph))) return null;
+        return DraftTypeCell.fromGraphNode(try self.lowerTypeNode(value_ty));
     }
 
     fn freeLambdaLoweringArgs(self: *BodyContext, lowering: *LambdaLowering) void {
@@ -38305,7 +38313,11 @@ const BodyContext = struct {
         // the explicit return boundary can convert it to the target.
         return switch (task.context) {
             .try_suffix => requestLowerTask(self, .{ .expr = .{ .expr = task.expr } }),
-            .return_expr => requestLowerChild(self, task.expr, target.cell),
+            .return_expr => requestLowerChild(
+                self,
+                task.expr,
+                try self.returnedValueOwnCell(task.expr, task.lambda, target.cell) orelse target.cell,
+            ),
         };
     }
 
@@ -68857,11 +68869,9 @@ const BodyContext = struct {
     }
 
     /// Lower a lambda body at its function's return cell once every
-    /// materialized argument is bound. A body whose
-    /// checked type is not the function's checked result lowers at its own
-    /// type's cell: its residual error extension is shared with the return
-    /// row and settles when the return settles. It crosses the explicit
-    /// return boundary once lowered.
+    /// materialized argument is bound. A body that lowers at its own type's
+    /// cell (`returnedValueOwnCell`) crosses the explicit return boundary once
+    /// lowered.
     fn materializedLambdaBodyStep(
         self: *BodyContext,
         task: *MaterializeTask,
@@ -68869,15 +68879,8 @@ const BodyContext = struct {
         checked_body: ExprSite,
         ret_cell: DraftTypeCell,
     ) Allocator.Error!LowerStep {
-        if (try self.checkedExprDivergesInLoweredRuntime(checked_body)) {
+        const body_cell = try self.returnedValueOwnCell(checked_body, lambda_id, ret_cell) orelse
             return requestLowerChild(self, checked_body, ret_cell);
-        }
-        const body_ty = checkedExpr(self.view, checked_body).ty;
-        const fn_ret_ty = self.checkedFunctionType(checkedExpr(self.view, lambda_id).ty).ret;
-        if (resolvedPayload(self.view, body_ty).root == resolvedPayload(self.view, fn_ret_ty).root) {
-            return requestLowerChild(self, checked_body, ret_cell);
-        }
-        const body_cell = DraftTypeCell.fromGraphNode(try self.lowerTypeNode(body_ty));
         task.return_boundary = ret_cell;
         return requestLowerChild(self, checked_body, body_cell);
     }
