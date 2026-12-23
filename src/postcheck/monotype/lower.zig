@@ -2752,7 +2752,9 @@ const SpecEvidenceTarget = struct {
     /// target's root nor its requirement's callable reaches. It is consumed
     /// when the target specializes and is not part of the evidence's
     /// identity: those variables are determined by the selected targets, and
-    /// the specialization is keyed by its completed substitution.
+    /// the specialization is keyed by its completed substitution. Evidence
+    /// that differs in it is therefore equal but not interchangeable
+    /// (`specEvidenceInterchangeable`).
     substitution: ?EvidenceTargetSubstitution = null,
     callable_contracts: []const SpecEvidence = &.{},
 };
@@ -2813,9 +2815,9 @@ fn evidenceContractRelatesAnything(contract: []const SpecEvidence) bool {
     return false;
 }
 
-/// Hash the parts of `entry` that `specEvidenceShallowEql` compares directly,
-/// so evidence that compares equal hashes equal.
-fn hashSpecEvidenceShallow(hasher: *std.hash.Wyhash, entry: SpecEvidence) void {
+/// Hash parts of `entry` itself that `specEvidenceInterchangeable` compares,
+/// so interchangeable evidence hashes equal.
+fn hashSpecEvidenceShallow(hasher: *std.hash.Wyhash, entry: SpecEvidence) Allocator.Error!void {
     const header = [_]u32{ @backingInt(std.meta.activeTag(entry)), @intCast(evidenceCallableContracts(entry).len) };
     hasher.update(std.mem.asBytes(&header));
     switch (entry) {
@@ -2828,6 +2830,12 @@ fn hashSpecEvidenceShallow(hasher: *std.hash.Wyhash, entry: SpecEvidence) void {
                 @intFromBool(target.local_proc_context != null),
             };
             hasher.update(std.mem.asBytes(&identity));
+            if (target.substitution) |substitution| switch (substitution) {
+                .checked => |checked_subst| for (checked_subst.tys) |ty| {
+                    hasher.update(std.mem.asBytes(&try checked_subst.view.types.canonicalId(ty)));
+                },
+                .recorded => |recorded| hasher.update(std.mem.asBytes(&@intFromPtr(recorded))),
+            };
         },
         .from_callable => |use| hasher.update(&.{@intFromBool(use.independent_callable)}),
         .from_scheme => |index| hasher.update(std.mem.asBytes(&index)),
@@ -4614,13 +4622,43 @@ fn functionRequestNode(
 
 const SpecEvidencePair = struct { a: SpecEvidence, b: SpecEvidence };
 
+const SpecEvidenceComparison = enum {
+    /// Whether two entries are one evidence for a specialization's identity,
+    /// which a target's carried substitution is not part of.
+    identity,
+    /// Whether either entry can replace the other wherever evidence is
+    /// consumed: equal in identity, carrying the same substitutions.
+    interchangeable,
+};
+
+/// Whether two evidence entries are equal in identity. Equal entries can
+/// carry different target substitutions, so equality alone never lets one
+/// replace the other.
 fn specEvidenceEql(allocator: Allocator, a: SpecEvidence, b: SpecEvidence) Allocator.Error!bool {
     return try specEvidenceVectorEql(allocator, &.{a}, &.{b});
 }
 
+fn specEvidenceVectorEql(allocator: Allocator, a: []const SpecEvidence, b: []const SpecEvidence) Allocator.Error!bool {
+    return try compareSpecEvidenceVectors(allocator, .identity, a, b);
+}
+
+/// Whether either evidence entry can replace the other.
+fn specEvidenceInterchangeable(allocator: Allocator, a: SpecEvidence, b: SpecEvidence) Allocator.Error!bool {
+    return try specEvidenceVectorInterchangeable(allocator, &.{a}, &.{b});
+}
+
+fn specEvidenceVectorInterchangeable(allocator: Allocator, a: []const SpecEvidence, b: []const SpecEvidence) Allocator.Error!bool {
+    return try compareSpecEvidenceVectors(allocator, .interchangeable, a, b);
+}
+
 /// Nested evidence follows type nesting, so pairs are compared from a
 /// worklist rather than by recursion.
-fn specEvidenceVectorEql(allocator: Allocator, a: []const SpecEvidence, b: []const SpecEvidence) Allocator.Error!bool {
+fn compareSpecEvidenceVectors(
+    allocator: Allocator,
+    comptime comparison: SpecEvidenceComparison,
+    a: []const SpecEvidence,
+    b: []const SpecEvidence,
+) Allocator.Error!bool {
     if (a.len != b.len) return false;
     if (a.ptr == b.ptr) return true;
     // Most comparisons queue a few pairs; those stay on the stack.
@@ -4632,6 +4670,41 @@ fn specEvidenceVectorEql(allocator: Allocator, a: []const SpecEvidence, b: []con
     for (a, b) |a_entry, b_entry| try pending.append(pending_allocator, .{ .a = a_entry, .b = b_entry });
     while (pending.pop()) |pair| {
         if (!try specEvidenceShallowEql(pending_allocator, pair.a, pair.b, &pending)) return false;
+        if (comparison == .interchangeable and pair.a == .target) {
+            if (!try targetSubstitutionsInterchangeable(pair.a.target.substitution, pair.b.target.substitution)) return false;
+        }
+    }
+    return true;
+}
+
+/// Whether two targets carry the same substitution. A recorded substitution
+/// holds the cells of the one materialization that recorded it, so it is
+/// itself alone.
+fn targetSubstitutionsInterchangeable(a: ?EvidenceTargetSubstitution, b: ?EvidenceTargetSubstitution) Allocator.Error!bool {
+    const a_subst = a orelse return b == null;
+    const b_subst = b orelse return false;
+    return switch (a_subst) {
+        .checked => |a_checked| switch (b_subst) {
+            .checked => |b_checked| try checkedTargetSubstitutionEql(a_checked, b_checked),
+            .recorded => false,
+        },
+        .recorded => |a_recorded| switch (b_subst) {
+            .checked => false,
+            .recorded => |b_recorded| a_recorded == b_recorded,
+        },
+    };
+}
+
+fn checkedTargetSubstitutionEql(a: CheckedTargetSubstitution, b: CheckedTargetSubstitution) Allocator.Error!bool {
+    if (!moduleBytesEqual(a.view.key.bytes, b.view.key.bytes)) return false;
+    if (a.alias) |a_alias| {
+        const b_alias = b.alias orelse return false;
+        if (!moduleBytesEqual(a_alias.view.key.bytes, b_alias.view.key.bytes)) return false;
+        if (!std.meta.eql(a_alias.alias, b_alias.alias)) return false;
+    } else if (b.alias != null) return false;
+    if (a.tys.len != b.tys.len) return false;
+    for (a.tys, b.tys) |a_ty, b_ty| {
+        if (!try a.view.types.sameType(a_ty, b_ty)) return false;
     }
     return true;
 }
@@ -6927,7 +7000,7 @@ const Builder = struct {
     function_scan_path: collections.DenseMap(Type.TypeId, void),
     /// Resolved copies of symbolic callable evidence vectors, by callee
     /// template. Repeated requests over the same open leaves resolve every
-    /// slot identically, so they read an equal copy back instead of
+    /// slot identically, so they read an interchangeable copy back instead of
     /// allocating another identical vector.
     resolved_callable_vectors: collections.AutoChainedBuckets(u64, []const SpecEvidence),
     /// Nested-fn specialization records keyed by function id; the durable
@@ -58220,7 +58293,8 @@ const BodyContext = struct {
         if (replacements.items.len == 0) return evidence;
         // Evidence can be shared with another request or lexical frame, so it
         // is never written in place. A request that resolves every slot the
-        // way the previous request over this vector did reads that copy back.
+        // way an earlier request over an interchangeable vector did reads that
+        // copy back.
         // The callee template is identified by its module and its evidence
         // parameter row, which every request over it shares.
         // The key also folds in each resolved entry's shallow identity, so a
@@ -58231,9 +58305,9 @@ const BodyContext = struct {
         var next_hashed: usize = 0;
         for (evidence, 0..) |source_entry, index| {
             if (next_hashed < replacements.items.len and replacements.items[next_hashed].index == index) {
-                hashSpecEvidenceShallow(&key_hasher, replacements.items[next_hashed].entry);
+                try hashSpecEvidenceShallow(&key_hasher, replacements.items[next_hashed].entry);
                 next_hashed += 1;
-            } else hashSpecEvidenceShallow(&key_hasher, source_entry);
+            } else try hashSpecEvidenceShallow(&key_hasher, source_entry);
         }
         const key = key_hasher.final();
         var candidates = self.builder.resolved_callable_vectors.get(key);
@@ -58242,9 +58316,9 @@ const BodyContext = struct {
             var next_replacement: usize = 0;
             for (candidate, evidence, 0..) |cached_entry, source_entry, index| {
                 if (next_replacement < replacements.items.len and replacements.items[next_replacement].index == index) {
-                    if (!try specEvidenceEql(self.allocator, cached_entry, replacements.items[next_replacement].entry)) break :reuse;
+                    if (!try specEvidenceInterchangeable(self.allocator, cached_entry, replacements.items[next_replacement].entry)) break :reuse;
                     next_replacement += 1;
-                } else if (!try specEvidenceEql(self.allocator, cached_entry, source_entry)) break :reuse;
+                } else if (!try specEvidenceInterchangeable(self.allocator, cached_entry, source_entry)) break :reuse;
             }
             return candidate;
         }
@@ -58902,12 +58976,8 @@ const BodyContext = struct {
                 .target => |target| .{ .target = try self.finishEvidenceTarget(site_view, target, purpose) },
                 .contracts => |primary| blk: {
                     const original = evidenceCallableContracts(primary);
-                    var changed: ?[]SpecEvidence = if (original.len == finished.out.len) null else try arena.alloc(SpecEvidence, finished.out.len);
-                    for (finished.out, 0..) |entry, index| {
-                        if (changed == null and !try specEvidenceEql(self.allocator, original[index], entry)) changed = try arena.dupe(SpecEvidence, original);
-                        if (changed) |contracts| contracts[index] = entry;
-                    }
-                    break :blk try withCallableContracts(arena, primary, changed orelse original);
+                    const unchanged = try specEvidenceVectorInterchangeable(self.allocator, original, finished.out);
+                    break :blk try withCallableContracts(arena, primary, if (unchanged) original else finished.out);
                 },
             };
         }
@@ -75048,6 +75118,35 @@ test "specialization evidence equality includes exact target instantiation" {
     var unresolved_nested = exact;
     unresolved_nested.nested = .synthesize;
     try std.testing.expect(!try specEvidenceEql(std.testing.allocator, .{ .target = &exact }, .{ .target = &unresolved_nested }));
+
+    // A carried substitution is not part of the evidence's identity, but a
+    // consumer reads it, so targets that differ in it cannot replace each
+    // other, wherever in the evidence they are.
+    var carried = exact;
+    carried.substitution = .{ .checked = .{ .view = instantiation_view, .tys = &.{check.CheckedTypeIds.fromSynthesized(8)} } };
+    var carried_fresh = exact;
+    carried_fresh.substitution = .{ .checked = .{ .view = instantiation_view, .tys = &.{check.CheckedTypeIds.fromSynthesized(10)} } };
+    var carried_other = exact;
+    carried_other.substitution = .{ .checked = .{ .view = instantiation_view, .tys = &.{check.CheckedTypeIds.fromSynthesized(9)} } };
+    var first_recorded: RecordedTargetSubstitution = .{ .sealed = &.{} };
+    var second_recorded: RecordedTargetSubstitution = .{ .sealed = &.{} };
+    var recorded = exact;
+    recorded.substitution = .{ .recorded = &first_recorded };
+    var recorded_other = exact;
+    recorded_other.substitution = .{ .recorded = &second_recorded };
+    try std.testing.expect(try specEvidenceInterchangeable(std.testing.allocator, .{ .target = &carried }, .{ .target = &carried_fresh }));
+    try std.testing.expect(try specEvidenceInterchangeable(std.testing.allocator, .{ .target = &recorded }, .{ .target = &recorded }));
+    for ([_]*const SpecEvidenceTarget{ &carried_other, &recorded, &exact }) |other| {
+        try std.testing.expect(try specEvidenceEql(std.testing.allocator, .{ .target = &carried }, .{ .target = other }));
+        try std.testing.expect(!try specEvidenceInterchangeable(std.testing.allocator, .{ .target = &carried }, .{ .target = other }));
+    }
+    try std.testing.expect(!try specEvidenceInterchangeable(std.testing.allocator, .{ .target = &recorded }, .{ .target = &recorded_other }));
+    var nested_carried = exact;
+    nested_carried.nested = .{ .resolved = &.{.{ .target = &carried }} };
+    var nested_carried_other = exact;
+    nested_carried_other.nested = .{ .resolved = &.{.{ .target = &carried_other }} };
+    try std.testing.expect(try specEvidenceEql(std.testing.allocator, .{ .target = &nested_carried }, .{ .target = &nested_carried_other }));
+    try std.testing.expect(!try specEvidenceInterchangeable(std.testing.allocator, .{ .target = &nested_carried }, .{ .target = &nested_carried_other }));
 
     var monomorphic = exact;
     monomorphic.instantiation = null;

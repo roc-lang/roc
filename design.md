@@ -26165,6 +26165,11 @@ existing specialization index prevents duplicate function bodies. Aggregate
 restoration neither scans nested values nor reconstructs where a function came
 from. Resolution borrows immutable evidence until an entry resolves, then copies
 the vector once for that request. An unchanged vector is returned directly.
+A request that resolves every entry as an earlier request of the same callee
+did reads the earlier copy back, when the two vectors are interchangeable: equal
+in identity and carrying the same target substitutions. A carried substitution
+is consumed, not identity, so vectors for `Pack(A)` and `Pack(B)` can be equal
+while neither can replace the other.
 Unresolved results are not memoized across instantiation-graph refinement.
 
 Boxy lowers a callable body's dictionary for such a variable from the same
