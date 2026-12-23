@@ -52483,9 +52483,12 @@ fn shareGroupSchemeDispatchRequirements(self: *Self, roots: []const BoundaryRoot
         /// one, or this one's own index.
         linked: u32,
 
-        fn representative(items: []const @This(), index: u32) u32 {
+        fn representative(items: []@This(), index: u32) u32 {
             var current = index;
-            while (items[current].linked != current) current = items[current].linked;
+            while (items[current].linked != current) {
+                items[current].linked = items[items[current].linked].linked;
+                current = items[current].linked;
+            }
             return current;
         }
     };
@@ -52526,8 +52529,16 @@ fn shareGroupSchemeDispatchRequirements(self: *Self, roots: []const BoundaryRoot
 
     const needed = try self.gpa.alloc(bool, shared.items.len);
     defer self.gpa.free(needed);
+    var held: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer held.deinit(self.gpa);
     for (roots) |root| {
         @memset(needed, false);
+        held.clearRetainingCapacity();
+        if (self.typeSchemeIndexForRoot(root.owner)) |scheme_idx| {
+            for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
+                try held.put(self.gpa, self.types.resolveVar(requirement.constraint.fn_var).var_, {});
+            }
+        }
         reached.clearRetainingCapacity();
         try self.collectReachedVars(&.{root.interface}, &reached);
         var vars = reached.keyIterator();
@@ -52537,7 +52548,9 @@ fn shareGroupSchemeDispatchRequirements(self: *Self, roots: []const BoundaryRoot
         for (shared.items, 0..) |item, index| {
             if (!needed[Shared.representative(shared.items, @intCast(index))]) continue;
             const scheme_idx = self.typeSchemeIndexForRoot(root.owner) orelse try self.ensureTypeScheme(root.owner, env.rank());
-            if (self.typeSchemeRequirementIndex(scheme_idx, item.requirement.receiver_var, item.requirement.constraint) != null) continue;
+            const callable = try held.getOrPut(self.gpa, self.types.resolveVar(item.requirement.constraint.fn_var).var_);
+            if (callable.found_existing and
+                self.typeSchemeRequirementIndex(scheme_idx, item.requirement.receiver_var, item.requirement.constraint) != null) continue;
             try self.type_schemes.items[scheme_idx].dispatch_requirements.append(self.gpa, item.requirement);
         }
     }
