@@ -47,6 +47,64 @@ token = |item| {
 	item.raw
 }
 
+CollKey := { id : U64 }.{
+	is_eq : CollKey, CollKey -> Bool
+	is_eq = |a, b| a.id == b.id
+
+	to_hash : CollKey, Hasher -> Hasher
+	to_hash = |k, hasher| Hasher.write_u64(hasher, k.id % 3)
+}
+
+static_seed_set : Set(U8)
+static_seed_set = Set.from_list([10, 11, 12, 13, 14, 15, 16, 17])
+
+check_hardening! : U8 => {}
+check_hardening! = |shift| {
+	# `#14056`: `Set.reserve` -> `ReserveAgain` under hash collisions.
+	s0 = Set.with_capacity(4).insert(make(shift)).insert(make(shift.plus_wrap(1)))
+	s1 = s0.reserve(8)
+	alias = s1
+	s2 = s1.reserve(24)
+	if s2.capacity() < s2.len() + 24 or s2 != alias or alias.to_list().any(|k| check_key(k) != Correct) or s2.to_list().any(|k| check_key(k) != Correct) {
+		crash "Set.reserve ReserveAgain failed under hash collisions"
+	}
+	s_uniq = Set.with_capacity(4).insert(make(shift.plus_wrap(2))).reserve(8).reserve(24)
+	if s_uniq.capacity() < 25 or !s_uniq.contains(make(shift.plus_wrap(2))) {
+		crash "unique colliding Set.reserve ReserveAgain failed"
+	}
+
+	# `RM+D` #3: `CollKey` (`id % 3`) delete/reinsert churn + bidirectional `from_list(to_list)`.
+	var $cs = Set.single(CollKey.{ id: 0 })
+	for i in (1.U64).until(12) {
+		$cs = $cs.insert(CollKey.{ id: i })
+	}
+	for i in (0.U64).until(6) {
+		$cs = $cs.remove(CollKey.{ id: i * 2 })
+	}
+	$cs = $cs.insert(CollKey.{ id: 0 }).insert(CollKey.{ id: 4 })
+	if $cs.len() != 8 or !$cs.contains(CollKey.{ id: 0 }) or $cs.contains(CollKey.{ id: 2 }) {
+		crash "CollKey delete/reinsert churn lost or retained wrong member"
+	}
+	rebuilt = Set.from_list($cs.to_list())
+	if rebuilt != $cs or $cs != rebuilt {
+		crash "CollKey Set failed bidirectional from_list/to_list equality"
+	}
+	if rebuilt.remove(CollKey.{ id: 0 }) == $cs {
+		crash "CollKey lost member went undetected"
+	}
+
+	# `RM+D` #3: >6-entry seed-0 static `Set` constant branched into runtime churn.
+	k_rt = 10 + (shift % 8)
+	s_churn = static_seed_set.insert(20 + (shift % 4)).remove(k_rt).insert(k_rt)
+	if static_seed_set.len() != 8 or !static_seed_set.contains(k_rt) or Set.from_list(s_churn.to_list()) != s_churn {
+		crash "static seed-0 Set failed under runtime churn"
+	}
+	Star.mark!("reserve again")
+	Star.mark!("collkey churn")
+	Star.mark!("static seed set")
+	Star.mark!("mutant:collkey lost member")
+}
+
 check! : Model.Input => {}
 check! = |input| {
 	# Prepare all possible representatives before measuring Set calls.
@@ -62,6 +120,7 @@ check! = |input| {
 		|{}| Model.run!(input, lookup, make, |k| k.raw, token, |k| k, measure!, Star.live_alloc_count!, Star.mark!),
 		|{}| Model.run_relaxed!(input, lookup, make, |k| k.raw, token, |k| k, measure!, Star.live_alloc_count!, Star.mark!),
 	)
+	check_hardening!(shift)
 	match input.initial.first() {
 		Ok(k) => {
 			key = lookup(k)
@@ -100,7 +159,7 @@ property = Fuzz.target_with!({
 		Fuzz.keep
 	},
 	show: Str.inspect,
-}).with_goals(Model.goals.append("mutant:replace representative").append("mutant:lost payload"))
+}).with_goals(Model.goals.concat(["mutant:replace representative", "mutant:lost payload", "reserve again", "collkey churn", "static seed set", "mutant:collkey lost member"]))
 
 BenchKey := { id : U64 }.{
 	is_eq : BenchKey, BenchKey -> Bool

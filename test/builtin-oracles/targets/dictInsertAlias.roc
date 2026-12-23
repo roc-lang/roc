@@ -295,6 +295,11 @@ run! = |shape, steps| {
 
 	check_alloc_invariants!(shape, U64.min(64, steps.len()))
 	DictProbe.check!(final.dict, shaped(shape, final.model), |v| (shape.value)((shape.value_raw)(v).plus_wrap(1)))
+	rebuilt = Dict.from_list(Dict.to_list(final.dict))
+	if !Dict.is_eq(final.dict, rebuilt) or !Dict.is_eq(rebuilt, final.dict) {
+		crash "Dict.from_list(to_list) (${shape.name}) failed bidirectional equality"
+	}
+	check_match_get_then_insert!(shape, final.dict, final.model)
 	if !final.aliases.is_empty() {
 		Star.mark!("retained")
 	}
@@ -302,6 +307,61 @@ run! = |shape, steps| {
 		Star.mark!("growth")
 	}
 	Star.mark!(shape.name)
+}
+
+## `#13968`: `match d.get(k) { Ok(_) => ... ; Err(_) => d.insert(...) }` must
+## preserve the caller alias across all `DictProbe` shapes.
+check_match_get_then_insert! : DictProbe.Shape(k, v), Dict(k, v), List((U16, U8)) => {}
+	where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, v.is_eq : v, v -> Bool]
+check_match_get_then_insert! = |shape, dict, model| {
+	caller_alias = dict
+	(probe_raw, new_val) = match model.first() {
+		Ok((k, v)) => (k, v.plus_wrap(5))
+		Err(_) => (0, 5)
+	}
+	probe_key = (shape.key)(probe_raw)
+	hit_branch = match dict.get(probe_key) {
+		Ok(v) => dict.insert(probe_key, (shape.value)((shape.value_raw)(v).plus_wrap(5)))
+		Err(_) => dict.insert(probe_key, (shape.value)(new_val))
+	}
+	absent_key = (shape.key)(600)
+	miss_branch = match dict.get(absent_key) {
+		Ok(_) => dict
+		Err(_) => dict.insert(absent_key, (shape.value)(77))
+	}
+	if DictProbe.inspect(caller_alias, shaped(shape, model)) != Valid {
+		crash "MatchGetThenInsert (${shape.name}) mutated caller alias"
+	}
+	if Dict.get(hit_branch, probe_key) != Ok((shape.value)(new_val)) or Dict.get(miss_branch, absent_key) != Ok((shape.value)(77)) {
+		crash "MatchGetThenInsert (${shape.name}) dropped updated entry"
+	}
+	Star.mark!("match get then insert")
+}
+
+## `#13722` & `#13748`: dead-binding / live-alias shared mutation with
+## `List(U64)` keys plus ZST `Dict({}, {})`.
+check_list_u64_keys! : U16 => {}
+check_list_u64_keys! = |initial| {
+	d0 : Dict(List(U64), U8)
+	d0 = Dict.empty().insert([1, 2], 10).insert([3, 4], 20)
+	_dead_binding = d0
+	d1 = d0.insert([1, 2], 88).insert([initial.to_u64() + 10, 99], 55).remove([3, 4])
+	if d1.get([1, 2]) != Ok(88) or d1.get([3, 4]) != Err(KeyNotFound) or Dict.from_list(d1.to_list()) != d1 {
+		crash "List(U64)-keyed Dict dead-binding mutation failed"
+	}
+	k_live = [initial.to_u64() + 5, 6]
+	d_live = Dict.empty().insert(k_live, 1.U8).insert([initial.to_u64() + 7, 8], 2)
+	kept = d_live
+	d_next = d_live.insert(k_live, 42)
+	if kept.get(k_live) != Ok(1) or d_next.get(k_live) != Ok(42) or kept == d_next {
+		crash "List(U64)-keyed Dict live-alias check failed"
+	}
+	z : Dict({}, {})
+	z = if (initial % 2 == 0) Dict.single({}, {}) else Dict.empty().insert({}, {})
+	if z.len() != 1 or z.get({}) != Ok({}) {
+		crash "ZST Dict({}, {}) check failed"
+	}
+	Star.mark!("list u64 keys")
 }
 
 test! : Input => Fuzz.Outcome
@@ -316,6 +376,7 @@ test! = |{ initial, ops }| {
 	run!(DictProbe.strings, steps)
 	run!(DictProbe.lists, steps)
 	run!(DictProbe.nested, steps)
+	check_list_u64_keys!(initial)
 	DictProbe.check_growth!(steps.len())
 	for step in steps {
 		match step {
@@ -343,7 +404,7 @@ property = Fuzz.target_with!({
 	generator: { initial: Fuzz.u16_in(0, 256), ops: steps_gen }.Fuzz,
 	test!,
 	show: Str.inspect,
-}).with_goals(DictProbe.goals.concat(["unique overwrites", "retained", "growth", "reserve", "release", "numbers", "strings", "lists", "nested", "mutant:ignored reinsert", "mutant:reserve lost entry", "mutant:rebuilt table", "mutant:grew with room"]))
+}).with_goals(DictProbe.goals.concat(["unique overwrites", "retained", "growth", "reserve", "release", "numbers", "strings", "lists", "nested", "match get then insert", "list u64 keys", "mutant:ignored reinsert", "mutant:reserve lost entry", "mutant:rebuilt table", "mutant:grew with room"]))
 
 target = Star.suite([
 	property,

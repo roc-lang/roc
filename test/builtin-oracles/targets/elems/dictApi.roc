@@ -397,10 +397,12 @@ verify! = |shape, dict, model, stop| {
 	if stopped != model.take_first(limit + 1) {
 		crash "Dict.fold_until (${shape.name}) did not stop at its Break"
 	}
-	# Equality and hashing must ignore insertion order.
+	# Equality and hashing must ignore insertion order, and round-tripping
+	# through `to_list`/`from_list` must agree in both directions.
 	reversed = DictModel.build(shape, DictModel.rev(model), 0)
-	if !(dict == reversed) or !(reversed == dict) or !Dict.is_eq(dict, reversed) {
-		crash "Dict.is_eq (${shape.name}) depends on insertion order"
+	rebuilt = Dict.from_list(dict.to_list())
+	if !(dict == reversed) or !(reversed == dict) or !Dict.is_eq(dict, reversed) or !(rebuilt == dict) or !(dict == rebuilt) {
+		crash "Dict.is_eq (${shape.name}) depends on insertion order or failed from_list/to_list round-trip"
 	}
 	if !Set.single(dict).contains(reversed) {
 		crash "equal dictionaries (${shape.name}) have different hashes"
@@ -686,6 +688,193 @@ run! = |shape, input| {
 	}
 }
 
+## `#13587`: `Dict.update` on a uniquely owned dictionary moves each present
+## `List(Str)` value into the callback uniquely so `append` and `set` mutate the
+## inner list in place with zero allocations.
+check_update_inner_list_zero_alloc! : U8 => {}
+check_update_inner_list_zero_alloc! = |seed| {
+	keys = List.from_iter((0.U64).until(4).iter()).map(|i| "u-${seed.to_str()}-${i.to_str()}-padded-beyond-small")
+	var $d = Dict.with_capacity(8)
+	for i in (0.U64).until(4) {
+		k = keys.get(i) ?? crash "missing key"
+		$d = $d.insert(k, List.with_capacity(4).append("v-${seed.to_str()}-${i.to_str()}"))
+	}
+	k0 = keys.get(0) ?? crash "missing k0"
+	k1 = keys.get(1) ?? crash "missing k1"
+	v0_init = "v-${seed.to_str()}-0"
+	v1_init = "v-${seed.to_str()}-1"
+	measurement = Star.start_measure!("update inner list")
+	$d = $d.update(
+		k0,
+		|r| match r {
+			Ok(xs) => Ok(xs.append("next"))
+			Err(Missing) => Err(Missing)
+		},
+	)
+	$d = $d.update(
+		k1,
+		|r| match r {
+			Ok(xs) => Ok(xs.set(0, "edit") ?? xs)
+			Err(Missing) => Err(Missing)
+		},
+	)
+	stats = measurement.finish!()
+	if OraclePolicy.lss_violated(stats.allocs + stats.reallocs > 0 or stats.requested_bytes > 0) {
+		crash "Dict.update inner List(Str) allocated: ${Str.inspect(stats)}"
+	}
+	if $d.get(k0) != Ok([v0_init, "next"]) or $d.get(k1) != Ok(["edit"]) {
+		crash "Dict.update inner List(Str) produced the wrong value"
+	}
+	# Alias check: a shared dictionary must copy rather than mutating the alias.
+	alias = $d
+	mutated = $d.update(
+		k0,
+		|r| match r {
+			Ok(xs) => Ok(xs.append("extra"))
+			Err(Missing) => Err(Missing)
+		},
+	)
+	if alias.get(k0) != Ok([v0_init, "next"]) or mutated.get(k0) != Ok([v0_init, "next", "extra"]) or v1_init == "" {
+		crash "Dict.update inner List(Str) mutated a shared alias"
+	}
+	if cost(1, 8, { ..stats, allocs: 1 }, Bool.True) != Copied {
+		crash "a copy during inner list update went undetected"
+	}
+	if keys.len() != 4 {
+		crash "prepared keys changed length"
+	}
+	Star.mark!("update inner list in place")
+	Star.mark!("mutant:update inner list copied")
+}
+
+## `#13748`: Zero-sized `Dict({}, {})` built dynamically from runtime state.
+check_zst_dict! : U8 => {}
+check_zst_dict! = |seed| {
+	use_single = seed % 2 == 0
+	d0 : Dict({}, {})
+	d0 = if (use_single) Dict.single({}, {}) else Dict.empty()
+	d1 = d0.insert({}, {})
+	d2 = Dict.from_list([({}, {}), ({}, {})])
+	d3 = d1.update({}, |r| if (r.is_ok()) Ok({}) else Err(Missing))
+	d4 = d1.remove({})
+	d5 = d1.clear()
+	if d1.len() != 1 or d1.is_empty() or d1 != d2 or d1.get({}) != Ok({}) or !d1.contains({}) {
+		crash "ZST Dict({}, {}) membership or equality failed"
+	}
+	if d1.to_list() != [({}, {})] or d1.keys() != [{}] or d1.values() != [{}] or d1.fold(0.U64, |acc, _, _| acc + 1) != 1 {
+		crash "ZST Dict({}, {}) iteration or fold failed"
+	}
+	if d3 != d1 or d4.len() != 0 or !d4.is_empty() or d4.get({}) != Err(KeyNotFound) or !d5.is_empty() {
+		crash "ZST Dict({}, {}) update, remove, or clear failed"
+	}
+	if Dict.to_inspect(d1) != "Dict.from_list([({}, {})])" {
+		crash "ZST Dict({}, {}) to_inspect disagreed"
+	}
+	if d1.len() == d4.len() {
+		crash "ZST Dict len failure went undetected"
+	}
+	Star.mark!("zst dict")
+	Star.mark!("mutant:zst dict len")
+}
+
+## `#13968`: `match d.get(k) { Ok(_) => ... ; Err(_) => d.insert(...) }` must not
+## mutate or drop a caller alias when the match borrows `d`.
+check_match_get_then_insert! : U8 => {}
+check_match_get_then_insert! = |seed| {
+	k_present = "mg-present-${seed.to_str()}-padded-beyond-small"
+	k_absent = "mg-absent-${seed.to_str()}-padded-beyond-small"
+	d0 = Dict.with_capacity(8).insert(k_present, ["v0"])
+	caller_alias = d0
+	hit_res = match d0.get(k_present) {
+		Ok(v) => d0.insert(k_present, v.append("v1"))
+		Err(_) => d0.insert(k_present, ["bad"])
+	}
+	miss_res = match d0.get(k_absent) {
+		Ok(v) => d0.insert(k_absent, v)
+		Err(_) => d0.insert(k_absent, ["new"])
+	}
+	if caller_alias.len() != 1 or caller_alias.get(k_present) != Ok(["v0"]) or caller_alias.get(k_absent) != Err(KeyNotFound) {
+		crash "MatchGetThenInsert mutated caller alias"
+	}
+	if hit_res.get(k_present) != Ok(["v0", "v1"]) or miss_res.get(k_absent) != Ok(["new"]) or miss_res.len() != 2 {
+		crash "MatchGetThenInsert produced wrong dictionary"
+	}
+	# Unique receiver path: `d_uniq` has no caller alias.
+	d_uniq = Dict.with_capacity(4).insert(k_present, ["u0"])
+	uniq_miss = match d_uniq.get(k_absent) {
+		Ok(_) => d_uniq
+		Err(_) => d_uniq.insert(k_absent, ["u1"])
+	}
+	if uniq_miss.len() != 2 or uniq_miss.get(k_absent) != Ok(["u1"]) {
+		crash "unique MatchGetThenInsert produced wrong dictionary"
+	}
+	if caller_alias == hit_res {
+		crash "MatchGetThenInsert alias drift went undetected"
+	}
+	Star.mark!("match get then insert")
+	Star.mark!("mutant:match get then insert alias")
+}
+
+## `#13722`: Dead-binding and live-alias shared-dict mutation with `List(U64)` keys.
+check_list_u64_keys! : U8 => {}
+check_list_u64_keys! = |seed| {
+	base = DictModel.build(DictModel.list_keys, [(0, 10), (1, 20), (2, 30)], 2)
+	_dead_binding = base
+	mutated = base.insert([1.U64, 101], 99).insert([seed.to_u64() + 3, seed.to_u64() + 103], 77).remove([0.U64, 100])
+	if mutated.get([1.U64, 101]) != Ok(99) or mutated.get([0.U64, 100]) != Err(KeyNotFound) {
+		crash "List(U64)-keyed Dict dead-binding mutation failed"
+	}
+	if Dict.from_list(mutated.to_list()) != mutated or mutated != Dict.from_list(mutated.to_list()) {
+		crash "List(U64)-keyed Dict failed from_list/to_list round-trip"
+	}
+	k0 = seed % 8
+	k1 = (seed + 1) % 8
+	d_live = DictModel.build(DictModel.list_keys, [(k0, 10), (k1, 20)], 2)
+	kept = d_live
+	after_cow = d_live.insert((DictModel.list_keys.key)(k1), 88).insert([9.U64, 109], 44)
+	if kept.len() != 2 or kept.get((DictModel.list_keys.key)(k1)) != Ok(20) or after_cow.get((DictModel.list_keys.key)(k1)) != Ok(88) {
+		crash "List(U64)-keyed Dict shared mutation corrupted kept alias"
+	}
+	if kept == after_cow {
+		crash "List(U64)-keyed Dict drift went undetected"
+	}
+	Star.mark!("list u64 keys")
+	Star.mark!("mutant:list u64 key drift")
+}
+
+## `RM+D` #3: >6-entry seed-0 static `Dict` constant branched into runtime churn,
+## plus `Dict.with_capacity(24)` -> `remove_all`/`drop_if` -> `insert_all(d, d)`.
+check_static_seed_and_self_insert_all! : U8 => {}
+check_static_seed_and_self_insert_all! = |seed| {
+	k_rt = 10 + (seed % 8)
+	d_churn = DictModel.static_seed_dict
+		.insert(20 + (seed % 5), seed)
+		.remove(k_rt)
+		.insert(k_rt, 250)
+		.keep_if(|(k, _)| k != 12)
+		.drop_if(|(k, _)| k == 13)
+		.reserve(8)
+	if DictModel.static_seed_dict.len() != 8 or DictModel.static_seed_dict.get(k_rt) != Ok(100 + (seed % 8)) {
+		crash "static seed-0 Dict constant was mutated by runtime churn"
+	}
+	if Dict.from_list(d_churn.to_list()) != d_churn or d_churn != Dict.from_list(d_churn.to_list()) {
+		crash "static seed-0 Dict runtime churn failed from_list/to_list round-trip"
+	}
+	d_cap24 : Dict(U64, U64)
+	d_cap24 = Dict.with_capacity(24 + (seed % 4).to_u64())
+	d_wc_self = Dict.insert_all(d_cap24, d_cap24)
+	d_pop = d_cap24.insert(1, 10).insert(2, 20)
+	d_ra = d_pop.remove_all(d_pop)
+	d_ra_self = Dict.insert_all(d_ra, d_ra)
+	d_di = d_pop.drop_if(|_| Bool.True)
+	d_di_self = Dict.insert_all(d_di, d_di)
+	if !d_wc_self.is_empty() or !d_ra_self.is_empty() or !d_di_self.is_empty() {
+		crash "empty self insert_all after with_capacity(24)/remove_all/drop_if produced entries"
+	}
+	Star.mark!("static seed dict")
+	Star.mark!("empty self insert_all")
+}
+
 test! : Input => Fuzz.Outcome
 test! = |input| {
 	if !valid(input) {
@@ -694,6 +883,11 @@ test! = |input| {
 	Star.expect_no_leaks!(|| run!(DictModel.bytes, input))
 	Star.expect_no_leaks!(|| run!(DictModel.heap, input))
 	Star.expect_no_leaks!(|| run!(DictModel.nested, input))
+	Star.expect_no_leaks!(|| check_update_inner_list_zero_alloc!(input.stop))
+	Star.expect_no_leaks!(|| check_zst_dict!(input.stop))
+	Star.expect_no_leaks!(|| check_match_get_then_insert!(input.stop))
+	Star.expect_no_leaks!(|| check_list_u64_keys!(input.stop))
+	Star.expect_no_leaks!(|| check_static_seed_and_self_insert_all!(input.stop))
 	Fuzz.keep
 }
 
@@ -777,6 +971,16 @@ property = Fuzz.target_with!({
 	"mutant:altered twice",
 	"mutant:left-biased union",
 	"mutant:short reserve",
+	"update inner list in place",
+	"mutant:update inner list copied",
+	"zst dict",
+	"mutant:zst dict len",
+	"match get then insert",
+	"mutant:match get then insert alias",
+	"list u64 keys",
+	"mutant:list u64 key drift",
+	"static seed dict",
+	"empty self insert_all",
 ])
 
 sizes : List(U64)
