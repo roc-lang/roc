@@ -3757,10 +3757,6 @@ const Pass = struct {
         return true;
     }
 
-    /// Redirect every direct call in `expr_id` to its selected
-    /// specialization, children before the call that uses them. `done`
-    /// marks expressions already visited, so a shared subtree is rewritten
-    /// once.
     /// Where `rewriteCallsInExpr` sends the direct calls it rewrites.
     const CallRewrite = union(enum) {
         /// A call that matches a worker's pattern calls the worker.
@@ -3770,11 +3766,15 @@ const Pass = struct {
         to_sources: []const ?WorkerSource,
     };
 
+    /// The function a worker copies and the pattern it was copied for.
     const WorkerSource = struct {
         fn_id: Ast.FnId,
         pattern: CallPattern,
     };
 
+    /// Redirect every direct call in `expr_id` as `rewrite` says, children
+    /// before the call that uses them. `done` marks expressions already
+    /// visited, so a shared subtree is rewritten once.
     fn rewriteCallsInExpr(self: *Pass, expr_id: Ast.ExprId, done: []bool, rewrite: CallRewrite) Common.LowerError!void {
         const Visitor = struct {
             pass: *Pass,
@@ -3812,12 +3812,11 @@ const Pass = struct {
 
     /// Keep only the workers that replace their functions
     /// (`CallPatternCopies.replacing_original`), keeping `usage` the use
-    /// inventory of the program as it is. A
-    /// worker whose source function the program's roots still reach would
-    /// leave two copies of the body in the program, so each call to it
-    /// becomes a call to the source function, passing the pattern's
-    /// constructors rebuilt around the worker's arguments, and the worker is
-    /// left unreached. Each redirected call targets a function the roots
+    /// inventory of the program as it is. A worker whose source function the
+    /// program's roots still reach would leave two copies of the body in the
+    /// program, so each call to it becomes a call to the source function,
+    /// passing the pattern's constructors rebuilt around the worker's
+    /// arguments, and the worker is left unreached. Each redirected call targets a function the roots
     /// already reach, so a kept worker's function stays unreached. Only
     /// reached bodies can hold a call that lowering follows, so only they
     /// are rewritten.
@@ -11888,10 +11887,11 @@ const Cloner = struct {
     };
 
     /// The value a shape describes, with each `.any` position's value taken
-    /// from `leaves` in shape order. Shapes nest as
-    /// deeply as their constructors, so positions are filled from a
-    /// worklist, last-first so the first is filled next. Every leaf is one of
-    /// those locals, so every node is substitutable. A node is filled before
+    /// from `leaves` in shape order. Shapes nest as deeply as their
+    /// constructors, so positions are filled from a worklist, last-first so
+    /// the first is filled next. Every node is marked substitutable: a fresh
+    /// argument is a local, and a call's expressions are materialized once,
+    /// in place of the call's arguments. A node is filled before
     /// its children, so expanded sizes are recorded afterwards, in reverse
     /// fill order, once each node's children are final.
     fn valueFromShape(self: *Cloner, root_shape: Shape, leaves: ShapeLeaves) Allocator.Error!Value {
