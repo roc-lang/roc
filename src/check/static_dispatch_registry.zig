@@ -2166,9 +2166,9 @@ pub const StaticDispatchPlanTable = struct {
                         .result_mode = .{ .equality = .{
                             .structural_allowed = true,
                             .negated = eq.negated,
-                            .discriminant = if (zeroPayloadTagIdent(module, eq.rhs)) |tag_ident|
+                            .discriminant = if (module.moduleEnvConst().store.payloadFreeTag(eq.rhs)) |tag_ident|
                                 .{ .value_operand = 0, .tag = try names.internTagIdent(idents, tag_ident) }
-                            else if (zeroPayloadTagIdent(module, eq.lhs)) |tag_ident|
+                            else if (module.moduleEnvConst().store.payloadFreeTag(eq.lhs)) |tag_ident|
                                 .{ .value_operand = 1, .tag = try names.internTagIdent(idents, tag_ident) }
                             else
                                 null,
@@ -3102,13 +3102,6 @@ fn pushExprOperands(
     if (first) |expr| pool.appendAssumeCapacity(.{ .checked_expr = reachedOperand(bodies, expr) });
     for (rest) |expr| pool.appendAssumeCapacity(.{ .checked_expr = reachedOperand(bodies, expr) });
     return .{ .start = start, .len = len };
-}
-
-fn zeroPayloadTagIdent(module: TypedCIR.Module, expr_idx: CIR.Expr.Idx) ?Ident.Idx {
-    const data = module.expr(expr_idx).data;
-    if (data == .e_zero_argument_tag) return data.e_zero_argument_tag.name;
-    if (data == .e_tag and data.e_tag.args.span.len == 0) return data.e_tag.name;
-    return null;
 }
 
 fn reachedOperand(bodies: anytype, expr: CIR.Expr.Idx) CIR.Expr.Idx {

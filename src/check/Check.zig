@@ -1569,6 +1569,9 @@ scratch_row_chain_seen: std.ArrayListUnmanaged(Var) = .empty,
 /// `dispatch_derivations`, whose lineage is a dispatch target's own.
 component_derivations: std.ArrayListUnmanaged(ComponentDerivation) = .empty,
 component_derivation_by_child_fn_var: collections.DenseMapUnmanaged(Var, Var) = .empty,
+/// The expressions a derived comparison or hash of an anonymous structural type
+/// answers, whose form `finalizeDerivedComparisonExprs` decides.
+derived_comparison_exprs: std.ArrayListUnmanaged(DerivedComparisonExpr) = .empty,
 /// The constraint callables of the structural comparisons and hashes whose
 /// component obligations have been derived, in derivation order. A relation's
 /// components are derived exactly once, however many queue entries carry it.
@@ -2406,6 +2409,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scratch_row_labels = .scratch,
     .scratch_row_chain_seen = .scratch,
     .component_derivations = .keyed,
+    .derived_comparison_exprs = .keyed,
     .component_derived_relations = .keyed,
     .component_derived_relation_set = .keyed,
     .derived_backing_dispatches = .keyed,
@@ -3255,6 +3259,14 @@ const DispatchReplayBinding = struct {
 const DispatchDerivation = struct {
     child_fn_var: Var,
     parent_fn_var: Var,
+};
+
+/// An expression dispatching a comparison or hash that is derived.
+const DerivedComparisonExpr = struct {
+    expr: CIR.Expr.Idx,
+    /// The callable of the constraint the expression introduced.
+    fn_var: Var,
+    derivation: EqHashDerivation,
 };
 
 /// One component of a derived comparison or hash.
@@ -18065,13 +18077,13 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
     try self.reportNonExhaustiveLambdaParams(&env);
     try self.reportNonExhaustiveForPatterns(&env);
 
+    try self.publishStructuralComponents();
     try self.pruneSelectedHoistedRootsAfterSolving();
     try self.withdrawProblemsOfVoidRelations();
     // Pruning can mark a destructured name erroneous; its uses are poisoned
     // like those of any other erroneous binding.
     try self.poisonErroneousValueUses();
     try self.publishDispatchRelationMerges();
-    try self.publishStructuralComponents();
     try self.finalizeLiteralDispatchResolutions();
     try self.finalizeTopLevelDemandDependencies();
     try self.finalizeExpectEffectSlots();
@@ -45698,80 +45710,66 @@ fn mkInterpolationConstraint(
     return constraint_fn_var;
 }
 
-/// Rewrite a derived `is_eq` or `to_hash` method call into the explicit
-/// structural node later stages decompose instead of dispatching to a method.
-/// A `to_hash` call is `value.to_hash(hasher)`, so the receiver is the value
-/// being hashed and the single argument is the Hasher being threaded through.
+/// Record that the derived `is_eq` or `to_hash` of an anonymous structural type
+/// answers `constraint`, when the node that introduced it still carries it.
+/// `finalizeDerivedComparisonExprs` decides the node's form.
 ///
 /// RESTAMP RULE (all discharge-time plan rewrites): only the node's own
 /// constraint may restamp a node that already carries a stamped plan
 /// (`constraint_fn_var`). A discharge of an instantiated copy carries the
-/// copy's fn var, so the guarded arms below return early on a mismatch,
-/// keeping the scheme-pristine fn var stamped at plan creation. Restamping
-/// from a foreign constraint would pin the stamped plan to one
-/// instantiation's concrete types (the issue #9971 failure).
-fn rewriteDerivedMethodCallAsStructural(
+/// copy's fn var, so it records nothing, keeping the scheme-pristine fn var
+/// stamped at plan creation. Restamping from a foreign constraint would pin the
+/// stamped plan to one instantiation's concrete types (the issue #9971
+/// failure).
+fn recordDerivedComparisonExpr(
     self: *Self,
-    comptime derivation: EqHashDerivation,
+    derivation: EqHashDerivation,
     constraint: StaticDispatchConstraint,
-) bool {
-    const expr_idx = constraintIntroExpr(constraint) orelse return true;
+) Allocator.Error!void {
+    const expr = constraintIntroExpr(constraint) orelse return;
+    const entry: DerivedComparisonExpr = .{ .expr = expr, .fn_var = constraint.fn_var, .derivation = derivation };
+    if (self.derivedComparisonOperands(entry) == null) return;
+    try self.derived_comparison_exprs.append(self.gpa, entry);
+}
 
-    const operands: [2]CIR.Expr.Idx = switch (self.cir.store.exprKind(expr_idx)) {
-        .e_method_call => blk: {
-            const method_call = self.cir.store.exprView(expr_idx).e_method_call.decode();
-            const args = self.cir.store.sliceExpr(method_call.args);
-            if (args.len != 1) return false;
-            break :blk .{ method_call.receiver, args[0] };
+const DerivedComparisonOperands = struct {
+    /// The compared or hashed value.
+    value: CIR.Expr.Idx,
+    /// The value it is compared to, or the Hasher threaded through.
+    other: CIR.Expr.Idx,
+    negated: bool,
+};
+
+/// The operands of the dispatch node `entry` records, or null when the node no
+/// longer dispatches through that constraint. A `to_hash` call is
+/// `value.to_hash(hasher)`, so its receiver is the value being hashed and its
+/// single argument is the Hasher.
+fn derivedComparisonOperands(self: *const Self, entry: DerivedComparisonExpr) ?DerivedComparisonOperands {
+    switch (self.cir.store.exprKind(entry.expr)) {
+        .e_dispatch_call => {
+            const call = self.cir.store.exprView(entry.expr).e_dispatch_call.decode();
+            if (call.constraint_fn_var != entry.fn_var) return null;
+            const args = self.cir.store.sliceExpr(call.args);
+            std.debug.assert(args.len == 1);
+            return .{ .value = call.receiver, .other = args[0], .negated = false };
         },
-        .e_dispatch_call => blk: {
-            const method_call = self.cir.store.exprView(expr_idx).e_dispatch_call.decode();
-            if (method_call.constraint_fn_var != constraint.fn_var) return true;
-            const args = self.cir.store.sliceExpr(method_call.args);
-            if (args.len != 1) return false;
-            break :blk .{ method_call.receiver, args[0] };
+        .e_type_dispatch_call => {
+            const call = self.cir.store.exprView(entry.expr).e_type_dispatch_call.decode();
+            if (call.constraint_fn_var != entry.fn_var) return null;
+            const args = self.cir.store.sliceExpr(call.args);
+            std.debug.assert(args.len == 2);
+            return .{ .value = args[0], .other = args[1], .negated = false };
         },
-        .e_type_method_call => blk: {
-            const method_call = self.cir.store.exprView(expr_idx).e_type_method_call.decode();
-            const args = self.cir.store.sliceExpr(method_call.args);
-            if (args.len != 2) return false;
-            break :blk .{ args[0], args[1] };
+        .e_method_eq => {
+            const eq = self.cir.store.exprView(entry.expr).e_method_eq.decode();
+            if (eq.constraint_fn_var != entry.fn_var) return null;
+            return .{ .value = eq.lhs, .other = eq.rhs, .negated = eq.negated };
         },
-        .e_type_dispatch_call => blk: {
-            const method_call = self.cir.store.exprView(expr_idx).e_type_dispatch_call.decode();
-            if (method_call.constraint_fn_var != constraint.fn_var) return true;
-            const args = self.cir.store.sliceExpr(method_call.args);
-            if (args.len != 2) return false;
-            break :blk .{ args[0], args[1] };
-        },
-        .e_method_eq => eq_blk: {
-            const eq = self.cir.store.exprView(expr_idx).e_method_eq.decode();
-            break :eq_blk switch (derivation) {
-                .equality => if (eq.constraint_fn_var != constraint.fn_var) return true else .{ eq.lhs, eq.rhs },
-                .hash => return true,
-            };
-        },
-        .e_binop => binop_blk: {
-            const binop = self.cir.store.exprView(expr_idx).e_binop.decode();
-            break :binop_blk switch (derivation) {
-                .equality => if (binop.op != .eq and binop.op != .ne) return true else .{ binop.lhs, binop.rhs },
-                .hash => return true,
-            };
-        },
-        .e_structural_eq => eq_blk: {
-            const eq = self.cir.store.exprView(expr_idx).e_structural_eq.decode();
-            break :eq_blk switch (derivation) {
-                .equality => .{ eq.lhs, eq.rhs },
-                .hash => return true,
-            };
-        },
-        .e_structural_hash => hash_blk: {
-            const hash = self.cir.store.exprView(expr_idx).e_structural_hash.decode();
-            break :hash_blk switch (derivation) {
-                .equality => return true,
-                .hash => .{ hash.value, hash.hasher },
-            };
-        },
+        .e_method_call,
+        .e_type_method_call,
+        .e_binop,
+        .e_structural_eq,
+        .e_structural_hash,
         .e_num,
         .e_frac_f32,
         .e_frac_f64,
@@ -45823,19 +45821,38 @@ fn rewriteDerivedMethodCallAsStructural(
         .e_for,
         .e_hosted_lambda,
         .e_run_low_level,
-        => return true,
-    };
-    switch (derivation) {
-        .equality => self.cir.store.replaceExprWithStructuralEq(expr_idx, operands[0], operands[1], constraint.origin.binopNegated()),
-        .hash => self.cir.store.replaceExprWithStructuralHash(expr_idx, operands[0], operands[1]),
+        => return null,
     }
-    return true;
+}
+
+/// Turn each derived comparison or hash of an anonymous structural type whose
+/// answer its type determines into the explicit structural node later stages
+/// decompose. One with a published component stays a dispatch, whose plan
+/// carries the component evidence (design.md "Derived Comparison Evidence"),
+/// unless it compares discriminants alone. `published` holds the settled
+/// callable of every relation with a published component.
+fn finalizeDerivedComparisonExprs(self: *Self, published: *const collections.DenseMap(Var, void)) void {
+    for (self.derived_comparison_exprs.items) |entry| {
+        const operands = self.derivedComparisonOperands(entry) orelse continue;
+        switch (entry.derivation) {
+            .equality => {
+                if (published.contains(self.types.resolveVar(entry.fn_var).var_) and
+                    self.cir.store.payloadFreeTag(operands.value) == null and
+                    self.cir.store.payloadFreeTag(operands.other) == null) continue;
+                self.cir.store.replaceExprWithStructuralEq(entry.expr, operands.value, operands.other, operands.negated);
+            },
+            .hash => {
+                if (published.contains(self.types.resolveVar(entry.fn_var).var_)) continue;
+                self.cir.store.replaceExprWithStructuralHash(entry.expr, operands.value, operands.other);
+            },
+        }
+    }
 }
 
 /// Rewrite a desugared `==`/`!=` binop into an explicit method-eq node.
 ///
 /// Subject to the RESTAMP RULE documented on
-/// `rewriteDerivedMethodCallAsStructural`: the `e_method_eq` arm only
+/// `recordDerivedComparisonExpr`: the `e_method_eq` arm only
 /// restamps when the node's own constraint is discharging, enforced by its
 /// guard at the restamp site (not only by checked-module output checks).
 fn rewriteEqBinopAsMethodEq(self: *Self, constraint: StaticDispatchConstraint) void {
@@ -48142,6 +48159,7 @@ const InstantiationMark = struct {
     codec_derivation_children_len: usize,
     codec_derivation_recurrences_len: usize,
     component_derivations_len: usize,
+    derived_comparison_exprs_len: usize,
     component_derived_relations_len: usize,
     derived_applications_len: usize,
     dispatch_relation_owner_log_len: usize,
@@ -48243,6 +48261,7 @@ const InstantiationMark = struct {
         self.check.shrinkCodecDerivationChildrenTo(self.codec_derivation_children_len);
         self.check.codec_derivation_recurrences.shrinkRetainingCapacity(self.codec_derivation_recurrences_len);
         self.check.shrinkComponentDerivationsTo(self.component_derivations_len);
+        self.check.derived_comparison_exprs.shrinkRetainingCapacity(self.derived_comparison_exprs_len);
         self.check.shrinkComponentDerivedRelationsTo(self.component_derived_relations_len);
         self.check.shrinkDerivedApplicationsTo(self.derived_applications_len);
         self.check.shrinkDispatchRelationOwnersTo(self.dispatch_relation_owner_log_len);
@@ -48303,6 +48322,7 @@ fn markInstantiations(self: *Self, mark: *InstantiationMark, env: ?*Env) void {
     const dispatch_derivations_len = self.dispatch_derivations.items.len;
     const nested_template_links_len = self.nested_template_links.items.len;
     const component_derivations_len = self.component_derivations.items.len;
+    const derived_comparison_exprs_len = self.derived_comparison_exprs.items.len;
     const component_derived_relations_len = self.component_derived_relations.items.len;
     const dispatch_relation_owner_log_len = self.dispatch_relation_owner_log.items.len;
     const imported_schemes_len = self.imported_schemes.items.len;
@@ -48354,6 +48374,7 @@ fn markInstantiations(self: *Self, mark: *InstantiationMark, env: ?*Env) void {
         .codec_derivation_children_len = self.codec_derivation_children.items.len,
         .codec_derivation_recurrences_len = self.codec_derivation_recurrences.items.len,
         .component_derivations_len = component_derivations_len,
+        .derived_comparison_exprs_len = derived_comparison_exprs_len,
         .component_derived_relations_len = component_derived_relations_len,
         .derived_applications_len = self.derived_applications.items.len,
         .dispatch_relation_owner_log_len = dispatch_relation_owner_log_len,
@@ -48393,7 +48414,7 @@ const Probe = struct {
 /// Every other checker list's length when a probe began, which a discarded
 /// probe leaves unchanged. Debug builds only.
 const ProbeSideLists = if (std.debug.runtime_safety) [probe_side_list_count]usize else void;
-const probe_side_list_count = 38;
+const probe_side_list_count = 39;
 
 fn probeSideLists(self: *Self) ProbeSideLists {
     if (!std.debug.runtime_safety) return {};
@@ -48432,6 +48453,7 @@ fn probeSideLists(self: *Self) ProbeSideLists {
         self.codec_derivation_children.items.len,
         self.codec_derivation_recurrences.items.len,
         self.component_derivations.items.len,
+        self.derived_comparison_exprs.items.len,
         self.component_derived_relations.items.len,
         self.derived_applications.items.len,
         self.dispatch_relation_owner_log.items.len,
@@ -67006,8 +67028,10 @@ fn publishDispatchRelationMerges(self: *Self) Allocator.Error!void {
 /// caller answers, a nominal with arguments, whose method can have
 /// requirements of its own, and an application with components of its own. Any
 /// other nominal without arguments names one closed method, which its type
-/// selects.
+/// selects. Then decide the form of each comparison and hash expression.
 fn publishStructuralComponents(self: *Self) Allocator.Error!void {
+    var published = collections.DenseMap(Var, void).init(self.gpa);
+    defer published.deinit();
     for (self.component_derivations.items) |derivation| {
         const holds_components = switch (derivation.kind) {
             .dispatch => false,
@@ -67040,7 +67064,9 @@ fn publishStructuralComponents(self: *Self) Allocator.Error!void {
                 .hash => .to_hash,
             })),
         });
+        try published.put(self.types.resolveVar(derivation.parent_fn_var).var_, {});
     }
+    self.finalizeDerivedComparisonExprs(&published);
 }
 
 /// Seal every live literal record with the exact decision checking made. The
@@ -69045,9 +69071,7 @@ fn satisfyDerivedMapConstraint(
 /// Satisfy a derived `is_eq` or `to_hash` constraint for an anonymous
 /// structural type. `is_eq : self, self -> Bool`. `to_hash : self, Hasher ->
 /// Hasher`—the receiver is the dispatcher, and the Hasher argument is threaded
-/// straight through to the return type. The method call is rewritten to an
-/// explicit structural node so later stages decompose the operation
-/// structurally instead of dispatching to a method.
+/// straight through to the return type.
 fn satisfyDerivedStructuralConstraint(
     self: *Self,
     comptime derivation: EqHashDerivation,
@@ -69107,9 +69131,7 @@ fn satisfyDerivedStructuralConstraint(
         .hash => try self.relateDerivedDispatchOperand(dispatcher_var, constraint, env, failure_expr, arg1, ret, arg0_related),
     };
     if (!(arg0_related and rest_related)) return;
-    if (!self.rewriteDerivedMethodCallAsStructural(derivation, constraint)) {
-        try self.markStaticDispatchRejected(constraint);
-    }
+    try self.recordDerivedComparisonExpr(derivation, constraint);
 }
 
 /// Relate one operand or the result of a derived structural dispatch. They are

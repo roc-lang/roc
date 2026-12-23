@@ -110,10 +110,11 @@ pub fn forEachRecordedTypeRoot(module_env: *const ModuleEnv, visitor: anytype) A
         try visitor.visit(@fromBackingInt(@intCast(pair.fresh_var)));
     }
     for (module_env.structural_components.items()) |component| {
-        // The callable's type holds the component, its first argument, too.
-        const child_fn_var: Var = @fromBackingInt(@intCast(component.child_fn_var));
-        try visitor.visit(child_fn_var);
-        try visitor.visit(module_env.structuralComponentVar(component));
+        inline for (.{ component.parent_fn_var, component.child_fn_var }) |raw_var| {
+            const fn_var: Var = @fromBackingInt(@intCast(raw_var));
+            try visitor.visit(fn_var);
+            try visitor.visit(module_env.comparedOperandVar(fn_var));
+        }
     }
     for (module_env.generated_codec_derivations.items()) |derivation| {
         inline for (.{

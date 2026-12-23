@@ -5525,13 +5525,18 @@ pub fn recordInspectOverrideInstance(self: *Self, def_idx: CIR.Def.Idx, callable
     });
 }
 
-/// The component a derived comparison or hash compares or hashes in
-/// `component`: the first argument of the component's own relation.
-pub fn structuralComponentVar(self: *const Self, component: StructuralComponent) TypeVar {
-    const child_fn_var: TypeVar = @fromBackingInt(@intCast(component.child_fn_var));
-    const func = self.types.resolveThroughAliases(child_fn_var).desc.content.unwrapFunc() orelse
-        base.invariant("a component comparison's relation was not a function", .{});
+/// The operand the comparison or hash with the callable `fn_var` compares or
+/// hashes: its first argument.
+pub fn comparedOperandVar(self: *const Self, fn_var: TypeVar) TypeVar {
+    const func = self.types.resolveThroughAliases(fn_var).desc.content.unwrapFunc() orelse
+        base.invariant("a comparison's relation was not a function", .{});
     return self.types.sliceVars(func.args)[0];
+}
+
+/// The component a derived comparison or hash compares or hashes in
+/// `component`.
+pub fn structuralComponentVar(self: *const Self, component: StructuralComponent) TypeVar {
+    return self.comparedOperandVar(@fromBackingInt(@intCast(component.child_fn_var)));
 }
 
 /// The use inspection makes of the `to_inspect` method `def_idx`, or null

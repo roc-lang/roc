@@ -31,7 +31,7 @@ Branch(a) := [Tip, Fork(Branch(a), Coded(a), Branch(a))].{
 
 # Two types that recur through each other, one through its own method
 Left := [F(U8, List(Right))].{
-	is_eq = |Left.F(a, xs), Left.F(b, ys)| Json.to_str({ a }) == Json.to_str({ a: b }) and xs == ys
+	is_eq = |Left.F(a, xs), Left.F(b, ys)| Json.to_str({ v: a }) == Json.to_str({ v: b }) and xs == ys
 }
 
 Right := [B(Left, U8), E].{
