@@ -5863,17 +5863,42 @@ Import resolution is one of those producer boundaries. It selects exactly one
 outcome per import identity—an accepted target with its module environment, or
 a rejection—and records that outcome where it is decided: a package module the
 target package does not make public, a relative import that escapes the package
-source root, a source path whose spelling or file identity is not the one
-the logical name selects. A rejected import is a user diagnostic, so it neither
-completes the importing module with failure nor propagates to that module's
-dependents. The importing module keeps its complete path through
-canonicalization and checking; canonicalization consumes the recorded rejection
-and binds the import as missing, so uses of it are checked-error data. A
-rejected import carries no dependency edge and no environment, so it never
-reaches the module its name spelled, and the importing module's other imports,
-definitions, and compile-time roots stay available. Failing to read the source
-the import selected—a missing file, an I/O error—is not one of these outcomes;
-it is an operational failure and aborts the operation, as below.
+source root, a source path whose spelling or file identity is not the one the
+logical name selects, a source path at which no file exists. A rejected import
+is a user diagnostic, so it neither completes the importing module with failure
+nor propagates to that module's dependents. The importing module keeps its
+complete path through canonicalization and checking; canonicalization consumes
+the recorded rejection and binds the import as missing, so uses of it are
+checked-error data. A rejected import carries no dependency edge and no
+environment, so it never reaches the module its name spelled, and the importing
+module's other imports, definitions, and compile-time roots stay available.
+
+A missing source file is reported once per importing module, at the import that
+names it, with the path that was looked for. That report covers every use of
+the import: `ImportResolution` settles each one as checked-error data whose
+diagnostic is only its node's recovery reason
+(`ResolvedImport.Resolution.source_not_found`), and a platform header's
+`hosted` entry records `HostedEntry.TargetStatus.source_not_found`, so uses add
+no reports. No module is registered for the missing file; its path is recorded
+in the owning package's `PackageState.missing_import_sources`, which keeps it
+among the build's watch inputs. Which imports are missing is an input of
+checking that neither the module's source nor its resolved imports carry, so
+the typing cache key hashes their names. The report is made where the rejection
+is recorded, when the importing module's imports are registered
+(`registerDiscoveredImports`), so no later failure of a dependency or of the
+build can hide it. A parse result owns the source the report quotes. A
+canonicalized-cache hit delivers its parse stage before its environment is
+loaded, so that result borrows the source and line starts from the task, and
+the task's own result, which is always handled later, owns them even when the
+load runs out of memory (`UnfinishedLoad`). An entry module—one the build was
+given rather than one an import selected—is never missing in this sense: its
+own parse task reads its source or already holds it.
+
+Only the absence of the file is a rejection. A path that descends through a
+file which is not a directory names no file, so it is one. A file that exists
+and cannot be read, a path whose state cannot be determined, and a file that
+disappears between resolution and its read are operational failures that abort
+the operation, as below. So is a missing root file, which no import selected.
 
 An import cycle is resolved the same way. Its members wait on each other, so
 they are still pending when the coordinator has no task queued or running; by
@@ -34942,6 +34967,10 @@ root's identity, and the marshaller reads the entrypoint's host boundary
 (below), which is the host ABI the plugin's wrapper was compiled against
 under either strategy (`InstalledGlueSpec`).
 
+However it would run, a spec with error diagnostics is refused once they are
+rendered (`checkGlueSpec`, `UnitImageGlueGenerator.prepare`): `roc glue` runs
+none of it and writes no file, and `roc install` installs no plugin.
+
 A glue spec is an app on the glue platform, so its program is rooted and
 divided exactly as a composed dev run's is: the spec and every module it
 imports, the glue platform's modules among them, are library units, and the
@@ -37648,7 +37677,9 @@ Metadata-only changes such as `touch` do not rerun checking or tests and do not
 reprint diagnostics. A readable file's state is the source digest (BLAKE3-256)
 of its bytes as they are on disk; the compiler child records the digest it took
 when it read the file, and the watching parent digests the file the same way to
-compare.
+compare. The parent reads through the same `CoreCtx.readFile` as the child, so
+both classify a path that cannot be read alike; were one to call a path missing
+that the other calls unreadable, the command would rerun without end.
 
 The watch set is exact-file based. The implementation may watch directories
 because operating systems expose directory-level notification APIs, but directory
@@ -37667,8 +37698,9 @@ diagnostics. `BuildEnv` owns the shared watch-input collection used by
 coordinator finishes. After every run, successful or failed, watch mode replaces
 the active watch set with the newly discovered explicit input set. Early
 failures still include the root source path and any other inputs discovered
-before the failure. Missing file imports are included so creating the missing
-file can trigger the next run.
+before the failure. Missing file imports and the missing source files of module
+imports are included, in the missing state, so creating the missing file can
+trigger the next run.
 
 File imports are stored in `ModuleEnv` as source-relative dependencies. The
 stored path is the literal file-import path interpreted relative to that
