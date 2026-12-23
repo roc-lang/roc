@@ -261,15 +261,15 @@ test "a rejected expression reading only names the method binds captures nothing
     try expectTitles(
         \\make = |n| {
         \\    Counter := [Counter].{
-        \\        value = |_| {
-        \\            (left, right) = (1.U64, 2.U64)
+        \\        value = |_, pair| {
+        \\            (left, right) = pair
         \\            match left {
-        \\                other => other.foo + right.bar
+        \\                other => (other + 1.U64).foo + (right + 1.U64).bar
         \\            }
         \\        }
         \\    }
         \\    _ = n + 1.U64
-        \\    Counter.Counter.value()
+        \\    Counter.Counter.value((1.U64, 2.U64))
         \\}
     , &.{ "Type Mismatch", "Type Mismatch" });
 }
