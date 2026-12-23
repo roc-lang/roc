@@ -184,17 +184,22 @@ test! = |input| {
 	Fuzz.keep
 }
 
-## Escapes and multiline literals are processed before `from_quote`.
-literals! : {} => {}
-literals! = |{}| {
-	escaped = "q\"b\\s\n\t\r\$\u(E9)\u(1F986)"
+## Escapes and multiline literals are processed before `from_quote`. Whether
+## a literal is read depends on the input, so the compiled program reads it.
+literals! : Input => {}
+literals! = |input| {
+	unread = input.shapes.len() == U64.highest
+	escaped = if (unread) "" else "q\"b\\s\n\t\r\$\u(E9)\u(1F986)"
 	expected = ['q', '"', 'b', '\\', 's', 10, 9, 13, '$', 0xC3, 0xA9, 0xF0, 0x9F, 0xA6, 0x86]
 	if StrKit.bytes_of(escaped) != expected {
 		crash "escapes gave ${Str.inspect(StrKit.bytes_of(escaped))}"
 	}
-	multiline =
+	multiline = if unread {
+		""
+	} else {
 		\\first line
 		\\  second "quoted" line
+	}
 	if StrKit.bytes_of(multiline) != "first line\n  second \"quoted\" line".to_utf8() {
 		crash "multiline literal gave ${Str.inspect(StrKit.bytes_of(multiline))}"
 	}
@@ -210,7 +215,7 @@ literals! = |{}| {
 property! : Input => Fuzz.Outcome
 property! = |input| {
 	outcome = test!(input)
-	literals!({})
+	literals!(input)
 	outcome
 }
 

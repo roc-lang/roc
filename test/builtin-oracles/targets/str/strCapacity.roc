@@ -277,10 +277,11 @@ controls! = |model| {
 }
 
 ## Literals are static data: reserving or releasing copies them once and
-## never writes into them.
-literal! : {} => {}
-literal! = |{}| {
-	source = "a static literal that lives on the heap"
+## never writes into them. The input picks the literal, so nothing here is a
+## compile-time constant.
+literal! : Input => {}
+literal! = |input| {
+	source = if (input.begin < 128) "a static literal that lives on the heap" else "another static literal that lives on the heap"
 	snapshot = StrKit.bytes_of(source)
 	n = snapshot.len()
 	grown = Star.measure!("reserve literal", || reserve(source, 16))
@@ -300,7 +301,7 @@ literal! = |{}| {
 property! : Input => Fuzz.Outcome
 property! = |input| {
 	outcome = test!(input)
-	literal!({})
+	literal!(input)
 	outcome
 }
 
