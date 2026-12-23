@@ -73,8 +73,8 @@ capturing = |value| {
 expect capturing(1.U8) == ((1, 1), (1, 1))
 expect capturing("s") == (("s", "s"), ("s", "s"))
 
-# Nothing in these definitions decides the parameter's type, so each constant
-# quantifies it, and its method comes from the use.
+# The parameter's type carries a method requirement, so each constant has one
+# type, which its use decides.
 shout = {
 	var $g = |s| s.concat("!")
 	$g
@@ -86,7 +86,6 @@ shown = match |x| x.to_str() {
 
 expect shout("a") == "a!"
 expect shown(1.U8) == "1"
-expect shown(2.I64) == "2"
 
 stored = {
 	r = { same: |x| x, size: |l| List.len(l) }
