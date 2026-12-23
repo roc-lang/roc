@@ -1220,7 +1220,8 @@ promoted_local_procedure_patterns: collections.DenseMapUnmanaged(CIR.Pattern.Idx
 /// definition they appear in (`finalizeContextualDispatches`): edges whose
 /// selected target, or the target of a dispatch derived from them, is a local
 /// procedure that was not promoted, requirements published on a binding's
-/// scheme, and dispatches in `scheme_supplied_references`. Settled with `promoted_local_procedure_patterns`.
+/// scheme, and dispatches in `scheme_supplied_references`. Settled with
+/// `promoted_local_procedure_patterns`.
 contextual_dispatch_fn_vars: collections.DenseMapUnmanaged(Var, void) = .empty,
 /// Expressions whose evaluation dispatches an edge in
 /// `contextual_dispatch_fn_vars`: each edge's introducing expression,
@@ -6996,7 +6997,7 @@ fn resolveNamesInFunction(self: *Self, function: CIR.Expr.Idx, scope: *LexicalSc
     for (scope.order.items) |expr| {
         if (self.localLookupPattern(expr)) |pattern| {
             if (scope.patterns.contains(pattern)) continue;
-            _ = try self.resolveLocalNameLookup(expr, pattern);
+            try self.resolveLocalNameLookup(expr, pattern);
         } else if (self.cir.store.exprAs(expr, .e_closure)) |closure| {
             const closure_captures = self.cir.store.sliceCaptures(closure.captures);
             var kept: u32 = 0;
@@ -7834,10 +7835,10 @@ fn noteHoistProcedureDependency(self: *Self, pattern: CIR.Pattern.Idx, candidate
 /// lookup refers to the binding it names, and that target may be a local
 /// procedure or a method of the dispatch's own recursive group, reached
 /// directly or through what the dispatch derives. Only a module that declares
-/// a method has one to reach. There, a receiver whose type is already a nominal with a local procedure method
-/// records what a lookup of that procedure's binding would; every other
-/// dispatch records a proof keyed by its constraint callable, read once
-/// targets and promotion settle.
+/// a method has one to reach. There, a receiver whose type is already a nominal
+/// with a local procedure method records what a lookup of that procedure's
+/// binding would; every other dispatch records a proof keyed by its constraint
+/// callable, read once targets and promotion settle.
 fn noteHoistDispatchDependency(self: *Self, receiver_var: Var, method_name: Ident.Idx, constraint_fn_var: Var) Allocator.Error!void {
     try self.recordDispatchCandidateFrames(constraint_fn_var);
     if (self.hoist_frames.items.len == 0) return;
@@ -50058,11 +50059,11 @@ const LiteralDefaultUniverse = union(enum) {
     /// (let-polymorphism preserved), with literal-conversion provenance.
     finalize: struct { start: usize, end: usize },
     /// `defaultLiteralsAtGeneralizationBoundary`: the entries from `start` up to
-    /// `end` of the var-pool rank the boundary's generalize call will promote; a candidate
-    /// is still flex AT that rank with literal-conversion provenance AND not
-    /// signature-reachable (`boundary_reachable_vars`, populated by the caller for
-    /// the current boundary before the rounds run)—signature-reachable literals
-    /// must stay open so generalization quantifies them. The pool slice is
+    /// `end` of the var-pool rank the boundary's generalize call will promote; a
+    /// candidate is still flex AT that rank with literal-conversion provenance
+    /// AND not signature-reachable (`boundary_reachable_vars`, populated by the
+    /// caller for the current boundary before the rounds run)—signature-reachable
+    /// literals must stay open so generalization quantifies them. The pool slice is
     /// re-fetched every round (commits can grow and reallocate the pool), but only
     /// the snapshotted range is scanned. Boundary commits additionally carry the
     /// per-literal LITERAL DEFAULTED leak warning (see
@@ -51937,7 +51938,11 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
                 if (self.staticDispatchConstraintIsInactive(requirement.constraint)) continue;
                 if (!requirement.deferred_generated_codec and !try self.requirementReachesUnrootedSchemeVar(scheme.root_var, requirement)) continue;
                 if (stays_dispatchable) {
-                    scheme.dispatch_requirements.items[kept] = requirement;
+                    const stays = &scheme.dispatch_requirements.items[kept];
+                    stays.* = requirement;
+                    // This boundary quantifies variables of the group that
+                    // the method's own boundary left open.
+                    if (requirement.deferred_generated_codec) try self.activateSchemeDeferredCodecConstraint(stays, env);
                     kept += 1;
                 } else {
                     try self.publishBindingSchemeCodecRequirement(scheme, requirement, .retired);
@@ -52170,23 +52175,27 @@ fn activateSchemeDeferredCodecConstraints(
     for (roots) |root| {
         const scheme_idx = self.typeSchemeIndexForRoot(root.owner) orelse continue;
         for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |*requirement| {
-            // A relation still parked for finalization that reaches this
-            // scheme's quantified variables is a template too: validating it
-            // in place would rewrite variables its uses already copied.
-            if (!requirement.pristine_codec_is_scheme_only and
-                self.final_codec_dispatch_constraint_fns.get(requirement.constraint.fn_var) == .final and
-                try self.typeHasGeneralizedVar(requirement.constraint.fn_var))
-            {
-                requirement.pristine_codec_is_scheme_only = true;
-                requirement.validates_final_instance = true;
-                try self.copyRelationToEnclosingScope(requirement.*, env);
-            }
-            if (!requirement.pristine_codec_is_scheme_only) continue;
-            std.debug.assert(requirement.deferred_generated_codec);
-            const fn_root = self.types.resolveVar(requirement.constraint.fn_var).var_;
-            try self.scheme_deferred_codec_constraint_fns.put(self.gpa, fn_root, {});
+            try self.activateSchemeDeferredCodecConstraint(requirement, env);
         }
     }
+}
+
+fn activateSchemeDeferredCodecConstraint(self: *Self, requirement: *SchemeDispatchRequirement, env: *Env) Allocator.Error!void {
+    // A relation still parked for finalization that reaches this scheme's
+    // quantified variables is a template too: validating it in place would
+    // rewrite variables its uses already copied.
+    if (!requirement.pristine_codec_is_scheme_only and
+        self.final_codec_dispatch_constraint_fns.get(requirement.constraint.fn_var) == .final and
+        try self.typeHasGeneralizedVar(requirement.constraint.fn_var))
+    {
+        requirement.pristine_codec_is_scheme_only = true;
+        requirement.validates_final_instance = true;
+        try self.copyRelationToEnclosingScope(requirement.*, env);
+    }
+    if (!requirement.pristine_codec_is_scheme_only) return;
+    std.debug.assert(requirement.deferred_generated_codec);
+    const fn_root = self.types.resolveVar(requirement.constraint.fn_var).var_;
+    try self.scheme_deferred_codec_constraint_fns.put(self.gpa, fn_root, {});
 }
 
 /// What a template relation says about a variable of an enclosing scope holds
@@ -58730,6 +58739,18 @@ fn localMethodDecl(self: *const Self, method_lookup: StaticDispatchMethodBinding
     return @fromBackingInt(@intCast(@backingInt(method_lookup.binding.type_node_idx)));
 }
 
+/// What a reference to a selected method refers to while a boundary still to
+/// run can give the method a requirement, or null once none can.
+fn inFlightMethodTarget(self: *const Self, method_lookup: StaticDispatchMethodBinding) ?InFlightTarget {
+    if (!method_lookup.is_this_module) return null;
+    if (self.localMethodDecl(method_lookup)) |decl| {
+        const pattern = self.cir.store.statementView(decl).s_decl.get(.pattern);
+        return if (self.in_flight_locals.contains(pattern)) .{ .local = pattern } else null;
+    }
+    const def_idx = method_lookup.binding.def_idx;
+    return if (self.defIsInFlight(def_idx)) .{ .def = def_idx } else null;
+}
+
 /// Whether a selected method binding is an associated value of a type
 /// declared in a function body: one whose value reaches no function. A
 /// function is a lambda or closure, a declaration with no body, or a
@@ -61198,14 +61219,9 @@ fn resolveDispatchTargetMethodVar(
     // A target whose requirements are not final is referred to as a lookup
     // that names it would be. `recordPredeclaredDispatchUse` records a use of
     // an annotated one.
-    if (predeclared_scheme_for_method == null and method_lookup.is_this_module) {
-        const target: ?InFlightTarget = if (self.localMethodDecl(method_lookup)) |decl| local: {
-            const pattern = self.cir.store.statementView(decl).s_decl.get(.pattern);
-            break :local if (self.in_flight_locals.contains(pattern)) .{ .local = pattern } else null;
-        } else if (cycle_method_expr_var != null or self.defIsInFlight(method_lookup.binding.def_idx))
-            .{ .def = method_lookup.binding.def_idx }
-        else
-            null;
+    if (predeclared_scheme_for_method == null) {
+        const target = self.inFlightMethodTarget(method_lookup);
+        std.debug.assert(target != null or cycle_method_expr_var == null);
         if (target) |in_flight| {
             try self.recordInFlightReference(
                 self.dispatchRelationOwner(constraint.fn_var),
@@ -69273,9 +69289,9 @@ fn instantiateGeneratedCodecMethodTarget(
             region,
             env,
         );
-    } else if (method_lookup.is_this_module and self.defIsInFlight(method_def)) {
+    } else if (self.inFlightMethodTarget(method_lookup)) |target| {
         // The method's boundary decides what the call has to supply.
-        try self.recordInFlightReference(null, .{ .def = method_def }, null, .{ .dispatch = evidence_var });
+        try self.recordInFlightReference(null, target, null, .{ .dispatch = evidence_var });
     } else if (self.cir.scheme_uses.items().len == records_before and
         try self.schemeHasEvidenceParams(scheme_var))
     {
