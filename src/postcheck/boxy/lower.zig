@@ -3109,7 +3109,10 @@ pub const Program = struct {
         var pending: std.ArrayList([2]TypeId) = .empty;
         defer pending.deinit(allocator);
         try pending.appendSlice(allocator, roots);
+        if (std.debug.runtime_safety) for (row_nodes) |node| std.debug.assert(!store.isBindingFree(node.ty));
         while (pending.pop()) |pair| {
+            // Neither a variable nor a row node is below such a type.
+            if (store.isBindingFree(pair[0])) continue;
             if (captured) |out| for (row_nodes, out) |node, *slot| {
                 if (node.ty != pair[0] or slot.* != .none) continue;
                 slot.* = .some(pair[1]);

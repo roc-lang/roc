@@ -790,6 +790,10 @@ pub const Store = struct {
     closed_flags: std.ArrayList(bool) = .empty,
     /// Unlike representation closure, includes function arguments and results.
     variable_free_flags: std.ArrayList(bool) = .empty,
+    /// Whether no variable, kind variable or closed row node (`tail_node_of`)
+    /// is reachable from each node, function arguments and results included.
+    /// Such a type has no position an instantiation binds.
+    binding_free_flags: std.ArrayList(bool) = .empty,
     /// The payload of each presence-slot type (design.md "Field Kinds"),
     /// recorded as `intern` meets its reserved labels, which no source type
     /// can spell, however the type came to be interned.
@@ -920,6 +924,7 @@ pub const Store = struct {
         self.nodes.deinit(self.allocator);
         self.closed_flags.deinit(self.allocator);
         self.variable_free_flags.deinit(self.allocator);
+        self.binding_free_flags.deinit(self.allocator);
         self.type_ids.deinit(self.allocator);
         self.fields.deinit(self.allocator);
         self.tags.deinit(self.allocator);
@@ -1077,48 +1082,69 @@ pub const Store = struct {
     /// Computed once from interned children; adapters need signature variables
     /// even though an erased callable itself always has a closed layout.
     fn inputVariableFree(self: *const Store, node: NodeInput) bool {
+        return self.inputFree(node, isVariableFree);
+    }
+
+    /// Whether `id` has no position an instantiation binds
+    /// (`binding_free_flags`), so relating it to another type binds nothing.
+    pub fn isBindingFree(self: *const Store, id: TypeId) bool {
+        return self.binding_free_flags.items[@backingInt(id)];
+    }
+
+    fn inputBindingFree(self: *const Store, node: NodeInput) bool {
+        const tail_node = switch (node) {
+            .record => |record| record.tail_node,
+            .tag_union => |tag_union| tag_union.tail_node,
+            .primitive, .empty_record, .tuple, .list, .box, .nominal, .function, .variable => null,
+        };
+        return tail_node == null and self.inputFree(node, isBindingFree);
+    }
+
+    /// Whether `node` is no variable, has no kind variable, and `childFree`
+    /// holds of its every child.
+    fn inputFree(self: *const Store, node: NodeInput, comptime childFree: fn (*const Store, TypeId) bool) bool {
         switch (node) {
             .primitive, .empty_record => {},
             .variable => return false,
-            .list, .box => |child| return self.isVariableFree(child),
+            .list, .box => |child| return childFree(self, child),
             .record => |record| {
                 for (record.fields) |field| {
-                    if (field.kind == .variable_slot or !self.isVariableFree(field.ty)) return false;
+                    if (field.kind == .variable_slot or !childFree(self, field.ty)) return false;
                 }
                 if (record.ext) |ext| {
-                    if (!self.isVariableFree(ext)) return false;
+                    if (!childFree(self, ext)) return false;
                 }
                 if (record.declared) |declared| {
                     for (declared.padding) |child| {
-                        if (!self.isVariableFree(child)) return false;
+                        if (!childFree(self, child)) return false;
                     }
                 }
             },
             .tuple => |items| {
                 for (items) |child| {
-                    if (!self.isVariableFree(child)) return false;
+                    if (!childFree(self, child)) return false;
                 }
             },
             .tag_union => |tags| {
                 for (tags.tags) |tag| {
                     for (tag.payloads) |child| {
-                        if (!self.isVariableFree(child)) return false;
+                        if (!childFree(self, child)) return false;
                     }
                 }
                 if (tags.ext) |ext| {
-                    if (!self.isVariableFree(ext)) return false;
+                    if (!childFree(self, ext)) return false;
                 }
             },
             .nominal => |nominal| {
                 for (nominal.args) |child| {
-                    if (!self.isVariableFree(child)) return false;
+                    if (!childFree(self, child)) return false;
                 }
             },
             .function => |function| {
                 for (function.args) |child| {
-                    if (!self.isVariableFree(child)) return false;
+                    if (!childFree(self, child)) return false;
                 }
-                return self.isVariableFree(function.ret);
+                return childFree(self, function.ret);
             },
         }
         return true;
@@ -1327,7 +1353,9 @@ pub const Store = struct {
             .primitive, .empty_record, .tuple, .list, .box, .nominal, .function, .variable => {},
         }
         try self.closed_flags.append(self.allocator, closed);
-        try self.variable_free_flags.append(self.allocator, self.inputVariableFree(node));
+        const variable_free = self.inputVariableFree(node);
+        try self.variable_free_flags.append(self.allocator, variable_free);
+        try self.binding_free_flags.append(self.allocator, variable_free and self.inputBindingFree(node));
         switch (node) {
             .tag_union => |tag_union| if (tag_union.ext == null and tag_union.tags.len == 2 and
                 std.mem.eql(u8, self.nameText(tag_union.tags[0].name), missing_label) and
@@ -2652,6 +2680,26 @@ test "adapter signatures retain variables behind erased callable layouts" {
     try std.testing.expect(!store.isVariableFree(nested));
     try std.testing.expect(store.isVariableFree(concrete));
     try std.testing.expect(!store.isVariableFree(try store.intern(.{ .list = generic })));
+}
+
+test "a type is binding free when no variable or closed row node is reachable from it" {
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    const number = try store.primitive(.u64);
+    const name = try store.internName("a");
+    const fields = [_]Field{.{ .name = name, .ty = number, .kind = .required }};
+    const plain = try store.intern(.{ .record = .{ .fields = &fields, .ext = null } });
+    const row_node = try store.intern(.{ .record = .{ .fields = &fields, .ext = null, .tail_node = 0 } });
+    const open = try store.intern(.{ .record = .{ .fields = &fields, .ext = try store.variable(0) } });
+    const slot_fields = [_]Field{.{ .name = name, .ty = number, .kind = .variable_slot }};
+    const kind_variable = try store.intern(.{ .record = .{ .fields = &slot_fields, .ext = null } });
+    try std.testing.expect(store.isVariableFree(row_node));
+    for ([_]TypeId{ number, plain, row_node, open, kind_variable }, [_]bool{ true, true, false, false, false }) |ty, expected| {
+        try std.testing.expectEqual(expected, store.isBindingFree(ty));
+        try std.testing.expectEqual(expected, store.isBindingFree(try store.intern(.{ .list = ty })));
+        try std.testing.expectEqual(expected, store.isBindingFree(try store.intern(.{ .function = .{ .args = &.{ty}, .ret = number, .effectful = false } })));
+        try std.testing.expectEqual(expected, store.isBindingFree(try store.intern(.{ .tag_union = .{ .tags = &.{.{ .name = name, .payloads = &.{ty} }}, .ext = null } })));
+    }
 }
 
 // Independent pre-memo traversal, used only by the regression tests.
