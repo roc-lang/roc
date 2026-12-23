@@ -13203,9 +13203,11 @@ other use. Size builds select `.replacing_original`, under which the program
 holds one copy of every function body: a worker is kept only when it replaces
 its function. Each function admits at most one worker, and once every rewrite
 is done (after loop-result projection, before single-use workers are
-localized), SpecConstr computes which functions the program's roots reach. A
-worker whose source function is still reached has every call to it turned
-back into a call to the source function, passing the worker's pattern with
+localized), the procedure-use inventory that localization reads finds which
+functions the program's roots reach, recording as it counts them the calls to
+functions SpecConstr added, so no extra walk looks for them. A worker whose
+source function is still reached has every recorded call to it turned back
+into a call to the source function, passing the worker's pattern with
 its constructors rebuilt around the call's arguments, which are the pattern's
 leaves in order; the worker is then unreached and never lowered. Each
 redirected call targets a function the roots already reach, so a kept
