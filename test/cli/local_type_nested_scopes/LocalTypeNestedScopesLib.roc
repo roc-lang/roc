@@ -398,6 +398,36 @@ LocalTypeNestedScopesLib :: [].{
 		inner("x").show()
 	}
 
+	# A local function that converts a literal at the enclosing function's
+	# variable is called from another generic local function.
+	converts_in_sibling : a -> Str where [a.from_numeral : Numeral -> Try(a, [InvalidNumeral(Str)]), a.plus : a, a -> a, a.to_str : a -> Str]
+	converts_in_sibling = |_a| {
+		helper = |n| {
+			seven : a
+			seven = 7
+			_ = n
+			(seven + seven).to_str()
+		}
+		inner = |b| helper(b)
+		Str.concat(inner("x"), inner([1.U8]))
+	}
+
+	log : Str -> Log
+	log = |s| Log.new(s)
+
+	# An annotated local function encodes a record of its own variable with
+	# the state its enclosing unannotated function takes.
+	encodes_with_outer_state = |start, h| {
+		middle : b -> Str where [b.encoder_for : Fmt -> (b, Log -> Try(Log, []))]
+		middle = |y| {
+			inner = |_c| encode({ y, z: "k" }, start)
+			match inner(1.U64) {
+				Ok(log) => log.text()
+			}
+		}
+		middle(h)
+	}
+
 	# A method, and a local function it calls, convert literals at the
 	# enclosing function's variable.
 	converts_literals : a -> Str where [a.from_numeral : Numeral -> Try(a, [InvalidNumeral(Str)]), a.plus : a, a -> a, a.to_str : a -> Str]
@@ -448,6 +478,33 @@ LocalTypeNestedScopesLib :: [].{
 	}
 }
 
+Fmt := [Default].{
+	rename_field : Fmt, Str -> Str
+	rename_field = |_, name| name
+
+	encode_record = |state, _, write_fields| write_fields(state, |field_state, _name, write_value| write_value(field_state))
+
+	encode_str : Str, s -> Try(s, []) where [s.add : s, Str -> s]
+	encode_str = |value, state| Ok(state.add(value))
+}
+
+Log := [Log(Str)].{
+	add : Log, Str -> Log
+	add = |Log.Log(s), t| Log.Log(Str.concat(s, t))
+
+	text : Log -> Str
+	text = |Log.Log(s)| s
+
+	new : Str -> Log
+	new = |s| Log.Log(s)
+}
+
+encode : v, s -> Try(s, []) where [v.encoder_for : Fmt -> (v, s -> Try(s, []))]
+encode = |v, st| {
+	V : v
+	V.encoder_for(Fmt.Default)(v, st)
+}
+
 Apple := [Apple(Str)].{
 	label : () -> Str
 	label = || "apple"
@@ -491,5 +548,7 @@ expect LocalTypeNestedScopesLib.leaves_with_type(apple) == "apple"
 expect LocalTypeNestedScopesLib.leaves_with_literal(1.U64) == "141"
 expect LocalTypeNestedScopesLib.leaves_with_literal(1.Dec) == "14.01.0"
 expect LocalTypeNestedScopesLib.converts_literals(1.U64) == "141"
+expect LocalTypeNestedScopesLib.converts_in_sibling(1.U64) == "1414"
+expect LocalTypeNestedScopesLib.encodes_with_outer_state(LocalTypeNestedScopesLib.log("s"), "hi") == "shik"
 expect LocalTypeNestedScopesLib.leaves_two(apple, Pear.Pear) == "applepear"
 expect LocalTypeNestedScopesLib.leaves_two(Pear.Pear, fig) == "pearfig"

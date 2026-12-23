@@ -47,6 +47,17 @@ pub const AliasSource = struct {
 
 const AliasSourceMapping = std.AutoHashMap(AliasSource, Var);
 
+/// What a copy does with a rigid variable at the outermost rank, which no
+/// scheme of the source module quantifies.
+pub const UnquantifiedRigids = enum {
+    /// The copy is quantified, like every other copied variable.
+    quantify,
+    /// The copy belongs to no scheme either, so each use of the copied scheme
+    /// shares it: a variable a nested definition's annotation declares, in a
+    /// requirement of the scheme enclosing the definition.
+    keep,
+};
+
 /// Reusable heap buffers backing the copy's explicit worklist. A copy drains
 /// every buffer back to its entry length, so nesting a nominal-declaration
 /// copy inside a graph copy is safe.
@@ -77,6 +88,7 @@ const CopyContext = struct {
     source_env: *const ModuleEnv,
     dest_env: *ModuleEnv,
     allocator: std.mem.Allocator,
+    unquantified_rigids: UnquantifiedRigids,
     scratch: CopyScratch = .{},
 
     fn deinit(self: *CopyContext) void {
@@ -115,6 +127,7 @@ const CopyContext = struct {
 /// from the source var.
 const Fill = struct {
     placeholder: Var,
+    rank: types_mod.Rank,
     nominal_backing_structure: bool,
     /// A tag row a host-boundary annotation wrote is the same host row in
     /// every module that imports it (design.md "Row Joins").
@@ -294,6 +307,7 @@ pub fn copyVar(
     source_env: *const ModuleEnv,
     dest_env: *ModuleEnv,
     allocator: std.mem.Allocator,
+    unquantified_rigids: UnquantifiedRigids,
 ) std.mem.Allocator.Error!Var {
     var ctx = CopyContext{
         .source_store = source_store,
@@ -303,6 +317,7 @@ pub fn copyVar(
         .source_env = source_env,
         .dest_env = dest_env,
         .allocator = allocator,
+        .unquantified_rigids = unquantified_rigids,
     };
     defer ctx.deinit();
     return copyVarCtx(&ctx, source_var);
@@ -387,6 +402,10 @@ fn request(ctx: *CopyContext, source_var: Var) std.mem.Allocator.Error!bool {
 
     const fill = Fill{
         .placeholder = placeholder_var,
+        .rank = switch (ctx.unquantified_rigids) {
+            .quantify => .generalized,
+            .keep => if (resolved.desc.content == .rigid and resolved.desc.rank == .outermost) .outermost else .generalized,
+        },
         .nominal_backing_structure = resolved.desc.flags.nominal_backing_structure,
         .host_fixed_row = resolved.desc.flags.host_fixed_row,
         .uncommitted_record_tail = resolved.desc.flags.uncommitted_record_tail,
@@ -557,7 +576,7 @@ fn pushFunc(
 fn finishFrame(ctx: *CopyContext, fill: Fill, content: Content) std.mem.Allocator.Error!void {
     try ctx.dest_store.dangerousSetVarDesc(fill.placeholder, .{
         .content = content,
-        .rank = types_mod.Rank.generalized,
+        .rank = fill.rank,
         .flags = .{
             .nominal_backing_structure = fill.nominal_backing_structure,
             .host_fixed_row = fill.host_fixed_row,
@@ -1069,6 +1088,7 @@ pub fn ensureNominalDeclForStatement(
         .source_env = source_env,
         .dest_env = dest_env,
         .allocator = allocator,
+        .unquantified_rigids = .quantify,
     };
     defer ctx.deinit();
 

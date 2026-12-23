@@ -248,6 +248,7 @@ const Publication = struct {
             self.env,
             &self.projected,
             self.env.gpa,
+            .quantify,
         );
         dependencies.hashU32(&self.hasher, @backingInt(copied));
     }

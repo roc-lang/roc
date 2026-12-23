@@ -16973,7 +16973,8 @@ A variable the definition's annotation declares (`b` in a local
 `middle : b -> Str where [b.encoder_for : ...]`) is not one the enclosing
 scheme's uses can choose: only a use of the definition does. The boundary's
 copy therefore keeps it rigid, with its `where` clause, at the outermost rank,
-which no scheme quantifies, so each use of the enclosing scheme shares it and
+which no scheme quantifies and an import keeps unquantified
+(`copy_import.UnquantifiedRigids`), so each use of the enclosing scheme shares it and
 validates the relation at its own state for every type the clause admits. The
 clause's evidence comes from the definition's scope, which no use of the
 enclosing scheme enters, so the evidence publication records for that
@@ -21378,6 +21379,14 @@ evidence reads through them. A conversion reads the requirements of the
 literal's own closed type, whose evidence names no scope, so a read of an
 unentered scope is a compiler invariant. A frame descriptor is never read: a
 frame's types are its environment.
+
+The frame of a generalized local is entered inside the frame of the scope that
+declares the local, wherever its use stands (a use in a sibling local, a
+dispatch that selects a method of a type whose value left the scope), since its
+evidence counts scopes outward from its declaration (`Body.declaringFrame`).
+What the use recorded is still read in the scope holding the use
+(`AliasScopes.Entered.holder`). An enclosing scope the chain has not entered is
+entered at the local's types, its dictionaries derived from them.
 
 Literal frames retain checked substitutions rather than runtime call instances.
 Each demanded type reads its variables' actuals through those scoped

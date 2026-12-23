@@ -45392,6 +45392,7 @@ fn copyImportedBindingSchemeCodecRequirements(
             source_env,
             self.cir,
             self.gpa,
+            .keep,
         );
         var constraint = source_constraint;
         constraint.fn_var = try copy_import.copyVar(
@@ -45403,6 +45404,7 @@ fn copyImportedBindingSchemeCodecRequirements(
             source_env,
             self.cir,
             self.gpa,
+            .keep,
         );
         const method_text = source_env.getIdentStoreConst().getText(source_constraint.fn_name);
         constraint.fn_name = try self.cir.insertIdent(Ident.for_text(method_text));
@@ -45853,6 +45855,7 @@ fn copyVarWithSourceSubstitutions(
         other_module_env,
         self.cir,
         self.gpa,
+        .quantify,
     );
 
     const region = if (mb_region) |region| region else base.Region.zero();
@@ -52238,16 +52241,18 @@ fn activateSchemeDeferredCodecConstraints(
     for (roots) |root| {
         const scheme_idx = self.typeSchemeIndexForRoot(root.owner) orelse continue;
         for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |*requirement| {
-            if (!requirement.pristine_codec_is_scheme_only and
-                self.final_codec_dispatch_constraint_fns.get(requirement.constraint.fn_var) == .final)
-            {
+            const parked = !requirement.pristine_codec_is_scheme_only and
+                self.final_codec_dispatch_constraint_fns.get(requirement.constraint.fn_var) == .final;
+            if (parked or requirement.pristine_codec_is_scheme_only) {
                 if (try self.typeHasGeneralizedVar(requirement.constraint.fn_var)) {
                     // A relation still parked for finalization that reaches
                     // this scheme's quantified variables is a template too:
                     // validating it in place would rewrite variables its uses
                     // already copied.
-                    requirement.pristine_codec_is_scheme_only = true;
-                    requirement.validates_final_instance = true;
+                    if (parked) {
+                        requirement.pristine_codec_is_scheme_only = true;
+                        requirement.validates_final_instance = true;
+                    }
                     try self.copyRelationToEnclosingScope(requirement.*, env);
                 } else if (try self.relationAwaitsEnclosingInference(requirement.*, env.rank())) {
                     // One that names no variable of this scheme is the
@@ -52328,7 +52333,7 @@ fn copyRelationToEnclosingScope(
     instantiator.polarity_var_behavior = .close;
     const copy = (try self.copySchemeDispatchRequirement(requirement, &instantiator, false)) orelse
         unreachable; // skip_shared_receiver_copies is false, so every requirement is copied
-    const region = self.getRegionAt(requirement.receiver_var);
+    const region = if (requirement.failure_expr.get()) |expr| self.cir.store.getExprRegion(expr) else self.getRegionAt(requirement.receiver_var);
     const context: InstantiatedVarContext = .{
         .records_scheme_use = false,
         .target_fn_var = null,
