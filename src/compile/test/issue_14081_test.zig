@@ -1,10 +1,11 @@
 //! Regression test for https://github.com/roc-lang/roc/issues/14081.
 //!
 //! Filtering an empty `Set` or `Dict` must not allocate a bucket table, even
-//! when the collection once reserved room and a filter then removed everything. The fixture's `probe` filters one such
-//! collection `count` times while it stays in use. The test runs the lowered
-//! program in the LIR interpreter and requires each filter to allocate no more
-//! for a collection that once held room than for one that started empty.
+//! when the collection once reserved room and a filter then removed everything.
+//! The fixture's `probe` filters one such collection `count` times while it
+//! stays in use. The test runs the lowered program in the LIR interpreter and
+//! requires each filter to allocate no more for a collection that once held
+//! room than for one that started empty.
 const std = @import("std");
 const eval = @import("eval");
 const lir = @import("lir");
