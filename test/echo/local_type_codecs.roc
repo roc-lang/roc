@@ -23,7 +23,7 @@ nested = |n, v| {
 	Local := [L].{
 		encoder_for = |encoding| |_local, state| Str.encoder_for(encoding)(relay(0), state)
 	}
-	if n == 0 Json.to_str({ v: v }) else Json.to_str({ inner: Local.L, v: v })
+	if (n == 0) Json.to_str({ v: v }) else Json.to_str({ inner: Local.L, v: v })
 }
 
 relay = |n| nested(n, 41)
@@ -44,7 +44,7 @@ parsed = |text| {
 
 # A method that takes turns with a function compares a number they share.
 Hop := [Hop].{
-	down = |_hop, n, a| if n == 0 Json.to_str({ a: a }) else bounce(n - 1, a)
+	down = |_hop, n, a| if (n == 0) Json.to_str({ a: a }) else bounce(n - 1, a)
 }
 
 bounce = |n, a| Hop.Hop.down(n, a)
@@ -54,7 +54,7 @@ Turn := [Turn(U64)].{
 	encoder_for = |encoding| |Turn.Turn(n), state| Str.encoder_for(encoding)(turns(n, 41), state)
 }
 
-turns = |n, v| if n == 0 Json.to_str({ v: v }) else Json.to_str({ inner: Turn.Turn(n - 1) })
+turns = |n, v| if (n == 0) Json.to_str({ v: v }) else Json.to_str({ inner: Turn.Turn(n - 1) })
 
 main! = |_| {
 	local = make({})
