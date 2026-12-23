@@ -63,6 +63,25 @@ count_through_local = |x, xs| {
 	}
 }
 
+# A format that leaves the function declaring it, so its method is reached only
+# by callers.
+returned_format = |x| {
+	Returned := [Default].{
+		encode_str : Str, s -> Try(s, [])
+		encode_str = |text, state| {
+			Shape : Str
+			if text == "" Ok(state) else (Shape.encoder_for(Returned.Default))("", state)
+		}
+	}
+	_ = x
+	Returned.Default
+}
+
+encode_with = |format, state| {
+	Shape : Str
+	(Shape.encoder_for(format))("a", state)
+}
+
 expect TopEncode.encode_str("a", {}) == Ok({})
 
 expect TopEncode.encode_str("a", "state") == Ok("state")
@@ -76,3 +95,7 @@ expect through_local("a string long enough to live on the heap") == "a string lo
 expect count_through_local(1.U8, [2.U8]) == 2
 
 expect count_through_local("a", ["b", "c"]) == 3
+
+expect encode_with(returned_format(1.U8), 2.U8) == Ok(2.U8)
+
+expect encode_with(returned_format("a"), "state") == Ok("state")
