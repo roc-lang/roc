@@ -7775,17 +7775,26 @@ compares the `expect`'s own instance, whose item type nothing else fixes, so
 it is decided; Decided Variables).
 
 An expression-position function generalizes only where its consumer
-instantiates it: a binding's right-hand side, or a stored-value construction
-edge. A lambda that is a direct call operand, or that supplies an enclosing
-block's, conditional's, or match's value, or an enclosing lambda's body, is
-consumed by that expression and is not generalized on its own
-(`checking_forwarded_result`); a closure's lambda takes the closure's position. Generalizing such a lambda would merge its
-quantified variables into the enclosing expression's type and give that
+instantiates it: a binding's right-hand side, a stored-value construction edge,
+a field default (each construction that omits the field materializes its own
+instance), or the root expression a REPL evaluates. The consumer states it when
+it requests the check (`checking_binding_rhs`, `checking_instantiated_value`),
+and a closure's lambda takes the closure's position. Every other function is
+consumed as it is and is not generalized on its own: a call's callee or
+argument, an operator's operand, a receiver, the initializer or new value of a
+mutable `var`, a returned or inspected value, a match's scrutinee, or the value
+of a block, conditional, match, or enclosing lambda's body. Generalizing such a
+function would merge its quantified variables into the type that consumes it.
+Merging takes the lower rank, so a type an enclosing scope still owns would
+become generalized with them: a recursive local function compared with an
+inline lambda would be quantified in the middle of its own body, and a mutable
+`var` would be usable at a type its next value does not have (pinned by
+`src/check/test/issue_14083_test.zig`). It would also give the consuming
 expression a scheme, and Monotype would meet a nested function whose scheme
-belongs to no binding it lowers (issue 12016). Its variables instead stay at
-the enclosing rank, so `f = if c |x| x else |x| x` is weak, and a record
-field or list item holding such a conditional stores the lambdas without a
-construction edge. Evidence for such a lambda's requirements on a variable
+belongs to no binding it lowers (issue 12016). The function's variables instead
+stay at the enclosing rank, so `f = if c |x| x else |x| x` is weak, and a
+record field or list item holding such a conditional stores the lambdas without
+a construction edge. Evidence for such a lambda's requirements on a variable
 checking left unquantified comes from its callable-derived dispatch scope
 (Static Dispatch In Monotype), not from a scheme.
 
