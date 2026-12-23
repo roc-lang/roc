@@ -351,10 +351,9 @@ pub const StaticDispatchRelationMerge = struct {
 };
 
 /// Two row parts that each store their own entry for one tag a match pattern
-/// asked for (design.md "Pattern-Only Tags"). The row `root` resolves to
-/// lists the marked tag `name`, because the unifier rebuilt it holding a copy
-/// or because it is a frozen row related to `part`'s, and `part` keeps its
-/// own entry outside that row's extension chain.
+/// asked for (design.md "Pattern-Only Tags"). The unifier rebuilt the row
+/// `root` resolves to holding a copy of the marked tag `name`, and `part`
+/// keeps its own entry outside that row's extension chain.
 pub const PatternOnlyTagCopy = struct {
     part: Var,
     root: Var,
@@ -4532,7 +4531,7 @@ pub const Store = struct {
         const a_word = self.descs.getWord(a_data.desc_idx);
         const b_word = self.descs.getWord(b_data.desc_idx);
         if (a_word.flags().frozen or b_word.flags().frozen) {
-            return self.unionWithFrozen(family, a_data, a_word, b_data, b_word, new_desc.content == .err);
+            return self.unionWithFrozen(family, a_data, a_word, b_data, b_word, .{ .content = new_desc.content });
         }
 
         var merged_desc = new_desc;
@@ -4592,7 +4591,7 @@ pub const Store = struct {
         const a_word = self.descs.getWord(a_data.desc_idx);
         const b_word = self.descs.getWord(b_data.desc_idx);
         if (a_word.flags().frozen or b_word.flags().frozen) {
-            return self.unionWithFrozen(family, a_data, a_word, b_data, b_word, content.word.kind == .err);
+            return self.unionWithFrozen(family, a_data, a_word, b_data, b_word, .{ .row = content });
         }
 
         self.debugAssertStoredEncoding(content);
@@ -4736,6 +4735,27 @@ pub const Store = struct {
         try self.function_free_descs.finishMerge(self.gpa, function_free_merge, b_data.desc_idx, a_kept, b_kept);
     }
 
+    /// The content a merge states for the merged class, decoded or as a class
+    /// stores it.
+    const MergedContent = union(enum) {
+        content: Content,
+        row: Desc.Row,
+
+        fn isErr(self: MergedContent) bool {
+            return switch (self) {
+                .content => |content| content == .err,
+                .row => |row| row.word.kind == .err,
+            };
+        }
+
+        fn decode(self: MergedContent, store: *const Self) Content {
+            return switch (self) {
+                .content => |content| content,
+                .row => |row| Desc.decode(row, store).content,
+            };
+        }
+    };
+
     /// `union_` when either class is frozen. The merged class is the frozen one
     /// as it stands: its descriptor already holds the type both sides agreed
     /// on, and its anchor stays the checked representative, so a frozen class
@@ -4757,10 +4777,10 @@ pub const Store = struct {
         a_word: Desc.Word,
         b: StorageRoot,
         b_word: Desc.Word,
-        merged_is_err: bool,
+        merged_content: MergedContent,
     ) Allocator.Error!void {
         if (a.storage_var == b.storage_var) return;
-        if (merged_is_err) return;
+        if (merged_content.isErr()) return;
         const a_frozen = a_word.flags().frozen;
         const b_frozen = b_word.flags().frozen;
         const frozen_word = if (b_frozen) b_word else a_word;
@@ -4785,8 +4805,12 @@ pub const Store = struct {
         if (a_frozen and b_frozen) return;
         const own_parts = other_word.kind == frozen_word.kind or
             (kindIsFunction(other_word.kind) and kindIsFunction(frozen_word.kind));
-        if (own_parts and other_word.kind == .tag_union) {
-            try self.journalPatternOnlyTagsOf(other.storage_var, (if (b_frozen) b else a).meta.checked_var);
+        if (own_parts and (other_word.kind == .record or other_word.kind == .tag_union)) {
+            return self.setDesc(family, other.desc_idx, .{
+                .content = try self.rowHoldingPartsOf(other.storage_var, merged_content.decode(self)),
+                .rank = Rank.min(other_word.rank, frozen_word.rank),
+                .flags = merged,
+            });
         }
         if (own_parts and kindIsFunction(frozen_word.kind)) {
             // The two agree on the function's effect, which the frozen type
@@ -4858,19 +4882,66 @@ pub const Store = struct {
         };
     }
 
-    /// Journal each pattern-only tag the row `row` lists as one the row
-    /// `related` lists too (`pattern_only_tag_copies`), for two equal rows
-    /// that stay apart.
-    fn journalPatternOnlyTagsOf(self: *Self, row: Var, related: Var) Allocator.Error!void {
-        var part = self.resolveVar(row);
-        while (part.desc.content == .structure and part.desc.content.structure == .tag_union) {
-            const tag_union = part.desc.content.structure.tag_union;
-            const tags = self.getTagsSlice(tag_union.tags);
-            for (tags.items(.name), tags.items(.pattern_only)) |name, pattern_only| {
-                if (pattern_only) try self.pattern_only_tag_copies.append(self.gpa, .{ .part = part.var_, .root = related, .name = name });
-            }
-            part = self.resolveVar(tag_union.ext);
+    /// The merged row `merged` of the row `own` and a frozen row, with each
+    /// field's type and each tag's payloads those `own` lists: the merged row
+    /// says which field kinds and tag marks the two sides came to agree on,
+    /// and `own`'s parts keep the marks that hold the two rows apart.
+    fn rowHoldingPartsOf(self: *Self, own: Var, merged: Content) Allocator.Error!Content {
+        switch (merged.structure) {
+            .record => |record| {
+                var fields: std.ArrayListUnmanaged(RecordField) = .empty;
+                defer fields.deinit(self.gpa);
+                const slice = self.getRecordFieldsSlice(record.fields);
+                try fields.ensureTotalCapacityPrecise(self.gpa, slice.len);
+                for (slice.items(.name), slice.items(.presence)) |name, presence| {
+                    const type_var = self.rowFieldVar(own, name) orelse presence.typeVar();
+                    fields.appendAssumeCapacity(.{ .name = name, .presence = switch (presence.decode()) {
+                        .required => .required(type_var),
+                        .unknown => |unknown| .unknown(unknown.presence, type_var),
+                    } });
+                }
+                return .{ .structure = .{ .record = .{ .fields = try self.appendRecordFields(fields.items), .ext = record.ext } } };
+            },
+            .tag_union => |tag_union| {
+                var tags: std.ArrayListUnmanaged(Tag) = .empty;
+                defer tags.deinit(self.gpa);
+                const slice = self.getTagsSlice(tag_union.tags);
+                try tags.ensureTotalCapacityPrecise(self.gpa, slice.len);
+                for (slice.items(.name), slice.items(.args), slice.items(.pattern_only)) |name, args, pattern_only| {
+                    tags.appendAssumeCapacity(.{ .name = name, .args = self.rowTagArgs(own, name) orelse args, .pattern_only = pattern_only });
+                }
+                return .{ .structure = .{ .tag_union = .{ .tags = try self.appendTags(tags.items), .ext = tag_union.ext } } };
+            },
+            .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => unreachable, // two rows that list entries merge into one that does
         }
+    }
+
+    /// The type of the field `name` in the record row `row`, if it lists one.
+    fn rowFieldVar(self: *const Self, row: Var, name: base.Ident.Idx) ?Var {
+        var part = self.resolveThroughAliases(row).desc.content;
+        while (part == .structure and part.structure == .record) {
+            const record = part.structure.record;
+            const fields = self.getRecordFieldsSlice(record.fields);
+            for (fields.items(.name), fields.items(.presence)) |field_name, presence| {
+                if (field_name.eql(name)) return presence.typeVar();
+            }
+            part = self.resolveThroughAliases(record.ext).desc.content;
+        }
+        return null;
+    }
+
+    /// The payloads of the tag `name` in the tag row `row`, if it lists one.
+    fn rowTagArgs(self: *const Self, row: Var, name: base.Ident.Idx) ?Var.SafeList.Range {
+        var part = self.resolveThroughAliases(row).desc.content;
+        while (part == .structure and part.structure == .tag_union) {
+            const tag_union = part.structure.tag_union;
+            const tags = self.getTagsSlice(tag_union.tags);
+            for (tags.items(.name), tags.items(.args)) |tag_name, args| {
+                if (tag_name.eql(name)) return args;
+            }
+            part = self.resolveThroughAliases(tag_union.ext).desc.content;
+        }
+        return null;
     }
 
     fn allPartsJoinedFrozen(self: *const Self, parts: []const Var) bool {
@@ -6366,6 +6437,40 @@ test "a class a default chose keeps that mark when it meets a frozen class" {
     try std.testing.expect(!store.varDefaultDecided(class.anchor));
     try std.testing.expect(!store.varDefaultDecided(class.use));
     try expectFrozenEmptyRecord(&store, class.use);
+}
+
+test "a record with a marked field keeps it and takes the field kind of a frozen record" {
+    const gpa = std.testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    const name: base.Ident.Idx = .{ .attributes = .{ .effectful = false, .ignored = false, .reserved = false }, .idx = 7 };
+    const unit: Content = .{ .structure = .empty_record };
+    const tail = try store.freshFromContentWithRank(unit, Rank.outermost);
+
+    const frozen_field = try store.freshFromContentWithRank(unit, Rank.outermost);
+    const optional = try store.freshFromContentWithRank(.{ .field_presence = .optional }, Rank.outermost);
+    const frozen_fields = try store.appendRecordFields(&.{.{ .name = name, .presence = .unknown(optional, frozen_field) }});
+    const merged: Content = .{ .structure = .{ .record = .{ .fields = frozen_fields, .ext = tail } } };
+    const frozen = try store.freshFromContentWithRank(merged, Rank.outermost);
+    try store.freezeClass(frozen_field);
+    try store.freezeClass(tail);
+    try store.freezeClass(frozen);
+
+    const marked_field = try store.freshFromContentWithRank(unit, Rank.outermost);
+    try store.markVarDefaultDecided(marked_field);
+    const own_fields = try store.appendRecordFields(&.{.{ .name = name, .presence = .required(marked_field) }});
+    const own = try store.freshFromContentWithRank(.{ .structure = .{ .record = .{ .fields = own_fields, .ext = tail } } }, Rank.outermost);
+
+    try store.union_(marked_field, frozen_field, .{ .content = unit, .rank = Rank.outermost });
+    try store.union_(own, frozen, .{ .content = merged, .rank = Rank.outermost });
+
+    const record = store.resolveVar(own).desc.content.structure.record;
+    const presence = store.getRecordFieldsSlice(record.fields).items(.presence)[0].decode();
+    try std.testing.expectEqual(optional, presence.unknown.presence);
+    try std.testing.expect(store.varDefaultDecided(presence.unknown.var_));
+    try std.testing.expect(!store.varDefaultDecided(frozen_field));
+    try std.testing.expect(store.resolveVar(own).var_ != store.resolveVar(frozen).var_);
 }
 
 test "a merge of two frozen classes keeps both anchors" {
