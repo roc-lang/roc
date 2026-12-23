@@ -52381,10 +52381,12 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
     }
     if (sharing.members.count() == 0) return;
 
+    try self.retireFinishedMemberRequirements(&sharing, group_defs, env);
     try self.collectSharedRequirements(&sharing);
     if (std.c.getenv("RDBG") != null) for (sharing.shared.items, 0..) |entry, r| for (sharing.members.keys(), 0..) |m, mi| std.debug.print("DBG shared {d} {s} recv {d} member {any} {any} needed {any}\n", .{ r, self.cir.getIdent(entry.requirement.constraint.fn_name), @backingInt(self.types.resolveVar(entry.requirement.receiver_var).var_), m, sharing.standings.items[sharing.cell(r, mi)], sharing.needed.items[sharing.cell(r, mi)] }); // TMPDBG
     if (sharing.shared.items.len == 0) return;
     try self.collectReferenceSubstitutions(&sharing, frame.scheme_uses_top);
+    if (std.c.getenv("RDBG") != null) for (references, 0..) |r, i| std.debug.print("DBG ref {d} owner {any} user {any} target {any} use {any} record {any} changes {any}\n", .{ i, r.owner, r.user, r.target, r.use, sharing.records[i], sharing.changes_types[i] }); // TMPDBG
 
     while (sharing.pending.pop()) |needed| {
         var reference = sharing.first_to_target[needed.member];
@@ -52431,10 +52433,42 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
         try self.copyRelationsOutward(&.{requirement}, &.{}, requirement.failure_expr.get(), self.getRegionAt(requirement.receiver_var), env);
         self.scratch_evidence_pairs.clearRetainingCapacity();
     }
+    if (std.c.getenv("RDBG") != null) for (sharing.own_copies.keys()) |k| std.debug.print("DBG own copies ref {d}\n", .{k}); // TMPDBG
+    if (std.c.getenv("RDBG") != null) for (sharing.gained_pairs.keys(), sharing.gained_pairs.values()) |k, v| for (v.items) |pr| std.debug.print("DBG gained ref {d}: {d} -> {d} ({s})\n", .{ k, pr.old_var, pr.fresh_var, @tagName(self.types.resolveVar(@fromBackingInt(@intCast(pr.fresh_var))).desc.content) }); // TMPDBG
     for (sharing.rejected.keys()) |reference_index| try self.rejectInFlightReference(references[reference_index]);
     for (sharing.gained_pairs.keys(), sharing.gained_pairs.values()) |reference_index, *gained| {
         try self.extendReferenceUse(references[reference_index], sharing.records[reference_index], gained);
     }
+}
+
+/// A definition of a finished group that refers back to this boundary's captured
+/// its relations on variables it shares with the boundary's own definitions
+/// while those were still open. The variables are quantified now, and each
+/// carries the relation it was captured from, so the captured copy is retired
+/// as the boundary's own are.
+fn retireFinishedMemberRequirements(
+    self: *Self,
+    sharing: *const RequirementSharing,
+    group_defs: []const CIR.Def.Idx,
+    env: *Env,
+) Allocator.Error!void {
+    var roots: std.ArrayListUnmanaged(BoundaryRoot) = .empty;
+    defer roots.deinit(self.gpa);
+    for (sharing.members.keys()) |member| switch (member) {
+        .def => |def_idx| {
+            if (std.mem.findScalar(CIR.Def.Idx, group_defs, def_idx) != null) continue;
+            if (self.defTypeSchemeIndex(def_idx) == null) continue;
+            const expr_var = ModuleEnv.varFrom(self.cir.store.getDef(def_idx).expr);
+            try roots.append(self.gpa, .{ .owner = expr_var, .interface = expr_var });
+        },
+        .local => {},
+    };
+    if (roots.items.len == 0) return;
+    for (group_defs) |def_idx| {
+        const expr_var = ModuleEnv.varFrom(self.cir.store.getDef(def_idx).expr);
+        try roots.append(self.gpa, .{ .owner = expr_var, .interface = expr_var });
+    }
+    try self.retireStructurallyPublishedTypeSchemeRequirements(roots.items, env);
 }
 
 /// Carry a requirement of a reference's target to the definition the reference
@@ -68829,6 +68863,7 @@ fn instantiateGeneratedCodecMethodTarget(
     else
         try self.importedMethodScheme(method_lookup);
 
+    if (std.c.getenv("RDBG") != null) std.debug.print("DBG codec target {any} scheme var {d} binding scheme {any} group checked {any} in flight {any} evidence {d}\n", .{ method_def, @backingInt(scheme_var), self.isBindingSchemeVar(scheme_var), method_lookup.is_this_module and self.defGroupIsChecked(method_def), method_lookup.is_this_module and self.defIsInFlight(method_def), @backingInt(evidence_var) }); // TMPDBG
     const records_before = self.cir.scheme_uses.items().len;
     const evidence: InstantiationEvidence = .{
         .dispatch_target = .{
