@@ -35,7 +35,9 @@ context:box_update ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
 context:boxed ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
 context:branch ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
 context:break ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
+context:closure_ops elemsClosureOps
 context:closure_record ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
+context:ctfe_constants ctfeConstants
 context:curried ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
 context:dicted ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
 context:early_return ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
@@ -60,6 +62,7 @@ context:peek_call ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
 context:probe ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
 context:probe_call ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
 context:question ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
+context:queued_teardown_deep elemsQueuedTeardownDeep
 context:read ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
 context:recur ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
 context:recursive ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
