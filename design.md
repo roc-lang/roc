@@ -1961,6 +1961,18 @@ checker recovery. The recovery rules:
   post-check lowering instantiates.
 - An uninitialized `var` whose annotation contains an error binds nothing:
   its binders are erroneous and the declaration is a runtime error.
+- Once every rejection has retired what it owns, any code whose settled types
+  still reach an error is retired too, whichever relation made the error
+  (`retireCodeReachingErrors`): an expression whose own, call or dispatch type
+  reaches one is a runtime error that first evaluates the operands before its
+  first erroneous one, a `match` or `for` with a pattern whose type reaches one
+  is retired the same way, and a statement binding such a pattern binds
+  nothing. A type variable reaches the signatures its requirements state,
+  because lowering instantiates them with it. A declaration without a body
+  (annotation-only or hosted) has no code to retire and stays as it is. The
+  sweep reports nothing: every error it meets has a report. It runs only for a
+  module whose type store has held an error, so a module without errors does no
+  work for it.
 - An expression statement whose expression's checked type contains an error
   is a runtime error; it introduces no `{}` relation for that expression.
   Likewise a reassignment whose value's checked type contains an error is a
@@ -19594,7 +19606,10 @@ Other solved-graph mutations:
   `T(r) := [A([B, ..r])]` builds `[B, ..[B(U8)]]`, a conflicting tag, and
   `T({ a : U8 })` builds a tag row ending in a record, invalid content; either
   way the application becomes `err`. Alias declarations, which no
-  value reaches, apply the same rule in `validateAliasRows`.
+  value reaches, apply the same rule in `validateAliasRows`. A requirement the
+  shared row variable states on such a tag row asks for a method of a type that
+  does not exist, so it is dropped with the row; the variable's requirements on
+  its record rows stay.
 - `omitRowLabels` (`setVarContent`)—policy: Row Union Normalization
   (above). Rewrites the row part holding an outer copy of a repeated label to
   omit it, after relating the occurrences through ordinary unification.
@@ -20844,9 +20859,11 @@ descriptor explicitly as an operand:
   instantiation (`LIR.DynIndex`); `dyn_list_item_addr(dst, list, item_desc,
   index)` an item's; `dyn_box_payload_addr(dst, box, desc)` a box
   payload's.
-- `dyn_tag_discriminant(dst, base, desc)` reads a tag union's discriminant,
-  which a match arm compares with the arm's tag's discriminant: an immediate
-  or a `tag_index` table word.
+- `dyn_tag_discriminant(dst, base, desc)` reads a tag union's discriminant.
+  A match over a union whose row is closed switches on it once, with each
+  arm's label-order position as an immediate case value, exactly as a match
+  over a layout-known union switches on its `ref.discriminant`; a match over
+  an open row compares it with each arm's `tag_index` table word in turn.
   `dyn_tag_payload_addr(dst, base, desc, payload_index)` yields a payload
   address from the active variant. Its producer has established the payload's
   type through a matched arm or known constructor. The runtime reads the
@@ -21617,6 +21634,29 @@ storage in the dynamic frame region beside the `frame` locals, sized by the
 descriptor, and the runtime's `roc_desc_closure_frame` builds the callable
 there. A record of variable type may hold reference-counted data, so its
 release is always placed.
+
+Whether a dynamic record holds reference-counted data is known only at run
+time, from its descriptor's `contains_refcounted` flag, so a dynamic closure
+that qualifies in every respect but its record's sharing (a call or callee
+may hand it over through the reuse channel, or the record is written while
+the callable is live) is placed by that flag (`heap_if_refcounted`). A record
+holding no reference-counted data loses nothing to shared captures and needs
+no release, so the callable is built in its frame storage; any other record
+gives a fresh allocation, which takes over the record's references, so a
+callee handed it unshared takes the captures (`erased_capture_take`) and
+updates them in place. The rewrite only adds the
+`frame_callable` storage: every retain, release and transfer ARC placed for
+the callable stays, so a heap callable is handled exactly as one packed
+without frame storage, and a frame one finds the frame marker in each, and
+the runtime's `roc_desc_closure_frame_or_heap` makes the choice when it
+builds the callable. A closure that repacks an allocation does not qualify,
+since the frame form would have to release that allocation. Under hot
+reloading the code reference is retained as for a heap callable and
+released by the runtime when it builds in the frame. Thus a polymorphic
+`|xs, x| xs.update(0, |inner| inner.append(x)) ?? xs` allocates no closure
+when `x` is a number, and one per call when `x` is a string, and a
+polymorphic `|xs, ys, y| xs.update(0, |_| ys.append(y)) ?? xs` handed an
+unshared `ys` allocates the closure and appends to `ys` in place.
 
 A frame callable is laid out as a heap one, in storage of the statement's
 own that the backend reserves in its frame: 16 bytes whose last word is the
@@ -29935,10 +29975,24 @@ generates constraints per statement:
   (`LowLevel.deadLenderArg`). An erased procedure reads its capture record
   from the capture pointer once, at entry, and names its reuse argument as
   the load's owner: the allocation holding the capture bytes whenever the
-  caller transferred it. When a worker needs ownership of a closed-layout,
-  refcounted record, ARC's `erased_capture_take` acquires the captures
-  independently of the allocation's lifetime. Reading just the descriptor
-  of a dynamic capture does not acquire the record it describes.
+  caller transferred it. When a worker needs ownership of a refcounted
+  record, ARC's `erased_capture_take` acquires the captures independently
+  of the allocation's lifetime. A dynamic capture record is read twice
+  (`dynamicCaptures`). Its leading words (its descriptor, its capacity, and
+  the table words its captures' descriptors compose from) own nothing and
+  size the frame region, so the entry chain first loads them as a closed
+  record of words, which ARC borrows. Once the frame region is placed, the
+  whole record is loaded the same way as a closed one, into a `frame`
+  dynamic local whose product shape names its leading words and its
+  captures, so the worker's reads of its captures are field reads of an
+  owned record, which ARC turns into takes when the record dies there. Its
+  dynamic layout may hold refcounted data, so ARC selects the take for it
+  as for a refcounted closed layout, and the runtime's
+  `roc_desc_capture_load` retains it through its descriptor, which does
+  nothing for a record holding none. A take must otherwise be the only
+  read of the capture pointer, since on the unique path the record's bytes
+  no longer own the values they encode; the certifier admits the borrowed
+  load of words that own nothing beside it, which observes none of them.
   If the transfer is a unique heap allocation, its child units move directly
   to the body; only a reusable shell remains. The shell still owns any
   interpreter or hot-reload generation reference and must be repacked or
@@ -31131,6 +31185,19 @@ replacement, success spends both the list and replacement item, while
 failure may restitute both untouched entry units. Ordinary borrowing reads
 continue to preserve the entry bit.
 
+An erased call (`assign_call_erased`, or `dyn.call_erased`) demands the unit
+of `LIR.erasedCallOwner` (the call's reuse source, or else its closure) and
+owns every argument record it passes, as a direct call whose every position
+is owned does: the erased ABI gives the callee no borrowed argument. An entry
+parameter named in either place, directly or through its same-value bindings,
+is spent on that path whether emission moves its unit into the callee or the
+call borrows it until a later release, and one consumed again on the path is
+rejected as any second consumption is. Thus
+`List.update`, whose success path calls its function argument by an erased
+call under `.boxy`, solves the same rows as its specialized instances:
+success spends the list and the function, and the out-of-range failure
+restitutes both.
+
 Restitution consumes the structural lift's existing procedure statement
 inventory. Its reusable scratch arrays and statement-to-ordinal lookup contain
 only the active procedure's statements. Initialization, per-parameter scratch
@@ -31177,8 +31244,13 @@ A caller uses restitution only when its instantiated result carries RC state
 LIR. Until that proof succeeds the call continues to target the unconditional
 base procedure, which releases every unreturned owned argument itself. The
 direct call result may pass through pure same-value aliases and join
-declarations, then one explicit discriminant read must feed a switch. A join
-declaration executes only its remainder, so the walk continues there; a
+declarations, then one explicit discriminant read must feed a switch: a
+`ref.discriminant` of the result, or a `dyn.tag_discriminant` of it where
+its layout is known only by descriptor. A descriptor read yields the same
+label-order position the callee's `dyn.tag` constructed with an immediate,
+and the caller's match switches on immediate positions only when the row is
+closed, so its switch values are exactly the callee's outcome discriminants.
+A join declaration executes only its remainder, so the walk continues there; a
 statement `match` over a call result declares its merge join before switching.
 Each explicit switch arm is
 matched by its integer value; the default arm denotes exactly the signature's
@@ -32029,7 +32101,10 @@ again. Sites are solved for struct containers, held views and projected
 containers alike. A tag union's payload view has none. A container nothing
 takes from commits a plan for its sites alone only when it holds its unit in
 every emission: a borrowed parameter would otherwise earn an owned variant
-whose one difference is where a retained unit is released. A fresh struct
+whose one difference is where a retained unit is released. The sites of an
+owned-only container, which also takes, apply only in the emissions that bind
+its root owned; in any other the operand keeps its ordinary whole retain, as
+the container keeps its whole release. A fresh struct
 that stores the container whole is a site too, at the field holding it: the
 aggregate owns what it stores, so the field is an owned position, whether
 lowering stores the container itself or an owned binding of it. Low-level
