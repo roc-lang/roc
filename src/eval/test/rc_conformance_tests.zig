@@ -420,19 +420,21 @@ const cases = [_]Case{
         ,
     },
     .{
+        // `$tail` is mutable, so compile-time evaluation leaves everything
+        // built from it to run time.
         .name = "numeric prefix parsers slice their input, unique and shared inputs",
         .source =
         \\{
-        \\    tail = " and a tail long enough that the rest stays on the heap"
-        \\    unsigned = Str.concat("42", tail)
-        \\    signed = Str.concat("-42", tail)
-        \\    fractional = Str.concat("1.5", tail)
+        \\    var $tail = " and a tail long enough that the rest stays on the heap"
+        \\    unsigned = Str.concat("42", $tail)
+        \\    signed = Str.concat("-42", $tail)
+        \\    fractional = Str.concat("1.5", $tail)
         \\    holder = [unsigned, signed, fractional]
         \\    str_0 = match U8.from_str_prefix(unsigned) {
         \\        Ok(parsed) => Str.count_utf8_bytes(parsed.rest)
         \\        Err(_) => 0
         \\    }
-        \\    bytes_0 = match U8.from_utf8_prefix(Str.to_utf8(Str.concat("42", tail))) {
+        \\    bytes_0 = match U8.from_utf8_prefix(Str.to_utf8(Str.concat("42", $tail))) {
         \\        Ok(parsed) => List.len(parsed.rest)
         \\        Err(_) => 0
         \\    }
@@ -440,7 +442,7 @@ const cases = [_]Case{
         \\        Ok(parsed) => Str.count_utf8_bytes(parsed.rest)
         \\        Err(_) => 0
         \\    }
-        \\    bytes_1 = match I8.from_utf8_prefix(Str.to_utf8(Str.concat("-42", tail))) {
+        \\    bytes_1 = match I8.from_utf8_prefix(Str.to_utf8(Str.concat("-42", $tail))) {
         \\        Ok(parsed) => List.len(parsed.rest)
         \\        Err(_) => 0
         \\    }
@@ -448,7 +450,7 @@ const cases = [_]Case{
         \\        Ok(parsed) => Str.count_utf8_bytes(parsed.rest)
         \\        Err(_) => 0
         \\    }
-        \\    bytes_2 = match U16.from_utf8_prefix(Str.to_utf8(Str.concat("42", tail))) {
+        \\    bytes_2 = match U16.from_utf8_prefix(Str.to_utf8(Str.concat("42", $tail))) {
         \\        Ok(parsed) => List.len(parsed.rest)
         \\        Err(_) => 0
         \\    }
@@ -456,7 +458,7 @@ const cases = [_]Case{
         \\        Ok(parsed) => Str.count_utf8_bytes(parsed.rest)
         \\        Err(_) => 0
         \\    }
-        \\    bytes_3 = match I16.from_utf8_prefix(Str.to_utf8(Str.concat("-42", tail))) {
+        \\    bytes_3 = match I16.from_utf8_prefix(Str.to_utf8(Str.concat("-42", $tail))) {
         \\        Ok(parsed) => List.len(parsed.rest)
         \\        Err(_) => 0
         \\    }
@@ -464,7 +466,7 @@ const cases = [_]Case{
         \\        Ok(parsed) => Str.count_utf8_bytes(parsed.rest)
         \\        Err(_) => 0
         \\    }
-        \\    bytes_4 = match U32.from_utf8_prefix(Str.to_utf8(Str.concat("42", tail))) {
+        \\    bytes_4 = match U32.from_utf8_prefix(Str.to_utf8(Str.concat("42", $tail))) {
         \\        Ok(parsed) => List.len(parsed.rest)
         \\        Err(_) => 0
         \\    }
@@ -472,7 +474,7 @@ const cases = [_]Case{
         \\        Ok(parsed) => Str.count_utf8_bytes(parsed.rest)
         \\        Err(_) => 0
         \\    }
-        \\    bytes_5 = match I32.from_utf8_prefix(Str.to_utf8(Str.concat("-42", tail))) {
+        \\    bytes_5 = match I32.from_utf8_prefix(Str.to_utf8(Str.concat("-42", $tail))) {
         \\        Ok(parsed) => List.len(parsed.rest)
         \\        Err(_) => 0
         \\    }
@@ -480,7 +482,7 @@ const cases = [_]Case{
         \\        Ok(parsed) => Str.count_utf8_bytes(parsed.rest)
         \\        Err(_) => 0
         \\    }
-        \\    bytes_6 = match U64.from_utf8_prefix(Str.to_utf8(Str.concat("42", tail))) {
+        \\    bytes_6 = match U64.from_utf8_prefix(Str.to_utf8(Str.concat("42", $tail))) {
         \\        Ok(parsed) => List.len(parsed.rest)
         \\        Err(_) => 0
         \\    }
@@ -488,7 +490,7 @@ const cases = [_]Case{
         \\        Ok(parsed) => Str.count_utf8_bytes(parsed.rest)
         \\        Err(_) => 0
         \\    }
-        \\    bytes_7 = match I64.from_utf8_prefix(Str.to_utf8(Str.concat("-42", tail))) {
+        \\    bytes_7 = match I64.from_utf8_prefix(Str.to_utf8(Str.concat("-42", $tail))) {
         \\        Ok(parsed) => List.len(parsed.rest)
         \\        Err(_) => 0
         \\    }
@@ -496,7 +498,7 @@ const cases = [_]Case{
         \\        Ok(parsed) => Str.count_utf8_bytes(parsed.rest)
         \\        Err(_) => 0
         \\    }
-        \\    bytes_8 = match U128.from_utf8_prefix(Str.to_utf8(Str.concat("42", tail))) {
+        \\    bytes_8 = match U128.from_utf8_prefix(Str.to_utf8(Str.concat("42", $tail))) {
         \\        Ok(parsed) => List.len(parsed.rest)
         \\        Err(_) => 0
         \\    }
@@ -504,7 +506,7 @@ const cases = [_]Case{
         \\        Ok(parsed) => Str.count_utf8_bytes(parsed.rest)
         \\        Err(_) => 0
         \\    }
-        \\    bytes_9 = match I128.from_utf8_prefix(Str.to_utf8(Str.concat("-42", tail))) {
+        \\    bytes_9 = match I128.from_utf8_prefix(Str.to_utf8(Str.concat("-42", $tail))) {
         \\        Ok(parsed) => List.len(parsed.rest)
         \\        Err(_) => 0
         \\    }
@@ -512,7 +514,7 @@ const cases = [_]Case{
         \\        Ok(parsed) => Str.count_utf8_bytes(parsed.rest)
         \\        Err(_) => 0
         \\    }
-        \\    bytes_10 = match Dec.from_utf8_prefix(Str.to_utf8(Str.concat("1.5", tail))) {
+        \\    bytes_10 = match Dec.from_utf8_prefix(Str.to_utf8(Str.concat("1.5", $tail))) {
         \\        Ok(parsed) => List.len(parsed.rest)
         \\        Err(_) => 0
         \\    }
@@ -520,7 +522,7 @@ const cases = [_]Case{
         \\        Ok(parsed) => Str.count_utf8_bytes(parsed.rest)
         \\        Err(_) => 0
         \\    }
-        \\    bytes_11 = match F32.from_utf8_prefix(Str.to_utf8(Str.concat("1.5", tail))) {
+        \\    bytes_11 = match F32.from_utf8_prefix(Str.to_utf8(Str.concat("1.5", $tail))) {
         \\        Ok(parsed) => List.len(parsed.rest)
         \\        Err(_) => 0
         \\    }
@@ -528,7 +530,7 @@ const cases = [_]Case{
         \\        Ok(parsed) => Str.count_utf8_bytes(parsed.rest)
         \\        Err(_) => 0
         \\    }
-        \\    bytes_12 = match F64.from_utf8_prefix(Str.to_utf8(Str.concat("1.5", tail))) {
+        \\    bytes_12 = match F64.from_utf8_prefix(Str.to_utf8(Str.concat("1.5", $tail))) {
         \\        Ok(parsed) => List.len(parsed.rest)
         \\        Err(_) => 0
         \\    }
