@@ -1922,6 +1922,24 @@ const FixArchivePaddingStep = struct {
     }
 };
 
+/// The file of a runtime object programs link: an `addBuiltinsObject` or
+/// `addBoxyRuntimeObject` compile that bundles compiler-rt on 32-bit Arm.
+///
+/// compiler-rt defines the EHABI32 personality routines there with empty
+/// bodies. libgcc's `__aeabi_unwind_cpp_pr1` and `pr2` are weak, so in a static
+/// link the empty ones could win, and libgcc's unwinder could not leave any
+/// frame of the program, the host's own included. The routines become weak
+/// imports: the unwinder's are used, and a host without one still links.
+fn runtimeObjectBin(b: *std.Build, obj: *Step.Compile) std.Build.LazyPath {
+    const bin = obj.getEmittedBin();
+    if (obj.root_module.resolved_target.?.result.cpu.arch != .arm) return bin;
+    const run = buildChecksRun(b, "import-unwind-personality");
+    run.addFileArg(bin);
+    const output = run.addOutputFileArg(obj.out_filename);
+    run.expectExitCode(0);
+    return output;
+}
+
 const PrintBuildSuccessStep = struct {
     fn create(b: *std.Build) *Step.Run {
         return buildChecksRun(b, "print-build-success");
@@ -3189,17 +3207,22 @@ pub fn build(b: *std.Build) void {
     run_arm32_encoding_oracle.has_side_effects = true;
     run_arm32_encoding_oracle_step.dependOn(&run_arm32_encoding_oracle.step);
 
-    // The arm32 Boxy runtime object, which the link smoke tool checks and the
-    // linked tests link. `build-ci` builds it with the check tools, so neither
-    // run step compiles it.
+    // The arm32 Boxy runtime and builtins objects, which the link smoke tool
+    // checks and the linked tests link. `build-ci` builds them with the check
+    // tools, so neither run step compiles them.
     const arm32_boxy_runtime_obj = addBoxyRuntimeObject(b, roc_modules, "roc_boxy_runtime_arm32_linked_tests", "src/boxy_runtime/static_lib.zig", b.resolveTargetQuery(roc_target.RocTarget.arm32musl.llvmTargetQuery()), false);
+    const arm32_boxy_runtime_bin = runtimeObjectBin(b, arm32_boxy_runtime_obj);
     build_check_tools_step.dependOn(&arm32_boxy_runtime_obj.step);
+    const arm32_builtins_obj = addBuiltinsObject(b, roc_modules, "roc_builtins_extern_arm32musl", "src/builtins/extern_static_lib.zig", b.resolveTargetQuery(roc_target.RocTarget.arm32musl.llvmTargetQuery()), optimize, true, false);
+    const arm32_builtins_bin = runtimeObjectBin(b, arm32_builtins_obj);
+    build_check_tools_step.dependOn(&arm32_builtins_obj.step);
 
     // The arm32 link smoke tool writes an object with the arm32 encoder and
     // ELF writer, links it with the build's own `zig cc`, and checks what the
     // linker resolved. It does not run the executable; the arm32 linked tests
     // below run it under qemu. It also checks that the arm32 Boxy runtime
-    // object leaves nothing but `roc_*` undefined. The run sets
+    // object leaves nothing but `roc_*` undefined, and that neither runtime
+    // object defines an unwind personality routine. The run sets
     // `has_side_effects`, so every invocation reruns the check rather than
     // reporting a cached pass.
     const arm32_link_smoke_root = b.createModule(.{
@@ -3216,7 +3239,8 @@ pub fn build(b: *std.Build) void {
     run_check_arm32_link_smoke_step.dependOn(&b.addRunArtifact(arm32_link_smoke_tests).step);
     const run_arm32_link_smoke = b.addRunArtifact(arm32_link_smoke_exe);
     run_arm32_link_smoke.addArg(b.graph.zig_exe);
-    run_arm32_link_smoke.addFileArg(arm32_boxy_runtime_obj.getEmittedBin());
+    run_arm32_link_smoke.addFileArg(arm32_boxy_runtime_bin);
+    run_arm32_link_smoke.addFileArg(arm32_builtins_bin);
     const arm32_link_smoke_dir = run_arm32_link_smoke.addOutputDirectoryArg("arm32-link-smoke");
     run_arm32_link_smoke.has_side_effects = true;
     run_arm32_link_smoke.step.dependOn(&install_arm32_link_smoke.step);
@@ -3336,12 +3360,10 @@ pub fn build(b: *std.Build) void {
     arm32_linked_exe.step.dependOn(&write_compiled_builtins.step);
     const install_arm32_linked = b.addInstallArtifact(arm32_linked_exe, .{});
     build_check_tools_step.dependOn(&install_arm32_linked.step);
-    const arm32_builtins_obj = addBuiltinsObject(b, roc_modules, "roc_builtins_extern_arm32musl", "src/builtins/extern_static_lib.zig", b.resolveTargetQuery(roc_target.RocTarget.arm32musl.llvmTargetQuery()), optimize, true, false);
-    build_check_tools_step.dependOn(&arm32_builtins_obj.step);
     const run_arm32_linked = b.addRunArtifact(arm32_linked_exe);
     run_arm32_linked.addArg(b.graph.zig_exe);
-    run_arm32_linked.addFileArg(arm32_builtins_obj.getEmittedBin());
-    run_arm32_linked.addFileArg(arm32_boxy_runtime_obj.getEmittedBin());
+    run_arm32_linked.addFileArg(arm32_builtins_bin);
+    run_arm32_linked.addFileArg(arm32_boxy_runtime_bin);
     run_arm32_linked.addFileArg(arm32_link_smoke_dir.path(b, "arm32_link_smoke"));
     _ = run_arm32_linked.addOutputDirectoryArg("arm32-linked-tests");
     if (run_args.len != 0) run_arm32_linked.addArgs(run_args);
@@ -3374,8 +3396,8 @@ pub fn build(b: *std.Build) void {
     // instead of run, so they can be copied to arm32 hardware and run there.
     const keep_arm32_linked = b.addRunArtifact(arm32_linked_exe);
     keep_arm32_linked.addArg(b.graph.zig_exe);
-    keep_arm32_linked.addFileArg(arm32_builtins_obj.getEmittedBin());
-    keep_arm32_linked.addFileArg(arm32_boxy_runtime_obj.getEmittedBin());
+    keep_arm32_linked.addFileArg(arm32_builtins_bin);
+    keep_arm32_linked.addFileArg(arm32_boxy_runtime_bin);
     keep_arm32_linked.addFileArg(arm32_link_smoke_dir.path(b, "arm32_link_smoke"));
     const kept_arm32_linked_dir = keep_arm32_linked.addOutputDirectoryArg("arm32-linked");
     keep_arm32_linked.addArg("--keep");
@@ -7535,9 +7557,10 @@ fn addBoxyRuntimeObject(
     // protector's symbols. A `roc app.roc` run links it without the extern
     // builtins object, so on 32-bit Arm the object carries its own
     // compiler-rt. That copy supplies division (the CPU floor has no divide
-    // instruction), the memory routines and the unwind personality. Its
-    // helpers are weak and hidden, so a link that also has the extern
-    // builtins object keeps one of each.
+    // instruction) and the memory routines. Its helpers are weak and
+    // hidden, so a link that also has the extern builtins object keeps one
+    // of each. Its empty unwind personality routines are not used
+    // (`runtimeObjectBin`).
     obj.root_module.stack_protector = false;
     obj.bundle_compiler_rt = target.result.cpu.arch == .arm;
     // One section per function and datum, so a program's link keeps only
@@ -7848,6 +7871,7 @@ fn addMainExe(
     // links -lSystem (which provides libm) and `-fcompiler-rt` for a macOS
     // target crashes the Zig compiler under the build server (--listen).
     const builtins_extern_obj = addBuiltinsObject(b, roc_modules, "roc_builtins_extern", "src/builtins/extern_static_lib.zig", builtins_target, optimize, target.result.os.tag != .macos, false);
+    const builtins_extern_bin = runtimeObjectBin(b, builtins_extern_obj);
 
     const shim_host_abi_module = createShimHostAbiModule(b, roc_modules);
 
@@ -8116,17 +8140,18 @@ fn addMainExe(
 
     const copy_builtins_extern = embedded_assets;
     const host_builtins_extern_filename = if (target.result.os.tag == .windows) "roc_builtins_extern.obj" else "roc_builtins_extern.o";
-    _ = copy_builtins_extern.addCopyFile(builtins_extern_obj.getEmittedBin(), b.pathJoin(&.{ "", host_builtins_extern_filename }));
+    _ = copy_builtins_extern.addCopyFile(builtins_extern_bin, b.pathJoin(&.{ "", host_builtins_extern_filename }));
     embedded_digests.addArg("builtins_extern_native");
-    embedded_digests.addFileArg(builtins_extern_obj.getEmittedBin());
+    embedded_digests.addFileArg(builtins_extern_bin);
 
     // The Boxy runtime object a `--specialize=no` program compiled by the
     // dev backend links next to the builtins.
     const boxy_runtime_native_obj = addBoxyRuntimeObject(b, roc_modules, "roc_boxy_runtime_native", "src/boxy_runtime/static_lib.zig", builtins_target, false);
+    const boxy_runtime_native_bin = runtimeObjectBin(b, boxy_runtime_native_obj);
     const host_boxy_runtime_filename = if (target.result.os.tag == .windows) "roc_boxy_runtime.obj" else "roc_boxy_runtime.o";
-    _ = embedded_assets.addCopyFile(boxy_runtime_native_obj.getEmittedBin(), b.pathJoin(&.{ "", host_boxy_runtime_filename }));
+    _ = embedded_assets.addCopyFile(boxy_runtime_native_bin, b.pathJoin(&.{ "", host_boxy_runtime_filename }));
     embedded_digests.addArg("boxy_runtime_native");
-    embedded_digests.addFileArg(boxy_runtime_native_obj.getEmittedBin());
+    embedded_digests.addFileArg(boxy_runtime_native_bin);
 
     // Add tracy support (required by parse/can/check modules)
     add_tracy(b, roc_modules.build_options, interpreter_shim_lib, b.graph.host, false, flag_enable_tracy);
@@ -8210,6 +8235,7 @@ fn addMainExe(
 
         // Extern-symbol-mode builtins object for this target (the symbol ABI).
         const cross_builtins_extern_obj = addBuiltinsObject(b, roc_modules, b.fmt("roc_builtins_extern_{s}", .{cross_target.name}), "src/builtins/extern_static_lib.zig", cross_resolved_target, optimize, cross_bundle_compiler_rt, false);
+        const cross_builtins_extern_bin = runtimeObjectBin(b, cross_builtins_extern_obj);
         // This object links into -nostdlib executables, and a freestanding
         // default-platform program has no libc at all, so nothing in the link
         // defines the stack protector's `__stack_chk_fail` and
@@ -8220,11 +8246,12 @@ fn addMainExe(
         const builtins_extern_ext = if (cross_target.query.os_tag == .windows) "roc_builtins_extern.obj" else "roc_builtins_extern.o";
         {
             const cross_boxy_runtime_obj = addBoxyRuntimeObject(b, roc_modules, b.fmt("roc_boxy_runtime_{s}", .{cross_target.name}), "src/boxy_runtime/static_lib.zig", cross_resolved_target, false);
+            const cross_boxy_runtime_bin = runtimeObjectBin(b, cross_boxy_runtime_obj);
             const boxy_runtime_ext = if (cross_target.query.os_tag == .windows) "roc_boxy_runtime.obj" else "roc_boxy_runtime.o";
             embedded_digests.addArg(b.fmt("boxy_runtime_{s}", .{cross_target.name}));
-            embedded_digests.addFileArg(cross_boxy_runtime_obj.getEmittedBin());
+            embedded_digests.addFileArg(cross_boxy_runtime_bin);
             _ = embedded_assets.addCopyFile(
-                cross_boxy_runtime_obj.getEmittedBin(),
+                cross_boxy_runtime_bin,
                 b.pathJoin(&.{ "targets", cross_target.name, boxy_runtime_ext }),
             );
             // A fast dev link of a 64-bit x86 or ARM executable (Linux,
@@ -8237,16 +8264,16 @@ fn addMainExe(
             if (fast_dev_link_target) {
                 const convert = b.addRunArtifact(support_image_tool);
                 const image = convert.addOutputFileArg("roc_support.rbxu");
-                convert.addFileArg(cross_builtins_extern_obj.getEmittedBin());
-                convert.addFileArg(cross_boxy_runtime_obj.getEmittedBin());
+                convert.addFileArg(cross_builtins_extern_bin);
+                convert.addFileArg(cross_boxy_runtime_bin);
                 _ = embedded_assets.addCopyFile(image, b.pathJoin(&.{ "targets", cross_target.name, "roc_support.rbxu" }));
             }
         }
         const copy_cross_builtins_extern = embedded_assets;
         embedded_digests.addArg(b.fmt("builtins_extern_{s}", .{cross_target.name}));
-        embedded_digests.addFileArg(cross_builtins_extern_obj.getEmittedBin());
+        embedded_digests.addFileArg(cross_builtins_extern_bin);
         _ = copy_cross_builtins_extern.addCopyFile(
-            cross_builtins_extern_obj.getEmittedBin(),
+            cross_builtins_extern_bin,
             b.pathJoin(&.{ "targets", cross_target.name, builtins_extern_ext }),
         );
 

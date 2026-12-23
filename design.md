@@ -39048,8 +39048,16 @@ a C compiler's code for this architecture.
 EHABI32 makes an object name the routine that interprets its tables,
 `__aeabi_unwind_cpp_pr1`, with an `R_ARM_NONE` relocation. The reference is
 weak, because a host with no unwinder does not define the routine and GNU ld
-refuses an undefined strong symbol. Nothing is lost: LLVM's libunwind and
-GCC's libgcc both define the routine beside the unwinder that calls it.
+refuses an undefined strong symbol. LLVM's libunwind and GCC's libgcc both
+define the routine beside the unwinder that calls it.
+
+An archive must not define the routine itself. libgcc's own definition is weak,
+so in a static link another weak one ahead of it takes its place. Zig's
+compiler-rt, which the arm32 builtins and Boxy runtime objects bundle, defines
+`__aeabi_unwind_cpp_pr0`, `pr1` and `pr2` with empty bodies, and with those
+libgcc's unwinder cannot leave any frame, the host's own included. So the build
+turns the three definitions into weak imports (`runtimeObjectBin` in
+`build.zig`).
 
 A unit image carries its frames as an `eh_frame` region in one form,
 whatever object it came from (`eh_frame.normalize`):
