@@ -16754,7 +16754,7 @@ same codec once more, without end. Checking keeps the chain of derivations
 explicit instead: each derivation records a frame
 (`Check.codec_derivation_frames`) naming the derivation whose method
 instantiation required its relation, read from the requirements registered
-while that derivation ran (`codec_derivation_frame_by_child_fn_var`). A relation
+while that derivation ran (`codec_derivation_child_by_fn_var`). A relation
 whose value shape, format, and state equal those of a derivation in its own
 chain (compared as `derivedCodecVarsEql` compares a recursive nominal's
 applications) is that derivation recurring. Its runtime callable is unified
