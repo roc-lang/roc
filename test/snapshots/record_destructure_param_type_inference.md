@@ -226,7 +226,7 @@ NO CHANGE
 			(ty-lookup (name "U64") (builtin))))
 	(d-let
 		(p-assign (ident "field_access"))
-		(e-call (constraint-fn-var 314)
+		(e-call (constraint-fn-var 316)
 			(e-lookup-local
 				(p-assign (ident "apply")))
 			(e-record
@@ -254,7 +254,7 @@ NO CHANGE
 									(args)))
 							(args
 								(e-num (value "32")))))
-					(e-dispatch-call (method "bitwise_or") (constraint-fn-var 305)
+					(e-dispatch-call (method "bitwise_or") (constraint-fn-var 306)
 						(receiver
 							(e-lookup-local
 								(p-assign (ident "hi_shifted"))))
