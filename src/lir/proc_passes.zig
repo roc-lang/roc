@@ -273,7 +273,12 @@ const TaskContext = struct {
                 var joins = BodyClone.JoinParamIndex.init(scratch_allocator);
                 defer joins.deinit();
                 joins.next_join_point = next_join.*;
-                try TagCaseFusion.runProcWithScratch(shard, self.layouts, self.proc, scratch_allocator, &joins, analysis.?);
+                // Fusion rewrites tags that jumps carry into joins with
+                // parameters; known-tag jumps also fold a switch on a tag
+                // bound once, which needs no join.
+                if (shard.getProcSpecImmediate(self.proc).shapes.join_param) {
+                    try TagCaseFusion.runProcWithScratch(shard, self.layouts, self.proc, scratch_allocator, &joins, analysis.?);
+                }
                 try KnownTagJump.runProc(shard, self.proc, scratch_allocator, &joins);
                 next_join.* = joins.next_join_point;
             },
@@ -567,7 +572,7 @@ fn shapesAdmit(shapes: LIR.ProcShapes, phase: Phase) bool {
         .trmc => shapes.self_call,
         .loop_append => shapes.loop,
         .prune_join_params => shapes.join_param,
-        .tag_fusion => shapes.join_param and shapes.switch_stmt,
+        .tag_fusion => shapes.switch_stmt and (shapes.join_param or shapes.tag_build),
         .scalarize => shapes.join_aggregate_param or shapes.struct_build or shapes.tag_build,
         .range => shapes.checked_arithmetic or shapes.checked_division or shapes.switch_stmt or shapes.unsigned_compare or shapes.simd_concat_shift,
         .box_reuse => shapes.box_box,

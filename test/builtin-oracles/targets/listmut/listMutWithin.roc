@@ -119,7 +119,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 			if count == 0 {
 				result = value ?? crash "append_range_within rejected a zero count"
 				contract = { calls: 0, released: 0, discarded: 0, out_block: result.capacity() > 0, lingering: 0 }
-				ListMut.require(ListMut.footprint(info, contract, stats), "append_range_within zero", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "append_range_within zero", stats)
 				ListMut.check_content(result, values, kind, "append_range_within zero")
 				Star.mark!(if (start >= n) "append_range_within zero past the end" else "append_range_within zero")
 				{ cells, list: result }
@@ -128,7 +128,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 				expected = appended_range(cells, start, count)
 				room = range_room(info, count)
 				contract = { calls: if (room) 0 else 1, released: 0, discarded: 0, out_block: result.capacity() > 0, lingering: 0 }
-				ListMut.require(ListMut.footprint(info, contract, stats), "append_range_within", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "append_range_within", stats)
 				ListMut.check_content(result, ListMut.cell_values(expected), kind, "append_range_within")
 				if result.capacity() < n + count {
 					crash "append_range_within left less capacity than the length"
@@ -149,7 +149,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 				if value.is_ok() {
 					crash "append_range_within accepted a start past the end"
 				}
-				ListMut.require(ListMut.footprint(info, rejected, stats), "append_range_within out of bounds", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, rejected, stats), "append_range_within out of bounds", stats)
 				Star.mark!("append_range_within out of bounds")
 				{ cells, list: ListMut.build(values, kind, 0) }
 			}
@@ -162,7 +162,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 			if count == 0 {
 				result = value ?? crash "copy_range_within rejected a zero count"
 				contract = { calls: 0, released: 0, discarded: 0, out_block: result.capacity() > 0, lingering: 0 }
-				ListMut.require(ListMut.footprint(info, contract, stats), "copy_range_within zero", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "copy_range_within zero", stats)
 				ListMut.check_content(result, values, kind, "copy_range_within zero")
 				Star.mark!("copy_range_within zero")
 				{ cells, list: result }
@@ -171,7 +171,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 				expected = copied_range(cells, dest, src, count)
 				released = ListMut.released_cells(cells, expected, kind.weight)
 				contract = { calls: if (info.storage == Aliased) 1 else 0, released, discarded: 0, out_block: result.capacity() > 0, lingering: 0 }
-				ListMut.require(ListMut.footprint(info, contract, stats), "copy_range_within", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "copy_range_within", stats)
 				ListMut.check_content(result, ListMut.cell_values(expected), kind, "copy_range_within")
 				ListMut.footprint_mutants!(info, contract, stats)
 				Star.mark!(
@@ -207,7 +207,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 				if value.is_ok() {
 					crash "copy_range_within accepted a range outside the list"
 				}
-				ListMut.require(ListMut.footprint(info, rejected, stats), "copy_range_within out of bounds", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, rejected, stats), "copy_range_within out of bounds", stats)
 				Star.mark!(if (count > n) "copy_range_within count too large" else "copy_range_within out of bounds")
 				{ cells, list: ListMut.build(values, kind, 0) }
 			}
@@ -232,7 +232,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 				expected = between.sublist({ start: 0, len: k }).concat([{ value: v, id: ListMut.next_id(cells) }]).concat(between.sublist({ start: k + 1, len: n }))
 				released = ListMut.released_cells(cells, expected, kind.weight)
 				contract = { calls: if (info.storage == Aliased) 1 else 0, released, discarded: 0, out_block: result.capacity() > 0, lingering: 0 }
-				ListMut.require(ListMut.footprint(info, contract, stats), "copy then set", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "copy then set", stats)
 				ListMut.check_content(result, ListMut.cell_values(expected), kind, "copy then set")
 				Star.mark!(if (dest == src and count > 0) "copy onto itself then set" else "copy then set")
 				{ cells: expected, list: result }
@@ -242,7 +242,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 				}
 				copy_calls = if (in_range and count > 0 and info.storage == Aliased) 1 else 0
 				temp_freed = if (info.storage == Aliased) stats.allocs else 0
-				ListMut.require(ListMut.footprint(info, { ..rejected, calls: copy_calls, discarded: (kind.weight)(v) + temp_freed }, stats), "copy then set out of bounds", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, { ..rejected, calls: copy_calls, discarded: (kind.weight)(v) + temp_freed }, stats), "copy then set out of bounds", stats)
 				{ cells, list: ListMut.build(values, kind, 0) }
 			}
 		}
@@ -256,7 +256,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 
 test! : Case => Fuzz.Outcome
 test! = |case| {
-	if case.values.len() > 24 or case.steps.len() > 24 {
+	if case.values.len() > 24 or case.steps.len() > 24 or case.steps.any(|s| !ListMut.valid_shape(s.shape)) {
 		return Fuzz.reject
 	}
 	if case.steps.is_empty() {

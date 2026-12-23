@@ -87,14 +87,15 @@
 //! most (relevant locals - 1) times, each conditional cell's
 //! may-already-released fact changes from false to true at most once, each
 //! name's known variant is dropped at most once, each active discriminant
-//! association is dropped at most once, and each name's lender
-//! conjunction grows at most (relevant locals - 1) times. A group is re-walked
-//! only for one of those strict changes, so each group walks at most n²+2n
-//! times—the lattice height replaces summary enumeration. Group *creation* is
+//! association is dropped at most once, each name's lender
+//! conjunction grows at most (relevant locals - 1) times, and an immortal
+//! value's balance only falls until a mortal value takes its place. A group is
+//! re-walked only for one of those strict changes, so the lattice height
+//! replaces summary enumeration. Group *creation* is
 //! bounded by
 //! Dickson's lemma: mode vectors and partitions are finite, and among
-//! groups sharing both, balance vectors that keep growing pointwise are
-//! reported as a per-iteration accumulation finding after
+//! groups sharing both, balance vectors of mortal values that keep growing
+//! pointwise are reported as a per-iteration accumulation finding after
 //! `balance_growth_finding_threshold` strictly-increasing witnesses (two
 //! mode- and partition-identical entries with different balances cannot
 //! both certify against the one shared body: every terminal path consumes a
@@ -252,6 +253,8 @@ pub fn certifyStore(
 const CertifierWorkStats = struct {
     work_items: usize = 0,
     conditional_payload_splits: usize = 0,
+    /// Values the liveness walks look at.
+    liveness_visits: usize = 0,
 };
 
 fn certifyStoreWithWorkStats(
@@ -1184,6 +1187,13 @@ const State = struct {
     /// names a deferred ownership debt; empty subtrees require no scanning.
     /// It shares path roots like balance, and is private to certification.
     negative_balance: ArcSnapshot(u64, 0),
+    /// Names what this state says about which values are live. A change that
+    /// can end a value's life takes a new id, and a fork shares its source's
+    /// id until then, so a value proven live under an id is live in every
+    /// state that has it. Other changes only add live values and keep the id.
+    liveness: u64,
+    /// The last liveness id taken, shared by every state of one certifier.
+    last_liveness: *u64,
 
     const ConditionalEntry = struct {
         /// The raw presence-condition local, absent for an ordinary value.
@@ -1191,7 +1201,8 @@ const State = struct {
         mask: u64 = 0,
     };
 
-    fn init(allocator: Allocator, local_dense: []const collections.OptionalU32, proc_local_count: usize) Allocator.Error!State {
+    fn init(allocator: Allocator, local_dense: []const collections.OptionalU32, proc_local_count: usize, last_liveness: *u64) Allocator.Error!State {
+        last_liveness.* += 1;
         return .{
             .allocator = allocator,
             .local_dense = local_dense,
@@ -1208,7 +1219,14 @@ const State = struct {
             .maybe_uninitialized_unresolved = ArcSnapshot(bool, false).init(proc_local_count),
             .maybe_uninitialized_released = ArcSnapshot(bool, false).init(proc_local_count),
             .negative_balance = ArcSnapshot(u64, 0).init((proc_local_count + 63) / 64),
+            .liveness = last_liveness.*,
+            .last_liveness = last_liveness,
         };
+    }
+
+    fn mayEndLives(self: *State) void {
+        self.last_liveness.* += 1;
+        self.liveness = self.last_liveness.*;
     }
 
     fn deinit(_: *State) void {}
@@ -1251,6 +1269,7 @@ const State = struct {
     }
 
     fn setClaims(self: *State, value: ValueId, mask: ClaimSet) Allocator.Error!void {
+        self.mayEndLives();
         try self.put(&self.claims, value, mask);
     }
 
@@ -1333,6 +1352,7 @@ const State = struct {
     fn addBalance(self: *State, value: ValueId, delta: i32) Allocator.Error!void {
         const previous = self.balanceOf(value);
         const next = std.math.add(i32, previous, delta) catch return error.OutOfMemory;
+        if (previous > 0 and delta < 0) self.mayEndLives();
         try self.put(&self.balance, value, next);
         if ((previous < 0) != (next < 0)) {
             const word_index = value / 64;
@@ -1343,6 +1363,8 @@ const State = struct {
     }
 
     fn setHolder(self: *State, value: ValueId, holder_value: ValueId) Allocator.Error!void {
+        const previous = self.holderOf(value);
+        if (previous != no_value and previous != holder_value) self.mayEndLives();
         try self.put(&self.holder, value, holder_value);
     }
 
@@ -1393,7 +1415,8 @@ test "forked state preserves independent tag-union variant witnesses" {
     var store = LirStore.init(testing.allocator);
     defer store.deinit();
     const discriminant = try store.addLocal(.{ .layout_idx = .u8 });
-    var source = try State.init(arena.allocator(), &[_]collections.OptionalU32{.some(0)}, 2);
+    var last_liveness: u64 = 0;
+    var source = try State.init(arena.allocator(), &[_]collections.OptionalU32{.some(0)}, 2, &last_liveness);
     const value: ValueId = 1;
     try source.setKnownVariant(value, 1);
     try source.put(&source.variant_discriminants, @backingInt(discriminant), value);
@@ -1411,7 +1434,8 @@ test "forked state shares unchanged maybe-uninitialized facts" {
     var arena = base.SingleThreadArena.init(testing.allocator);
     defer arena.deinit();
 
-    var source = try State.init(arena.allocator(), &.{}, 4);
+    var last_liveness: u64 = 0;
+    var source = try State.init(arena.allocator(), &.{}, 4, &last_liveness);
     try source.setMaybeUninitializedUnresolved(1, true);
     try source.setMaybeUninitializedReleased(2, true);
 
@@ -1429,7 +1453,8 @@ test "forked state shares unchanged maybe-uninitialized facts" {
 test "certifier debt index follows sign changes and isolates branches" {
     var arena = base.SingleThreadArena.init(testing.allocator);
     defer arena.deinit();
-    var state = try State.init(arena.allocator(), &.{}, 0);
+    var last_liveness: u64 = 0;
+    var state = try State.init(arena.allocator(), &.{}, 0, &last_liveness);
     try state.addBalance(7, -2);
     try state.addBalance(99999, 1);
     var fork = try state.clone();
@@ -2156,6 +2181,10 @@ const Certifier = struct {
     /// the set is all zero between top-level calls and only ever needs to
     /// track the value count.
     value_walk_scratch: std.bit_set.DynamicBitSetUnmanaged = .{},
+    /// Per value, the last `State.liveness` it was proven live under; zero,
+    /// which no state has, before any proof.
+    proven_live: std.ArrayList(u64) = .empty,
+    last_liveness: u64 = 0,
     diag: *Diagnostic,
     work_stats: ?*CertifierWorkStats,
     /// Immutable layout claim sets survive per-procedure state-arena resets.
@@ -2282,6 +2311,7 @@ const Certifier = struct {
         self.erased_call_owner_checks.deinit(self.allocator);
         self.seen_outcomes.deinit();
         self.value_walk_scratch.deinit(self.allocator);
+        self.proven_live.deinit(self.allocator);
     }
 
     fn clearRecords(self: *Certifier) void {
@@ -2416,6 +2446,9 @@ const Certifier = struct {
     }
 
     fn valueIsLiveSeen(self: *Certifier, state: *const State, value: ValueId, seen: *std.bit_set.DynamicBitSetUnmanaged) Allocator.Error!bool {
+        if (self.proven_live.items.len < self.values.items.len) {
+            try self.proven_live.appendNTimes(self.allocator, 0, self.values.items.len - self.proven_live.items.len);
+        }
         var liveness = LivenessWalk{ .certifier = self, .state = state, .seen = seen };
         return LivenessWalk.Eval.run(self.allocator, &liveness, value);
     }
@@ -2423,6 +2456,10 @@ const Certifier = struct {
     /// A value is live when it decides so itself, or through any of: its
     /// holder, or all of its (nonempty) lenders. `seen` holds the values on
     /// the current path, so a cycle is not live through itself.
+    ///
+    /// A `false` can rest on `seen`, but a `true` never does, so each value
+    /// found live is recorded for the state's liveness id. A chain of borrows
+    /// each made from the one before is then walked one link per borrow.
     const LivenessWalk = struct {
         certifier: *Certifier,
         state: *const State,
@@ -2436,7 +2473,9 @@ const Certifier = struct {
             const value_index: usize = @intCast(value);
             if (self.seen.isSet(value_index)) return .{ .value = false };
             const info = certifier.values.items[value];
+            if (certifier.work_stats) |stats| stats.liveness_visits += 1;
             if (info.always_live) return .{ .value = true };
+            if (certifier.proven_live.items[value_index] == self.state.liveness) return .{ .value = true };
             self.seen.set(value_index);
             if (self.state.balanceOf(value) > 0 and !(certifier.claimsSpendUnit(self.state, value) catch |err| {
                 self.seen.unset(value_index);
@@ -2459,8 +2498,10 @@ const Certifier = struct {
             return .{ .group = .any };
         }
 
-        pub fn exit(self: *LivenessWalk, value: ValueId, _: ?bool) Allocator.Error!void {
-            self.seen.unset(@intCast(value));
+        pub fn exit(self: *LivenessWalk, value: ValueId, live: ?bool) Allocator.Error!void {
+            const value_index: usize = @intCast(value);
+            self.seen.unset(value_index);
+            if (live orelse false) self.certifier.proven_live.items[value_index] = self.state.liveness;
         }
     };
 
@@ -3115,7 +3156,9 @@ const Certifier = struct {
             } });
             return true;
         }
-        if (state.balanceOf(value) != 1 or state.conditionalConditionOf(value) != null) return false;
+        // Every explicit unit is partly dismantled, so only the unit the parent
+        // still holds is intact.
+        if (state.balanceOf(value) != state.dismantlingUnitCount(value) or state.conditionalConditionOf(value) != null) return false;
         const seen = try self.valueWalkScratch();
         // The parent's stored unit goes straight to the consumer.
         return try self.tryClaimSeen(state, value, seen, mutations);
@@ -3552,8 +3595,13 @@ const Certifier = struct {
         return null;
     }
 
-    /// Anchors of a borrow at the shallowest live carriers: a live value
-    /// anchors itself, then complete lender chains, then the holder.
+    /// Anchors of a borrow at the shallowest live carriers: a value holding a
+    /// live unit and a live projection the summary carries each anchor
+    /// themselves, then complete lender chains, then the holder. A carried
+    /// projection is an anchor because a later take can move the unit it reads
+    /// out of its container and into it, which ends the container's life but
+    /// not its own: a tag union's payload view holds the fields that remain
+    /// once one of them is taken.
     fn collectBorrowSummaryCarrierAnchorsSeen(self: *Certifier, state: *const State, root: ValueId, seen: *std.bit_set.DynamicBitSetUnmanaged, anchors: *std.ArrayList(ValueId)) Allocator.Error!bool {
         var frames = std.ArrayList(AnchorFrame).empty;
         defer self.releaseAnchorFrames(&frames, seen);
@@ -3600,6 +3648,10 @@ const Certifier = struct {
         if (seen.isSet(value_index)) return false;
         const info = self.values.items[value];
         if (info.always_live) {
+            try appendUniqueValueId(anchors, self.allocator, value);
+            return true;
+        }
+        if (info.payload_source != no_value and self.repr_scratch.contains(value) and try self.valueIsLiveSeen(state, value, seen)) {
             try appendUniqueValueId(anchors, self.allocator, value);
             return true;
         }
@@ -3809,7 +3861,7 @@ const Certifier = struct {
     /// share one fresh value; borrows are re-linked to the fresh values of the
     /// locals their liveness anchors on.
     fn stateFromSummary(self: *Certifier, summary: Summary) CertifyError!State {
-        var state = try State.init(self.state_arena.allocator(), self.local_dense.items, self.proc_locals.items.len);
+        var state = try State.init(self.state_arena.allocator(), self.local_dense.items, self.proc_locals.items.len, &self.last_liveness);
         errdefer state.deinit();
 
         for (summary.locals) |entry| {
@@ -4105,8 +4157,39 @@ const Certifier = struct {
         return true;
     }
 
+    /// Gives an alias set the same balance in both aligned summaries when
+    /// either side's value is immortal. No runtime count observes an immortal
+    /// value's units and none has to be spent, so its balance says nothing
+    /// the other entry must match: a mortal side's balance stands, and of two
+    /// immortal balances the lower one, which demands more of the body.
+    /// Reports whether a group entry changed.
+    fn reconcileImmortalBalances(group: []LocalSummary, incoming: []LocalSummary) bool {
+        var changed = false;
+        for (group, incoming) |a, b| {
+            if (a.class != .owned or a.balance == b.balance) continue;
+            if (!a.immortal and !b.immortal) continue;
+            if (a.dense != a.repr or b.dense != b.repr) continue;
+            // Names aliased on one side only are attributed by the partition
+            // meet instead.
+            const same_names = for (group, incoming) |other_a, other_b| {
+                if (other_a.class != .owned) continue;
+                if ((other_a.repr == a.repr) != (other_b.repr == b.repr)) break false;
+            } else true;
+            if (!same_names) continue;
+            const balance = if (!a.immortal) a.balance else if (!b.immortal) b.balance else @min(a.balance, b.balance);
+            if (balance != a.balance) changed = true;
+            for (group, incoming) |*entry, *arriving| {
+                if (entry.class != .owned or entry.repr != a.repr) continue;
+                entry.balance = balance;
+                arriving.balance = balance;
+            }
+        }
+        return changed;
+    }
+
     /// True when `b` and `a` have identical partitions and `a`'s balances
-    /// are pointwise >= `b`'s with at least one strictly greater.
+    /// are pointwise >= `b`'s with at least one strictly greater, over the
+    /// values that are mortal in both.
     fn summaryBalanceAbove(a: []const LocalSummary, b: []const LocalSummary) bool {
         var strict = false;
         var pairs = SummaryPairs{ .a = a, .b = b };
@@ -4115,6 +4198,7 @@ const Certifier = struct {
             const eb = pair.b;
             if (ea.repr != eb.repr) return false;
             if (ea.class != .owned and ea.class != .conditional_owned) continue;
+            if (ea.immortal or eb.immortal) continue;
             if (ea.balance < eb.balance) return false;
             if (ea.balance > eb.balance) strict = true;
         }
@@ -4126,7 +4210,8 @@ const Certifier = struct {
         unchanged,
         /// The group's partition was refined (and balances re-attributed), a
         /// conditional cell gained a may-already-released fact, a known
-        /// variant or discriminant association was dropped, or a lender
+        /// variant or discriminant association was dropped, an immortal
+        /// value's balance fell or gave way to a mortal one, or a lender
         /// conjunction grew. The body must be re-walked under the stricter
         /// state. Each of these moves one name strictly down a finite chain.
         refined,
@@ -4166,6 +4251,7 @@ const Certifier = struct {
         }
         const g = self.align_left_scratch.items;
         const incoming = self.align_right_scratch.items;
+        const immortal_balance_changed = reconcileImmortalBalances(g, incoming);
         // Identical partitions already state every constraint's solution.
         // Validate balances directly and avoid allocating or hashing a meet
         // graph for unchanged arrivals (the usual case for field parsers).
@@ -4178,7 +4264,7 @@ const Certifier = struct {
         }
         if (same_partition) {
             if (!same_balances or !lenderUnionsAreExact(g, incoming)) return .conflict;
-            var changed = false;
+            var changed = immortal_balance_changed;
             for (g, incoming) |*entry, arriving| {
                 if (!entry.maybe_uninitialized_released and arriving.maybe_uninitialized_released) {
                     entry.maybe_uninitialized_released = true;
@@ -4228,7 +4314,7 @@ const Certifier = struct {
         const solved = scratch.units.items;
 
         // Commit: rewrite the group's partition and balances.
-        var changed = false;
+        var changed = immortal_balance_changed;
         for (g, incoming, 0..) |*entry, arriving, position| {
             if (!entry.maybe_uninitialized_released and arriving.maybe_uninitialized_released) {
                 entry.maybe_uninitialized_released = true;
@@ -5808,7 +5894,7 @@ const Certifier = struct {
         self.walks.clearRetainingCapacity();
         try self.walks.append(self.allocator, .{ .join = null, .group = 0, .version = 0 });
 
-        var state = try State.init(self.state_arena.allocator(), self.local_dense.items, self.proc_locals.items.len);
+        var state = try State.init(self.state_arena.allocator(), self.local_dense.items, self.proc_locals.items.len, &self.last_liveness);
         {
             errdefer state.deinit();
             const proc_args = self.store.getLocalSpan(proc.args);
@@ -5936,7 +6022,7 @@ const Certifier = struct {
     /// The entry state restricted to its frame: the relevant locals outside
     /// the summary domain just built, and every value they reach.
     fn buildArrivalFrame(self: *Certifier, state: *const State) Allocator.Error!State {
-        var frame = try State.init(self.state_arena.allocator(), self.local_dense.items, self.proc_locals.items.len);
+        var frame = try State.init(self.state_arena.allocator(), self.local_dense.items, self.proc_locals.items.len, &self.last_liveness);
         self.value_reach_seen.clearRetainingCapacity();
         self.value_reach_stack.clearRetainingCapacity();
         for (self.relevant_bound_scratch.items) |dense| {
@@ -7277,21 +7363,9 @@ const Certifier = struct {
                 if ((restitutable_mask & bit) == 0) continue;
                 // A borrowed position is rejected as a restitution below.
                 if (callee_sig.paramMode(position) != .owned) continue;
-                if (!self.isRc(GuardedList.at(arg_locals, position))) {
-                    receipts_buffer[position].unitless = true;
-                    continue;
-                }
-                for (0..position) |earlier| {
-                    const earlier_bit = arc_sig.paramBit(earlier).?;
-                    if ((restitutable_mask & earlier_bit) == 0) continue;
-                    if (receipts_buffer[earlier].unitless) continue;
-                    if (arg_values_buffer[position] == arg_values_buffer[earlier]) {
-                        return self.fail(
-                            "outcome restitution positions {d} and {d} named the same ownership place",
-                            .{ earlier, position },
-                        );
-                    }
-                }
+                // Two positions may name one value: each spent one of its
+                // units, and each receipt hands exactly that unit back.
+                if (!self.isRc(GuardedList.at(arg_locals, position))) receipts_buffer[position].unitless = true;
             }
         }
 
@@ -7776,7 +7850,8 @@ test "certifier state indexes explicit proc locals" {
     var arena = base.SingleThreadArena.init(testing.allocator);
     defer arena.deinit();
 
-    var state = try State.init(arena.allocator(), &local_dense, 2);
+    var last_liveness: u64 = 0;
+    var state = try State.init(arena.allocator(), &local_dense, 2, &last_liveness);
     defer state.deinit();
     try state.bindValue(first, 7);
     try state.bindValue(second, 11);
@@ -8382,6 +8457,84 @@ test "unique-argument certification rejects a claim on a string a retained captu
     }
 }
 
+/// A record holding one fresh string is built, then one arm of a switch
+/// copies the string and releases the record's own, and the other arm moves
+/// the string out into a check-free append. With `copied_before_move` the
+/// moving arm copies the string first.
+fn buildFieldMovedBesideReleasingArm(f: *CertifyTest, copied_before_move: bool) Allocator.Error!void {
+    const record = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = .str },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const cond = try f.local(.bool);
+    const left = try f.local(.str);
+    const right = try f.local(.str);
+    const number = try f.local(.i64);
+    const fresh = try f.local(.str);
+    const container = try f.local(record);
+    const copy = try f.local(.str);
+    const released = try f.local(.str);
+    const moved = try f.local(.str);
+    const result = try f.local(.str);
+    const concat_effect = try f.store.addRcEffect(LIR.LowLevel.str_concat.rcEffect());
+
+    const append = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = result,
+        .op = .str_concat,
+        .rc_effect = concat_effect,
+        .args = try f.store.addLocalSpan(&.{ moved, right }),
+        .extra = try f.store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .unique_args = 1 }),
+        .next = try f.ret(result),
+    } }, .test_fixture);
+    const move = try takeFieldStmt(f, moved, container, 0, append);
+    const release_field = try takeFieldStmt(f, released, container, 0, try f.decrefStmt(released, .str, try f.ret(copy)));
+    const copyThen = struct {
+        fn build(fixture: *CertifyTest, target: LIR.LocalId, source: LIR.LocalId, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
+            return fixture.store.addCFStmt(.{ .assign_ref = .{
+                .target = target,
+                .op = .field(source, 0),
+                .next = try fixture.increfStmt(target, .str, next),
+            } }, .test_fixture);
+        }
+    }.build;
+    const releasing_arm = try copyThen(f, copy, container, release_field);
+    const moving_arm = if (copied_before_move) try copyThen(f, try f.local(.str), container, move) else move;
+    const dispatch = try f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = cond,
+        .branches = try f.store.addCFSwitchBranches(&.{.{ .value = 1, .body = moving_arm }}),
+        .default_branch = releasing_arm,
+        .continuation = null,
+    } }, .test_fixture);
+    const build = try f.store.addCFStmt(.{ .assign_struct = .{
+        .target = container,
+        .fields = try f.store.addLocalSpan(&.{ fresh, number }),
+        .next = dispatch,
+    } }, .test_fixture);
+    const birth = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = fresh,
+        .op = .str_concat,
+        .rc_effect = concat_effect,
+        .args = try f.store.addLocalSpan(&.{ left, right }),
+        .next = try f.assignI64(number, build),
+    } }, .test_fixture);
+    _ = try f.addProc(&.{ cond, left, right }, birth, .str);
+}
+
+test "unique-argument certification keeps a moved field's birth beside an arm that copies and releases the field" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try buildFieldMovedBesideReleasingArm(&f, false);
+    try f.certifyUniqueArgsOnly();
+}
+
+test "unique-argument certification rejects a field moved after it was copied" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try buildFieldMovedBesideReleasingArm(&f, true);
+    try testing.expectError(error.Certification, f.certifyUniqueArgsOnly());
+    try testing.expect(std.mem.find(u8, f.diag.message(), "without a unique birth") != null);
+}
+
 test "certify accepts owned binding released once" {
     var f = try CertifyTest.init(testing.allocator);
     defer f.deinit();
@@ -8640,7 +8793,7 @@ test "certifier terminal checks retain zero-balance claims without a local name"
     certifier.current_proc = proc_id;
     certifier.current_stmt = body;
     try certifier.collectProcLocals(f.store.getProcSpec(proc_id), body);
-    var state = try State.init(certifier.state_arena.allocator(), certifier.local_dense.items, certifier.proc_locals.items.len);
+    var state = try State.init(certifier.state_arena.allocator(), certifier.local_dense.items, certifier.proc_locals.items.len, &certifier.last_liveness);
     const value = try certifier.bindFresh(&state, record, 0, &.{});
     try state.setClaims(value, .{ .low = 1 });
     try state.bindValue(record, no_value);
@@ -10326,6 +10479,68 @@ test "certify flags a use after release inside a state-complex loop" {
     try testing.expect(std.mem.find(u8, f.diag.message(), "dead refcounted local") != null);
 }
 
+/// `count` joins in sequence, each choosing its own cell between a literal and
+/// a fresh string, before one body reads every cell. `release_last` controls
+/// whether the body also releases the last cell.
+fn certifyCellsChosenBetweenLiteralAndFresh(comptime count: usize, release_last: bool) (Allocator.Error || CertifyError)!void {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    const cond = try f.local(.i64);
+    const result = try f.local(.i64);
+    var cells: [count]LIR.LocalId = undefined;
+    for (&cells) |*cell| cell.* = try f.local(.str);
+
+    var next = try f.assignI64(result, try f.ret(result));
+    for (cells, 0..) |cell, index| {
+        if (index == count - 1 and !release_last) continue;
+        next = try f.decrefStmt(cell, .str, next);
+    }
+    var remaining = cells.len;
+    while (remaining > 0) {
+        remaining -= 1;
+        const cell = cells[remaining];
+        const join_id = f.freshJoinPointId();
+        const literal = try f.local(.str);
+        const fresh_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        const make_fresh = try f.assignStr(cell, fresh_jump);
+        const literal_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        const retain = try f.increfStmt(cell, .str, literal_jump);
+        const choose_literal = try f.store.addCFStmt(.{ .assign_ref = .{
+            .target = cell,
+            .op = .local(literal),
+            .next = retain,
+        } }, .test_fixture);
+        const make_literal = try f.store.addCFStmt(.{ .assign_literal = .{
+            .target = literal,
+            .value = .{ .str_literal = try f.store.insertStringView("", 0, 0) },
+            .next = choose_literal,
+        } }, .test_fixture);
+        const choose = try f.store.addCFStmt(.{ .switch_stmt = .{
+            .cond = cond,
+            .branches = try f.store.addCFSwitchBranches(&[_]LIR.CFSwitchBranch{
+                .{ .value = 1, .body = make_fresh },
+            }),
+            .default_branch = make_literal,
+        } }, .test_fixture);
+        next = try f.store.addCFStmt(.{ .join = .{
+            .id = join_id,
+            .params = try f.store.addLocalSpan(&.{cell}),
+            .body = next,
+            .remainder = choose,
+        } }, .test_fixture);
+    }
+    _ = try f.addProc(&.{}, try f.assignI64(cond, next), .i64);
+    try f.certify();
+}
+
+test "certify meets a literal's spare units with a fresh value's across many joins" {
+    try certifyCellsChosenBetweenLiteralAndFresh(8, true);
+}
+
+test "certify flags a fresh value left unreleased where a literal needs no release" {
+    try testing.expectError(error.Certification, certifyCellsChosenBetweenLiteralAndFresh(8, false));
+}
+
 test "certify joins entries whose partitions differ but balances agree" {
     // Jump A reaches the join with x and y as separate values carrying one
     // unit each; jump B re-aliases y onto x with the shared value carrying
@@ -10955,7 +11170,7 @@ test "certifier restitution restores a claimed surplus parent unit exactly once"
     certifier.current_proc = proc;
     certifier.current_stmt = body;
     try certifier.collectProcLocals(f.store.getProcSpec(proc), body);
-    var state = try State.init(certifier.state_arena.allocator(), certifier.local_dense.items, certifier.proc_locals.items.len);
+    var state = try State.init(certifier.state_arena.allocator(), certifier.local_dense.items, certifier.proc_locals.items.len, &certifier.last_liveness);
     const parent_value = try certifier.bindFresh(&state, parent, 1, &.{});
     const record_value = try certifier.bindFresh(&state, record, 1, &.{parent_value});
     certifier.values.items[record_value].payload_source = parent_value;
@@ -12233,6 +12448,48 @@ test "issue 12505 a record taken from its parent cannot be dismantled twice from
     try testing.expectError(error.Certification, f.certify());
 }
 
+/// A record taken from its parent is retained, then two of its units are
+/// partly dismantled, each followed by a whole release. The second whole
+/// release finds every explicit unit partly dismantled. With `retain_again`
+/// it spends the record's original unit, still held in the parent; without
+/// it one unit too few exists.
+fn buildRecordReleasedWholeBesidePartialUnits(f: *CertifyTest, retain_again: bool) Allocator.Error!void {
+    const parent_layout = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = f.pair_str }});
+    const parent = try f.local(parent_layout);
+    const record = try f.local(f.pair_str);
+    const result = try f.local(.i64);
+    var taken: [4]LIR.LocalId = undefined;
+    for (&taken) |*local| local.* = try f.local(.str);
+    var body = try f.assignI64(result, try f.ret(result));
+    for ([_]usize{ 0, 1 }) |index| {
+        body = try f.decrefStmt(taken[index], .str, body);
+        body = try takeFieldStmt(f, taken[index], record, 0, body);
+    }
+    for ([_]usize{ 2, 3 }) |index| {
+        body = try f.decrefStmt(record, f.pair_str, body);
+        body = try f.decrefStmt(taken[index], .str, body);
+        body = try takeFieldStmt(f, taken[index], record, 1, body);
+        if (index == 3 or retain_again) body = try f.increfStmt(record, f.pair_str, body);
+    }
+    body = try f.increfStmt(record, f.pair_str, body);
+    body = try takeFieldStmt(f, record, parent, 0, body);
+    _ = try f.addProc(&.{parent}, body, .i64);
+}
+
+test "a record's whole release beside partly dismantled units spends its unit held in the parent" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try buildRecordReleasedWholeBesidePartialUnits(&f, true);
+    try f.certify();
+}
+
+test "a record's whole release beside partly dismantled units needs a unit of its own" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try buildRecordReleasedWholeBesidePartialUnits(&f, false);
+    try testing.expectError(error.Certification, f.certify());
+}
+
 /// Two lists of records and the control flow that selects a string out of
 /// either one, the shape a sort's pivot selection takes once it is inlined.
 const SelectionFixture = struct {
@@ -12382,6 +12639,50 @@ test "certifier keeps consecutive selection work linear" {
     // multiplies the work by 16 here. A 3x bound leaves ample headroom for
     // the structural doubling.
     try testing.expect(wide.work_items <= narrow.work_items * 3);
+}
+
+/// Certifies a chain of `depth` one-field aggregates, each borrowing the one
+/// inside it and the innermost a parameter, whose last link is read either
+/// side of the parameter's release.
+fn borrowedAggregateChainWork(depth: usize, read: enum { before_release, after_release, both }) CertifyError!CertifierWorkStats {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    const wrapper = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = .str }});
+    const param = try f.local(.str);
+    const links = try testing.allocator.alloc(LIR.LocalId, depth);
+    defer testing.allocator.free(links);
+    for (links) |*link| link.* = try f.local(wrapper);
+    const result = try f.local(.i64);
+    const last = links[depth - 1];
+    var body = try f.assignI64(result, try f.ret(result));
+    if (read != .before_release) body = try f.store.addCFStmt(.{ .expect = .{ .condition = last, .next = body } }, .test_fixture);
+    body = try f.decrefStmt(param, .str, body);
+    if (read != .after_release) body = try f.store.addCFStmt(.{ .expect = .{ .condition = last, .next = body } }, .test_fixture);
+    var level = depth;
+    while (level > 0) {
+        level -= 1;
+        body = try f.store.addCFStmt(.{ .assign_struct = .{
+            .target = links[level],
+            .fields = try f.store.addLocalSpan(&.{if (level == 0) param else links[level - 1]}),
+            .borrowed = true,
+            .next = body,
+        } }, .test_fixture);
+    }
+    _ = try f.addProc(&.{param}, body, .i64);
+    return f.certifyAndMeasureWork();
+}
+
+test "certifier walks a chain of borrowed aggregates once" {
+    const small = try borrowedAggregateChainWork(32, .before_release);
+    const large = try borrowedAggregateChainWork(256, .before_release);
+    try testing.expect(small.liveness_visits >= 32);
+    try testing.expect(large.liveness_visits <= small.liveness_visits * 9);
+}
+
+test "certify rejects reading a chain of borrowed aggregates after its lender dies" {
+    try testing.expectError(error.Certification, borrowedAggregateChainWork(4, .after_release));
+    // A value proven live before the release is dead after it.
+    try testing.expectError(error.Certification, borrowedAggregateChainWork(4, .both));
 }
 
 test "lender unions are exact only over lenders with one proof" {

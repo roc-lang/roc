@@ -5,6 +5,7 @@ import pf.Fuzz
 import pf.Star
 import JsonDoc
 import JsonRef
+import OraclePolicy
 
 ## The derived JSON codecs end to end: `Json.to_str`, `Json.parse`,
 ## `Json.parse_trailing_commas` and `Json.parser_camel` on a document that
@@ -364,7 +365,7 @@ test! = |input| {
 	if encoded.value.to_utf8() != expected_text {
 		crash "Json.to_str wrote ${Str.inspect(encoded.value)}, expected ${Str.inspect(Str.from_utf8_lossy(expected_text))}"
 	}
-	if over(encode_budget(expected_text.len()), encoded.stats) {
+	if OraclePolicy.lss_violated(over(encode_budget(expected_text.len()), encoded.stats)) {
 		crash "Json.to_str exceeded its budget: ${Str.inspect(encoded.stats)} for ${expected_text.len().to_str()} bytes"
 	}
 	match Json.parse(encoded.value) {
@@ -390,7 +391,7 @@ test! = |input| {
 	if text.to_utf8() != snapshot {
 		crash "decoding changed its input"
 	}
-	if over(decode_budget(text_bytes.len()), decoded.stats) {
+	if OraclePolicy.lss_violated(over(decode_budget(text_bytes.len()), decoded.stats)) {
 		crash "decoding exceeded its budget: ${Str.inspect(decoded.stats)} for ${text_bytes.len().to_str()} bytes"
 	}
 	Star.expect_no_leaks!(|| parse_with(mode, text))
