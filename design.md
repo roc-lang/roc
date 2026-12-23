@@ -3453,7 +3453,11 @@ A test program that names its own roots evaluates the same roots: its
 compile-time requests lead its root list, as in every program, and its tests
 follow them. Nothing computes which roots a program reads, and a module's
 evaluation output records no root reads: whether a root is evaluated never
-depends on another root's value being read or restored. `dbg` observations
+depends on another root's value being read or restored. A recorded read could
+also name a module the storing module does not import, since a specialization
+that roots of several modules share reads a polymorphic constant's instance
+from whichever of them holds it ("Polymorphic Constants"), and a module's cache
+entry names only modules its own key covers ("Lowering scope"). `dbg` observations
 replay for every root, whether this compilation evaluated it or restored its
 value, so a build reports the same observations with or without a cache and
 whatever an earlier command evaluated.
