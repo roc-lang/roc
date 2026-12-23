@@ -397,6 +397,9 @@ const AliasScope = struct {
     /// and for the scope an edge handing a captured requirement on is read
     /// in: its dictionaries are the context's (`frameDictionary`).
     declaration: ?*Declaration = null,
+    /// The generalized local scope of `requirements.module` this is an
+    /// instance of, or null for any other scope.
+    local: ?checked.DispatchScopeId = null,
     saved_env: types.Env,
 };
 
@@ -407,6 +410,11 @@ const AliasScope = struct {
 /// holds a literal chain frame's edge (`viewBelow`) only moves `innermost`,
 /// leaving the frames above it where they are. A position is an entry's
 /// index; a count of scopes is a chain's height.
+///
+/// A scope is entered from the scope holding its use and encloses in the
+/// scope around its declaration, and evidence depths count the second: a
+/// local function used by a sibling is entered from the sibling's scope, and
+/// depth 1 in it names the scope that declares both.
 const AliasScopes = struct {
     entries: std.ArrayList(Entered) = .empty,
     innermost: ?u32 = null,
@@ -414,12 +422,14 @@ const AliasScopes = struct {
     const Entered = struct {
         scope: AliasScope,
         /// The innermost scope when this one was entered.
+        entered_from: ?u32,
+        /// The scope around this one's declaration.
         enclosing: ?u32,
-        /// The scopes on its chain, itself included.
+        /// The scopes on its chain of enclosing scopes, itself included.
         height: u32,
-        /// The lowest position from which every entry up to this one was
-        /// entered directly over the entry before it, so a lookup through
-        /// those entries is an index subtraction (`ancestor`).
+        /// The lowest position from which the entry before each entry up to
+        /// this one encloses it, so a lookup through those entries is an
+        /// index subtraction (`ancestor`).
         run_floor: u32,
     };
 
@@ -432,22 +442,32 @@ const AliasScopes = struct {
 
     /// The scopes in reach.
     fn count(self: *const AliasScopes) usize {
-        const innermost = self.innermost orelse return 0;
-        return self.entries.items[innermost].height;
+        return self.height(self.innermost);
+    }
+
+    /// The scopes in reach in the scope at `position`, or in none.
+    fn height(self: *const AliasScopes, position: ?u32) u32 {
+        return self.entries.items[position orelse return 0].height;
     }
 
     fn mark(self: *const AliasScopes) Mark {
         return .{ .len = @intCast(self.entries.items.len), .innermost = self.innermost };
     }
 
-    /// Enter `scope` inside the innermost scope.
+    /// Enter `scope`, which the innermost scope encloses.
     fn enter(self: *AliasScopes, gpa: Allocator, scope: AliasScope) Allocator.Error!void {
+        try self.enterWithin(gpa, scope, self.innermost);
+    }
+
+    /// Enter `scope`, which the scope at `enclosing` encloses, from the
+    /// innermost scope.
+    fn enterWithin(self: *AliasScopes, gpa: Allocator, scope: AliasScope, enclosing: ?u32) Allocator.Error!void {
         const position: u32 = @intCast(self.entries.items.len);
-        const run_floor = if (self.innermost) |innermost|
-            (if (innermost + 1 == position) self.entries.items[innermost].run_floor else position)
+        const run_floor = if (enclosing) |around|
+            (if (around + 1 == position) self.entries.items[around].run_floor else position)
         else
             position;
-        try self.entries.append(gpa, .{ .scope = scope, .enclosing = self.innermost, .height = @intCast(self.count() + 1), .run_floor = run_floor });
+        try self.entries.append(gpa, .{ .scope = scope, .entered_from = self.innermost, .enclosing = enclosing, .height = self.height(enclosing) + 1, .run_floor = run_floor });
         self.innermost = position;
     }
 
@@ -455,7 +475,7 @@ const AliasScopes = struct {
     fn leave(self: *AliasScopes) AliasScope {
         const left = self.entries.pop().?;
         std.debug.assert(self.innermost.? == self.entries.items.len);
-        self.innermost = left.enclosing;
+        self.innermost = left.entered_from;
         return left.scope;
     }
 
@@ -469,16 +489,15 @@ const AliasScopes = struct {
         return self.entries.items[position].scope;
     }
 
-    /// The position of the scope `position` was entered inside.
-    fn enclosingOf(self: *const AliasScopes, position: usize) ?usize {
-        const enclosing = self.entries.items[position].enclosing orelse return null;
-        return enclosing;
+    /// The position of the scope the one at `position` was entered from.
+    fn enteredFrom(self: *const AliasScopes, position: usize) ?u32 {
+        return self.entries.items[position].entered_from;
     }
 
     /// The scopes that were in reach where the scope at `position` was
     /// entered.
     fn below(self: *const AliasScopes, position: usize) usize {
-        return self.entries.items[position].height - 1;
+        return self.height(self.enteredFrom(position));
     }
 
     /// The position of the scope `depth` scopes out from the one at
@@ -505,7 +524,7 @@ const AliasScopes = struct {
     /// entered, until `restoreView` with the result.
     fn viewBelow(self: *AliasScopes, position: usize) ?u32 {
         const saved = self.innermost;
-        self.innermost = self.entries.items[position].enclosing;
+        self.innermost = self.entries.items[position].entered_from;
         return saved;
     }
 
@@ -5137,7 +5156,7 @@ pub const Builder = struct {
             .root, .unbound => return null,
         };
         if (self.alias_scopes.below(position) <= (self.foreign_scopes orelse 0)) return null;
-        return .{ .position = self.alias_scopes.enclosingOf(position).?, .index = forwarded };
+        return .{ .position = self.alias_scopes.enteredFrom(position).?, .index = forwarded };
     }
 
     /// Literal argument `index` of `scope`, the frame at `position`, in the
@@ -5743,7 +5762,7 @@ pub const Builder = struct {
         self.module = target.module;
         self.view = self.program.module(target.module);
         self.env = env;
-        try self.alias_scopes.enter(self.allocator, .{
+        try self.alias_scopes.enterWithin(self.allocator, .{
             .params = target.dictionary_params,
             .requirements = requirements,
             .dicts = &.{},
@@ -5751,7 +5770,7 @@ pub const Builder = struct {
             .deferred = deferred,
             .deferred_dicts = dictionaries,
             .saved_env = self.env,
-        });
+        }, self.chainBase());
         return literal_requirements;
     }
 
@@ -5815,7 +5834,7 @@ pub const Builder = struct {
         self.module = alias_step.module;
         self.view = self.program.module(alias_step.module);
         self.env = env;
-        try self.alias_scopes.enter(self.allocator, .{
+        try self.alias_scopes.enterWithin(self.allocator, .{
             .params = try self.runtimeParams(alias_step.params),
             .requirements = requirements,
             .dicts = &.{},
@@ -5823,7 +5842,7 @@ pub const Builder = struct {
             .deferred = deferred,
             .deferred_dicts = deferred_dicts,
             .saved_env = self.env,
-        });
+        }, self.chainBase());
         return alias_step.literal_requirements;
     }
 
@@ -5844,16 +5863,46 @@ pub const Builder = struct {
         if (args.len != scheme.literal_requirements.len) invariant("a local scope's site has no literal arguments for its literal_requirements");
         const deferred: DeferredLiterals = .{ .edge = .{ .args = args, .module = self.module, .view = self.view, .env = self.env } };
         self.env = context.env;
-        try self.alias_scopes.enter(self.allocator, .{
+        try self.alias_scopes.enterWithin(self.allocator, .{
             .params = scheme.dictionaries,
             .requirements = context,
             .dicts = &.{},
             .literal_requirements = scheme.literal_requirements,
             .deferred = deferred,
             .deferred_dicts = deferred_dicts,
+            .local = scope_id,
             .saved_env = self.env,
-        });
+        }, self.declaringFrame(scope_id));
         return scheme.literal_requirements;
+    }
+
+    /// The position of the frame of the scope around the declaration of local
+    /// scope `scope_id` of this body's module, which the innermost frame uses.
+    /// A name is in scope only within its declaring scope, so that scope is
+    /// the innermost frame's own or one around it. A chain that starts inside
+    /// the declaring scope never entered it, and the scope below the chain's
+    /// frames stands where evidence would read one.
+    fn declaringFrame(self: *const Builder, scope_id: checked.DispatchScopeId) ?u32 {
+        const parent = self.view.view.checked_procedure_templates.dispatch_scopes.items()[@backingInt(scope_id)].parent.get();
+        const scopes = &self.alias_scopes;
+        const first = self.foreign_scopes orelse 0;
+        var at = scopes.innermost;
+        while (scopes.height(at) > first) : (at = scopes.entries.items[at.?].enclosing) {
+            const scope = scopes.get(at.?);
+            if (scope.requirements.module == self.module and scope.local == parent) return at;
+        }
+        return at;
+    }
+
+    /// The position of the scope below the frames of the current literal
+    /// chain, which stands around a procedure's own frame: a procedure's
+    /// scheme is declared in no other scope.
+    fn chainBase(self: *const Builder) ?u32 {
+        const scopes = &self.alias_scopes;
+        const first = self.foreign_scopes orelse 0;
+        var at = scopes.innermost;
+        while (scopes.height(at) > first) at = scopes.entries.items[at.?].enclosing;
+        return at;
     }
 
     /// Enter the own scope of `owner` (a worker of a literal thunk's target
@@ -5866,16 +5915,21 @@ pub const Builder = struct {
         self.view = self.program.module(worker.module);
         self.env = requirements.env;
         const literal_requirements: []const checked.LiteralRequirement = if (worker.literal_scopes.len == 0) &.{} else worker.literal_scopes[0];
+        const local: ?checked.DispatchScopeId = switch (worker.key) {
+            .lambda => |lambda| try self.program.localScope(worker.module, lambda.expr),
+            .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => null,
+        };
         const params: []const u32 = if (worker.dict_scopes.len == 0) &.{} else worker.dict_scopes[0];
-        try self.alias_scopes.enter(self.allocator, .{
+        try self.alias_scopes.enterWithin(self.allocator, .{
             .params = params,
             .requirements = requirements,
             .dicts = &.{},
             .literal_requirements = literal_requirements,
             .deferred = .{ .thunks = .{ .owner = owner, .bound = bound } },
             .deferred_dicts = try self.deferredDictionaries(&.{}, requirements, params.len),
+            .local = local,
             .saved_env = self.env,
-        });
+        }, if (local == null) self.chainBase() else self.alias_scopes.innermost);
     }
 
     /// The requirements of worker `owner`'s own scope, read at the types
@@ -9582,7 +9636,7 @@ pub const Builder = struct {
         if (deferred.foreign_scopes) |first| {
             if (index.depth >= below - first) invariant("a literal chain read evidence of a scope it never entered");
         } else if (index.depth >= below) return null;
-        return .{ .position = self.alias_scopes.ancestor(self.alias_scopes.enclosingOf(position).?, index.depth), .param = index.index };
+        return .{ .position = self.alias_scopes.ancestor(self.alias_scopes.enteredFrom(position).?, index.depth), .param = index.index };
     }
 
     /// Compose dictionary `slot` (parameter `param`) of the literal chain

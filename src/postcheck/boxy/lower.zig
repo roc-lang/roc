@@ -1131,6 +1131,9 @@ pub const Program = struct {
     nominal_overrides: collections.DenseMapUnmanaged(TypeId, NominalOverrides) = .empty,
     /// `composedInBody` of each type asked about.
     composed_in_body: collections.DenseMapUnmanaged(TypeId, bool) = .empty,
+    /// The pairs of types whose components a walk over two types in step
+    /// paired, counted in tests.
+    test_type_pairs: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     /// The nested procedure site of each lambda and closure expression.
     sites_by_expr: std.AutoHashMapUnmanaged(ExprKey, u32) = .empty,
     /// The first nested procedure site each default expression owns: a
@@ -3094,9 +3097,13 @@ pub const Program = struct {
 
     /// `relateVariablesCapturing`, also recording in `agreements` each
     /// variable the types relate at a second position to a different type:
-    /// the variable keeps the type of its first position, and the pair of
-    /// the two types it is related to, which a well-typed relation makes
-    /// equal, is appended.
+    /// the pair of the two types it is related to, which a well-typed
+    /// relation makes equal, is appended.
+    ///
+    /// Positions are visited left to right, and a variable, a field kind, and
+    /// a row node each keep the type of their first position. Relating one
+    /// pair of types again would relate nothing further, so each pair is
+    /// related once, however many positions of the roots share it.
     fn relateVariablesAgreeing(self: *Program, allocator: Allocator, roots: []const [2]TypeId, count: usize, row_vars: ?[]bool, row_nodes: []const RowNode, captured: ?[]Related, agreements: ?*std.ArrayList([2]TypeId)) Allocator.Error![]Related {
         const store = &self.store;
         const bound = try allocator.alloc(Related, count);
@@ -3104,21 +3111,30 @@ pub const Program = struct {
         @memset(bound, .none);
         var pending: std.ArrayList([2]TypeId) = .empty;
         defer pending.deinit(allocator);
+        // The pairs related so far whose formal type has components.
+        var seen: std.AutoHashMapUnmanaged([2]TypeId, void) = .empty;
+        defer seen.deinit(allocator);
         try pending.appendSlice(allocator, roots);
+        std.mem.reverse([2]TypeId, pending.items);
         while (pending.pop()) |pair| {
+            // A type holding neither a variable nor a row node relates nothing.
+            if (row_nodes.len == 0 and store.isVariableFree(pair[0])) continue;
             if (captured) |out| for (row_nodes, out) |node, *slot| {
                 if (node.ty != pair[0] or slot.* != .none) continue;
                 slot.* = .some(pair[1]);
             };
             const formal = store.get(pair[0]);
             if (formal == .variable) {
-                if (agreements) |out| if (bound[formal.variable].get()) |first| {
-                    if (first != pair[1]) try out.append(allocator, .{ first, pair[1] });
-                    continue;
-                };
-                bound[formal.variable] = .some(pair[1]);
+                if (bound[formal.variable].get()) |first| {
+                    if (agreements) |out| if (first != pair[1]) try out.append(allocator, .{ first, pair[1] });
+                } else bound[formal.variable] = .some(pair[1]);
                 continue;
             }
+            if ((try seen.getOrPut(allocator, pair)).found_existing) continue;
+            if (@import("builtin").is_test) self.test_type_pairs += 1;
+            const start = pending.items.len;
+            // The stack pops the last pair pushed first.
+            defer std.mem.reverse([2]TypeId, pending.items[start..]);
             const other = store.get(pair[1]);
             if (std.meta.activeTag(formal) != std.meta.activeTag(other)) {
                 // A nominal shares its backing's representation: relate a
@@ -3154,7 +3170,7 @@ pub const Program = struct {
                                 // A kind variable takes the field's storage
                                 // on the other side.
                                 if (field.kind == .variable_slot) {
-                                    bound[field.slot_variable] = .some(try self.layouts.fieldStorage(candidate));
+                                    if (bound[field.slot_variable] == .none) bound[field.slot_variable] = .some(try self.layouts.fieldStorage(candidate));
                                     if (row_vars) |marks| {
                                         if (field.slot_variable < marks.len) marks[field.slot_variable] = true;
                                     }
@@ -4086,9 +4102,14 @@ pub const Program = struct {
         var filled = false;
         var pending: std.ArrayList([2]TypeId) = .empty;
         defer pending.deinit(self.allocator);
+        // Comparing one pair again fills nothing further.
+        var seen: std.AutoHashMapUnmanaged([2]TypeId, void) = .empty;
+        defer seen.deinit(self.allocator);
         try pending.appendSlice(self.allocator, pairs);
         while (pending.pop()) |pair| {
             if (pair[0] == pair[1]) continue;
+            if ((try seen.getOrPut(self.allocator, pair)).found_existing) continue;
+            if (@import("builtin").is_test) self.test_type_pairs += 1;
             const lhs = store.get(pair[0]);
             const rhs = store.get(pair[1]);
             const placeholder: ?struct { index: u32, ty: TypeId } = if (lhs == .variable and lhs.variable >= placeholder_base)
@@ -4979,10 +5000,15 @@ pub const Program = struct {
         const Pair = struct { from: TypeId, to: TypeId, place: Place };
         var pending: std.ArrayList(Pair) = .empty;
         defer pending.deinit(self.allocator);
+        // One pair at one place differs alike at every position sharing it.
+        var seen: std.AutoHashMapUnmanaged(Pair, void) = .empty;
+        defer seen.deinit(self.allocator);
         try pending.append(self.allocator, .{ .from = from_root, .to = to_root, .place = .data });
         var result: StorageDifference = .none;
         while (pending.pop()) |pair| {
             if (pair.from == pair.to) continue;
+            if ((try seen.getOrPut(self.allocator, pair)).found_existing) continue;
+            if (@import("builtin").is_test) self.test_type_pairs += 1;
             const from = store.get(pair.from);
             const to = store.get(pair.to);
             if ((from == .variable) != (to == .variable)) {
@@ -6624,4 +6650,72 @@ test "Boxy error reachability Program owns one lazy memo and releases it before 
     program.finishErrorTypes();
     try std.testing.expect(program.error_types == null);
     program.releaseErrorTypes(); // later destruction of a retained Program
+}
+
+// Repro for https://github.com/roc-lang/roc/issues/14365: walking two types in
+// step pairs each two of their components once, however many paths through the
+// types reach them.
+test "issue 14365: walking two types in step stays bounded by their shared graph nodes" {
+    const allocator = std.testing.allocator;
+    for ([_]usize{ 8, 12, 16 }) |count| {
+        var test_program: TestProgram = undefined;
+        try test_program.init(allocator, .program);
+        defer test_program.deinit();
+        const program = test_program.program;
+        const store = &program.store;
+        const a = try store.internName("A");
+        const b = try store.internName("B");
+        // Each root holds the one before it twice, `count` levels deep.
+        const number = try store.primitive(.u8);
+        const leaves = [_]TypeId{
+            try store.variable(0),
+            try store.variable(Program.placeholder_base),
+            number,
+            try store.intern(.{ .tag_union = .{ .tags = &.{.{ .name = a, .payloads = &.{} }}, .ext = null } }),
+            try store.intern(.{ .tag_union = .{ .tags = &.{ .{ .name = a, .payloads = &.{} }, .{ .name = b, .payloads = &.{} } }, .ext = null } }),
+        };
+        var roots = leaves;
+        for (&roots) |*root| {
+            for (0..count) |_| root.* = try store.intern(.{ .tuple = &.{ root.*, root.* } });
+        }
+        const formal, const placeholder, const actual, const narrow, const wide = roots;
+
+        const related = try program.relateVariablesPartial(allocator, &.{.{ formal, actual }}, 1);
+        defer allocator.free(related);
+        try std.testing.expectEqual(number, related[0].get().?);
+        try std.testing.expectEqual(count, program.test_type_pairs);
+
+        program.test_type_pairs = 0;
+        var filled = [_]Related{.none};
+        try std.testing.expect(try program.relatePlaceholders(&.{.{ placeholder, actual }}, &filled));
+        try std.testing.expectEqual(number, filled[0].get().?);
+        try std.testing.expectEqual(count, program.test_type_pairs);
+
+        program.test_type_pairs = 0;
+        try std.testing.expectEqual(Program.StorageDifference.rows, try program.storageDifference(narrow, wide));
+        // The two rows themselves are the last pair.
+        try std.testing.expectEqual(count + 1, program.test_type_pairs);
+    }
+}
+
+// A variable at two positions keeps the type of the first, whichever other
+// positions repeat a pair of types.
+test "relating two types gives a variable the type of its first position" {
+    const allocator = std.testing.allocator;
+    var test_program: TestProgram = undefined;
+    try test_program.init(allocator, .program);
+    defer test_program.deinit();
+    const program = test_program.program;
+    const store = &program.store;
+    const variable = try store.variable(0);
+    const number = try store.primitive(.u8);
+    const text = try store.primitive(.str);
+    const list = try store.intern(.{ .list = variable });
+    const numbers = try store.intern(.{ .list = number });
+    const texts = try store.intern(.{ .list = text });
+    const formal = try store.intern(.{ .tuple = &.{ list, list, list } });
+    const actual = try store.intern(.{ .tuple = &.{ numbers, texts, numbers } });
+    const related = try program.relateVariablesPartial(allocator, &.{.{ formal, actual }}, 1);
+    defer allocator.free(related);
+    try std.testing.expectEqual(number, related[0].get().?);
 }

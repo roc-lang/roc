@@ -195,3 +195,67 @@ test "issue 14365: monotype relates a local function used at two open types per 
     }
     try expectLinear("body contexts created for doubling literal uses", contexts);
 }
+
+/// `pick` declares `next` and `again`, and `again` uses `next`. A literal of
+/// `next` has the type of `pick`'s `count`, so converting it reads `pick`'s
+/// scope from `next`'s, though `next` was reached through `again`'s.
+const literal_through_siblings =
+    \\pick = |value, count| {
+    \\    next = |inner| if count == 0 inner else value
+    \\    again = |inner| next(inner)
+    \\    again(value)
+    \\}
+    \\
+    \\main! = |args| {
+    \\    echo!(pick("done", args.len()))
+    \\    Ok({})
+    \\}
+    \\
+;
+
+/// `literal_through_siblings` with the literal in a top-level function that
+/// `next` reaches through a local alias.
+const literal_through_sibling_alias =
+    \\is_zero = |n| n == 0
+    \\
+    \\pick = |value, count| {
+    \\    zero = is_zero
+    \\    next = |inner| if zero(count) inner else value
+    \\    again = |inner| next(inner)
+    \\    again(value)
+    \\}
+    \\
+    \\main! = |args| {
+    \\    echo!(pick("done", args.len()))
+    \\    Ok({})
+    \\}
+    \\
+;
+
+/// `literal_through_siblings` with each sibling nested one scope deeper than
+/// the scope whose variable the literal has the type of.
+const literal_through_nested_siblings =
+    \\pick = |value, count| {
+    \\    middle = |other| {
+    \\        next = |inner| if count == 0 inner else other
+    \\        again = |inner| next(inner)
+    \\        last = |inner| if count == 1 again(inner) else next(inner)
+    \\        last(other)
+    \\    }
+    \\    outer = |inner| middle(inner)
+    \\    outer(value)
+    \\}
+    \\
+    \\main! = |args| {
+    \\    echo!(pick("done", args.len()))
+    \\    Ok({})
+    \\}
+    \\
+;
+
+test "issue 14365: a literal reached through sibling local functions converts in the scope declaring them" {
+    for ([_][]const u8{ literal_through_siblings, literal_through_sibling_alias, literal_through_nested_siblings }) |app| {
+        try harness.expectLowersToLirWithOptions(app, .{ .specialization_strategy = .lss });
+        try harness.expectLowersToLirWithOptions(app, .{ .specialization_strategy = .boxy });
+    }
+}
