@@ -5,14 +5,17 @@ Counted := { name : Str, count : U8 ?? 10 }.{
 	encoder_for : _
 	is_eq : _
 }
+
 CountOnly := { count : U8 ?? 10 }.{
 	parser_for : _
 	is_eq : _
 }
+
 SelfFill := { count : U8 ?? 10, opt ?: Str }.{
 	parser_for : _
 	is_eq : _
 }
+
 Twenty := { count : U8 ?? 20 }.{
 	parser_for : _
 	is_eq : _
@@ -153,6 +156,7 @@ Computed := { name : Str, count : U8 ?? computed_base + 3 }.{
 	parser_for : _
 	is_eq : _
 }
+
 computed_base : U8
 computed_base = 10
 
@@ -167,6 +171,7 @@ Called := { name : Str, count : U8 ?? triple_plus_one(4) }.{
 	parser_for : _
 	is_eq : _
 }
+
 triple_plus_one : U8 -> U8
 triple_plus_one = |n| n * 3 + 1
 
@@ -191,10 +196,54 @@ UntypedCalled := { name : Str, count : U8 ?? untyped_triple(4) }.{
 	parser_for : _
 	is_eq : _
 }
+
 untyped_triple = |n| n * 3 + 1
 
 expect {
 	result : Try(UntypedCalled, [InvalidJson(Str)])
 	result = Json.parse("{\"name\":\"a\"}")
 	result == Ok(UntypedCalled.{ name: "a", count: 13 })
+}
+
+# A `?:` field parses and encodes at the value it holds whatever that value's
+# type is: a record with fields of its own, a type whose codec is declared
+# elsewhere, and a container of either.
+Point := { x : I64, tag ?: { name : Str } }.{
+	parser_for : _
+	encoder_for : _
+}
+
+Nested : {
+	rec ?: { n : I64 },
+	twin : { n : I64 },
+	point ?: Point,
+	pair ?: (I64, { k ?: Str }),
+	choice ?: [T({ v : U8 }), U],
+	dict ?: Dict(Str, { q : Bool }),
+	nullable ?: Try({ w : I64 }, [Null]),
+	points ?: List({ p ?: Point }),
+}
+
+nested_round_trips : Str -> Bool
+nested_round_trips = |json| {
+	parsed : Try(Nested, [InvalidJson(Str)])
+	parsed = Json.parse(json)
+	match parsed {
+		Ok(rec) => Json.to_str(rec) == json
+		Err(_) => Bool.False
+	}
+}
+
+expect nested_round_trips("{\"choice\":{\"T\":{\"v\":3}},\"dict\":{\"z\":{\"q\":true}},\"nullable\":{\"w\":4},\"pair\":[1,{\"k\":\"x\"}],\"point\":{\"tag\":{\"name\":\"a\"},\"x\":1},\"points\":[{\"p\":{\"x\":2}},{}],\"rec\":{\"n\":1},\"twin\":{\"n\":5}}")
+expect nested_round_trips("{\"nullable\":null,\"twin\":{\"n\":5}}")
+expect nested_round_trips("{\"twin\":{\"n\":5}}")
+
+# A field required by the record a `?:` field holds is still required.
+expect {
+	result : Try(Nested, [InvalidJson(Str)])
+	result = Json.parse("{\"rec\":{},\"twin\":{\"n\":5}}")
+	match result {
+		Err(InvalidJson(message)) => message == "Missing field: n"
+		Ok(_) => Bool.False
+	}
 }

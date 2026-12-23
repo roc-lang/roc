@@ -431,11 +431,6 @@ scratch_default_param_vars: base.Scratch(DefaultParamVar),
 scratch_tags: base.Scratch(types_mod.Tag),
 /// scratch record fields used to build up intermediate lists, used for various things
 scratch_record_fields: base.Scratch(types_mod.RecordField),
-/// scratch record-field value-type vars, copied out of the record-fields store
-/// so a graph walk can iterate them while its loop body reallocates that store
-/// (see `dupeRecordFieldTypeVars`). Used as a stack: each copy pushes a batch and
-/// its caller releases it with `clearFrom`, so nested/recursive copies compose.
-scratch_record_field_vars: base.Scratch(Var),
 /// scratch static dispatch constraints used to build up intermediate lists, used for various things
 scratch_static_dispatch_constraints: base.Scratch(ScratchStaticDispatchConstraint),
 /// scratch deferred static dispatch constraints
@@ -2060,7 +2055,6 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scratch_default_param_vars = .scratch,
     .scratch_tags = .scratch,
     .scratch_record_fields = .scratch,
-    .scratch_record_field_vars = .scratch,
     .scratch_static_dispatch_constraints = .scratch,
     .scratch_deferred_static_dispatch_constraints = .scratch,
     .final_codec_dispatch_constraints = .settled,
@@ -5226,7 +5220,6 @@ fn initAssumePrepared(
         .scratch_vars = try base.Scratch(types_mod.Var).init(gpa),
         .scratch_tags = try base.Scratch(types_mod.Tag).init(gpa),
         .scratch_record_fields = try base.Scratch(types_mod.RecordField).init(gpa),
-        .scratch_record_field_vars = try base.Scratch(types_mod.Var).init(gpa),
         .scratch_static_dispatch_constraints = try base.Scratch(ScratchStaticDispatchConstraint).init(gpa),
         .scratch_deferred_static_dispatch_constraints = try base.Scratch(DeferredConstraintCheck).init(gpa),
         .scratch_default_param_vars = try base.Scratch(DefaultParamVar).init(gpa),
@@ -18792,29 +18785,6 @@ const HoistedConstWalk = enum { value_graph, decl_template };
 /// instead has an exact callable payload, so its signature may itself contain
 /// function types in argument and result positions.
 const HoistedRootTypePurpose = enum { data_constant, callable_binding };
-
-/// Copy a record's field value-type variables onto `scratch_record_field_vars`
-/// and return the start mark of the pushed batch. The batch is
-/// `[mark, scratch_record_field_vars.top())`; the caller reads it *by index* and
-/// releases it with `scratch_record_field_vars.clearFrom(mark)` (typically via
-/// `defer`). The presence axis is never runtime data, so it is not collected
-/// here (one value-type var per field, in field order).
-///
-/// The copy exists because a caller's loop body may reallocate the record-fields
-/// store—a borrowed column view into `self.types` would then dangle—so the
-/// vars must be read out first. Every caller here also *recurses back into this
-/// function* from inside that loop, pushing a nested batch on top of the parent's.
-/// Because the scratch is index-addressed and each nested batch is released before
-/// the parent resumes, stacked use composes. The caller must therefore iterate by
-/// index rather than hold a `[]Var` view: a nested push that grows the backing
-/// buffer relocates it, which would invalidate a borrowed slice but not an index.
-fn dupeRecordFieldTypeVars(self: *Self, presences: []const types_mod.RecordField.Presence) Allocator.Error!u32 {
-    const mark = self.scratch_record_field_vars.top();
-    for (presences) |presence| {
-        try self.scratch_record_field_vars.append(presence.typeVar());
-    }
-    return mark;
-}
 
 fn varIsConcreteHoistedConstTypeInternal(
     self: *Self,
@@ -63164,8 +63134,19 @@ fn closeTagRowsForDerivationHelp(
     }
 }
 
+/// Whether a record field's type may be the `Try(ok, [Missing])` form, whose
+/// `Err(Missing)` stands for the field being left out. An optional field's
+/// kind already says that, so its type is an ordinary value's, where the form
+/// has no meaning (design.md "Structural Serialization Methods").
+fn codecFieldMayUseMissingTry(self: *Self, presence: types_mod.RecordField.Presence) bool {
+    return switch (self.dispatchFieldKind(presence)) {
+        .optional => false,
+        .required, .defaulted, .variable, .poisoned => true,
+    };
+}
+
 /// One position a derived parser must be able to read. `field` is a record
-/// field, which additionally admits the `Try` field encodings.
+/// field whose type may be the `Try(ok, [Missing])` form.
 const DerivedParseQuery = union(enum) {
     shape: Var,
     field: Var,
@@ -63300,7 +63281,8 @@ fn expandDerivedParseQuery(
                 const fields_slice = self.types.getRecordFieldsSlice(record.fields);
                 try pending.append(self.gpa, .{ .record_ext = record.ext });
                 for (fields_slice.items(.presence)) |presence| {
-                    try pending.append(self.gpa, .{ .field = presence.typeVar() });
+                    const field_var = presence.typeVar();
+                    try pending.append(self.gpa, if (self.codecFieldMayUseMissingTry(presence)) .{ .field = field_var } else .{ .shape = field_var });
                 }
                 return .supported;
             },
@@ -64222,7 +64204,8 @@ fn combineDerivedSupport(a: DerivedSupport, b: DerivedSupport) DerivedSupport {
 }
 
 /// One position a derived encoder must be able to write. `record_field`
-/// additionally admits a missing-field `Try`, which writes its ok payload.
+/// additionally admits a missing-field `Try`, which writes its ok payload
+/// (`codecFieldMayUseMissingTry`).
 const DerivedEncodeQuery = union(enum) {
     shape: Var,
     record_field: Var,
@@ -64341,7 +64324,8 @@ fn expandDerivedEncodeQuery(
             .record => |record| {
                 try pending.append(self.gpa, .{ .record_ext = record.ext });
                 for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
-                    try pending.append(self.gpa, .{ .record_field = presence.typeVar() });
+                    const field_var = presence.typeVar();
+                    try pending.append(self.gpa, if (self.codecFieldMayUseMissingTry(presence)) .{ .record_field = field_var } else .{ .shape = field_var });
                 }
                 return .supported;
             },
@@ -69790,9 +69774,6 @@ fn DerivedCodecFrame(comptime Task: type) type {
         vars: std.ArrayListUnmanaged(Var) = .empty,
         /// The union whose payloads are being validated.
         tags: types_mod.TagUnion = undefined,
-        /// An encoded record's field vars, as a range of
-        /// `scratch_record_field_vars`.
-        scratch_top: ?u32 = null,
         nominal: NominalCodecFrame = undefined,
     };
 }
@@ -69895,10 +69876,6 @@ fn releaseDerivedCodecFrame(self: *Self, comptime Task: type, inputs: DerivedCod
         },
         .var_, .record, .tuple, .tag_union, .tag_ext, .nominal, .method, .implicit => {},
     };
-    if (frame.scratch_top) |top| {
-        self.scratch_record_field_vars.clearFrom(top);
-        frame.scratch_top = null;
-    }
     if (frame.stage == .backing) self.leaveDerivedCodecBacking(inputs, &frame.nominal);
 }
 
@@ -70030,9 +70007,12 @@ fn stepDerivedParse(
             }
             if (derivedCodecFailed(input)) |failed| return .{ .done = failed };
             if (frame.index == frame.presences.items.len) return .{ .done = .ok };
-            const field_var = frame.presences.items[frame.index].typeVar();
+            const presence = frame.presences.items[frame.index];
             frame.index += 1;
-            return .{ .child = .{ .var_ = .{ .var_ = field_var, .context = .record_field } } };
+            return .{ .child = .{ .var_ = .{
+                .var_ = presence.typeVar(),
+                .context = if (self.codecFieldMayUseMissingTry(presence)) .record_field else .shape,
+            } } };
         },
         .tuple => |task| {
             switch (frame.stage) {
@@ -70193,8 +70173,8 @@ fn validateDerivedParseRecordFields(
     }
 
     for (field_presences.items) |presence| {
-        const field_var = presence.typeVar();
-        if (derivedCodecFailed(try self.pinWildcardOptionalParseField(field_var, env, region))) |result| return result;
+        if (!self.codecFieldMayUseMissingTry(presence)) continue;
+        if (derivedCodecFailed(try self.pinWildcardOptionalParseField(presence.typeVar(), env, region))) |result| return result;
     }
     return null;
 }
@@ -70894,24 +70874,19 @@ fn stepDerivedEncode(
         .record => |record_var| {
             if (frame.stage == .start) {
                 frame.stage = .components;
-                var field_presences = std.ArrayList(types_mod.RecordField.Presence).empty;
-                defer field_presences.deinit(self.gpa);
-                if (derivedCodecFailed(try self.collectDerivedRecordFields(record_var, &field_presences))) |result| return .{ .done = result };
+                if (derivedCodecFailed(try self.collectDerivedRecordFields(record_var, &frame.presences))) |result| return .{ .done = result };
 
-                const has_fields = field_presences.items.len > 0;
+                const has_fields = frame.presences.items.len > 0;
                 if (derivedCodecFailed(try self.validateDerivedEncodeRecordMethods(record_var, encoding_var, state_var, err_var, constraint, env, region, has_fields, walk))) |result| return .{ .done = result };
-
-                const vars_top = try self.dupeRecordFieldTypeVars(field_presences.items);
-                frame.scratch_top = vars_top;
-                frame.index = vars_top;
-                frame.inner = self.scratch_record_field_vars.top();
             }
             if (derivedCodecFailed(input)) |failed| return .{ .done = failed };
-            if (frame.index == frame.inner) return .{ .done = .ok };
-            const field_var = self.scratch_record_field_vars.items.items[frame.index];
+            if (frame.index == frame.presences.items.len) return .{ .done = .ok };
+            const presence = frame.presences.items[frame.index];
             frame.index += 1;
-            if (try self.missingTryInfoForVar(field_var)) |info| return .{ .child = .{ .var_ = info.ok_var } };
-            return .{ .child = .{ .var_ = field_var } };
+            if (self.codecFieldMayUseMissingTry(presence)) {
+                if (try self.missingTryInfoForVar(presence.typeVar())) |info| return .{ .child = .{ .var_ = info.ok_var } };
+            }
+            return .{ .child = .{ .var_ = presence.typeVar() } };
         },
         .tuple => |task| {
             if (frame.stage == .start) {

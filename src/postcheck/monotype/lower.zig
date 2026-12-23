@@ -25388,18 +25388,6 @@ const BodyContext = struct {
                         .cursor = tryStepCursorTryOk(cursor) orelse cursor,
                     });
                 }
-                if (try self.missingTryInfo(shape_ty, cursor, .peek)) |info| {
-                    return try pending.append(self.allocator, .{
-                        .ty = info.ok_ty,
-                        .cursor = tryStepCursorTryOk(cursor) orelse cursor,
-                    });
-                }
-                if (self.optionalFieldSlot(shape_ty)) |slot| {
-                    return try pending.append(self.allocator, .{
-                        .ty = slot.payload_ty,
-                        .cursor = cursor,
-                    });
-                }
                 if (self.scalarCodecMethodName(shape_ty, "parse_") != null) return;
             },
             .encoder => {
@@ -25462,26 +25450,10 @@ const BodyContext = struct {
                     try inputs.locals.append(self.allocator, local);
                 }
 
-                // Each field is borrowed afresh: an encoder's payload type
-                // may be interned between reads.
-                for (0..GuardedList.borrowLen(self.recordFieldsForShape(shape_ty))) |index| {
-                    const field = GuardedList.at(self.recordFieldsForShape(shape_ty), index);
-                    const field_cursor = self.stepCursorRecordField(cursor, field.name);
-                    const child_ty = switch (kind) {
-                        .parser => field.ty,
-                        .encoder => try self.encodeRecordFieldPayloadType(field.ty, field_cursor, .peek),
-                    };
-                    const unwrapped_cursor = switch (kind) {
-                        .parser => field_cursor,
-                        .encoder => if (self.optionalFieldSlot(field.ty) == null and (try self.missingTryInfo(field.ty, field_cursor, .peek)) != null)
-                            (tryStepCursorTryOk(field_cursor) orelse field_cursor)
-                        else
-                            field_cursor,
-                    };
-                    try pending.append(self.allocator, .{
-                        .ty = child_ty,
-                        .cursor = unwrapped_cursor,
-                    });
+                const fields = self.recordFieldsForShape(shape_ty);
+                for (0..GuardedList.borrowLen(fields)) |index| {
+                    const value = try self.codecRecordFieldValue(cursor, GuardedList.at(fields, index));
+                    try pending.append(self.allocator, .{ .ty = value.ty, .cursor = value.cursor });
                 }
             },
             .tag_union => |span| {
@@ -45173,10 +45145,7 @@ const BodyContext = struct {
     }
 
     /// A pending type and cursor of a codec precomputed-plan walk.
-    /// `field_payload` is a record field's type, whose encoded payload type is
-    /// read when the walk reaches it.
     const CodecPlanStep = struct {
-        kind: enum { ty, field_payload },
         ty: Type.TypeId,
         cursor: CheckedCodecCursor,
         enter_contract: bool = false,
@@ -45189,25 +45158,20 @@ const BodyContext = struct {
         pending: *std.ArrayList(CodecPlanStep),
         shape_ty: Type.TypeId,
         cursor: CheckedCodecCursor,
-        comptime record_field: enum { ty, field_payload },
-        comptime codec_kind: CodecKind,
     ) Allocator.Error!void {
         const start = pending.items.len;
         switch (shapeContent(self.typeStore(), shape_ty)) {
             .list => |elem_ty| try pending.append(self.allocator, .{
-                .kind = .ty,
                 .ty = elem_ty,
                 .cursor = stepCursorBuiltinNominalArg(cursor, .list, 0),
             }),
             .box => |payload_ty| try pending.append(self.allocator, .{
-                .kind = .ty,
                 .ty = payload_ty,
                 .cursor = stepCursorBuiltinNominalArg(cursor, .box, 0),
             }),
             .tuple => |span| {
                 try pending.ensureUnusedCapacity(self.allocator, span.len);
                 for (0..span.len) |index| pending.appendAssumeCapacity(.{
-                    .kind = .ty,
                     .ty = self.spanTypeAt(span, index),
                     .cursor = stepCursorTupleItem(cursor, index),
                 });
@@ -45217,23 +45181,8 @@ const BodyContext = struct {
                 const field_count = GuardedList.borrowLen(fields);
                 try pending.ensureUnusedCapacity(self.allocator, field_count);
                 for (0..field_count) |index| {
-                    const field = GuardedList.at(self.recordFieldsForShape(shape_ty), index);
-                    const field_cursor = self.stepCursorRecordField(cursor, field.name);
-                    const child_cursor = switch (codec_kind) {
-                        .parser => field_cursor,
-                        .encoder => if (self.optionalFieldSlot(field.ty) == null and (try self.missingTryInfo(field.ty, field_cursor, .peek)) != null)
-                            (tryStepCursorTryOk(field_cursor) orelse field_cursor)
-                        else
-                            field_cursor,
-                    };
-                    pending.appendAssumeCapacity(.{
-                        .kind = switch (record_field) {
-                            .ty => .ty,
-                            .field_payload => .field_payload,
-                        },
-                        .ty = field.ty,
-                        .cursor = child_cursor,
-                    });
+                    const value = try self.codecRecordFieldValue(cursor, GuardedList.at(fields, index));
+                    pending.appendAssumeCapacity(.{ .ty = value.ty, .cursor = value.cursor });
                 }
             },
             .tag_union => |span| {
@@ -45241,7 +45190,6 @@ const BodyContext = struct {
                     const tag = GuardedList.at(self.typeStore().tagSpan(span), tag_index);
                     try pending.ensureUnusedCapacity(self.allocator, tag.payloads.len);
                     for (0..tag.payloads.len) |index| pending.appendAssumeCapacity(.{
-                        .kind = .ty,
                         .ty = self.spanTypeAt(tag.payloads, index),
                         .cursor = self.stepCursorTagPayload(cursor, tag.name, index),
                     });
@@ -45263,13 +45211,11 @@ const BodyContext = struct {
     ) Allocator.Error!void {
         const route = (try self.frozenDictCodecCall(kind, dict_cursor, .peek)).dict_key_route;
         try pending.append(self.allocator, .{
-            .kind = .ty,
             .ty = dict.value_ty,
             .cursor = stepCursorBuiltinNominalArg(dict_cursor, .dict, 1),
         });
         if (route == .codec_with_key_start) {
             try pending.append(self.allocator, .{
-                .kind = .ty,
                 .ty = dict.key_ty,
                 .cursor = stepCursorBuiltinNominalArg(dict_cursor, .dict, 0),
             });
@@ -45303,16 +45249,12 @@ const BodyContext = struct {
         var pending = std.ArrayList(CodecPlanStep).empty;
         defer pending.deinit(self.allocator);
         try pending.append(self.allocator, .{
-            .kind = .ty,
             .ty = root_ty,
             .cursor = root_cursor,
             .enter_contract = enter_contract,
         });
         while (pending.pop()) |step| {
-            var shape_ty = switch (step.kind) {
-                .ty => step.ty,
-                .field_payload => try self.encodeRecordFieldPayloadType(step.ty, step.cursor, .peek),
-            };
+            var shape_ty = step.ty;
             var cursor = step.cursor;
             if (step.enter_contract) {
                 const deriv = cursorDerivation(cursor);
@@ -45328,34 +45270,14 @@ const BodyContext = struct {
 
             if (self.tryNullInfo(shape_ty)) |info| {
                 try pending.append(self.allocator, .{
-                    .kind = .ty,
                     .ty = info.ok_payload_ty,
                     .cursor = tryStepCursorTryOk(cursor) orelse cursor,
                 });
                 continue;
             }
-            if (kind == .parser) {
-                if (try self.missingTryInfo(shape_ty, cursor, .peek)) |info| {
-                    try pending.append(self.allocator, .{
-                        .kind = .ty,
-                        .ty = info.ok_ty,
-                        .cursor = tryStepCursorTryOk(cursor) orelse cursor,
-                    });
-                    continue;
-                }
-                if (self.optionalFieldSlot(shape_ty)) |slot| {
-                    try pending.append(self.allocator, .{
-                        .kind = .ty,
-                        .ty = slot.payload_ty,
-                        .cursor = cursor,
-                    });
-                    continue;
-                }
-            }
             if ((try self.frozenCustomCodecCall(kind, cursor, .peek)) != null) continue;
             if ((try self.frozenNestedTransition(kind, cursor, .peek))) |tr| {
                 try pending.append(self.allocator, .{
-                    .kind = .ty,
                     .ty = shape_ty,
                     .cursor = tr.targetCursor(),
                     .enter_contract = true,
@@ -45368,7 +45290,6 @@ const BodyContext = struct {
             }) != null) continue;
             if (self.setPayloadType(shape_ty)) |payload_ty| {
                 try pending.append(self.allocator, .{
-                    .kind = .ty,
                     .ty = payload_ty,
                     .cursor = stepCursorBuiltinNominalArg(cursor, .set, 0),
                 });
@@ -45402,10 +45323,7 @@ const BodyContext = struct {
                 },
                 .list, .box, .tuple, .tag_union, .primitive, .named, .func, .erased, .hole => {},
             }
-            try self.pushCodecPlanComponents(&pending, shape_ty, cursor, switch (kind) {
-                .parser => .ty,
-                .encoder => .field_payload,
-            }, kind);
+            try self.pushCodecPlanComponents(&pending, shape_ty, cursor);
         }
     }
 
@@ -61623,7 +61541,7 @@ const BodyContext = struct {
         const runtime_arg_tys = TypeSpanReader.of(self.typeStore(), runtime_fn.args);
         if (runtime_arg_tys.len != 1) Common.invariant("structural parser runtime function must have one state argument");
 
-        if (!try self.codecFieldTypeIsSupported(.parser, shape_ty, root_cursor, true, false)) {
+        if (!try self.codecFieldTypeIsSupported(.parser, shape_ty, root_cursor, true)) {
             Common.invariant("structural parser dispatcher was not a supported structural type");
         }
 
@@ -61731,7 +61649,7 @@ const BodyContext = struct {
         defer self.allocator.free(runtime_arg_tys);
         if (runtime_arg_tys.len != 2) Common.invariant("structural encoder_for runtime function must have value and state arguments");
 
-        if (!try self.codecFieldTypeIsSupported(.encoder, shape_ty, root_cursor, true, false)) Common.invariant("structural encoder_for dispatcher was not a supported structural type");
+        if (!try self.codecFieldTypeIsSupported(.encoder, shape_ty, root_cursor, true)) Common.invariant("structural encoder_for dispatcher was not a supported structural type");
 
         const encoding_value = self.preLoweredOperandAt(pre_lowered, 0) orelse
             try arg_ctx.lowerDispatchOperandAtType(plan_args[0], arg_tys.get(0));
@@ -63453,19 +63371,28 @@ const BodyContext = struct {
         } } });
     }
 
-    fn encodeRecordFieldPayloadType(
+    const CodecFieldValue = struct {
+        ty: Type.TypeId,
+        cursor: CheckedCodecCursor,
+    };
+
+    /// The value a codec reads or writes for `field` of the record at
+    /// `record_cursor`, at the cursor naming that value's checked type. An
+    /// optional field's presence slot is record storage, which no checked type
+    /// names, so a codec walk steps straight to the value the slot holds
+    /// (design.md "Generated codecs traverse the source-value axis"). A
+    /// `Try(ok, [Missing])` field holds its `ok`.
+    fn codecRecordFieldValue(
         self: *BodyContext,
-        field_ty: Type.TypeId,
-        field_cursor: CheckedCodecCursor,
-        mark_mode: CodecConsumptionMode,
-    ) Allocator.Error!Type.TypeId {
-        if (try self.missingTryInfo(field_ty, field_cursor, mark_mode)) |optional_info| {
-            return optional_info.ok_ty;
+        record_cursor: CheckedCodecCursor,
+        field: Type.Field,
+    ) Allocator.Error!CodecFieldValue {
+        const cursor = self.stepCursorRecordField(record_cursor, field.name);
+        if (self.optionalFieldSlot(field.ty)) |slot| return .{ .ty = slot.payload_ty, .cursor = cursor };
+        if (try self.missingTryInfo(field.ty, cursor, .peek)) |info| {
+            return .{ .ty = info.ok_ty, .cursor = tryStepCursorTryOk(cursor) orelse cursor };
         }
-        if (self.optionalFieldSlot(field_ty)) |slot| {
-            return slot.payload_ty;
-        }
-        return field_ty;
+        return .{ .ty = field.ty, .cursor = cursor };
     }
 
     fn lowerCustomEncoderForState(
@@ -64061,11 +63988,9 @@ const BodyContext = struct {
     /// A pending step of a codec support check: a type/cursor to check, or a
     /// cursor key to take back off `codec_support_path` once its components
     /// pass. A cursor already on the path is assumed supported, which closes
-    /// recursive types. An encoder's `field` is a record field type whose
-    /// payload type is read when the check reaches it.
+    /// recursive types.
     const CodecSupportStep = union(enum) {
-        check: struct { ty: Type.TypeId, cursor: CheckedCodecCursor, enter_contract: bool = false, allow_missing: bool = false },
-        field: struct { ty: Type.TypeId, cursor: CheckedCodecCursor },
+        check: struct { ty: Type.TypeId, cursor: CheckedCodecCursor, enter_contract: bool = false },
         leave: CheckedCodecCursorKey,
     };
 
@@ -64074,7 +63999,7 @@ const BodyContext = struct {
         const helpers = self.generated_helpers orelse return;
         for (pending) |step| switch (step) {
             .leave => |key| _ = helpers.codec_support_path.remove(key),
-            .check, .field => {},
+            .check => {},
         };
     }
 
@@ -64091,7 +64016,6 @@ const BodyContext = struct {
             try pending.append(self.allocator, .{ .check = .{
                 .ty = GuardedList.at(tys, index),
                 .cursor = stepCursorTupleItem(tuple_cursor, index),
-                .allow_missing = false,
             } });
         }
     }
@@ -64122,14 +64046,12 @@ const BodyContext = struct {
     }
 
     /// Whether a structural codec of `kind` supports `(root_ty, root_cursor)`.
-    /// A parser field may be missing exactly when `root_allow_missing` holds.
     fn codecFieldTypeIsSupported(
         self: *BodyContext,
         comptime kind: CodecKind,
         root_ty: Type.TypeId,
         root_cursor: CheckedCodecCursor,
         root_enter_contract: bool,
-        root_allow_missing: bool,
     ) Allocator.Error!bool {
         const helpers = try self.ensureGeneratedHelpers();
         var pending = std.ArrayList(CodecSupportStep).empty;
@@ -64139,27 +64061,16 @@ const BodyContext = struct {
             .ty = root_ty,
             .cursor = root_cursor,
             .enter_contract = root_enter_contract,
-            .allow_missing = root_allow_missing,
         } });
         while (pending.pop()) |step| {
             const check_step: @FieldType(CodecSupportStep, "check") = switch (step) {
                 .check => |check_step| check_step,
-                .field => |field| switch (kind) {
-                    .parser => unreachable, // only the encoder pushes field steps
-                    .encoder => .{
-                        .ty = try self.encodeRecordFieldPayloadType(field.ty, field.cursor, .peek),
-                        .cursor = if (self.optionalFieldSlot(field.ty) == null and (try self.missingTryInfo(field.ty, field.cursor, .peek)) != null)
-                            (tryStepCursorTryOk(field.cursor) orelse field.cursor)
-                        else
-                            field.cursor,
-                    },
-                },
                 .leave => |key| {
                     _ = helpers.codec_support_path.remove(key);
                     continue;
                 },
             };
-            if (!try self.stepCodecFieldSupport(kind, &pending, check_step.ty, check_step.cursor, check_step.enter_contract, check_step.allow_missing)) {
+            if (!try self.stepCodecFieldSupport(kind, &pending, check_step.ty, check_step.cursor, check_step.enter_contract)) {
                 self.abandonCodecSupportCheck(pending.items);
                 return false;
             }
@@ -64176,7 +64087,6 @@ const BodyContext = struct {
         raw_ty: Type.TypeId,
         raw_cursor: CheckedCodecCursor,
         enter_contract: bool,
-        allow_missing: bool,
     ) Allocator.Error!bool {
         const scalar_prefix = switch (kind) {
             .parser => "parse_",
@@ -64215,18 +64125,6 @@ const BodyContext = struct {
             return true;
         }
         if (self.scalarCodecMethodName(ty, scalar_prefix) != null) return true;
-        if (kind == .parser) {
-            if (try self.missingTryInfo(ty, cursor, .peek)) |info| {
-                if (!allow_missing) return false;
-                try pending.append(self.allocator, .{ .check = .{ .ty = info.ok_ty, .cursor = tryStepCursorTryOk(cursor) orelse cursor } });
-                return true;
-            }
-            if (self.optionalFieldSlot(ty)) |slot| {
-                if (!allow_missing) return false;
-                try pending.append(self.allocator, .{ .check = .{ .ty = slot.payload_ty, .cursor = cursor } });
-                return true;
-            }
-        }
         if (self.tryNullInfo(ty)) |info| {
             try pending.append(self.allocator, .{ .check = .{ .ty = info.ok_payload_ty, .cursor = tryStepCursorTryOk(cursor) orelse cursor } });
             return true;
@@ -64251,14 +64149,8 @@ const BodyContext = struct {
                 const fields = self.typeStore().fieldSpan(fields_span);
                 const start = pending.items.len;
                 for (0..GuardedList.borrowLen(fields)) |index| {
-                    const field = GuardedList.at(fields, index);
-                    const field_cursor = self.stepCursorRecordField(cursor, field.name);
-                    try pending.append(self.allocator, switch (kind) {
-                        // A parsed record field may be missing; an encoded
-                        // one is checked at its payload type.
-                        .parser => .{ .check = .{ .ty = field.ty, .cursor = field_cursor, .allow_missing = true } },
-                        .encoder => .{ .field = .{ .ty = field.ty, .cursor = field_cursor } },
-                    });
+                    const value = try self.codecRecordFieldValue(cursor, GuardedList.at(fields, index));
+                    try pending.append(self.allocator, .{ .check = .{ .ty = value.ty, .cursor = value.cursor } });
                 }
                 std.mem.reverse(CodecSupportStep, pending.items[start..]);
             },
@@ -64366,14 +64258,8 @@ const BodyContext = struct {
                     _ = try prepared_calls.formatCall(self.allocator, .encoder, "rename_field", cursor.contract_view, cursor.contract_derivation, null, .skip);
                     const fields = self.recordFieldsForShape(shape_ty);
                     for (0..GuardedList.borrowLen(fields)) |index| {
-                        const field = GuardedList.at(fields, index);
-                        const field_cursor = self.stepCursorRecordField(cursor, field.name);
-                        const payload_ty = try self.encodeRecordFieldPayloadType(field.ty, field_cursor, .peek);
-                        const unwrapped_cursor = if (self.optionalFieldSlot(field.ty) == null and (try self.missingTryInfo(field.ty, field_cursor, .peek)) != null)
-                            (tryStepCursorTryOk(field_cursor) orelse field_cursor)
-                        else
-                            field_cursor;
-                        try pending.append(self.allocator, .{ .ty = payload_ty, .cursor = unwrapped_cursor });
+                        const value = try self.codecRecordFieldValue(cursor, GuardedList.at(fields, index));
+                        try pending.append(self.allocator, .{ .ty = value.ty, .cursor = value.cursor });
                     }
                 },
                 .tag_union => |span| {
