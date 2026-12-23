@@ -53154,17 +53154,19 @@ fn extendReferenceUse(
 ) Allocator.Error!void {
     if (record) |record_index| {
         if (gained.items.len == 0) return;
-        const gained_len = gained.items.len;
+        var recorded: std.ArrayListUnmanaged(ModuleEnv.SchemeUsePair) = .empty;
+        defer recorded.deinit(self.gpa);
         for (self.cir.schemeUsePairs(record_index)) |pair| {
             if (made_copies and try self.reachesGeneralizedIdentity(@fromBackingInt(pair.fresh_var))) {
                 const old_root = self.types.resolveVar(@fromBackingInt(pair.old_var)).var_;
-                const replaced = for (gained.items[0..gained_len]) |new_pair| {
+                const replaced = for (gained.items) |new_pair| {
                     if (self.types.resolveVar(@fromBackingInt(new_pair.old_var)).var_ == old_root) break true;
                 } else false;
                 if (replaced) continue;
             }
-            try gained.append(self.gpa, pair);
+            try recorded.append(self.gpa, pair);
         }
+        try gained.insertSlice(self.gpa, 0, recorded.items);
         try self.canonicalizeSchemeUsePairs(gained);
         return self.cir.replaceSchemeUsePairs(record_index, gained.items);
     }
