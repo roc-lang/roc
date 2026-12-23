@@ -81,7 +81,7 @@ pub fn captureShape(program: *Program, id: WorkerId) Allocator.Error!CaptureShap
     const values: []const TypeId, const composed = switch (worker.key) {
         .lambda, .adapter => .{ worker.capture_types, false },
         .codec => |index| .{ worker.capture_types, program.codec.pieces.items[index].kind == .constructor },
-        .method_entry, .structural, .structural_map, .crash_dictionary, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => .{ &.{}, true },
+        .method_entry, .structural, .structural_map, .crash_dictionary, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => .{ &.{}, true },
         .template, .default, .root, .static_data, .inline_literal, .convert => invariant("a worker that is no function value reached a stored function"),
     };
     // A procedure whose calls pass its table captures none.
@@ -966,6 +966,11 @@ const MetadataReader = struct {
                 _ = try self.word();
                 return;
             },
+            .inspect_use => {
+                try self.module();
+                _ = try self.word();
+                return;
+            },
             .structural => {
                 try self.module();
                 _ = try self.tag(@FieldType(lower.WorkerKey, "structural"));
@@ -1117,7 +1122,7 @@ pub fn encodeMetadata(retained: *Retained, result: *LirProgram.Result, compiled:
         const record = program.worker(id);
         switch (record.key) {
             .template, .default, .root, .static_data, .inline_literal, .convert => continue,
-            .lambda, .adapter, .method_entry, .structural, .structural_map, .crash_dictionary, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .codec => {},
+            .lambda, .adapter, .method_entry, .structural, .structural_map, .crash_dictionary, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use, .codec => {},
         }
         const shape = try captureShape(program, id);
         try encoder.bytes.appendSlice(allocator, &function.identity.bytes);
@@ -1202,6 +1207,9 @@ const Tag = enum(u8) {
     /// A polymorphic constant instance's restore thunk
     /// (`lower.WorkerKey.root_restore`): the module, the root, the type.
     root_restore,
+    /// Inspection's use of a method (`lower.WorkerKey.inspect_use`): the
+    /// module, then the use's evidence node.
+    inspect_use,
 };
 
 fn appendWord(allocator: Allocator, list: *std.ArrayList(u8), value: u32) Allocator.Error!void {
@@ -1536,6 +1544,10 @@ const Encoder = struct {
                 try self.module(input.module());
                 try self.word(input.word());
             },
+            .inspect_use => {
+                try self.module(input.module());
+                try self.word(input.word());
+            },
             .structural, .crash_dictionary => {
                 try self.module(input.module());
                 try self.bytes.append(self.allocator, input.byte());
@@ -1655,6 +1667,11 @@ const Encoder = struct {
                 try self.module(self.store_module orelse record.module);
                 try self.module(binding.module);
                 try self.word(@backingInt(binding.template));
+            },
+            .inspect_use => |use| {
+                try self.tag(.inspect_use);
+                try self.module(use.module);
+                try self.word(@backingInt(use.evidence));
             },
             .codec => |index| {
                 try self.tag(.codec);
@@ -1994,6 +2011,10 @@ const Decoder = struct {
                 const binding_module = self.module();
                 const binding_template: checked.CallableEvalTemplateId = @fromBackingInt(self.word());
                 return try program.callableEvalEntryWorker(module_index, .{ .module = binding_module, .template = binding_template });
+            },
+            .inspect_use => {
+                const module_index = self.module();
+                return try program.inspectUseWorker(.{ .module = module_index, .evidence = @fromBackingInt(self.word()) });
             },
             .codec => {
                 const module_index = self.module();

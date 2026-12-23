@@ -17511,10 +17511,14 @@ never re-examine the method's type. Monotype requests the method at `T -> Str`:
 it instantiates the use in a context of its own, relates it to the inspected
 type, and reads the use's evidence there, because a requirement on a variable
 the method's type does not reach has no other source.
-Boxy lowers the override's worker once and supplies its hidden descriptors
-and dictionaries from the use's evidence, as it does for a resolved
-dispatch. The use leaves the owner's type variables free, so each inspected
-value binds them in that substitution to its own type arguments.
+Boxy lowers the override's worker once. An override that takes dictionaries or
+literal arguments is called through an erased entry for inspection's use
+(`WorkerKey.inspect_use`): a `T -> Str` over the owner's type variables, whose
+body supplies the method's descriptors, dictionaries, and literal arguments from
+the use's evidence, as a resolved dispatch does. The owner's descriptor holds
+that entry over the descriptors of its own type arguments, so no requirement of
+the method is resolved from a type alone, which could not name a derived codec.
+Any other override needs only descriptors, which the inspected type determines.
 
 This is deliberately the simplest rule, adopted to see how it works in
 practice. Later versions may admit overrides with `where` clauses, with type
@@ -20474,8 +20478,9 @@ at its scope's interface all the same.
 literal chain frames.
 
 A requirement resolved from its dispatcher's type rather than from checked
-evidence (callable-derived evidence, a nominal's override in a descriptor,
-and the requirements of the targets those select; design.md "Dictionaries")
+evidence (callable-derived evidence, a nominal's `is_eq` or `to_hash` override
+in a descriptor, and the requirements of the targets those select; design.md
+"Dictionaries")
 that lands on a scope variable takes the worker's dictionary for that
 variable by the same rule, adapted from the interface the worker's own
 requirement names to the requirement's callable
