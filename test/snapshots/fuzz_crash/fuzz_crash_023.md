@@ -279,7 +279,6 @@ DECLARATION HAS NO VALUE - fuzz_crash_023.md:178:47:178:71
 TYPE MISMATCH - fuzz_crash_023.md:150:3:150:6
 TOO FEW ARGS - fuzz_crash_023.md:155:2:157:3
 TYPE MISMATCH - fuzz_crash_023.md:167:3:167:3
-DECLARATION HAS NO VALUE - fuzz_crash_023.md:178:47:178:71
 DECLARATION HAS NO VALUE - fuzz_crash_023.md:201:1:201:25
 # PROBLEMS
 ~~~clojure
@@ -1338,17 +1337,6 @@ DECLARATION HAS NO VALUE - fuzz_crash_023.md:201:1:201:25
 	(report
 		(severity warning)
 		(title "Declaration Has No Value")
-		(region (start 178 47) (end 178 71))
-		(headline
-			(reflow "This declaration has a type annotation but no implementation."))
-		(document
-			(source-region (file "fuzz_crash_023.md") (start 178 47) (end 178 71) (annotation error) (line-text "\trecord = { foo: 123, bar: \"Hello\", ;az: tag, qux: Ok(world), punned }"))
-			(line-break)
-			(line-break)
-			(reflow "Add a value body here, or put hosted functions in a platform type mod so they are published through the host boundary.")))
-	(report
-		(severity warning)
-		(title "Declaration Has No Value")
 		(region (start 201 1) (end 201 25))
 		(headline
 			(reflow "This declaration has a type annotation but no implementation."))
@@ -2339,7 +2327,7 @@ expect {
 			(e-runtime-error (tag "erroneous_value_expr"))))
 	(d-let
 		(p-assign (ident "qux"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-malformed)))
 	(d-let
@@ -2491,7 +2479,7 @@ expect {
 	blah == 1")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 1253)
+								(e-call (constraint-fn-var 1252)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0")))))))))))
@@ -2585,15 +2573,15 @@ expect {
 }")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 1273)
+								(e-call (constraint-fn-var 1272)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))
-								(e-call (constraint-fn-var 1276)
+								(e-call (constraint-fn-var 1275)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_2"))))
-								(e-call (constraint-fn-var 1280)
+								(e-call (constraint-fn-var 1279)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_3"))))))))))))

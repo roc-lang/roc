@@ -8,9 +8,22 @@ type=statement
 process_user! : { name : Str, age : U32, ..a } => Str
 ~~~
 # EXPECTED
-NIL
+DECLARATION HAS NO VALUE - type_open_record_named.md:1:1:1:54
 # PROBLEMS
-NIL
+~~~clojure
+(reports
+	(report
+		(severity warning)
+		(title "Declaration Has No Value")
+		(region (start 1 1) (end 1 54))
+		(headline
+			(reflow "This declaration has a type annotation but no implementation."))
+		(document
+			(source-region (file "type_open_record_named.md") (start 1 1) (end 1 54) (annotation error) (line-text "process_user! : { name : Str, age : U32, ..a } => Str"))
+			(line-break)
+			(line-break)
+			(reflow "Add a value body here, or put hosted functions in a platform type mod so they are published through the host boundary."))))
+~~~
 # TOKENS
 ~~~zig
 LowerIdent,OpColon,OpenCurly,LowerIdent,OpColon,UpperIdent,Comma,LowerIdent,OpColon,UpperIdent,Comma,DoubleDot,LowerIdent,CloseCurly,OpFatArrow,UpperIdent,
@@ -36,13 +49,23 @@ NO CHANGE
 # CANONICALIZE
 ~~~clojure
 (can-ir
-	(s-let
+	(d-let
 		(p-assign (ident "process_user!"))
-		(e-anno-only)))
+		(e-anno-only)
+		(annotation
+			(ty-fn (effectful true)
+				(ty-record
+					(field (field "name")
+						(ty-lookup (name "Str") (builtin)))
+					(field (field "age")
+						(ty-lookup (name "U32") (builtin))))
+				(ty-lookup (name "Str") (builtin))))))
 ~~~
 # TYPES
 ~~~clojure
 (inferred-types
-	(defs)
-	(expressions))
+	(defs
+		(patt (type "{ age: U32, name: Str, ..a } => Str")))
+	(expressions
+		(expr (type "{ age: U32, name: Str, ..a } => Str"))))
 ~~~

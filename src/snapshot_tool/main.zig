@@ -1067,7 +1067,6 @@ fn processSnapshotContent(
                 .expr => {
                     const expr_idx: AST.Expr.Idx = @fromBackingInt(@intCast(parse_ast.root_node_idx));
                     maybe_expr_idx = try czer.canonicalizeExpr(expr_idx);
-                    can_ir.all_defs = try can_ir.store.defSpanFrom(0);
                 },
                 .statement => {
                     const ast_stmt_idx: AST.Statement.Idx = @fromBackingInt(@intCast(parse_ast.root_node_idx));
@@ -1086,6 +1085,7 @@ fn processSnapshotContent(
                 .reporting,
                 => unreachable, // the enclosing prong handles only expr and statement snapshots
             }
+            can_ir.all_defs = try can_ir.store.defSpanFrom(0);
             if (content.meta.include_canonicalize_diagnostics) {
                 try can_ir.publishScratchDiagnostics();
             }

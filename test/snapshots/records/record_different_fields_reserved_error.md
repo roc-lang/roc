@@ -30,8 +30,8 @@ UNEXPECTED EXPRESSION SYNTAX - record_different_fields_reserved_error.md:6:5:6:8
 UNEXPECTED EXPRESSION SYNTAX - record_different_fields_reserved_error.md:6:19:6:20
 UNEXPECTED EXPRESSION SYNTAX - record_different_fields_reserved_error.md:7:5:7:7
 UNEXPECTED EXPRESSION SYNTAX - record_different_fields_reserved_error.md:7:19:7:20
-TYPE MISMATCH - record_different_fields_reserved_error.md:2:9:2:22
 DECLARATION HAS NO VALUE - record_different_fields_reserved_error.md:3:5:3:12
+TYPE MISMATCH - record_different_fields_reserved_error.md:2:9:2:22
 TYPE MISMATCH - record_different_fields_reserved_error.md:4:13:4:29
 TYPE MISMATCH - record_different_fields_reserved_error.md:5:13:5:23
 # PROBLEMS
@@ -364,6 +364,17 @@ TYPE MISMATCH - record_different_fields_reserved_error.md:5:13:5:23
 			(line-break)
 			(source-region (file "record_different_fields_reserved_error.md") (start 7 19) (end 7 20) (annotation error) (line-text "    or: Bool.false,"))))
 	(report
+		(severity warning)
+		(title "Declaration Has No Value")
+		(region (start 3 5) (end 3 12))
+		(headline
+			(reflow "This declaration has a type annotation but no implementation."))
+		(document
+			(source-region (file "record_different_fields_reserved_error.md") (start 3 5) (end 3 12) (annotation error) (line-text "    when: \"pattern match\","))
+			(line-break)
+			(line-break)
+			(reflow "Add a value body here, or put hosted functions in a platform type mod so they are published through the host boundary.")))
+	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
 		(region (start 2 9) (end 2 22))
@@ -389,17 +400,6 @@ TYPE MISMATCH - record_different_fields_reserved_error.md:5:13:5:23
 			(annotated code "from_quote")
 			(reflow " ")
 			(reflow "method.")))
-	(report
-		(severity warning)
-		(title "Declaration Has No Value")
-		(region (start 3 5) (end 3 12))
-		(headline
-			(reflow "This declaration has a type annotation but no implementation."))
-		(document
-			(source-region (file "record_different_fields_reserved_error.md") (start 3 5) (end 3 12) (annotation error) (line-text "    when: \"pattern match\","))
-			(line-break)
-			(line-break)
-			(reflow "Add a value body here, or put hosted functions in a platform type mod so they are published through the host boundary.")))
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
@@ -526,9 +526,6 @@ EndOfFile,
 				(e-empty_record))))
 	(s-expr
 		(e-runtime-error (tag "expr_syntax_error")))
-	(s-let
-		(p-assign (ident "when"))
-		(e-anno-only))
 	(s-expr
 		(e-runtime-error (tag "expr_syntax_error")))
 	(s-expr

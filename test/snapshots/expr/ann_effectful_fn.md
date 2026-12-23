@@ -128,9 +128,6 @@ EndOfFile,
 # CANONICALIZE
 ~~~clojure
 (e-block
-	(s-let
-		(p-assign (ident "launchTheNukes"))
-		(e-anno-only))
 	(s-expr
 		(e-tag (name "Bool")))
 	(s-expr
@@ -142,7 +139,7 @@ EndOfFile,
 				(p-record-destructure
 					(destructs)))
 			(e-not-implemented)))
-	(e-call (constraint-fn-var 266)
+	(e-call (constraint-fn-var 255)
 		(e-lookup-local
 			(p-assign (ident "launchTheNukes")))
 		(e-empty_record)))
