@@ -52542,17 +52542,18 @@ fn validateBoundaryCodec(self: *Self, codec: FinalCodecDispatchConstraint, env: 
         self.discarded_binding_rhs_expr = discarded_binding_rhs_before;
     }
     const boundary_relation = try self.enterRelation(codec.relation_owner);
+    const region = self.queuedReceiverRegion(codec.dispatcher_var);
     var ownership: DeferredEntryOwnership = .{
         .entry = .{
             .var_ = codec.dispatcher_var,
             .constraints = .empty(),
             .failure_expr = codec.failure_expr,
             .relation_owner = codec.relation_owner,
+            .region = region,
         },
         .children_start = env.deferred_static_dispatch_constraints.items().len,
     };
     const failure_expr = try self.enterDeferredEntryConstraint(env, &ownership, codec.constraint);
-    const region = self.getRegionAt(codec.dispatcher_var);
     if (codec.constraint.fn_name.eql(self.cir.idents.parser_for)) {
         try self.satisfyImplicitParserConstraint(codec.dispatcher_var, codec.constraint, codec.constraint.fn_var, env, region, failure_expr);
     } else {

@@ -163,7 +163,7 @@ test "issue 13071: a parser format method of the wrong type highlights the call 
         \\
         \\        parse_record_start : Lib.Enc, U8 -> Try(U8, [Bad])
         \\        parse_record_start = |_, state| Ok(state)
-        \\    
+        \\
     , read_in_body, "Type Mismatch", .{ .line = 6, .start_column = 5, .end_column = 19 });
 }
 
@@ -172,6 +172,6 @@ test "issue 13071: an encoder format method of the wrong type highlights the cal
         \\
         \\        encode_record : Str, U64, U64 -> Try(Str, [Bad])
         \\        encode_record = |state, _, _| Ok(state)
-        \\    
+        \\
     , write_in_body, "Type Mismatch", .{ .line = 6, .start_column = 5, .end_column = 27 });
 }
