@@ -3680,7 +3680,6 @@ fn registerInstantiatedAttachedDispatch(
         .instantiation_expr = .of(instantiation_expr),
         .owner_group_index = .of(owner_group_index),
     });
-    if (std.c.getenv("RDBG") != null) for (self.types.sliceStaticDispatchConstraints(constraints)) |c| std.debug.print("DBG attached copy {d} {s} expr {any} owner {any}\n", .{ @backingInt(receiver_var), self.cir.getIdent(c.fn_name), instantiation_expr, self.active_scheme_root }); // TMPDBG
     try self.recordAmbiguityCandidate(receiver_var, .instantiation, instantiation_expr, receiver_position);
     // An attached constraint copied by instantiation lives on the fresh
     // receiver's descriptor exactly like a creation-site attached constraint,
@@ -14160,7 +14159,6 @@ fn instantiateTypeScheme(
     defer trace.end();
     std.debug.assert(self.isBindingSchemeVar(var_to_instantiate));
 
-    if (std.c.getenv("RDBG") != null) std.debug.print("DBG use of {d} reqs {any}\n", .{ @backingInt(var_to_instantiate), if (self.typeSchemeIndexForRoot(var_to_instantiate)) |x| self.type_schemes.items[x].dispatch_requirements.items.len else null }); // TMPDBG
     var instantiate_ctx = self.baseInstantiator(env.rank(), .fresh_flex);
     instantiate_ctx.polarity_var_behavior = .close;
     // A hole-sharing predeclared scheme's hole leaves are the LIVE
@@ -14764,10 +14762,6 @@ fn instantiateVarHelpFromScheme(
         );
     }
 
-    if (std.c.getenv("RDBG") != null) { // TMPDBG
-        var dbg_iter = instantiator.var_map.iterator(); // TMPDBG
-        while (dbg_iter.next()) |e| std.debug.print("DBG  copy of {d}: {d} -> {d} {s} rank {any} constraints {d}\n", .{ @backingInt(var_to_instantiate), @backingInt(e.key_ptr.*), @backingInt(e.value_ptr.*), @tagName(self.types.resolveVar(e.key_ptr.*).desc.content), self.types.resolveVar(e.key_ptr.*).desc.rank, if (contentConstraintRange(self.types.resolveVar(e.key_ptr.*).desc.content)) |r| r.len() else 0 }); // TMPDBG
-    } // TMPDBG
     const deferring = instantiator.deferred_slots != null;
     instantiator.deferred_slots = null;
     self.scratch_deferred_callables.clearRetainingCapacity();
@@ -52643,10 +52637,8 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
 
     try self.retireFinishedMemberRequirements(&sharing, group_defs, env);
     try self.collectSharedRequirements(&sharing);
-    if (std.c.getenv("RDBG") != null) for (sharing.shared.items, 0..) |entry, r| for (sharing.members.keys(), 0..) |m, mi| std.debug.print("DBG shared {d} {s} recv {d} member {any} {any} needed {any}\n", .{ r, self.cir.getIdent(entry.requirement.constraint.fn_name), @backingInt(self.types.resolveVar(entry.requirement.receiver_var).var_), m, sharing.standings.items[sharing.cell(r, mi)], sharing.needed.items[sharing.cell(r, mi)] }); // TMPDBG
     if (sharing.shared.items.len == 0) return;
     try self.collectReferenceSubstitutions(&sharing, frame.scheme_uses_top);
-    if (std.c.getenv("RDBG") != null) for (references, 0..) |r, i| std.debug.print("DBG ref {d} owner {any} user {any} target {any} use {any} record {any} changes {any}\n", .{ i, r.owner, r.user, r.target, r.use, sharing.records[i], sharing.changes_types[i] }); // TMPDBG
 
     while (sharing.pending.pop()) |needed| {
         var reference = sharing.first_to_target[needed.member];
@@ -52694,8 +52686,6 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
         try self.copyRelationsOutward(&.{requirement}, &.{}, requirement.failure_expr.get(), self.getRegionAt(requirement.receiver_var), env);
         self.scratch_evidence_pairs.clearRetainingCapacity();
     }
-    if (std.c.getenv("RDBG") != null) for (sharing.own_copies.keys()) |k| std.debug.print("DBG own copies ref {d}\n", .{k}); // TMPDBG
-    if (std.c.getenv("RDBG") != null) for (sharing.gained_pairs.keys(), sharing.gained_pairs.values()) |k, v| for (v.items) |pr| std.debug.print("DBG gained ref {d}: {d} -> {d} ({s})\n", .{ k, pr.old_var, pr.fresh_var, @tagName(self.types.resolveVar(@fromBackingInt(@intCast(pr.fresh_var))).desc.content) }); // TMPDBG
     for (sharing.rejected.keys()) |reference_index| try self.rejectInFlightReference(references[reference_index]);
     for (sharing.gained_pairs.keys(), sharing.gained_pairs.values()) |reference_index, *gained| {
         try self.extendReferenceUse(references[reference_index], sharing.records[reference_index], gained);
@@ -69235,7 +69225,6 @@ fn instantiateGeneratedCodecMethodTarget(
     else
         try self.importedMethodScheme(method_lookup);
 
-    if (std.c.getenv("RDBG") != null) std.debug.print("DBG codec target {any} scheme var {d} binding scheme {any} group checked {any} in flight {any} evidence {d}\n", .{ method_def, @backingInt(scheme_var), self.isBindingSchemeVar(scheme_var), method_lookup.is_this_module and self.defGroupIsChecked(method_def), method_lookup.is_this_module and self.defIsInFlight(method_def), @backingInt(evidence_var) }); // TMPDBG
     const records_before = self.cir.scheme_uses.items().len;
     const evidence: InstantiationEvidence = .{
         .dispatch_target = .{

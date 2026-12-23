@@ -7882,7 +7882,11 @@ answers for such a method as it does for a definition: the `0` that `relay`
 takes is on a variable the encoder's type does not reach, so it is decided at
 each use of the encoder. The local bindings around the type that its methods
 reach are answered for the same way, since they run wherever the methods do
-(`RequirementSharing.local_type_parts`). A type variable an annotation of the
+(`RequirementSharing.local_type_parts`). A relation such a method's own body
+makes over a variable it shares with the group, such as the codec of `{ y: y }`
+where `y` is what a member returned, was captured by the method's scheme at the
+method's own boundary, and is collected from that scheme as a definition's are
+from its own. A type variable an annotation of the
 enclosing function introduces is the one thing they take from around them: the
 type depends on it, and lists it.
 
@@ -9784,7 +9788,8 @@ operands and then crashes; checking retires every lookup of its binding; and
 its declaration evaluates nothing, so lowering omits it from its block. A
 rejected method is never promoted, and checking treats it as
 its own local procedure, so no dispatch selecting it is available at compile
-time.
+time. A retired lookup reads nothing, so naming a rejected method does not keep
+a function that captures nothing from being promoted.
 
 Every method is therefore promoted to a procedure, or is a local procedure
 whose only declaration context is type variables, or is rejected. No later
