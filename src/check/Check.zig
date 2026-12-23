@@ -42204,7 +42204,7 @@ fn closeExhaustiveVars(
     var copied_rows: std.ArrayListUnmanaged(CopiedRow) = .empty;
     defer copied_rows.deinit(self.gpa);
     if (postponed) |site| {
-        if (result.ext_vars_to_close.len > waiting.len) try self.collectClosingRowCopies(site, result.ext_vars_to_close, waiting, env, &copied_rows);
+        if (result.ext_vars_to_close.len > waiting.len) try self.takeClosingRowCopies(site, result.ext_vars_to_close, waiting, env, &copied_rows);
     }
     // An exhaustive match closes the inferred rows it covers, and a relation
     // may still lift them (design.md "Uncommitted Tag Tails"). The tail a
@@ -42259,8 +42259,9 @@ const SchemeUseCopies = struct {
         self.copies.deinit(gpa);
     }
 
-    fn of(self: *const SchemeUseCopies, root: Var) collections.OptionalU32 {
-        return if (self.by_source.get(root)) |last| .some(last) else .none;
+    /// Take the copies of the class `root`, which one closing closes together.
+    fn take(self: *SchemeUseCopies, root: Var) collections.OptionalU32 {
+        return if (self.by_source.fetchRemove(root)) |last| .some(last.value) else .none;
     }
 };
 
@@ -42293,9 +42294,9 @@ fn indexSchemeUseCopies(self: *Self, copies: *SchemeUseCopies, env: *Env) Alloca
     }
 }
 
-/// List each part of the rows `site`'s scheme quantified that ends in one of
+/// Take each part of the rows `site`'s scheme quantified that ends in one of
 /// `closing`, the tails its judgment is about to close, and that a use copied.
-fn collectClosingRowCopies(self: *Self, site: PostponedSite, closing: []const Var, waiting: []const Var, env: *Env, out: *std.ArrayListUnmanaged(CopiedRow)) Allocator.Error!void {
+fn takeClosingRowCopies(self: *Self, site: PostponedSite, closing: []const Var, waiting: []const Var, env: *Env, out: *std.ArrayListUnmanaged(CopiedRow)) Allocator.Error!void {
     var next = site.rows;
     while (next.get()) |row_idx| {
         const postponed_row = self.postponed_exhaustiveness_rows.items[row_idx];
@@ -42306,20 +42307,20 @@ fn collectClosingRowCopies(self: *Self, site: PostponedSite, closing: []const Va
         } else false;
         if (!closes) continue;
         try self.indexSchemeUseCopies(site.copies, env);
-        try self.appendCopiedRowParts(postponed_row.row, site.copies, out);
+        try self.takeCopiedRowParts(postponed_row.row, site.copies, out);
     }
 }
 
-/// List each part of the tag row `row`, from its head to its tail, that a use
+/// Take each part of the tag row `row`, from its head to its tail, that a use
 /// copied. A use copies the row as it stood when the use was checked, so the
 /// tail the row had then may have gained tags since.
-fn appendCopiedRowParts(self: *Self, row: Var, copies: *const SchemeUseCopies, out: *std.ArrayListUnmanaged(CopiedRow)) Allocator.Error!void {
+fn takeCopiedRowParts(self: *Self, row: Var, copies: *SchemeUseCopies, out: *std.ArrayListUnmanaged(CopiedRow)) Allocator.Error!void {
     var current = row;
-    var guard = types_mod.debug.IterationGuard.init("appendCopiedRowParts");
+    var guard = types_mod.debug.IterationGuard.init("takeCopiedRowParts");
     while (true) {
         guard.tick();
         const resolved = self.types.resolveVar(current);
-        const copied = copies.of(resolved.var_);
+        const copied = copies.take(resolved.var_);
         if (copied != .none) try out.append(self.gpa, .{ .row = resolved.var_, .copies = copied });
         switch (resolved.desc.content) {
             .alias => |alias| current = self.types.getAliasBackingVar(alias),
@@ -42334,7 +42335,7 @@ fn appendCopiedRowParts(self: *Self, row: Var, copies: *const SchemeUseCopies, o
 /// Close every use's copy of each closed row in `rows`, and the copies later
 /// uses made of those copies: the patterns that close a definition's row run
 /// for every use of the definition, so no use may hold a tag they leave out.
-fn closeRowCopies(self: *Self, copies: *const SchemeUseCopies, rows: *std.ArrayListUnmanaged(CopiedRow), env: *Env) Allocator.Error!void {
+fn closeRowCopies(self: *Self, copies: *SchemeUseCopies, rows: *std.ArrayListUnmanaged(CopiedRow), env: *Env) Allocator.Error!void {
     while (rows.pop()) |copied| {
         var next = copied.copies;
         while (next.get()) |copy_idx| {
@@ -42342,22 +42343,24 @@ fn closeRowCopies(self: *Self, copies: *const SchemeUseCopies, rows: *std.ArrayL
             next = copy.prev;
             // Closing the copy changes the class its own copies are found by.
             const own_copies = rows.items.len;
-            try self.appendCopiedRowParts(copy.var_, copies, rows);
+            try self.takeCopiedRowParts(copy.var_, copies, rows);
             if (!try self.closeRowCopy(copied.row, copy, env)) rows.shrinkRetainingCapacity(own_copies);
         }
     }
 }
 
 /// Close a use's copy of the closed row `source` as `source` is closed.
-/// Returns false when the use gave its copy a tag `source` lacks, which is a
-/// type mismatch of that use: its copy is then erroneous. A row the copy was
-/// related to shares its tail but not the copied variable, so both are.
+/// Returns false when the copy is erroneous, which it becomes when the use gave
+/// it a tag `source` lacks: that is a type mismatch of the use. A row the copy
+/// was related to shares its tail but not the copied variable, so both are
+/// erroneous.
 fn closeRowCopy(self: *Self, source: Var, copy: SchemeUseCopies.Copy, env: *Env) Allocator.Error!bool {
     const copy_tail = self.types.resolveVar(self.tagRowTail(copy.var_));
     switch (copy_tail.desc.content) {
         .flex => {},
         .structure => |flat| if (flat != .empty_tag_union) return true,
-        .rigid, .alias, .field_presence, .err => return true,
+        .err => return false,
+        .rigid, .alias, .field_presence => return true,
     }
     const closed = try self.freshUncommittedTagTail(env, self.getRegionAt(copy.var_));
     try self.types.carryTagTailClosing(self.tagRowTail(source), closed);
