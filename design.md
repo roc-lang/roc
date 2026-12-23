@@ -5251,8 +5251,8 @@ unbound flex). The store recycles that descriptor rather than leaving it dead:
 it goes on a free list, and the next class created takes the most recently
 freed descriptor index (and its root-metadata entry) before the descriptor
 store grows. Freeing forgets everything the store remembers about the
-descriptor by index—its settled mark, its class watch, and its frozen
-anchor—so a reissued index carries nothing from the class that died. Reuse is
+descriptor by index—its settled mark and its class watch—so a reissued index
+carries nothing from the class that died. Reuse is
 last-in-first-out, so the indices a module's check produces, and the bytes
 written to its cache, stay deterministic. The free list is runtime-only: a
 loaded store starts with none, and nothing outside the store may hold a
@@ -6775,29 +6775,24 @@ reference to an imported scheme copy; the def itself still checks with its
 annotation in its body's frame, sharing vars with the scheme the
 checked module outputs, which checked dispatch-evidence resolution relies on.
 
-The body's annotation is that same generation whenever generating it again
-in the body's frame would build the same types
+The body's annotation is that same generation whenever generating it again in
+the body's frame would build the same types
 (`Check.takeOverRetainedAnnotation`). A generation qualifies when it only
 built types: its annotation has no `where` clause, no defaulted record field
 and no host boundary, it reported no problem and deferred no relation, and it
-referenced no for-clause alias, no declaration generated on demand and no
-type declared in a function body. The pre-pass leaves such a generation in
-the annotation's nodes and records the classes it made for itself: all of
-its classes except the instances and ground subtrees that later references
-to the same declaration read (Polarity, below), which generating the
-annotation again would read rather than make. The pre-pass's own scope
-generalizes only the scheme and whatever the generation recorded for later
-references; the retained classes are not its to quantify. When the body's
-frame begins, those classes take the frame's rank and join its pool, which
-is the state generating the annotation there would have left. A body checked inside a
-local function generates its annotation itself, since its type variable
-lookups mark that function, and so does every body checked once anything in
-the module is erroneous: a mismatch may have made a shared instance or ground
-subtree erroneous, and a new generation copies that declaration afresh and
-records its copy for the references after it. Every other generation
-is discarded where it was made: the pre-pass resets the annotation's nodes
-and drops the generation's diagnostics, and the body's own generation
-reports them.
+referenced no for-clause alias, no declaration generated on demand and no type
+declared in a function body. The pre-pass leaves such a generation in the
+annotation's nodes and records the classes it made for itself: all of its
+classes except the frozen ground types it shares with every other reference
+(Shared Ground Types), which generating the annotation again would read rather
+than make. When the body's frame begins, those classes take the frame's rank
+and join its pool, which is the state generating the annotation there would
+have left. A body checked inside a local function generates its annotation
+itself, since its type variable lookups mark that function, and so does every
+body checked once anything in the module is erroneous. Every other generation
+is discarded where it was made: the pre-pass resets the annotation's nodes and
+drops the generation's diagnostics, and the body's own generation reports
+them.
 
 The scheme copied from a generation that only built types holds no method
 requirement, and every row in it was validated as it was generated, so the
@@ -14759,29 +14754,14 @@ source arguments and backing, never the duplicate hidden bookkeeping slots.
 A declaration reference whose instance resolves to a ground type (no
 variable, marker or error leaf, and no marker opened) is instantiated once
 per position—declaration, marker behavior, polarity and adapter reach—and that
-instance is shared by every later reference at the same position
-(`Check.instantiateVarPolarized`). A large record alias referenced from many
-annotations would otherwise be copied once per reference. A shared instance
-is unified with every annotation that refers to it; if a mismatch merges any
-of it into an error it is no longer ground, and the next reference
-instantiates a fresh copy.
-
-An instance is shared only among references of the same kind. The annotation
-node that refers to an instance joins its class, and a merged class holds the
-lower of the two ranks. A reference inside a type declaration is generated at
-generalized rank, so its instance is part of that declaration's template: its
-classes carry generalized rank like the rest of the template, and each use of
-the declaration copies them. A reference generated at a scope's own rank is a
-use: its instance is a monotype that settles at `outermost`, like every ground
-type, and is read where it stands. A use never reads a template's instance,
-nor a template a use's. A class at generalized rank is by definition one a
-quantified variable is reachable from (`Check.typeHasGeneralizedVar` stops at
-the first one it meets), so a use that read a template's instance would make
-the binding it annotates a scheme with nothing to quantify. A host-boundary
-annotation closes the declarations it references just as a nominal
-declaration's body does, so the two name the same positions, and a provided
-function whose annotation read such an instance would be rejected as
-polymorphic.
+instance is frozen and shared by every later reference at the same position
+(`Check.instantiateVarPolarized`, Shared Ground Types). A large record alias
+referenced from many annotations would otherwise be copied once per
+reference. When the instance is not ground, its ground parts are frozen, and
+the next instance at that position reads them. A frozen class keeps
+`outermost` rank whether the reference stands in a type declaration's template
+or in a scope's own annotation, so a binding whose annotation reads one
+quantifies nothing in it.
 
 Before a use that decides markers per occurrence (`.preserve_one_sided`,
 `.resolve_by_polarity`, `.defer_open`) copies anything, a pre-walk
@@ -14803,7 +14783,8 @@ published. A where-method signature's per-use instantiation
 enclosing scheme's live variables, so its graph is not fixed between uses.
 
 An expected type is copied before the expression checked against it, so the
-expression's own errors can later be related to the type as it was. A ground
+expression's own errors can later be related to the type as it was. A frozen
+expected type never changes, so its anchor is that copy. Any other ground
 expected type can change only through an explicit write, so one pristine copy
 serves every later expression expecting a structurally identical type
 (`Check.expectedTypeBackup`); a consumer that needs to unify with a shared
@@ -17582,22 +17563,9 @@ already proven replayable, so a method whose instances never settle ground
 nothing.
 
 Sharing is safe because the type store keeps a frozen class's meaning fixed
-while uses relate to it. A merge with a frozen class keeps the frozen
-descriptor, which already holds the type both sides agreed on, and, as in
-every merge, the second operand stays the checked representative. Relating a
-frozen class to an error leaves the two apart. A frozen class's rank never
-changes, so no generalization boundary reaches it. Every write aimed at a
-variable—mismatch poisoning, content and descriptor writes, rejection and
-annotation marks, redirects—is occurrence-directed on a frozen class: the
-variable is detached into a class of its own holding the same type, after the
-class is handed back to the variable it was frozen at (its anchor) if the
-target was the checked representative, and the write changes only that
-variable. Mismatch poisoning leaves an anchor operand as it is, since an
-anchor is a type's structure rather than any occurrence; any other write aimed
-at an anchor is an invariant violation. A type error in one use therefore
+while uses relate to it (Shared Ground Types, below). A type error in one use
 poisons that use's own occurrences and never the instance other uses share.
-Checking a module ends by thawing every frozen class, so no later stage,
-serialized store, or import sees the mark. Builds with runtime safety check
+Builds with runtime safety check
 the mechanism against what it replaces: every replay first relates a fresh
 copy of the method's scheme to the edge's callable in a discarded probe and requires
 the result to equal the frozen instance exactly, expanding transparent aliases
@@ -17617,9 +17585,8 @@ identical use of an effectful method is effectful", and the eval test
 dispatch replay keys each call's own argument types", "concrete dispatch
 replay never selects a method whose scheme is still being checked", and "a
 type error in one replayed use leaves the uses sharing its instance intact",
-with the type store's frozen-class rules pinned by its own tests ("poisoning a
-frozen class's checked representative detaches it alone" and the tests beside
-it).
+with the type store's frozen-class rules pinned by its own tests (Shared
+Ground Types).
 
 A use's relations settle as one unit. A use's relations are the ones its
 instantiation of a constrained scheme copied, and every relation those
@@ -17873,6 +17840,63 @@ settled, checked module output preserves the discharged root scheme's
 polymorphism without checker-local requirement state.
 Rejected—"weak top-level literal rejects second use at different type"—proves
 the representation does not make the weak receiver itself polymorphic.
+
+#### Shared Ground Types
+
+A ground type reaches no variable, undetermined field kind or error, so every
+copy of it is the same type. While a module is checked, the ground parts of a
+type that is copied for each use are frozen in the type store
+(`Store.freezeClass`), and copying the type reads the frozen parts instead of
+making new ones. They are the ground parts of an imported scheme's template,
+the ground instances and ground parts of instances a declaration reference
+makes, and the instances concrete dispatch replay and whole-use replay share.
+
+A frozen class has one identity, its anchor: the variable it was frozen at
+stays the checked representative through every merge, and an anchor stays one
+when its class merges into another frozen class. Its rank is `outermost` and
+never changes, so no generalization boundary reaches it and no variable pool
+holds it. A type variable's requirements are not part of the type, so a
+requirement's callable is never frozen through its receiver, and each copy of
+a requirement keeps its own.
+
+Every write aimed at a variable—mismatch poisoning, content and descriptor
+writes, rejection and annotation marks, redirects—is occurrence-directed on a
+frozen class: the variable is detached into a class of its own holding the
+same type, and the write changes only that variable. An anchor is a type's
+structure rather than any occurrence, so mismatch poisoning leaves an anchor
+operand as it is, and any other write aimed at one is an invariant violation.
+A use of a type that is frozen at its root therefore receives an occurrence of
+its own (`Store.freshFrozenOccurrence`), so an error in the use has a variable
+to poison.
+
+A merge with a frozen class (`Store.unionWithFrozen`) keeps the frozen
+descriptor, which already holds the type both sides agreed on. The merge also
+decides what the merged class records about itself, such as that a default
+chose it or that its dispatch was rejected. A frozen class stands for every
+use and takes no such mark, so when the merge would give it one, the two
+classes stay apart as equal types and the other class takes the marks. A
+class with a part that stayed apart stays apart too, because joining would
+replace that part with the unmarked one; it keeps its own parts, and a row
+otherwise takes the merged row's entries, so it has the field kinds and tag
+marks the two sides came to agree on. A row that lists some of a frozen row's
+entries has the others in a new row as its tail, and the tail's own parts
+decide whether it joins. Relating a frozen class to an error leaves the two
+apart.
+
+Unrelated uses of one type can be one class, so a class does not say which use
+a diagnostic is about. A failed requirement on a frozen receiver is recorded
+as reported under the receiver itself, and a string literal's conversion
+finds its literal by its own callable.
+
+Checking a module ends by thawing every frozen class, so no later stage,
+serialized store, or import sees the mark.
+
+These rules are pinned by the type store's tests ("poisoning a use of a frozen
+class detaches it alone", "a class a default chose keeps that mark when it
+meets a frozen class", "a record with a marked field keeps it and takes the
+field kind of a frozen record", and the tests beside them) and by the checker
+tests "each unrelated use of one type reports its own missing method" and "a
+pattern naming some tags of a declared union matches a value of it".
 
 ### Field Kinds (All-Dynamic Optional Fields)
 
@@ -19634,11 +19658,13 @@ Other solved-graph mutations:
   kind in place (`unify.relateFunctionKind`), and records the source's settled
   nested requirements as its own; it writes exactly the instance and evidence
   a fresh instantiation would.
-- Frozen classes (`Store.freezeClass`, `Store.thawFrozenClasses`)—mechanism:
-  concrete dispatch replay (above). While a module is checked, a merge with a
-  frozen class keeps its descriptor, its rank never changes, and every write
-  aimed at one of its variables detaches that variable first; none of this
-  changes a type any use observes, and it ends when module checking does.
+- Frozen classes (`Store.freezeClass`, `Store.freshFrozenOccurrence`,
+  `Store.unionWithFrozen`, `Store.thawFrozenClasses`)—mechanism: Shared Ground
+  Types (above). While a module is checked, a merge with a frozen class keeps
+  its descriptor and anchor or leaves the two classes apart as equal types,
+  its rank never changes, and every write aimed at one of its variables
+  detaches that variable first; none of this changes a type any use observes,
+  and it ends when module checking does.
   `freezeTypeGraph` and the runtime-safety check `copySchemeForReplayCheck`
   write descriptors only of the fresh classes they themselves create.
 - `resumeStaticDispatchDrain` settling a use (`finishUseSettling`)—rule: a
@@ -26267,8 +26293,8 @@ The dispatch failure paths consult only the flag; the record list is read on
 the diagnostic path alone. The dispatch pass reads a receiver's flag once
 for each queued entry, before checking the entry's requirements: a
 requirement the default satisfies can merge the receiver's class into a
-frozen class shared with other uses of the same type (see "Concrete dispatch
-replay"), which carries no flag, and the entry's remaining requirements are
+frozen class shared with other uses of the same type (see "Shared Ground
+Types"), which carries no flag, and the entry's remaining requirements are
 still requirements of the default. A default-decided receiver's dispatch
 replays like any other. A replay shares an instance whose relation to an equal
 callable already succeeded, so it cannot reject the default and runs outside
