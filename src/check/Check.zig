@@ -63007,14 +63007,17 @@ const DerivedParseQuery = union(enum) {
 /// Whether a derived parser can read every position reachable from `root`.
 /// Each position answers on its own or names the positions it needs, and the
 /// answer is their `combineDerivedSupport`, so a first unsupported position
-/// decides it.
+/// decides it. `expanded` holds the shapes already expanded: a type reached
+/// again contributes the same answer, which combining twice cannot change.
 fn derivedParseSupport(self: *Self, root: DerivedParseQuery) Allocator.Error!DerivedSupport {
     var pending: std.ArrayListUnmanaged(DerivedParseQuery) = .empty;
     defer pending.deinit(self.gpa);
+    var expanded = self.reach_marks.acquire();
+    defer self.reach_marks.release(&expanded);
     try pending.append(self.gpa, root);
     var support: DerivedSupport = .supported;
     while (pending.pop()) |query| {
-        support = combineDerivedSupport(support, try self.expandDerivedParseQuery(query, &pending));
+        support = combineDerivedSupport(support, try self.expandDerivedParseQuery(query, &pending, &expanded));
         if (support == .unsupported) return .unsupported;
     }
     return support;
@@ -63041,20 +63044,27 @@ fn expandDerivedParseQuery(
     self: *Self,
     query: DerivedParseQuery,
     pending: *std.ArrayListUnmanaged(DerivedParseQuery),
+    expanded: *collections.EpochBitSet(Var, .unlisted),
 ) Allocator.Error!DerivedSupport {
     switch (query) {
-        .shape => |var_| return switch (self.types.resolveThroughAliases(var_).desc.content) {
-            .structure => |structure| try self.expandDerivedParseQuery(.{ .flat = structure }, pending),
-            .alias => unreachable, // resolveThroughAliases follows alias backings until the content is not an alias
-            .err => .supported,
-            .flex => .unresolved,
-            .rigid => |rigid| if (self.rigidCodecRequirement(rigid, self.cir.idents.parser_for) != null) .supported else .unsupported,
-            .field_presence => .unsupported,
+        .shape => |var_| {
+            const resolved = self.types.resolveThroughAliases(var_);
+            return switch (resolved.desc.content) {
+                .structure => |structure| if (try expanded.testAndInsert(resolved.var_))
+                    .supported
+                else
+                    try self.expandDerivedParseQuery(.{ .flat = structure }, pending, expanded),
+                .alias => unreachable, // resolveThroughAliases follows alias backings until the content is not an alias
+                .err => .supported,
+                .flex => .unresolved,
+                .rigid => |rigid| if (self.rigidCodecRequirement(rigid, self.cir.idents.parser_for) != null) .supported else .unsupported,
+                .field_presence => .unsupported,
+            };
         },
         .field => |var_| return switch (self.types.resolveThroughAliases(var_).desc.content) {
             .structure => |structure| switch (structure) {
-                .nominal_type => |nominal| try self.expandDerivedParseQuery(.{ .nominal_field = nominal }, pending),
-                .record, .tag_union, .tuple => try self.expandDerivedParseQuery(.{ .flat = structure }, pending),
+                .nominal_type => |nominal| try self.expandDerivedParseQuery(.{ .nominal_field = nominal }, pending, expanded),
+                .record, .tag_union, .tuple => try self.expandDerivedParseQuery(.{ .shape = var_ }, pending, expanded),
                 .empty_record => .supported,
                 .empty_tag_union => .unsupported,
                 .fn_pure, .fn_effectful, .fn_unbound => .unsupported,
@@ -63072,7 +63082,7 @@ fn expandDerivedParseQuery(
         .record_ext => |var_| return switch (self.types.resolveThroughAliases(var_).desc.content) {
             .structure => |structure| switch (structure) {
                 .empty_record => .supported,
-                .record => try self.expandDerivedParseQuery(.{ .flat = structure }, pending),
+                .record => try self.expandDerivedParseQuery(.{ .flat = structure }, pending, expanded),
                 .tag_union,
                 .empty_tag_union,
                 .tuple,
@@ -63137,7 +63147,7 @@ fn expandDerivedParseQuery(
             },
             .empty_record => return .supported,
             .empty_tag_union => return .unsupported,
-            .nominal_type => |nominal| return try self.expandDerivedParseQuery(.{ .nominal_shape = nominal }, pending),
+            .nominal_type => |nominal| return try self.expandDerivedParseQuery(.{ .nominal_shape = nominal }, pending, expanded),
             .fn_pure, .fn_effectful, .fn_unbound => return .unsupported,
         },
         .nominal_shape, .nominal_field => |nominal| {
@@ -63849,12 +63859,15 @@ fn derivedCodecUncheckedTarget(self: *Self, direction: DerivedCodecDirection, ro
     };
     var pending = std.ArrayListUnmanaged(Var).empty;
     defer pending.deinit(self.gpa);
-    // Only a nominal's backing can lead back to a type already queued.
-    var walked_backings = std.AutoHashMapUnmanaged(types_mod.NominalDecl.Idx, void).empty;
-    defer walked_backings.deinit(self.gpa);
+    // Each type is walked once, however many fields, payloads, and backings
+    // lead to it.
+    var walked = self.reach_marks.acquire();
+    defer self.reach_marks.release(&walked);
     try pending.append(self.gpa, root);
     while (pending.pop()) |var_| {
-        switch (self.types.resolveVar(var_).desc.content) {
+        const resolved = self.types.resolveVar(var_);
+        if (try walked.testAndInsert(resolved.var_)) continue;
+        switch (resolved.desc.content) {
             .alias => |alias| try pending.append(self.gpa, self.types.getAliasBackingVar(alias)),
             .structure => |structure| switch (structure) {
                 .record => |record| {
@@ -63902,7 +63915,6 @@ fn derivedCodecUncheckedTarget(self: *Self, direction: DerivedCodecDirection, ro
                     try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal));
                     if (!owner_is_this_module) continue;
                     const decl_idx = self.types.lookupNominalDecl(nominal) orelse continue;
-                    if ((try walked_backings.getOrPut(self.gpa, decl_idx)).found_existing) continue;
                     try pending.append(self.gpa, self.types.getNominalDecl(decl_idx).backing);
                 },
                 .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => {},
@@ -64053,10 +64065,12 @@ const DerivedEncodeQuery = union(enum) {
 fn derivedEncodeSupport(self: *Self, root: DerivedEncodeQuery) Allocator.Error!DerivedSupport {
     var pending: std.ArrayListUnmanaged(DerivedEncodeQuery) = .empty;
     defer pending.deinit(self.gpa);
+    var expanded = self.reach_marks.acquire();
+    defer self.reach_marks.release(&expanded);
     try pending.append(self.gpa, root);
     var support: DerivedSupport = .supported;
     while (pending.pop()) |query| {
-        support = combineDerivedSupport(support, try self.expandDerivedEncodeQuery(query, &pending));
+        support = combineDerivedSupport(support, try self.expandDerivedEncodeQuery(query, &pending, &expanded));
         if (support == .unsupported) return .unsupported;
     }
     return support;
@@ -64083,25 +64097,29 @@ fn expandDerivedEncodeQuery(
     self: *Self,
     query: DerivedEncodeQuery,
     pending: *std.ArrayListUnmanaged(DerivedEncodeQuery),
+    expanded: *collections.EpochBitSet(Var, .unlisted),
 ) Allocator.Error!DerivedSupport {
     switch (query) {
-        .shape => |var_| return switch (self.types.resolveThroughAliases(var_).desc.content) {
-            .structure => |structure| switch (structure) {
-                .nominal_type => |nominal| try self.expandDerivedEncodeQuery(.{ .nominal_shape = nominal }, pending),
-                .record, .tag_union, .tuple => try self.expandDerivedEncodeQuery(.{ .flat = structure }, pending),
-                .empty_record => .supported,
-                .empty_tag_union => .unsupported,
-                .fn_pure, .fn_effectful, .fn_unbound => .unsupported,
-            },
-            .alias => unreachable, // resolveThroughAliases follows alias backings until the content is not an alias
-            .err => .supported,
-            .flex => .unresolved,
-            .rigid => |rigid| if (self.rigidCodecRequirement(rigid, self.cir.idents.encoder_for) != null) .supported else .unsupported,
-            .field_presence => .unsupported,
+        .shape => |var_| {
+            const resolved = self.types.resolveThroughAliases(var_);
+            return switch (resolved.desc.content) {
+                .structure => |structure| if (try expanded.testAndInsert(resolved.var_)) .supported else switch (structure) {
+                    .nominal_type => |nominal| try self.expandDerivedEncodeQuery(.{ .nominal_shape = nominal }, pending, expanded),
+                    .record, .tag_union, .tuple => try self.expandDerivedEncodeQuery(.{ .flat = structure }, pending, expanded),
+                    .empty_record => .supported,
+                    .empty_tag_union => .unsupported,
+                    .fn_pure, .fn_effectful, .fn_unbound => .unsupported,
+                },
+                .alias => unreachable, // resolveThroughAliases follows alias backings until the content is not an alias
+                .err => .supported,
+                .flex => .unresolved,
+                .rigid => |rigid| if (self.rigidCodecRequirement(rigid, self.cir.idents.encoder_for) != null) .supported else .unsupported,
+                .field_presence => .unsupported,
+            };
         },
         .record_field => |var_| {
             const written = if (try self.missingTryInfoForVar(var_)) |info| info.ok_var else var_;
-            return try self.expandDerivedEncodeQuery(.{ .shape = written }, pending);
+            return try self.expandDerivedEncodeQuery(.{ .shape = written }, pending, expanded);
         },
         // A row still open on a flex var can gain fields, and the encoder
         // derivation needs the exact field set, so report it unresolved and
@@ -64110,7 +64128,7 @@ fn expandDerivedEncodeQuery(
         .record_ext => |var_| return switch (self.types.resolveThroughAliases(var_).desc.content) {
             .structure => |structure| switch (structure) {
                 .empty_record => .supported,
-                .record => try self.expandDerivedEncodeQuery(.{ .flat = structure }, pending),
+                .record => try self.expandDerivedEncodeQuery(.{ .flat = structure }, pending, expanded),
                 .tag_union,
                 .empty_tag_union,
                 .tuple,
