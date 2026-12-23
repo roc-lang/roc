@@ -2298,6 +2298,13 @@ const BoxyObjects = struct {
     }
 };
 
+/// What a build does once the platform's root module is checked. The module
+/// is lent for the call, which the coordinator's thread makes.
+pub const PlatformCheckedObserver = struct {
+    context: *anyopaque,
+    observe: *const fn (context: *anyopaque, platform: *const check.CheckedArtifact.CheckedModuleArtifact) void,
+};
+
 /// Coordinator manages all compilation state and coordinates workers
 pub const Coordinator = struct {
     gpa: Allocator,
@@ -2466,6 +2473,9 @@ pub const Coordinator = struct {
     /// checking, so platform existence comes from explicit registration data
     /// rather than probing names or canonicalization progress.
     platform_root_package_name: ?[]const u8 = null,
+    /// Shown the platform's root module as soon as it is checked, before the
+    /// app is.
+    platform_checked_observer: ?PlatformCheckedObserver = null,
 
     /// Timing accumulators
     total_parse_ns: u64,
@@ -5965,7 +5975,10 @@ pub const Coordinator = struct {
         }
         try self.wakeExternalDependents(mod);
         // Apps wait only for the platform root (`appShouldWaitForPlatformRequirements`).
-        if (self.moduleIsPlatformRoot(mod)) try self.wakeAppsWaitingOnPlatformRequirements();
+        if (self.moduleIsPlatformRoot(mod)) {
+            if (self.platform_checked_observer) |observer| if (mod.checkedArtifact()) |platform| observer.observe(observer.context, platform);
+            try self.wakeAppsWaitingOnPlatformRequirements();
+        }
     }
 
     /// Resolve nested public selections exactly once, before any dependent can

@@ -12384,6 +12384,11 @@ const FastDevLink = struct {
     job: fast_dev_link.HostJob,
     /// The embedded support image, copied to memory `UnitImage.View` reads.
     support: []align(backend.dev.UnitImage.alignment.toByteUnits()) u8,
+    /// Each provide's layout when all are procedures (`platformChecked`).
+    procedure_provides: []const host_prelink.Provide,
+    /// Holds what the host job allocates and keeps while it runs beside the
+    /// build.
+    job_arena: base.SingleThreadArena,
     published: bool = false,
 
     fn start(
@@ -12448,6 +12453,15 @@ const FastDevLink = struct {
         }) else &.{};
 
         const format = fastDevLinkFormat(target) orelse unreachable; // fastDevLinkApplies chose the target
+        const sorted_provides = try fast_dev_link.sortedUnion(ctx.arena, &.{provides});
+        const procedure_provides = try ctx.arena.alloc(host_prelink.Provide, sorted_provides.len);
+        for (sorted_provides, procedure_provides) |name, *provide| provide.* = .{ .name = name, .kind = .procedure, .size = 0 };
+        self.job_arena = base.SingleThreadArena.init(ctx.gpa);
+        errdefer self.job_arena.deinit();
+        const output = fast_dev_link.OutputFile.create(self.job_arena.allocator(), final_output_path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |file_err| return ctx.fail(.{ .file_write_failed = .{ .path = final_output_path, .err = file_err } }),
+        };
         self.* = .{
             .spec = .{
                 .format = format,
@@ -12458,33 +12472,52 @@ const FastDevLink = struct {
                 .platform_files_dir = link_inputs.platform_files_dir,
                 .link_items = link_items.items,
                 .bundle_hash = build_env.getPlatformBundleHash(),
-                .provides = try fast_dev_link.sortedUnion(ctx.arena, &.{provides}),
+                .provides = sorted_provides,
                 .keep = try fast_dev_link.sortedUnion(ctx.arena, &.{ symbols.hosted, &host_symbols.runtime_symbols, support_imports }),
                 .host_required = try fast_dev_link.sortedUnion(ctx.arena, &.{ symbols.hosted, &host_symbols.runtime_symbols, support_imports }),
                 .shared = shared,
                 .pie = format == .elf and !shared,
                 .exports = exports,
             },
-            .output = fast_dev_link.OutputFile.create(ctx.arena, final_output_path) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => |file_err| return ctx.fail(.{ .file_write_failed = .{ .path = final_output_path, .err = file_err } }),
-            },
+            .output = output,
             .job = undefined,
             .support = support,
+            .procedure_provides = procedure_provides,
+            .job_arena = self.job_arena,
         };
         self.job = .{
             .gpa = ctx.gpa,
             .std_io = ctx.io.std_io,
+            .ctx = CliCtx.init(ctx.gpa, self.job_arena.allocator(), ctx.io, ctx.command),
             .manager = build_env.cache_manager,
             .spec = &self.spec,
             .output = &self.output,
+            .scratch_dir = build_scratch_dir,
+            .unwind_class = if (format == .macho) macho_host_prelink.first_unwind_class else 0,
         };
+        if (!self.spec.windowsNeedLayouts()) self.job.giveProvides(&.{});
         self.job.start() catch |err| {
             self.output.discard();
             std.log.err("Starting the fast dev link's host job failed: {}", .{err});
             return error.NativeCompilationFailed;
         };
+        build_env.observePlatformChecked(.{ .context = self, .observe = platformChecked });
         return self;
+    }
+
+    /// The platform is checked, so its provides' kinds are known, and a
+    /// procedure's window has one size: when every provide is a procedure,
+    /// the host job goes on while the app is checked and compiled. A data
+    /// value's size is its layout's, which the program's images tell
+    /// (`link`).
+    fn platformChecked(context: *anyopaque, platform: *const check.CheckedArtifact.CheckedModuleArtifact) void {
+        const self: *FastDevLink = @ptrCast(@alignCast(context));
+        if (!self.spec.windowsNeedLayouts()) return;
+        for (platform.provided_exports.exports.items()) |provided| switch (provided) {
+            .procedure => {},
+            .data, .checked_error => return,
+        };
+        self.job.giveProvides(self.procedure_provides);
     }
 
     /// Write the import library of the published DLL beside it: the DLL's
@@ -12546,33 +12579,53 @@ const FastDevLink = struct {
         return out;
     }
 
-    /// Link the platform's host into a record whose unwind room is of
-    /// `unwind_class`, reporting a failure. The caller owns the record.
-    fn prelinkHost(
-        self: *FastDevLink,
-        ctx: *CliCtx,
-        reporter: *progress.Reporter,
-        scratch_dir: []const u8,
-        provides: []const host_prelink.Provide,
-        unwind_class: macho_host_prelink.UnwindClass,
-        target_name: []const u8,
-    ) CliMainError![]align(16) u8 {
-        return fast_dev_link.prelink(ctx, &self.spec, self.job.key, self.job.manager, scratch_dir, provides, unwind_class) catch |err| {
-            reporter.fail();
-            return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.LinkFailed, error.InvalidArguments, error.LLVMNotAvailable, error.UndefinedCompilerSymbols => |link_err| failLink(ctx, link_err, target_name),
-                error.UnexpectedHostLayout, error.HostTooLarge, error.ReadFailed => |host_err| failed: {
-                    std.log.err("Preparing the platform's host for a dev build failed: {s}", .{@errorName(host_err)});
-                    break :failed failLink(ctx, error.LinkFailed, target_name);
-                },
+    /// What the host job, which finished, placed in the output, reporting
+    /// what the linker said and any failure.
+    fn placedHost(self: *FastDevLink, ctx: *CliCtx, reporter: *progress.Reporter, target_name: []const u8) CliMainError![]align(16) const u8 {
+        if (self.job.takeLinkerOutcome()) |said| {
+            defer ctx.gpa.free(said.diagnostics);
+            linker.report(ctx, switch (self.spec.format) {
+                .elf => .elf,
+                .macho => .macho,
+                .coff => .coff,
+            }, said, null) catch |err| {
+                reporter.fail();
+                return if (err == error.OutOfMemory) error.OutOfMemory else failLink(ctx, err, target_name);
             };
-        };
+        }
+        switch (self.job.outcome) {
+            .pending => unreachable, // the job finished, and always records an outcome
+            .placed => |record| return record.mapping,
+            .unreadable_input => |path| {
+                reporter.fail();
+                std.log.err("Reading the platform link input {s} failed", .{path});
+                return failLink(ctx, error.InvalidArguments, target_name);
+            },
+            .unlinked => |err| {
+                reporter.fail();
+                return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.LinkFailed, error.InvalidArguments, error.LLVMNotAvailable, error.UndefinedCompilerSymbols => |link_err| failLink(ctx, link_err, target_name),
+                    error.UnexpectedHostLayout, error.HostTooLarge, error.ReadFailed => |host_err| failed: {
+                        std.log.err("Preparing the platform's host for a dev build failed: {s}", .{@errorName(host_err)});
+                        break :failed failLink(ctx, error.LinkFailed, target_name);
+                    },
+                };
+            },
+            .failed => |err| {
+                reporter.fail();
+                return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => |file_err| ctx.fail(.{ .file_write_failed = .{ .path = self.output.dest, .err = file_err } }),
+                };
+            },
+        }
     }
 
     fn deinit(self: *FastDevLink, gpa: Allocator) void {
         self.job.deinit();
         if (!self.published) self.output.discard();
+        self.job_arena.deinit();
         gpa.free(self.support);
         gpa.destroy(self);
     }
@@ -12591,13 +12644,6 @@ const FastDevLink = struct {
     ) CliMainError!void {
         reporter.begin("Fast Dev Link");
         const target_name = @tagName(self.spec.target);
-        const wait_started = std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds;
-        self.job.wait();
-        const wait_ns: u64 = @intCast(@max(0, std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds - wait_started));
-        var prelink_ns: u64 = 0;
-        var owned_record: ?[]align(16) u8 = null;
-        defer if (owned_record) |record| ctx.gpa.free(record);
-
         const units = try ctx.gpa.alloc(patch_link.ImageInput, library.images.len + 1);
         defer ctx.gpa.free(units);
         for (library.images, units[0..library.images.len]) |image, *unit| {
@@ -12607,19 +12653,19 @@ const FastDevLink = struct {
         const support_view = backend.dev.UnitImage.View.init(self.support) catch
             unreachable; // `start` read this image
 
-        // A Mach-O or COFF host's key covers the provides' kinds and layout
-        // sizes, which the images tell; its lookup waits for them.
-        // A Mach-O host's key also covers the class of its unwind room,
-        // which holds the host's unwind tables and the program's. The class
-        // starts as the smallest that holds the program's; a host whose own
-        // tables leave too little of that names the class that holds both.
+        // The images tell every provide's kind and layout size. The host
+        // job had them from the checked platform unless one is data.
+        if (!self.job.provides_known.isSet()) {
+            self.job.giveProvides(try self.provideLayouts(ctx, support_view, units));
+        } else if (comptime builtin.mode == .debug) if (self.spec.windowsNeedLayouts()) {
+            for (try self.provideLayouts(ctx, support_view, units), self.job.provides) |built, given| {
+                std.debug.assert(std.mem.eql(u8, built.name, given.name) and built.kind == given.kind and built.size == given.size);
+            }
+        };
         var pool_source = try BuildPoolSource.init(ctx.gpa, build_env);
         defer pool_source.deinit();
-        var provides: []const host_prelink.Provide = &.{};
-        var unwind_need: u64 = 0;
-        var unwind_class: macho_host_prelink.UnwindClass = 0;
-        // A Mach-O link reaches the program before the host is known, as
-        // what it keeps sizes the host's unwind room.
+        // A Mach-O link reaches the program apart from the host, as what it
+        // keeps must fit the host's unwind room.
         var macho_program: macho_patch_link.Program = undefined;
         if (self.spec.format == .macho) try macho_program.init(ctx.gpa, .{
             .support = .{ .view = support_view },
@@ -12630,87 +12676,31 @@ const FastDevLink = struct {
             .pool = pool_source.source(),
         });
         defer if (self.spec.format == .macho) macho_program.deinit(ctx.gpa);
+
+        const wait_started = std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds;
+        self.job.wait();
+        var record_bytes = try self.placedHost(ctx, reporter, target_name);
         if (self.spec.format == .macho) {
-            unwind_need = macho_program.unwind_need;
-            unwind_class = macho_host_prelink.unwindClass(unwind_need) orelse {
-                reporter.fail();
-                return ctx.fail(.{ .dev_program_too_large = .{ .target = target_name } });
-            };
-        }
-        if (self.spec.format == .macho or self.spec.format == .coff or self.spec.shared or self.spec.pie) {
-            provides = try self.provideLayouts(ctx, support_view, units);
-            if (self.job.outcome == .hashed) {
-                self.job.lookupWithLayouts(provides, unwind_class, unwind_need);
-                while (self.job.outcome == .outgrown) {
-                    // Each class holds more than the last, which held less
-                    // than the host's tables and the program's.
-                    unwind_class = macho_host_prelink.unwindClass(unwind_need + self.job.outcome.outgrown) orelse {
-                        reporter.fail();
-                        return ctx.fail(.{ .dev_program_too_large = .{ .target = target_name } });
-                    };
-                    self.job.lookupWithLayouts(provides, unwind_class, unwind_need);
-                }
+            const view = macho_host_prelink.View.init(record_bytes) catch unreachable; // the job admitted the record
+            if (view.unwindCapacity() < macho_program.unwind_need) {
+                // The class that holds the host's tables and the program's
+                // does so in whatever class the host is linked, as every
+                // link of the host makes the same tables.
+                const unwind_class = macho_host_prelink.unwindClass(macho_program.unwind_need + view.hostUnwindNeed()) orelse {
+                    reporter.fail();
+                    return ctx.fail(.{ .dev_program_too_large = .{ .target = target_name } });
+                };
+                self.job.moveToUnwindClass(unwind_class);
+                record_bytes = try self.placedHost(ctx, reporter, target_name);
             }
         }
-        const record_bytes: []align(16) const u8 = switch (self.job.outcome) {
-            .pending, .hashed, .outgrown => unreachable, // waiting joined the job, which always records an outcome, and the lookups by layouts went on until a host that holds the program's tables or none
-            .unreadable_input => |path| {
-                reporter.fail();
-                std.log.err("Reading the platform link input {s} failed", .{path});
-                return failLink(ctx, error.InvalidArguments, target_name);
-            },
-            .failed => |err| {
-                reporter.fail();
-                return switch (err) {
-                    error.OutOfMemory => error.OutOfMemory,
-                    else => |file_err| ctx.fail(.{ .file_write_failed = .{ .path = self.output.dest, .err = file_err } }),
-                };
-            },
-            .hit => |hit| hit.mapping,
-            .miss => miss: {
-                const started = std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds;
-                var record = try self.prelinkHost(ctx, reporter, scratch_dir, provides, unwind_class, target_name);
-                owned_record = record;
-                if (self.spec.format == .macho) {
-                    const view = macho_host_prelink.View.init(record) catch base.invariant("roc build invariant violated: a host record this build made does not read", .{});
-                    if (view.unwindCapacity() < unwind_need) {
-                        // The host's own unwind tables leave its room too
-                        // little for the program's; the class that holds
-                        // both does, as every link of the host makes the
-                        // same tables.
-                        unwind_class = macho_host_prelink.unwindClass(unwind_need + view.hostUnwindNeed()) orelse {
-                            reporter.fail();
-                            return ctx.fail(.{ .dev_program_too_large = .{ .target = target_name } });
-                        };
-                        self.job.key = self.job.keyFor(provides, unwind_class);
-                        owned_record = null;
-                        ctx.gpa.free(record);
-                        record = try self.prelinkHost(ctx, reporter, scratch_dir, provides, unwind_class, target_name);
-                        owned_record = record;
-                    }
-                }
-                const host_start: []const u8 = switch (self.spec.format) {
-                    .elf => (host_prelink.View.init(record) catch base.invariant("roc build invariant violated: a host record this build made does not read", .{})).host(),
-                    .macho => (macho_host_prelink.View.init(record) catch base.invariant("roc build invariant violated: a host record this build made does not read", .{})).segments(),
-                    .coff => (coff_host_prelink.View.init(record) catch base.invariant("roc build invariant violated: a host record this build made does not read", .{})).sections(),
-                };
-                self.output.writeStart(host_start) catch |err| {
-                    reporter.fail();
-                    return switch (err) {
-                        error.OutOfMemory => error.OutOfMemory,
-                        else => |file_err| ctx.fail(.{ .file_write_failed = .{ .path = self.output.dest, .err = file_err } }),
-                    };
-                };
-                prelink_ns = @intCast(@max(0, std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds - started));
-                break :miss record;
-            },
-        };
+        const wait_ns: u64 = @intCast(@max(0, std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds - wait_started));
 
         var timing: patch_link.Timing = .{};
         var outcome: patch_link.Outcome = .{};
         const linked: patch_link.LinkError!void = switch (self.spec.format) {
             .elf => patch_link.link(ctx.gpa, ctx.arena, ctx.io.std_io, .{
-                .host = host_prelink.View.init(record_bytes) catch unreachable, // the job or the prelink admitted the record
+                .host = host_prelink.View.init(record_bytes) catch unreachable, // the job admitted the record
                 .support = .{ .view = support_view },
                 .units = units,
                 .root = library.images.len,
@@ -12718,11 +12708,11 @@ const FastDevLink = struct {
                 .pool = pool_source.source(),
             }, &self.output, build_env.postCheckExecutor(), &timing, &outcome),
             .macho => macho_patch_link.link(ctx.gpa, ctx.arena, ctx.io.std_io, .{
-                .host = macho_host_prelink.View.init(record_bytes) catch unreachable, // the job or the prelink admitted the record
+                .host = macho_host_prelink.View.init(record_bytes) catch unreachable, // the job admitted the record
                 .program = &macho_program,
             }, &self.output, build_env.postCheckExecutor(), &timing, &outcome),
             .coff => coff_patch_link.link(ctx.gpa, ctx.arena, ctx.io.std_io, .{
-                .host = coff_host_prelink.View.init(record_bytes) catch unreachable, // the job or the prelink admitted the record
+                .host = coff_host_prelink.View.init(record_bytes) catch unreachable, // the job admitted the record
                 .support = .{ .view = support_view },
                 .units = units,
                 .root = library.images.len,
@@ -12759,10 +12749,10 @@ const FastDevLink = struct {
         if (self.spec.shared and self.spec.format == .coff) try self.writeImportLibrary(ctx, reporter, scratch_dir);
         timing.finalize_ns += @intCast(@max(0, std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds - publish_started));
         reporter.endWithBreakdown(&.{
-            .{ .name = if (prelink_ns != 0) "Host Prelink (link)" else "Host Prelink (cache hit)", .ns = if (prelink_ns != 0) prelink_ns else self.job.lookup_ns },
+            .{ .name = if (self.job.link_ns != 0) "Host Prelink (link)" else "Host Prelink (cache hit)", .ns = if (self.job.link_ns != 0) self.job.link_ns else self.job.lookup_ns },
             .{ .name = "Host Input Hashing", .ns = self.job.hash_ns },
             .{ .name = "Host Copy", .ns = self.job.copy_ns },
-            .{ .name = "Output Copy Wait", .ns = wait_ns },
+            .{ .name = "Host Wait", .ns = wait_ns },
             .{ .name = "Layout", .ns = timing.layout_ns },
             .{ .name = "Patch Fan-out", .ns = timing.fan_out_ns },
             .{ .name = "Finalize", .ns = timing.finalize_ns },

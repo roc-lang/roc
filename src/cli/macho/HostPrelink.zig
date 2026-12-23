@@ -72,13 +72,19 @@ const compact_unwind_entry_size = 32;
 /// The unwind room's size is a class: 64 KiB times a power of 4. The room
 /// holds the host's own tables (`hostUnwindNeed`), and what they leave
 /// (`View.unwindCapacity`) holds the program's. A host's key names its
-/// class: the smallest whose room holds the program's tables
-/// (`PatchLink.Program.unwind_need`) beside the host's, so one link of the
-/// host serves every program whose need is within what its tables leave.
+/// class, which is `first_unwind_class` for every program whose tables
+/// (`PatchLink.Program.unwind_need`) fit beside the host's there, so the
+/// host is found or linked before the program is compiled, and one link of
+/// it serves them all. A larger program takes the smallest class that holds
+/// both.
 pub const UnwindClass = u4;
 /// The largest class, whose 4 GiB room is as far as a Mach-O section's
 /// 32-bit file offset reaches.
 pub const max_unwind_class: UnwindClass = 8;
+/// The class every host is linked at first: a 1 MiB room, which holds the
+/// tables of tens of thousands of functions. What a program leaves of it is
+/// zeros in its executable.
+pub const first_unwind_class: UnwindClass = 2;
 
 /// The size of the room of `class`.
 pub fn unwindClassSize(class: UnwindClass) u64 {
@@ -86,10 +92,10 @@ pub fn unwindClassSize(class: UnwindClass) u64 {
     return @as(u64, 64 << 10) << (2 * @as(u6, class));
 }
 
-/// The smallest class whose room holds `need` bytes, or null when none
-/// does.
+/// The smallest class from `first_unwind_class` whose room holds `need`
+/// bytes, or null when none does.
 pub fn unwindClass(need: u64) ?UnwindClass {
-    var class: UnwindClass = 0;
+    var class = first_unwind_class;
     while (unwindClassSize(class) < need) {
         if (class == max_unwind_class) return null;
         class += 1;

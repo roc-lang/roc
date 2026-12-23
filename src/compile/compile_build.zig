@@ -237,6 +237,8 @@ pub const BuildEnv = struct {
     /// The lowering of the module objects a `.boxy` compile-time evaluation
     /// links against.
     boxy_object_lowering: ?@import("coordinator.zig").BoxyObjectLowering = null,
+    /// `Coordinator.platform_checked_observer`.
+    platform_checked_observer: ?@import("coordinator.zig").PlatformCheckedObserver = null,
     /// Leave `finishCheckedProgram` to the caller of `compileDiscovered`, so
     /// it can declare a test plan from prepared artifacts first, or time and
     /// sample finishing the checked program as a phase of its own.
@@ -1037,6 +1039,7 @@ pub const BuildEnv = struct {
         coord.runtime_lowering = self.runtime_lowering;
         coord.debug_observer = self.debug_observer;
         coord.compile_time_program_observer = self.compile_time_program_observer;
+        coord.platform_checked_observer = self.platform_checked_observer;
         coord.setDetailedLoweringTiming(self.detailed_lowering_timing);
         coord.boxy_object_lowering = self.boxy_object_lowering;
         if (self.detailed_monotype_diagnostics) {
@@ -1044,6 +1047,12 @@ pub const BuildEnv = struct {
             coord.detailed_publication_timing = true;
         }
         self.coordinator = coord;
+    }
+
+    /// Show `observer` the platform's root module as soon as it is checked.
+    pub fn observePlatformChecked(self: *BuildEnv, observer: @import("coordinator.zig").PlatformCheckedObserver) void {
+        if (self.coordinator) |coordinator| coordinator.platform_checked_observer = observer;
+        self.platform_checked_observer = observer;
     }
 
     pub fn setRuntimeLowering(self: *BuildEnv, config: RuntimeLoweringConfig) void {
