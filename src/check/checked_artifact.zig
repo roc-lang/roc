@@ -7241,8 +7241,8 @@ pub const CheckedTypeStore = struct {
         source: CheckedTypeId,
         substitution: *CheckedTypeSubstitution,
     ) Allocator.Error!union(enum) { done: CheckedTypeId, clone: struct { target: CheckedTypeId, snapshot: CheckedTypePayloadBuild } } {
-        // Every formal is a variable, so a root settled to reach none is its
-        // own image.
+        // Every formal reaches a variable, so a root settled to reach none
+        // is no formal, holds none, and is its own image.
         if (self.rootIdentity(source) == .free) return .{ .done = source };
 
         // A formal is matched by identity: an earlier substitution that
@@ -9619,8 +9619,9 @@ pub const CheckedTypeSubstitution = struct {
     /// image.
     independent: ?*const CheckedTypeSet = null,
 
-    /// Every formal is a flex or rigid variable. `formals` and `actuals` must
-    /// outlive the substitution.
+    /// Every formal is a flex or rigid variable, or an alias a platform
+    /// requirement names one by, so every formal reaches a variable. `formals`
+    /// and `actuals` must outlive the substitution.
     pub fn init(
         allocator: Allocator,
         formals: []const CheckedTypeId,
@@ -9654,15 +9655,15 @@ pub const CheckedTypeSubstitution = struct {
         if (self.formal_origins.items.len != self.formals.len) {
             try self.formal_origins.ensureTotalCapacityPrecise(self.images.allocator, self.formals.len);
             for (self.formals) |formal| {
-                std.debug.assert(switch (store.payloadTag(formal)) {
-                    .flex, .rigid => true,
-                    .pending, .field_kind, .err, .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union => false,
-                });
+                std.debug.assert(store.rootIdentity(formal) != .free);
                 self.formal_origins.appendAssumeCapacity(store.identityOrigin(formal));
             }
         }
-        const index = std.mem.indexOfScalar(CheckedTypeId, self.formal_origins.items, store.identityOrigin(source)) orelse return null;
-        return self.actuals[index];
+        const origin = store.identityOrigin(source);
+        for (self.formal_origins.items, self.actuals) |formal_origin, actual| {
+            if (formal_origin == origin) return actual;
+        }
+        return null;
     }
 
     fn suffixLabels(self: *CheckedTypeSubstitution, store: *const CheckedTypeStore, actual: CheckedTypeId, allocator: Allocator) Allocator.Error!*const Labels {
