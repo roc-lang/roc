@@ -561,7 +561,6 @@ const SourceAdapter = struct {
     /// a scheme walk reports (`TypeWriter.identityVarsFromScheme`).
     saw_uncommitted_tag_tail: bool = false,
     rank_scratch: base.TextRankCache,
-    text_ranks: []const u32 = &.{},
     fields: std.ArrayList(RecordFieldForKey) = .empty,
     tags: std.ArrayList(TagForKey) = .empty,
     field_sort_scratch: std.ArrayList(RecordFieldForKey) = .empty,
@@ -831,12 +830,22 @@ const SourceAdapter = struct {
         return kept;
     }
 
-    fn recordFieldRank(self: *SourceAdapter, field: RecordFieldForKey) u32 {
-        return self.text_ranks[field.name.idx];
-    }
-
-    fn tagRank(self: *SourceAdapter, tag_for_key: TagForKey) u32 {
-        return self.text_ranks[tag_for_key.name.idx];
+    /// Sort a row's `items` by the text of their labels.
+    fn sortByLabel(self: *SourceAdapter, comptime Item: type, items: []Item, scratch: *std.ArrayList(Item)) Allocator.Error!void {
+        const Order = struct {
+            fn rank(ranks: []const u32, item: Item) u32 {
+                return ranks[item.name.idx];
+            }
+            fn less(idents: *const Ident.Store, a: Item, b: Item) bool {
+                return idents.idxTextLessThan(a.name, b.name);
+            }
+        };
+        const ranks = try self.idents.leadingTextRanks(&self.rank_scratch);
+        const ranked = for (items) |item| {
+            if (item.name.idx >= ranks.len) break false;
+        } else true;
+        if (ranked) return base.TextRankCache.sortByRank(Item, items, scratch, self.allocator, ranks, Order.rank);
+        std.mem.sort(Item, items, self.idents, Order.less);
     }
 
     /// A record row normalized across its extension chain: fields sorted by
@@ -853,8 +862,7 @@ const SourceAdapter = struct {
         const tail = try self.rowTail(row, ext, .record);
         var fields = self.fields.items;
         if (fields.len > 1) {
-            self.text_ranks = try self.idents.textRanks(&self.rank_scratch);
-            try base.TextRankCache.sortByRank(RecordFieldForKey, fields, &self.field_sort_scratch, self.allocator, self, recordFieldRank);
+            try self.sortByLabel(RecordFieldForKey, fields, &self.field_sort_scratch);
             fields = fields[0..self.dropRepeatedLabels(row, RecordFieldForKey, fields, "canonical type key row normalization found duplicate record fields")];
         }
         if (tail == null and fields.len == 0) {
@@ -918,8 +926,7 @@ const SourceAdapter = struct {
         const tail = try self.rowTail(row, ext, .tag_union);
         var tags = self.tags.items;
         if (tags.len > 1) {
-            self.text_ranks = try self.idents.textRanks(&self.rank_scratch);
-            try base.TextRankCache.sortByRank(TagForKey, tags, &self.tag_sort_scratch, self.allocator, self, tagRank);
+            try self.sortByLabel(TagForKey, tags, &self.tag_sort_scratch);
             tags = tags[0..self.dropRepeatedLabels(row, TagForKey, tags, "canonical type key row normalization found duplicate tags")];
         }
         if (tail == null and tags.len == 0) {
@@ -1772,7 +1779,7 @@ fn referenceIdentityOrder(gpa: Allocator, store: *const TypeStore, env: *const M
     defer stack.deinit(gpa);
     var rank_cache = base.TextRankCache.init(gpa);
     defer rank_cache.deinit();
-    const ranks = try env.getIdentStoreConst().textRanks(&rank_cache);
+    const ranks = try env.getIdentStoreConst().leadingTextRanks(&rank_cache);
     for (roots) |root| {
         try stack.append(gpa, root);
         while (stack.pop()) |next| {

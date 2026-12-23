@@ -475,8 +475,11 @@ source-store mutations. Type digest writers may retain allocation capacity
 while a source store changes, but no digest, type content, identity slot, or cycle
 slot survives between requests: each request traverses the current graph.
 
-Record and tag row ordering uses exact lexicographic name ranks, rebuilt lazily
-when an append-only interner grows. Large name sets use bytewise radix ordering,
+Record and tag row ordering uses exact lexicographic name ranks. Adding a name
+to an append-only interner reorders no two earlier names, so an identifier
+store's ranks keep ordering the names they cover while it grows: a row with a
+later name compares texts, and the store is ranked again once it has doubled
+(`Ident.Store.leadingTextRanks`). Large name sets use bytewise radix ordering,
 with an explicit end-of-name bucket; small sets use comparison sorting.
 Row sorting compares those ranks for small rows and uses at most four bytewise
 distribution passes for large rows. Ordered and reversed runs need no scratch.

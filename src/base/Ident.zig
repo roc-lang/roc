@@ -368,14 +368,20 @@ pub const Store = struct {
         self.verifyIdx(a);
         self.verifyIdx(b);
         if (self.text_rank) |cache| {
-            if (cache.current(self.rankLimit())) |ranks| return ranks[a.idx] < ranks[b.idx];
+            if (cache.leading(self.rankLimit())) |ranks| {
+                if (@max(a.idx, b.idx) < ranks.len) return ranks[a.idx] < ranks[b.idx];
+            }
         }
         return textLessThan(self.getText(a), self.getText(b));
     }
 
-    /// Prepare ranks once per interner generation. Views without owned scratch
-    /// borrow the caller's cache; serialized bytes are never mutated.
-    pub fn textRanks(self: *const Store, scratch: *TextRankCache) Allocator.Error![]const u32 {
+    /// The text order of the identifiers below the returned length, which is at
+    /// least half of them: `a` sorts before `b` when `ranks[a.idx]` is less
+    /// than `ranks[b.idx]`. Ranks are prepared again only once the store has
+    /// doubled since, so a store that grows between requests is ranked in time
+    /// proportional to its size. Views without owned scratch borrow the
+    /// caller's cache; serialized bytes are never mutated.
+    pub fn leadingTextRanks(self: *const Store, scratch: *TextRankCache) Allocator.Error![]const u32 {
         const Context = struct {
             store: *const Store,
             pub fn text(ctx: @This(), index: u32) []const u8 {
@@ -385,19 +391,15 @@ pub const Store = struct {
                 return index + 1;
             }
         };
-        return (self.text_rank orelse scratch).ensure(1, self.rankLimit(), self.interner.entry_count, Context{ .store = self });
+        const cache = self.text_rank orelse scratch;
+        if (cache.leading(self.rankLimit())) |ranks| return ranks;
+        return cache.ensure(1, self.rankLimit(), self.interner.entry_count, Context{ .store = self });
     }
 
     /// One past the largest identifier index: ranks are indexed by `Idx.idx`,
     /// and serial indices start at 1.
     fn rankLimit(self: *const Store) usize {
         return @as(usize, self.interner.entry_count) + 1;
-    }
-
-    /// Rank of an identifier after preparing the current text-rank generation.
-    pub fn idxTextRank(self: *const Store, idx: Idx) u32 {
-        self.verifyIdx(idx);
-        return self.text_rank.?.current(self.rankLimit()).?[idx.idx];
     }
 
     /// Check if an identifier text already exists in the store.
@@ -845,7 +847,7 @@ test "Ident.Store comprehensive CompactWriter roundtrip" {
     try std.testing.expectEqual(@as(u32, 2), deserialized.next_unique_name);
 }
 
-test "identifier text ranks preserve byte order and refresh after insertion" {
+test "identifier text ranks preserve byte order as the store grows" {
     const gpa = std.testing.allocator;
     var store = try Store.initCapacity(gpa, 8);
     defer store.deinit(gpa);
@@ -854,31 +856,39 @@ test "identifier text ranks preserve byte order and refresh after insertion" {
     const texts = [_][]const u8{ "ab", "a", "é", "z", "あ", "_a", "a!", "\xff" };
     var ids: [texts.len]Idx = undefined;
     for (texts, &ids) |text, *id| id.* = try store.insert(gpa, Ident.for_text(text));
-    _ = try store.textRanks(&scratch);
-    for (ids) |a| for (ids) |b| {
-        const expected = textLessThan(store.getText(a), store.getText(b));
-        try std.testing.expectEqual(expected, store.idxTextRank(a) < store.idxTextRank(b));
-        try std.testing.expectEqual(expected, store.idxTextLessThan(a, b));
+    const Order = struct {
+        fn expectExact(order_store: *const Store, all: []const Idx, ranks: []const u32) error{TestExpectedEqual}!void {
+            for (all) |a| for (all) |b| {
+                const expected = textLessThan(order_store.getText(a), order_store.getText(b));
+                try std.testing.expectEqual(expected, order_store.idxTextLessThan(a, b));
+                if (@max(a.idx, b.idx) < ranks.len) try std.testing.expectEqual(expected, ranks[a.idx] < ranks[b.idx]);
+            };
+        }
     };
-    const old = store.idxTextRank(ids[1]);
-    const first = try store.insert(gpa, Ident.for_text("A"));
-    try std.testing.expect(store.text_rank.?.current(store.rankLimit()) == null);
-    try std.testing.expect(store.idxTextLessThan(first, ids[1]));
-    _ = try store.textRanks(&scratch);
-    try std.testing.expectEqual(old + 1, store.idxTextRank(ids[1]));
-    try std.testing.expect(store.idxTextRank(first) < store.idxTextRank(ids[1]));
+    const prepared = try store.leadingTextRanks(&scratch);
+    try std.testing.expectEqual(store.rankLimit(), prepared.len);
+    try Order.expectExact(&store, &ids, prepared);
+
+    // The first ranks serve the store until it has doubled, and later
+    // identifiers are ordered against them by text.
+    var all: std.ArrayList(Idx) = .empty;
+    defer all.deinit(gpa);
+    try all.appendSlice(gpa, &ids);
     const generation = store.text_rank.?.generation.load(.acquire);
-    try std.testing.expectEqual(ids[0], try store.insert(gpa, Ident.for_text("ab")));
-    try std.testing.expectEqual(generation, store.rankLimit() + 1);
-    const unique = try store.genUnique(gpa);
-    _ = try store.textRanks(&scratch);
-    try std.testing.expect(store.idxTextRank(unique) < store.idxTextRank(first));
+    while (store.rankLimit() < 2 * prepared.len) {
+        try all.append(gpa, if (all.items.len == ids.len) try store.insert(gpa, Ident.for_text("A")) else try store.genUnique(gpa));
+        try Order.expectExact(&store, all.items, try store.leadingTextRanks(&scratch));
+        try std.testing.expectEqual(generation, store.text_rank.?.generation.load(.acquire));
+    }
+    try all.append(gpa, try store.genUnique(gpa));
+    const refreshed = try store.leadingTextRanks(&scratch);
+    try std.testing.expectEqual(store.rankLimit(), refreshed.len);
+    try Order.expectExact(&store, all.items, refreshed);
 
     var cloned = try store.clone(gpa);
     defer cloned.deinit(gpa);
-    _ = try cloned.textRanks(&scratch);
+    try std.testing.expectEqualSlices(u32, refreshed[1..], (try cloned.leadingTextRanks(&scratch))[1..]);
     try std.testing.expect(cloned.text_rank != store.text_rank);
-    for (ids) |id| try std.testing.expectEqual(store.idxTextRank(id), cloned.idxTextRank(id));
 }
 
 test "identifier ranks are transient across serialization" {
@@ -889,7 +899,7 @@ test "identifier ranks are transient across serialization" {
     const b = try store.insert(gpa, Ident.for_text("pre"));
     var scratch = TextRankCache.init(gpa);
     defer scratch.deinit();
-    _ = try store.textRanks(&scratch);
+    _ = try store.leadingTextRanks(&scratch);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var writer = CompactWriter.init();
@@ -902,7 +912,7 @@ test "identifier ranks are transient across serialization" {
     var loaded = serialized.deserializeInto(@intFromPtr(buffer.ptr));
     defer loaded.deinitTextRanks();
     try std.testing.expect(loaded.text_rank == null);
-    const ranks = try loaded.textRanks(&scratch);
+    const ranks = try loaded.leadingTextRanks(&scratch);
     try std.testing.expect(ranks[b.idx] < ranks[a.idx]);
     try std.testing.expect(loaded.idxTextLessThan(b, a));
     try std.testing.expect(loaded.text_rank == null);
@@ -910,11 +920,11 @@ test "identifier ranks are transient across serialization" {
     // A loaded module can share one lazy rank generation across independent
     // key builders without copying the interner's borrowed columns.
     try loaded.enableTextRanks(gpa);
-    const shared = try loaded.textRanks(&scratch);
+    const shared = try loaded.leadingTextRanks(&scratch);
     const cache = loaded.text_rank.?;
     try loaded.enableTextRanks(gpa);
     try std.testing.expectEqual(cache, loaded.text_rank.?);
-    try std.testing.expectEqual(shared.ptr, (try loaded.textRanks(&scratch)).ptr);
-    try std.testing.expect(loaded.idxTextRank(b) < loaded.idxTextRank(a));
+    try std.testing.expectEqual(shared.ptr, (try loaded.leadingTextRanks(&scratch)).ptr);
+    try std.testing.expect(shared[b.idx] < shared[a.idx]);
     try std.testing.expectEqual(@as(u32, 0), loaded.interner.bytes.capacity);
 }

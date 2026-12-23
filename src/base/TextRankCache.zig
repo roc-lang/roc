@@ -42,6 +42,20 @@ pub fn current(self: *const Self, limit: usize) ?[]const u32 {
     return self.ranks.items;
 }
 
+/// Borrow the prepared ranks when they cover at least half of the current
+/// index domain. Adding a name changes the order of no two earlier names, so
+/// the ranks of any prepared generation order every pair of indices they
+/// cover. A caller whose name is past the end compares its text instead.
+///
+/// While the store is not inserted into, every caller given ranks by one
+/// limit is given the same ranks, so preparing a generation never frees ranks
+/// another reader borrowed here.
+pub fn leading(self: *const Self, limit: usize) ?[]const u32 {
+    const generation = self.generation.load(.acquire);
+    if (generation == 0 or (generation - 1) < limit - limit / 2) return null;
+    return self.ranks.items;
+}
+
 /// Context supplies the exact text and successor for each valid index from
 /// `first` up to `limit`, so stores whose ids start past zero are ranked by id.
 pub fn ensure(self: *Self, first: u32, limit: usize, count: usize, context: anytype) Allocator.Error![]const u32 {
