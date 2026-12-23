@@ -124,7 +124,7 @@ NO CHANGE
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 339)
+								(e-call (constraint-fn-var 338)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1")))))))))))
@@ -162,7 +162,7 @@ NO CHANGE
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_1"))
-												(e-call (constraint-fn-var 354)
+												(e-call (constraint-fn-var 353)
 													(e-lookup-external
 														(builtin))
 													(e-block
@@ -209,15 +209,15 @@ NO CHANGE
 					(e-expect-err (snippet "expect List.len(bytes) == 11")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 368)
+								(e-call (constraint-fn-var 366)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_2"))))
-								(e-call (constraint-fn-var 371)
+								(e-call (constraint-fn-var 369)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_3"))))
-								(e-call (constraint-fn-var 375)
+								(e-call (constraint-fn-var 372)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_4"))))))))))))

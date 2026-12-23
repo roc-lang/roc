@@ -147,7 +147,7 @@ NO CHANGE
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 337)
+								(e-call (constraint-fn-var 336)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1")))))))))))
@@ -178,7 +178,7 @@ NO CHANGE
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 341)
+												(e-call (constraint-fn-var 340)
 													(e-lookup-local
 														(p-assign (ident "addU8")))
 													(e-num (value "0"))
@@ -212,11 +212,11 @@ NO CHANGE
 					(e-expect-err (snippet "expect addU8(0, 10) == 10")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 352)
+								(e-call (constraint-fn-var 350)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_2"))))
-								(e-call (constraint-fn-var 356)
+								(e-call (constraint-fn-var 353)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_3"))))))))))))

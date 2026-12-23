@@ -226,11 +226,11 @@ expect f(["a"]) == "x"
 					(e-expect-err (snippet "expect f(["a"]) == "x"")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 361)
+								(e-call (constraint-fn-var 360)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 365)
+								(e-call (constraint-fn-var 363)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))

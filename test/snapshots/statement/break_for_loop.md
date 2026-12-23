@@ -192,11 +192,11 @@ NO CHANGE
 					(e-expect-err (snippet "expect result == False")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 329)
+								(e-call (constraint-fn-var 327)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 333)
+								(e-call (constraint-fn-var 330)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))

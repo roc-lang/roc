@@ -192,7 +192,7 @@ expect getName(Wrapper.WithRecord({ name: "hello" })) == "hello"
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 352)
+												(e-call (constraint-fn-var 350)
 													(e-lookup-local
 														(p-assign (ident "getName")))
 													(e-nominal (nominal "Wrapper")
@@ -230,11 +230,11 @@ expect getName(Wrapper.WithRecord({ name: "hello" })) == "hello"
 					(e-expect-err (snippet "expect getName(Wrapper.Simple("foo")) == "foo"")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 369)
+								(e-call (constraint-fn-var 367)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 373)
+								(e-call (constraint-fn-var 370)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1")))))))))))
@@ -265,7 +265,7 @@ expect getName(Wrapper.WithRecord({ name: "hello" })) == "hello"
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 381)
+												(e-call (constraint-fn-var 377)
 													(e-lookup-local
 														(p-assign (ident "getName")))
 													(e-nominal (nominal "Wrapper")
@@ -306,11 +306,11 @@ expect getName(Wrapper.WithRecord({ name: "hello" })) == "hello"
 					(e-expect-err (snippet "expect getName(Wrapper.WithRecord({ name: "hello" })) == "hello"")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 392)
+								(e-call (constraint-fn-var 387)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_2"))))
-								(e-call (constraint-fn-var 396)
+								(e-call (constraint-fn-var 390)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_3"))))))))))))

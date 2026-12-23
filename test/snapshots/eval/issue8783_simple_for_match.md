@@ -236,7 +236,7 @@ NO CHANGE
 				(ty-lookup (name "I64") (builtin)))))
 	(d-let
 		(p-assign (ident "count"))
-		(e-call (constraint-fn-var 344)
+		(e-call (constraint-fn-var 343)
 			(e-lookup-external
 				(builtin))
 			(e-lookup-local
@@ -313,11 +313,11 @@ NO CHANGE
 					(e-expect-err (snippet "expect count == 1")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 363)
+								(e-call (constraint-fn-var 362)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 367)
+								(e-call (constraint-fn-var 365)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))

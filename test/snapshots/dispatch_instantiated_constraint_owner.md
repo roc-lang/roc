@@ -165,11 +165,11 @@ expect f([1].first())
 					(e-expect-err (snippet "expect f([1].first())")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 316)
+								(e-call (constraint-fn-var 315)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 320)
+								(e-call (constraint-fn-var 318)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))

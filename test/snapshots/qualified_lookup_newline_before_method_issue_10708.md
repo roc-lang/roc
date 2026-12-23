@@ -151,7 +151,7 @@ expect 5 ==
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 330)
+								(e-call (constraint-fn-var 329)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1")))))))))))
@@ -184,7 +184,7 @@ expect 5 ==
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 335)
+												(e-call (constraint-fn-var 334)
 													(e-lookup-local
 														(p-assign (ident "Blub.go")))))
 											(s-reassign
@@ -216,11 +216,11 @@ expect 5 ==
 		.go()")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 346)
+								(e-call (constraint-fn-var 344)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_2"))))
-								(e-call (constraint-fn-var 350)
+								(e-call (constraint-fn-var 347)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_3"))))))))))))

@@ -180,7 +180,7 @@ NO CHANGE
 								(if-branch
 									(e-method-eq (negated "false")
 										(lhs
-											(e-dispatch-call (method "rem_by") (constraint-fn-var 322)
+											(e-dispatch-call (method "rem_by") (constraint-fn-var 320)
 												(receiver
 													(e-lookup-local
 														(p-assign (ident "n"))))
@@ -195,7 +195,7 @@ NO CHANGE
 												(p-assign (ident "n"))))
 										(s-reassign
 											(p-var-assign (ident "evenCount_"))
-											(e-dispatch-call (method "plus") (constraint-fn-var 325)
+											(e-dispatch-call (method "plus") (constraint-fn-var 322)
 												(receiver
 													(e-lookup-local
 														(p-var-assign (ident "evenCount_"))))
@@ -206,7 +206,7 @@ NO CHANGE
 								(e-block
 									(e-empty_record)))))
 					(e-empty_record)))
-			(e-dispatch-call (method "times") (constraint-fn-var 328)
+			(e-dispatch-call (method "times") (constraint-fn-var 325)
 				(receiver
 					(e-lookup-local
 						(p-var-assign (ident "lastEven_"))))
@@ -277,7 +277,7 @@ NO CHANGE
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 351)
+								(e-call (constraint-fn-var 350)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))
