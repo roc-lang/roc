@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
@@ -173,11 +173,12 @@ test! = |input| {
 
 	# Reading: every storage shape, nothing allocated, nothing changed.
 	s = shaped(input.bytes, input.shape, input.offset, input.count)
+	s_owner_snapshot = s.owner.map(|b| b)
 	before = Star.live_alloc_count!()
 	{ value: r, stats } = Star.measure!("from_le_bytes", || reads(s.list, ix))
 	Probe.check!("from_le_bytes", Probe.none, stats)
 	Probe.baseline!("from_le_bytes", before)
-	if s.list != snapshot {
+	if s.list != snapshot or s.alias != (if (input.shape == 3) snapshot else []) or s.owner != s_owner_snapshot {
 		crash "from_le_bytes changed its list"
 	}
 	for o in observe(r, ix) {

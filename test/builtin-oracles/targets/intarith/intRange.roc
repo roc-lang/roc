@@ -1,9 +1,10 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
 import pf.Star
 import IntModel
+import OraclePolicy
 
 ## Integer ranges for all ten integer types: `to`, `until`,
 ## `range_inclusive_to`, `range_exclusive_to`, `range_inclusive_from`,
@@ -267,8 +268,34 @@ check! = |w, input| {
 	}
 }
 
+## Direct `for`-loop stepping over `0..<n` with `Star.start_measure!` / `finish!`
+## avoids both the measurement closure and `.boxy` heap step closures via
+## loop step slots (`design.md` "Loop Step Slots").
+for_loop_direct! : U64 => {}
+for_loop_direct! = |n| {
+	bounded = U64.min(n, cap)
+	var $sum = 0.U64
+	window = Star.start_measure!("for 0..<n")
+	for i in 0.U64..<bounded {
+		$sum = $sum.plus_wrap(i)
+	}
+	stats = window.finish!()
+	expected_sum = if (bounded == 0) 0 else bounded * (bounded - 1) // 2
+	if $sum != expected_sum {
+		crash "direct for 0..<n sum ${$sum.to_str()} != ${expected_sum.to_str()}"
+	}
+	if stats.exit_live_allocs != stats.entry_live_allocs {
+		crash "direct for 0..<n changed live allocations: ${Str.inspect(stats)}"
+	}
+	if !OraclePolicy.boxy_closures and (stats.allocs + stats.reallocs + stats.deallocs != 0 or stats.requested_bytes != 0) {
+		crash "direct for 0..<n allocated: ${Str.inspect(stats)}"
+	}
+	Star.mark!("direct for 0..<n zero-alloc")
+}
+
 test! : Input => Fuzz.Outcome
 test! = |input| {
+	for_loop_direct!(if (input.near) input.span.to_u64_wrap() else input.a.lo % (cap + 1))
 	check!(IntModel.u8, input)
 	check!(IntModel.i8, input)
 	check!(IntModel.u16, input)
@@ -306,6 +333,7 @@ goals =
 		.concat(["I64 to length past I64.highest is exact", "I64 until length past I64.highest is exact"])
 		.concat(IntModel.signed_names.map(|n| "${n} negative step"))
 		.concat([
+			"direct for 0..<n zero-alloc",
 			"mutant:range wraps past highest",
 			"mutant:descending range starts at upper",
 			"mutant:zero step repeats",

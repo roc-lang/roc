@@ -1,9 +1,10 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
 import pf.Star
 import ListMut
+import OraclePolicy
 
 ## Growth and capacity: `List.append`, `append_if_ok`, `prepend`,
 ## `prepend_if_ok`, `reserve`, `release_excess_capacity`, `with_capacity` and
@@ -253,6 +254,59 @@ step! = |{ shape, op }, values, carried, kind| {
 	next
 }
 
+static_fn_cap : List((I64 -> I64))
+static_fn_cap = List.with_capacity(7)
+
+static_fn_cap_zero : List((I64 -> I64))
+static_fn_cap_zero = List.with_capacity(0)
+
+static_cap_u64 : List(U64)
+static_cap_u64 = List.with_capacity(14)
+
+with_cap_u8 : U64 -> List(U8)
+with_cap_u8 = |c| List.with_capacity(c)
+
+static_and_overflow_probes! : U64 => {}
+static_and_overflow_probes! = |salt| {
+	keep_static = |xs| if (salt == 999999999) [] else xs
+	# #13718: top-level List((I64 -> I64)) with_capacity
+	if !keep_static(static_fn_cap).is_empty() or keep_static(static_fn_cap).capacity() != 7 or !keep_static(static_fn_cap_zero).is_empty() or keep_static(static_fn_cap_zero).capacity() != 0 {
+		crash "static fn with_capacity wrong len or capacity"
+	}
+	delta = salt.to_i64_wrap()
+	fn_list = static_fn_cap.append(|x| x + delta).append(|x| x * 2 + delta)
+	if fn_list.capacity() != 7 or fn_list.map(|f| f(10)) != [10 + delta, 20 + delta] or !keep_static(static_fn_cap).is_empty() {
+		crash "static fn with_capacity append/map failed"
+	}
+	Star.mark!("static fn with_capacity")
+
+	# RM+D #6: static List.with_capacity(14) preserves capacity on CoW
+	cow = static_cap_u64.append(salt + 1)
+	if cow.capacity() != 14 or cow != [salt + 1] or !keep_static(static_cap_u64).is_empty() or keep_static(static_cap_u64).capacity() != 14 {
+		crash "static List.with_capacity(14) CoW failed"
+	}
+	w = Star.start_measure!("static cap cow fill")
+	var $filled = cow
+	var $i = 1
+	while $i < 14 {
+		$filled = $filled.append(salt + $i + 1)
+		$i = $i + 1
+	}
+	stats = w.finish!()
+	if $filled.len() != 14 or $filled.capacity() != 14 or OraclePolicy.lss_violated(stats.allocs + stats.reallocs != 0) {
+		crash "filling static_cap_u64 CoW copy allocated: ${Str.inspect(stats)}"
+	}
+	Star.mark!("static cap cow")
+
+	# #13448: non-ZST huge with_capacity / repeat overflow probes (never ZST List.repeat({}, U64.highest))
+	# Derive `huge` and `byte` from runtime `salt` so CTFE does not reject at compile time.
+	huge = U64.highest - 8 - (salt % 2)
+	byte = (salt % 2).to_u8_wrap()
+	Star.expect_crash!("with_capacity overflow u8", || with_cap_u8(huge))
+	Star.expect_crash!("repeat overflow u8", || List.repeat(byte, huge))
+	Star.mark!("overflow probes")
+}
+
 test! : Case => Fuzz.Outcome
 test! = |case| {
 	if case.values.len() > 24 or case.steps.len() > 24 or case.steps.any(|s| !ListMut.valid_shape(s.shape)) {
@@ -261,6 +315,9 @@ test! = |case| {
 	if case.steps.is_empty() {
 		_ = Star.measure!("empty", || List.with_capacity(0))
 		{}
+	}
+	if case.values.is_empty() {
+		Star.expect_no_leaks!(|| static_and_overflow_probes!(case.steps.len()))
 	}
 	Star.expect_no_leaks!(|| ListMut.run!(case.values, case.steps, step!, ListMut.plain_kind))
 	Star.expect_no_leaks!(|| ListMut.run!(case.values, case.steps, step!, ListMut.text_kind))
@@ -326,6 +383,9 @@ property = Fuzz.target_with!({
 		"release tight",
 		"with_capacity zero",
 		"with_capacity nonzero",
+		"static fn with_capacity",
+		"static cap cow",
+		"overflow probes",
 		"mutant:arithmetic growth",
 		"mutant:wrong end",
 		"mutant:rounded reservation",

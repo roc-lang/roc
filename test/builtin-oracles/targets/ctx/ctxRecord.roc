@@ -1,9 +1,10 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
 import pf.Star
 import Ctx
+import CtxCross
 import Verdict
 
 ## A record of a list and a string reached through composed delivery
@@ -14,10 +15,10 @@ import Verdict
 
 Rec : { items : List(U64), label : Str }
 
-Op : [SetItem, AppendItem, Upper, Both, Destructure, Swap]
+Op : [SetItem, AppendItem, Upper, Both, Destructure, Swap, OpenAppend, TwoListLoop, DestructureLoop]
 
 ops : List(Op)
-ops = [SetItem, AppendItem, Upper, Both, Destructure, Swap]
+ops = [SetItem, AppendItem, Upper, Both, Destructure, Swap, OpenAppend, TwoListLoop, DestructureLoop]
 
 op_name : Op -> Str
 op_name = |op|
@@ -28,6 +29,9 @@ op_name = |op|
 		Both => "update both"
 		Destructure => "destructure"
 		Swap => "update swap"
+		OpenAppend => "open append"
+		TwoListLoop => "two list loop"
+		DestructureLoop => "destructure loop"
 	}
 
 Input : { steps : List(U8), fixed : U8, op : U8, shape : U8, knob : U64, items : List(U64) }
@@ -46,6 +50,25 @@ apply = |op, rec, knob| {
 			{ items: items.append(knob), label: label.with_ascii_uppercased() }
 		}
 		Swap => if (n == 0) rec else { ..rec, items: rec.items.swap(0, i) ?? [] }
+		OpenAppend => CtxCross.open_append_item(rec, knob)
+		TwoListLoop => {
+			aux = List.with_capacity(4).append(1).append(2)
+			var $pair = { left: rec.items, right: aux }
+			for k in (0.U64).until(2) {
+				$pair = CtxCross.step_two_lists($pair, knob.plus_wrap(k))
+			}
+			{ ..rec, items: $pair.left }
+		}
+		DestructureLoop => {
+			var $cur = rec
+			for k in (0.U64).until(3) {
+				{ items, label } = $cur
+				next_items = if (items.len() == 0) items else items.set(k % items.len(), knob.plus_wrap(k)) ?? []
+				next_label = if (k % 2 == 0) label.with_ascii_uppercased() else label.with_ascii_lowercased()
+				$cur = { items: next_items, label: next_label }
+			}
+			$cur
+		}
 	}
 }
 
@@ -74,26 +97,65 @@ expected = |op, m, knob| {
 	}
 	match op {
 		SetItem | Swap => { items: $items, label: m.label }
-		AppendItem => { items: $items.append(knob), label: m.label }
+		AppendItem | OpenAppend => { items: $items.append(knob), label: m.label }
 		Upper => { items: $items, label: upper(m.label) }
 		Both => { items: $items.append(knob), label: m.label.append('-').append('x') }
 		Destructure => { items: $items.append(knob), label: upper(m.label) }
+		TwoListLoop =>
+			if n == 0 {
+				{ items: [], label: m.label }
+			} else {
+				k0 = knob
+				k1 = knob.plus_wrap(1)
+				i0 = k0 % n
+				i1 = k1 % n
+				var $res = []
+				for idx in (0.U64).until(n) {
+					val = if (idx == i1) k1 else if (idx == i0) k0 else at(idx)
+					$res = $res.append(val)
+				}
+				{ items: $res, label: m.label }
+			}
+		DestructureLoop =>
+			if n == 0 {
+				{ items: [], label: upper(m.label) }
+			} else {
+				k0 = knob
+				k1 = knob.plus_wrap(1)
+				k2 = knob.plus_wrap(2)
+				i0 = 0.U64 % n
+				i1 = 1.U64 % n
+				i2 = 2.U64 % n
+				var $res = []
+				for idx in (0.U64).until(n) {
+					val = if (idx == i2) k2 else if (idx == i1) k1 else if (idx == i0) k0 else at(idx)
+					$res = $res.append(val)
+				}
+				{ items: $res, label: upper(m.label) }
+			}
 	}
 }
+
+own : Op -> U64
+own = |op|
+	match op {
+		TwoListLoop => 1
+		_ => 0
+	}
 
 ## Allocations when the record may not be rewritten in place: one per field
 ## the operation writes.
 copy : Op -> U64
 copy = |op|
 	match op {
-		Both | Destructure => 2
+		Both | Destructure | DestructureLoop => 2
 		_ => 1
 	}
 
 grows : Op -> Bool
 grows = |op|
 	match op {
-		SetItem | Upper | Swap => Bool.False
+		SetItem | Upper | Swap | TwoListLoop | DestructureLoop => Bool.False
 		_ => Bool.True
 	}
 
@@ -117,16 +179,20 @@ final! = |op, rec, env, strays| Ctx.finish!(env, strays, Star.measure!("op", || 
 as_model : Rec -> Model
 as_model = |rec| { items: rec.items, label: rec.label.to_utf8() }
 
+clamp_knob : U64 -> U64
+clamp_knob = |k| if (k >= U64.highest - 1) k % (U64.highest - 1) else k
+
 run! : Input, List(Ctx.Step) => Verdict.Report
 run! = |input, extra| {
 	op = ops.get(input.op.to_u64() % ops.len()) ?? SetItem
 	shape = Verdict.shape(input.shape)
+	knob = clamp_knob(input.knob)
 	plan = Ctx.tail(input.fixed, input.steps, extra)
 	snapshot = { items: input.items.map(|item| item), label: label_bytes(input.items.len()) }
 	subject = build(shape, input.items)
 	alias = if (shape == Shared) subject else { items: [], label: "" }
 	base = Star.live_alloc_count!()
-	env = { knob: input.knob, base }
+	env = { knob, base }
 	delivered = Star.measure!(
 		"context",
 		|| Ctx.route!(input.fixed, plan, subject, env, |rec, e, st| final!(op, rec, e, st)),
@@ -137,13 +203,13 @@ run! = |input, extra| {
 		return ChangedAlias
 	}
 	limit = {
-		own: 0,
+		own: own(op),
 		copy: copy(op),
 		in_place: shape == Unique or (shape == Tight and !grows(op)),
-		scaffold: Ctx.scaffold_of(input.fixed, plan, input.knob),
+		scaffold: Ctx.scaffold_of(input.fixed, plan, knob),
 	}
 	Verdict.judge_case({
-		correct: as_model(out.value) == expected(op, snapshot, input.knob),
+		correct: as_model(out.value) == expected(op, snapshot, knob),
 		limit,
 		op: out.op,
 		context: delivered.stats,
@@ -152,6 +218,9 @@ run! = |input, extra| {
 	})
 }
 
+method_aliases_ok : Bool -> Bool
+method_aliases_ok = |ok| ok
+
 test! : Input => Fuzz.Outcome
 test! = |input| {
 	if input.items.len() > 200 or input.steps.len() > 4 {
@@ -159,11 +228,21 @@ test! = |input| {
 	}
 	op = ops.get(input.op.to_u64() % ops.len()) ?? SetItem
 	shape = Verdict.shape(input.shape)
+	knob = clamp_knob(input.knob)
 	Verdict.require(run!(input, []))
+	aliases_ok = CtxCross.check_method_aliases(knob)
+	if !method_aliases_ok(aliases_ok) {
+		crash "cross-module method alias check failed"
+	}
+	if method_aliases_ok(!aliases_ok) {
+		crash "mutant:method aliases went undetected"
+	}
 	Verdict.mark!(input.fixed, Ctx.plan(input.steps), shape)
 	Star.mark!(op_name(op))
+	Star.mark!("method aliases")
+	Star.mark!("mutant:method aliases")
 	snapshot = { items: input.items, label: label_bytes(input.items.len()) }
-	changed = expected(op, snapshot, input.knob)
+	changed = expected(op, snapshot, knob)
 
 	if shape == Unique and changed != snapshot {
 		if run!(input, [Leak]) != Copied {
@@ -195,7 +274,7 @@ property = Fuzz.target_with!({
 	examples: Verdict.examples(ops.len(), example),
 	test!,
 	show: Str.inspect,
-}).with_goals(Verdict.goals.concat(ops.map(op_name)).concat(Verdict.mutant_goals))
+}).with_goals(Verdict.goals.concat(ops.map(op_name)).concat(["method aliases", "mutant:method aliases"]).concat(Verdict.mutant_goals))
 
 bench_churn : Rec -> Rec
 bench_churn = |rec| {

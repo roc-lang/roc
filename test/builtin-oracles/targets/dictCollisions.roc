@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
@@ -249,8 +249,17 @@ check_bulk! : Dict(Key, Val), Model => {}
 check_bulk! = |dict, model| {
 	from_iter = Dict.from_iter(dict.iter())
 	from_list = Dict.from_list(dict.to_list())
-	if from_iter != dict or from_list != dict {
+	if from_iter != dict or dict != from_iter or from_list != dict or dict != from_list {
 		crash "from_iter / from_list disagreed on collision dict"
+	}
+	# `#13968`: MatchGetThenInsert under hash collisions must leave `dict` unmutated.
+	probe_k = make_key(5)
+	mg = match dict.get(probe_k) {
+		Ok(v) => dict.insert(probe_k, make_val(v.tag.plus_wrap(3)))
+		Err(_) => dict.insert(probe_k, make_val(3))
+	}
+	if verify(dict, model) != Correct or mg.get(probe_k).is_err() {
+		crash "MatchGetThenInsert corrupted collision dict or alias"
 	}
 	mapped = dict.map(|_, v| make_val(v.tag.plus_wrap(1)))
 	if verify(mapped, model.map(|(k, v)| (k, v.plus_wrap(1)))) != Correct {
@@ -310,6 +319,7 @@ test! = |input| {
 				($dict, $model) = run_op!($dict, $model, op, input.shared)
 			}
 			check_bulk!($dict, $model)
+			check_coll_key_churn!(input.capacity % 3)
 			match $model.first() {
 				Ok((k, v)) => {
 					key = make_key(k)
@@ -373,7 +383,51 @@ property = Fuzz.target_with!({
 	"mutant:wrong value",
 	"mutant:broken probe chain",
 	"mutant:changed alias",
+	"collkey list u64 churn",
+	"mutant:collkey wrong value",
 ])
+
+## `RM+D` #3: Colliding custom key (`id % 3`) with `List(U64)` values under
+## delete/reinsert churn and bidirectional `from_list`/`to_list` parity.
+CollKey := { id : U64 }.{
+	is_eq : CollKey, CollKey -> Bool
+	is_eq = |a, b| a.id == b.id
+
+	to_hash : CollKey, Hasher -> Hasher
+	to_hash = |k, hasher| Hasher.write_u64(hasher, k.id % 3)
+}
+
+check_coll_key_churn! : U64 => {}
+check_coll_key_churn! = |offset| {
+	val_of = |id, step| [id + offset, step, id * 7 + step]
+	var $d = Dict.single(CollKey.{ id: 0 }, val_of(0, 1))
+	for i in (1.U64).until(12) {
+		$d = $d.insert(CollKey.{ id: i }, val_of(i, 1))
+	}
+	# Delete every even key, forcing Robin Hood backward-shifts inside each % 3 chain.
+	for i in (0.U64).until(6) {
+		$d = $d.remove(CollKey.{ id: i * 2 })
+	}
+	# Reinsert half the deleted keys and overwrite surviving odd keys.
+	$d = $d.insert(CollKey.{ id: 0 }, val_of(0, 2)).insert(CollKey.{ id: 4 }, val_of(4, 2)).insert(CollKey.{ id: 3 }, val_of(3, 2))
+	alias = $d
+	after_alias = $d.insert(CollKey.{ id: 5 }, val_of(5, 9)).remove(CollKey.{ id: 7 })
+	if alias.get(CollKey.{ id: 5 }) != Ok(val_of(5, 1)) or alias.get(CollKey.{ id: 7 }) != Ok(val_of(7, 1)) {
+		crash "CollKey churn mutated retained alias"
+	}
+	if after_alias.get(CollKey.{ id: 0 }) != Ok(val_of(0, 2)) or after_alias.get(CollKey.{ id: 4 }) != Ok(val_of(4, 2)) or after_alias.get(CollKey.{ id: 3 }) != Ok(val_of(3, 2)) or after_alias.get(CollKey.{ id: 5 }) != Ok(val_of(5, 9)) or after_alias.get(CollKey.{ id: 7 }) != Err(KeyNotFound) {
+		crash "CollKey delete/reinsert churn lost or corrupted List(U64) value"
+	}
+	rebuilt = Dict.from_list(after_alias.to_list())
+	if rebuilt != after_alias or after_alias != rebuilt {
+		crash "CollKey Dict failed bidirectional from_list(to_list()) equality"
+	}
+	if rebuilt.insert(CollKey.{ id: 0 }, [999]) == after_alias {
+		crash "CollKey wrong value went undetected"
+	}
+	Star.mark!("collkey list u64 churn")
+	Star.mark!("mutant:collkey wrong value")
+}
 
 BenchKey := { id : U64 }.{
 	is_eq : BenchKey, BenchKey -> Bool

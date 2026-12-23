@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
@@ -331,6 +331,78 @@ clear_statement! = |shape, keys, shared| {
 	Star.mark!(if (shared) "clear shared" else "clear unique")
 }
 
+## `#14056`: `Set.reserve` followed by a second `Set.reserve` (`ReserveAgain`), both
+## uniquely owned and aliased, must keep list-header uniqueness intact and meet
+## the new capacity without leaking or corrupting members.
+reserve_capacity_ok : U64, U64 -> Bool
+reserve_capacity_ok = |cap, needed| cap >= needed
+
+reserve_again_statement! : Shape(item), List(U8), Bool => {}
+	where [item.is_eq : item, item -> Bool, item.to_hash : item, Hasher -> Hasher]
+reserve_again_statement! = |shape, keys, shared| {
+	s0 = keys.fold(Set.with_capacity(keys.len()), |acc, k| acc.insert((shape.fresh)(k)))
+	s1 = s0.reserve(8)
+	cap1 = s1.capacity()
+	alias = if (shared) s1 else Set.empty()
+	s2 = s1.reserve(32)
+	expected = first_seen(keys)
+	if !reserve_capacity_ok(s2.capacity(), expected.len() + 32) or s2.to_list().map(shape.token) != expected or Set.from_list(s2.to_list()) != s2 {
+		crash "Set.reserve ReserveAgain (shared: ${Str.inspect(shared)}) failed capacity or members"
+	}
+	if shared and (alias.to_list().map(shape.token) != expected or alias.capacity() != cap1) {
+		crash "Set.reserve ReserveAgain mutated retained alias"
+	}
+	if reserve_capacity_ok(s2.len() + 31, expected.len() + 32) {
+		crash "insufficient ReserveAgain capacity went undetected"
+	}
+	Star.mark!("reserve again")
+	Star.mark!("mutant:reserve again shrank")
+}
+
+## `#13748`: Zero-sized `Set({})` built dynamically from runtime state.
+zst_set_statement! : U8 => {}
+zst_set_statement! = |form| {
+	use_single = form % 2 == 0
+	s0 : Set({})
+	s0 = if (use_single) Set.single({}) else Set.empty()
+	s1 = s0.insert({})
+	s2 = Set.from_list([{}, {}])
+	s3 = s1.remove({})
+	s4 = s1.clear()
+	if s1.len() != 1 or s1.is_empty() or s1 != s2 or !s1.contains({}) or s1.to_list() != [{}] or s1.fold(0.U64, |acc, _| acc + 1) != 1 {
+		crash "ZST Set({}) membership, equality, or fold failed"
+	}
+	if s3.len() != 0 or !s3.is_empty() or s3.contains({}) or !s4.is_empty() {
+		crash "ZST Set({}) remove or clear failed"
+	}
+	if Set.to_inspect(s1) != "Set.from_list([{}])" or Set.to_inspect(s1) == "Set.from_list([])" {
+		crash "ZST Set({}) to_inspect disagreed"
+	}
+	Star.mark!("zst set")
+	Star.mark!("mutant:zst set inspect")
+}
+
+## `RM+D` #3: >6-entry seed-0 static `Set` constant branched into runtime churn.
+static_seed_set : Set(U8)
+static_seed_set = Set.from_list([10, 11, 12, 13, 14, 15, 16, 17])
+
+static_seed_set_statement! : U8 => {}
+static_seed_set_statement! = |seed| {
+	k_rt = 10 + (seed % 8)
+	s_res = static_seed_set.insert(20 + (seed % 5)).remove(k_rt).reserve(12)
+	if s_res.capacity() < s_res.len() + 12 {
+		crash "static seed-0 Set reserve failed"
+	}
+	s_churn = s_res.insert(k_rt).keep_if(|k| k != 12)
+	if static_seed_set.len() != 8 or !static_seed_set.contains(k_rt) {
+		crash "static seed-0 Set constant was mutated by runtime churn"
+	}
+	if Set.from_list(s_churn.to_list()) != s_churn or s_churn != Set.from_list(s_churn.to_list()) {
+		crash "static seed-0 Set runtime churn failed bidirectional from_list/to_list"
+	}
+	Star.mark!("static seed set")
+}
+
 check_shape! : Shape(item), Input => {}
 	where [item.is_eq : item, item -> Bool, item.to_hash : item, Hasher -> Hasher]
 check_shape! = |shape, { keys, form, removal }| {
@@ -341,6 +413,8 @@ check_shape! = |shape, { keys, form, removal }| {
 	balanced!("empty", || empty_statement!(shape, keys.len()))
 	balanced!("clear", || clear_statement!(shape, keys, Bool.False))
 	balanced!("clear shared", || clear_statement!(shape, keys, Bool.True))
+	balanced!("reserve again unique", || reserve_again_statement!(shape, keys, Bool.False))
+	balanced!("reserve again shared", || reserve_again_statement!(shape, keys, Bool.True))
 }
 
 check! : Input => {}
@@ -352,6 +426,8 @@ check! = |input| {
 	nested = |k| [text(k), "v".repeat(30 + k.to_u64())]
 	check_shape!({ fresh: nested, token: |xs| key_of(xs.first() ?? crash "empty member"), render: |k| Str.inspect(nested(k)) }, input)
 	Star.mark!("shape List(Str)")
+	balanced!("zst set", || zst_set_statement!(input.form))
+	balanced!("static seed set", || static_seed_set_statement!(input.removal))
 	if input.keys.is_empty() {
 		Star.mark!("empty")
 	}
@@ -385,7 +461,7 @@ property = Fuzz.target_with!({
 		Fuzz.keep
 	},
 	show: Str.inspect,
-}).with_goals(["unique list", "shared list", "unique slice", "shared slice", "spare capacity", "single unique", "single shared", "empty", "duplicates", "shape U8", "shape Str", "shape List(Str)", "to_inspect", "with_capacity", "clear unique", "clear shared", "mutant:reversed order", "mutant:last occurrence", "mutant:retained duplicate", "mutant:lost member", "mutant:growth copy", "mutant:reversed rendering", "mutant:wrong prefix"])
+}).with_goals(["unique list", "shared list", "unique slice", "shared slice", "spare capacity", "single unique", "single shared", "empty", "duplicates", "shape U8", "shape Str", "shape List(Str)", "to_inspect", "with_capacity", "clear unique", "clear shared", "reserve again", "zst set", "static seed set", "mutant:reversed order", "mutant:last occurrence", "mutant:retained duplicate", "mutant:lost member", "mutant:growth copy", "mutant:reversed rendering", "mutant:wrong prefix", "mutant:reserve again shrank", "mutant:zst set inspect"])
 
 target = Star.suite([
 	property,

@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
@@ -110,6 +110,9 @@ run_test! = |{ left, right }| {
 	}
 	Star.mark!("zst and str slice")
 
+	empty_receiver_reserved_capacity!(a, b)
+	noop_concat_alias_chain!(a)
+
 	if !a.is_empty() and !b.is_empty() and a.first() != b.first() {
 		if check(a, b, b.concat(a)) != WrongItem {
 			crash "swapped operands survived"
@@ -135,6 +138,76 @@ run_test! = |{ left, right }| {
 	}
 }
 
+empty_receiver_reserved_capacity! : List(U8), List(U8) => {}
+empty_receiver_reserved_capacity! = |a, b| {
+	cap = a.len() + b.len() + 8
+	b_copy = copy(b)
+	receiver = List.with_capacity(cap)
+	w = Star.start_measure!("empty receiver concat")
+	combined = receiver.concat(b_copy)
+	stats = w.finish!()
+	if check([], b, combined) != Correct or combined.capacity() != cap {
+		crash "List.with_capacity(${cap.to_str()}).concat lost capacity: got ${combined.capacity().to_str()}"
+	}
+	if OraclePolicy.lss_violated(stats.allocs + stats.reallocs != 0) {
+		crash "List.with_capacity(${cap.to_str()}).concat allocated: ${Str.inspect(stats)}"
+	}
+	# Appending up to the preserved capacity must not allocate.
+	w_fill = Star.start_measure!("empty receiver fill")
+	var $filled = combined
+	var $i = b.len()
+	while $i < cap {
+		$filled = $filled.append(($i % 256).to_u8_wrap())
+		$i = $i + 1
+	}
+	fill_stats = w_fill.finish!()
+	if $filled.len() != cap or $filled.capacity() != cap or OraclePolicy.lss_violated(fill_stats.allocs + fill_stats.reallocs != 0) {
+		crash "appending into preserved concat capacity allocated: ${Str.inspect(fill_stats)}"
+	}
+	# Empty right operand also preserves receiver's capacity.
+	empty_res = List.with_capacity(cap).concat([])
+	if !empty_res.is_empty() or empty_res.capacity() != cap {
+		crash "List.with_capacity(${cap.to_str()}).concat([]) lost capacity: ${empty_res.capacity().to_str()}"
+	}
+	Star.mark!("empty receiver reserved capacity")
+}
+
+noop_concat_alias_chain! : List(U8) => {}
+noop_concat_alias_chain! = |a| {
+	base_vals = if (a.is_empty()) [1.U8, 2, 3] else a
+	strs = base_vals.map(|byte| "noop-concat-${byte.to_str()}-padded-past-24")
+	snap = base_vals.map(|byte| "noop-concat-${byte.to_str()}-padded-past-24")
+	fresh_s = "noop-concat-mutated-longer-than-24-${a.len().to_str()}"
+	keep = strs
+
+	left_noop = strs.concat([])
+	w1 = Star.start_measure!("noop concat []->set")
+	left_mut = left_noop.set(0, fresh_s) ?? crash "left_noop set"
+	s1 = w1.finish!()
+	if OraclePolicy.lss_violated(s1.allocs + s1.reallocs != 0) {
+		crash "shared.concat([]) did not produce a unique copy: ${Str.inspect(s1)}"
+	}
+
+	right_noop = [].concat(strs)
+	w2 = Star.start_measure!("noop [] concat->set")
+	right_mut = right_noop.set(0, fresh_s) ?? crash "right_noop set"
+	s2 = w2.finish!()
+	if OraclePolicy.lss_violated(s2.allocs + s2.reallocs != 0) {
+		crash "[].concat(shared) did not produce a unique copy: ${Str.inspect(s2)}"
+	}
+
+	empty_shared = List.with_capacity(4)
+	keep_empty = empty_shared
+	empty_mut = empty_shared.concat([]).append(fresh_s)
+	if empty_mut != [fresh_s] or !keep_empty.is_empty() or keep_empty.capacity() != 4 {
+		crash "noop concat on empty shared capacity corrupted alias"
+	}
+	if keep != snap or left_mut.get(0) != Ok(fresh_s) or right_mut.get(0) != Ok(fresh_s) {
+		crash "noop concat alias chain mutated retained alias or wrong result"
+	}
+	Star.mark!("noop concat alias chain")
+}
+
 cases : List(Input)
 cases = [
 	{ left: [], right: [] },
@@ -150,7 +223,7 @@ property = Fuzz.target_with!({
 	test!,
 	show: Str.inspect,
 	examples: cases.map_with_index(|input, i| Fuzz.example({ name: "pair-${i.to_str()}", revision: "1", make: || input })),
-}).with_goals(["shared", "growth", "overlap", "empty left", "empty right", "zst and str slice", "mutant:reversed", "mutant:truncated", "mutant:wrong suffix", "mutant:quadratic copies"])
+}).with_goals(["shared", "growth", "overlap", "empty left", "empty right", "zst and str slice", "empty receiver reserved capacity", "noop concat alias chain", "mutant:reversed", "mutant:truncated", "mutant:wrong suffix", "mutant:quadratic copies"])
 
 target = Star.suite([
 	property,

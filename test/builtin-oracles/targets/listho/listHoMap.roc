@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
@@ -530,6 +530,48 @@ zst! = |{ a, b, c, d }, shape| {
 	ListHoProbe.live!(base, now, 0, || "ZST list map")
 }
 
+## #13391: closure-element reuse in List.map where the output tag holds a
+## closure captured elsewhere in the program.
+UiCell : [Text(Str), Button(Str, ({} -> Str))]
+
+ui_cell : { label : Str, n : U64 } -> UiCell
+ui_cell = |row| Text(row.label)
+
+ui_said : UiCell -> Str
+ui_said = |each| match each {
+	Text(text) => text
+	Button(label, press) => "${label}: ${press({})}"
+}
+
+## #13896: polymorphic List(a -> a) mapping on empty and non-empty lists.
+wrap_fns : List((a -> a)), a -> List((a -> a))
+wrap_fns = |fs, v| fs.map(|f| |_| f(v))
+
+closure_map_checks! : List(U8) => {}
+closure_map_checks! = |keys| {
+	rows = keys.map_with_index(|k, i| { label: "cell-${k.to_str()}-${i.to_str()}-padded-past-24", n: i }).keep_if(|r| r.n > 0)
+	count_str = keys.len().to_str()
+	cells = rows.map(ui_cell).concat([Button("args", |{}| "pressed-${count_str}")])
+	said = cells.map(ui_said)
+	expected = rows.map(|r| r.label).append("args: pressed-${count_str}")
+	if said != expected {
+		crash "closure element reuse map failed"
+	}
+	Star.mark!("closure element reuse")
+
+	seed = keys.len().to_i64_wrap()
+	empty_fns : List((I64 -> I64))
+	empty_fns = []
+	if !wrap_fns(empty_fns, seed).is_empty() {
+		crash "wrap_fns on empty list failed"
+	}
+	nonempty_fns = wrap_fns([|x| x + 1, |x| x * 2], seed)
+	if nonempty_fns.map(|f| f(0)) != [seed + 1, seed * 2] {
+		crash "wrap_fns on non-empty list failed"
+	}
+	Star.mark!("fn list map")
+}
+
 test! : Input => Fuzz.Outcome
 test! = |input| {
 	{ a, b, c, d } = input
@@ -556,6 +598,8 @@ test! = |input| {
 	if ListHoProbe.heap_sum(ListHoProbe.fresh(a, ListHoProbe.text), ListHoProbe.heap_text) > 0 {
 		Star.mark!("heap items")
 	}
+	closure_map_checks!(a)
+	ListHoProbe.settled!(base, || "closure map checks")
 	witnesses!(input)
 	Fuzz.keep
 }
@@ -589,6 +633,8 @@ property = Fuzz.target_with!({
 		.concat(OraclePolicy.when_lss(["reused U64", "reused Str"], []))
 		.concat([
 			"unequal lengths",
+			"closure element reuse",
+			"fn list map",
 			"mutant:reversed",
 			"mutant:dropped last",
 			"mutant:index off by one",

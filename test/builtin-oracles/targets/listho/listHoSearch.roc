@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
@@ -321,7 +321,8 @@ witnesses! = |{ keys, rule, probe, .. }| {
 		strings = ListHoProbe.fresh(keys, ListHoProbe.text)
 		found = Star.measure!("retained control", || strings.find_first(|s| s.count_utf8_bytes() >= 24))
 		alone = found_owned(Unique, found.value, ListHoProbe.heap_text)
-		if ListHoProbe.balance(base + alone, Star.live_alloc_count!()) != Leaked or strings != texts {
+		now = Star.live_alloc_count!()
+		if ListHoProbe.balance(base + alone, now) != Leaked or strings != texts or keys.is_empty() {
 			crash "items kept alive past the search went undetected"
 		}
 		Star.mark!("mutant:retained haystack")

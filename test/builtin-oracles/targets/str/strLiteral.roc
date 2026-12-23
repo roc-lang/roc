@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
@@ -152,6 +152,9 @@ test! = |input| {
 		check_quote!(bytes, shape_at(input.shapes, bytes.len()))
 	}
 	check_syntax!(values.first() ?? [], segments.last() ?? [], values.last() ?? [])
+	shape0 = shape_at(input.shapes, expected.len())
+	check_noop_concat!(expected, shape0)
+	check_guarded_match!(expected, values.len(), shape0)
 
 	Star.mark!(if (values.is_empty()) "no values" else if (values.len() == 1) "one value" else "several values")
 	if segments.any(List.is_empty) and values.len() >= 1 {
@@ -184,6 +187,82 @@ test! = |input| {
 	Fuzz.keep
 }
 
+## Overlapping guarded string-pattern `match` against sequential `if`/`else` (#13425).
+match_guarded : Str, U64 -> (Str, Str)
+match_guarded = |s, tag| match s {
+	"ab" if tag % 2 == 0 => ("exact-even", s.concat("!"))
+	"a${mid}b" if mid.contains("x") => ("mid-x", mid.with_ascii_uppercased().concat("!"))
+	"a${rest}" if rest.ends_with("b") => ("prefix-a-suf-b", rest.concat("!"))
+	"${head}b" if !head.is_empty() => ("suffix-b", head.with_ascii_uppercased())
+	"a${tail}" => ("prefix-a", tail.concat("?"))
+	_ => ("other", s.concat("."))
+}
+
+seq_guarded : List(U8), U64 -> (Str, List(U8))
+seq_guarded = |bytes, tag| {
+	upper = |bs| bs.map(StrKit.upper_byte)
+	n = bytes.len()
+	starts_a = n >= 1 and bytes.get(0) == Ok('a')
+	first_b = StrKit.first_index(bytes, ['b'])
+	first_b_after_a = if (n >= 1) StrKit.first_index(bytes.drop_first(1), ['b']) else Err(NotFound)
+	if bytes == ['a', 'b'] and tag % 2 == 0 {
+		("exact-even", bytes.append('!'))
+	} else if starts_a and n >= 2 and first_b_after_a == Ok(n - 2) and StrKit.first_index(bytes.sublist({ start: 1, len: n - 2 }), ['x']).is_ok() {
+		mid = bytes.sublist({ start: 1, len: n - 2 })
+		("mid-x", upper(mid).append('!'))
+	} else if starts_a and n >= 2 and bytes.get(n - 1) == Ok('b') {
+		rest = bytes.drop_first(1)
+		("prefix-a-suf-b", rest.append('!'))
+	} else if n >= 2 and first_b == Ok(n - 1) {
+		head = bytes.take_first(n - 1)
+		("suffix-b", upper(head))
+	} else if starts_a {
+		tail = bytes.drop_first(1)
+		("prefix-a", tail.append('?'))
+	} else {
+		("other", bytes.append('.'))
+	}
+}
+
+guarded_match_ok : (Str, List(U8)), (Str, List(U8)) -> Bool
+guarded_match_ok = |got, want| got == want
+
+check_guarded_match! : List(U8), U64, StrKit.Kind => {}
+check_guarded_match! = |bytes, tag, kind| {
+	{ value, held } = StrKit.shape(bytes, kind)
+	(got_arm, got_out) = match_guarded(value, tag)
+	(want_arm, want_bytes) = seq_guarded(bytes, tag)
+	if !guarded_match_ok((got_arm, StrKit.bytes_of(got_out)), (want_arm, want_bytes)) or !StrKit.holder_intact(held) {
+		crash "guarded string match on ${Str.inspect(bytes)} (tag ${tag.to_str()}) gave (${got_arm}, ${Str.inspect(StrKit.bytes_of(got_out))}), expected (${want_arm}, ${Str.inspect(want_bytes)})"
+	}
+	if bytes == ['a', 'b'] and tag % 2 == 1 {
+		Star.mark!("guarded match fallthrough")
+		if guarded_match_ok(("exact-even", StrKit.bytes_of(got_out)), (want_arm, want_bytes)) {
+			crash "failed guard on literal pattern did not fall through"
+		}
+		Star.mark!("mutant:guarded match skips fallback")
+	}
+	if got_arm == "mid-x" or got_arm == "prefix-a-suf-b" {
+		Star.mark!("guarded match capture")
+	}
+}
+
+check_noop_concat! : List(U8), StrKit.Kind => {}
+check_noop_concat! = |bytes, kind| {
+	{ value, held } = StrKit.shape(bytes, kind)
+	empty = StrKit.fresh([])
+	right = value.concat(empty)
+	left = empty.concat(value)
+	mut_r = right.with_ascii_uppercased().concat("!")
+	mut_l = left.with_ascii_lowercased().concat("?")
+	want_r = bytes.map(StrKit.upper_byte).append('!')
+	want_l = bytes.map(StrKit.lower_byte).append('?')
+	if StrKit.bytes_of(mut_r) != want_r or StrKit.bytes_of(mut_l) != want_l or !StrKit.holder_intact(held) or StrKit.bytes_of(value) != bytes {
+		crash "no-op concat \"\" on ${StrKit.kind_name(kind)} corrupted alias"
+	}
+	Star.mark!("noop concat alias")
+}
+
 ## Escapes and multiline literals are processed before `from_quote`.
 literals! : {} => {}
 literals! = |{}| {
@@ -199,10 +278,21 @@ literals! = |{}| {
 		crash "multiline literal gave ${Str.inspect(StrKit.bytes_of(multiline))}"
 	}
 	long = "a literal long enough to live on the heap as static data"
+	long_snap = StrKit.bytes_of(long)
 	copy = Star.measure!("static literal", || from_quote(long))
 	StrKit.check_budget("static literal", StrKit.none, copy.stats)
-	if copy.value.map_ok(StrKit.bytes_of) != Ok(StrKit.bytes_of(long)) {
+	if copy.value.map_ok(StrKit.bytes_of) != Ok(long_snap) {
 		crash "from_quote changed a static literal"
+	}
+	lit_noop_r = long.concat("").with_ascii_uppercased().concat("!")
+	lit_noop_l = "".concat(long).with_ascii_lowercased().concat("?")
+	if StrKit.bytes_of(long) != long_snap or StrKit.bytes_of(lit_noop_r) != long_snap.map(StrKit.upper_byte).append('!') or StrKit.bytes_of(lit_noop_l) != long_snap.map(StrKit.lower_byte).append('?') {
+		crash "no-op concat \"\" on static literal corrupted it"
+	}
+	for (sample, tag) in [("ab", 0.U64), ("ab", 1), ("axb", 1), ("ayb", 1), ("zb", 1), ("ac", 1), ("", 0)] {
+		bytes = StrKit.bytes_of(sample)
+		check_guarded_match!(bytes, tag, SharedSlice)
+		check_guarded_match!(bytes, tag, Fresh)
 	}
 	Star.mark!("literal escapes")
 }
@@ -238,6 +328,9 @@ property = Fuzz.target_with!({
 }).with_goals(
 	StrKit.boundary_goals.concat(StrKit.shape_goals).concat([
 		"literal escapes",
+		"noop concat alias",
+		"guarded match fallthrough",
+		"guarded match capture",
 		"heap interpolation",
 		"no values",
 		"one value",
@@ -246,6 +339,7 @@ property = Fuzz.target_with!({
 		"mutant:value first",
 		"mutant:lost last segment",
 		"mutant:lost first segment",
+		"mutant:guarded match skips fallback",
 		"mutant:extra copy",
 	]),
 )

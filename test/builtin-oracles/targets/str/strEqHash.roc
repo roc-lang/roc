@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
@@ -33,6 +33,36 @@ Key := { text : Str }.{
 	is_eq = |a, b| StrKit.bytes_of(a.text) == StrKit.bytes_of(b.text)
 
 	to_hash = |key, hasher| hash(key.text, hasher)
+}
+
+## Unannotated custom `to_inspect` overrides using `Str.inspect` and literal
+## conversion inside `List.map` (#13732), plus recursive nominal `is_eq`/`to_hash`
+## held inside structural values (#13429).
+InspectGrid := { rows : List(List(Bool)) }.{
+	to_inspect = |grid| {
+		lines = grid.rows.map(|line| Str.from_utf8(line.map(|pos| if (pos) '#' else '.')) ?? crash "unwrap")
+		Str.join_with(lines, "\n")
+	}
+}
+
+InspectCodes := { label : Str, items : List(Bool) }.{
+	to_inspect = |codes| "${codes.label}:${Str.inspect(codes.items.map(|_| 65))}"
+}
+
+RecSym := [Leaf, Node(RecSym)].{
+	is_eq : _
+	to_hash : _
+}
+
+rec_tagged : U64 -> [TagR(RecSym)]
+rec_tagged = |n| if (n % 2 == 0) TagR(RecSym.Leaf) else TagR(RecSym.Node(RecSym.Leaf))
+
+RecKey :: { n : U64 }.{
+	is_eq : RecKey, RecKey -> Bool
+	is_eq = |a, b| a.n == b.n
+
+	to_hash : RecKey, Hasher -> Hasher
+	to_hash = |value, hasher| rec_tagged(value.n).to_hash(hasher)
 }
 
 Input : { text : List(U8), alt : List(U8), mode : U8, at : U8, shape : U8, other_shape : U8 }
@@ -148,7 +178,47 @@ check_inspect! = |left, right, kind| {
 		crash "unsorted record fields went undetected"
 	}
 	Star.mark!("mutant:unsorted fields")
+
+	# Non-empty structural values and nominals never inspect as `"{}"` (RM+D #4),
+	# and custom `to_inspect` via `Str.inspect` overrides composite rendering (#13732).
+	flag = n % 2 == 0
+	grid = InspectGrid.({ rows: [[flag, !flag], [!flag, flag]] })
+	codes = InspectCodes.({ label: a, items: [flag] })
+	expected_grid = if (flag) "#.\n.#" else ".#\n#."
+	expected_codes = "${a}:[65.0]"
+	if Str.inspect(grid) != expected_grid or Str.inspect(codes) != expected_codes {
+		crash "custom to_inspect disagreed: grid=${Str.inspect(grid)}, codes=${Str.inspect(codes)}"
+	}
+	wrapped_inspect = Str.inspect({ c: codes, g: grid, z: {} })
+	expected_wrapped = "{ c: ${expected_codes}, g: ${expected_grid}, z: {} }"
+	if !record_inspect_ok(wrapped_inspect, expected_wrapped) {
+		crash "composite custom to_inspect disagreed: ${wrapped_inspect}"
+	}
+	# Structural values holding recursive nominal `is_eq` and `to_hash` (#13429).
+	rec_a = { id: if (flag) RecSym.Leaf else RecSym.Node(RecSym.Leaf) }
+	rec_b = { id: if (!flag) RecSym.Leaf else RecSym.Node(RecSym.Leaf) }
+	if rec_a == rec_b or rec_a != rec_a or rec_tagged(n) == rec_tagged(n + 1) or rec_tagged(n) != rec_tagged(n + 2) {
+		crash "structural recursive nominal is_eq failed"
+	}
+	rec_set = Set.empty().insert(RecKey.{ n }).insert(RecKey.{ n: n + 1 }).insert(RecKey.{ n })
+	if rec_set.len() != 2 or !rec_set.contains(RecKey.{ n }) {
+		crash "structural recursive nominal to_hash failed"
+	}
+	for non_empty_shown in [wrapped_inspect, Str.inspect({ z: {} }), Str.inspect((a, {})), Str.inspect(rec_a)] {
+		if non_empty_shown == "{}" {
+			crash "non-empty structural value inspected as {}"
+		}
+	}
+	if record_inspect_ok("{}", expected_wrapped) {
+		crash "empty braces accepted for non-empty record"
+	}
+	Star.mark!("custom to_inspect")
+	Star.mark!("mutant:non-empty inspect as empty braces")
+	Star.mark!("structural recursive nominal eq")
 }
+
+record_inspect_ok : Str, Str -> Bool
+record_inspect_ok = |got, expected| got == expected and got != "{}"
 
 test! : Input => Fuzz.Outcome
 test! = |input| {
@@ -235,6 +305,9 @@ property = Fuzz.target_with!({
 		"mutant:length only",
 		"mutant:prefix only",
 		"mutant:extra copy",
+		"custom to_inspect",
+		"structural recursive nominal eq",
+		"mutant:non-empty inspect as empty braces",
 	]),
 )
 

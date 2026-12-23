@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Fuzz
 import pf.Star
@@ -219,8 +219,8 @@ assert_agree = |shape, dict, model| {
 	}
 
 	rebuilt = Dict.from_list(Dict.to_list(dict))
-	if !Dict.is_eq(dict, rebuilt) {
-		crash "Dict.is_eq (${shape.name}) was not reflexive against a structurally rebuilt copy"
+	if !Dict.is_eq(dict, rebuilt) or !Dict.is_eq(rebuilt, dict) {
+		crash "Dict.is_eq (${shape.name}) was not symmetric/reflexive against a structurally rebuilt copy"
 	}
 	match model.first() {
 		Ok((k, v)) => {
@@ -457,7 +457,91 @@ run! = |shape, ops| {
 	if !final.snapshots.is_empty() {
 		Star.mark!("retained")
 	}
+	check_match_get_then_insert!(shape, final.dict, final.model)
 	Star.mark!(shape.name)
+}
+
+## `#13968`: `match d.get(k) { Ok(_) => ... ; Err(_) => d.insert(...) }` must not
+## mutate `caller_alias` when `d.get` borrows `d`.
+check_match_get_then_insert! : DictProbe.Shape(k, v), Dict(k, v), List((U8, U8)) => {}
+	where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, v.is_eq : v, v -> Bool]
+check_match_get_then_insert! = |shape, dict, model| {
+	caller_alias = dict
+	(probe_raw, new_val) = match model.first() {
+		Ok((k, v)) => (k, v.plus_wrap(7))
+		Err(_) => (0, 7)
+	}
+	probe_key = key_of(shape, probe_raw)
+	after_hit = match dict.get(probe_key) {
+		Ok(v) => dict.insert(probe_key, (shape.value)((shape.value_raw)(v).plus_wrap(7)))
+		Err(_) => dict.insert(probe_key, (shape.value)(new_val))
+	}
+	absent_key = key_of(shape, 64)
+	after_miss = match dict.get(absent_key) {
+		Ok(_) => dict
+		Err(_) => dict.insert(absent_key, (shape.value)(42))
+	}
+	assert_agree(shape, caller_alias, model)
+	if Dict.get(after_hit, probe_key) != Ok((shape.value)(new_val)) or Dict.get(after_miss, absent_key) != Ok((shape.value)(42)) {
+		crash "MatchGetThenInsert (${shape.name}) failed to update target entry"
+	}
+	if Dict.is_eq(caller_alias, after_miss) {
+		crash "MatchGetThenInsert alias preservation check failed"
+	}
+	Star.mark!("match get then insert")
+}
+
+static_seed_dict : Dict(U8, U8)
+static_seed_dict = Dict.from_list([(10, 100), (11, 101), (12, 102), (13, 103), (14, 104), (15, 105), (16, 106), (17, 107)])
+
+check_extra_hardening! : U8 => {}
+check_extra_hardening! = |seed| {
+	# `#13722`: dead-binding and live-alias shared-dict mutation with `List(U64)` keys.
+	d_list0 : Dict(List(U64), U8)
+	d_list0 = Dict.empty().insert([1, 2], 10).insert([3, 4], 20)
+	_dead_alias = d_list0
+	d_list1 = d_list0.insert([1, 2], 99).insert([seed.to_u64() + 5, 6], 30).remove([3, 4])
+	if d_list1.get([1, 2]) != Ok(99) or d_list1.get([3, 4]) != Err(KeyNotFound) or Dict.from_list(d_list1.to_list()) != d_list1 {
+		crash "List(U64)-keyed Dict dead-binding mutation failed"
+	}
+	k_live = [seed.to_u64() + 10, 20]
+	d_live = Dict.empty().insert(k_live, 1.U8).insert([30, 40], 2)
+	kept_alias = d_live
+	d_live_next = d_live.insert(k_live, 55)
+	if kept_alias.get(k_live) != Ok(1) or d_live_next.get(k_live) != Ok(55) {
+		crash "List(U64)-keyed Dict live-alias mutation drifted"
+	}
+	if kept_alias == d_live_next {
+		crash "List(U64)-keyed Dict mutation went undetected"
+	}
+
+	# `#13748`: ZST `Dict({}, {})`.
+	z0 : Dict({}, {})
+	z0 = if (seed % 2 == 0) Dict.single({}, {}) else Dict.empty()
+	z1 = z0.insert({}, {})
+	if z1.len() != 1 or z1.get({}) != Ok({}) or z1.remove({}).len() != 0 {
+		crash "ZST Dict({}, {}) failed"
+	}
+
+	# `RM+D` #3: >6-entry seed-0 static `Dict` constant branched into runtime churn.
+	k_rt = 10 + (seed % 8)
+	d_seeded = static_seed_dict.insert(20 + (seed % 4), seed).remove(k_rt).insert(k_rt, 240)
+	if static_seed_dict.len() != 8 or static_seed_dict.get(k_rt) != Ok(100 + (seed % 8)) or Dict.from_list(d_seeded.to_list()) != d_seeded {
+		crash "static seed-0 Dict constant failed runtime churn"
+	}
+
+	# `RM+D` #3: `Dict.with_capacity(24)` -> `remove_all`/`drop_if` -> `insert_all(d, d)`.
+	d_cap : Dict(U64, U64)
+	d_cap = Dict.with_capacity(24 + (seed % 4).to_u64()).insert(1, 10).insert(2, 20)
+	d_ra = d_cap.remove_all(d_cap)
+	d_di = d_cap.drop_if(|_| Bool.True)
+	if !Dict.insert_all(d_ra, d_ra).is_empty() or !Dict.insert_all(d_di, d_di).is_empty() {
+		crash "empty self insert_all after with_capacity(24) produced entries"
+	}
+	Star.mark!("list u64 keys")
+	Star.mark!("zst dict")
+	Star.mark!("static seed dict")
+	Star.mark!("empty self insert_all")
 }
 
 test! : List(Op) => Fuzz.Outcome
@@ -476,6 +560,7 @@ test! = |ops| {
 	run!(DictProbe.strings, ops)
 	run!(DictProbe.lists, ops)
 	run!(DictProbe.nested, ops)
+	check_extra_hardening!(ops.len().to_u8_wrap())
 	DictProbe.check_growth!(ops.len() * 2)
 	# Replay each operation against the state it started from.
 	var $before = { dict: Dict.empty(), model: [], snapshots: [] }
@@ -532,7 +617,7 @@ property = Fuzz.target_with!({
 	generator: ops_gen,
 	test!,
 	show: Str.inspect,
-}).with_goals(DictProbe.goals.concat(["unique overwrites", "retained", "union", "intersection", "difference", "map", "filter", "clear", "highest key", "mutant:ignored break", "mutant:length-only equality", "mutant:ignored reserve", "mutant:exclusive cutoff", "mutant:empty intersection", "mutant:rebuilt table", "mutant:grew with room"]))
+}).with_goals(DictProbe.goals.concat(["unique overwrites", "retained", "union", "intersection", "difference", "map", "filter", "clear", "highest key", "match get then insert", "list u64 keys", "zst dict", "static seed dict", "empty self insert_all", "mutant:ignored break", "mutant:length-only equality", "mutant:ignored reserve", "mutant:exclusive cutoff", "mutant:empty intersection", "mutant:rebuilt table", "mutant:grew with room"]))
 
 target = Star.suite([
 	property,

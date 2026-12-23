@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
@@ -92,9 +92,16 @@ doc_of = |input| {
 		index: List.from_iter((0.U64).until(k(7) % 4)).fold(Dict.empty(), |d, e| d.insert(s(5 + e), List.from_iter((0.U64).until(k(8 + e) % 3)).map(|i| s(e + i)))),
 		ids: List.from_iter((0.U64).until(k(9) % 4)).fold(Dict.empty(), |d, e| d.insert(n(11 + e), n(e) % 2 == 0)),
 		inner: { label_text: s(9), values: List.from_iter((0.U64).until(k(10) % 5)).map(|i| n(i).to_i8_wrap()) },
+		marker: match k(14) % 3 {
+			0 => ZBlank
+			1 => ZUnit({})
+			_ => ZDuo({}, {})
+		},
 		maybe: if (k(11) % 2 == 0) Ok(n(14).to_u32_wrap()) else Err(Null),
 		members: Set.from_list(List.from_iter((0.U64).until(k(13) % 5)).map(|i| n(i + 3).to_u16_wrap())),
+		meta: { code: n(15).to_u32_wrap(), title: s(11) },
 		note: if (k(12) % 2 == 0) Ok(s(10)) else Err(Missing),
+		span: if (k(15) % 2 == 0) Ok((n(12).to_u16_wrap(), n(13).to_u16_wrap())) else Err(Unbounded),
 	}
 }
 
@@ -266,9 +273,6 @@ number_type_names = ["a U8", "an I8", "a U16", "an I16", "a U32", "an I32", "a U
 
 is_type_error_message : Str -> Bool
 is_type_error_message = |m| {
-	if m == "Invalid JSON" {
-		return True
-	}
 	if expected_kind_prefixes.any(|p| kind_descriptions.any(|d| m == "${p}${d}")) {
 		return True
 	}
@@ -299,17 +303,436 @@ judge = |_, expected, actual| match (expected, actual) {
 			SpuriousRejection
 		} else {
 			named_missing = conv.errs.missing.any(|f| m == missing_message(f))
+			allow_generic = conv.errs.generic_invalid and m == "Invalid JSON"
 			if conv.errs.invalid and conv.errs.missing.is_empty() {
-				if (is_type_error_message(m)) Correct else WrongError
+				if (is_type_error_message(m) or allow_generic) Correct else WrongError
 			} else if !conv.errs.invalid {
 				if (named_missing) Correct else WrongError
-			} else if is_type_error_message(m) or named_missing {
+			} else if is_type_error_message(m) or allow_generic or named_missing {
 				Correct
 			} else {
 				WrongError
 			}
 		}
 }
+
+Tag260 := [
+	T000,
+	T001,
+	T002,
+	T003,
+	T004,
+	T005,
+	T006,
+	T007,
+	T008,
+	T009,
+	T010,
+	T011,
+	T012,
+	T013,
+	T014,
+	T015,
+	T016,
+	T017,
+	T018,
+	T019,
+	T020,
+	T021,
+	T022,
+	T023,
+	T024,
+	T025,
+	T026,
+	T027,
+	T028,
+	T029,
+	T030,
+	T031,
+	T032,
+	T033,
+	T034,
+	T035,
+	T036,
+	T037,
+	T038,
+	T039,
+	T040,
+	T041,
+	T042,
+	T043,
+	T044,
+	T045,
+	T046,
+	T047,
+	T048,
+	T049,
+	T050,
+	T051,
+	T052,
+	T053,
+	T054,
+	T055,
+	T056,
+	T057,
+	T058,
+	T059,
+	T060,
+	T061,
+	T062,
+	T063,
+	T064,
+	T065,
+	T066,
+	T067,
+	T068,
+	T069,
+	T070,
+	T071,
+	T072,
+	T073,
+	T074,
+	T075,
+	T076,
+	T077,
+	T078,
+	T079,
+	T080,
+	T081,
+	T082,
+	T083,
+	T084,
+	T085,
+	T086,
+	T087,
+	T088,
+	T089,
+	T090,
+	T091,
+	T092,
+	T093,
+	T094,
+	T095,
+	T096,
+	T097,
+	T098,
+	T099,
+	T100,
+	T101,
+	T102,
+	T103,
+	T104,
+	T105,
+	T106,
+	T107,
+	T108,
+	T109,
+	T110,
+	T111,
+	T112,
+	T113,
+	T114,
+	T115,
+	T116,
+	T117,
+	T118,
+	T119,
+	T120,
+	T121,
+	T122,
+	T123,
+	T124,
+	T125,
+	T126,
+	T127,
+	T128,
+	T129,
+	T130,
+	T131,
+	T132,
+	T133,
+	T134,
+	T135,
+	T136,
+	T137,
+	T138,
+	T139,
+	T140,
+	T141,
+	T142,
+	T143,
+	T144,
+	T145,
+	T146,
+	T147,
+	T148,
+	T149,
+	T150,
+	T151,
+	T152,
+	T153,
+	T154,
+	T155,
+	T156,
+	T157,
+	T158,
+	T159,
+	T160,
+	T161,
+	T162,
+	T163,
+	T164,
+	T165,
+	T166,
+	T167,
+	T168,
+	T169,
+	T170,
+	T171,
+	T172,
+	T173,
+	T174,
+	T175,
+	T176,
+	T177,
+	T178,
+	T179,
+	T180,
+	T181,
+	T182,
+	T183,
+	T184,
+	T185,
+	T186,
+	T187,
+	T188,
+	T189,
+	T190,
+	T191,
+	T192,
+	T193,
+	T194,
+	T195,
+	T196,
+	T197,
+	T198,
+	T199,
+	T200,
+	T201,
+	T202,
+	T203,
+	T204,
+	T205,
+	T206,
+	T207,
+	T208,
+	T209,
+	T210,
+	T211,
+	T212,
+	T213,
+	T214,
+	T215,
+	T216,
+	T217,
+	T218,
+	T219,
+	T220,
+	T221,
+	T222,
+	T223,
+	T224,
+	T225,
+	T226,
+	T227,
+	T228,
+	T229,
+	T230,
+	T231,
+	T232,
+	T233,
+	T234,
+	T235,
+	T236,
+	T237,
+	T238,
+	T239,
+	T240,
+	T241,
+	T242,
+	T243,
+	T244,
+	T245,
+	T246,
+	T247,
+	T248,
+	T249,
+	T250,
+	T251,
+	T252,
+	T253,
+	T254,
+	T255,
+	T256,
+	T257,
+	T258,
+	T259,
+].{
+	encoder_for : _
+	parser_for : _
+	is_eq : _
+}
+
+pick_tag260 : U8 -> (Tag260, Str)
+pick_tag260 = |n| match n % 5 {
+	0 => (T000, "\"T000\"")
+	1 => (T128, "\"T128\"")
+	2 => (T255, "\"T255\"")
+	3 => (T256, "\"T256\"")
+	_ => (T259, "\"T259\"")
+}
+
+encode_dict_generic = |v| Json.to_str(v)
+
+check_json_hardening! : Doc => {}
+check_json_hardening! = |doc| {
+	# 1. Canonical Dict JSON encoding without internal bucket exposure (#14058).
+	d_small = Dict.from_list([(doc.small, doc.flag), (doc.small.plus_wrap(1), !doc.flag)])
+	d_json = Json.to_str(d_small)
+	d_gen = encode_dict_generic(d_small)
+	if d_json != d_gen or d_json.contains("HashMap") or d_json.contains("buckets") or d_json.contains("entries") or d_json.contains("shifts") {
+		crash "Dict JSON exposed internal structure: ${d_json}"
+	}
+	d_back : Try(Dict(U8, Bool), [InvalidJson(Str)])
+	d_back = Json.parse(d_json)
+	if d_back != Ok(d_small) {
+		crash "Dict JSON roundtrip failed: ${Str.inspect(d_back)}"
+	}
+
+	# 2. 2-field scalar+Str record (#13720) with runtime discriminant check.
+	meta_src = if (doc.flag) Ok(doc.meta) else Err(Empty)
+	meta_json = Json.to_str(meta_src)
+	meta_back : Try(Try(JsonDoc.Meta, [Empty]), [InvalidJson(Str)])
+	meta_back = Json.parse(meta_json)
+	if meta_back != Ok(meta_src) {
+		crash "2-field scalar+Str record roundtrip failed: ${Str.inspect(meta_back)}"
+	}
+
+	pad = if (doc.flag) " " else ""
+
+	# 3. Try(tuple) (#13431): tuple in Err payload and wrong arity diagnostic.
+	err_tuple : Try(U8, [Pair((U8, U8))])
+	err_tuple = if (doc.flag) Ok(doc.small) else Err(Pair((doc.small, doc.small.plus_wrap(1))))
+	err_tuple_back : Try(Try(U8, [Pair((U8, U8))]), [InvalidJson(Str)])
+	err_tuple_back = Json.parse(Json.to_str(err_tuple))
+	if err_tuple_back != Ok(err_tuple) {
+		crash "Try(U8, [Pair((U8, U8))]) roundtrip failed: ${Str.inspect(err_tuple_back)}"
+	}
+	bad_tuple_try : Try(Try((U16, U16), [Unbounded]), [InvalidJson(Str)])
+	bad_tuple_try = Json.parse("{\"Ok\":[1,2,3]}${pad}")
+	if bad_tuple_try != Err(InvalidJson("Expected a list of 2 items, but found a list of 3 items")) {
+		crash "Try(tuple) wrong arity diagnostic unexpected: ${Str.inspect(bad_tuple_try)}"
+	}
+	Star.mark!("try tuple")
+
+	# 4. Multi-ZST tag (#13430).
+	zst_list : List(JsonDoc.Marker)
+	zst_list = [ZBlank, ZUnit({}), ZDuo({}, {})]
+	for mk in zst_list {
+		mk_back : Try(JsonDoc.Marker, [InvalidJson(Str)])
+		mk_back = Json.parse(Json.to_str(mk))
+		if mk_back != Ok(mk) {
+			crash "multi-ZST tag roundtrip failed: ${Str.inspect(mk)} -> ${Str.inspect(mk_back)}"
+		}
+	}
+	Star.mark!("multi-zst tag")
+
+	# 5. 256+ tag union (#13653).
+	(t260, t260_json) = pick_tag260(doc.small)
+	if Json.to_str(t260) != t260_json {
+		crash "Tag260 encoded as ${Json.to_str(t260)}, expected ${t260_json}"
+	}
+	t260_back : Try(Tag260, [InvalidJson(Str)])
+	t260_back = Json.parse(t260_json)
+	t260_bad : Try(Tag260, [InvalidJson(Str)])
+	t260_bad = Json.parse("\"T999\"${pad}")
+	if t260_back != Ok(t260) or t260_bad != Err(InvalidJson("Invalid JSON")) {
+		crash "Tag260 parse failed: back=${Str.inspect(t260_back)}, bad=${Str.inspect(t260_bad)}"
+	}
+	Star.mark!("256+ tag union")
+
+	# 6. Skipped deep JSON arrays past the 64-level inline bitmask (#13918).
+	deep_ok = "{\"zz_deep\":${"[".repeat(160)}0${"]".repeat(160)},\"y\":${doc.small.to_str()}}"
+	deep_res : Try({ y : U8 }, [InvalidJson(Str)])
+	deep_res = Json.parse(deep_ok)
+	if deep_res != Ok({ y: doc.small }) {
+		crash "skipped deep JSON array failed: ${Str.inspect(deep_res)}"
+	}
+	deep_bad = "{\"zz_deep\":${"[".repeat(160)}${doc.small.to_str()}${"]".repeat(159)},\"y\":1}"
+	Star.expect_no_leaks!(
+		|| {
+			bad_deep_res : Try({ y : U8 }, [InvalidJson(Str)])
+			bad_deep_res = Json.parse(deep_bad)
+			if bad_deep_res.is_ok() {
+				crash "unclosed deep skipped JSON array accepted"
+			}
+			{}
+		},
+	)
+	Star.mark!("skipped deep json array")
+
+	# 7. `null` for `Try(_, [Missing])` must reject with Expected a string, but found null (#13616).
+	null_missing : Try({ note : Try(Str, [Missing]) }, [InvalidJson(Str)])
+	null_missing = Json.parse("{\"note\":null}${pad}")
+	if null_missing != Err(InvalidJson("Expected a string, but found null")) {
+		crash "null for Try(Str, [Missing]) returned ${Str.inspect(null_missing)}"
+	}
+	absent_missing : Try({ note : Try(Str, [Missing]) }, [InvalidJson(Str)])
+	absent_missing = Json.parse("{${pad}}")
+	nested_null : Try({ v : Try(Try(U8, [Null]), [Missing]) }, [InvalidJson(Str)])
+	nested_null = Json.parse("{\"v\":null}${pad}")
+	nested_absent : Try({ v : Try(Try(U8, [Null]), [Missing]) }, [InvalidJson(Str)])
+	nested_absent = Json.parse("{${pad}}")
+	if absent_missing != Ok({ note: Err(Missing) }) or nested_null != Ok({ v: Ok(Err(Null)) }) or nested_absent != Ok({ v: Err(Missing) }) {
+		crash "Try(_, [Missing]) / Try(Try(_, [Null]), [Missing]) failed"
+	}
+	if !JsonDoc.from_json(Default, JObj([("first_name", JStr(doc.first_name)), ("note", JNull)])).errs.invalid {
+		crash "mutant: null accepted for Missing field went undetected"
+	}
+	Star.mark!("null for missing field rejected")
+	Star.mark!("mutant:accept null for missing field")
+
+	# 8. Record-list JSON encoding/round-trip (`record-list-codec` / #13667 guard).
+	rec_list : List({ name : Str, note : Str })
+	rec_list = [
+		{ name: "alpha-${doc.small.to_str()}", note: "note-zero" },
+		{ name: "beta", note: if (doc.flag) "quoted-\"x\"" else "plain-y" },
+	]
+	rec_expected = JsonRef.compact(
+		JArr(
+			rec_list.map(
+				|r| JObj([("name", JStr(r.name)), ("note", JStr(r.note))]),
+			),
+		),
+	)
+	rec_encoded = Star.measure!("encode record list", || Json.to_str(rec_list))
+	if rec_encoded.value.to_utf8() != rec_expected or OraclePolicy.lss_violated(over(encode_budget(rec_expected.len()), rec_encoded.stats)) {
+		crash "record list Json.to_str failed: ${Str.inspect(rec_encoded.value)}, stats=${Str.inspect(rec_encoded.stats)}"
+	}
+	rec_back : Try(List({ name : Str, note : Str }), [InvalidJson(Str)])
+	rec_back = Json.parse(rec_encoded.value)
+	if !record_list_roundtrip_ok(rec_back, rec_list) {
+		crash "record list JSON roundtrip failed: ${Str.inspect(rec_back)}"
+	}
+	if record_list_roundtrip_ok(Ok(rec_list.drop_last(1)), rec_list) {
+		crash "mutant:record list codec went undetected"
+	}
+	Star.mark!("record list codec")
+	Star.mark!("mutant:record list codec")
+}
+
+record_list_roundtrip_ok : Try(List({ name : Str, note : Str }), [InvalidJson(Str)]), List({ name : Str, note : Str }) -> Bool
+record_list_roundtrip_ok = |decoded, expected| decoded == Ok(expected)
 
 parse_with : JsonDoc.Mode, Str -> Try(Doc, [InvalidJson(Str)])
 parse_with = |mode, text| match mode {
@@ -455,6 +878,12 @@ test! = |input| {
 					crash "a wrong type-error message went undetected"
 				}
 				Star.mark!("mutant:wrong type error")
+				if !conv.errs.generic_invalid and conv.errs.missing.is_empty() {
+					if judge(mode, expected, Err(InvalidJson("Invalid JSON"))) != WrongError {
+						crash "generic Invalid JSON on a typed mismatch went undetected"
+					}
+					Star.mark!("mutant:generic invalid json on typed mismatch")
+				}
 			} else {
 				Star.mark!("valid document")
 				if text_bytes != rendered and input.edit % 8 == 5 and is_json_space(edit_piece_index(input)) {
@@ -514,6 +943,7 @@ test! = |input| {
 		}
 		Star.mark!("mutant:quadratic encoder")
 	}
+	check_json_hardening!(doc)
 	Fuzz.keep
 }
 
@@ -617,10 +1047,19 @@ property = Fuzz.target_with!({
 	"tag with two payloads",
 	"null",
 	"absent optional field",
+	"try tuple",
+	"multi-zst tag",
+	"256+ tag union",
+	"skipped deep json array",
+	"null for missing field rejected",
+	"record list codec",
 	"quadratic control",
 	"mutant:accept invalid syntax",
 	"mutant:wrong missing field",
 	"mutant:wrong type error",
+	"mutant:generic invalid json on typed mismatch",
+	"mutant:accept null for missing field",
+	"mutant:record list codec",
 	"mutant:reject unknown members",
 	"mutant:dropped dict entry",
 	"mutant:dropped control byte",
@@ -649,4 +1088,12 @@ decoding = Bench.workload({
 	max_growth: Linear,
 })
 
-target = Star.suite([property, encoding, decoding])
+record_list_encoding = Bench.workload({
+	name: "encode record list",
+	cases: [128, 256, 512, 1024, 2048, 4096],
+	setup: |n| List.from_iter((0.U64).until(n).iter()).map(|i| { name: "item-${i.to_str()}", note: "note-\"quoted\"-${i.to_str()}" }),
+	run: |items| Json.to_str(items).count_utf8_bytes(),
+	max_growth: Linear,
+})
+
+target = Star.suite([property, encoding, decoding, record_list_encoding])

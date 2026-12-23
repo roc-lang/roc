@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
@@ -282,6 +282,100 @@ walk! = |shape, case, pipeline| {
 	}
 }
 
+## Branching `Iter` DAGs (`Iter.first` + `Iter.collect` + `Iter.next` `rest`
+## consumed multiple ways) with heap-capturing closures over 23/24B boundary
+## and seamless-sliced `Str` (`RM+D` #7).
+check_branching_dag! : Shape(a), Case, Iter(a) => {}
+check_branching_dag! = |shape, case, pipeline| {
+	wanted = IterModel.expected(case)
+	code = shape.code
+	seed = case.stop.to_u64() + case.codes.len()
+	tag23 = IterModel.boundary_str(seed, 23)
+	tag24 = IterModel.boundary_str(seed + 1, 24)
+	{ owner, slice, expected: slice_text } = IterModel.sliced_capture(seed + 2)
+	owner_snap = owner.to_utf8()
+
+	mapped_dag = pipeline.map(
+		|x| {
+			c = code(x)
+			tag = if (c % 2 == 0) tag23 else tag24
+			"${tag}|${slice}|${c.to_str()}"
+		},
+	)
+	filtered_dag = mapped_dag.keep_if(|s| s.contains(slice_text))
+	want_mapped = wanted.map(
+		|c| {
+			tag = if (c % 2 == 0) tag23 else tag24
+			"${tag}|${slice_text}|${c.to_str()}"
+		},
+	)
+
+	b_first = mapped_dag.first()
+	b_collect : List(Str)
+	b_collect = mapped_dag.collect()
+	f_first = filtered_dag.first()
+	f_collect : List(Str)
+	f_collect = filtered_dag.collect()
+
+	if b_first != want_mapped.first().map_err(|_| IterWasEmpty) or b_collect != want_mapped {
+		crash "branching mapped DAG disagreed with reference"
+	}
+	if f_first != want_mapped.first().map_err(|_| IterWasEmpty) or f_collect != want_mapped {
+		crash "branching filtered DAG disagreed with reference"
+	}
+
+	# Advance to the first element with `Iter.next`, then branch `rest`
+	# into `first`, `collect`, and `List.from_iter` simultaneously.
+	var $cursor = mapped_dag
+	var $stepped = Done
+	while Bool.True {
+		match Iter.next($cursor) {
+			One(pair) => {
+				$stepped = One(pair)
+				break
+			}
+			Skip({ rest }) => {
+				$cursor = rest
+			}
+			Done => {
+				$stepped = Done
+				break
+			}
+		}
+	}
+	match $stepped {
+		Done => {
+			if !want_mapped.is_empty() {
+				crash "branching DAG next ended prematurely"
+			}
+		}
+		One({ item, rest }) => {
+			want_tail = want_mapped.drop_first(1)
+			if Ok(item) != want_mapped.first() {
+				crash "branching DAG next head disagreed"
+			}
+			r_first = rest.first()
+			r_collect : List(Str)
+			r_collect = rest.collect()
+			r_list = List.from_iter(rest)
+			if r_first != want_tail.first().map_err(|_| IterWasEmpty) or r_collect != want_tail or r_list != want_tail {
+				crash "branching rest continuation disagreed with reference"
+			}
+			if !want_tail.is_empty() {
+				Star.mark!("branching rest")
+				if r_collect == want_mapped {
+					crash "rest repeating head went undetected"
+				}
+				Star.mark!("mutant:branching rest")
+			}
+		}
+	}
+	if owner.to_utf8() != owner_snap or slice != slice_text {
+		crash "branching DAG corrupted captured 23/24B or sliced string"
+	}
+	Star.mark!("branching dag")
+}
+
 check! : Shape(a), Case => {}
 check! = |shape, case| {
 	wanted = IterModel.expected(case)
@@ -365,6 +459,7 @@ check! = |shape, case| {
 	}
 	IterModel.balanced!("words", || check_words!(shape, case, pipeline))
 	IterModel.balanced!("walk", || walk!(shape, case, pipeline))
+	IterModel.balanced!("branching DAG", || check_branching_dag!(shape, case, pipeline))
 	IterModel.balanced!(
 		"Iter.stream",
 		|| {
@@ -546,6 +641,9 @@ property = Fuzz.target_with!({
 	"mutant:last tie",
 	"lazy short-circuit",
 	"mutant:eager pull",
+	"branching dag",
+	"branching rest",
+	"mutant:branching rest",
 ])
 
 bench_iter : U64 -> Iter(Str)
@@ -593,6 +691,21 @@ target = Star.suite([
 		name: "left-nested Iter.concat",
 		cases: [64.U64, 128, 256, 512, 1024, 2048],
 		setup: |n| (0.U64).until(n).fold(Iter.empty(), |acc, i| acc.concat(Iter.single(i))),
+		run: List.from_iter,
+		max_growth: Linear,
+	}),
+	Bench.workload({
+		name: "right-nested Iter.concat",
+		cases: [64.U64, 128, 256, 512, 1024, 2048],
+		setup: |n| {
+			var $acc = Iter.empty()
+			var $i = n
+			while $i > 0 {
+				$i = $i - 1
+				$acc = Iter.single($i).concat($acc)
+			}
+			$acc
+		},
 		run: List.from_iter,
 		max_growth: Linear,
 	}),

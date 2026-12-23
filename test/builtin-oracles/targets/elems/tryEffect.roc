@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Fuzz
 import pf.Star
@@ -318,6 +318,86 @@ check_catch! = |c, sa, sb|
 		},
 	)
 
+## Unannotated inferred multi-tag Try (#13467), mixed bare/qualified nominal
+## match (#13427), and Bool destructured binder vs bare False join (#13812).
+NominalItem := [Num(U64), Text(Str), Empty]
+
+classify_unannotated = |ok, spec, salt| {
+	if ok {
+		Ok(TryProbe.tag("M", salt))
+	} else if spec.is_empty() {
+		Err(EmptySpec)
+	} else if spec.len() > 2 {
+		Err(TooLong(spec.len()))
+	} else {
+		Err(HeapTag(TryProbe.tag("H", salt)))
+	}
+}
+
+score_nominal : NominalItem -> U64
+score_nominal = |item| match item {
+	Text("") => 10
+	NominalItem.Num(0) => 20
+	Num(n) => (30.U64).plus_wrap(n)
+	NominalItem.Text(s) => (40.U64).plus_wrap(s.count_utf8_bytes())
+	Empty => 50
+}
+
+check_inferred_and_nominal! : Case => {}
+check_inferred_and_nominal! = |c|
+	TryProbe.balanced!(
+		"inferred multi-tag!",
+		|| {
+			salt = c.salt.to_u64()
+			(ok_flag, _) = (c.first.ok, c.salt)
+			effective_ok = if (c.go_ok) ok_flag else False
+			res = Star.measure!(
+				"inferred multi-tag!",
+				|| {
+					base = classify_unannotated(effective_ok, c.first.spec, salt)
+					mapped = Try.join_map!(
+						base,
+						|s| {
+							Star.mark!("inferred ok callback")
+							if (c.keep) Ok(NominalItem.Text(s)) else Err(Dropped(s))
+						},
+					)
+					recovered = Try.on_err!(
+						mapped,
+						|e| match e {
+							EmptySpec => Ok(NominalItem.Empty)
+							TooLong(n) => Ok(NominalItem.Num(n))
+							HeapTag(s) => Ok(NominalItem.Text(s))
+							Dropped(_) => Ok(NominalItem.Num(0))
+						},
+					)
+					Try.catch!(recovered, |_| 0.U64, |item| score_nominal(item))
+				},
+			)
+			expected =
+				if effective_ok {
+					if c.keep {
+						(40.U64).plus_wrap(TryProbe.tag("M", salt).count_utf8_bytes())
+					} else {
+						20
+					}
+				} else if c.first.spec.is_empty() {
+					50
+				} else if c.first.spec.len() > 2 {
+					(30.U64).plus_wrap(c.first.spec.len())
+				} else {
+					(40.U64).plus_wrap(TryProbe.tag("H", salt).count_utf8_bytes())
+				}
+			if res.value != expected {
+				crash "inferred multi-tag Try! / nominal match failed: got ${res.value.to_str()}, expected ${expected.to_str()}"
+			}
+			if !effective_ok and c.first.spec.is_empty() {
+				TryProbe.defect!("mutant:multi-tag collapse!", 30 == expected)
+			}
+			Star.mark!("inferred multi-tag Try!")
+		},
+	)
+
 run! : Case, Shape(a), Shape(b) => {}
 run! = |c, sa, sb| {
 	check_map_ok!(c, sa, sb)
@@ -337,6 +417,7 @@ test! = |c| {
 	run!(c, TryProbe.text, TryProbe.words)
 	run!(c, TryProbe.words, TryProbe.text)
 	run!(c, TryProbe.nested, TryProbe.words)
+	check_inferred_and_nominal!(c)
 	TryProbe.retain!(c)
 	Fuzz.keep
 }
@@ -363,6 +444,8 @@ goals = [
 	"err callback",
 	"shared",
 	"unique",
+	"inferred multi-tag Try!",
+	"inferred ok callback",
 	"mutant:extra call",
 	"mutant:skipped call",
 	"mutant:leaked payload",
@@ -370,6 +453,7 @@ goals = [
 	"mutant:alias write",
 	"mutant:unmapped",
 	"mutant:second error wins",
+	"mutant:multi-tag collapse!",
 ]
 
 target = Fuzz.target_with!({

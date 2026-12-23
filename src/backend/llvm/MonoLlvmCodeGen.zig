@@ -528,6 +528,10 @@ pub const MonoLlvmCodeGen = struct {
     /// one subprogram per proc, and per-statement line locations from the
     /// LIR store's source-location tables.
     emit_debug_info: bool = false,
+    /// The MD5 of the source of every file in the LIR store's source file
+    /// table, by module identity, for debug info to state in DWARF 5 line
+    /// tables. Null writes DWARF 4, which has no place for a checksum.
+    source_checksums: ?*const SourceChecksums = null,
     /// Emit local variable declarations for source-level debugger inspection.
     emit_local_debug_info: bool = false,
     /// Build-only default-platform Linux executables link a small runtime
@@ -553,6 +557,8 @@ pub const MonoLlvmCodeGen = struct {
     debug_producer: []const u8 = "roc",
     debug_compile_unit: LlvmBuilder.Metadata.Optional = .none,
     debug_enums_fwd_ref: LlvmBuilder.Metadata.Optional = .none,
+    /// The DIFile of each source file used so far.
+    debug_files: std.AutoHashMapUnmanaged(collections.OptionalU32, LlvmBuilder.Metadata) = .empty,
     debug_globals_fwd_ref: LlvmBuilder.Metadata.Optional = .none,
     current_subprogram: LlvmBuilder.Metadata.Optional = .none,
     current_debug_file: collections.OptionalU32 = .none,
@@ -597,6 +603,9 @@ pub const MonoLlvmCodeGen = struct {
         local_index,
         lir_symbol,
     };
+
+    /// Source file checksums by module identity.
+    pub const SourceChecksums = std.AutoHashMapUnmanaged([32]u8, [std.crypto.hash.Md5.digest_length]u8);
 
     /// Who runs the module.
     pub const ProgramKind = enum {
@@ -799,6 +808,7 @@ pub const MonoLlvmCodeGen = struct {
         self.deferred_str_captures.deinit();
         self.deferred_str_capture_scratch.deinit(self.allocator);
         self.debug_types.deinit();
+        self.debug_files.deinit(self.allocator);
         self.debug_file_scopes.deinit();
         self.debug_inline_callsites.deinit();
         self.debug_inline_subprograms.deinit();
@@ -862,6 +872,7 @@ pub const MonoLlvmCodeGen = struct {
         self.runtime_error_func = null;
         self.debug_compile_unit = .none;
         self.debug_enums_fwd_ref = .none;
+        self.debug_files.clearRetainingCapacity();
         self.debug_globals_fwd_ref = .none;
         self.current_subprogram = .none;
         self.current_debug_file = .none;
@@ -1246,14 +1257,10 @@ pub const MonoLlvmCodeGen = struct {
     /// Creates the compile unit, registers it in `llvm.dbg.cu`, and sets the
     /// module flags DWARF emission requires.
     fn setupDebugInfo(self: *MonoLlvmCodeGen, builder: *LlvmBuilder, module_name: []const u8) Error!void {
-        const cu_file_name = if (self.store.sourceFileCount() > 0)
-            self.store.sourceFileName(0)
+        const cu_file = if (self.store.sourceFileCount() > 0)
+            try self.debugFileFor(builder, .some(0))
         else
-            module_name;
-        const cu_file = builder.debugFile(
-            builder.metadataString(cu_file_name) catch return error.OutOfMemory,
-            builder.metadataString(".") catch return error.OutOfMemory,
-        ) catch return error.OutOfMemory;
+            try self.debugFileAt(builder, module_name, null);
 
         self.debug_enums_fwd_ref = (builder.debugForwardReference() catch return error.OutOfMemory).toOptional();
         self.debug_globals_fwd_ref = (builder.debugForwardReference() catch return error.OutOfMemory).toOptional();
@@ -1285,7 +1292,7 @@ pub const MonoLlvmCodeGen = struct {
         const dwarf_version = builder.metadataTuple(&.{
             behavior_max,
             (builder.metadataString("Dwarf Version") catch return error.OutOfMemory).toMetadata(),
-            builder.metadataConstant(builder.intConst(.i32, 4) catch return error.OutOfMemory) catch return error.OutOfMemory,
+            builder.metadataConstant(builder.intConst(.i32, @as(u32, if (self.source_checksums != null) 5 else 4)) catch return error.OutOfMemory) catch return error.OutOfMemory,
         }) catch return error.OutOfMemory;
         builder.addNamedMetadata(
             builder.string("llvm.module.flags") catch return error.OutOfMemory,
@@ -1400,16 +1407,40 @@ pub const MonoLlvmCodeGen = struct {
         count_var.setInitializer(builder.intConst(usize_ty, self.proc_registry.count()) catch return error.OutOfMemory, builder) catch return error.OutOfMemory;
     }
 
-    /// DIFile metadata for one source file table entry (interned by the
-    /// builder, so repeated calls are cheap).
+    /// DIFile metadata for one source file table entry, made once. The builder
+    /// makes two files of one name one file, so each is named by its path,
+    /// which no other file of the program has.
     fn debugFileFor(self: *MonoLlvmCodeGen, builder: *LlvmBuilder, file: collections.OptionalU32) Error!LlvmBuilder.Metadata {
-        const name = if (file.get()) |file_index|
-            self.store.sourceFileName(file_index)
-        else
-            "<roc-generated>";
+        const made = try self.debug_files.getOrPut(self.allocator, file);
+        if (made.found_existing) return made.value_ptr.*;
+        errdefer _ = self.debug_files.remove(file);
+        made.value_ptr.* = if (file.get()) |file_index| of_module: {
+            const entry = self.store.sourceFileEntry(file_index);
+            const path = try entry.debugPath(self.allocator);
+            defer self.allocator.free(path);
+            break :of_module try self.debugFileAt(builder, path, entry.module_identity);
+        } else try self.debugFileAt(builder, "<roc-generated>", null);
+        return made.value_ptr.*;
+    }
+
+    const md5_of_nothing = std.mem.toBytes(std.mem.nativeToBig(u128, 0xd41d8cd98f00b204e9800998ecf8427e));
+
+    /// DIFile metadata for `path`. The compilation directory is ".", so
+    /// nothing says where the program was compiled.
+    fn debugFileAt(self: *MonoLlvmCodeGen, builder: *LlvmBuilder, path: []const u8, module: ?[32]u8) Error!LlvmBuilder.Metadata {
+        const md5 = if (self.source_checksums) |checksums| md5: {
+            // A line table states a checksum for every file or for none, so
+            // a file that is no module states the checksum of no source.
+            const digest = if (module) |identity|
+                checksums.get(identity) orelse invariant("LLVM/codegen invariant violated: a source file has no checksum", .{})
+            else
+                md5_of_nothing;
+            break :md5 builder.metadataString(&std.fmt.bytesToHex(digest, .lower)) catch return error.OutOfMemory;
+        } else null;
         return builder.debugFile(
-            builder.metadataString(name) catch return error.OutOfMemory,
+            builder.metadataString(path) catch return error.OutOfMemory,
             builder.metadataString(".") catch return error.OutOfMemory,
+            md5,
         ) catch return error.OutOfMemory;
     }
 
@@ -17204,8 +17235,8 @@ test "issue 13146: debug locations name the file of their statement" {
     var layouts = try layout.Store.init(gpa, .u64);
     defer layouts.deinit();
     try store.setSourceFiles(&.{
-        .{ .name = "main", .qualified_name = "main", .module_identity = @splat(0) },
-        .{ .name = "Platform", .qualified_name = "pf.Platform", .module_identity = @splat(1) },
+        .{ .name = "main", .qualified_name = "main", .module_identity = @splat(0), .path = "main.roc" },
+        .{ .name = "Platform", .qualified_name = "pf.Platform", .module_identity = @splat(1), .path = "platform/Platform.roc" },
     });
     // An inlined callee with no location of its own (a compiler-generated
     // wrapper), whose code carries its call site's location.
@@ -17265,12 +17296,12 @@ test "issue 13146: debug locations name the file of their statement" {
 
     // Statement lines (7, 41, 9, 6) and call-site lines (4, 5).
     const expected = [_]struct { line: u32, file: []const u8 }{
-        .{ .line = 7, .file = "main" },
-        .{ .line = 4, .file = "main" },
-        .{ .line = 41, .file = "Platform" },
-        .{ .line = 5, .file = "main" },
-        .{ .line = 9, .file = "Platform" },
-        .{ .line = 6, .file = "main" },
+        .{ .line = 7, .file = "main.roc" },
+        .{ .line = 4, .file = "main.roc" },
+        .{ .line = 41, .file = "platform/Platform.roc" },
+        .{ .line = 5, .file = "main.roc" },
+        .{ .line = 9, .file = "platform/Platform.roc" },
+        .{ .line = 6, .file = "main.roc" },
     };
     for (expected) |entry| {
         const file = printedDebugLocationFile(ir.written(), entry.line) orelse return error.TestUnexpectedResult;
@@ -17305,6 +17336,107 @@ fn printedMetadataDef(ir: []const u8, id: []const u8) ?[]const u8 {
     const needle = std.fmt.bufPrint(&needle_buf, "\n{s} = ", .{id}) catch return null;
     const def = ir[(std.mem.find(u8, ir, needle) orelse return null) + 1 ..];
     return def[0 .. std.mem.findScalar(u8, def, '\n') orelse def.len];
+}
+
+test "issue 13155: files that share a module name are separate debug files" {
+    const gpa = std.testing.allocator;
+    var store = lir.LirStore.init(gpa);
+    defer store.deinit();
+    var layouts = try layout.Store.init(gpa, .u64);
+    defer layouts.deinit();
+    // An app and its platform, whose root modules are both `main`, and two
+    // files no program placed.
+    try store.setSourceFiles(&.{
+        .{ .name = "main", .qualified_name = "app.main", .module_identity = @splat(1), .path = "main.roc" },
+        .{ .name = "main", .qualified_name = "pf.main", .module_identity = @splat(2), .path = "platform/main.roc" },
+        .{ .name = "main", .qualified_name = "main", .module_identity = @splat(3) },
+        .{ .name = "main", .qualified_name = "main", .module_identity = @splat(4) },
+    });
+    const arg = try store.addLocal(.{ .layout_idx = .i64 });
+    const args = try store.addLocalSpan(&.{arg});
+    var entrypoints: [4]MonoLlvmCodeGen.Entrypoint = undefined;
+    const names = [_][]const u8{ "roc_0", "roc_1", "roc_2", "roc_3" };
+    for (&entrypoints, names, 0..) |*entrypoint, name, file| {
+        const body = try store.addCFStmt(.{ .ret = .{ .value = arg } }, .test_fixture);
+        const proc = try store.addProcSpec(.{
+            .name = lir.LIR.Symbol.fromRaw(file),
+            .identity = lir.LIR.ProcIdentity.forTest(@intCast(file + 1)),
+            .args = args,
+            .frame_locals = args,
+            .body = .some(body),
+            .ret_layout = .i64,
+        }, .{ .file = .some(@intCast(file)), .line = 133, .column = 1 });
+        entrypoint.* = .{ .symbol_name = name, .proc = proc, .arg_layouts = &.{.i64}, .ret_layout = .i64 };
+    }
+
+    const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux });
+    var codegen = MonoLlvmCodeGen.initForLinkedObject(gpa, &store, target);
+    defer codegen.deinit();
+    codegen.layout_store = &layouts;
+    codegen.emit_debug_info = true;
+    var ir: std.Io.Writer.Allocating = .init(gpa);
+    defer ir.deinit();
+    try codegen.printEntrypointModule("issue_13155", &entrypoints, &ir.writer);
+
+    for ([_][]const u8{
+        "main.roc",
+        "platform/main.roc",
+        "<roc-module>/0303030303030303030303030303030303030303030303030303030303030303/main.roc",
+        "<roc-module>/0404040404040404040404040404040404040404040404040404040404040404/main.roc",
+    }) |path| {
+        const file = try std.fmt.allocPrint(gpa, "!DIFile(filename: \"{s}\", directory: \".\"", .{path});
+        defer gpa.free(file);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ir.written(), file));
+    }
+}
+
+test "debug files state the checksum of their source" {
+    const gpa = std.testing.allocator;
+    var store = lir.LirStore.init(gpa);
+    defer store.deinit();
+    var layouts = try layout.Store.init(gpa, .u64);
+    defer layouts.deinit();
+    try store.setSourceFiles(&.{
+        .{ .name = "main", .qualified_name = "app.main", .module_identity = @splat(1), .path = "main.roc" },
+    });
+    const arg = try store.addLocal(.{ .layout_idx = .i64 });
+    const args = try store.addLocalSpan(&.{arg});
+    var entrypoints: [2]MonoLlvmCodeGen.Entrypoint = undefined;
+    const locs = [_]SourceLoc{ .{ .file = .some(0), .line = 3, .column = 1 }, .none };
+    for (&entrypoints, [_][]const u8{ "roc_located", "roc_generated" }, locs, 0..) |*entrypoint, name, loc, index| {
+        const proc = try store.addProcSpec(.{
+            .name = lir.LIR.Symbol.fromRaw(index),
+            .identity = lir.LIR.ProcIdentity.forTest(@intCast(index + 1)),
+            .args = args,
+            .frame_locals = args,
+            .body = .some(try store.addCFStmt(.{ .ret = .{ .value = arg } }, .test_fixture)),
+            .ret_layout = .i64,
+        }, loc);
+        entrypoint.* = .{ .symbol_name = name, .proc = proc, .arg_layouts = &.{.i64}, .ret_layout = .i64 };
+    }
+    var checksums: MonoLlvmCodeGen.SourceChecksums = .empty;
+    defer checksums.deinit(gpa);
+    try checksums.put(gpa, @splat(1), @splat(0xab));
+
+    const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux });
+    var codegen = MonoLlvmCodeGen.initForLinkedObject(gpa, &store, target);
+    defer codegen.deinit();
+    codegen.layout_store = &layouts;
+    codegen.emit_debug_info = true;
+    codegen.source_checksums = &checksums;
+    var ir: std.Io.Writer.Allocating = .init(gpa);
+    defer ir.deinit();
+    try codegen.printEntrypointModule("debug_checksums", &entrypoints, &ir.writer);
+
+    // The generated file states the MD5 of no bytes, as a DWARF 5 line table
+    // gives every file a checksum or none.
+    for ([_][]const u8{
+        "!DIFile(filename: \"main.roc\", directory: \".\", checksumkind: CSK_MD5, checksum: \"abababababababababababababababab\"",
+        "!DIFile(filename: \"<roc-generated>\", directory: \".\", checksumkind: CSK_MD5, checksum: \"d41d8cd98f00b204e9800998ecf8427e\"",
+        "!\"Dwarf Version\", i32 5}",
+    }) |expected| {
+        try std.testing.expect(std.mem.find(u8, ir.written(), expected) != null);
+    }
 }
 
 test "issue 13125: generated functions that call procs have debug subprograms" {

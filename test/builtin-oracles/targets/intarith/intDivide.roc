@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Fuzz
 import pf.Star
@@ -13,8 +13,9 @@ import IntModel
 ## truncated quotient and the signs. Every operation must allocate nothing.
 ##
 ## A crashing variant (division by zero, or a quotient that does not fit,
-## such as `lowest / -1`) cannot be observed in process, so it is called only
-## where the reference quotient exists and fits; `div_try` and `div_ceil_try`
+## such as `lowest / -1`) is called directly where the reference quotient
+## exists and fits, and verified to crash in an isolated child process via
+## `Star.expect_crash!` where it does not; `div_try` and `div_ceil_try` also
 ## pin those inputs. `rem_by` and `mod_by` of `lowest` by `-1` are 0, which
 ## fits, so they are called there.
 Input : { a : IntModel.Pick, b : IntModel.Pick }
@@ -138,6 +139,12 @@ check_with! = |w, input, div_try!, div_ceil_try!| {
 	witness!(judge(w, am, bm, { ..got, is_multiple_of: !got.is_multiple_of }), "is_multiple_of", "mutant:is_multiple_of inverted")
 	match division {
 		Err(DivByZero) => {
+			Star.expect_crash!("${name} div_by zero", || a.div_by(b))
+			Star.expect_crash!("${name} div_trunc_by zero", || a.div_trunc_by(b))
+			Star.expect_crash!("${name} div_floor_by zero", || a.div_floor_by(b))
+			Star.expect_crash!("${name} div_ceil_by zero", || a.div_ceil_by(b))
+			Star.expect_crash!("${name} rem_by zero", || a.rem_by(b))
+			Star.expect_crash!("${name} mod_by zero", || a.mod_by(b))
 			Star.mark!("${name} divide by zero")
 			witness!(judge(w, am, bm, { ..got, div_try: Value((w.of)(model.zero)) }), "div_try", "mutant:division by zero yields zero")
 			if (model.same)(am, model.zero) {
@@ -147,10 +154,18 @@ check_with! = |w, input, div_try!, div_ceil_try!| {
 		}
 		Ok(q) => {
 			if !q.trunc.fits {
+				Star.expect_crash!("${name} div_by overflow", || a.div_by(b))
+				Star.expect_crash!("${name} div_trunc_by overflow", || a.div_trunc_by(b))
 				Star.mark!("${name} lowest over minus one")
 				witness!(judge(w, am, bm, { ..got, div_try: Value(a) }), "div_try", "mutant:lowest over minus one wraps")
 				witness!(judge(w, am, bm, { ..got, div_ceil_try: Value(a) }), "div_ceil_try", "mutant:ceiling of lowest over minus one wraps")
 				Star.mark!("${name} rem of lowest by minus one")
+			}
+			if !q.floor.fits {
+				Star.expect_crash!("${name} div_floor_by overflow", || a.div_floor_by(b))
+			}
+			if !q.ceil.fits {
+				Star.expect_crash!("${name} div_ceil_by overflow", || a.div_ceil_by(b))
 			}
 			inexact = !(model.same)(q.rem, model.zero)
 			if inexact and !(model.same)(q.floor.value, q.trunc.value) {

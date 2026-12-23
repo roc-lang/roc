@@ -996,7 +996,8 @@ const Task = struct {
             const region: UnitImage.Region = @fromBackingInt(site.region);
             const kind: UnitImage.SiteKind = @fromBackingInt(site.kind);
             const out = context.regionOut(place, view, region);
-            const field = out[site.offset..][0..@intCast(UnitImage.kindWidth(kind))];
+            const offset = view.siteOffset(site);
+            const field = out[@intCast(offset)..][0..@intCast(UnitImage.kindWidth(kind))];
             const imported = site.target_region == UnitImage.import_target;
             const target = if (imported) addresses[site.target] else place.base(@fromBackingInt(site.target_region));
             // Every address in the link is image relative: a relative
@@ -1007,7 +1008,7 @@ const Task = struct {
                 .abs64, .abs32, .abs32s => targetIsAddress(site),
                 .pc32, .branch26, .page21, .pageoff12, .rva32 => false,
             };
-            const site_address = place.base(region) + site.offset;
+            const site_address = place.base(region) + offset;
             var value = @as(i64, @intCast(target)) + site.addend + @as(i64, if (absolute) @intCast(context.image_base) else 0);
             // A branch to an import beyond its reach takes the import's
             // veneer; the layout keeps the app region within reach of the

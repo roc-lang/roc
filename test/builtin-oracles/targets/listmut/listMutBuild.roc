@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
@@ -193,7 +193,13 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 				result = value ?? crash "insert rejected an index within the list"
 				new = { value: v, id: ListMut.next_id(cells) }
 				expected = cells.sublist({ start: 0, len: i }).concat([new]).concat(cells.sublist({ start: i, len: n }))
-				contract = { calls: 1, released: 0, discarded: 0, out_block: result.capacity() > 0, lingering: 0 }
+				contract = {
+					calls: if ((info.storage == Whole or info.storage == Unknown) and info.spare >= 1) 0 else 1,
+					released: 0,
+					discarded: 0,
+					out_block: result.capacity() > 0,
+					lingering: 0,
+				}
 				ListMut.check_content(result, ListMut.cell_values(expected), kind, "insert")
 				ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "insert", stats)
 				ListMut.footprint_mutants!(info, contract, stats)
@@ -220,7 +226,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 			Star.mark!(ListMut.shape_goal(shape))
 			{ value, stats } = Star.measure!("rev", || list.rev())
 			expected = reversed(cells)
-			contract = { calls: 1, released: 0, discarded: 0, out_block: value.capacity() > 0, lingering: 0 }
+			contract = { calls: if (info.storage == Aliased and n > 0) 1 else 0, released: 0, discarded: 0, out_block: value.capacity() > 0, lingering: 0 }
 			ListMut.check_content(value, ListMut.cell_values(expected), kind, "rev")
 			ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "rev", stats)
 			ListMut.footprint_mutants!(info, contract, stats)
@@ -432,6 +438,7 @@ cases : List({ name : Str, case : Case })
 cases = [
 	{ name: "empty", case: { values: [], steps: [Insert(Front(0), 100), Rev, Intersperse(101), ChunksOf(2), FromIter(Forward), FromIter(Unsized), Join([], False), Insert(Front(1), 102)].map(|op| { shape: Exact, op }) } },
 	{ name: "single", case: { values: [7], steps: across(Intersperse(110)).concat(across(Rev)) } },
+	{ name: "rev zero and one", case: { values: [], steps: across(Rev).concat([{ shape: Exact, op: Insert(Front(0), 77) }, { shape: Shared, op: Rev }, { shape: Spare(3), op: Rev }]) } },
 	{ name: "insert ends", case: { values: ten, steps: across(Insert(Front(0), 120)).concat(across(Insert(Past(0), 121))).concat(across(Insert(Past(1), 122))) } },
 	{ name: "rev and intersperse", case: { values: ten, steps: across(Rev).concat(across(Intersperse(130))) } },
 	{ name: "chunks of nothing", case: { values: [], steps: [ChunksOf(2), ChunksOf(0)].map(|op| { shape: Exact, op }) } },

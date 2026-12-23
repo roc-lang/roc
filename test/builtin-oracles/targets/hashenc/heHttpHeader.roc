@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
@@ -77,9 +77,16 @@ other_space = |n| match n % 16 {
 }
 
 ## The value text of a line, before padding.
+## When `ws` bits 6-7 are non-zero, emit non-`1*DIGIT` integer literals
+## (`2_7`, `+1`, `0x1`, `1e2`, etc.) that RFC 9110 `U64` parsing must reject.
 value_of : Line -> Str
 value_of = |line| {
 	n = line.case.shr_wrap(8)
+	if (line.ws // 64) % 4 != 0 {
+		non_digits = ["2_7", "+1", "-0", "0x1", "0X1", "0b1", "0o1", "1e2", "1E+2", "1 2"]
+		idx = ((line.shape // 16) % 8).to_u64() + ((line.ws // 64) % 4).to_u64() * 3
+		return non_digits.get(idx % non_digits.len()) ?? "2_7"
+	}
 	match (line.shape // 16) % 8 {
 		0 => body(line.value)
 		1 => digit_text(n)
@@ -440,6 +447,10 @@ test! = |input| {
 					if has_other_space(line) {
 						Star.mark!("non-OWS whitespace in a number output")
 					}
+					if judge(expected, Ok(0.U64)) != AcceptedBad {
+						crash "accepting non-digit integer went undetected"
+					}
+					Star.mark!("mutant:roc integer literal accepted")
 				}
 			}
 		}
@@ -503,6 +514,14 @@ property = Fuzz.target_with!({
 		example("no-break space in a string output", [lnw(1, 0, "value", 0x0F, 0x3A)], 0, 1),
 		example("line separator in a number output", [lnw(8, 1 + 99 * 256, "", 0x95, 0x1C)], 1, 2),
 		example("23 and 24 byte values with colons", [ln(0, 4200 * 256, "", 0x11), ln(1, 0, "twenty-three-byte:value", 0x01), ln(2, 0, "twenty-four-byte:value!!", 0x01)], 1, 0),
+		example("underscore in content-length (2_7)", [lnw(0, 0, "", 0x00, 0x40), ln(1, 0, "h", 0), ln(2, 0, "i", 0)], 1, 0),
+		example("plus sign in content-length (+1)", [lnw(0, 0, "", 0x10, 0x40), ln(1, 0, "h", 0), ln(2, 0, "i", 0)], 1, 0),
+		example("hex prefix in content-length (0x1)", [lnw(0, 0, "", 0x00, 0x80), ln(1, 0, "h", 0), ln(2, 0, "i", 0)], 1, 0),
+		example("exponent in content-length (1e2)", [lnw(0, 0, "", 0x40, 0x80), ln(1, 0, "h", 0), ln(2, 0, "i", 0)], 1, 0),
+		example("bare 2_7 number output", [lnw(0, 0, "", 0x80, 0x40)], 1, 2),
+		example("bare +1 number output", [lnw(0, 0, "", 0x90, 0x40)], 1, 2),
+		example("bare 0x1 number output", [lnw(0, 0, "", 0x80, 0x80)], 1, 2),
+		example("bare 1e2 number output", [lnw(0, 0, "", 0xC0, 0x80)], 1, 2),
 	],
 	test!: |input| {
 		utf8_nul = "content-length:7\r\nhost: café-🦆:8080 \r\nx-request-id:a\u(0000)b:c\r\n"
@@ -516,10 +535,23 @@ property = Fuzz.target_with!({
 		if str_utf8 != Ok("café-🦆:8080\u(0000)tail") {
 			crash "UTF-8/NUL/colon Str header parse failed: ${Str.inspect(str_utf8)}"
 		}
+		# Strict RFC 9110 `1*DIGIT` U64 rejection of Roc integer literal forms (#14054).
+		for bad_tok in ["2_7", "+1", "-0", "-1", "0x1", "0X1", "0b1", "0B1", "0o1", "0O1", "1e2", "1E2", "1e+2", "1e-0", "1 2"] {
+			bad_u64 : Try(U64, [BadHeader, MissingHeader(Str)])
+			bad_u64 = Encoding.HttpHeader.parse(bad_tok)
+			bad_rec : Try({ content_length : U64, host : Str }, [BadHeader, MissingHeader(Str)])
+			bad_rec = Encoding.HttpHeader.parse("Content-Length: ${bad_tok}\r\nHost: x\r\n")
+			bad_rec_missing : Try({ content_length : U64, host : Str }, [BadHeader, MissingHeader(Str)])
+			bad_rec_missing = Encoding.HttpHeader.parse("Content-Length: ${bad_tok}")
+			if bad_u64 != Err(BadHeader) or bad_rec != Err(BadHeader) or bad_rec_missing != Err(BadHeader) {
+				crash "RFC 9110 U64 accepted non-digit integer ${Str.inspect(bad_tok)}: u64=${Str.inspect(bad_u64)}, rec=${Str.inspect(bad_rec)}, missing=${Str.inspect(bad_rec_missing)}"
+			}
+		}
+		Star.mark!("rfc9110 non-digit integer rejected")
 		test!(input)
 	},
 	show: Str.inspect,
-}).with_goals(["parse record", "parse string", "parse number", "record value", "caseless names", "text after the blank line", "bad header", "missing header", "several missing headers", "repeated header", "string output", "number output", "number output rejected", "non-OWS whitespace kept", "non-OWS whitespace in a bad header", "non-OWS whitespace in a string output", "non-OWS whitespace in a number output", "mutant:untrimmed value", "mutant:trim every whitespace", "mutant:case-sensitive names", "mutant:skip lines without a colon", "mutant:undashed missing name", "mutant:wrong number"])
+}).with_goals(["parse record", "parse string", "parse number", "record value", "caseless names", "text after the blank line", "bad header", "missing header", "several missing headers", "repeated header", "string output", "number output", "number output rejected", "non-OWS whitespace kept", "non-OWS whitespace in a bad header", "non-OWS whitespace in a string output", "non-OWS whitespace in a number output", "rfc9110 non-digit integer rejected", "mutant:untrimmed value", "mutant:trim every whitespace", "mutant:case-sensitive names", "mutant:skip lines without a colon", "mutant:undashed missing name", "mutant:wrong number", "mutant:roc integer literal accepted"])
 
 ## Parsing time grows linearly with the number of skipped header lines.
 skipped = Bench.workload({

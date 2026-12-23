@@ -133,6 +133,32 @@ pub const Digests = struct {
         return self.artifacts.get(key) orelse base.invariant("a module of a link imports a module outside it", .{});
     }
 
+    /// The path debug information gives each module's file
+    /// (`base.SourceFileEntry.debugPath`), by the name the link's units know
+    /// the module by. The path of a file with no place names its content
+    /// identity, as it does in a whole program, and not that name. Allocated
+    /// in `arena`.
+    pub fn sourcePaths(self: *Digests, arena: Allocator) Allocator.Error!std.AutoHashMapUnmanaged([32]u8, []const u8) {
+        self.link_mutex.lockUncancelable(self.io);
+        defer self.link_mutex.unlock(self.io);
+        var paths: std.AutoHashMapUnmanaged([32]u8, []const u8) = .empty;
+        var modules = self.artifacts.iterator();
+        while (modules.next()) |module| {
+            const artifact = module.value_ptr.*;
+            const env = artifact.moduleEnvConst();
+            const file: base.SourceFileEntry = .{
+                .name = env.module_name,
+                .qualified_name = env.qualifiedModuleName(),
+                .module_identity = artifact.module_identity.stable_hash,
+                .path = env.source_path,
+            };
+            // Modules of one name have one content, and the coordinator gave
+            // those one place.
+            try paths.put(arena, self.module_names.get(module.key_ptr.*).?, try file.debugPath(arena));
+        }
+        return paths;
+    }
+
     pub fn deinit(self: *Digests) void {
         self.names.deinit(self.gpa);
         self.artifacts.deinit(self.gpa);

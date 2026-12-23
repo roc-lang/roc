@@ -561,6 +561,8 @@ pub const BodyPrefix = struct {
     source_file_ends: u32,
     source_file_qualified_bytes: u32,
     source_file_qualified_ends: u32,
+    source_file_path_bytes: u32,
+    source_file_path_ends: u32,
     source_file_identities: u32,
 };
 
@@ -694,6 +696,8 @@ pub fn captureBodyPrefix(self: *const Self) BodyPrefix {
         .source_file_ends = @intCast(self.source_file_ends.len()),
         .source_file_qualified_bytes = @intCast(self.source_file_qualified_bytes.len()),
         .source_file_qualified_ends = @intCast(self.source_file_qualified_ends.len()),
+        .source_file_path_bytes = @intCast(self.source_file_path_bytes.len()),
+        .source_file_path_ends = @intCast(self.source_file_path_ends.len()),
         .source_file_identities = @intCast(self.source_file_identities.len()),
     };
 }
@@ -723,6 +727,8 @@ pub fn captureBodyShard(self: *const Self, prefix: BodyPrefix) AppendBodyError!B
             self.source_file_ends.len() != 0 or
             self.source_file_qualified_bytes.len() != 0 or
             self.source_file_qualified_ends.len() != 0 or
+            self.source_file_path_bytes.len() != 0 or
+            self.source_file_path_ends.len() != 0 or
             self.source_file_identities.len() != 0)
         {
             return error.UnsupportedShardMetadata;
@@ -750,6 +756,8 @@ pub fn captureBodyShard(self: *const Self, prefix: BodyPrefix) AppendBodyError!B
         prefix.source_file_ends > self.source_file_ends.len() or
         prefix.source_file_qualified_bytes > self.source_file_qualified_bytes.len() or
         prefix.source_file_qualified_ends > self.source_file_qualified_ends.len() or
+        prefix.source_file_path_bytes > self.source_file_path_bytes.len() or
+        prefix.source_file_path_ends > self.source_file_path_ends.len() or
         prefix.source_file_identities > self.source_file_identities.len())
     {
         return error.InvalidBodyPrefix;
@@ -764,6 +772,8 @@ pub fn captureBodyShard(self: *const Self, prefix: BodyPrefix) AppendBodyError!B
         prefix.source_file_ends != self.source_file_ends.len() or
         prefix.source_file_qualified_bytes != self.source_file_qualified_bytes.len() or
         prefix.source_file_qualified_ends != self.source_file_qualified_ends.len() or
+        prefix.source_file_path_bytes != self.source_file_path_bytes.len() or
+        prefix.source_file_path_ends != self.source_file_path_ends.len() or
         prefix.source_file_identities != self.source_file_identities.len())
     {
         return error.UnsupportedShardMetadata;
@@ -1123,6 +1133,10 @@ source_file_ends: GuardedList.List(u32, "LirStore.source_file_ends"),
 /// Display data that tells apart same-named modules of different packages.
 source_file_qualified_bytes: GuardedList.List(u8, "LirStore.source_file_qualified_bytes"),
 source_file_qualified_ends: GuardedList.List(u32, "LirStore.source_file_qualified_ends"),
+/// Where debug information says each source file table entry is
+/// (`base.SourceFileEntry.path`), flattened the same way.
+source_file_path_bytes: GuardedList.List(u8, "LirStore.source_file_path_bytes"),
+source_file_path_ends: GuardedList.List(u32, "LirStore.source_file_path_ends"),
 /// Deep module content identity per source file table entry. Module identity
 /// comparisons ("does this failed statement belong to the finalized
 /// module?") must use these, never names.
@@ -1213,6 +1227,8 @@ pub fn init(allocator: Allocator) Self {
         .source_file_ends = .empty,
         .source_file_qualified_bytes = .empty,
         .source_file_qualified_ends = .empty,
+        .source_file_path_bytes = .empty,
+        .source_file_path_ends = .empty,
         .source_file_identities = .empty,
         .lowering_module_identities = .empty,
         .cf_stmt_sources = .empty,
@@ -1310,6 +1326,8 @@ pub fn deinit(self: *Self) void {
     self.source_file_ends.deinit(self.allocator);
     self.source_file_qualified_bytes.deinit(self.allocator);
     self.source_file_qualified_ends.deinit(self.allocator);
+    self.source_file_path_bytes.deinit(self.allocator);
+    self.source_file_path_ends.deinit(self.allocator);
     self.source_file_identities.deinit(self.allocator);
     self.lowering_module_identities.deinit(self.allocator);
     self.cf_stmt_sources.deinit(self.allocator);
@@ -1408,6 +1426,8 @@ pub fn setSourceFiles(self: *Self, files: []const base.SourceFileEntry) Allocato
         try self.source_file_ends.append(self.allocator, @intCast(self.source_file_bytes.len()));
         try self.source_file_qualified_bytes.appendSlice(self.allocator, file.qualified_name);
         try self.source_file_qualified_ends.append(self.allocator, @intCast(self.source_file_qualified_bytes.len()));
+        try self.source_file_path_bytes.appendSlice(self.allocator, file.path);
+        try self.source_file_path_ends.append(self.allocator, @intCast(self.source_file_path_bytes.len()));
         try self.source_file_identities.append(self.allocator, file.module_identity);
     }
 }
@@ -1432,6 +1452,25 @@ pub fn sourceFileQualifiedName(self: *const Self, file: u32) []const u8 {
     const end = self.source_file_qualified_ends.get(file);
     const start = if (file == 0) 0 else self.source_file_qualified_ends.get(file - 1);
     return self.source_file_qualified_bytes.unsafeRawItemsForView()[start..end];
+}
+
+/// Where debug information says one source file table entry is, empty for a
+/// file no program placed (`base.SourceFileEntry.path`).
+pub fn sourceFilePath(self: *const Self, file: u32) []const u8 {
+    if (self.body_coordinator) |coordinator| return coordinator.sourceFilePath(file);
+    const end = self.source_file_path_ends.get(file);
+    const start = if (file == 0) 0 else self.source_file_path_ends.get(file - 1);
+    return self.source_file_path_bytes.unsafeRawItemsForView()[start..end];
+}
+
+/// One source file table entry, borrowed from the store.
+pub fn sourceFileEntry(self: *const Self, file: u32) base.SourceFileEntry {
+    return .{
+        .name = self.sourceFileName(file),
+        .qualified_name = self.sourceFileQualifiedName(file),
+        .module_identity = self.sourceFileModuleIdentity(file),
+        .path = self.sourceFilePath(file),
+    };
 }
 
 /// What generated code failing at `stmt` means beyond a crash there, or null
@@ -3318,7 +3357,7 @@ test "source file table stores names and module identity per entry" {
     // module identity, never by name.
     try store.setSourceFiles(&.{
         .{ .name = "Cfg", .qualified_name = "app.Cfg", .module_identity = @splat(1) },
-        .{ .name = "Cfg", .qualified_name = "pf.Cfg", .module_identity = @splat(2) },
+        .{ .name = "Cfg", .qualified_name = "pf.Cfg", .module_identity = @splat(2), .path = "platform/Cfg.roc" },
         .{ .name = "Utils", .qualified_name = "app.Utils", .module_identity = @splat(3) },
     });
 
@@ -3329,6 +3368,9 @@ test "source file table stores names and module identity per entry" {
     try std.testing.expectEqualStrings("app.Cfg", store.sourceFileQualifiedName(0));
     try std.testing.expectEqualStrings("pf.Cfg", store.sourceFileQualifiedName(1));
     try std.testing.expectEqualStrings("app.Utils", store.sourceFileQualifiedName(2));
+    try std.testing.expectEqualStrings("", store.sourceFilePath(0));
+    try std.testing.expectEqualStrings("platform/Cfg.roc", store.sourceFilePath(1));
+    try std.testing.expectEqualStrings("", store.sourceFilePath(2));
     try std.testing.expectEqual(@as([32]u8, @splat(1)), store.sourceFileModuleIdentity(0));
     try std.testing.expectEqual(@as([32]u8, @splat(2)), store.sourceFileModuleIdentity(1));
     try std.testing.expectEqual(@as([32]u8, @splat(3)), store.sourceFileModuleIdentity(2));

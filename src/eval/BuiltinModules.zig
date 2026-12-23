@@ -47,6 +47,7 @@ pub const BuiltinModules = struct {
 
         var builtin_module = try builtin_static.moduleView(allocator, compiled_builtins.builtin_bin[0..], "Builtin", compiled_builtins.builtin_source);
         errdefer builtin_module.deinit();
+        builtin_module.env.source_path = base.source_root.builtin ++ "/Builtin.roc";
 
         if (base.checks_cache_contents and !builtin_static.builtinIndicesMatch(builtin_module.env, indices)) {
             base.invariant("the embedded Builtin indices do not name the embedded Builtin module's declarations", .{});

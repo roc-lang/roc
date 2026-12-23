@@ -176,4 +176,28 @@ DictModel :: {}.{
 			}
 		OraclePolicy.when_boxy(adjusted, stats)
 	}
+
+	## Refcounted `List(U64)` keys with plain `U8` values for dead-binding
+	## and shared-table mutation checks (`#13722`).
+	list_keys : Shape(List(U64), U8)
+	list_keys = {
+		name: "list_keys",
+		key: |r| [r.to_u64(), r.to_u64() + 100],
+		value: |r| r,
+		key_raw: |xs| match xs {
+			[a, b] if a < 256 and b == a + 100 => a.to_u8_wrap()
+			_ => crash "a List(U64) key lost its shape"
+		},
+		value_raw: |r| r,
+		show_key: |r| "[${r.to_str()}, ${(r.to_u64() + 100).to_str()}]",
+		show_value: |r| r.to_str(),
+	}
+
+	## >6-entry seed-0 static `Dict` constant compiled into static storage
+	## (`STATIC-SEED`), used to verify runtime reseeding and CoW isolation.
+	static_seed_pairs : List((U8, U8))
+	static_seed_pairs = [(10, 100), (11, 101), (12, 102), (13, 103), (14, 104), (15, 105), (16, 106), (17, 107)]
+
+	static_seed_dict : Dict(U8, U8)
+	static_seed_dict = Dict.from_list([(10, 100), (11, 101), (12, 102), (13, 103), (14, 104), (15, 105), (16, 106), (17, 107)])
 }

@@ -27,6 +27,7 @@ comptime {
 pub const RegionInfo = @import("RegionInfo.zig");
 pub const SourceLoc = @import("source_loc.zig").SourceLoc;
 pub const SourceFileEntry = @import("source_loc.zig").SourceFileEntry;
+pub const source_root = @import("source_loc.zig").source_root;
 pub const StagedSourceMap = @import("source_loc.zig").StagedSourceMap;
 pub const Scratch = @import("Scratch.zig").Scratch;
 pub const parallel = @import("parallel.zig");

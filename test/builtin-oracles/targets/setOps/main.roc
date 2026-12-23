@@ -1,4 +1,4 @@
-app [target] { model: "../../set-model/main.roc", pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { model: "../../set-model/main.roc", pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Fuzz
 import pf.Star
@@ -52,6 +52,53 @@ table = |shift, fresh| {
 	|raw| items.get((raw.minus_wrap(shift) % 32).to_u64()) ?? crash "missing representative"
 }
 
+static_seed_set : Set(U8)
+static_seed_set = Set.from_list([10, 11, 12, 13, 14, 15, 16, 17])
+
+check_hardening! : U8 => {}
+check_hardening! = |shift| {
+	# `#14056`: `Set.reserve` -> `ReserveAgain` list-header uniqueness check.
+	s0 = Set.with_capacity(4).insert(fresh_str(shift)).insert(fresh_str(shift.plus_wrap(1)))
+	s1 = s0.reserve(8)
+	alias = s1
+	s2 = s1.reserve(24)
+	if s2.capacity() < s2.len() + 24 or alias.len() != 2 or !alias.contains(fresh_str(shift)) or s2 != alias {
+		crash "Set.reserve ReserveAgain failed uniqueness or capacity"
+	}
+	s_uniq = Set.with_capacity(4).insert(fresh_str(shift.plus_wrap(2))).reserve(8).reserve(24)
+	if s_uniq.capacity() < 25 or !s_uniq.contains(fresh_str(shift.plus_wrap(2))) {
+		crash "unique Set.reserve ReserveAgain failed"
+	}
+
+	# `#13748`: ZST `Set({})`.
+	z0 : Set({})
+	z0 = if (shift % 2 == 0) Set.single({}) else Set.empty()
+	z1 = z0.insert({})
+	z_union = z1.union(Set.single({}))
+	z_inter = z1.intersection(Set.single({}))
+	z_diff = z1.difference(Set.single({}))
+	if z_union.len() != 1 or z_inter.len() != 1 or !z_diff.is_empty() or !z1.remove({}).is_empty() or !z1.clear().is_empty() {
+		crash "ZST Set({}) ops failed"
+	}
+
+	# `RM+D` #3: >6-entry seed-0 static `Set` constant branched into runtime churn.
+	k_rt = 10 + (shift % 8)
+	s_churn = static_seed_set.insert(20 + (shift % 5)).remove(k_rt).union(Set.single(30)).difference(Set.single(12))
+	if static_seed_set.len() != 8 or !static_seed_set.contains(k_rt) {
+		crash "static seed-0 Set constant mutated under runtime churn"
+	}
+	if Set.from_list(s_churn.to_list()) != s_churn or s_churn != Set.from_list(s_churn.to_list()) {
+		crash "static seed-0 Set runtime churn failed bidirectional from_list/to_list"
+	}
+	if static_seed_set == s_churn {
+		crash "static seed mutation went undetected"
+	}
+	Star.mark!("reserve again")
+	Star.mark!("zst set")
+	Star.mark!("static seed set")
+	Star.mark!("mutant:static seed mutated")
+}
+
 ## Each item shape runs the whole model: shared table members through the
 ## operation sequence, and freshly built unique members in every replay.
 check! : Model.Input => {}
@@ -70,6 +117,7 @@ check! = |input| {
 	Star.mark!("shape List(Str)")
 	run_shape!(120000, table(shift, fresh_dict), fresh_dict, dict_key, dict_key)
 	Star.mark!("shape Dict(Str, List(Str))")
+	check_hardening!(shift)
 }
 
 measure! : Str, (() -> Set(item)) => Model.Cost(item)
@@ -90,7 +138,7 @@ property = Fuzz.target_with!({
 		Fuzz.keep
 	},
 	show: Str.inspect,
-}).with_goals(Model.goals.concat(["shape U8", "shape Str", "shape List(Str)", "shape Dict(Str, List(Str))"]))
+}).with_goals(Model.goals.concat(["shape U8", "shape Str", "shape List(Str)", "shape Dict(Str, List(Str))", "reserve again", "zst set", "static seed set", "mutant:static seed mutated"]))
 
 target = Star.suite([
 	property,

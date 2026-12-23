@@ -927,7 +927,7 @@ const Task = struct {
             const region: UnitImage.Region = @fromBackingInt(site.region);
             const kind: UnitImage.SiteKind = @fromBackingInt(site.kind);
             // A field in the block sits where its atom moved to.
-            const offset: u64 = if (site.atom.get()) |atom| site.offset - place.shift(view, atom) else site.offset;
+            const offset: u64 = if (site.atom.get()) |atom| site.offset - place.shift(view, atom) else view.siteOffset(site);
             const site_address = place.base(region) + offset;
             const out = context.regionOut(place, view, region);
             const field = out[@intCast(offset)..][0..@intCast(UnitImage.kindWidth(kind))];

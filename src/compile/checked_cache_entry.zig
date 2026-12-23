@@ -269,6 +269,8 @@ pub fn restoreTyping(context: *Context, env: *ModuleEnv) Allocator.Error!?check.
     };
     try check.CheckingDependencies.bindOwners(&cached, &context.scope);
     cached.qualified_module_name = env.qualified_module_name;
+    cached.source_path = env.source_path;
+    cached.source_md5 = env.source_md5;
     cached.staged_source_map = env.staged_source_map;
     // The metadata returned below also reads the entry, which lives as
     // long as the environment.

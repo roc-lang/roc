@@ -47,10 +47,43 @@ pub const SourceLoc = extern struct {
 /// location belong to that module?") must use `module_identity`: names are
 /// display data, and identical modules in different packages are one source
 /// file with one identity.
+///
+/// `path` is what debug information names the file by (`debugPath`).
 pub const SourceFileEntry = struct {
     name: []const u8,
     qualified_name: []const u8,
     module_identity: [32]u8,
+    /// Where the file is, with `/` separators, never as a path of the machine
+    /// that compiled it: relative to the directory of the program's root file,
+    /// or under one of the `source_root` names (design.md "Source Files In
+    /// Debug Information"). Empty for a file no program placed, as in a cached
+    /// module unit, which outlives the program that compiled it.
+    path: []const u8 = "",
+
+    /// The path debug information gives this file, owned by the caller. Two
+    /// files of one program never share it: a file with no place is named by
+    /// its content identity, which tells it apart from every other file
+    /// without saying where it is.
+    pub fn debugPath(self: SourceFileEntry, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
+        if (self.path.len != 0) return allocator.dupe(u8, self.path);
+        return std.fmt.allocPrint(allocator, source_root.unplaced ++ "/{x}/{s}.roc", .{ &self.module_identity, self.name });
+    }
+};
+
+/// The directories debug information puts source files under that are not found
+/// from the program's own directory. The angle brackets say that they are
+/// names and not directories; a debugger's path map replaces one prefix to
+/// find all the files under it.
+pub const source_root = struct {
+    /// The compiler's builtin module.
+    pub const builtin = "<roc-builtin>";
+    /// Packages from URLs, each under its content hash, as the package cache
+    /// lays them out.
+    pub const packages = "<roc-packages>";
+    /// Platforms the compiler supplies.
+    pub const platform = "<roc-platform>";
+    /// Modules named by content, each under its identity in hex.
+    pub const unplaced = "<roc-module>";
 };
 
 /// How a staged copy of a file lines up with the file the user wrote. The CLI
@@ -73,6 +106,19 @@ pub const StagedSourceMap = struct {
         return line_idx - self.header_lines;
     }
 };
+
+test "debug paths tell apart files that share a name" {
+    const gpa = std.testing.allocator;
+    const placed: SourceFileEntry = .{ .name = "Text", .qualified_name = "pf.Text", .module_identity = @splat(1), .path = "platform/Text.roc" };
+    const placed_path = try placed.debugPath(gpa);
+    defer gpa.free(placed_path);
+    try std.testing.expectEqualStrings("platform/Text.roc", placed_path);
+
+    const unplaced: SourceFileEntry = .{ .name = "Text", .qualified_name = "Text", .module_identity = @splat(0xab) };
+    const unplaced_path = try unplaced.debugPath(gpa);
+    defer gpa.free(unplaced_path);
+    try std.testing.expectEqualStrings("<roc-module>/abababababababababababababababababababababababababababababababab/Text.roc", unplaced_path);
+}
 
 test "StagedSourceMap maps the user's lines and drops the staged wiring" {
     const map: StagedSourceMap = .{ .header_lines = 6, .footer_start = 100 };

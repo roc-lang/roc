@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Fuzz
 import pf.Star
@@ -241,6 +241,68 @@ check_decode! = |c|
 		},
 	)
 
+## Destructured Bool binder vs bare False join (#13812), mixed bare/qualified
+## match, and Bool <-> [False, True] dyn_adapt coercion (RM+D #5).
+destruct_join : (Bool, Bool) -> Bool
+destruct_join = |pair| {
+	(lhs, rhs) = pair
+	if (rhs) lhs else False
+}
+
+bool_to_tags : Bool -> [False, True]
+bool_to_tags = |x| if (x) True else False
+
+tags_to_bool : [False, True] -> Bool
+tags_to_bool = |t| match t {
+	True => Bool.True
+	False => Bool.False
+}
+
+poly_flag_row = |pick, x| if (pick) True else x
+
+mixed_bool_match : Bool -> U8
+mixed_bool_match = |x| match x {
+	Bool.True => 1
+	False => 0
+}
+
+check_join_adapt! : Case => {}
+check_join_adapt! = |c|
+	TryProbe.balanced!(
+		"bool join adapt",
+		|| {
+			a = c.a
+			b = c.b
+			before = Star.live_alloc_count!()
+			r = Star.measure!(
+				"join adapt",
+				|| {
+					joined = destruct_join((a, b))
+					round = tags_to_bool(bool_to_tags(joined))
+					v_closed : [False, True]
+					v_closed = poly_flag_row(a, False)
+					v_open : [False, True, Extra(U8)]
+					v_open = poly_flag_row(a, Extra(c.lead))
+					open_bit = match v_open {
+						True => 1.U8
+						False => 0.U8
+						Extra(_) => 2.U8
+					}
+					(round, tags_to_bool(v_closed), mixed_bool_match(round), open_bit)
+				},
+			)
+			after = Star.live_alloc_count!()
+			(joined_round, closed_round, matched_bit, open_bit) = r.value
+			expected_joined = if (b) bit(a) else 0
+			ok = bit(joined_round) == expected_joined and bit(closed_round) == bit(a) and matched_bit == expected_joined and open_bit == (if (a) 1 else 2)
+			TryProbe.verify!("join adapt", ok, { before, after, stats: r.stats }, 0, 0)
+			if a and b {
+				TryProbe.defect!("mutant:bare false join", 0 == expected_joined)
+			}
+			Star.mark!("bool join adapt")
+		},
+	)
+
 test! : Case => Fuzz.Outcome
 test! = |c| {
 	if c.tag.len() > 5 or c.tail.len() > 40 {
@@ -250,6 +312,7 @@ test! = |c| {
 	check_hash!(c)
 	check_encode!(c)
 	check_decode!(c)
+	check_join_adapt!(c)
 	# The case stays owned here until every check is done, so no check's
 	# baseline sees its blocks released by an early last use.
 	kept = TryProbe.fence!(c)
@@ -284,6 +347,7 @@ target = Fuzz.target_with!({
 	"decode",
 	"decode accepted",
 	"decode rejected",
+	"bool join adapt",
 	"false false",
 	"false true",
 	"true false",
@@ -299,4 +363,5 @@ target = Fuzz.target_with!({
 	"mutant:unconsumed source",
 	"mutant:extra call",
 	"mutant:alias write",
+	"mutant:bare false join",
 ])

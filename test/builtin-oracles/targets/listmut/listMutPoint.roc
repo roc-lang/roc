@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
@@ -355,15 +355,292 @@ step! = |{ shape, op }, values, carried, kind| {
 	next
 }
 
+rodata_u64 : List(U64)
+rodata_u64 = [10, 11, 12, 13, 14]
+
+rodata_str : List(Str)
+rodata_str = [
+	"static-rodata-alpha-longer-than-24",
+	"static-rodata-beta-longer-than-24",
+	"static-rodata-gamma-longer-than-24",
+]
+
+rodata_nested : List(List(Str))
+rodata_nested = [
+	["static-nested-alpha-longer-than-24"],
+	[],
+	["static-nested-beta-longer-than-24", "static-nested-gamma-longer-than-24"],
+]
+
+rodata_zst : List({})
+rodata_zst = [{}, {}, {}]
+
+rodata_single_str : List(Str)
+rodata_single_str = ["static-single-str-longer-than-24-bytes"]
+
+static_cap_empty : List(U64)
+static_cap_empty = List.with_capacity(12)
+
+static_cap_seeded : List(U64)
+static_cap_seeded = List.with_capacity(12).append(10).append(11)
+
+static_cap_str : List(Str)
+static_cap_str = List.with_capacity(10).append("static-cap-elem-longer-than-24")
+
+static_rodata_checks! : U64 => {}
+static_rodata_checks! = |salt| {
+	v = 500 + salt
+	s1 = "runtime-rodata-1-longer-than-24-${salt.to_str()}"
+	s2 = "runtime-rodata-2-longer-than-24-${salt.to_str()}"
+
+	# Reads on .rodata static literals allocate nothing.
+	idx_u64 = salt % 5
+	expected_u64 = 10 + idx_u64
+	r_u64 = Star.start_measure!("rodata read u64")
+	got_u64 = (rodata_u64.get(idx_u64), rodata_u64.first(), rodata_u64.last(), rodata_u64.get_wrap(7 + idx_u64))
+	r_u64_stats = r_u64.finish!()
+	if got_u64 != (Ok(expected_u64), Ok(10), Ok(14), Ok(10 + (7 + idx_u64) % 5)) or OraclePolicy.lss_violated(r_u64_stats.allocs + r_u64_stats.reallocs != 0) {
+		crash "rodata read u64 failed: ${Str.inspect(r_u64_stats)}"
+	}
+
+	# Mutating .rodata copies once and hands back a result_unique list whose
+	# chained write runs in place with 0 allocations.
+	w1 = Star.start_measure!("rodata set u64")
+	copied_u64 = rodata_u64.set(1, v) ?? crash "rodata u64 set"
+	w1_stats = w1.finish!()
+	w2 = Star.start_measure!("rodata chained set u64")
+	chained_u64 = copied_u64.set(3, v + 1) ?? crash "rodata u64 chained set"
+	w2_stats = w2.finish!()
+	if OraclePolicy.lss_violated(w1_stats.allocs + w1_stats.reallocs != 1 or w2_stats.allocs + w2_stats.reallocs != 0) {
+		crash "rodata u64 set/chain allocs wrong: ${Str.inspect(w1_stats)} / ${Str.inspect(w2_stats)}"
+	}
+	if chained_u64 != [10, v, 12, v + 1, 14] or rodata_u64.get(1) != Ok(11) or rodata_u64.get(idx_u64) != Ok(expected_u64) {
+		crash "rodata u64 mutation corrupted static literal"
+	}
+
+	# Static .rodata Str & List(List(Str)) & ZST plus no-op result_unique chains.
+	str_swapped = (rodata_str.swap(1, 1) ?? crash "rodata str swap").set(0, s1) ?? crash "rodata str swap->set"
+	if str_swapped != [s1, "static-rodata-beta-longer-than-24", "static-rodata-gamma-longer-than-24"] {
+		crash "rodata str swap(1,1)->set wrong"
+	}
+	str_reserved = rodata_str.reserve(0).set(2, s2) ?? crash "rodata str reserve(0)->set"
+	if str_reserved != ["static-rodata-alpha-longer-than-24", "static-rodata-beta-longer-than-24", s2] {
+		crash "rodata str reserve(0)->set wrong"
+	}
+	single_rev = rodata_single_str.rev().set(0, s1) ?? crash "rodata single rev->set"
+	if single_rev != [s1] or rodata_single_str.get(salt % 1) != Ok("static-single-str-longer-than-24-bytes") {
+		crash "rodata single rev->set corrupted literal"
+	}
+	nested_upd = rodata_nested.update(0, |inner| inner.append(s1)) ?? crash "rodata nested update"
+	if nested_upd != [["static-nested-alpha-longer-than-24", s1], [], ["static-nested-beta-longer-than-24", "static-nested-gamma-longer-than-24"]] {
+		crash "rodata nested update wrong"
+	}
+	zst_w = Star.start_measure!("rodata zst set")
+	zst_set = rodata_zst.set(1, {}) ?? crash "rodata zst set"
+	zst_stats = zst_w.finish!()
+	if zst_set != [{}, {}, {}] or OraclePolicy.lss_violated(zst_stats.allocs + zst_stats.reallocs != 0) {
+		crash "rodata zst set wrong or allocated"
+	}
+	if rodata_str.get(salt % 3).is_err() or rodata_nested.get(salt % 3).is_err() or rodata_zst.get(salt % 3).is_err() {
+		crash "rodata static constants altered"
+	}
+	Star.mark!("static rodata")
+}
+
+static_capacity_cow! : U64 => {}
+static_capacity_cow! = |salt| {
+	keep_static = |xs| if (salt == 999999999) [] else xs
+	r = Star.start_measure!("static cap read")
+	caps = (
+		keep_static(static_cap_empty).capacity(),
+		keep_static(static_cap_seeded).capacity(),
+		keep_static(static_cap_str).capacity(),
+	)
+	r_stats = r.finish!()
+	if caps != (12, 12, 10) or OraclePolicy.lss_violated(r_stats.allocs + r_stats.reallocs != 0) {
+		crash "static capacity read failed: ${Str.inspect(caps)} ${Str.inspect(r_stats)}"
+	}
+
+	w1 = Star.start_measure!("static cap cow empty")
+	cow_empty = static_cap_empty.append(salt + 1)
+	w1_stats = w1.finish!()
+	if cow_empty.capacity() != 12 or OraclePolicy.lss_violated(w1_stats.allocs + w1_stats.reallocs != 1) {
+		crash "static_cap_empty CoW failed: cap=${cow_empty.capacity().to_str()} ${Str.inspect(w1_stats)}"
+	}
+	fill_w = Star.start_measure!("static cap fill empty")
+	var $filled = cow_empty
+	var $i = 1
+	while $i < 12 {
+		$filled = $filled.append(salt + $i + 1)
+		$i = $i + 1
+	}
+	fill_stats = fill_w.finish!()
+	if $filled.len() != 12 or $filled.capacity() != 12 or OraclePolicy.lss_violated(fill_stats.allocs + fill_stats.reallocs != 0) {
+		crash "filling CoW static_cap_empty allocated: ${Str.inspect(fill_stats)}"
+	}
+
+	cow_seeded = static_cap_seeded.set(0, salt + 99) ?? crash "static_cap_seeded set"
+	if cow_seeded.capacity() != 12 or cow_seeded != [salt + 99, 11] {
+		crash "static_cap_seeded CoW failed"
+	}
+	cleared = keep_static(static_cap_seeded).clear()
+	if cleared.capacity() != 12 or !cleared.is_empty() {
+		crash "static_cap_seeded clear capacity failed: ${cleared.capacity().to_str()}"
+	}
+
+	runtime_s = "runtime-cap-str-longer-than-24-${salt.to_str()}"
+	cow_str = static_cap_str.append(runtime_s)
+	if cow_str.capacity() != 10 or cow_str != ["static-cap-elem-longer-than-24", runtime_s] {
+		crash "static_cap_str CoW failed"
+	}
+	if !keep_static(static_cap_empty).is_empty() or keep_static(static_cap_empty).capacity() != 12 or keep_static(static_cap_seeded) != [10, 11] or keep_static(static_cap_str).len() != 1 {
+		crash "static capacity constants were mutated"
+	}
+	Star.mark!("static capacity preserved")
+}
+
+update_nested_move! : U64 => {}
+update_nested_move! = |salt| {
+	s0 = "nested-move-0-longer-than-24-${salt.to_str()}"
+	s1 = "nested-move-1-longer-than-24-${salt.to_str()}"
+	s2 = "nested-move-2-longer-than-24-${salt.to_str()}"
+	new_s = "nested-move-new-longer-than-24-${salt.to_str()}"
+	outer = [
+		List.with_capacity(4).append(s0),
+		List.with_capacity(4).append(s1),
+		List.with_capacity(4).append(s2),
+	]
+	w = Star.start_measure!("update nested unique")
+	updated = outer.update(1, |inner| inner.append(new_s)) ?? crash "update nested unique failed"
+	stats = w.finish!()
+	if OraclePolicy.lss_violated(stats.allocs + stats.reallocs != 0) {
+		crash "unique List.update copied outer or inner nested List(Str): ${Str.inspect(stats)}"
+	}
+	if updated != [[s0], [s1, new_s], [s2]] {
+		crash "unique List.update nested wrong result"
+	}
+	if ListMut.footprint(
+		{ storage: Whole, spare: 0, had_block: True, unit: False },
+		{ calls: 0, released: 0, discarded: 0, out_block: True, lingering: 0 },
+		ListMut.extra_copy(stats),
+	) != ExtraCalls {
+		crash "a copy inside unique nested update went undetected"
+	}
+	Star.mark!("mutant:update copied nested")
+
+	# Shared outer list must copy both outer and inner, leaving alias intact.
+	shared_outer = [
+		List.with_capacity(4).append(s0),
+		List.with_capacity(4).append(s1),
+	]
+	keep_outer = shared_outer
+	shared_updated = shared_outer.update(1, |inner| inner.append(new_s)) ?? crash "update nested shared failed"
+	if shared_updated != [[s0], [s1, new_s]] or keep_outer != [[s0], [s1]] {
+		crash "shared List.update nested mutated alias"
+	}
+	Star.mark!("update nested unique move")
+}
+
+noop_result_unique_chains! : List(U64), U64 => {}
+noop_result_unique_chains! = |values, salt| {
+	fresh_s = "noop-chain-fresh-longer-than-24-${salt.to_str()}"
+	src_vals = if (values.is_empty()) [1, 2, 3] else values
+	str_list = ListMut.build(src_vals, ListMut.text_kind, 2)
+	snap_vals = src_vals
+	keep_str = str_list
+
+	# swap(0, 0) -> set(0, fresh_s)
+	swapped_noop = str_list.swap(0, 0) ?? crash "noop swap"
+	w_swap = Star.start_measure!("noop swap->set")
+	after_swap = swapped_noop.set(0, fresh_s) ?? crash "noop swap set"
+	s_swap = w_swap.finish!()
+	if OraclePolicy.lss_violated(s_swap.allocs + s_swap.reallocs != 0) {
+		crash "noop swap did not produce a unique copy for chained set: ${Str.inspect(s_swap)}"
+	}
+
+	# reserve(0) -> set(0, fresh_s)
+	res0 = str_list.reserve(0)
+	w_res = Star.start_measure!("noop reserve(0)->set")
+	after_res = res0.set(0, fresh_s) ?? crash "noop reserve(0) set"
+	s_res = w_res.finish!()
+	if OraclePolicy.lss_violated(s_res.allocs + s_res.reallocs != 0) {
+		crash "noop reserve(0) did not produce a unique copy: ${Str.inspect(s_res)}"
+	}
+
+	# release_excess_capacity() on tight shared -> set(0, fresh_s)
+	tight_shared = ListMut.build(src_vals, ListMut.text_kind, 0)
+	keep_tight = tight_shared
+	rel = tight_shared.release_excess_capacity()
+	w_rel = Star.start_measure!("noop release->set")
+	after_rel = rel.set(0, fresh_s) ?? crash "noop release set"
+	s_rel = w_rel.finish!()
+	if OraclePolicy.lss_violated(s_rel.allocs + s_rel.reallocs != 0) {
+		crash "noop release_excess_capacity did not produce a unique copy: ${Str.inspect(s_rel)}"
+	}
+
+	# clear() on shared & empty shared spare -> append(fresh_s)
+	empty_shared_spare = List.with_capacity(4)
+	keep_empty = empty_shared_spare
+	cleared_empty = empty_shared_spare.clear().append(fresh_s)
+	cleared_nonempty = str_list.clear().append(fresh_s)
+	if cleared_empty != [fresh_s] or cleared_nonempty != [fresh_s] or !keep_empty.is_empty() or keep_empty.capacity() != 4 {
+		crash "noop clear->append corrupted alias or capacity"
+	}
+
+	# rev() on 0-item and 1-item shared lists -> append/set
+	zero_shared = List.with_capacity(3)
+	keep_zero = zero_shared
+	one_shared = [ListMut.text(salt + 7)]
+	keep_one = one_shared
+	rev_zero = zero_shared.rev().append(fresh_s)
+	rev_one = one_shared.rev().set(0, fresh_s) ?? crash "rev one set"
+	if rev_zero != [fresh_s] or rev_one != [fresh_s] or !keep_zero.is_empty() or keep_one != [ListMut.text(salt + 7)] {
+		crash "noop rev->mutate corrupted 0/1-item alias"
+	}
+
+	expected_texts = [fresh_s].concat(ListMut.skip(snap_vals, 1).map(ListMut.text))
+	ListMut.check_keep(keep_str, snap_vals, ListMut.text_kind, "noop chain keep_str")
+	ListMut.check_keep(keep_tight, snap_vals, ListMut.text_kind, "noop chain keep_tight")
+	if after_swap != expected_texts or after_res != expected_texts or after_rel != expected_texts {
+		crash "noop chain wrong elements"
+	}
+	Star.mark!("noop result_unique chain")
+}
+
+oob_set_append_chain! : U64 => {}
+oob_set_append_chain! = |salt| {
+	put = |state, item| {
+		items = List.set(state.items, 1000, item) ?? List.append(state.items, item)
+		{ items, last_size: Str.count_utf8_bytes(item) }
+	}
+	count = 3 + salt % 4
+	var $state = { items: [], last_size: 0 }
+	var $i = 0
+	while $i < count {
+		$state = put($state, "oob-set-append-item-${salt.to_str()}-${$i.to_str()}-longer-than-24")
+		$i = $i + 1
+	}
+	if $state.items.len() != count or $state.last_size < 24 {
+		crash "oob set->append chain wrong result"
+	}
+	Star.mark!("oob set then append")
+}
+
 test! : Case => Fuzz.Outcome
 test! = |case| {
 	if case.values.len() > 24 or case.steps.len() > 24 or case.steps.any(|s| !ListMut.valid_shape(s.shape)) {
 		return Fuzz.reject
 	}
+	salt = case.values.len()
 	Star.expect_no_leaks!(|| ListMut.run!(case.values, case.steps, step!, ListMut.plain_kind))
 	Star.expect_no_leaks!(|| ListMut.run!(case.values, case.steps, step!, ListMut.text_kind))
 	Star.expect_no_leaks!(|| ListMut.run!(case.values, case.steps, step!, ListMut.nested_kind))
 	Star.expect_no_leaks!(|| ListMut.run!(case.values, case.steps, step!, ListMut.unit_kind))
+	Star.expect_no_leaks!(|| static_rodata_checks!(salt))
+	Star.expect_no_leaks!(|| static_capacity_cow!(salt))
+	Star.expect_no_leaks!(|| update_nested_move!(salt))
+	Star.expect_no_leaks!(|| noop_result_unique_chains!(case.values, salt))
+	Star.expect_no_leaks!(|| oob_set_append_chain!(salt))
 	Fuzz.keep
 }
 
@@ -426,10 +703,16 @@ property = Fuzz.target_with!({
 		"first empty",
 		"last empty",
 		"nested release",
+		"static rodata",
+		"static capacity preserved",
+		"update nested unique move",
+		"noop result_unique chain",
+		"oob set then append",
 		"mutant:neighbour write",
 		"mutant:new as prev",
 		"mutant:one-sided swap",
 		"mutant:clamped index",
+		"mutant:update copied nested",
 	]),
 )
 

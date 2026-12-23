@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
@@ -254,6 +254,16 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 	next
 }
 
+overflow_probes! : U64 => {}
+overflow_probes! = |salt| {
+	xs = [1.U8, 2, 3].map(|x| x.plus_wrap(salt.to_u8_wrap()))
+	ys = [1.U64, 2].map(|x| x.plus_wrap(salt))
+	Star.expect_crash!("append_range_within count overflow u8", || xs.append_range_within(0, U64.highest - 1))
+	Star.expect_crash!("append_range_within count overflow u64", || ys.append_range_within(0, U64.highest - 8))
+	Star.expect_crash!("append_range_within count overflow zst", || [{}].append_range_within(0, U64.highest))
+	Star.mark!("append_range_within count overflow")
+}
+
 test! : Case => Fuzz.Outcome
 test! = |case| {
 	if case.values.len() > 24 or case.steps.len() > 24 or case.steps.any(|s| !ListMut.valid_shape(s.shape)) {
@@ -262,6 +272,9 @@ test! = |case| {
 	if case.steps.is_empty() {
 		_ = Star.measure!("empty", || List.with_capacity(0))
 		{}
+	}
+	if case.values.is_empty() {
+		overflow_probes!(case.steps.len())
 	}
 	Star.expect_no_leaks!(|| ListMut.run_cells!(case.values, case.steps, step!, ListMut.plain_kind))
 	Star.expect_no_leaks!(|| ListMut.run_cells!(case.values, case.steps, step!, ListMut.text_kind))
@@ -323,6 +336,7 @@ property = Fuzz.target_with!({
 		"copy_range_within out of bounds",
 		"copy then set",
 		"copy onto itself then set",
+		"append_range_within count overflow",
 		"nested release",
 		"mutant:original only",
 		"mutant:forward copy",

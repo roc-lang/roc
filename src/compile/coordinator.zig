@@ -581,6 +581,11 @@ pub const ModuleState = struct {
     /// that every environment installed for this module borrows as its
     /// `qualified_module_name`; no cache entry carries it.
     qualified_name: []const u8,
+    /// Where debug information says the file is
+    /// (`base.SourceFileEntry.path`), which every environment installed for
+    /// this module borrows as its `source_path`. Empty until the first one is
+    /// installed, and for a module of a package with no `source_dir`.
+    source_path: []const u8 = "",
     /// Filesystem path to the .roc file
     path: []const u8,
     /// Source-relative import base override for materialized modules.
@@ -834,6 +839,7 @@ pub const ModuleState = struct {
         }
         if (self.source_dir_override) |source_dir| gpa.free(source_dir);
         gpa.free(self.path);
+        gpa.free(self.source_path);
         gpa.free(self.qualified_name);
         gpa.free(self.name);
     }
@@ -938,6 +944,10 @@ pub const PackageState = struct {
     root_dir: []const u8,
     /// Exact package root file read during dependency discovery.
     root_file: ?[]const u8,
+    /// Where debug information says the package's files are, null when nothing
+    /// but a path of this machine says so
+    /// (`package_identity.sourceDirectories`).
+    source_dir: ?package_identity.SourceDirectory = null,
     /// Source URL data when this package came from a URL bundle.
     url: ?package_source.UrlSource,
     /// All modules in this package
@@ -1044,6 +1054,7 @@ pub const PackageState = struct {
         if (self.root_file) |root_file| gpa.free(root_file);
         gpa.free(self.name);
         gpa.free(self.root_dir);
+        if (self.source_dir) |source_dir| gpa.free(source_dir.path);
         if (comptime trace_build) {
             std.debug.print("[PKG DEINIT] done\n", .{});
         }
@@ -1053,6 +1064,33 @@ pub const PackageState = struct {
         const owned_root_file = try gpa.dupe(u8, root_file);
         if (self.root_file) |old_root_file| gpa.free(old_root_file);
         self.root_file = owned_root_file;
+    }
+
+    pub fn setSourceDir(self: *PackageState, gpa: Allocator, source_dir: package_identity.SourceDirectory) Allocator.Error!void {
+        const owned_source_dir = try source_dir.dupe(gpa);
+        if (self.source_dir) |old_source_dir| gpa.free(old_source_dir.path);
+        self.source_dir = owned_source_dir;
+    }
+
+    /// Where debug information says this package's file at `path` is, empty
+    /// when that is not known without a path of this machine. Module paths
+    /// are joined to the directory the package's imports resolve in, so every
+    /// one is below it. Owned by the caller.
+    fn sourcePath(self: *const PackageState, gpa: Allocator, path: []const u8) Allocator.Error![]u8 {
+        const source_dir = self.source_dir orelse return gpa.dupe(u8, "");
+        // The modules beside a staged root are in the user's directory.
+        const root_dir = if (self.root_module_id) |root_id| self.modules.items[root_id].source_dir_override orelse self.root_dir else self.root_dir;
+        if (!pathIsWithinRoot(path, root_dir) or path.len == root_dir.len) base.invariant("compile.coordinator invariant violated: module {s} is outside its package's directory {s}", .{ path, root_dir });
+        const below = path[root_dir.len..];
+        const relative = if (std.fs.path.isSep(below[0])) below[1..] else below;
+        const source_path = if (source_dir.kind == .root_package)
+            try gpa.dupe(u8, relative)
+        else
+            try std.fmt.allocPrint(gpa, "{s}/{s}", .{ source_dir.path, relative });
+        for (source_path) |*byte| if (std.fs.path.isSep(byte.*)) {
+            byte.* = '/';
+        };
+        return source_path;
     }
 
     /// Ensure a module exists, creating it if necessary
@@ -2477,6 +2515,9 @@ pub const Coordinator = struct {
     enable_hosted_transform: bool,
     /// Whether to retain exact source byte states for watch-mode refreshes.
     track_watch_inputs: bool,
+    /// Take the MD5 of every source file as it is read
+    /// (`ModuleEnv.source_md5`).
+    checksum_sources: bool = false,
     /// Set by an embedder that abandons builds whose result it no longer
     /// needs (the LSP, when a newer edit arrives). The coordinator reads it
     /// between units of work and returns `error.Canceled` once it is set.
@@ -3268,6 +3309,7 @@ pub const Coordinator = struct {
         // before any other evaluation shares the scheduler's session.
         if (self.early_evaluation) |early| try early.finish();
         self.checked_program = mode == .executable_artifacts and self.appRootChecked();
+        if (self.checked_program) try self.settleSharedSourcePlaces();
         if (self.checked_program and self.findRootModule(.platform) != null) {
             const platform_root = self.findRootModule(.platform).?;
             const platform = platform_root.mod.checkedArtifact().?;
@@ -3299,6 +3341,87 @@ pub const Coordinator = struct {
             try self.evaluateProgram(null, program_root);
         }
         self.traceTypeKeyMemory("postcheck");
+    }
+
+    /// The file debug information names a module by.
+    const SourcePlace = struct {
+        rank: enum { root_package, relative, named_root, unplaced },
+        path: []const u8,
+        md5: ?base.source_utils.Md5,
+
+        fn of(pkg: *const PackageState, env: *const ModuleEnv) SourcePlace {
+            return .{
+                .rank = if (env.source_path.len == 0)
+                    .unplaced
+                else if (pkg.source_dir) |source_dir| switch (source_dir.kind) {
+                    .root_package => .root_package,
+                    .relative => .relative,
+                    .named_root => .named_root,
+                } else
+                // A package with no `source_dir` places only a staged root.
+                .root_package,
+                .path = env.source_path,
+                .md5 = env.source_md5,
+            };
+        }
+
+        fn before(self: SourcePlace, other: SourcePlace) bool {
+            if (self.rank != other.rank) return @backingInt(self.rank) < @backingInt(other.rank);
+            switch (std.mem.order(u8, self.path, other.path)) {
+                .lt => return true,
+                .gt => return false,
+                .eq => {},
+            }
+            const md5 = self.md5 orelse return false;
+            return std.mem.lessThan(u8, &md5, &other.md5.?);
+        }
+    };
+
+    /// Give the modules that are one source file (`base.SourceFileEntry`) one
+    /// place: identical modules of different packages have one identity, and
+    /// one copy of the code. The user's own file goes first, then the files
+    /// around it, then packages from elsewhere; the order within each is the
+    /// same wherever the program is.
+    fn settleSharedSourcePlaces(self: *Coordinator) Allocator.Error!void {
+        var settled: std.AutoHashMapUnmanaged([32]u8, SourcePlace) = .empty;
+        defer settled.deinit(self.gpa);
+        var choosing = self.packages.valueIterator();
+        while (choosing.next()) |pkg| for (pkg.*.modules.items) |*mod| {
+            const artifact = mod.checkedArtifact() orelse continue;
+            const place = SourcePlace.of(pkg.*, artifact.moduleEnvConst());
+            const entry = try settled.getOrPut(self.gpa, artifact.module_identity.stable_hash);
+            if (!entry.found_existing or place.before(entry.value_ptr.*)) entry.value_ptr.* = place;
+        };
+        var assigning = self.packages.valueIterator();
+        while (assigning.next()) |pkg| for (pkg.*.modules.items) |*mod| {
+            const artifact = mod.checkedArtifact() orelse continue;
+            const place = settled.get(artifact.module_identity.stable_hash).?;
+            const env = artifact.moduleEnv();
+            env.source_path = place.path;
+            env.source_md5 = place.md5;
+        };
+    }
+
+    /// The MD5 of every source file a lowered program lists, by module
+    /// identity, for debug information to state: of the user's files as this
+    /// build read them, and of the builtin module as the compiler holds it.
+    /// The program session lowers over every checked module of the build
+    /// (`evaluatePreparedModules`), so its files are all of them and not only
+    /// those `collectImportedArtifactViews` finds visible from the root.
+    /// Requires a build that set `checksum_sources`. The caller owns the
+    /// result.
+    pub fn sourceChecksums(self: *Coordinator, allocator: Allocator) Allocator.Error!std.AutoHashMapUnmanaged([32]u8, base.source_utils.Md5) {
+        var checksums: std.AutoHashMapUnmanaged([32]u8, base.source_utils.Md5) = .empty;
+        errdefer checksums.deinit(allocator);
+        const builtin_artifact = &self.builtin_modules.checked_artifact;
+        try checksums.put(allocator, builtin_artifact.module_identity.stable_hash, base.source_utils.md5Of(builtin_artifact.moduleEnvConst().common.source));
+        var packages = self.packages.valueIterator();
+        while (packages.next()) |pkg| for (pkg.*.modules.items) |*mod| {
+            const artifact = mod.checkedArtifact() orelse continue;
+            const md5 = artifact.moduleEnvConst().source_md5 orelse coordinatorInvariant("module {s} was read without taking its checksum", .{mod.name});
+            try checksums.put(allocator, artifact.module_identity.stable_hash, md5);
+        };
+        return checksums;
     }
 
     /// Evaluate the checked program and its compile-time demands.
@@ -5064,6 +5187,8 @@ pub const Coordinator = struct {
         user_path: []const u8,
         /// How the staged copy's lines map to the user's file.
         source_map: base.StagedSourceMap,
+        /// The MD5 of the user's file, required when the build takes them.
+        source_md5: ?base.source_utils.Md5 = null,
     };
 
     /// The path a crash report names for a module at `path`.
@@ -5848,6 +5973,8 @@ pub const Coordinator = struct {
         // Identical modules in different packages share this entry, so the
         // package-qualified name comes from the module being installed.
         cached_env.qualified_module_name = mod.qualified_name;
+        cached_env.source_path = mod.source_path;
+        cached_env.source_md5 = current_env.source_md5;
         cached_env.staged_source_map = current_env.staged_source_map;
 
         const artifact_serialized: *const check.CheckedArtifact.CheckedModuleArtifact.Serialized = @ptrCast(@alignCast(artifact_buffer.ptr));
@@ -6697,6 +6824,24 @@ pub const Coordinator = struct {
             // The bare `display_module_name_idx` is unchanged, and it keeps
             // any directory segments the logical module name carries.
             env.qualified_module_name = mod.qualified_name;
+            // Neither is where debug information says the file is and what it
+            // held, which for a staged entry is about the user's file.
+            const staged = if (self.staged_entry) |*staged| if (std.mem.eql(u8, mod.path, staged.staged_path)) staged else null else null;
+            if (mod.source_path.len == 0) {
+                const pkg = self.packages.get(package_name) orelse coordinatorInvariant("canonicalized module names missing package {s}", .{package_name});
+                mod.source_path = if (staged) |entry|
+                    try self.gpa.dupe(u8, std.fs.path.basename(entry.user_path))
+                else if (mod.source_dir_override != null)
+                    // A generated root, such as a REPL's, is no file of the
+                    // directory its imports are in.
+                    try self.gpa.dupe(u8, "")
+                else
+                    try pkg.sourcePath(self.gpa, mod.path);
+            }
+            env.source_path = mod.source_path;
+            if (staged) |entry| if (self.checksum_sources) {
+                env.source_md5 = entry.source_md5 orelse coordinatorInvariant("a staged entry has no checksum of the user's file", .{});
+            };
             // Like the display name, how a staged entry's lines map back to
             // the user's file is workspace information, never part of an entry.
             env.staged_source_map = self.stagedSourceMap(mod.path);
@@ -8074,6 +8219,7 @@ pub const Coordinator = struct {
             return err;
         };
         env.loaded_entry = unfinished.entry.bytes;
+        env.source_md5 = source_read.md5;
         unfinished.entry = .{ .env = env };
         // Read this module's `import "path" as name` file imports, exactly as
         // the canonicalize task does on a miss, so the module's source-input
@@ -8192,6 +8338,7 @@ pub const Coordinator = struct {
             .source = @constCast(discovered.module_env.common.source),
             .digest = discovered.module_env.source_digest,
             .file_state = discovered.source_file_state,
+            .md5 = discovered.module_env.source_md5,
         } else try self.readModuleSourceForParse(task.path, task_allocs.module);
         const src = source_read.source;
 
@@ -8231,6 +8378,7 @@ pub const Coordinator = struct {
             try parseModuleSource(task, task_allocs, src, source_read.digest, display_module_name);
         const env = parsed.env;
         const parse_ast = parsed.ast;
+        env.source_md5 = source_read.md5;
         errdefer destroyModuleEnvAndSource(env);
         errdefer parse_ast.deinit();
 
@@ -8683,6 +8831,8 @@ pub const Coordinator = struct {
         /// The digest of `source`, taken by whoever read the bytes.
         digest: base.SourceDigest,
         file_state: ?watch_inputs.State,
+        /// The MD5 of the file's bytes as read, when the build takes it.
+        md5: ?base.source_utils.Md5,
     };
 
     /// Read a module's source using the Io abstraction, normalize its line
@@ -8692,7 +8842,7 @@ pub const Coordinator = struct {
     /// them.
     fn readModuleSourceForParse(self: *Coordinator, path: []const u8, module_alloc: Allocator) (Allocator.Error || error{ AccessDenied, FileNotFound, IoError, StreamTooLong })!SourceRead {
         const data = try self.roc_ctx.readFile(path, module_alloc);
-        const digested = base.source_utils.normalizeAndDigest(module_alloc, data, self.track_watch_inputs) catch |err| {
+        const digested = base.source_utils.normalizeAndDigest(module_alloc, data, .{ .source = self.track_watch_inputs, .md5 = self.checksum_sources }) catch |err| {
             module_alloc.free(data);
             return err;
         };
@@ -8701,6 +8851,7 @@ pub const Coordinator = struct {
             .source = digested.source,
             .digest = digested.digest,
             .file_state = if (digested.file_digest) |file_digest| watch_inputs.fileState(file_digest) else null,
+            .md5 = digested.file_md5,
         };
     }
 
@@ -12401,7 +12552,8 @@ test "canonicalized module cache shares one entry between identical modules in d
 }
 
 /// Compile an app and require every module to carry the package-qualified
-/// name of the package it was discovered in.
+/// name of the package it was discovered in, and its two `Util` modules to
+/// have the one path debug information gives the module they both are.
 fn expectModulesQualifiedByOwningPackage(
     allocator: Allocator,
     cache_dir: []const u8,
@@ -12434,6 +12586,9 @@ fn expectModulesQualifiedByOwningPackage(
 
     try coord.start();
     try coord.discoverAppFromPath(arena, .{ .entry_path = app_path });
+    // What `package_identity.sourceDirectories` gives a build's packages.
+    var placing = coord.packages.valueIterator();
+    while (placing.next()) |pkg| try pkg.*.setSourceDir(allocator, .{ .kind = .relative, .path = std.fs.path.basename(pkg.*.root_dir) });
     try coord.coordinatorLoop();
     try std.testing.expect(!coord.hasUserErrors());
     try coord.finishCheckedProgram(.executable_artifacts);
@@ -12443,6 +12598,10 @@ fn expectModulesQualifiedByOwningPackage(
         const pkg = pkg_entry.value_ptr.*;
         for (pkg.modules.items) |*mod| {
             const env = mod.moduleEnv() orelse continue;
+            if (std.mem.eql(u8, mod.name, "Util") and !std.mem.eql(u8, env.source_path, "pkg_a/Util.roc")) {
+                std.debug.print("{s} is at '{s}'\n", .{ env.qualifiedModuleName(), env.source_path });
+                return error.TestUnexpectedResult;
+            }
             const expected = try std.fmt.allocPrint(arena, "{s}.{s}", .{ pkg.name, mod.name });
             const actual = env.qualifiedModuleName();
             if (!std.mem.eql(u8, expected, actual)) {

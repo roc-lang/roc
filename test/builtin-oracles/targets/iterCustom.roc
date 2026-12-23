@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
@@ -58,6 +58,59 @@ check! = |case| {
 		Done => Star.mark!("repeated Done")
 		_ => crash "a finished iterator produced another step"
 	}
+
+	# Branching `Iter.custom` DAG over 23/24B and seamless-sliced `Str` captures.
+	ch23 = Str.from_utf8([('a' + (n % 26).to_u8_wrap())]) ?? "a"
+	ch24 = Str.from_utf8([('A' + (n % 26).to_u8_wrap())]) ?? "A"
+	cap23 = Str.with_capacity(23).concat(ch23.repeat(23))
+	cap24 = Str.with_capacity(24).concat(ch24.repeat(24))
+	owner = "<custom-parent:${cap24}:end>"
+	slice = (owner.drop_first_bytes(15) ?? crash "prefix").drop_last_bytes(5) ?? crash "suffix"
+	owner_snap = owner.to_utf8()
+
+	dag = Iter.custom(
+		0,
+		case.hint,
+		|index| match xs.get(index) {
+			Ok(value) => Ok(("${cap23}|${slice}|${value}", index + 1))
+			Err(_) => Err(NoMore)
+		},
+	).map(|s| "${cap24}:${s}")
+	want_dag = xs.map(|v| "${cap24}:${cap23}|${cap24}|${v}")
+	dag_first = dag.first()
+	dag_collect : List(Str)
+	dag_collect = dag.collect()
+	if dag_first != want_dag.first().map_err(|_| IterWasEmpty) or dag_collect != want_dag {
+		crash "branching custom DAG disagreed with reference"
+	}
+	match Iter.next(dag) {
+		One({ item, rest }) => {
+			tail = want_dag.drop_first(1)
+			if Ok(item) != want_dag.first() {
+				crash "custom DAG next head disagreed"
+			}
+			r_first = rest.first()
+			r_collect : List(Str)
+			r_collect = rest.collect()
+			r_list = List.from_iter(rest)
+			if r_first != tail.first().map_err(|_| IterWasEmpty) or r_collect != tail or r_list != tail {
+				crash "custom DAG rest continuation disagreed"
+			}
+			if !tail.is_empty() {
+				Star.mark!("branching custom rest")
+			}
+		}
+		Done => {
+			if !want_dag.is_empty() {
+				crash "custom DAG ended early"
+			}
+		}
+		Skip(_) => crash "unexpected skip in custom DAG"
+	}
+	if owner.to_utf8() != owner_snap or slice != cap24 {
+		crash "custom DAG corrupted captured strings"
+	}
+	Star.mark!("branching custom dag")
 }
 
 test! : PullTrace.Case => Fuzz.Outcome
@@ -72,7 +125,7 @@ property = Fuzz.target_with!({
 	generator,
 	test!,
 	show: Str.inspect,
-}).with_goals(PullTrace.goals.append("overestimate").append("mapped"))
+}).with_goals(PullTrace.goals.append("overestimate").append("mapped").append("branching custom dag").append("branching custom rest"))
 
 target = Star.suite([
 	property,
@@ -81,6 +134,17 @@ target = Star.suite([
 		cases: PullTrace.sizes,
 		setup: |n| source({ items: List.repeat("abc", n), hint: Ok(n) }),
 		run: List.from_iter,
+		max_growth: Linear,
+	}),
+	Bench.workload({
+		name: "Iter.custom cartesian product",
+		cases: [8.U64, 16, 32, 64, 128],
+		setup: |n| (
+			Iter.custom(0.U64, Ok(n), |i| if (i < n) Ok((i, i + 1)) else Err(NoMore)),
+			Iter.custom(0.U64, Ok(n), |j| if (j < n) Ok((j, j + 1)) else Err(NoMore)),
+		),
+		run: |(left, right)| List.from_iter(left.join_map(|x| right.map(|y| (x, y)))),
+		measure: Bench.output(List.len),
 		max_growth: Linear,
 	}),
 ])

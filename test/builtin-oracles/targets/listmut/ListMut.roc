@@ -323,7 +323,7 @@ ListMut :: {}.{
 				kept = stats.entry_live_allocs + 1
 				# Released with its hidden elements, the old allocation leaves
 				# only the result's fresh allocation, if any.
-				replaced = stats.entry_live_allocs + stats.allocs + 1
+				replaced = stats.entry_live_allocs + out + 1
 				if got == kept or (lingering > 0 and got == kept + lingering) or got + 1 + hidden == replaced {
 					Correct
 				} else if got > kept + lingering {

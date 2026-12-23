@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
@@ -12,10 +12,10 @@ import OraclePolicy
 ## shape and the items; the contexts carry the list from its owner to the
 ## operation, which is measured alone.
 
-Op : [Set, Append, Swap, DropAt, DropSwap, Map, Sort, ReserveAppend, Update, Prepend, Replace, Clear]
+Op : [Set, Append, Swap, DropAt, DropSwap, Map, Sort, ReserveAppend, Update, Prepend, Replace, Clear, CondMatch, CondOr]
 
 ops : List(Op)
-ops = [Set, Append, Swap, DropAt, DropSwap, Map, Sort, ReserveAppend, Update, Prepend, Replace, Clear]
+ops = [Set, Append, Swap, DropAt, DropSwap, Map, Sort, ReserveAppend, Update, Prepend, Replace, Clear, CondMatch, CondOr]
 
 op_name : Op -> Str
 op_name = |op|
@@ -32,6 +32,8 @@ op_name = |op|
 		Prepend => "prepend"
 		Replace => "replace"
 		Clear => "clear"
+		CondMatch => "cond match"
+		CondOr => "cond or"
 	}
 
 Input : { steps : List(U8), fixed : U8, op : U8, shape : U8, knob : U64, items : List(U64) }
@@ -60,6 +62,25 @@ apply = |op, list, knob| {
 				Err(OutOfBounds) => list
 			}
 		Clear => list.clear()
+		CondMatch => {
+			var $xs = list
+			for k in (0.U64).until(3) {
+				res = if (knob.plus_wrap(k) % 2 == 0) Ok($xs.append(knob.plus_wrap(k))) else Err(Skip)
+				$xs = match res {
+					Ok(next) => next
+					Err(_) => $xs
+				}
+			}
+			$xs
+		}
+		CondOr => {
+			var $xs = list
+			for k in (0.U64).until(3) {
+				res = if (knob.plus_wrap(k) % 2 == 1) Ok($xs.append(knob.plus_wrap(k))) else Err(Skip)
+				$xs = res ?? $xs
+			}
+			$xs
+		}
 	}
 }
 
@@ -138,6 +159,26 @@ expected = |op, items, knob| {
 			}
 		}
 		Clear => {}
+		CondMatch => {
+			for k in (0.U64).until(n) {
+				$out = $out.append(at(k))
+			}
+			for k in (0.U64).until(3) {
+				if knob.plus_wrap(k) % 2 == 0 {
+					$out = $out.append(knob.plus_wrap(k))
+				}
+			}
+		}
+		CondOr => {
+			for k in (0.U64).until(n) {
+				$out = $out.append(at(k))
+			}
+			for k in (0.U64).until(3) {
+				if knob.plus_wrap(k) % 2 == 1 {
+					$out = $out.append(knob.plus_wrap(k))
+				}
+			}
+		}
 	}
 	$out
 }
@@ -157,7 +198,7 @@ own = |op, n|
 writes : Op -> Bool
 writes = |op|
 	match op {
-		Set | Append | Map | Update | Prepend | Replace | ReserveAppend => Bool.True
+		Set | Append | Map | Update | Prepend | Replace | ReserveAppend | CondMatch | CondOr => Bool.True
 		_ => Bool.False
 	}
 
@@ -165,7 +206,7 @@ writes = |op|
 grows : Op -> Bool
 grows = |op|
 	match op {
-		Append | ReserveAppend | Prepend => Bool.True
+		Append | ReserveAppend | Prepend | CondMatch | CondOr => Bool.True
 		_ => Bool.False
 	}
 
@@ -226,7 +267,7 @@ run! = |input, extra| {
 	}
 	limit = {
 		own: own(op, n),
-		copy: 1,
+		copy: if (n == 1 and (op == CondMatch or op == CondOr)) 2 else 1,
 		in_place: OraclePolicy.allows_in_place(op != Map) and (shape == Unique or (shape == Tight and !grows(op))),
 		scaffold: Ctx.scaffold_of(input.fixed, plan, input.knob),
 	}
@@ -254,7 +295,7 @@ test! = |input| {
 	n = input.items.len()
 
 	# Mutant witnesses on a unique list with room that the operation writes.
-	if shape == Unique and n > 0 and writes(op) and OraclePolicy.allows_in_place(op != Map) {
+	if shape == Unique and (n > 0 or grows(op)) and writes(op) and OraclePolicy.allows_in_place(op != Map) {
 		if run!(input, [Leak]) != Copied {
 			crash "an alias kept past the mutation went undetected"
 		}
@@ -294,6 +335,22 @@ churn = |n| {
 	$list.len()
 }
 
+cond_bench_churn : List(U64) -> List(U64)
+cond_bench_churn = |list| {
+	n = list.len()
+	var $xs = list
+	for k in (0.U64).until(n) {
+		res = if (k % 2 == 0) Ok($xs.append(k)) else Err(Skip)
+		$xs = match res {
+			Ok(next) => next
+			Err(_) => $xs
+		}
+		res2 = if (k % 2 == 1) Ok($xs.append(k)) else Err(Skip)
+		$xs = res2 ?? $xs
+	}
+	$xs
+}
+
 target = Star.suite([
 	Fuzz.target_with!({
 		name: "ctxList",
@@ -303,4 +360,11 @@ target = Star.suite([
 		show: Str.inspect,
 	}).with_goals(Verdict.goals.concat(ops.map(op_name)).concat(Verdict.mutant_goals)),
 	Bench.workload({ name: "churn through contexts", cases: [256, 512, 1024, 2048, 4096, 8192], setup: |n| n, run: churn, max_growth: Linear }),
+	Bench.in_place({
+		name: "cond append fallback loop",
+		cases: [128.U64, 256, 512, 1024, 2048, 4096],
+		setup: |n| List.with_capacity(2 * n + 8).concat(List.repeat(0.U64, n)),
+		update: cond_bench_churn,
+		max_growth: Linear,
+	}),
 ])

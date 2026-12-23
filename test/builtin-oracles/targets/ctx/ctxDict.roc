@@ -1,9 +1,10 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
 import pf.Star
 import Ctx
+import CtxCross
 import Verdict
 import OraclePolicy
 
@@ -15,10 +16,10 @@ import OraclePolicy
 ## For a dictionary the `Sliced` shape is a dictionary built by
 ## `Dict.from_list`, which promises no spare room.
 
-Op : [Overwrite, InsertNew, Remove, Update, Clear]
+Op : [Overwrite, InsertNew, Remove, Update, Clear, DualLoop]
 
 ops : List(Op)
-ops = [Overwrite, InsertNew, Remove, Update, Clear]
+ops = [Overwrite, InsertNew, Remove, Update, Clear, DualLoop]
 
 op_name : Op -> Str
 op_name = |op|
@@ -28,6 +29,7 @@ op_name = |op|
 		Remove => "remove"
 		Update => "update"
 		Clear => "clear"
+		DualLoop => "dual dict loop"
 	}
 
 Input : { steps : List(U8), fixed : U8, op : U8, shape : U8, knob : U64, count : U8 }
@@ -67,6 +69,15 @@ apply = |op, dict, s|
 		Remove => dict.remove(s.key)
 		Update => dict.update(s.key, |found| if (found.is_ok()) Ok(s.value) else Err(Missing))
 		Clear => dict.clear()
+		DualLoop => {
+			aux = Dict.with_capacity(4)
+			var $dd = CtxCross.DualDict.init(dict, aux)
+			for k in (0.U64).until(2) {
+				bk = if (k == 0) "b0" else "b1"
+				$dd = $dd.step(s.key, s.value, bk, [])
+			}
+			$dd.into_front()
+		}
 	}
 
 expected : Op, Model, U64 -> Model
@@ -76,7 +87,7 @@ expected = |op, entries, knob| {
 	target_key = key_bytes(k)
 	replaced = entries.map(|(kb, vb)| if (kb == target_key) (kb, value_bytes(knob.plus_wrap(1))) else (kb, vb))
 	match op {
-		Overwrite => if (k < n) replaced else entries.append((target_key, value_bytes(knob.plus_wrap(1))))
+		Overwrite | DualLoop => if (k < n) replaced else entries.append((target_key, value_bytes(knob.plus_wrap(1))))
 		InsertNew => entries.append((target_key, value_bytes(knob.plus_wrap(1))))
 		Remove => entries.keep_if(|(kb, _)| kb != target_key)
 		Update => replaced
@@ -102,7 +113,7 @@ matches = |dict, entries| {
 ## Whether the operation adds an entry: a new key, or any key of an empty
 ## dictionary.
 grows : Op, U64 -> Bool
-grows = |op, n| op == InsertNew or (op == Overwrite and n == 0)
+grows = |op, n| op == InsertNew or ((op == Overwrite or op == DualLoop) and n == 0)
 
 build : Verdict.Shape, U64 -> Dict(Str, List(Str))
 build = |shape, n| {
@@ -139,7 +150,7 @@ run! = |input, extra| {
 		return ChangedAlias
 	}
 	limit = {
-		own: if (op == Update) OraclePolicy.when_boxy(1, 0) else 0,
+		own: if (!OraclePolicy.allows_in_place(op != Clear)) 1 else if (op == Update) OraclePolicy.when_boxy(1, 0) else if (op == DualLoop) 2 else 0,
 		copy: if (grows(op, n)) 3 else 2,
 		in_place: shape == Unique or (shape == Tight and !grows(op, n)),
 		scaffold: Ctx.scaffold_of(input.fixed, plan, input.knob),

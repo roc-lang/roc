@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
@@ -326,7 +326,7 @@ witnesses! = |{ groups, sep, .. }| {
 		inner = flatten(groups, ListHoProbe.u64)
 		joined = Star.measure!("retained control", || [inner].join())
 		now = Star.live_alloc_count!()
-		if ListHoProbe.balance(base + ListHoProbe.own(joined.value), now) != Leaked or inner != expected or joined.value != expected {
+		if ListHoProbe.balance(base + ListHoProbe.own(joined.value), now) != Leaked or inner != expected or joined.value != expected or groups.is_empty() {
 			crash "an inner list kept alive past the join went undetected"
 		}
 		Star.mark!("mutant:retained inner list")

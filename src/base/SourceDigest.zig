@@ -1,7 +1,9 @@
 //! The digest of one compiler input file's bytes: a module's source text, or
 //! a data file a module imports.
 //!
-//! `of` is the only place the compiler hashes such bytes. A module's source is
+//! `of` is the only place the compiler hashes such bytes to identify them; the
+//! MD5 that debug information states (`source_utils.FileDigests.md5`) is a
+//! format's checksum and names nothing in the compiler. A module's source is
 //! digested once, where its bytes are first in hand, and the digest then
 //! travels with the module (`ModuleEnv.source_digest`). Everything that names
 //! the source afterwards (the canonicalized-module cache key, the module's

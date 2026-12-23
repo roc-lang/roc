@@ -37,6 +37,8 @@ const headerless_wiring =
     "import " ++ preferred_platform_alias ++ ".Echo\n\n" ++
     "echo! = |msg| Echo.line!(msg)\n\n";
 
+const StagedRoot = @import("compile").package_identity.StagedRoot;
+
 /// Which shape of source was staged.
 pub const Kind = enum {
     /// A file with no header at all and a `main!` declaration.
@@ -83,8 +85,12 @@ pub const Staged = struct {
     header_len: usize,
     /// Lines the staging inserted before the user's body.
     header_lines: u32,
+    /// What the user's file says that `synthetic_source` does not. Its
+    /// dependencies are owned, and borrow `original_source`.
+    user_file: StagedRoot,
 
     pub fn deinit(self: *Staged, gpa: Allocator) void {
+        gpa.free(self.user_file.dependencies);
         gpa.free(self.original_source);
         gpa.free(self.synthetic_source);
         self.* = undefined;
@@ -153,8 +159,9 @@ pub fn stage(
             .synthetic_source = try std.mem.concat(gpa, u8, &.{ headerless_wiring, original_source }),
             .header_len = headerless_wiring.len,
             .header_lines = countNewlines(headerless_wiring),
+            .user_file = .{ .source_md5 = base.source_utils.md5Of(source), .dependencies = &.{} },
         },
-        .app => |app| try stagePlatformlessApp(gpa, source_dir, owned_source, ast, app),
+        .app => |app| try stagePlatformlessApp(gpa, source_dir, owned_source, base.source_utils.md5Of(source), ast, app),
         .module, .package, .platform, .hosted, .malformed => unreachable, // rootAppKind classifies these headers as non_app, handled above
     };
     source_transferred = true;
@@ -247,6 +254,7 @@ fn stagePlatformlessApp(
     gpa: Allocator,
     source_dir: []const u8,
     original_source: []const u8,
+    source_md5: base.source_utils.Md5,
     ast: *const parse.AST,
     app: @FieldType(parse.AST.Header, "app"),
 ) Error!Staged {
@@ -269,6 +277,8 @@ fn stagePlatformlessApp(
     // Copy the header, rewriting every relative package path to an absolute
     // one: the staged copy sits in a staging directory, so a path written
     // relative to the user's file would otherwise resolve there.
+    var dependencies: std.ArrayList(StagedRoot.Dependency) = .empty;
+    errdefer dependencies.deinit(gpa);
     var copied_through: usize = 0;
     for (fields) |field_idx| {
         // The compiler version pin shares the record with the dependencies
@@ -290,6 +300,8 @@ fn stagePlatformlessApp(
         try synthetic.appendSlice(gpa, original_source[copied_through..spec_region.start.offset]);
         try appendDependencySource(gpa, &synthetic, absolute);
         copied_through = spec_region.end.offset;
+        const name = ast.tokens.resolve(field.name);
+        try dependencies.append(gpa, .{ .alias = original_source[name.start.offset..name.end.offset], .spec = spec });
     }
     try synthetic.appendSlice(gpa, original_source[copied_through..splice_at]);
 
@@ -310,12 +322,15 @@ fn stagePlatformlessApp(
     try synthetic.appendSlice(gpa, original_source[splice_at..]);
     try synthetic.print(gpa, "\n\nimport {s}.Echo\n\necho! = |msg| Echo.line!(msg)\n", .{alias});
 
+    const synthetic_source = try synthetic.toOwnedSlice(gpa);
+    errdefer gpa.free(synthetic_source);
     return .{
         .kind = .platformless_app,
         .original_source = original_source,
-        .synthetic_source = try synthetic.toOwnedSlice(gpa),
+        .synthetic_source = synthetic_source,
         .header_len = header_len,
         .header_lines = 0,
+        .user_file = .{ .source_md5 = source_md5, .dependencies = try dependencies.toOwnedSlice(gpa) },
     };
 }
 

@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Fuzz
 import pf.Star
@@ -120,6 +120,8 @@ target = Fuzz.target_with!({
 		# -20.000000000000000001 / 10 = -2.0000000000000000001: the fraction
 		# lies beyond 18 places, so the floor is -3.
 		Fuzz.example({ name: "fraction-beyond-18-places", revision: "1", make: || sample(-20_000_000_000_000_000_001, whole(10)) }),
+		Fuzz.example({ name: "positive-fraction-beyond-18-places", revision: "1", make: || sample(20_000_000_000_000_000_001, whole(10)) }),
+		Fuzz.example({ name: "negative-one-atto-over-ten", revision: "1", make: || sample(-1, whole(10)) }),
 		Fuzz.example({ name: "divide-by-zero", revision: "1", make: || sample(whole(5), 0) }),
 	],
 	name: "fdDecDivFloor",

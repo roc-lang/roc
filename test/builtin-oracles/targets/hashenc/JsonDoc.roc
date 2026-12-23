@@ -12,6 +12,10 @@ import JsonRef
 JsonDoc :: {}.{
 	Choice : [Nothing, Single(Str), Couple(U8, Bool)]
 
+	Marker : [ZBlank, ZUnit({}), ZDuo({}, {})]
+
+	Meta : { code : U32, title : Str }
+
 	Inner : { label_text : Str, values : List(I8) }
 
 	Doc : {
@@ -30,9 +34,12 @@ JsonDoc :: {}.{
 		index : Dict(Str, List(Str)),
 		ids : Dict(U64, Bool),
 		inner : Inner,
+		marker : Marker,
 		maybe : Try(U32, [Null]),
 		members : Set(U16),
+		meta : Meta,
 		note : Try(Str, [Missing]),
+		span : Try((U16, U16), [Unbounded]),
 	}
 
 	Mode : [Default, Trailing, Camel]
@@ -88,6 +95,9 @@ JsonDoc :: {}.{
 	inner_json : Mode, Inner -> JsonRef.Value
 	inner_json = |mode, record| JObj([(field_name(mode, "label_text"), JStr(record.label_text)), ("values", JArr(record.values.map(|v| num(v.to_i128()))))])
 
+	meta_json : Meta -> JsonRef.Value
+	meta_json = |record| JObj([("code", num(record.code.to_i128())), ("title", JStr(record.title))])
+
 	## Record members in field-name order, as the encoder writes them.
 	to_json : Mode, Doc -> JsonRef.Value
 	to_json = |mode, doc| {
@@ -115,6 +125,14 @@ JsonDoc :: {}.{
 				("index", JObj(doc.index.to_list().map(|(k, v)| (k, JArr(v.map(|s| JStr(s))))))),
 				("inner", inner_json(mode, doc.inner)),
 				(
+					"marker",
+					match doc.marker {
+						ZBlank => JStr("ZBlank")
+						ZUnit({}) => JObj([("ZUnit", JObj([]))])
+						ZDuo({}, {}) => JObj([("ZDuo", JArr([JObj([]), JObj([])]))])
+					},
+				),
+				(
 					"maybe",
 					match doc.maybe {
 						Ok(n) => num(n.to_i128())
@@ -122,6 +140,7 @@ JsonDoc :: {}.{
 					},
 				),
 				("members", JArr(doc.members.to_list().map(|m| num(m.to_i128())))),
+				("meta", meta_json(doc.meta)),
 				("neg", num(doc.neg.to_i128())),
 			].concat(note).concat([
 				(
@@ -133,6 +152,13 @@ JsonDoc :: {}.{
 				),
 				("pair", JArr([num(doc.pair.0.to_i128()), JStr(doc.pair.1)])),
 				("small", num(doc.small.to_i128())),
+				(
+					"span",
+					match doc.span {
+						Ok((a, b)) => JObj([("Ok", JArr([num(a.to_i128()), num(b.to_i128())]))])
+						Err(Unbounded) => JObj([("Err", JStr("Unbounded"))])
+					},
+				),
 				("tags", JArr(doc.tags.map(|s| JStr(s)))),
 				("wide", num(doc.wide)),
 			]),
@@ -141,23 +167,28 @@ JsonDoc :: {}.{
 
 	## Errors the decoder may report. `missing` lists required fields that
 	## are absent, `invalid` records any value of the wrong JSON type or out of
-	## range, and `unspecified` records a duplicate member, whose meaning the
-	## codec does not document.
-	Errs : { missing : List(Str), invalid : Bool, unspecified : Bool }
+	## range, `generic_invalid` marks positions where `Json.parse` may report
+	## `"Invalid JSON"` (unknown/malformed tag names or invalid Dict key syntax)
+	## rather than a typed `"Expected ..."` message, and `unspecified` records
+	## a duplicate member, whose meaning the codec does not document.
+	Errs : { missing : List(Str), invalid : Bool, generic_invalid : Bool, unspecified : Bool }
 
 	Conv(a) : { value : Try(a, {}), errs : Errs }
 
 	clean : Errs
-	clean = { missing: [], invalid: False, unspecified: False }
+	clean = { missing: [], invalid: False, generic_invalid: False, unspecified: False }
 
 	merge : Errs, Errs -> Errs
-	merge = |a, b| { missing: a.missing.concat(b.missing), invalid: a.invalid or b.invalid, unspecified: a.unspecified or b.unspecified }
+	merge = |a, b| { missing: a.missing.concat(b.missing), invalid: a.invalid or b.invalid, generic_invalid: a.generic_invalid or b.generic_invalid, unspecified: a.unspecified or b.unspecified }
 
 	ok : a -> Conv(a)
 	ok = |value| { value: Ok(value), errs: clean }
 
 	invalid : Conv(a)
 	invalid = { value: Err({}), errs: { ..clean, invalid: True } }
+
+	invalid_generic : Conv(a)
+	invalid_generic = { value: Err({}), errs: { ..clean, invalid: True, generic_invalid: True } }
 
 	both : Conv(a), Conv(b), (a, b -> c) -> Conv(c)
 	both = |x, y, f| {
@@ -273,11 +304,12 @@ JsonDoc :: {}.{
 
 	## A tag is a bare string when it has no payload, or an object with one
 	## member: an empty object, the single payload, or an array of payloads.
-	tag : JsonRef.Value -> Try((Str, [Bare, Payload(JsonRef.Value)]), {})
+	tag : JsonRef.Value -> Try((Str, [Bare, Payload(JsonRef.Value)]), [WrongKind, Generic])
 	tag = |value| match value {
 		JStr(name) => Ok((name, Bare))
 		JObj([(name, payload)]) => Ok((name, Payload(payload)))
-		_ => Err({})
+		JObj(_) => Err(Generic)
+		_ => Err(WrongKind)
 	}
 
 	no_payload : [Bare, Payload(JsonRef.Value)] -> Bool
@@ -287,19 +319,59 @@ JsonDoc :: {}.{
 		_ => False
 	}
 
+	zst_obj : JsonRef.Value -> Conv({})
+	zst_obj = |value| match value {
+		JObj(_) => ok({})
+		_ => invalid
+	}
+
 	choice : JsonRef.Value -> Conv(Choice)
 	choice = |value| match tag(value) {
-		Ok(("Nothing", p)) => if (no_payload(p)) ok(Nothing) else invalid
+		Ok(("Nothing", p)) => if (no_payload(p)) ok(Nothing) else invalid_generic
 		Ok(("Single", Payload(v))) => map(str(v), |s| Single(s))
 		Ok(("Couple", Payload(JArr([a, b])))) => both(int(a, 0, 255, |n| n.to_u8_wrap()), bool(b), |x, y| Couple(x, y))
-		_ => invalid
+		Ok(("Couple", Payload(_))) => invalid
+		Err(WrongKind) => invalid
+		_ => invalid_generic
+	}
+
+	marker : JsonRef.Value -> Conv(Marker)
+	marker = |value| match tag(value) {
+		Ok(("ZBlank", p)) => if (no_payload(p)) ok(ZBlank) else invalid_generic
+		Ok(("ZUnit", Payload(v))) => map(zst_obj(v), |{}| ZUnit({}))
+		Ok(("ZDuo", Payload(JArr([a, b])))) => both(zst_obj(a), zst_obj(b), |{}, {}| ZDuo({}, {}))
+		Ok(("ZDuo", Payload(_))) => invalid
+		Err(WrongKind) => invalid
+		_ => invalid_generic
 	}
 
 	outcome : JsonRef.Value -> Conv(Try(Str, U32))
 	outcome = |value| match tag(value) {
 		Ok(("Ok", Payload(v))) => map(str(v), |s| Ok(s))
 		Ok(("Err", Payload(v))) => int(v, 0, 4294967295, |n| Err(n.to_u32_wrap()))
+		Err(WrongKind) => invalid
+		_ => invalid_generic
+	}
+
+	u16_pair : JsonRef.Value -> Conv((U16, U16))
+	u16_pair = |value| match value {
+		JArr([a, b]) => both(int(a, 0, 65535, |n| n.to_u16_wrap()), int(b, 0, 65535, |n| n.to_u16_wrap()), |x, y| (x, y))
 		_ => invalid
+	}
+
+	unbounded : JsonRef.Value -> Conv([Unbounded])
+	unbounded = |value| match tag(value) {
+		Ok(("Unbounded", p)) => if (no_payload(p)) ok(Unbounded) else invalid_generic
+		Err(WrongKind) => invalid
+		_ => invalid_generic
+	}
+
+	span : JsonRef.Value -> Conv(Try((U16, U16), [Unbounded]))
+	span = |value| match tag(value) {
+		Ok(("Ok", Payload(v))) => map(u16_pair(v), |p| Ok(p))
+		Ok(("Err", Payload(v))) => map(unbounded(v), |u| Err(u))
+		Err(WrongKind) => invalid
+		_ => invalid_generic
 	}
 
 	pair : JsonRef.Value -> Conv((U16, Str))
@@ -321,7 +393,7 @@ JsonDoc :: {}.{
 				ok(Dict.empty()),
 				|acc, (k, v)| match key(k) {
 					Ok(typed) => both(acc, each(v), |d, x| d.insert(typed, x))
-					Err(_) => both(acc, invalid, |d, _| d)
+					Err(_) => both(acc, invalid_generic, |d, _| d)
 				},
 			)
 		}
@@ -342,6 +414,17 @@ JsonDoc :: {}.{
 		_ => invalid
 	}
 
+	meta : JsonRef.Value -> Conv(Meta)
+	meta = |value| match value {
+		JObj(fields) =>
+			both(
+				member(fields, "code", |v| int(v, 0, 4294967295, |n| n.to_u32_wrap())),
+				member(fields, "title", str),
+				|code, title| { code, title },
+			)
+		_ => invalid
+	}
+
 	nullable : JsonRef.Value -> Conv(Try(U32, [Null]))
 	nullable = |value| match value {
 		JNull => ok(Err(Null))
@@ -357,11 +440,13 @@ JsonDoc :: {}.{
 			b = both(m("count", |v| int(v, -9223372036854775808, 9223372036854775807, |n| n.to_i64_wrap())), m(f("first_name"), str), |count, first_name| (count, first_name))
 			c = both(m("flag", bool), m("grid", |v| list(v, |row| list(row, |x| int(x, -2147483648, 2147483647, |n| n.to_i32_wrap())))), |flag, grid| (flag, grid))
 			d = both(m("ids", |v| entries(v, u64_key, bool)), m("index", |v| entries(v, |k| Ok(k), |x| list(x, str))), |ids, index| (ids, index))
-			e = both(m("inner", |v| inner(mode, v)), m("maybe", nullable), |i, maybe| (i, maybe))
+			e = both(both(m("inner", |v| inner(mode, v)), m("marker", marker), |inn, mk| (inn, mk)), m("maybe", nullable), |(inn, mk), maybe| (inn, mk, maybe))
 			g0 = both(m("neg", |v| int(v, -32768, 32767, |n| n.to_i16_wrap())), optional(fields, f("note"), str), |neg, note| (neg, note))
-			g = both(g0, m("members", |v| map(list(v, |x| int(x, 0, 65535, |n| n.to_u16_wrap())), Set.from_list)), |pair_so_far, members| (pair_so_far, members))
+			g1 = both(m("members", |v| map(list(v, |x| int(x, 0, 65535, |n| n.to_u16_wrap())), Set.from_list)), m("meta", meta), |members, mt| (members, mt))
+			g = both(g0, g1, |pair_so_far, mem_meta| (pair_so_far, mem_meta))
 			h = both(m("outcome", outcome), m("pair", pair), |o, p| (o, p))
-			i = both(m("small", |v| int(v, 0, 255, |n| n.to_u8_wrap())), m("tags", |v| list(v, str)), |small, tags| (small, tags))
+			i0 = both(m("small", |v| int(v, 0, 255, |n| n.to_u8_wrap())), m("span", span), |small, sp| (small, sp))
+			i = both(i0, m("tags", |v| list(v, str)), |(small, sp), tags| (small, sp, tags))
 			j = m("wide", |v| int(v, -170141183460469231731687303715884105728, 170141183460469231731687303715884105727, |n| n))
 			ab = both(a, b, |x, y| (x, y))
 			cd = both(c, d, |x, y| (x, y))
@@ -372,7 +457,7 @@ JsonDoc :: {}.{
 			both(
 				both(abcd, eghi, |x, y| (x, y)),
 				j,
-				|((((big, ch), (count, first_name)), ((flag, grid), (ids, index))), (((inn, maybe), ((neg, note), members)), ((out, pr), (small, tags)))), wide| {
+				|((((big, ch), (count, first_name)), ((flag, grid), (ids, index))), (((inn, mk, maybe), ((neg, note), (members, mt))), ((out, pr), (small, sp, tags)))), wide| {
 					first_name,
 					flag,
 					small,
@@ -388,9 +473,12 @@ JsonDoc :: {}.{
 					index,
 					ids,
 					inner: inn,
+					marker: mk,
 					maybe,
 					members,
+					meta: mt,
 					note,
+					span: sp,
 				},
 			)
 		}

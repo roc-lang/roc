@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
@@ -302,6 +302,49 @@ zst! = |keys, rule, shape| {
 	ListHoProbe.live!(base, now, 0, || "ZST list keep")
 }
 
+## #14044: provably-unique seamless slice keep_if with refcounted elements.
+unique_slice_keep_if! : List(U8), U8 => {}
+unique_slice_keep_if! = |keys, rule| {
+	n = keys.len() + 3
+	var $strs = List.with_capacity(n)
+	var $expected = List.with_capacity(n)
+	var $i = 0
+	while $i < n {
+		k = if ($i < keys.len()) (keys.get($i) ?? 0).to_u64() else $i
+		word = if keeps(rule, k) {
+			"keep"
+		} else {
+			"drop"
+		}
+		item = "${word}-slice-elem-${k.to_str()}-${$i.to_str()}-padded-past-24"
+		$strs = $strs.append(item)
+		if $i >= 1 and keeps(rule, k) {
+			$expected = $expected.append(item)
+		}
+		$i = $i + 1
+	}
+	backup = $strs.concat([])
+	swapped = $strs.drop_first(1).swap(0, 0) ?? []
+	kept = swapped.keep_if(|s| s.starts_with("keep"))
+	if kept != $expected or backup.len() != n {
+		crash "provably-unique seamless slice keep_if wrong result"
+	}
+	# Also direct sublist without swap.
+	var $strs2 = List.with_capacity(n)
+	var $j = 0
+	while $j < n {
+		k = if ($j < keys.len()) (keys.get($j) ?? 0).to_u64() else $j
+		word = if (keeps(rule, k)) "keep" else "drop"
+		$strs2 = $strs2.append("${word}-slice-elem-${k.to_str()}-${$j.to_str()}-padded-past-24")
+		$j = $j + 1
+	}
+	kept2 = $strs2.sublist({ start: 1, len: n - 1 }).keep_if(|s| s.starts_with("keep"))
+	if kept2 != $expected {
+		crash "provably-unique direct sublist keep_if wrong result"
+	}
+	Star.mark!("provably unique slice keep_if")
+}
+
 test! : Input => Fuzz.Outcome
 test! = |input| {
 	{ keys, rule } = input
@@ -327,6 +370,8 @@ test! = |input| {
 	} else if mode == 1 {
 		Star.mark!("keep all")
 	}
+	unique_slice_keep_if!(keys, rule)
+	ListHoProbe.settled!(base, || "provably unique slice keep_if")
 	witnesses!(input)
 	Fuzz.keep
 }
@@ -359,6 +404,7 @@ property = Fuzz.target_with!({
 		.concat(OraclePolicy.when_lss(["in place", "reused filtered"], []))
 		.concat([
 			"shared all kept",
+			"provably unique slice keep_if",
 			"mutant:complement",
 			"mutant:count off by one",
 			"mutant:retained rejects",

@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Fuzz
 import pf.Star
@@ -121,12 +121,78 @@ entries = [
 	{ name: "sum_lanes", run: |x| x.a.sum_lanes().to_u128(), out: s(Lanes.u32), model: Ref.sum(k), defects: [d("wrapped", Ref.sum_in(k)), d("short", Ref.short_a(Ref.sum(k))), d("signed", |m| [Lanes.wrap(Lanes.u32, Lanes.sum(Lanes.reinterpret(k, Lanes.i8, m.a)))])] },
 ]
 
+pinned_pieces : List(U8) -> List(Lanes.Piece)
+pinned_pieces = |vals| vals.map(|val| { kind: 11, raw: val.to_u64() })
+
+pinned_case : Str, List(U8), List(U8), Lanes.Piece -> Fuzz.Example(VecCheck.Case)
+pinned_case = |name, a_vals, b_vals, count| Fuzz.example({
+	name,
+	revision: "1",
+	make: || {
+		a: pinned_pieces(a_vals),
+		b: pinned_pieces(b_vals),
+		c: pinned_pieces(a_vals),
+		count,
+		index: 0,
+		value: { kind: 0, raw: 0 },
+		route: 0,
+	},
+})
+
+run_u8x16! : VecCheck.Case => Fuzz.Outcome
+run_u8x16! = |case| {
+	outcome = VecCheck.run!(codec, entries, case)
+	if case.a.len() <= 16 and case.b.len() <= 16 and case.c.len() <= 16 {
+		model = VecCheck.model_of(k, case)
+		has_in_range = model.b.any(|idx| idx >= 0 and idx < 16 and (model.a.get(idx.to_u64_wrap()) ?? 0) != 0)
+		has_oob_low = model.b.any(|idx| idx >= 16 and idx < 128)
+		has_oob_high = model.b.any(|idx| idx >= 128)
+		if has_in_range and has_oob_low and has_oob_high {
+			Star.mark!("pinned table_lookup >= 16 -> 0")
+		}
+		shift_count = model.count % 17
+		if model.a != model.b {
+			if shift_count == 0 {
+				Star.mark!("pinned concat_shift_bytes 0")
+			} else if shift_count == 16 {
+				Star.mark!("pinned concat_shift_bytes 16")
+			}
+		}
+	}
+	outcome
+}
+
 property = Fuzz.target_with!({
 	name: "simdU8x16",
-	examples: VecCheck.examples(k, 48),
+	examples: VecCheck.examples(k, 48).concat([
+		pinned_case(
+			"table_lookup index >= 16 -> 0",
+			[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+			[0, 15, 16, 17, 31, 32, 63, 64, 127, 128, 129, 200, 254, 255, 1, 16],
+			{ kind: 0, raw: 0 },
+		),
+		pinned_case(
+			"concat_shift_bytes count 0",
+			[10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25],
+			[100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115],
+			{ kind: 0, raw: 0 },
+		),
+		pinned_case(
+			"concat_shift_bytes count 16",
+			[10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25],
+			[100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115],
+			{ kind: 7, raw: 16 },
+		),
+	]),
 	generator: VecCheck.generator,
-	test!: |case| VecCheck.run!(codec, entries, case),
+	test!: run_u8x16!,
 	show: Str.inspect,
-}).with_goals(VecCheck.goals(entries).concat(VecCheck.common_goals))
+}).with_goals(
+	VecCheck.goals(entries).concat(VecCheck.common_goals).concat([
+		"pinned table_lookup >= 16 -> 0",
+		"pinned concat_shift_bytes 0",
+		"pinned concat_shift_bytes 16",
+	]),
+)
 
 target = Star.suite([property])

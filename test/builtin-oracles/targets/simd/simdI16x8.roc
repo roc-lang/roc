@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Fuzz
 import pf.Star
@@ -117,12 +117,54 @@ entries = [
 	{ name: "sum_lanes", run: |x| x.a.sum_lanes().to_i128().to_u128_wrap(), out: s(Lanes.i32), model: Ref.sum(k), defects: [d("wrapped", Ref.sum_in(k)), d("short", Ref.short_a(Ref.sum(k))), d("unsigned", |m| [Lanes.wrap(Lanes.i32, Lanes.sum(Lanes.reinterpret(k, Lanes.u16, m.a)))])] },
 ]
 
+q15_min_case : Fuzz.Example(VecCheck.Case)
+q15_min_case = Fuzz.example({
+	name: "times_fixed_q15_saturated (-32768, -32768) -> 32767",
+	revision: "1",
+	make: || {
+		min_lanes = List.repeat({ kind: 3, raw: 0 }, 8)
+		{
+			a: min_lanes,
+			b: min_lanes,
+			c: min_lanes,
+			count: { kind: 0, raw: 0 },
+			index: 0,
+			value: { kind: 3, raw: 0 },
+			route: 0,
+		}
+	},
+})
+
+run_i16x8! : VecCheck.Case => Fuzz.Outcome
+run_i16x8! = |case| {
+	outcome = VecCheck.run!(codec, entries, case)
+	if case.a.len() <= 16 and case.b.len() <= 16 and case.c.len() <= 16 {
+		model = VecCheck.model_of(k, case)
+		if Lanes.lanewise(model.a, model.b, |x, y| if (x == -32768 and y == -32768) 1 else 0).any(|flag| flag == 1) {
+			va = VecCheck.build(codec, case.route, model.a)
+			vb = VecCheck.build(codec, case.route + 1, model.b)
+			q15_out = va.times_fixed_q15_saturated(vb).to_list()
+			for lane_idx in 0.U64..<8 {
+				if model.a.get(lane_idx) == Ok(-32768) and model.b.get(lane_idx) == Ok(-32768) {
+					if q15_out.get(lane_idx) != Ok(32767) {
+						crash "I16x8.times_fixed_q15_saturated(-32768, -32768) did not saturate to 32767"
+					}
+					Star.mark!("pinned q15 (-32768, -32768) -> 32767")
+				}
+			}
+		}
+	}
+	outcome
+}
+
 property = Fuzz.target_with!({
 	name: "simdI16x8",
-	examples: VecCheck.examples(k, 64),
+	examples: VecCheck.examples(k, 64).append(q15_min_case),
 	generator: VecCheck.generator,
-	test!: |case| VecCheck.run!(codec, entries, case),
+	test!: run_i16x8!,
 	show: Str.inspect,
-}).with_goals(VecCheck.goals(entries).concat(VecCheck.common_goals))
+}).with_goals(
+	VecCheck.goals(entries).concat(VecCheck.common_goals).append("pinned q15 (-32768, -32768) -> 32767"),
+)
 
 target = Star.suite([property])

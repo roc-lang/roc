@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
@@ -52,8 +52,11 @@ split! = |label, op, bytes, needle, kind, expected| {
 	match result {
 		Ok({ before, after }) => {
 			grown = (before.concat("<"), after.concat(">"))
-			if (StrKit.bytes_of(grown.0), StrKit.bytes_of(grown.1)) != (StrKit.bytes_of(before).append('<'), StrKit.bytes_of(after).append('>')) or !StrKit.holder_intact(held) {
-				crash "${label}: growing a part changed it or the source's parent"
+			noop_mut = (before.concat("").with_ascii_uppercased().concat("<"), after.concat("").with_ascii_lowercased().concat(">"))
+			want_before = StrKit.bytes_of(before)
+			want_after = StrKit.bytes_of(after)
+			if (StrKit.bytes_of(grown.0), StrKit.bytes_of(grown.1)) != (want_before.append('<'), want_after.append('>')) or (StrKit.bytes_of(noop_mut.0), StrKit.bytes_of(noop_mut.1)) != (want_before.map(StrKit.upper_byte).append('<'), want_after.map(StrKit.lower_byte).append('>')) or !StrKit.holder_intact(held) {
+				crash "${label}: growing or mutating a part changed it or the source's parent"
 			}
 		}
 		Err(NotFound) => {}

@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
@@ -107,6 +107,16 @@ test! = |input| {
 		}
 		TextProbe.check(thb, th)
 		TextProbe.check(dhb, dh)
+		for field in shaped.value {
+			field_bytes = TextProbe.bytes(field)
+			if TextProbe.bytes(field.concat("").with_ascii_uppercased()) != TextProbe.bytes(field.with_ascii_uppercased()) {
+				crash "split_on field concat(\"\") disagreed on ${Str.inspect(kind)}"
+			}
+			if TextProbe.bytes(field) != field_bytes {
+				crash "split_on field mutated after concat(\"\")"
+			}
+		}
+		TextProbe.check(thb, th)
 	}
 	static_src = "static-literal--abc--static-literal--def--end"
 	static_delim = "static-literal--"

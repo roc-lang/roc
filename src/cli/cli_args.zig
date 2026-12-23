@@ -14,6 +14,7 @@ const docs_server = @import("docs_server.zig");
 const wasm_memory = @import("roc_target").wasm_memory;
 const RocTarget = @import("target.zig").RocTarget;
 const ResolutionConfig = @import("compile").package_resolution.Config;
+const StagedRoot = @import("compile").package_identity.StagedRoot;
 const AnsiStreams = @import("CliCtx.zig").AnsiStreams;
 
 const bytes_per_mb = 1024 * 1024;
@@ -247,6 +248,7 @@ pub const BuildArgs = struct {
     synthetic_root_original_source: ?[]const u8 = null, // internal: normalized original source for synthetic-root diagnostics
     synthetic_root_header_len: usize = 0, // internal: byte length of the header prepended to synthetic_root_original_source
     synthetic_root_header_lines: u32 = 0, // internal: newline count of that header, for diagnostic line remapping
+    staged_root: ?StagedRoot = null, // internal: what the user's file says that its staged copy does not
 };
 
 /// Which of a file's top-level expects `roc test` runs: the pure ones
@@ -1001,6 +1003,7 @@ const commands = [_]Command{
             "synthetic_root_original_source",
             "synthetic_root_header_len",
             "synthetic_root_header_lines",
+            "staged_root",
         },
     },
     .{

@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
@@ -57,10 +57,19 @@ check_map! = |label, op, model, bytes, kind| {
 	}
 	limit = case_budget(kind, bytes.len())
 	StrKit.check_budget(label, limit, stats)
-	# The result is an independent string: growing it leaves the alias alone.
+	# The result is an independent string: growing or re-casing it leaves the
+	# alias alone (including when `op` is a no-op on already-cased inputs).
 	grown = result.concat("!")
-	if StrKit.bytes_of(grown) != expected.append('!') or !StrKit.holder_intact(held) {
-		crash "${label}: growing the result changed it or the alias"
+	recased = if (label == "lower") result.with_ascii_uppercased() else result.with_ascii_lowercased()
+	want_recased = if (label == "lower") uppered(expected) else lowered(expected)
+	if StrKit.bytes_of(grown) != expected.append('!') or StrKit.bytes_of(recased) != want_recased or !StrKit.holder_intact(held) {
+		crash "${label}: mutating the result changed it or the alias"
+	}
+	if expected == bytes and bytes.len() >= 24 {
+		Star.mark!("noop case map")
+		if !StrKit.unique(kind) {
+			Star.mark!("noop case map shared")
+		}
 	}
 	Star.mark!(StrKit.kind_name(kind))
 	if expected != bytes {
@@ -241,6 +250,17 @@ literal! = |{}| {
 	}
 	StrKit.check_budget("lower literal", StrKit.copy(n), low.stats)
 	StrKit.check_budget("upper literal", StrKit.copy(n), up.stats)
+
+	already_low = "already lowercase static heap literal string 123!"
+	already_up = "ALREADY UPPERCASE STATIC HEAP LITERAL STRING 123!"
+	low_snap = StrKit.bytes_of(already_low)
+	up_snap = StrKit.bytes_of(already_up)
+	if StrKit.bytes_of(lower(already_low).with_ascii_uppercased().concat("!")) != uppered(low_snap).append('!') or StrKit.bytes_of(already_low) != low_snap {
+		crash "no-op lower on static literal corrupted it"
+	}
+	if StrKit.bytes_of(upper(already_up).with_ascii_lowercased().concat("!")) != lowered(up_snap).append('!') or StrKit.bytes_of(already_up) != up_snap {
+		crash "no-op upper on static literal corrupted it"
+	}
 	Star.mark!("static literal")
 }
 
@@ -272,6 +292,8 @@ property = Fuzz.target_with!({
 		ex("unique slice", "Slice WITH an offset parent, ÀÉ!".to_utf8(), 0, 2),
 		ex("shared slice", "Shared Slice: [@`{] keep the parent".to_utf8(), 1, 4),
 		ex("shared heap", "SHARED heap string that must be copied".to_utf8(), 0, 3),
+		ex("already lowercase shared", "already lowercase heap string for noop".to_utf8(), 0, 3),
+		ex("already uppercase slice", "ALREADY UPPERCASE HEAP STRING FOR NOOP".to_utf8(), 0, 4),
 		ex("short shared slice", "Ab@".to_utf8(), 1, 4),
 		ex("short spare", "aZ".to_utf8(), 3, 1),
 		ex("word straddle", "abcdefg\u(E9)HIJKLMN".to_utf8(), 2, 0),
@@ -288,6 +310,8 @@ property = Fuzz.target_with!({
 		"heap rewritten in place",
 		"slice rewritten in place",
 		"shared copy",
+		"noop case map",
+		"noop case map shared",
 		"static literal",
 		"non-ASCII",
 		"letter boundary",

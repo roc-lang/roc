@@ -7137,9 +7137,10 @@ const Builder = struct {
         module_identity: [32]u8,
         name: []const u8,
         qualified_name: []const u8,
+        path: []const u8,
 
         fn lessThan(_: void, left: SourceFileSeed, right: SourceFileSeed) bool {
-            switch (std.mem.order(u8, left.qualified_name, right.qualified_name)) {
+            switch (std.mem.order(u8, left.path, right.path)) {
                 .lt => return true,
                 .gt => return false,
                 .eq => {},
@@ -7148,8 +7149,9 @@ const Builder = struct {
         }
     };
 
-    /// Every checked module in the lowering input, ordered by qualified module
-    /// name and then checked module identity. Module indices are local to
+    /// Every checked module in the lowering input, ordered by source path and
+    /// then checked module identity: neither depends on where the program is on
+    /// this machine, which a qualified module name does. Module indices are local to
     /// independently checked environments, and cannot identify source files
     /// across those environments. Scheduling cannot decide source-file order.
     fn canonicalSourceFiles(self: *Builder) Allocator.Error![]SourceFileSeed {
@@ -7184,6 +7186,7 @@ const Builder = struct {
             .module_identity = view.module_identity.stable_hash,
             .name = view.module_env.module_name,
             .qualified_name = view.module_env.qualifiedModuleName(),
+            .path = view.module_env.source_path,
         });
     }
 
@@ -7214,6 +7217,7 @@ const Builder = struct {
                 .name = seed.name,
                 .qualified_name = seed.qualified_name,
                 .module_identity = seed.module_identity,
+                .path = seed.path,
             });
             if (id != index) Common.invariant("Monotype program source file id did not match its sorted position");
             self.source_file_ids.getPtr(seed.key.bytes).?.* = id;

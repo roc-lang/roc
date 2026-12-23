@@ -255,6 +255,9 @@ pub const BuildEnv = struct {
     cwd: []const u8,
     /// Whether to retain exact source byte states for watch-mode refreshes.
     track_watch_inputs: bool = false,
+    /// Take the MD5 of every source file as it is read, for debug information
+    /// to state (`Coordinator.sourceChecksums`).
+    checksum_sources: bool = false,
     /// Set by an embedder that abandons builds whose result it no longer
     /// needs (the LSP, when a newer edit arrives). Compilation reads it
     /// between units of work and fails with `error.Canceled` once it is set;
@@ -328,6 +331,8 @@ pub const BuildEnv = struct {
     /// The user's file when the root is a staged copy of it, so crash reports
     /// name the user's file. Borrowed like the source mapping above.
     staged_entry_user_path: ?[]const u8 = null,
+    /// What the user's file says that its staged copy does not.
+    staged_root: ?package_identity.StagedRoot = null,
 
     /// The bundle URL the root itself came from, when the build was launched
     /// from a URL or installed source. The URL—never the extracted path—
@@ -695,6 +700,12 @@ pub const BuildEnv = struct {
         self.staged_entry_user_path = user_path;
     }
 
+    /// Record what the user's file says that its staged copy does not, which
+    /// the build borrows.
+    pub fn setStagedRoot(self: *BuildEnv, staged_root: package_identity.StagedRoot) void {
+        self.staged_root = staged_root;
+    }
+
     pub fn setSyntheticRootPackageIdentity(self: *BuildEnv) void {
         self.synthetic_root_identity = true;
     }
@@ -1027,12 +1038,14 @@ pub const BuildEnv = struct {
                 .staged_path = staged_path,
                 .user_path = user_path,
                 .source_map = self.syntheticRootSourceMap(),
+                .source_md5 = if (self.staged_root) |staged| staged.source_md5 else null,
             };
         }
         // Enable hosted transform for platform modules - converts e_anno_only to e_hosted_lambda
         // This is required for roc build so that hosted functions can be called at runtime
         coord.enable_hosted_transform = true;
         coord.setWatchInputTracking(self.track_watch_inputs);
+        coord.checksum_sources = self.checksum_sources;
         coord.cancel_request = self.cancel_request;
         coord.runtime_lowering = self.runtime_lowering;
         coord.debug_observer = self.debug_observer;
@@ -1184,6 +1197,7 @@ pub const BuildEnv = struct {
             .root_file = pkg_root_file,
             .root_file_state = header_info.source_file_state,
             .root_dir = pkg_root_dir,
+            .source_dir = try (package_identity.SourceDirectory{ .kind = .root_package, .path = "." }).dupe(self.gpa),
             .url = if (self.root_url) |*root_url| try package_source.UrlSource.init(self.gpa, root_url.view()) else null,
         });
         self.discovered_pkg_name = key_pkg;
@@ -1290,6 +1304,7 @@ pub const BuildEnv = struct {
             else
                 try coord.ensurePackage(entry.key_ptr.*, pkg.root_dir);
             try coord_pkg.setRootFile(self.gpa, pkg.root_file);
+            if (pkg.source_dir) |source_dir| try coord_pkg.setSourceDir(self.gpa, source_dir);
             for (pkg.public_surface.modules.items) |public_module| {
                 try coord_pkg.addPublicModule(
                     self.gpa,
@@ -1574,6 +1589,10 @@ pub const BuildEnv = struct {
         root_file: []u8,
         root_file_state: ?watch_inputs.State,
         root_dir: []u8,
+        /// Where debug information says the package's files are, null when
+        /// nothing but a path of this machine says so
+        /// (`package_identity.sourceDirectories`).
+        source_dir: ?package_identity.SourceDirectory = null,
         url: ?package_source.UrlSource = null,
         shorthands: std.StringHashMapUnmanaged(PackageRef) = .{},
         /// Source-local public declarations from a package or platform header.
@@ -1604,6 +1623,7 @@ pub const BuildEnv = struct {
             freeSlice(gpa, self.name);
             freeSlice(gpa, self.root_file);
             freeSlice(gpa, self.root_dir);
+            if (self.source_dir) |source_dir| gpa.free(source_dir.path);
         }
     };
 
@@ -1844,6 +1864,7 @@ pub const BuildEnv = struct {
         errdefer allocator.destroy(env);
         env.* = try ModuleEnv.initWithSourceDigest(allocator, source_read.source, source_read.digest);
         errdefer env.deinit();
+        env.source_md5 = source_read.md5;
         try env.initCIRFields(base.module_path.getModuleName(path));
         try env.common.calcLineStarts(allocator);
         const ast = try parse.file(allocator, &env.common);
@@ -1868,6 +1889,8 @@ pub const BuildEnv = struct {
         /// the text again.
         digest: base.SourceDigest,
         file_state: ?watch_inputs.State,
+        /// The MD5 of the file's bytes as read, when the build takes it.
+        md5: ?base.source_utils.Md5,
     };
 
     /// Read a source file with the allocator the coordinator's workers use for
@@ -1883,7 +1906,7 @@ pub const BuildEnv = struct {
             error.OutOfMemory => return error.OutOfMemory,
         };
         // Normalize line endings (CRLF -> LF) for consistent cross-platform behavior.
-        const digested = base.source_utils.normalizeAndDigest(allocator, data, self.track_watch_inputs) catch |err| {
+        const digested = base.source_utils.normalizeAndDigest(allocator, data, .{ .source = self.track_watch_inputs, .md5 = self.checksum_sources }) catch |err| {
             allocator.free(data);
             return err;
         };
@@ -1892,6 +1915,7 @@ pub const BuildEnv = struct {
             .source = digested.source,
             .digest = digested.digest,
             .file_state = if (digested.file_digest) |file_digest| watch_inputs.fileState(file_digest) else null,
+            .md5 = digested.file_md5,
         };
     }
 
@@ -2086,11 +2110,15 @@ pub const BuildEnv = struct {
             try self.addWorkspaceRoot(package.root_dir);
         }
 
-        var package_keys = try package_identity.buildPackageKeys(self.gpa, self.filesystem, resolved, .{
+        const key_options: package_identity.PackageKeyOptions = .{
             .synthetic_root = self.synthetic_root_identity,
             .synthetic_platform = self.synthetic_root_platform_identity,
-        });
+        };
+        var package_keys = try package_identity.buildPackageKeys(self.gpa, self.filesystem, resolved, key_options);
         defer package_keys.deinit();
+        var source_dirs_arena = base.SingleThreadArena.init(self.gpa);
+        defer source_dirs_arena.deinit();
+        const source_dirs = try package_identity.sourceDirectories(source_dirs_arena.allocator(), resolved, key_options, if (self.staged_root) |staged| staged.dependencies else &.{});
         if (!std.mem.eql(u8, package_keys.identity(package_resolution.Resolved.root_index), root_pkg_name)) {
             return error.Internal;
         }
@@ -2116,6 +2144,10 @@ pub const BuildEnv = struct {
             else
                 null;
             try self.ensurePackage(package_keys.identity(i), kind, package.root_file, root_file_state, url_view);
+            const entry = self.packages.getPtr(package_keys.identity(i)) orelse return error.Internal;
+            if (entry.source_dir == null) if (source_dirs[i]) |source_dir| {
+                entry.source_dir = try source_dir.dupe(self.gpa);
+            };
         }
 
         self.selected_platform_package_name = if (resolved.selected_platform_index) |index| blk: {

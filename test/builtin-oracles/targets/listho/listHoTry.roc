@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
@@ -550,6 +550,39 @@ zst! = |keys, rule, fail, shape| {
 	ListHoProbe.live!(base, now, 0, || "ZST list try")
 }
 
+## #13665: unannotated `?` helper returning multiple error tags.
+unannotated_multi_try = |xs| {
+	if xs.is_empty() {
+		Err(EmptyInput("a"))
+	} else {
+		Ok(xs.map_try(|x| if (x > 100) Err(TooLarge(x)) else Ok(x + 1))?)
+	}
+}
+
+multi_tag_try! : List(U8) => {}
+multi_tag_try! = |keys| {
+	empty_u64 : List(U64)
+	empty_u64 = if (keys.len() == 999999) [1] else []
+	if unannotated_multi_try(empty_u64) != Err(EmptyInput("a")) {
+		crash "unannotated multi-tag try failed on empty"
+	}
+	vals = keys.map(|k| k.to_u64())
+	got = unannotated_multi_try(vals)
+	var $first_bad = vals.len()
+	var $i = 0
+	while $i < vals.len() and $first_bad == vals.len() {
+		if (vals.get($i) ?? 0) > 100 {
+			$first_bad = $i
+		}
+		$i = $i + 1
+	}
+	expected = if (vals.is_empty()) Err(EmptyInput("a")) else if ($first_bad < vals.len()) Err(TooLarge(vals.get($first_bad) ?? 0)) else Ok(vals.map(|x| x + 1))
+	if got != expected {
+		crash "unannotated multi-tag try returned wrong result"
+	}
+	Star.mark!("unannotated multi-tag try")
+}
+
 test! : Input => Fuzz.Outcome
 test! = |input| {
 	{ keys, rule, fail } = input
@@ -579,6 +612,8 @@ test! = |input| {
 	}
 	poisoned!(input)
 	ListHoProbe.settled!(base, || "poisoned tries")
+	multi_tag_try!(keys)
+	ListHoProbe.settled!(base, || "unannotated multi-tag try")
 	n = keys.len()
 	f = first_fail(keys, ListHoProbe.u64, |x| x, fail)
 	if n == 0 {
@@ -630,6 +665,7 @@ property = Fuzz.target_with!({
 		.concat([
 			"shared all kept",
 			"stopped at Err",
+			"unannotated multi-tag try",
 			"mutant:skipped Err",
 			"mutant:last Err",
 			"mutant:state before failure",

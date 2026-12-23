@@ -9,6 +9,18 @@
 RecordFormat := [Exact, Upper, AnyCandidate].{
 	State :: { tokens : List(Str), seen : List(Str) }
 
+	## Top-level polymorphic constants holding FieldNames operations read across
+	## storage/freeze boundaries inside `parse_record_field` (#14047).
+	poly_field_ops = {
+		count: |fs| List.from_iter(Encoding.FieldName.FieldNames.iter(fs)).len(),
+		bounds: |fs| (Encoding.FieldName.FieldNames.shortest_name(fs), Encoding.FieldName.FieldNames.longest_name(fs)),
+		boxed: Box.box(Encoding.FieldName.FieldNames.shortest_name),
+		first_name: |fs| List.from_iter(Encoding.FieldName.FieldNames.iter(fs)).first().map_ok(Encoding.FieldName.name),
+		unused: [IterFn(Encoding.FieldName.FieldNames.iter), SizeFn(Encoding.FieldName.FieldNames.for_size)],
+	}
+
+	poly_field_list = [Encoding.FieldName.FieldNames.shortest_name, Encoding.FieldName.FieldNames.longest_name]
+
 	start : List(Str) -> State
 	start = |tokens| State.{ tokens, seen: [] }
 
@@ -92,6 +104,16 @@ RecordFormat := [Exact, Upper, AnyCandidate].{
 		names = match format {
 			Upper => Encoding.FieldName.FieldNames.rename_fields(fields, upper)
 			_ => fields
+		}
+		rebound_count = poly_field_ops.count
+		rebound_bounds = poly_field_ops.bounds
+		rebound_boxed = Box.unbox(poly_field_ops.boxed)
+		rebound_first = poly_field_ops.first_name
+		if rebound_count(names) != 3 or rebound_bounds(names) != (1, 10) or rebound_boxed(names) != 1 or rebound_first(names).is_err() {
+			crash "polymorphic FieldNames constant failed inside parse_record_field"
+		}
+		if (poly_field_list.first() ?? Encoding.FieldName.FieldNames.shortest_name)(names) != 1 or poly_field_ops.unused.is_empty() {
+			crash "FieldNames wrapper list failed"
 		}
 		seen =
 			if state.seen.is_empty() {

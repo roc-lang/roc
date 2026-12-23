@@ -1,4 +1,5 @@
 import pf.Star
+import CtxCross
 import OraclePolicy
 
 ## Delivery contexts: small typed constructs that carry a value from its owner
@@ -24,12 +25,12 @@ import OraclePolicy
 ## happens, not only at the end of the example.
 Ctx :: {}.{
 
-	Step : [Field, Nested, Update, Payload, Recursive, IfJoin, MatchJoin, Branch, TryJoin, Question, Once, Twice, Erased, Boxed, Loop, While, Fold, Recur, SpecState, Read, Listed, Dicted, Tuple, Probe, Peek, Within, BoxUpdate, Residual, EarlyReturn, Curried, ClosureRecord, TagClosure, ErasedTwice, MapOk, Guarded, Mutual, HigherOrder, Break, PairTag, ProbeCall, PeekCall, Leak, Hold]
+	Step : [Field, Nested, Update, Payload, Recursive, IfJoin, MatchJoin, Branch, TryJoin, Question, Once, Twice, Erased, Boxed, Loop, While, Fold, Recur, SpecState, Read, Listed, Dicted, Tuple, Probe, Peek, Within, BoxUpdate, Residual, EarlyReturn, Curried, ClosureRecord, TagClosure, ErasedTwice, MapOk, Guarded, Mutual, HigherOrder, Break, PairTag, ProbeCall, PeekCall, StrMatchJoin, CrossModule, Leak, Hold]
 
 	## Every step the generator may choose. `Leak` and `Hold` are defects used
 	## only by mutant witnesses.
 	steps : List(Step)
-	steps = [Field, Nested, Update, Payload, Recursive, IfJoin, MatchJoin, Branch, TryJoin, Question, Once, Twice, Erased, Boxed, Loop, While, Fold, Recur, SpecState, Read, Listed, Dicted, Tuple, Probe, Peek, Within, BoxUpdate, Residual, EarlyReturn, Curried, ClosureRecord, TagClosure, ErasedTwice, MapOk, Guarded, Mutual, HigherOrder, Break, PairTag, ProbeCall, PeekCall]
+	steps = [Field, Nested, Update, Payload, Recursive, IfJoin, MatchJoin, Branch, TryJoin, Question, Once, Twice, Erased, Boxed, Loop, While, Fold, Recur, SpecState, Read, Listed, Dicted, Tuple, Probe, Peek, Within, BoxUpdate, Residual, EarlyReturn, Curried, ClosureRecord, TagClosure, ErasedTwice, MapOk, Guarded, Mutual, HigherOrder, Break, PairTag, ProbeCall, PeekCall, StrMatchJoin, CrossModule]
 
 	name : Step -> Str
 	name = |step|
@@ -75,6 +76,8 @@ Ctx :: {}.{
 			PairTag => "pair tag"
 			ProbeCall => "probe call"
 			PeekCall => "peek call"
+			StrMatchJoin => "str match join"
+			CrossModule => "cross module"
 			Leak => "leak"
 			Hold => "hold"
 		}
@@ -129,9 +132,13 @@ Ctx :: {}.{
 			Probe => 1
 			BoxUpdate => 2
 			Residual => 1
+			MapOk => 0
+			Guarded => 1
 			ErasedTwice => 1
 			PairTag => 1
 			ProbeCall => 2
+			StrMatchJoin => 1
+			CrossModule => 1
 			Hold => 1
 			_ => 0
 		}
@@ -189,6 +196,8 @@ Ctx :: {}.{
 					PairTag => pair_tag!(v, env, strays, next!)
 					ProbeCall => probe_call!(v, env, strays, next!)
 					PeekCall => peek_call!(v, env, strays, next!)
+					StrMatchJoin => str_match_join!(v, env, strays, next!)
+					CrossModule => cross_module!(v, env, strays, next!)
 					Leak => leak!(v, env, strays, next!)
 					Hold => hold!(v, env, strays, next!)
 				}
@@ -200,7 +209,7 @@ Ctx :: {}.{
 	## appears syntactically rather than only behind the dispatch in
 	## [`deliver!`](#Ctx.deliver). [`static_index`](#Ctx.static_index) decodes the selector.
 	statics : List(Str)
-	statics = ["box field", "erased try", "twice loop", "recursive question", "dicted spec state", "listed while", "update once branch", "nested fold read", "payload recur tuple", "match boxed erased if", "peek field", "probe erased peek", "within residual", "closure record tag closure", "curried box update early return", "erased twice probe", "guarded map ok mutual", "pair tag break higher order", "peek call probe call"]
+	statics = ["box field", "erased try", "twice loop", "recursive question", "dicted spec state", "listed while", "update once branch", "nested fold read", "payload recur tuple", "match boxed erased if", "peek field", "probe erased peek", "within residual", "closure record tag closure", "curried box update early return", "erased twice probe", "guarded map ok mutual", "pair tag break higher order", "peek call probe call", "str match cross guarded"]
 
 	static_steps : U8 -> List(Step)
 	static_steps = |fixed|
@@ -224,6 +233,7 @@ Ctx :: {}.{
 			17 => [Guarded, MapOk, Mutual]
 			18 => [PairTag, Break, HigherOrder]
 			19 => [PeekCall, ProbeCall]
+			20 => [StrMatchJoin, CrossModule, Guarded]
 			_ => []
 		}
 
@@ -259,6 +269,7 @@ Ctx :: {}.{
 			17 => guarded!(v, env, 0, |a, s1| map_ok!(a, env, s1, |b, s2| mutual!(b, env, s2, k!)))
 			18 => pair_tag!(v, env, 0, |a, s1| break!(a, env, s1, |b, s2| higher_order!(b, env, s2, k!)))
 			19 => peek_call!(v, env, 0, |a, s1| probe_call!(a, env, s1, k!))
+			20 => str_match_join!(v, env, 0, |a, s1| cross_module!(a, env, s1, |b, s2| guarded!(b, env, s2, k!)))
 			_ => deliver!(steps_, 0, v, env, 0, final!)
 		}
 	}
@@ -267,7 +278,7 @@ Ctx :: {}.{
 	## composition, counted from 1 and wrapping; the rest dispatch the plan.
 	## `selector` is the byte that chooses static composition `index`.
 	static_index : U8 -> U8
-	static_index = |fixed| if (fixed % 4 != 1) 0 else 1 + (fixed // 4) % 19
+	static_index = |fixed| if (fixed % 4 != 1) 0 else 1 + (fixed // 4) % 20
 
 	selector : U64 -> U8
 	selector = |index| (4 * (index - 1) + 1).to_u8_wrap()
@@ -644,15 +655,22 @@ Ctx :: {}.{
 		k!(x, settle!(env, strays))
 	}
 
-	## A record matched by arms with guards that read its other field.
+	## A record matched by arms whose failing `if`-guard binds a heap value
+	## (`aux`) alongside `item` before falling through to the remaining arms.
 	guarded! : s, Env, U64, (s, U64 => r) => r
 	guarded! = |v, env, strays, k!| {
-		holder = { item: v, stamp: env.knob }
-		match holder {
-			{ stamp, .. } if stamp == U64.highest => crash "the knob never reaches U64.highest"
-			{ item, stamp } if stamp % 2 == 0 => k!(item, settle!(env, strays))
-			{ item, .. } => k!(pass(item, 1), settle!(env, strays))
+		holder = {
+			item: v,
+			aux: Str.with_capacity(64).concat("guarded-heap-value-").concat(env.knob.to_str()).concat("-tail"),
+			stamp: env.knob,
 		}
+		res = match holder {
+			{ item, aux, stamp } if aux.count_utf8_bytes() == 0 or stamp == U64.highest =>
+				if (aux.count_utf8_bytes() == U64.highest) crash "unreachable" else item
+			{ item, aux, stamp } if stamp % 2 == 0 and aux.count_utf8_bytes() > 0 => item
+			{ item, .. } => pass(item, 1)
+		}
+		k!(res, settle!(env, strays))
 	}
 
 	ping : s, U64 -> s
@@ -755,6 +773,38 @@ Ctx :: {}.{
 			crash "lift never fails below U64.highest"
 		}
 		out
+	}
+
+	## A heap `Str` matched on string literals and returned across a `str_match`
+	## join edge (`#13512`) before being released.
+	str_match_join! : s, Env, U64, (s, U64 => r) => r
+	str_match_join! = |v, env, strays, k!| {
+		tag = if (env.knob == U64.highest) "unreachable" else Str.with_capacity(48).concat("str-match-join-heap-prefix-").concat((env.knob % 4).to_str())
+		joined = match tag {
+			"str-match-join-heap-prefix-0" => tag.with_ascii_uppercased()
+			"str-match-join-heap-prefix-1" => tag.concat("-one")
+			_ => tag
+		}
+		size = joined.count_utf8_bytes()
+		settled = settle!(env, strays)
+		if size < 24 {
+			crash "str_match_join tag is a heap string"
+		}
+		k!(v, settled)
+	}
+
+	## Cross-module delivery through an opaque nominal (`#13624`), a
+	## tag-payload-nominal (`#13469`), a generic tuple nominal (`#13490`), a
+	## recursive-field chain (`#13469`), and a `Try` helper (`#13491`).
+	cross_module! : s, Env, U64, (s, U64 => r) => r
+	cross_module! = |v, env, strays, k!| {
+		wrapped = CtxCross.OpaqueWrap.wrap(v, env.knob).map_inner(|x| CtxCross.carry_unwrap(x, env.knob))
+		pair = CtxCross.PairWrap.make(wrapped.unwrap(), env.knob)
+		chained = CtxCross.Chain.wrap_one(pair.first())
+		unwrapped = chained.unwrap_head() ?? crash "chained never empty"
+		tried = CtxCross.try_apply(unwrapped, env.knob, |x| CtxCross.apply_generic(x, |y| pass(y, env.knob)))
+		x = tried ?? crash "try_apply never fails below U64.highest"
+		k!(x, settle!(env, strays))
 	}
 
 	## Defect: an alias of the value outlives the mutation.

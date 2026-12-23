@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
@@ -113,6 +113,82 @@ expected = |mode, tokens| {
 	}
 }
 
+## Format with a phantom `_shape` parameter carried in a function payload
+## that `parse_record_field` never ties to its `fields` argument (#14043).
+PhantomFieldFmt(f) := [Default(f)].{
+	missing_field : PhantomFieldFmt(f), Str -> [Missing(Str), Bad]
+	missing_field = |_, name| Missing(name)
+
+	rename_field : PhantomFieldFmt(f), Str -> Str
+	rename_field = |_, name| name
+
+	parse_str : PhantomFieldFmt(f), List(Str) -> Try({ value : Str, rest : List(Str) }, [Missing(Str), Bad])
+	parse_str = |_, tokens| match tokens {
+		[value, ..] => Ok({ value, rest: tokens.drop_first(1) })
+		[] => Err(Bad)
+	}
+
+	parse_u64 : PhantomFieldFmt(f), List(Str) -> Try({ value : U64, rest : List(Str) }, [Missing(Str), Bad])
+	parse_u64 = |_, tokens| match tokens {
+		[text, ..] =>
+			match U64.from_str(text) {
+				Ok(value) => Ok({ value, rest: tokens.drop_first(1) })
+				Err(_) => Err(Bad)
+			}
+		[] => Err(Bad)
+	}
+
+	parse_record_start : PhantomFieldFmt(f), List(Str) -> Try([Counted({ len : U64, rest : List(Str) }), Uncounted(List(Str))], [Missing(Str), Bad])
+	parse_record_start = |_, tokens| Ok(Uncounted(tokens))
+
+	parse_record_field : PhantomFieldFmt(f),
+	Encoding.FieldName.FieldNames(_shape),
+	List(Str) -> Try(
+		[
+			Field({ field : Encoding.FieldName(_shape), rest : List(Str) }),
+			TryField({ name : Str, rest : List(Str) }),
+			TryFieldCaseless({ name : Str, rest : List(Str) }),
+			Continue(List(Str)),
+			Done(List(Str)),
+		],
+		[Missing(Str), Bad],
+	)
+	parse_record_field = |format, field_names, tokens| {
+		ok = match format {
+			Default(_phantom_fn) => Bool.True
+		}
+		if !ok {
+			return Err(Bad)
+		}
+		match tokens {
+			[] => Ok(Done([]))
+			[key, ..] => {
+				rest = tokens.drop_first(1)
+				match List.from_iter(Encoding.FieldName.FieldNames.for_size(field_names, key.count_utf8_bytes())).find_first(|fld| Encoding.FieldName.name(fld) == key) {
+					Ok(field) => Ok(Field({ field, rest }))
+					Err(_) => Ok(Continue(rest.drop_first(1)))
+				}
+			}
+		}
+	}
+
+	parse_record_after_field : PhantomFieldFmt(f), List(Str) -> Try([Continue(List(Str)), Done(List(Str))], [Missing(Str), Bad])
+	parse_record_after_field = |_, tokens| Ok(Continue(tokens))
+
+	skip_record_field : PhantomFieldFmt(f), List(Str) -> Try(List(Str), [Missing(Str), Bad])
+	skip_record_field = |_, tokens| Ok(tokens.drop_first(1))
+}
+
+phantom_count_names : Encoding.FieldName.FieldNames(shape) -> U64
+phantom_count_names = |_| 3
+
+decode_phantom : PhantomFieldFmt(f), List(Str) -> Try({ value : a, rest : List(Str) }, [Missing(Str), Bad])
+	where [a.parser_for : PhantomFieldFmt(f) -> (List(Str) -> Try({ value : a, rest : List(Str) }, [Missing(Str), Bad]))]
+decode_phantom = |format, tokens| {
+	Shape : a
+	Shape.parser_for(format)(tokens)
+}
+
 decode : RecordFormat, List(Str) -> Try({ value : a, rest : RecordFormat.State }, [Missing(Str), Bad])
 	where [a.parser_for : RecordFormat -> (RecordFormat.State -> Try({ value : a, rest : RecordFormat.State }, [Missing(Str), Bad]))]
 decode = |format, tokens| {
@@ -192,8 +268,18 @@ test! = |input| {
 		Err(_) => {}
 	}
 	match want {
-		Value(_) => {
+		Value(expected_rec) => {
 			Star.mark!(if (mode == 0) "decoded exact names" else "decoded renamed names")
+			if mode == 0 {
+				ph_res : Try({ value : Rec, rest : List(Str) }, [Missing(Str), Bad])
+				ph_res = decode_phantom(PhantomFieldFmt.Default(phantom_count_names), tokens)
+				ph_single : Try({ value : { foo_bar : Str }, rest : List(Str) }, [Missing(Str), Bad])
+				ph_single = decode_phantom(PhantomFieldFmt.Default(phantom_count_names), ["foo_bar", expected_rec.c])
+				if ph_res.map_ok(|r| r.value) != Ok(expected_rec) or ph_single.map_ok(|r| r.value) != Ok({ foo_bar: expected_rec.c }) {
+					crash "phantom _shape FieldNames format failed: ${Str.inspect(ph_res)}, ${Str.inspect(ph_single)}"
+				}
+				Star.mark!("phantom _shape")
+			}
 			typo_tokens = tokens.map(|t| if (t == "alpha") "alphb" else t)
 			typo_got = decode(AnyCandidate, typo_tokens).map_ok(|r| r.value)
 			if judge(Missing(["alpha"]), typo_got) == Correct {
@@ -247,6 +333,7 @@ property = Fuzz.target_with!({
 	"intrinsics observed",
 	"decoded exact names",
 	"decoded renamed names",
+	"phantom _shape",
 	"bad token",
 	"missing field",
 	"repeated field",

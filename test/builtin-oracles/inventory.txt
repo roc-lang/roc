@@ -183,8 +183,10 @@ elemsTryHash targets/elems/tryHash.roc 01001e1f18270002031c
 elemsTryCodec targets/elems/tryCodec.roc 0201ff0003020718011e1f
 elemsBox targets/elems/boxOps.roc 041e2700180127
 elemsBool targets/elems/boolOps.roc 0154021718ff05
+elemsClosureOps targets/elems/closureOps.roc 0301001805
 elemsIterPipeline targets/elems/iterPipeline.roc 0b16212c37424d58636e79848f9aa5b0bbc6d1dce7f2fd08131e29343f4a55606b768106
 elemsStreamPipeline targets/elems/streamPipeline.roc 0b16212c37424d58636e79848f9aa5b0bbc6d1dce7f2fd08131e29343f4a55606b768106
+elemsQueuedTeardownDeep targets/elems/queuedTeardownDeep.roc 000102030405060708
 listHoSearch targets/listho/listHoSearch.roc 0003050709020406080a0c0e1012141605
 listHoSplit targets/listho/listHoSplit.roc 0102000304000005060700080900020103
 listHoJoin targets/listho/listHoJoin.roc 0102030003040500060708090a0b0c0302
@@ -192,3 +194,4 @@ listHoBuild targets/listho/listHoBuild.roc 0102030405060708090a0b0c0d0e0f0711
 listHoReduce targets/listho/listHoReduce.roc 7f80ff00017e81fe0203fd040506070803
 listHoTry targets/listho/listHoTry.roc 0a0b0c0d0e0f10111213ff0302
 listHoFold targets/listho/listHoFold.roc 0102030405060708090a0b0c0d0e0f1003
+ctfeConstants targets/ctfeConstants.roc 0100000000000000020500

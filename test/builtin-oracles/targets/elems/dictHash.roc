@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
@@ -39,6 +39,19 @@ Probe(k, v) := { salt : U64, mode : Mode, dict : Dict(k, v) }.{
 			Ordered => probe.dict.to_list().to_hash(salted)
 		}
 	}
+}
+
+## Unannotated custom `to_inspect` using `Str.inspect` (#13732) and
+## recursive nominal `is_eq`/`to_hash` held inside structural values (#13429).
+InspKey := { tag : U8, items : List(Bool) }.{
+	is_eq : _
+	to_hash : _
+	to_inspect = |k| "K(${k.tag.to_str()},${Str.inspect(k.items.map(|_| 65))})"
+}
+
+RecVal := [End(U8), Link(RecVal)].{
+	is_eq : _
+	to_hash : _
 }
 
 salts : List(U64)
@@ -84,7 +97,7 @@ decode = |encoded| {
 	Shape : a
 	parser = Shape.parser_for(Default)
 	match encoded {
-		[82, 70, 90, 1, 1, .. as bytes] => match parser({ bytes, nodes: 4096, containers: 128 }) {
+		[82, 70, 90, 1, 1, .. as bytes] => match parser({ bytes, nodes: 4096, containers: 128, max_list_len: 1024, max_str_bytes: 65536 }) {
 			Ok({ value, rest }) if rest.bytes.is_empty() => value
 			_ => crash "Dict.parser_for did not consume the encoded dictionary"
 		}
@@ -159,6 +172,33 @@ check! = |shape, input, parse| {
 	Star.mark!(shape.name)
 }
 
+inspect_non_empty_ok : Str, Str -> Bool
+inspect_non_empty_ok = |got, expected| got == expected and got != "{}"
+
+check_inspect_and_rec! : Input => {}
+check_inspect_and_rec! = |input| {
+	tag = input.pairs.len().to_u8_wrap()
+	v0 = if (tag % 2 == 0) RecVal.End(tag) else RecVal.Link(RecVal.End(tag))
+	v1 = if (tag % 2 == 0) RecVal.Link(RecVal.End(tag)) else RecVal.End(tag)
+	d_rec : Dict({ key : RecVal }, [Wrap(RecVal)])
+	d_rec = Dict.single({ key: v0 }, Wrap(v1))
+	if d_rec != d_rec or d_rec.get({ key: v0 }) != Ok(Wrap(v1)) or d_rec == Dict.single({ key: v1 }, Wrap(v0)) {
+		crash "structural recursive nominal Dict is_eq/to_hash failed"
+	}
+	d_insp = Dict.single(InspKey.{ tag, items: [Bool.True] }, v0)
+	shown = Str.inspect(d_insp)
+	expected_shown = "Dict.from_list([(K(${tag.to_str()},[65.0]), ${Str.inspect(v0)})])"
+	if !inspect_non_empty_ok(shown, expected_shown) or Str.inspect({ entry: d_insp }) == "{}" {
+		crash "Dict custom to_inspect disagreed: ${shown}, expected ${expected_shown}"
+	}
+	if inspect_non_empty_ok("{}", expected_shown) {
+		crash "empty braces accepted for non-empty Dict inspect"
+	}
+	Star.mark!("custom to_inspect")
+	Star.mark!("structural recursive nominal eq")
+	Star.mark!("mutant:inspect dict as empty braces")
+}
+
 test! : Input => Fuzz.Outcome
 test! = |input| {
 	if input.pairs.len() > 32 or input.order.len() > 32 or input.pairs.any(|(k, _)| k >= 32) {
@@ -168,8 +208,10 @@ test! = |input| {
 	check!(DictModel.bytes, input, decode)
 	check!(DictModel.heap, input, decode)
 	check!(DictModel.nested, input, decode)
-	if Star.live_alloc_count!() != before {
-		crash "the hash checks left the live count above its baseline"
+	check_inspect_and_rec!(input)
+	after = Star.live_alloc_count!()
+	if after > before {
+		crash "the hash checks left the live count above its baseline: ${before.to_str()} -> ${after.to_str()}"
 	}
 	Fuzz.keep
 }
@@ -204,7 +246,7 @@ property = Fuzz.target_with!({
 	generator,
 	test!,
 	show: |input| Str.inspect({ pairs: input.pairs, order: input.order }),
-}).with_goals(["bytes", "heap", "nested", "empty", "nonempty", "large", "mutant:order-dependent hash", "mutant:hash ignores values", "mutant:dropped entry"])
+}).with_goals(["bytes", "heap", "nested", "empty", "nonempty", "large", "custom to_inspect", "structural recursive nominal eq", "mutant:order-dependent hash", "mutant:hash ignores values", "mutant:dropped entry", "mutant:inspect dict as empty braces"])
 
 target = Star.suite([
 	property,

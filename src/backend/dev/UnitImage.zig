@@ -393,10 +393,37 @@ pub const alignment: std.mem.Alignment = .@"16";
 /// check.
 pub const ReadError = error{InvalidImage};
 
+/// The line and info sections of a cached unit, with its files placed in the
+/// program a link puts it in (`Dwarf.placeFiles`).
+pub const PlacedFiles = struct {
+    line: []u8,
+    info: []u8,
+    line_moved: Moved,
+    info_moved: Moved,
+
+    /// Every byte of a section from `start` on is `by` bytes later.
+    pub const Moved = struct {
+        start: u64,
+        by: i64,
+
+        pub fn offset(self: Moved, original: u64) u64 {
+            return if (original < self.start) original else @intCast(@as(i64, @intCast(original)) + self.by);
+        }
+    };
+
+    pub fn deinit(self: *PlacedFiles, gpa: Allocator) void {
+        gpa.free(self.line);
+        gpa.free(self.info);
+    }
+};
+
 /// Read access to an encoded image, borrowing its bytes.
 pub const View = struct {
     bytes: []align(alignment.toByteUnits()) const u8,
     header: Header,
+    /// The line and info sections with the unit's files placed in the
+    /// program being linked, in place of the image's own.
+    placed_files: ?*const PlacedFiles = null,
 
     /// View `bytes`, which only this compiler writes. Debug builds check
     /// that they are an image it wrote (design.md "Cache storage").
@@ -517,10 +544,21 @@ pub const View = struct {
         return std.mem.sliceTo(all[offset..], 0);
     }
     pub fn debugLine(self: View) []const u8 {
+        if (self.placed_files) |placed| return placed.line;
         return self.bytes[self.header.debug_line_offset..][0..self.header.debug_line_size];
     }
     pub fn debugInfo(self: View) []const u8 {
+        if (self.placed_files) |placed| return placed.info;
         return self.bytes[self.header.debug_info_offset..][0..self.header.debug_info_size];
+    }
+    /// Where `site`'s field is in its region's bytes (`regionBytes`).
+    pub fn siteOffset(self: View, site: Site) u64 {
+        const placed = self.placed_files orelse return site.offset;
+        return switch (@as(Region, @fromBackingInt(site.region))) {
+            .debug_line => placed.line_moved.offset(site.offset),
+            .debug_info => placed.info_moved.offset(site.offset),
+            .block, .data, .bss, .debug_abbrev, .pdata, .xdata, .eh_frame => site.offset,
+        };
     }
     pub fn debugAbbrev(self: View) []const u8 {
         return self.bytes[self.header.debug_abbrev_offset..][0..self.header.debug_abbrev_size];
