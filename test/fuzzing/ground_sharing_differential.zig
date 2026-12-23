@@ -95,7 +95,7 @@ const Outcome = struct {
     modules: []const CheckedModule,
 };
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) anyerror!void {
     var gpa_impl: std.heap.DebugAllocator(.{ .thread_safe = true, .stack_trace_frames = 0, .safety = false }) = .init;
     const gpa = gpa_impl.allocator();
     const io = init.io;
@@ -191,7 +191,7 @@ fn runWorker(shared: *Shared, worker: usize) void {
     }
 }
 
-fn compareProgram(shared: *Shared, worker: usize, program: Program) !void {
+fn compareProgram(shared: *Shared, worker: usize, program: Program) anyerror!void {
     var arena_impl = std.heap.ArenaAllocator.init(shared.gpa);
     defer arena_impl.deinit();
     const arena = arena_impl.allocator();
@@ -227,7 +227,7 @@ fn compareProgram(shared: *Shared, worker: usize, program: Program) !void {
 /// A program's files, written out where both checks read them.
 const Staged = struct { files: []const SourceFile, root_path: []const u8, strategy: CompileConfig.SpecializationStrategy };
 
-fn stage(shared: *Shared, arena: Allocator, worker: usize, program: Program) !?Staged {
+fn stage(shared: *Shared, arena: Allocator, worker: usize, program: Program) anyerror!?Staged {
     var strategy: CompileConfig.SpecializationStrategy = .boxy;
     const files: []const SourceFile, const root: usize = switch (program.work) {
         .module => return null,
@@ -280,14 +280,14 @@ const Run = struct {
         if (self.module_env) |module_env| module_env.deinit();
     }
 
-    fn checkOnce(self: *Run, program: Program, staged: ?Staged) !Outcome {
+    fn checkOnce(self: *Run, program: Program, staged: ?Staged) anyerror!Outcome {
         return switch (program.work) {
             .module => |module| self.checkModule(program.name, module.mode, module.source, module.dir),
             .files, .generated, .path => self.checkProgram(staged.?),
         };
     }
 
-    fn checkProgram(self: *Run, staged: Staged) !Outcome {
+    fn checkProgram(self: *Run, staged: Staged) anyerror!Outcome {
         const shared = self.shared;
         self.build_env = try CompileConfig.initBuildEnv(shared.gpa, shared.io, shared.cwd, staged.strategy);
         const build_env = &self.build_env.?;
@@ -318,7 +318,7 @@ const Run = struct {
         return .{ .reports = reports.written(), .modules = modules.items };
     }
 
-    fn checkModule(self: *Run, name: []const u8, mode: compile.single_module.ParseMode, source: []const u8, dir: []const u8) !Outcome {
+    fn checkModule(self: *Run, name: []const u8, mode: compile.single_module.ParseMode, source: []const u8, dir: []const u8) anyerror!Outcome {
         const gpa = self.shared.gpa;
         const builtins = self.shared.builtin_modules;
         const builtin_env = builtins.builtin_module.env;
@@ -396,7 +396,7 @@ const Run = struct {
     }
 };
 
-fn writeReports(arena: Allocator, reports: []const Report, writer: *std.Io.Writer) !void {
+fn writeReports(arena: Allocator, reports: []const Report, writer: *std.Io.Writer) anyerror!void {
     var tree = SExprTree.init(arena);
     defer tree.deinit();
     try reporting.pushReportsToSExprTree(reports, &tree);
@@ -404,7 +404,7 @@ fn writeReports(arena: Allocator, reports: []const Report, writer: *std.Io.Write
     try writer.writeAll("\n");
 }
 
-fn compareOutcomes(shared: *Shared, out: *std.Io.Writer, on: Outcome, off: Outcome) !void {
+fn compareOutcomes(shared: *Shared, out: *std.Io.Writer, on: Outcome, off: Outcome) anyerror!void {
     if (!std.mem.eql(u8, on.reports, off.reports)) {
         try out.print("reports with sharing on:\n{s}\nreports with sharing off:\n{s}\n", .{ on.reports, off.reports });
     }
@@ -427,7 +427,7 @@ fn compareOutcomes(shared: *Shared, out: *std.Io.Writer, on: Outcome, off: Outco
 /// How many differing types of one module are printed.
 const max_printed_types = 5;
 
-fn compareModules(shared: *Shared, out: *std.Io.Writer, on: CheckedModule, off: CheckedModule) !void {
+fn compareModules(shared: *Shared, out: *std.Io.Writer, on: CheckedModule, off: CheckedModule) anyerror!void {
     const on_nodes = &on.env.store.nodes;
     const off_nodes = &off.env.store.nodes;
     if (on_nodes.len() != off_nodes.len()) {
@@ -483,20 +483,19 @@ fn compareModules(shared: *Shared, out: *std.Io.Writer, on: CheckedModule, off: 
 /// The callable of the requirement `node` states, for a node that is a method
 /// call or an operator.
 fn callableOf(env: *const ModuleEnv, node: can.CIR.Node.Idx, tag: can.CIR.Node.Tag) ?types.Var {
-    switch (tag) {
-        .expr_dispatch_call, .expr_interpolation, .expr_structural_eq, .expr_structural_hash, .expr_method_eq, .expr_type_dispatch_call => {},
-        else => return null,
-    }
-    switch (env.store.getExpr(@fromBackingInt(@intCast(@backingInt(node))))) {
-        inline else => |payload| {
-            const Payload = @TypeOf(payload);
-            if (@typeInfo(Payload) != .@"struct" or !@hasField(Payload, "constraint_fn_var")) return null;
-            return payload.constraint_fn_var;
-        },
-    }
+    const states_requirement = tag == .expr_dispatch_call or tag == .expr_interpolation or tag == .expr_structural_eq or
+        tag == .expr_structural_hash or tag == .expr_method_eq or tag == .expr_type_dispatch_call or tag == .expr_call;
+    if (!states_requirement) return null;
+    const expr = env.store.getExpr(@fromBackingInt(@intCast(@backingInt(node))));
+    if (expr == .e_call) return expr.e_call.constraint_fn_var;
+    if (expr == .e_dispatch_call) return expr.e_dispatch_call.constraint_fn_var;
+    if (expr == .e_interpolation) return expr.e_interpolation.constraint_fn_var;
+    if (expr == .e_method_eq) return expr.e_method_eq.constraint_fn_var;
+    if (expr == .e_type_dispatch_call) return expr.e_type_dispatch_call.constraint_fn_var;
+    return null;
 }
 
-fn writeType(out: *std.Io.Writer, setting: []const u8, env: *ModuleEnv, var_: types.Var) !void {
+fn writeType(out: *std.Io.Writer, setting: []const u8, env: *ModuleEnv, var_: types.Var) anyerror!void {
     var writer = try env.initTypeWriter();
     defer writer.deinit();
     try out.print("  type with sharing {s}: {s} ({s})\n", .{
@@ -506,7 +505,7 @@ fn writeType(out: *std.Io.Writer, setting: []const u8, env: *ModuleEnv, var_: ty
     });
 }
 
-fn collectSnapshots(arena: Allocator, io: std.Io, programs: *std.ArrayList(Program)) !void {
+fn collectSnapshots(arena: Allocator, io: std.Io, programs: *std.ArrayList(Program)) anyerror!void {
     var dir = std.Io.Dir.cwd().openDir(io, snapshots_dir, .{ .iterate = true }) catch return fail("run this from the repository root", .{});
     defer dir.close(io);
     var walker = try dir.walk(arena);
@@ -539,7 +538,7 @@ fn metaValue(meta: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
-fn appendSnapshot(arena: Allocator, programs: *std.ArrayList(Program), path: []const u8, text: []const u8) !void {
+fn appendSnapshot(arena: Allocator, programs: *std.ArrayList(Program), path: []const u8, text: []const u8) anyerror!void {
     const meta = section(text, "# META\n~~~ini\n") orelse return;
     if (metaValue(meta, "skip")) |skip| if (std.mem.eql(u8, skip, "true")) return;
     const declared = metaValue(meta, "type") orelse return fail("{s} has no type", .{path});
@@ -581,7 +580,7 @@ fn appendSnapshot(arena: Allocator, programs: *std.ArrayList(Program), path: []c
 
 /// The files of a multi-file snapshot, whose source section `text` starts
 /// with: a `## name` heading and a code block each.
-fn multiFileSource(arena: Allocator, text: []const u8) ![]const SourceFile {
+fn multiFileSource(arena: Allocator, text: []const u8) anyerror![]const SourceFile {
     var files: std.ArrayList(SourceFile) = .empty;
     var rest = text;
     while (true) {
@@ -603,7 +602,7 @@ fn multiFileSource(arena: Allocator, text: []const u8) ![]const SourceFile {
 
 /// A REPL session as one module: its definitions, and a definition of its own
 /// for each expression entered.
-fn replModule(arena: Allocator, session: []const u8) ![]const u8 {
+fn replModule(arena: Allocator, session: []const u8) anyerror![]const u8 {
     var module: std.Io.Writer.Allocating = .init(arena);
     var inputs = std.mem.splitSequence(u8, session, "»");
     _ = inputs.next();
@@ -621,7 +620,7 @@ fn replModule(arena: Allocator, session: []const u8) ![]const u8 {
     return module.written();
 }
 
-fn parsesAs(arena: Allocator, source: []const u8, comptime mode: compile.single_module.ParseMode) !bool {
+fn parsesAs(arena: Allocator, source: []const u8, comptime mode: compile.single_module.ParseMode) anyerror!bool {
     var common = try base.CommonEnv.init(arena, source);
     const ast = switch (mode) {
         .expr => try parse.expr(arena, &common),

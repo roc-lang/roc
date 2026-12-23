@@ -93,10 +93,8 @@ fn sameStructure(self: *Self, left_var: Var, right_var: Var) Allocator.Error!boo
     switch (left.desc.content) {
         .err => return right.desc.content == .err,
         .flex => |left_flex| {
-            const right_flex = switch (right.desc.content) {
-                .flex => |flex| flex,
-                else => return false,
-            };
+            if (right.desc.content != .flex) return false;
+            const right_flex = right.desc.content.flex;
             if ((left_flex.name == null) != (right_flex.name == null)) return false;
             if (left_flex.name) |name| if (!self.sameText(name, right_flex.name.?)) return false;
             if (left_flex.literal != right_flex.literal) return false;
@@ -104,19 +102,15 @@ fn sameStructure(self: *Self, left_var: Var, right_var: Var) Allocator.Error!boo
             return self.sameConstraints(left_flex.constraints, right_flex.constraints);
         },
         .rigid => |left_rigid| {
-            const right_rigid = switch (right.desc.content) {
-                .rigid => |rigid| rigid,
-                else => return false,
-            };
+            if (right.desc.content != .rigid) return false;
+            const right_rigid = right.desc.content.rigid;
             if (!self.sameText(left_rigid.name, right_rigid.name)) return false;
             if (!try self.sameVariables(pair)) return false;
             return self.sameConstraints(left_rigid.constraints, right_rigid.constraints);
         },
         .field_presence => |left_presence| {
-            const right_presence = switch (right.desc.content) {
-                .field_presence => |presence| presence,
-                else => return false,
-            };
+            if (right.desc.content != .field_presence) return false;
+            const right_presence = right.desc.content.field_presence;
             return switch (left_presence) {
                 .required => right_presence == .required,
                 .optional => right_presence == .optional,
@@ -126,29 +120,21 @@ fn sameStructure(self: *Self, left_var: Var, right_var: Var) Allocator.Error!boo
             };
         },
         .alias => |left_alias| {
-            const right_alias = switch (right.desc.content) {
-                .alias => |alias| alias,
-                else => return false,
-            };
+            if (right.desc.content != .alias) return false;
+            const right_alias = right.desc.content.alias;
             if (!self.sameText(left_alias.ident.ident_idx, right_alias.ident.ident_idx)) return false;
             if (!self.sameModule(left_alias.origin_module, right_alias.origin_module)) return false;
-            if (!try self.sameAll(self.left.types.sliceAliasArgs(left_alias), self.right.types.sliceAliasArgs(right_alias))) return false;
+            if (!try self.sameAll(self.left.types.sliceAliasAllArgs(left_alias), self.right.types.sliceAliasAllArgs(right_alias))) return false;
             return self.same(self.left.types.getAliasBackingVar(left_alias), self.right.types.getAliasBackingVar(right_alias));
         },
         .structure => |left_flat| {
-            const right_flat = switch (right.desc.content) {
-                .structure => |flat| flat,
-                else => return false,
-            };
+            if (right.desc.content != .structure) return false;
+            const right_flat = right.desc.content.structure;
             switch (left_flat) {
-                .record, .empty_record => return switch (right_flat) {
-                    .record, .empty_record => self.sameRecords(left.var_, right.var_),
-                    else => false,
-                },
-                .tag_union, .empty_tag_union => return switch (right_flat) {
-                    .tag_union, .empty_tag_union => self.sameTagUnions(left.var_, right.var_),
-                    else => false,
-                },
+                .record, .empty_record => return (right_flat == .record or right_flat == .empty_record) and
+                    try self.sameRecords(left.var_, right.var_),
+                .tag_union, .empty_tag_union => return (right_flat == .tag_union or right_flat == .empty_tag_union) and
+                    try self.sameTagUnions(left.var_, right.var_),
                 .tuple => |tuple| return right_flat == .tuple and
                     try self.sameAll(self.left.types.sliceVars(tuple.elems), self.right.types.sliceVars(right_flat.tuple.elems)),
                 .nominal_type => |nominal| {
@@ -245,13 +231,13 @@ fn recordRow(self: *Self, env: *const ModuleEnv, record_var: Var) Allocator.Erro
                     continue;
                 },
                 .empty_record => break,
-                else => {},
+                .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .tag_union, .empty_tag_union => {},
             },
             .alias => |alias| {
                 current = env.types.getAliasBackingVar(alias);
                 continue;
             },
-            else => {},
+            .flex, .rigid, .field_presence, .err => {},
         }
         row.tail = resolved.var_;
         break;
@@ -269,10 +255,8 @@ fn samePresence(self: *Self, left: ?Var, right: ?Var) Allocator.Error!bool {
 }
 
 fn isRequired(env: *const ModuleEnv, presence: Var) bool {
-    return switch (env.types.resolveVar(presence).desc.content) {
-        .field_presence => |kind| kind == .required,
-        else => false,
-    };
+    const content = env.types.resolveVar(presence).desc.content;
+    return content == .field_presence and content.field_presence == .required;
 }
 
 fn sameRecords(self: *Self, left_var: Var, right_var: Var) Allocator.Error!bool {
@@ -324,13 +308,13 @@ fn tagRow(self: *Self, env: *const ModuleEnv, union_var: Var) Allocator.Error!Ta
                     continue;
                 },
                 .empty_tag_union => break,
-                else => {},
+                .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .record, .empty_record => {},
             },
             .alias => |alias| {
                 current = env.types.getAliasBackingVar(alias);
                 continue;
             },
-            else => {},
+            .flex, .rigid, .field_presence, .err => {},
         }
         row.tail = resolved.var_;
         break;

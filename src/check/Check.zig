@@ -13573,7 +13573,9 @@ fn walkGroundMarks(
             .flex, .rigid, .field_presence, .err => marks.ground.items[index] = false,
             .alias => |alias| {
                 try pending.append(self.gpa, .{ .var_ = self.types.getAliasBackingVar(alias), .parent = index });
-                for (self.types.sliceAliasArgs(alias)) |arg| try pending.append(self.gpa, .{ .var_ = arg, .parent = index });
+                // The hidden row parameters too: every part of a frozen type
+                // is frozen, and one that is not closed rules the type out.
+                for (self.types.sliceAliasAllArgs(alias)) |arg| try pending.append(self.gpa, .{ .var_ = arg, .parent = index });
             },
             .structure => |flat_type| switch (flat_type) {
                 .tuple => |tuple| for (self.types.sliceVars(tuple.elems)) |elem| try pending.append(self.gpa, .{ .var_ = elem, .parent = index }),
@@ -57146,7 +57148,7 @@ fn appendReplayShapeWalk(self: *Self) Allocator.Error!?void {
                 try appendReplayWord(out, self.gpa, @backingInt(alias.origin_module));
                 try appendReplayWord(out, self.gpa, @bitCast(alias.source_decl));
                 try appendReplayWord(out, self.gpa, alias.source_arg_count);
-                const args = self.types.sliceAliasArgs(alias);
+                const args = self.types.sliceAliasAllArgs(alias);
                 try appendReplayWord(out, self.gpa, @intCast(args.len));
                 try stack.append(self.gpa, self.types.getAliasBackingVar(alias));
                 try appendReplayChildren(stack, self.gpa, args);
@@ -57305,7 +57307,7 @@ fn varIsGroundWith(self: *Self, var_: Var, functions: FreezeFunctions) Allocator
             .flex, .rigid, .err => return false,
             .field_presence => {},
             .alias => |alias| {
-                try self.scratch_ground_vars.appendSlice(self.gpa, self.types.sliceAliasArgs(alias));
+                try self.scratch_ground_vars.appendSlice(self.gpa, self.types.sliceAliasAllArgs(alias));
                 try self.scratch_ground_vars.append(self.gpa, self.types.getAliasBackingVar(alias));
             },
             .structure => |flat| switch (flat) {
