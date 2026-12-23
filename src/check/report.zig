@@ -2714,12 +2714,16 @@ pub const ReportBuilder = struct {
     ) Allocator.Error!Report {
         var report = try Report.init(self.gpa, "Unbound Where Receiver", "", .runtime_error, .source);
         errdefer report.deinit();
+        const requirement_name, const requirement_kind = switch (data.requirement) {
+            .method => |method_name| .{ D.ident(method_name).withAnnotation(.symbol), D.bytes("method to it.") },
+            .where_alias => |alias_name| .{ D.ident(alias_name).withAnnotation(.inline_code), D.bytes("requirements to it.") },
+        };
         try D.renderSliceInto(&.{
             D.bytes("The type variable"),
             D.ident(data.type_var_name).withAnnotation(.inline_code),
             D.bytes("is not introduced by this annotation's type or a connected method constraint, so this where clause cannot add the"),
-            D.ident(data.method_name).withAnnotation(.symbol),
-            D.bytes("method to it."),
+            requirement_name,
+            requirement_kind,
         }, self, &report, &report.headline);
 
         try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
@@ -6175,6 +6179,25 @@ pub const ReportBuilder = struct {
             },
             .plain_record => |plain_row| try self.renderPlainRowRefusal(report, plain_row, .record),
             .plain_tag_union => |plain_row| try self.renderPlainRowRefusal(report, plain_row, .tag_union),
+            .closed_tags_non_exhaustive => |nominal| {
+                try D.renderSlice(&.{
+                    D.typeIdent(nominal).withAnnotation(.inline_code),
+                    D.bytes("is declared non-exhaustive: its tag list ends with"),
+                    D.bytes("..").withAnnotation(.inline_code),
+                    D.bytes(", so it may gain more tags later. This tag union has exactly the tags a").withNoPrecedingSpace(),
+                    D.bytes("match").withAnnotation(.inline_code),
+                    D.bytes("or pattern handles, so it can't hold a value of a type that may gain tags."),
+                }, self, report);
+                try report.document.addLineBreaks(2);
+                try D.renderSlice(&.{
+                    D.bytes("Hint:").withAnnotation(.emphasized),
+                    D.bytes("Wherever these tags are handled, handle every other tag too, for example with a"),
+                    D.bytes("_").withAnnotation(.inline_code),
+                    D.bytes("branch in a"),
+                    D.bytes("match").withAnnotation(.inline_code),
+                    D.bytes(".").withNoPrecedingSpace(),
+                }, self, report);
+            },
         }
     }
 

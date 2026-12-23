@@ -173,11 +173,11 @@ expect result == True
 					(e-expect-err (snippet "expect result == True")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 306)
+								(e-call (constraint-fn-var 283)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 310)
+								(e-call (constraint-fn-var 287)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))
