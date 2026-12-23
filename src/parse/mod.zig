@@ -1000,7 +1000,7 @@ test "parse diagnostic report handles malformed dollar-prefixed identifier" {
         \\    test_fn = |l| {
         \\        var $total = 0
         \\        for e in l {
-        \\            var _$temp = [e]
+        \\            var $_temp = [e]
         \\            $total = $total + e
         \\        }
         \\        $total
