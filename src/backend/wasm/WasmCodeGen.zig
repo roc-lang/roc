@@ -6161,28 +6161,43 @@ fn emitIntTryConst(self: *Self, vt: ValType, value: i64) Allocator.Error!void {
     if (vt == .i32) try self.emitI32Const(@intCast(value)) else try self.emitI64Const(value);
 }
 
-/// Emit a try conversion of the integer on the stack that is Ok when
-/// `lo <= value <= hi` under signed comparison. The payload is `size` bytes
-/// with the discriminant right after it.
-fn emitIntTrySignedRange(self: *Self, vt: ValType, size: u32, lo: i64, hi: i64) Allocator.Error!void {
-    const r = try self.emitIntTryResult(vt, size, size);
-    try self.emitLocalGet(r.val_local);
-    try self.emitIntTryConst(vt, lo);
-    self.currentCode().append(self.allocator, if (vt == .i32) Op.i32_ge_s else Op.i64_ge_s) catch return error.OutOfMemory;
-    try self.emitLocalGet(r.val_local);
-    try self.emitIntTryConst(vt, hi);
-    self.currentCode().append(self.allocator, if (vt == .i32) Op.i32_le_s else Op.i64_le_s) catch return error.OutOfMemory;
-    self.currentCode().append(self.allocator, Op.i32_and) catch return error.OutOfMemory;
-    try self.emitIntTryFinish(r.result_local, r.val_local, vt, size);
-}
+/// Emit the try conversion `op` of `arg`, where both its source and destination
+/// are integers of at most 64 bits. The payload is followed directly by the
+/// discriminant.
+fn emitIntTryConversion(self: *Self, op: lir.LowLevel, arg: ProcLocalId) Allocator.Error!void {
+    const spec = numeric_conversion.getConversionSpec(op).?;
+    const size: u32 = spec.dst.bytes();
+    // Bits that hold magnitude rather than sign.
+    const src_value_bits = spec.src.bits() - @intFromBool(spec.src.isSigned());
+    const dst_value_bits = spec.dst.bits() - @intFromBool(spec.dst.isSigned());
 
-/// Emit a try conversion of the integer on the stack that is Ok when
-/// comparing it against `bound` with `cmp_op` holds.
-fn emitIntTryBound(self: *Self, vt: ValType, size: u32, bound: i64, cmp_op: u8) Allocator.Error!void {
+    try self.emitProcLocal(arg);
+    var vt: ValType = if (spec.src.bits() == 64) .i64 else .i32;
+    if (vt == .i32 and size == 8) {
+        // Only signed sources have a try conversion to a wider type.
+        self.currentCode().append(self.allocator, Op.i64_extend_i32_s) catch return error.OutOfMemory;
+        vt = .i64;
+    }
+    const vt_value_bits: u8 = if (vt == .i32) 31 else 63;
+
     const r = try self.emitIntTryResult(vt, size, size);
     try self.emitLocalGet(r.val_local);
-    try self.emitIntTryConst(vt, bound);
-    self.currentCode().append(self.allocator, cmp_op) catch return error.OutOfMemory;
+    if (spec.src.isSigned() and spec.dst.isSigned()) {
+        // Adding the magnitude of the destination's lowest value moves its range
+        // to start at zero, and everything outside it above the range as unsigned.
+        try self.emitIntTryConst(vt, @as(i64, 1) << @intCast(dst_value_bits));
+        self.currentCode().append(self.allocator, if (vt == .i32) Op.i32_add else Op.i64_add) catch return error.OutOfMemory;
+        try self.emitIntTryConst(vt, (@as(i64, 1) << @intCast(spec.dst.bits())) - 1);
+        self.currentCode().append(self.allocator, if (vt == .i32) Op.i32_le_u else Op.i64_le_u) catch return error.OutOfMemory;
+    } else if (dst_value_bits >= @min(src_value_bits, vt_value_bits)) {
+        // Every value whose top bit is clear fits, and no other does.
+        try self.emitIntTryConst(vt, 0);
+        self.currentCode().append(self.allocator, if (vt == .i32) Op.i32_ge_s else Op.i64_ge_s) catch return error.OutOfMemory;
+    } else {
+        // Compared as unsigned, a negative source is above every bound.
+        try self.emitIntTryConst(vt, (@as(i64, 1) << @intCast(dst_value_bits)) - 1);
+        self.currentCode().append(self.allocator, if (vt == .i32) Op.i32_le_u else Op.i64_le_u) catch return error.OutOfMemory;
+    }
     try self.emitIntTryFinish(r.result_local, r.val_local, vt, size);
 }
 
@@ -6281,7 +6296,7 @@ fn emitI128TryNarrow(
 
     // The result is a Try tag union whose Ok payload is the target integer at
     // offset 0 and whose discriminant follows the payload, as the payload's
-    // layout places it (`emitIntTryBound` builds the same shape): a one-byte
+    // layout places it (`emitIntTryConversion` builds the same shape): a one-byte
     // target's discriminant is at offset 1, not at the width of the wasm
     // value that carries it.
     const disc_offset: u32 = target_bytes;
@@ -12103,26 +12118,6 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
             }
             try self.emitIntToI128(true);
         },
-        .i32_to_u64_try => {
-            // Signed i32 → unsigned u64: check >= 0, then sign-extend to i64
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            const r = try self.emitIntTryResult(.i32, 8, 8);
-            // Check: val >= 0
-            try self.emitLocalGet(r.val_local);
-            try self.emitI32Const(0);
-            self.currentCode().append(self.allocator, Op.i32_ge_s) catch return error.OutOfMemory;
-            try self.emitVoidIf();
-            // Ok path: sign-extend i32 to i64, store payload
-            try self.emitLocalGets(.{ r.result_local, r.val_local });
-            self.currentCode().append(self.allocator, Op.i64_extend_i32_s) catch return error.OutOfMemory;
-            try self.emitStoreOp(.i64, 0);
-            // Set discriminant = 1 (Ok)
-            try self.emitLocalGet(r.result_local);
-            try self.emitI32Const(1);
-            try self.emitStoreOpSized(.i32, 1, 8);
-            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
-            try self.emitLocalGet(r.result_local);
-        },
         .i32_to_u128_try => {
             // Signed i32 → unsigned u128: check >= 0, then sign-extend to i128
             try self.emitProcLocal(GuardedList.at(args, 0));
@@ -13577,149 +13572,45 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
 
         // Integer try conversions—return Result(TargetInt, {}) tag union
         // Layout: payload at offset 0, discriminant (1 byte) after payload. Ok=1, Err=0.
-        // Narrowing i32 → smaller signed
-        .i32_to_i8_try, .i16_to_i8_try, .u16_to_i8_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            // Check: val >= -128 && val <= 127
-            try self.emitIntTrySignedRange(.i32, 1, -128, 127);
-        },
-        .u8_to_i8_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            // u8 → i8: check val <= 127
-            try self.emitIntTryBound(.i32, 1, 127, Op.i32_le_u);
-        },
-        // Narrowing to u8
-        .i32_to_u8_try, .i16_to_u8_try, .u16_to_u8_try, .i8_to_u8_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTrySignedRange(.i32, 1, 0, 255);
-        },
-        // Narrowing to i16
-        .i32_to_i16_try, .u32_to_i16_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTrySignedRange(.i32, 2, -32768, 32767);
-        },
-        .u16_to_i16_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTryBound(.i32, 2, 32767, Op.i32_le_u);
-        },
-        // Narrowing to u16
-        .i32_to_u16_try, .u32_to_u16_try, .i16_to_u16_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTrySignedRange(.i32, 2, 0, 65535);
-        },
-        // i32 <-> u32 try
-        .i32_to_u32_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            // i32 → u32: check val >= 0
-            try self.emitIntTryBound(.i32, 4, 0, Op.i32_ge_s);
-        },
-        .u32_to_i32_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            // u32 → i32: check high bit is 0 (val <= 0x7FFFFFFF)
-            try self.emitIntTryBound(.i32, 4, 0, Op.i32_ge_s);
-        },
-        .u32_to_i8_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTryBound(.i32, 1, 127, Op.i32_le_u);
-        },
-        .u32_to_u8_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTryBound(.i32, 1, 255, Op.i32_le_u);
-        },
-        // i8/i16 → unsigned wider types (always succeed since value fits—but need sign check)
+        .u8_to_i8_try,
+        .i8_to_u8_try,
         .i8_to_u16_try,
         .i8_to_u32_try,
         .i8_to_u64_try,
+        .u16_to_u8_try,
+        .u16_to_i8_try,
+        .u16_to_i16_try,
+        .i16_to_u8_try,
+        .i16_to_i8_try,
+        .i16_to_u16_try,
         .i16_to_u32_try,
         .i16_to_u64_try,
-        => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            // These are widening but signed→unsigned, so check val >= 0
-            const target_is_i64 = (ll.op == .i8_to_u64_try or ll.op == .i16_to_u64_try);
-            const payload_size: u32 = if (target_is_i64) 8 else if (ll.op == .i8_to_u16_try) 2 else 4;
-            const disc_offset: u32 = payload_size;
-            if (target_is_i64) {
-                // Extend to i64 first
-                self.currentCode().append(self.allocator, Op.i64_extend_i32_s) catch return error.OutOfMemory;
-                const r = try self.emitIntTryResult(.i64, payload_size, disc_offset);
-                try self.emitLocalGet(r.val_local);
-                try self.emitI64Const(0);
-                self.currentCode().append(self.allocator, Op.i64_ge_s) catch return error.OutOfMemory;
-                try self.emitVoidIf();
-                try self.emitIntTryOk(r.result_local, r.val_local, .i64, payload_size, disc_offset);
-                self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
-                try self.emitLocalGet(r.result_local);
-            } else {
-                const r = try self.emitIntTryResult(.i32, payload_size, disc_offset);
-                try self.emitLocalGet(r.val_local);
-                try self.emitI32Const(0);
-                self.currentCode().append(self.allocator, Op.i32_ge_s) catch return error.OutOfMemory;
-                try self.emitVoidIf();
-                try self.emitIntTryOk(r.result_local, r.val_local, .i32, payload_size, disc_offset);
-                self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
-                try self.emitLocalGet(r.result_local);
-            }
-        },
-        // i64 → narrowing try conversions
-        .i64_to_i8_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTrySignedRange(.i64, 1, -128, 127);
-        },
-        .i64_to_i16_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTrySignedRange(.i64, 2, -32768, 32767);
-        },
-        .i64_to_i32_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTrySignedRange(.i64, 4, -2147483648, 2147483647);
-        },
-        .i64_to_u8_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTrySignedRange(.i64, 1, 0, 255);
-        },
-        .i64_to_u16_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTrySignedRange(.i64, 2, 0, 65535);
-        },
-        .i64_to_u32_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTrySignedRange(.i64, 4, 0, 4294967295);
-        },
-        .i64_to_u64_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            // i64 → u64: check val >= 0
-            try self.emitIntTryBound(.i64, 8, 0, Op.i64_ge_s);
-        },
-        // u64 → narrowing try conversions
-        .u64_to_i8_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTryBound(.i64, 1, 127, Op.i64_le_u);
-        },
-        .u64_to_i16_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTryBound(.i64, 2, 32767, Op.i64_le_u);
-        },
-        .u64_to_i32_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTryBound(.i64, 4, 2147483647, Op.i64_le_u);
-        },
-        .u64_to_i64_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            // u64 → i64: check high bit is 0
-            try self.emitIntTryBound(.i64, 8, 0, Op.i64_ge_s);
-        },
-        .u64_to_u8_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTryBound(.i64, 1, 255, Op.i64_le_u);
-        },
-        .u64_to_u16_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTryBound(.i64, 2, 65535, Op.i64_le_u);
-        },
-        .u64_to_u32_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTryBound(.i64, 4, 4294967295, Op.i64_le_u);
-        },
+        .u32_to_u8_try,
+        .u32_to_i8_try,
+        .u32_to_u16_try,
+        .u32_to_i16_try,
+        .u32_to_i32_try,
+        .i32_to_u8_try,
+        .i32_to_i8_try,
+        .i32_to_u16_try,
+        .i32_to_i16_try,
+        .i32_to_u32_try,
+        .i32_to_u64_try,
+        .u64_to_u8_try,
+        .u64_to_i8_try,
+        .u64_to_u16_try,
+        .u64_to_i16_try,
+        .u64_to_u32_try,
+        .u64_to_i32_try,
+        .u64_to_i64_try,
+        .i64_to_u8_try,
+        .i64_to_i8_try,
+        .i64_to_u16_try,
+        .i64_to_i16_try,
+        .i64_to_u32_try,
+        .i64_to_i32_try,
+        .i64_to_u64_try,
+        => try self.emitIntTryConversion(ll.op, GuardedList.at(args, 0)),
         // 128-bit try conversions: narrowing from i128/u128 to smaller types
         .i128_to_i8_try => {
             try self.emitProcLocal(GuardedList.at(args, 0));
@@ -20875,9 +20766,9 @@ test "a ref.local of a record that is written again is a copy of the bytes it sa
     try std.testing.expectEqual(@as(i64, 5), returns[0].I64);
 }
 
-/// Run `op` on a 128-bit source holding `value` and return the Try result's
+/// Run `op` on an integer source holding `value` and return the Try result's
 /// discriminant and, when Ok, its payload, read through the result layout.
-fn runI128Narrow(allocator: Allocator, op: LIR.LowLevel, source_layout: layout.Idx, target_layout: layout.Idx, value: i128) (WasmFixtureError || WasmLayout.Error)!struct { ok: bool, payload: i64 } {
+fn runIntNarrow(allocator: Allocator, op: LIR.LowLevel, source_layout: layout.Idx, target_layout: layout.Idx, value: i128) (WasmFixtureError || WasmLayout.Error)!struct { ok: bool, payload: i64 } {
     var store = LirStore.init(allocator);
     defer store.deinit();
     var layouts = try layout.Store.init(allocator, .u32);
@@ -20909,11 +20800,18 @@ fn runI128Narrow(allocator: Allocator, op: LIR.LowLevel, source_layout: layout.I
     const instance = try instantiateForTest(allocator, arena_impl.allocator(), bytes);
     defer instance.destroy();
     const memory = instance.store.getMemory(0).buffer();
-    // The 128-bit source lives at 1024; the procedure takes its address.
+    // The procedure takes a 128-bit source by its address, 1024, and any other by value.
     std.mem.writeInt(i128, memory[1024..1040], value, .little);
+    const Val = @import("bytebox").Val;
+    const argument: Val = switch (layouts.layoutSize(layouts.getLayout(source_layout))) {
+        1, 2, 4 => .{ .I32 = @truncate(value) },
+        8 => .{ .I64 = @truncate(value) },
+        16 => .{ .I32 = 1024 },
+        else => unreachable, // every integer is 8 to 128 bits
+    };
     const handle = try instance.getFunctionHandle("f");
-    var params = [_]@import("bytebox").Val{.{ .I32 = 1024 }};
-    var returns = [_]@import("bytebox").Val{.{ .I32 = 0 }};
+    var params = [_]Val{argument};
+    var returns = [_]Val{.{ .I32 = 0 }};
     try instance.invoke(handle, &params, &returns, .{});
     const result_ptr: usize = @intCast(returns[0].I32);
     const ok = memory[result_ptr + tu.discriminant_offset] == 1;
@@ -20949,8 +20847,91 @@ test "issue 12782: 128-bit narrowing try conversions write the discriminant wher
         .{ .op = .i128_to_i64_try, .source = .i128, .target = .i64, .value = -3, .ok = true, .payload = -3 },
     };
     for (cases) |case| {
-        const got = try runI128Narrow(allocator, case.op, case.source, case.target, case.value);
+        const got = try runIntNarrow(allocator, case.op, case.source, case.target, case.value);
         try std.testing.expectEqual(case.ok, got.ok);
         if (case.ok) try std.testing.expectEqual(case.payload, got.payload);
     }
+}
+
+// Every U32 above I16's highest value is out of range, including those whose
+// bits read as a small negative I32 (#14352).
+test "issue 14352: wasm U32 to I16 try conversion rejects the largest U32 values" {
+    const Case = struct { value: u32, ok: bool };
+    const cases = [_]Case{
+        .{ .value = 0, .ok = true },
+        .{ .value = 32767, .ok = true },
+        .{ .value = 32768, .ok = false },
+        .{ .value = 4294934527, .ok = false },
+        .{ .value = 4294934528, .ok = false },
+        .{ .value = 4294967295, .ok = false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("U32.to_i16_try of {d}\n", .{case.value});
+        const got = try runIntNarrow(std.testing.allocator, .u32_to_i16_try, .u32, .i16, case.value);
+        try std.testing.expectEqual(case.ok, got.ok);
+        if (case.ok) try std.testing.expectEqual(@as(i64, case.value), got.payload);
+    }
+}
+
+test "integer try conversions of at most 64 bits accept exactly the values the destination holds" {
+    const numeric_layout = struct {
+        fn of(num: numeric_conversion.NumType) layout.Idx {
+            return switch (num) {
+                .i8 => .i8,
+                .i16 => .i16,
+                .i32 => .i32,
+                .i64 => .i64,
+                .i128 => .i128,
+                .u8 => .u8,
+                .u16 => .u16,
+                .u32 => .u32,
+                .u64 => .u64,
+                .u128 => .u128,
+                .f32 => .f32,
+                .f64 => .f64,
+                .dec => .dec,
+            };
+        }
+        fn min(num: numeric_conversion.NumType) i128 {
+            return if (num.isSigned()) -max(num) - 1 else 0;
+        }
+        fn max(num: numeric_conversion.NumType) i128 {
+            return (@as(i128, 1) << @intCast(num.bits() - @intFromBool(num.isSigned()))) - 1;
+        }
+    };
+    var mismatches: usize = 0;
+    var conversions: usize = 0;
+    for (std.enums.values(LIR.LowLevel)) |op| {
+        const spec = numeric_conversion.getConversionSpec(op) orelse continue;
+        if (spec.mode != .@"try" or spec.src.bits() > 64 or spec.dst.bits() > 64) continue;
+        conversions += 1;
+        const src_min = numeric_layout.min(spec.src);
+        const src_max = numeric_layout.max(spec.src);
+        const dst_min = numeric_layout.min(spec.dst);
+        const dst_max = numeric_layout.max(spec.dst);
+        // Each end of both ranges, the values beside it, and the unsigned values
+        // whose bits read as the ends of the destination's negative range.
+        const values = [_]i128{
+            src_min,               src_min + 1, src_max - 1, src_max,
+            dst_min - 1,           dst_min,     dst_max,     dst_max + 1,
+            -1,                    0,           1,           src_max + dst_min,
+            src_max + 1 + dst_min,
+        };
+        for (values) |value| {
+            if (value < src_min or value > src_max) continue;
+            const got = try runIntNarrow(std.testing.allocator, op, numeric_layout.of(spec.src), numeric_layout.of(spec.dst), value);
+            const fits = value >= dst_min and value <= dst_max;
+            const payload: i64 = switch (spec.dst.bits()) {
+                8 => @as(i8, @truncate(value)),
+                16 => @as(i16, @truncate(value)),
+                32 => @as(i32, @truncate(value)),
+                else => @truncate(value),
+            };
+            if (got.ok == fits and (!fits or got.payload == payload)) continue;
+            mismatches += 1;
+            std.debug.print("{t} of {d}: expected {s}, found {s} with payload {d}\n", .{ op, value, if (fits) "Ok" else "Err", if (got.ok) "Ok" else "Err", got.payload });
+        }
+    }
+    try std.testing.expect(conversions > 0);
+    try std.testing.expectEqual(@as(usize, 0), mismatches);
 }
