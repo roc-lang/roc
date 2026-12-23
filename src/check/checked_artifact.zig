@@ -26374,7 +26374,6 @@ pub const PlatformPairing = struct {
         const_store: ConstStore.Serialized,
         exported_const_templates: ExportedConstTemplateTable.Serialized,
         compile_time_debug: CompileTimeDebugStore.Serialized,
-        compile_time_root_reads: CompileTimeRootReadTable.Serialized,
 
         /// Every artifact column is either persisted here, carrying the app
         /// substitution or the composition's evaluation results, or borrowed
@@ -26474,8 +26473,6 @@ pub const PlatformPairing = struct {
             const exported_const_templates_empty: ExportedConstTemplateTable = .{};
             try self.exported_const_templates.serialize(if (self.has_dependent_evaluation) &artifact.exported_const_templates else &exported_const_templates_empty, gpa, writer);
             try self.compile_time_debug.serialize(&artifact.compile_time_debug, gpa, writer);
-            const compile_time_root_reads_empty: CompileTimeRootReadTable = .{};
-            try self.compile_time_root_reads.serialize(if (self.has_dependent_evaluation) &artifact.compile_time_root_reads else &compile_time_root_reads_empty, gpa, writer);
         }
 
         pub fn validate(self: *const Serialized, len: usize) error{CorruptArtifact}!void {
@@ -26538,7 +26535,6 @@ pub const PlatformPairing = struct {
             if (self.has_dependent_evaluation) result.const_store = self.const_store.deserialize(address, allocator);
             if (self.has_dependent_evaluation) result.exported_const_templates = self.exported_const_templates.deserialize(address);
             result.compile_time_debug = self.compile_time_debug.deserialize(address);
-            if (self.has_dependent_evaluation) result.compile_time_root_reads = self.compile_time_root_reads.deserialize(address);
             return result;
         }
     };
@@ -27896,9 +27892,9 @@ pub const CompileTimeLiteralConversionKind = enum(u8) {
 /// Public `CompileTimeRootPayload` declaration.
 pub const CompileTimeRootPayload = union(enum) {
     pending,
-    /// A requested root that no compilation finalizing this artifact demanded
-    /// (design.md "Demand-Driven Compile-Time Evaluation"). Its value was
-    /// never computed; a later compilation that demands it evaluates it
+    /// A requested root that no compilation finalizing this artifact evaluated
+    /// (design.md "Every Requested Root Is Evaluated"). Its value was
+    /// never computed; a later compilation that requests it evaluates it
     /// against this same checked artifact, through the same declared root
     /// function an uncached compilation uses.
     unevaluated,
@@ -35049,9 +35045,7 @@ pub const ConstEvalTemplate = struct {
 /// Public `StoredConstTemplate` declaration.
 pub const StoredConstTemplate = struct {
     node: ConstNodeId,
-    /// The compile-time root whose evaluation stored `node`. A compilation
-    /// that restores this value demands that root (design.md "Demand-Driven
-    /// Compile-Time Evaluation").
+    /// The compile-time root whose evaluation stored `node`.
     root: ComptimeRootId,
     /// Exact producer-owned Monotype representation used to evaluate `node`.
     /// This is explicit post-check evidence, stored in `ConstStore.type_store`.
@@ -35623,86 +35617,6 @@ pub const CompileTimeDebugStore = struct {
     pub const deinit = artifact_serialize.SliceStoreDeinit(@This()).deinit;
 };
 
-/// The checked roots each evaluated compile-time root's body reads (design.md
-/// "Demand-Driven Compile-Time Evaluation"). A compilation that demands a root
-/// whose value it restores from this module also demands every root listed
-/// here for it, exactly as if it had lowered the root's body itself, so the
-/// demanded set never depends on which values a cache already held.
-///
-/// Rows are dense by root id. A root that was never evaluated has no row
-/// content; its payload says so.
-pub const CompileTimeRootReadTable = struct {
-    /// A read root, named by its module's identity bytes.
-    pub const Ref = extern struct { module: [32]u8, root: ComptimeRootId };
-    pub const Row = extern struct { start: u32 = 0, len: u32 = 0 };
-    pub const Input = struct { root: ComptimeRootId, reads: []const Ref };
-    rows: collections.SafeList(Row) = .{},
-    refs: collections.SafeList(Ref) = .{},
-
-    pub const Serialized = extern struct {
-        rows: SerializedSlice(Row) = .{},
-        refs: SerializedSlice(Ref) = .{},
-        const Serde = artifact_serialize.SliceStoreSerde(CompileTimeRootReadTable, @This());
-        pub const serialize = Serde.serialize;
-        pub const deserialize = Serde.deserialize;
-    };
-
-    /// Keep `previous`'s rows and replace those named by `inputs`, the roots
-    /// this compilation evaluated.
-    pub fn merge(
-        allocator: Allocator,
-        previous: CompileTimeRootReadTable,
-        root_count: usize,
-        inputs: []const Input,
-    ) Allocator.Error!CompileTimeRootReadTable {
-        if (previous.rows.items().len != 0 and previous.rows.items().len != root_count) {
-            checkedArtifactInvariant("compile-time root read table does not cover its module's roots", .{});
-        }
-        const replaced = try allocator.alloc(?[]const Ref, root_count);
-        defer allocator.free(replaced);
-        @memset(replaced, null);
-        for (inputs) |input| {
-            const slot = &replaced[@backingInt(input.root)];
-            if (slot.* != null) checkedArtifactInvariant("compile-time root reads were recorded twice for one root", .{});
-            slot.* = input.reads;
-        }
-        var ref_count: usize = 0;
-        for (replaced, 0..) |maybe_reads, index| {
-            ref_count += if (maybe_reads) |reads| reads.len else if (previous.rows.items().len != 0) previous.rows.items()[index].len else 0;
-        }
-        const rows = try allocator.alloc(Row, root_count);
-        errdefer allocator.free(rows);
-        const refs = try allocator.alloc(Ref, ref_count);
-        var offset: usize = 0;
-        for (replaced, rows, 0..) |maybe_reads, *row, index| {
-            const reads = maybe_reads orelse if (previous.rows.items().len != 0) previous.readsOf(@fromBackingInt(@intCast(index))) else &.{};
-            row.* = .{ .start = @intCast(offset), .len = @intCast(reads.len) };
-            @memcpy(refs[offset..][0..reads.len], reads);
-            offset += reads.len;
-        }
-        return .{ .rows = .fromOwnedSlice(rows), .refs = .fromOwnedSlice(refs) };
-    }
-
-    pub fn readsOf(self: CompileTimeRootReadTable, root: ComptimeRootId) []const Ref {
-        if (self.rows.items().len == 0) return &.{};
-        const row = self.rows.items()[@backingInt(root)];
-        return self.refs.items()[row.start..][0..row.len];
-    }
-
-    pub fn validate(self: CompileTimeRootReadTable, root_count: usize) error{CorruptArtifact}!void {
-        if (self.rows.items().len != 0 and self.rows.items().len != root_count) return error.CorruptArtifact;
-        for (self.rows.items()) |row| {
-            if (row.start > self.refs.items().len or row.len > self.refs.items().len - row.start) return error.CorruptArtifact;
-        }
-    }
-
-    pub fn deinit(self: *CompileTimeRootReadTable, allocator: Allocator) void {
-        self.rows.deinit(allocator);
-        self.refs.deinit(allocator);
-        self.* = .{};
-    }
-};
-
 /// Checked module publication, including typed stores and compile-time observations.
 pub const CheckedModuleArtifact = struct {
     /// Presence recorded by the body producer; native unit selection never rescans.
@@ -35754,7 +35668,6 @@ pub const CheckedModuleArtifact = struct {
     const_templates: ConstTemplateTable,
     const_store: ConstStore,
     compile_time_debug: CompileTimeDebugStore = .{},
-    compile_time_root_reads: CompileTimeRootReadTable = .{},
     /// Process-local publication state; cache entries always contain finalized output.
     evaluation_state: enum { prepared, finalized } = .finalized,
     /// Whether a compilation reopened this finalized artifact to evaluate roots
@@ -35888,11 +35801,10 @@ pub const CheckedModuleArtifact = struct {
     }
 
     /// Reopen a finalized artifact so this compilation can evaluate the roots
-    /// earlier compilations did not demand (design.md "Demand-Driven
-    /// Compile-Time Evaluation"). This strategy's unevaluated roots await
-    /// evaluation and the artifact awaits finalization. Roots this
-    /// compilation does not demand either return to `unevaluated` when it
-    /// seals the artifact.
+    /// earlier compilations did not (design.md "Every Requested Root Is
+    /// Evaluated"). This strategy's unevaluated roots await evaluation and
+    /// the artifact awaits finalization. Roots this compilation does not
+    /// evaluate either return to `unevaluated` when it seals the artifact.
     ///
     /// Nothing is copied: the evaluation columns and the name store keep
     /// whatever storage they have, and evaluation writes them in place and
@@ -36059,7 +35971,6 @@ pub const CheckedModuleArtifact = struct {
         const_templates: ConstTemplateTable.Serialized,
         const_store: ConstStore.Serialized,
         compile_time_debug: CompileTimeDebugStore.Serialized,
-        compile_time_root_reads: CompileTimeRootReadTable.Serialized,
 
         pub const root_contract: collections.serde_validation.RootContract = .{
             .Owner = CheckedModuleArtifact,
@@ -36142,7 +36053,6 @@ pub const CheckedModuleArtifact = struct {
             const observations = self.compile_time_debug.deserialize(base_addr);
             const roots = self.compile_time_roots.deserialize(base_addr);
             try observations.validate(roots.roots.items().len);
-            try self.compile_time_root_reads.deserialize(base_addr).validate(roots.roots.items().len);
         }
 
         /// The constant-time part of `validate`: every relocatable list lies
@@ -38027,7 +37937,6 @@ pub const ImportedModuleView = struct {
     method_registry: *const static_dispatch.MethodRegistry,
     interface_capabilities: *const ModuleInterfaceCapabilities,
     const_store: *const ConstStore,
-    compile_time_root_reads: *const CompileTimeRootReadTable = &no_compile_time_root_reads,
 
     /// The keys of the modules this module imports directly.
     pub fn directImportKeys(self: *const ImportedModuleView) []const CheckedModuleArtifactKey {
@@ -38107,8 +38016,6 @@ fn shadowOrdinal(env: *const ModuleEnv, def: CIR.Def.Idx) u32 {
     checkedArtifactInvariant("a shadowed definition is no module-global definition", .{});
 }
 
-const no_compile_time_root_reads: CompileTimeRootReadTable = .{};
-
 /// Public `LoweringModuleView` declaration.
 pub const LoweringModuleView = struct {
     module: *const CheckedModuleArtifact,
@@ -38159,7 +38066,6 @@ pub fn importedView(artifact: *const CheckedModuleArtifact) ImportedModuleView {
         .method_registry = &artifact.method_registry,
         .interface_capabilities = &artifact.interface_capabilities,
         .const_store = &artifact.const_store,
-        .compile_time_root_reads = &artifact.compile_time_root_reads,
     };
 }
 
@@ -42451,32 +42357,6 @@ test "module identity and keys read the source through the stored digest, never 
     try std.testing.expect(!std.meta.eql(baseline.source_inputs_with_file, same_text.source_inputs_with_file));
     try std.testing.expect(!std.meta.eql(baseline.identity, same_text.identity));
     try std.testing.expect(!std.meta.eql(baseline.typing_key, same_text.typing_key));
-}
-
-test "compile-time root read table keeps earlier rows beside newly evaluated roots" {
-    const allocator = std.testing.allocator;
-    const Ref = CompileTimeRootReadTable.Ref;
-    const first_reads = [_]Ref{.{ .module = @as([32]u8, @splat(1)), .root = @fromBackingInt(4) }};
-    var first = try CompileTimeRootReadTable.merge(allocator, .{}, 3, &.{
-        .{ .root = @fromBackingInt(1), .reads = &first_reads },
-    });
-    defer first.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 0), first.readsOf(testIndexId(ComptimeRootId, 0)).len);
-    try std.testing.expectEqualSlices(Ref, &first_reads, first.readsOf(@fromBackingInt(1)));
-
-    const later_reads = [_]Ref{
-        .{ .module = @as([32]u8, @splat(2)), .root = testIndexId(ComptimeRootId, 0) },
-        .{ .module = @as([32]u8, @splat(1)), .root = @fromBackingInt(4) },
-    };
-    var later = try CompileTimeRootReadTable.merge(allocator, first, 3, &.{
-        .{ .root = @fromBackingInt(2), .reads = &later_reads },
-    });
-    defer later.deinit(allocator);
-    try std.testing.expectEqualSlices(Ref, &first_reads, later.readsOf(@fromBackingInt(1)));
-    try std.testing.expectEqualSlices(Ref, &later_reads, later.readsOf(@fromBackingInt(2)));
-    try std.testing.expectEqual(@as(usize, 0), later.readsOf(testIndexId(ComptimeRootId, 0)).len);
-    try later.validate(3);
-    try std.testing.expectError(error.CorruptArtifact, later.validate(4));
 }
 
 test "exhaustiveness site lookups find the first site naming a node" {

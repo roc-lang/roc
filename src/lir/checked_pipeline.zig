@@ -223,12 +223,6 @@ pub const TargetConfig = struct {
     checked_module_state: CheckedModuleState = .complete,
     /// The compilation session supplies evaluated root slots for these reads.
     comptime_value_reads: bool = false,
-    /// With `comptime_value_reads`, the program lowers and publishes only the
-    /// compile-time roots it demands (design.md "Demand-Driven Compile-Time
-    /// Evaluation").
-    demand_driven_comptime_roots: bool = false,
-    /// Validate every compile-time root, as an explicit test run does.
-    validate_every_comptime_root: bool = false,
     /// For `.boxy`: the module whose object this lowering emits, with every
     /// other module's worker an imported symbol (design.md "Per-Module
     /// Output"); null lowers everything the roots reach as one program.
@@ -1821,17 +1815,6 @@ pub const PreparedMonotype = struct {
     target: TargetConfig,
     root_count: usize,
     test_plan_metadata: []postcheck.Common.RootTestPlanMetadata,
-    /// What a shared program demands of compile-time evaluation; null for a
-    /// program that reads no compile-time root slots. The compile-time
-    /// consumer takes it before the program continues to Solved.
-    comptime_demand: ?ComptimeDemand = null,
-
-    /// Take ownership of the program's compile-time demand.
-    pub fn takeComptimeDemand(self: *PreparedMonotype) ComptimeDemand {
-        const demand = self.comptime_demand orelse checkedPipelineInvariant("Monotype program recorded no compile-time demand");
-        self.comptime_demand = null;
-        return demand;
-    }
 
     /// A shared program preserves both expect semantics explicitly. A program
     /// specialized for one mode cannot acquire the missing continuation later.
@@ -1857,13 +1840,10 @@ pub const PreparedMonotype = struct {
     pub fn deinit(self: *PreparedMonotype) void {
         self.program.deinit();
         self.allocator.free(self.test_plan_metadata);
-        if (self.comptime_demand) |*demand| demand.deinit();
         self.* = undefined;
     }
 };
 
-/// See `postcheck.Monotype.Lower.ComptimeDemand`.
-pub const ComptimeDemand = postcheck.Monotype.Lower.ComptimeDemand;
 /// See `PreparedSolved.producerGraph`.
 pub const ComptimeRootGraph = postcheck.ComptimeRootGraph;
 /// See `postcheck.Common.ComptimeRootRead`.
@@ -1914,8 +1894,6 @@ pub fn prepareCheckedModulesMonotype(
 
     const test_plan_metadata = try allocator.dupe(postcheck.Common.RootTestPlanMetadata, roots.test_plan_metadata);
     errdefer allocator.free(test_plan_metadata);
-    var comptime_demand: ComptimeDemand = .{ .allocator = allocator };
-    errdefer comptime_demand.deinit();
     var monotype_scope = PipelineStageScope.begin(target.timing, .monotype);
     defer monotype_scope.end();
     var monotype_timing: ?postcheck.Monotype.Lower.Timing = if (target.timing) |timing|
@@ -1948,9 +1926,6 @@ pub fn prepareCheckedModulesMonotype(
             .{
                 .post_check_executor = target.post_check_executor,
                 .comptime_value_reads = target.comptime_value_reads,
-                .demand_driven_comptime_roots = target.demand_driven_comptime_roots,
-                .validate_every_comptime_root = target.validate_every_comptime_root,
-                .comptime_demand_out = if (target.comptime_value_reads) &comptime_demand else null,
                 .literal_roots = target.literal_roots,
                 .replay_interface_summaries = target.replay_interface_summaries,
                 .target_usize = target.target_usize,
@@ -1965,18 +1940,10 @@ pub fn prepareCheckedModulesMonotype(
         );
     };
     if (SpecCensus.enabled()) try SpecCensus.runMonotype(allocator, modules, &mono);
-    // A demand-driven program publishes only the compile-time roots it
-    // demands; every other program publishes one root per request.
+    // The program publishes one root per request.
     const root_count = mono.rootsView().len;
-    if (!target.demand_driven_comptime_roots and root_count != roots.requests.len) {
+    if (root_count != roots.requests.len) {
         checkedPipelineInvariant("Monotype lowering published a root count different from its requests");
-    }
-    if (target.demand_driven_comptime_roots) {
-        // Only compile-time requests are removed, all from the prefix. Test
-        // reporting retains its original source/result identity while its
-        // execution position follows the producer's selected root prefix.
-        const omitted: u32 = @intCast(roots.requests.len - root_count);
-        for (test_plan_metadata) |*metadata| metadata.request_index -= omitted;
     }
     return .{
         .allocator = allocator,
@@ -1984,7 +1951,6 @@ pub fn prepareCheckedModulesMonotype(
         .target = target,
         .root_count = root_count,
         .test_plan_metadata = test_plan_metadata,
-        .comptime_demand = if (target.comptime_value_reads) comptime_demand else null,
     };
 }
 
@@ -1995,11 +1961,6 @@ pub fn prepareMonotypeToSolved(prepared: PreparedMonotype) Allocator.Error!Prepa
     const target = prepared.target;
     if (target.work_metrics) |metrics| metrics.solved_runs += 1;
     errdefer allocator.free(prepared.test_plan_metadata);
-    // Only a compile-time consumer reads the demand, and it takes it first.
-    if (prepared.comptime_demand) |demand| {
-        var unread = demand;
-        unread.deinit();
-    }
     var mono = prepared.program;
     var mono_owned = true;
     errdefer if (mono_owned) mono.deinit();

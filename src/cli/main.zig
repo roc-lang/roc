@@ -21749,9 +21749,8 @@ fn endCheckedProgramPhase(reporter: *progress.Reporter, timing: anytype) void {
         );
     }
     if (timing.program_finalization_ns != 0) recordCompileTimeDetail(reporter, timing.program_finalization_ns, compile_time);
-    if (compile_time.roots_declared != 0 or compile_time.roots_completed_directly != 0) {
+    if (compile_time.roots_evaluated != 0 or compile_time.roots_completed_directly != 0) {
         reporter.recordCounters("Compile-time roots", &.{
-            .{ .name = "Declared", .count = compile_time.roots_declared },
             .{ .name = "Evaluated", .count = compile_time.roots_evaluated },
             .{ .name = "Completed directly", .count = compile_time.roots_completed_directly },
         });
