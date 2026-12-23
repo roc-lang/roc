@@ -25217,6 +25217,9 @@ fn publishLiteralArgumentRoots(
             // scheme around the edge quantifies. The edge leaves it as it is,
             // so the requirement that scheme publishes names the scheme's own
             // variable, which an importing module substitutes at its use.
+            // The callee's own variables come first, since the first match
+            // wins: a local that calls itself at another type is also a
+            // scheme around the edge.
             if (edge.subst.len != 0 and edge.callee == .scope) if (edge.scope) |around| {
                 var current = around.scope;
                 while (current) |id| {

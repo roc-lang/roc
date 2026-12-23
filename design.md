@@ -16984,7 +16984,8 @@ enclosing scope's already, and joins that scope's scheme unchanged
 A relation with an input the definition quantifies by inference (`y` in a local
 `middle = |y| encode({ x, y }, state)`) waits for a use of the definition, which
 settles the input and gives the enclosing scope its own copy, so the boundary
-makes none (`Check.codecInputsAwaitUse`).
+makes none (`Check.codecInputsAwaitUse`) unless the relation already waits for
+its final validation.
 A variable the definition's annotation declares (`b` in a local
 `middle : b -> Str where [b.encoder_for : ...]`) is not one the enclosing
 scheme's uses can choose: only a use of the definition does. The boundary's

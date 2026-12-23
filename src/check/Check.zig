@@ -52718,10 +52718,7 @@ fn codecInputsAreSettledAtBoundary(
     inputs: *collections.EpochBitSet(Var, .insertion),
     rank: Rank,
 ) Allocator.Error!bool {
-    const factory = self.types.resolveThroughAliases(constraint.fn_var).desc.content.unwrapFunc() orelse return false;
-    for (self.types.sliceVars(factory.args)) |arg| try self.collectReachableVars(arg, inputs);
-    const runtime = self.types.resolveThroughAliases(factory.ret).desc.content.unwrapFunc() orelse return false;
-    for (self.types.sliceVars(runtime.args)) |arg| try self.collectReachableVars(arg, inputs);
+    if (!try self.collectCodecInputs(constraint, inputs)) return false;
 
     var iter = inputs.keyIterator();
     while (iter.next()) |var_| {
@@ -52744,6 +52741,22 @@ fn codecInputsAreSettledAtBoundary(
     return true;
 }
 
+/// Add every variable the inputs of the generated codec relation `constraint`
+/// reach to `inputs`: the arguments of its factory and of the function the
+/// factory returns. Returns false when the relation's shape is still open, so
+/// its inputs are not all known.
+fn collectCodecInputs(
+    self: *Self,
+    constraint: StaticDispatchConstraint,
+    inputs: *collections.EpochBitSet(Var, .insertion),
+) Allocator.Error!bool {
+    const factory = self.types.resolveThroughAliases(constraint.fn_var).desc.content.unwrapFunc() orelse return false;
+    for (self.types.sliceVars(factory.args)) |arg| try self.collectReachableVars(arg, inputs);
+    const runtime = self.types.resolveThroughAliases(factory.ret).desc.content.unwrapFunc() orelse return false;
+    for (self.types.sliceVars(runtime.args)) |arg| try self.collectReachableVars(arg, inputs);
+    return true;
+}
+
 /// Whether an input of the generated codec relation `constraint` has a part
 /// inference left open and its definition quantifies. Only a use of the
 /// definition settles that part, so nothing can validate the relation, or a
@@ -52751,10 +52764,7 @@ fn codecInputsAreSettledAtBoundary(
 fn codecInputsAwaitUse(self: *Self, constraint: StaticDispatchConstraint) Allocator.Error!bool {
     var inputs = self.reach_sets.acquire();
     defer self.reach_sets.release(&inputs);
-    const factory = self.types.resolveThroughAliases(constraint.fn_var).desc.content.unwrapFunc() orelse return true;
-    for (self.types.sliceVars(factory.args)) |arg| try self.collectReachableVars(arg, &inputs);
-    const runtime = self.types.resolveThroughAliases(factory.ret).desc.content.unwrapFunc() orelse return true;
-    for (self.types.sliceVars(runtime.args)) |arg| try self.collectReachableVars(arg, &inputs);
+    if (!try self.collectCodecInputs(constraint, &inputs)) return true;
 
     var iter = inputs.constKeyIterator();
     while (iter.next()) |var_| {

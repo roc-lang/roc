@@ -412,6 +412,22 @@ LocalTypeNestedScopesLib :: [].{
 		Str.concat(inner("x"), inner([1.U8]))
 	}
 
+	# A local function that converts literals at its own variable and at the
+	# enclosing function's calls itself at another type.
+	converts_recursively : a -> Str where [a.from_numeral : Numeral -> Try(a, [InvalidNumeral(Str)]), a.plus : a, a -> a, a.to_str : a -> Str]
+	converts_recursively = |x| {
+		step : b, Bool -> Str where [b.from_numeral : Numeral -> Try(b, [InvalidNumeral(Str)]), b.plus : b, b -> b, b.to_str : b -> Str]
+		step = |n, again| {
+			seven : a
+			seven = 7
+			one : b
+			one = 1
+			here = Str.concat((n + one).to_str(), (x + seven).to_str())
+			if again Str.concat(here, step(7.U8, Bool.False)) else here
+		}
+		Str.concat(step(3.I64, Bool.True), step(x, Bool.False))
+	}
+
 	log : Str -> Log
 	log = |s| Log.new(s)
 
@@ -549,6 +565,7 @@ expect LocalTypeNestedScopesLib.leaves_with_literal(1.U64) == "141"
 expect LocalTypeNestedScopesLib.leaves_with_literal(1.Dec) == "14.01.0"
 expect LocalTypeNestedScopesLib.converts_literals(1.U64) == "141"
 expect LocalTypeNestedScopesLib.converts_in_sibling(1.U64) == "1414"
+expect LocalTypeNestedScopesLib.converts_recursively(1.U64) == "488828"
 expect LocalTypeNestedScopesLib.encodes_with_outer_state(LocalTypeNestedScopesLib.log("s"), "hi") == "shik"
 expect LocalTypeNestedScopesLib.leaves_two(apple, Pear.Pear) == "applepear"
 expect LocalTypeNestedScopesLib.leaves_two(Pear.Pear, fig) == "pearfig"
