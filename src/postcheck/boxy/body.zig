@@ -158,7 +158,7 @@ pub const Task = union(enum) {
     finish_tag_at: struct { expr: ExprId, ty: TypeId },
     finish_list: ExprId,
     finish_str: struct { count: u32 },
-    finish_eq: struct { negated: bool, operand: TypeId },
+    finish_eq: struct { negated: bool, operand: TypeId, components: check.ArtifactSpan = .{} },
     /// Pop a Bool and check it as an `expect`.
     finish_expect: ExprId,
     /// Pop the condition of if-branch `index` of `expr`.
@@ -285,7 +285,7 @@ pub const Task = union(enum) {
     /// non-empty segments (`str_from_parts`); its assembler is not called.
     finish_str_from_parts: struct { expr: ExprId, count: u32, result: TypeId },
     /// Pop a value and a hasher and hash the value structurally.
-    finish_hash: struct { value: TypeId, result: TypeId },
+    finish_hash: struct { value: TypeId, result: TypeId, components: check.ArtifactSpan = .{} },
     /// Pop an `expect`'s failing `?` value and fail the expect with it.
     finish_expect_err: struct { expr: ExprId, value: TypeId },
     /// Push the text of the string literal at this CIR node (an
@@ -2105,10 +2105,147 @@ pub const Builder = struct {
         return .{ .recipe = try self.descRecipe(ty) };
     }
 
+    /// The word of the descriptor of `written` whose nominal types in reach
+    /// take the methods `overrides` gives them. A scope variable's descriptor
+    /// already carries what its caller gave it.
+    fn descWordIn(self: *Builder, written: TypeId, overrides: []const Tables.ScopedOverride) Allocator.Error!Word {
+        if (overrides.len == 0) return try self.descWord(written);
+        const root = try self.program.rowNodesAsVariables(self.worker_id, written);
+        var scoped: std.ArrayList(Tables.ScopedOverride) = .empty;
+        defer scoped.deinit(self.allocator);
+        if (!try self.reachedOverrides(root, overrides, &scoped)) return try self.descWord(written);
+        return .{ .recipe = try self.recipes.intern(.{ .desc = .{ .ty = root, .scoped = scoped.items } }) };
+    }
+
+    /// Append to `scoped` the override words of every nominal type the
+    /// composition of `root` reaches that a static descriptor does not hold:
+    /// those only this body builds (`overrideWords`), and those `given`
+    /// names. Returns whether it reached one of `given`.
+    fn reachedOverrides(self: *Builder, root: TypeId, given: []const Tables.ScopedOverride, scoped: *std.ArrayList(Tables.ScopedOverride)) Allocator.Error!bool {
+        var reached = false;
+        var seen: collections.DenseMapUnmanaged(TypeId, void) = .empty;
+        defer seen.deinit(self.allocator);
+        var pending: std.ArrayList(TypeId) = .empty;
+        defer pending.deinit(self.allocator);
+        try pending.append(self.allocator, root);
+        while (pending.pop()) |ty| {
+            if ((try seen.getOrPut(self.allocator, ty)).found_existing) continue;
+            // A component with a static descriptor holds its own overrides,
+            // so only those given matter inside it.
+            const static_component = ty != root and try self.closed(ty) and !try self.program.composedInBody(ty);
+            if (static_component and given.len == 0) continue;
+            if (self.program.store.get(ty) == .nominal) {
+                var methods: [3]?Word = if (static_component) .{ null, null, null } else try self.overrideWords(ty) orelse .{ null, null, null };
+                for (given) |override| {
+                    if (override.nominal != ty) continue;
+                    reached = true;
+                    for (&methods, override.methods) |*method, word| method.* = word orelse method.*;
+                }
+                if (methods[0] != null or methods[1] != null or methods[2] != null) try scoped.append(self.allocator, .{ .nominal = ty, .methods = methods });
+            }
+            try self.program.appendDescriptorComponents(ty, &pending, self.allocator);
+        }
+        return reached;
+    }
+
+    /// The overrides that component evidence `components` of this body's
+    /// module gives the nominal types it compares (`Methods` slot 0) or
+    /// hashes (slot 1).
+    fn componentOverrides(self: *Builder, slot: usize, components: check.ArtifactSpan) Allocator.Error![]const Tables.ScopedOverride {
+        var overrides: std.ArrayList(Tables.ScopedOverride) = .empty;
+        defer overrides.deinit(self.allocator);
+        for (self.view.view.static_dispatch_plans.evidenceRefs(components)) |component| try self.appendOverrides(slot, component, &overrides);
+        return try self.program.arena.allocator().dupe(Tables.ScopedOverride, overrides.items);
+    }
+
+    /// The overrides the evidence vector `evidence` for `params`, read in
+    /// this body's scope, gives nominal types: those its `is_eq` and
+    /// `to_hash` entries compare and hash with, wherever the type itself does
+    /// not select the same method and evidence. A callee compares and hashes
+    /// the types its variables stand for through their descriptors, so each
+    /// takes these.
+    fn evidenceOverrides(self: *Builder, evidence: []const static_dispatch.CheckedEvidence, params: []const static_dispatch.EvidenceParamRecord) Allocator.Error![]const Tables.ScopedOverride {
+        var overrides: std.ArrayList(Tables.ScopedOverride) = .empty;
+        defer overrides.deinit(self.allocator);
+        for (params, 0..) |param, index| {
+            if (index >= evidence.len) break;
+            const slot = overrideSlot(param.structural.get()) orelse continue;
+            try self.appendOverrides(slot, evidence[index], &overrides);
+        }
+        return try self.program.arena.allocator().dupe(Tables.ScopedOverride, overrides.items);
+    }
+
+    /// The `Methods` slot of a method with the structural kind `structural`.
+    fn overrideSlot(structural: ?static_dispatch.StructuralKind) ?usize {
+        return switch (structural orelse return null) {
+            .equality => 0,
+            .hash => 1,
+            .parser, .encoder, .map, .map_effectful => null,
+        };
+    }
+
+    /// Append the overrides the `Methods` slot `slot` evidence `root` gives:
+    /// the nominal type it dispatches on takes its dictionary, and a
+    /// structural or builtin container's evidence holds its components'.
+    fn appendOverrides(self: *Builder, slot: usize, root: static_dispatch.CheckedEvidence, out: *std.ArrayList(Tables.ScopedOverride)) Allocator.Error!void {
+        const table = self.view.view.static_dispatch_plans;
+        const Item = struct { slot: usize, evidence: static_dispatch.CheckedEvidence };
+        var pending: std.ArrayList(Item) = .empty;
+        defer pending.deinit(self.allocator);
+        try pending.append(self.allocator, .{ .slot = slot, .evidence = root });
+        while (pending.pop()) |item| switch (item.evidence.resolution) {
+            // A variable's descriptor carries the overrides its caller gave
+            // it, and the rest select no method a type does not.
+            .constraint, .from_callable, .from_scheme, .unreachable_value => {},
+            .structural => |structural| for (table.evidenceRefs(structural.components)) |component| {
+                try pending.append(self.allocator, .{ .slot = item.slot, .evidence = component });
+            },
+            .checked_error, .direct => {
+                const node: ?static_dispatch.EvidenceNode = switch (item.evidence.resolution) {
+                    .direct => |id| table.evidenceNode(id),
+                    .checked_error, .constraint, .structural, .from_callable, .from_scheme, .unreachable_value => null,
+                };
+                if (node) |known| if (known.determined_by_type) continue;
+                const ty = try self.convert(item.evidence.dispatcher_ty);
+                if (self.program.store.get(ty) == .nominal) {
+                    var methods: [3]?Word = .{ null, null, null };
+                    methods[item.slot] = try self.dictionaryOfAt(item.evidence, try self.program.overrideInterface(item.slot, ty));
+                    try out.append(self.allocator, .{ .nominal = ty, .methods = methods });
+                    continue;
+                }
+                const container = node orelse continue;
+                const nested = switch (container.nested) {
+                    .resolved => table.nestedEvidence(container),
+                    .from_callable, .through_alias => continue,
+                };
+                const params = switch (container.target.kind) {
+                    .procedure => |procedure| blk: {
+                        const templates = self.program.moduleByKey(.{ .bytes = procedure.template.artifact.bytes }).view.checked_procedure_templates;
+                        break :blk templates.templateEvidenceParams(&templates.templates.items()[@backingInt(procedure.template.template)]);
+                    },
+                    .local_proc, .callable_binding, .structural => continue,
+                };
+                for (params, 0..) |param, index| {
+                    if (index >= nested.len) break;
+                    const nested_slot = overrideSlot(param.structural.get()) orelse continue;
+                    try pending.append(self.allocator, .{ .slot = nested_slot, .evidence = nested[index] });
+                }
+            },
+        };
+    }
+
     /// The descriptor words of `tys`.
     pub fn descWords(self: *Builder, tys: []const TypeId) Allocator.Error![]Word {
         const words = try self.program.arena.allocator().alloc(Word, tys.len);
         for (words, tys) |*word, ty| word.* = try self.descWord(ty);
+        return words;
+    }
+
+    /// The descriptor words of `tys` with the overrides `overrides`
+    /// (`descWordIn`).
+    fn descWordsIn(self: *Builder, tys: []const TypeId, overrides: []const Tables.ScopedOverride) Allocator.Error![]Word {
+        const words = try self.program.arena.allocator().alloc(Word, tys.len);
+        for (words, tys) |*word, ty| word.* = try self.descWordIn(ty, overrides);
         return words;
     }
 
@@ -2122,20 +2259,7 @@ pub const Builder = struct {
         try self.desc_recipes.put(self.allocator, root, id);
         var scoped: std.ArrayList(Tables.ScopedOverride) = .empty;
         defer scoped.deinit(self.allocator);
-        var seen: collections.DenseMapUnmanaged(TypeId, void) = .empty;
-        defer seen.deinit(self.allocator);
-        var pending: std.ArrayList(TypeId) = .empty;
-        defer pending.deinit(self.allocator);
-        try pending.append(self.allocator, root);
-        while (pending.pop()) |ty| {
-            if ((try seen.getOrPut(self.allocator, ty)).found_existing) continue;
-            // A component with a static descriptor holds its own overrides.
-            if (ty != root and try self.closed(ty) and !try self.program.composedInBody(ty)) continue;
-            if (self.program.store.get(ty) == .nominal) {
-                if (try self.overrideWords(ty)) |methods| try scoped.append(self.allocator, .{ .nominal = ty, .methods = methods });
-            }
-            try self.program.appendDescriptorComponents(ty, &pending, self.allocator);
-        }
+        _ = try self.reachedOverrides(root, &.{}, &scoped);
         try self.recipes.set(id, .{ .desc = .{ .ty = root, .scoped = scoped.items } });
         return id;
     }
@@ -2430,6 +2554,15 @@ pub const Builder = struct {
         const local = try self.descOf(ty);
         try self.demandDescriptor(try self.descWord(ty), op);
         return local;
+    }
+
+    /// `opDescOf` for a derived comparison or hash with the component
+    /// evidence `components` of this body's module.
+    fn comparedDescOf(self: *Builder, ty: TypeId, op: StaticDescs.DescOp, components: check.ArtifactSpan) Allocator.Error!LocalId {
+        if (components.len == 0) return try self.opDescOf(ty, op);
+        const word = try self.descWordIn(ty, try self.componentOverrides(@backingInt(op), components));
+        try self.demandDescriptor(word, op);
+        return try self.materialize(word);
     }
 
     /// The descriptor of scope variable `index` as the operand of the
@@ -3369,19 +3502,21 @@ pub const Builder = struct {
                 defer self.allocator.free(bound);
                 const hidden = try self.allocator.alloc(Word, bound.len + target_worker.dictionary_params.len + target_worker.literal_params);
                 defer self.allocator.free(hidden);
-                for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descWord(ty);
                 try self.derivedLiteralArgs(target, bound, hidden[bound.len + target_worker.dictionary_params.len ..]);
+                var overrides: []const Tables.ScopedOverride = &.{};
                 if (target_worker.dictionary_params.len != 0) {
                     const span = request.root_evidence orelse invariant("a root whose target takes dictionaries has no root evidence");
                     const owner = self.program.moduleByKey(span.checked_module);
                     if (owner.index != self.module) invariant("a root's evidence was recorded by another module");
                     const evidence = owner.view.static_dispatch_plans.evidence_refs.items()[span.span.start..][0..span.span.len];
                     const context = self.templateParamContext(target, bound);
+                    overrides = try self.evidenceOverrides(evidence, context.params);
                     for (target_worker.dictionary_params, hidden[bound.len..][0..target_worker.dictionary_params.len]) |param_index, *dict| {
                         if (param_index >= evidence.len) invariant("a root's evidence does not cover its target's dictionaries");
                         dict.* = try self.paramDictionary(evidence, param_index, context);
                     }
                 }
+                for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descWordIn(ty, overrides);
                 for (params) |param| try self.pushValue(param);
                 try self.finishCall(target, hidden, bound, worker.params, try self.program.signatureAt(target, target_worker.ret, bound), worker.ret);
             },
@@ -3918,7 +4053,7 @@ pub const Builder = struct {
                 const hasher = self.popValue();
                 const value = self.popValue();
                 const target = try self.localOf(hash.result, .frame);
-                try self.emitDyn(target, .{ .hash = .{ .hasher = hasher, .value = value, .desc = try self.opDescOf(hash.value, .hash) } });
+                try self.emitDyn(target, .{ .hash = .{ .hasher = hasher, .value = value, .desc = try self.comparedDescOf(hash.value, .hash, hash.components) } });
                 try self.pushValue(target);
             },
             .push_value_quote => |node| try self.pushValue(try self.textLiteral(self.bodies().quoteText(node))),
@@ -4177,7 +4312,7 @@ pub const Builder = struct {
             .finish_tag_at => |at| try self.finishTag(at.expr, at.ty),
             .finish_list => |expr| try self.finishList(expr),
             .finish_str => |str| try self.finishStr(str.count),
-            .finish_eq => |eq| try self.finishEq(eq.negated, eq.operand),
+            .finish_eq => |eq| try self.finishEq(eq.negated, eq.operand, eq.components),
             .finish_expect => {
                 const cond = self.popValue();
                 try self.emitLinear(.{ .expect = .{ .condition = cond, .site = try self.expectSite(), .next = undefined } });
@@ -6426,8 +6561,8 @@ pub const Builder = struct {
         }
         const own_types = try self.localSchemeOwnTypes(scheme, lambda_ty, related[outer_count..], subst, site);
         defer self.allocator.free(own_types);
-        const own_descs = try self.descWords(own_types);
         const context = try self.scopeParamContext(scope_id, scheme.scheme_vars, own_types);
+        const own_descs = try self.descWordsIn(own_types, try self.siteOverrides(context, evidence, site));
         const dicts = try self.localSchemeDictionaries(scheme, context, evidence, site);
         // The procedure's own scheme's literal arguments. The declaring
         // scope's reach it through that scope's table.
@@ -6503,6 +6638,19 @@ pub const Builder = struct {
         }
         try self.resolveOwnKinds(lambda_ty, scheme, own_types);
         return own_types;
+    }
+
+    /// The overrides a generalized-local scope's use gives the types its
+    /// variables take (`evidenceOverrides`), from the use's `evidence` (read
+    /// in `site`'s view, when there is one), or none when checking recorded
+    /// none, whose dictionaries the types determine.
+    fn siteOverrides(self: *Builder, context: ParamContext, evidence: ?[]const static_dispatch.CheckedEvidence, site: ?*const types.ModuleView) Allocator.Error![]const Tables.ScopedOverride {
+        const entries = evidence orelse return &.{};
+        const declaring_module = self.module;
+        const declaring_view = self.view;
+        self.enterSiteView(site);
+        defer self.leaveSiteView(declaring_module, declaring_view);
+        return try self.evidenceOverrides(entries, context.params);
     }
 
     /// The dictionaries of a generalized-local scope at a use whose
@@ -7299,9 +7447,10 @@ pub const Builder = struct {
         const own_words = scheme.scheme_vars.len + scheme.dictionaries.len + scheme.literal_requirements.len;
         const words = try self.allocator.alloc(Word, own_words);
         defer self.allocator.free(words);
-        for (own_types, words[0..own_types.len]) |ty, *desc| desc.* = try self.descWord(ty);
         const scope_id = local.dispatch_scope orelse invariant("a generalized local procedure has no checked scheme scope");
         const context = try self.scopeParamContext(scope_id, scheme.scheme_vars, own_types);
+        const overrides = try self.evidenceOverrides(evidence, context.params);
+        for (own_types, words[0..own_types.len]) |ty, *desc| desc.* = try self.descWordIn(ty, overrides);
         for (scheme.dictionaries, words[own_types.len..][0..scheme.dictionaries.len]) |param_index, *dict| {
             if (param_index >= evidence.len) invariant("a local procedure call's evidence does not cover its dictionaries");
             dict.* = try self.paramDictionary(evidence, param_index, context);
@@ -8216,7 +8365,14 @@ pub const Builder = struct {
         const target = self.program.worker(callee).*;
         const hidden = try self.allocator.alloc(Word, bound.len + target.dictionary_params.len + target.literal_params);
         errdefer self.allocator.free(hidden);
-        for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descWord(ty);
+        const overrides: []const Tables.ScopedOverride = if (target.dictionary_params.len == 0) &.{} else blk: {
+            const context = self.templateParamContext(callee, bound);
+            const owner = evidence_owner orelse break :blk try self.evidenceOverrides(evidence, context.params);
+            const foreign = self.enterForeignEvidence(owner, context.env);
+            defer self.leaveForeignEvidence(foreign);
+            break :blk try self.evidenceOverrides(evidence, context.params);
+        };
+        for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descWordIn(ty, overrides);
         const literals = hidden[bound.len + target.dictionary_params.len ..];
         if (edge == .literal) {
             // A call checking recorded no edge for (a platform requirement's
@@ -8250,6 +8406,32 @@ pub const Builder = struct {
         return .{ .hidden = hidden, .bound = bound, .ret = try self.program.signatureAt(callee, target.ret, bound) };
     }
 
+    /// What `enterForeignEvidence` replaced.
+    const ForeignEvidence = struct {
+        module: ModuleIndex,
+        view: *const types.ModuleView,
+        env: types.Env,
+        foreign_scopes: ?usize,
+    };
+
+    /// Read evidence from `owner`'s table, at the bindings `env`, until
+    /// `leaveForeignEvidence`.
+    fn enterForeignEvidence(self: *Builder, owner: *const types.ModuleView, env: types.Env) ForeignEvidence {
+        const saved: ForeignEvidence = .{ .module = self.module, .view = self.view, .env = self.env, .foreign_scopes = self.foreign_scopes };
+        self.module = owner.index;
+        self.view = owner;
+        self.env = env;
+        self.foreign_scopes = self.alias_scopes.count();
+        return saved;
+    }
+
+    fn leaveForeignEvidence(self: *Builder, saved: ForeignEvidence) void {
+        self.module = saved.module;
+        self.view = saved.view;
+        self.env = saved.env;
+        self.foreign_scopes = saved.foreign_scopes;
+    }
+
     /// Dictionary slot `slot`, with a reserved recipe for a recursive read.
     fn declarationDictionary(self: *Builder, declaration: *Declaration, slot: usize) Allocator.Error!Word {
         if (declaration.dicts[slot]) |dictionary| return dictionary;
@@ -8274,22 +8456,9 @@ pub const Builder = struct {
         const dictionary = switch (declaration.source) {
             .call => |call| blk: {
                 if (param_index >= call.evidence.len) invariant("a call's evidence does not cover its target's dictionaries");
-                const saved_module = self.module;
-                const saved_view = self.view;
-                const saved_env = self.env;
-                const saved_foreign = self.foreign_scopes;
-                defer {
-                    self.module = saved_module;
-                    self.view = saved_view;
-                    self.env = saved_env;
-                    self.foreign_scopes = saved_foreign;
-                }
-                if (call.owner) |owner| {
-                    self.module = owner.index;
-                    self.view = owner;
-                    self.env = call.context.env;
-                    self.foreign_scopes = self.alias_scopes.count();
-                }
+                const owner = call.owner orelse break :blk try self.paramDictionary(call.evidence, param_index, call.context);
+                const foreign = self.enterForeignEvidence(owner, call.context.env);
+                defer self.leaveForeignEvidence(foreign);
                 break :blk try self.paramDictionary(call.evidence, param_index, call.context);
             },
             .frame => |frame| try self.frameDictionary(frame.position, param_index),
@@ -8632,7 +8801,8 @@ pub const Builder = struct {
                     .map, .map_effectful => |plan| return try self.structuralMapDictionary(plan, structural.derivation == .map_effectful, try self.convert(structural.callable_ty)),
                 };
                 const entry = try self.program.structuralWorker(self.module, method);
-                return try self.composeDictionary(entry, &.{try self.descWord(try self.convert(structural.dispatcher_ty))});
+                const overrides = if (overrideSlot(structural.derivation.kind())) |slot| try self.componentOverrides(slot, structural.components) else &.{};
+                return try self.composeDictionary(entry, &.{try self.descWordIn(try self.convert(structural.dispatcher_ty), overrides)});
             },
             .checked_error => return try self.composeDictionary(try self.program.crashDictionaryWorker(self.module, .checked_error), &.{}),
             // A lambda stored with its own dictionaries takes them where it is
@@ -8779,7 +8949,14 @@ pub const Builder = struct {
                         .invariant => invariant("a scope variable's method requirement has no dictionary in its scope, which checking requires"),
                         .checked_error => try self.composeDictionary(try self.program.crashDictionaryWorker(self.module, .checked_error), &.{}),
                     },
-                    .derived => invariant("a derived codec or map dictionary is resolved from a type alone, but checking records each with its plan at the dispatch it serves"),
+                    // A nominal's own override can require a codec, whose
+                    // plan only a use's evidence names: a comparison or
+                    // hash this body makes takes the method from that
+                    // evidence instead (`descWordIn`).
+                    .derived => switch (missing) {
+                        .invariant => invariant("a derived codec or map dictionary is resolved from a type alone, but checking records each with its plan at the dispatch it serves"),
+                        .checked_error => try self.composeDictionary(try self.program.crashDictionaryWorker(self.module, .checked_error), &.{}),
+                    },
                     .target, .callable_eval => invariant("a dictionary's target requirement is not a resolved node"),
                 },
                 .back_edge => |head| try self.adaptTargetDictionary(.{ .recipe = heads[head].get().? }, tree[head].kind.target, node.requirement.?.callable),
@@ -9110,7 +9287,8 @@ pub const Builder = struct {
                     const target_bound = try arena.dupe(TypeId, owned_bound);
                     const hidden = try self.allocator.alloc(Word, target_bound.len + target.dictionary_params.len + target.literal_params);
                     errdefer self.allocator.free(hidden);
-                    for (target_bound, hidden[0..target_bound.len]) |ty, *desc| desc.* = try self.descWord(ty);
+                    const overrides: []const Tables.ScopedOverride = if (target.dictionary_params.len == 0) &.{} else try self.evidenceOverrides(evidence, self.templateParamContext(callee, target_bound).params);
+                    for (target_bound, hidden[0..target_bound.len]) |ty, *desc| desc.* = try self.descWordIn(ty, overrides);
                     const target_literals = hidden[target_bound.len + target.dictionary_params.len ..];
                     switch (literal_source) {
                         .edge => |literal_args| @memcpy(target_literals, literal_args),
@@ -9636,7 +9814,8 @@ pub const Builder = struct {
                     try pending.append(self.allocator, nested[param_index]);
                 }
             },
-            .structural, .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
+            .structural => |structural| try pending.appendSlice(self.allocator, table.evidenceRefs(structural.components)),
+            .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
         };
     }
 
@@ -10111,10 +10290,10 @@ pub const Builder = struct {
                     try self.pushOperand(operands[index], operand_types[index]);
                 }
             },
-            .structural => |derivation| switch (derivation) {
+            .structural => |call| switch (call.derivation) {
                 .hash => {
                     if (operands.len != 2) invariant("structural hashing has a value and a hasher");
-                    try self.push(.{ .finish_hash = .{ .value = operand_types[0], .result = result_ty } });
+                    try self.push(.{ .finish_hash = .{ .value = operand_types[0], .result = result_ty, .components = call.components } });
                     try self.pushOperand(operands[1], operand_types[1]);
                     try self.pushOperand(operands[0], operand_types[0]);
                 },
@@ -10128,7 +10307,7 @@ pub const Builder = struct {
                         .checked_expr, .literal_pattern_value, .literal_pattern_conversion => {},
                         .generated_interpolation_segments, .generated_numeral, .generated_quote => invariant("structural equality operand is not an expression"),
                     }
-                    try self.push(.{ .finish_eq = .{ .negated = negated, .operand = try self.operandType(operands[0]) } });
+                    try self.push(.{ .finish_eq = .{ .negated = negated, .operand = try self.operandType(operands[0]), .components = call.components } });
                     try self.pushOperand(operands[1], operand_types[1]);
                     try self.pushOperand(operands[0], operand_types[0]);
                 },
@@ -10136,7 +10315,7 @@ pub const Builder = struct {
                 .map, .map_effectful => |plan| {
                     // A derived map is a call of its dictionary.
                     const fn_ty = try self.convert(call_plan.callable_ty);
-                    const dict = try self.structuralMapDictionary(plan, derivation == .map_effectful, fn_ty);
+                    const dict = try self.structuralMapDictionary(plan, call.derivation == .map_effectful, fn_ty);
                     try self.push(.{ .finish_erased_call = .{ .fn_ty = fn_ty, .arg_count = @intCast(operands.len), .result = result_ty } });
                     var index = operands.len;
                     while (index > 0) {
@@ -10560,9 +10739,10 @@ pub const Builder = struct {
             const subst = self.siteSubstitution(expr_id);
             const evidence = self.view.view.static_dispatch_plans.siteEvidence(expr_id) orelse &.{};
             const own_types = made.own_types;
-            for (own_types) |own_ty| try own_words.append(self.allocator, try self.descWord(own_ty));
             const scope_id = (try self.program.localScope(self.module, lambda_expr)).?;
             const context = try self.scopeParamContext(scope_id, scheme.scheme_vars, own_types);
+            const overrides = try self.evidenceOverrides(evidence, context.params);
+            for (own_types) |own_ty| try own_words.append(self.allocator, try self.descWordIn(own_ty, overrides));
             for (scheme.dictionaries) |param_index| {
                 if (param_index >= evidence.len) invariant("a generalized lambda's construction evidence does not cover its dictionaries");
                 try own_words.append(self.allocator, try self.paramDictionary(evidence, param_index, context));
@@ -10839,11 +11019,11 @@ pub const Builder = struct {
         return target;
     }
 
-    pub fn finishEq(self: *Builder, negated: bool, operand_ty: TypeId) Allocator.Error!void {
+    pub fn finishEq(self: *Builder, negated: bool, operand_ty: TypeId, components: check.ArtifactSpan) Allocator.Error!void {
         const rhs = self.popValue();
         const lhs = self.popValue();
         const result = try self.closedLocal(.bool);
-        try self.emitDyn(result, .{ .eq = .{ .lhs = lhs, .rhs = rhs, .desc = try self.opDescOf(operand_ty, .eq) } });
+        try self.emitDyn(result, .{ .eq = .{ .lhs = lhs, .rhs = rhs, .desc = try self.comparedDescOf(operand_ty, .eq, components) } });
         if (!negated) return try self.pushValue(result);
         const flipped = try self.closedLocal(.bool);
         try self.emitLowLevel(flipped, .bool_not, &.{result});

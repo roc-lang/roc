@@ -4,6 +4,8 @@
 
 const std = @import("std");
 
+/// A range into one of a checked module's published pools.
+pub const ArtifactSpan = @import("artifact_serialize.zig").Span;
 /// **Hindley-Milner+ Unification**
 pub const unifier = @import("unify.zig");
 /// **Type Snapshot**

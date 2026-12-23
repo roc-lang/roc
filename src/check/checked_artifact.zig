@@ -15372,9 +15372,9 @@ const EvidencePass = struct {
     /// identity, independent of which checker record requested it.
     evidence_node_buckets: std.AutoHashMap(u64, static_dispatch.EvidenceNodeId),
     evidence_node_next: std.ArrayList(collections.OptionalId(static_dispatch.EvidenceNodeId)),
-    /// What each evidence node's nested evidence holds, parallel to
-    /// `evidence_nodes`.
-    evidence_node_contents: std.ArrayListUnmanaged(EvidenceContents) = .empty,
+    /// Whether a derived comparison in each evidence node's nested evidence
+    /// carries component evidence, parallel to `evidence_nodes`.
+    evidence_node_holds_components: std.ArrayListUnmanaged(bool) = .empty,
     record_in_progress: collections.DenseMap(u32, void),
     /// Site-evidence dedupe (a checked expr can be reachable from two
     /// templates, e.g. a const body and its entry wrapper).
@@ -15567,7 +15567,7 @@ const EvidencePass = struct {
         self.node_by_record.deinit();
         self.evidence_node_buckets.deinit();
         self.evidence_node_next.deinit(self.allocator);
-        self.evidence_node_contents.deinit(self.allocator);
+        self.evidence_node_holds_components.deinit(self.allocator);
         self.first_component_by_fn_root.deinit(self.allocator);
         self.allocator.free(self.next_component);
         self.record_in_progress.deinit();
@@ -18592,8 +18592,11 @@ const EvidencePass = struct {
         }
 
         const node_id: static_dispatch.EvidenceNodeId = @fromBackingInt(@intCast(@as(u32, @intCast(self.evidence_nodes.items.len))));
-        try self.evidence_nodes.append(self.allocator, candidate);
-        try self.evidence_node_contents.append(self.allocator, self.evidenceNodeContents(candidate));
+        const contents = self.evidenceNodeContents(candidate);
+        var node = candidate;
+        node.determined_by_type = contents.derives_from_type;
+        try self.evidence_nodes.append(self.allocator, node);
+        try self.evidence_node_holds_components.append(self.allocator, contents.holds_components);
         try self.evidence_node_next.append(self.allocator, .of(self.evidence_node_buckets.get(hash)));
         try self.evidence_node_buckets.put(hash, node_id);
         return node_id;
@@ -18902,7 +18905,10 @@ const EvidencePass = struct {
 
     fn evidenceContents(self: *const EvidencePass, evidence: static_dispatch.CheckedEvidence) EvidenceContents {
         return switch (evidence.resolution) {
-            .direct => |id| self.evidence_node_contents.items[@backingInt(id)],
+            .direct => |id| .{
+                .derives_from_type = self.evidence_nodes.items[@backingInt(id)].determined_by_type,
+                .holds_components = self.evidence_node_holds_components.items[@backingInt(id)],
+            },
             .structural => |structural| .{
                 .derives_from_type = structural.components.len == 0 and switch (structural.derivation) {
                     .equality, .hash => true,
@@ -18951,7 +18957,7 @@ const EvidencePass = struct {
             .direct => |id| switch (self.evidence_nodes.items[@backingInt(id)].target.kind) {
                 .procedure => switch (self.procedureEvidenceSchema(self.evidence_nodes.items[@backingInt(id)].target)) {
                     .none => !self.procedureEvidenceView(self.evidence_nodes.items[@backingInt(id)].target).template.callable_determines_scheme,
-                    .from_callable => self.evidence_node_contents.items[@backingInt(id)].holds_components or
+                    .from_callable => self.evidence_node_holds_components.items[@backingInt(id)] or
                         self.procedureHasCodecEvidenceParam(self.evidence_nodes.items[@backingInt(id)].target) or
                         !self.procedureEvidenceView(self.evidence_nodes.items[@backingInt(id)].target).template.callable_determines_scheme,
                     .from_target, .requires_record => true,

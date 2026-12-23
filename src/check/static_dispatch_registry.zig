@@ -1312,6 +1312,10 @@ pub const EvidenceNode = struct {
     /// this edge, in the target scheme's `scheme_vars` order. Empty for a
     /// monomorphic target.
     subst: artifact_serialize.Span = .{},
+    /// Whether a consumer that knows only the dispatcher's type reaches this
+    /// target and evidence: nothing in it is recorded only here (design.md
+    /// "Derived Comparison Evidence").
+    determined_by_type: bool = false,
 };
 
 /// An `EvidenceNode` as a published plan table stores it: its target's alias
@@ -1323,6 +1327,7 @@ pub const StoredEvidenceNode = struct {
     instantiation: EvidenceTargetInstantiation,
     nested: EvidenceNested = .{ .resolved = .{} },
     subst: artifact_serialize.Span = .{},
+    determined_by_type: bool = false,
 
     /// Store `node`, appending its target's alias, if it has one, to `aliases`.
     pub fn store(allocator: Allocator, aliases: *std.ArrayList(MethodAlias), node: EvidenceNode) Allocator.Error!StoredEvidenceNode {
@@ -1333,6 +1338,7 @@ pub const StoredEvidenceNode = struct {
             .instantiation = node.instantiation,
             .nested = node.nested,
             .subst = node.subst,
+            .determined_by_type = node.determined_by_type,
         };
     }
 
@@ -1345,6 +1351,7 @@ pub const StoredEvidenceNode = struct {
             .instantiation = self.instantiation,
             .nested = self.nested,
             .subst = self.subst,
+            .determined_by_type = self.determined_by_type,
         };
     }
 };

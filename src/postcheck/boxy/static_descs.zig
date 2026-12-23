@@ -768,18 +768,17 @@ pub const StaticDescs = struct {
     /// The override callable for `op` of the nominal or SIMD vector
     /// descriptor `key`, built and recorded for its `Methods` node, or null
     /// when it has none. Where the descriptor's override scope gives the
-    /// type its overrides, it is that scope's callable; otherwise an
+    /// type that method, it is that scope's callable; otherwise an
     /// immortal static callable of the method's dictionary entry, capturing
     /// the descriptors of the types the method's scheme takes.
     fn overrideCallable(self: *StaticDescs, key: Key, op: DescOp) Allocator.Error!?ExportIndex {
         const index = @backingInt(op);
         const owner = @backingInt((self.desc_slots.get(key) orelse types.invariant("a demanded descriptor was never reserved")).slot);
-        const callable: ?ExportIndex = if (self.scopedMethods(key.scope, key.ty)) |methods_words|
-            if (methods_words[index]) |word| switch (word) {
-                .callable => |node| node,
-                .desc, .scoped_desc, .table, .node, .zero, .int => types.invariant("an override scope's method is not a callable"),
-            } else null
-        else if ((try self.program().nominalOverrides(key.ty))[index]) |override| switch (override) {
+        const scoped: ?CaptureWord = if (self.scopedMethods(key.scope, key.ty)) |methods_words| methods_words[index] else null;
+        const callable: ?ExportIndex = if (scoped) |word| switch (word) {
+            .callable => |node| node,
+            .desc, .scoped_desc, .table, .node, .zero, .int => types.invariant("an override scope's method is not a callable"),
+        } else if ((try self.program().nominalOverrides(key.ty))[index]) |override| switch (override) {
             .procedure => |procedure| try self.staticCallable(owner, @as(u32, 4) + index, procedure),
             .local => types.invariant("a static descriptor's type holds a local-procedure override outside the override scope that supplies it"),
         } else null;
