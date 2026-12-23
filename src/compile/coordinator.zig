@@ -3197,7 +3197,7 @@ pub const Coordinator = struct {
         var pending = std.ArrayList(Pending).empty;
         defer pending.deinit(allocator);
 
-        var seen = std.AutoHashMap(check.CheckedArtifact.ModuleId, void).init(allocator);
+        var seen = std.AutoHashMap(check.CheckedArtifact.CheckedModuleDigest, void).init(allocator);
         defer seen.deinit();
 
         for (imported_artifacts) |*imported| {
