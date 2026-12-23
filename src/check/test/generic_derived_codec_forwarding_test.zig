@@ -129,3 +129,36 @@ test "a literal in a definition's body does not excuse a codec no use can decide
 
     try test_env.assertOneTypeError("Missing Method");
 }
+
+test "a dispatch outside a function copies the codecs its local type's methods require" {
+    var test_env = try TestEnv.init("Test",
+        \\make = |_| {
+        \\    Local := [L].{
+        \\        encoder_for = |encoding| |_local, state| Str.encoder_for(encoding)("l", state)
+        \\        show = |_local, x| Json.to_str({ v: x })
+        \\    }
+        \\    Local.L
+        \\}
+        \\main = [Json.to_str(make({})), make({}).show(3.U8), make({}).show("s")]
+    );
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+    try test_env.assertDefType("main", "List(Str)");
+}
+
+test "a codec that waits for a function's uses finds a local type's own encoder" {
+    var test_env = try TestEnv.init("Test",
+        \\show = |v| {
+        \\    Local := [L].{
+        \\        encoder_for = |encoding| |_local, state| Str.encoder_for(encoding)("l", state)
+        \\    }
+        \\    Json.to_str({ inner: Local.L, v: v })
+        \\}
+        \\main = [show(3.U8), show("s")]
+    );
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+    try test_env.assertDefType("main", "List(Str)");
+}

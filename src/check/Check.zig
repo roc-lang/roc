@@ -1599,6 +1599,8 @@ module_declares_local_methods: ?bool = null,
 /// Names of the methods this module declares in function bodies, gathered
 /// with `module_declares_local_methods`.
 local_method_names: std.ArrayListUnmanaged(Ident.Idx) = .empty,
+/// The declaration statements of those methods, gathered with their names.
+local_method_declarations: collections.DenseMapUnmanaged(Var, void) = .empty,
 /// The candidate stack where each dispatch constraint was created, keyed by
 /// its constraint callable. Recorded only in a module that declares a method
 /// in a function body, as the sites a promotion dependency is read from.
@@ -2382,6 +2384,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .component_derivation_by_child_fn_var = .keyed,
     .module_declares_local_methods = .keyed,
     .local_method_names = .keyed,
+    .local_method_declarations = .keyed,
     .dispatch_candidate_frames = .keyed,
     .dispatch_candidate_frame_patterns = .keyed,
     .local_type_context_depths = .keyed,
@@ -7699,10 +7702,23 @@ fn moduleDeclaresLocalMethods(self: *Self) Allocator.Error!bool {
         for (self.local_method_names.items) |existing| {
             if (existing.eql(name)) break;
         } else try self.local_method_names.append(self.gpa, name);
+        try self.local_method_declarations.put(self.gpa, ModuleEnv.varFrom(entry.value.type_node_idx), {});
     }
     const declares = self.local_method_names.items.len > 0;
     self.module_declares_local_methods = declares;
     return declares;
+}
+
+/// Whether a scheme is that of a method declared in a function body. Its name
+/// goes out of scope with the body, but a value of its type can leave the body
+/// (design.md "Body-Local Types Stay In Their Context"), and a dispatch on the
+/// type selects the method wherever it is resolved.
+fn isLocalMethodScheme(self: *Self, scheme: *const TypeScheme) Allocator.Error!bool {
+    if (!try self.moduleDeclaresLocalMethods()) return false;
+    for (scheme.indexed_vars.items) |indexed_var| {
+        if (self.local_method_declarations.contains(indexed_var)) return true;
+    }
+    return false;
 }
 
 fn moduleDeclaresLocalMethodNamed(self: *Self, name: Ident.Idx) Allocator.Error!bool {
@@ -14542,6 +14558,10 @@ fn instantiateVarHelpFromScheme(
         );
     }
 
+    if (std.c.getenv("RDBG") != null) { // TMPDBG
+        var dbg_iter = instantiator.var_map.iterator(); // TMPDBG
+        while (dbg_iter.next()) |e| std.debug.print("DBG  copy of {d}: {d} -> {d} {s} rank {any} constraints {d}\n", .{ @backingInt(var_to_instantiate), @backingInt(e.key_ptr.*), @backingInt(e.value_ptr.*), @tagName(self.types.resolveVar(e.key_ptr.*).desc.content), self.types.resolveVar(e.key_ptr.*).desc.rank, if (contentConstraintRange(self.types.resolveVar(e.key_ptr.*).desc.content)) |r| r.len() else 0 }); // TMPDBG
+    } // TMPDBG
     const deferring = instantiator.deferred_slots != null;
     instantiator.deferred_slots = null;
     self.scratch_deferred_callables.clearRetainingCapacity();
@@ -51651,7 +51671,10 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
             // boundary's own group and its root did not escape through the
             // closing interface. No later source expression can name it, so
             // retaining checker-only requirements would manufacture an
-            // obligation after the binding left scope. The capture group must
+            // obligation after the binding left scope. A method of a
+            // body-local type is the exception: a dispatch on the type can
+            // select it after the boundary, and copies the generated codec
+            // relations its scheme holds. The capture group must
             // match by identity: ranks are a shared depth counter, so a
             // sibling module-level group checked one rank deeper inside this
             // boundary (resolving a pending dispatch target) owns live
@@ -51667,12 +51690,23 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
             // Evidence for the binding's body reads that variable as a
             // parameter of the binding's scheme, found through the
             // published requirement, and each use substitutes it.
+            const stays_dispatchable = try self.isLocalMethodScheme(scheme);
+            var kept: usize = 0;
             for (scheme.dispatch_requirements.items) |requirement| {
                 if (self.staticDispatchConstraintIsInactive(requirement.constraint)) continue;
-                if (requirement.deferred_generated_codec or try self.requirementReachesUnrootedSchemeVar(scheme.root_var, requirement))
+                if (stays_dispatchable and requirement.deferred_generated_codec) {
+                    scheme.dispatch_requirements.items[kept] = requirement;
+                    kept += 1;
+                } else if (requirement.deferred_generated_codec or try self.requirementReachesUnrootedSchemeVar(scheme.root_var, requirement)) {
                     try self.publishBindingSchemeCodecRequirement(scheme, requirement, .retired);
+                }
             }
-            self.removeTypeSchemeAt(scheme_idx);
+            scheme.dispatch_requirements.shrinkRetainingCapacity(kept);
+            if (kept == 0) {
+                self.removeTypeSchemeAt(scheme_idx);
+            } else {
+                scheme_idx += 1;
+            }
             continue;
         }
         if (!scheme_root_published) {
@@ -52373,7 +52407,7 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
                     .enclosing => unreachable, // only a local binding has a requirement held around it
                 },
                 .local => |pattern| switch (sharing.standings.items[cell]) {
-                    .held => if (needed and shared.kind == .explicit) try self.publishLocalSharedRequirement(pattern, shared.requirement),
+                    .held => if (needed and shared.kind == .explicit) try self.addLocalSharedRequirement(pattern, shared.requirement),
                     .enclosing => {},
                     .decided_per_use, .undetermined, .vacuous => unreachable, // a local binding holds a requirement or leaves it to what is around it
                 },
@@ -52975,24 +53009,27 @@ fn addSharedRequirement(self: *Self, member: CIR.Def.Idx, requirement: SchemeDis
     }
 }
 
-/// Publish `requirement` on the finished scheme of the local binding `pattern`,
-/// as its own boundary publishes the ones it captures
-/// (`publishBindingSchemeCodecRequirement`).
-fn publishLocalSharedRequirement(self: *Self, pattern: CIR.Pattern.Idx, requirement: SchemeDispatchRequirement) Allocator.Error!void {
+/// Add `requirement` to the finished scheme of the local binding `pattern`,
+/// under every variable the binding's own boundary indexes it by.
+fn addLocalSharedRequirement(self: *Self, pattern: CIR.Pattern.Idx, requirement: SchemeDispatchRequirement) Allocator.Error!void {
+    const decl = (try self.localDeclForPattern(pattern)).?; // an in-flight local binding is a declaration
+    const decl_expr = self.cir.store.statementView(decl).s_decl.get(.expr);
     const pattern_var = ModuleEnv.varFrom(pattern);
-    const decl_expr = (try self.localDeclExprForPattern(pattern)).?; // an in-flight local binding is a declaration
-    const range = try self.types.appendStaticDispatchConstraints(&.{requirement.constraint});
-    for ([_]Var{ pattern_var, ModuleEnv.varFrom(decl_expr) }) |scheme_var| {
-        if (!self.isBindingSchemeVar(scheme_var)) continue;
-        try self.retired_binding_scheme_codec_requirements.append(self.gpa, .{
-            .node_idx = @backingInt(scheme_var),
-            .scheme_root = @backingInt(pattern_var),
-            .receiver_var = @backingInt(requirement.receiver_var),
-            .constraint_index = @backingInt(range.start),
-            .requires_instantiation = @intFromBool(requirement.pristine_codec_is_scheme_only and !requirement.validates_final_instance),
-            .is_synthetic = @intFromBool(false),
-        });
+    const expr_var = ModuleEnv.varFrom(decl_expr);
+    const scheme_root = if (self.typeSchemeIndexForRoot(pattern_var)) |scheme_idx|
+        self.type_schemes.items[scheme_idx].root_var
+    else if (self.scheme_owner_local_procedures.contains(pattern_var))
+        pattern_var
+    else if (self.cir.store.exprAs(decl_expr, .e_closure)) |closure|
+        ModuleEnv.varFrom(closure.lambda_idx)
+    else
+        expr_var;
+    std.debug.assert(self.isBindingSchemeVar(scheme_root)); // the binding quantifies a variable of the requirement
+    const scheme_idx = try self.ensureTypeScheme(scheme_root, .generalized);
+    if (!self.typeSchemeHasRequirement(scheme_idx, requirement.receiver_var, requirement.constraint)) {
+        try self.type_schemes.items[scheme_idx].dispatch_requirements.append(self.gpa, requirement);
     }
+    for ([_]Var{ expr_var, pattern_var, ModuleEnv.varFrom(decl) }) |alias_var| try self.bindTypeSchemeVar(scheme_root, alias_var);
 }
 
 /// Take `shared` from the scheme of a definition that can never decide it: an

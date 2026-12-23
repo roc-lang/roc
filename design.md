@@ -7740,6 +7740,28 @@ requirement whose callable reaches only variables the type reaches is not
 recorded separately: evidence already finds them through the type.
 `test/cli/GeneralizedLocalReturnsEvidenceClosure.roc` pins the program above.
 
+A method of a type declared in a function body keeps its scheme past that
+boundary. Its name goes out of scope there, but its type need not: a value of
+the type can leave the body, and a codec left to the enclosing function's uses
+can name the type in a record. In
+
+```roc
+make = |_| {
+    Local := [L].{
+        encoder_for = |encoding| |_local, state| Str.encoder_for(encoding)("l", state)
+    }
+    Local.L
+}
+
+text = Json.to_str(make({}))
+```
+
+`encoder_for` holds the relation that encodes a `Str` with any `encoding`, and
+the dispatch that selects it is resolved for `text`, after `make` generalized.
+The closing boundary therefore leaves the generated-codec requirements of a
+local method on its scheme (`isLocalMethodScheme`), and each dispatch copies
+them as it copies a top-level method's.
+
 ### Requirements Of A Recursive Group
 
 A reference to a definition that has not generalized shares the definition's
@@ -7837,8 +7859,8 @@ of `again`, and `run` requires the codec at each of the two types `again` is
 used at. The boundary therefore records references to such a binding as it
 records references to the definitions (`Check.in_flight_locals`), and each
 requirement stops at the innermost local function that quantifies one of its
-variables. That function states the requirement in its published evidence
-(`publishLocalSharedRequirement`), and its uses carry it further out. A
+variables. That function states the requirement on its own scheme
+(`addLocalSharedRequirement`), and its uses carry it further out. A
 requirement that no local function around a reference quantifies passes
 straight to the definition. A name for a definition, `g = show`, is a step in
 the same way: its uses take the requirements it quantifies from `g` and every
