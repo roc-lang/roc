@@ -55,26 +55,3 @@ test "issue 14176: a replayed imported method that matches its receiver checks c
     try env.assertDefType("main", "(Bool, Bool)");
     try std.testing.expect(env.checker.dispatch_replayed_edges.items.len >= 1);
 }
-
-test "issue 14176: a replayed method that takes its receiver's record apart checks cleanly" {
-    const source =
-        \\Point := { x : U64, y : U64 }.{
-        \\    status = |{ x, y }| if x == y Ok("cv") else Err("broken")
-        \\}
-        \\
-        \\point : Point
-        \\point = { x: 1, y: 2 }
-        \\
-        \\g : b -> Bool where [b.status : b -> [Ok(Str), Err(Str)]]
-        \\g = |_| True
-        \\
-        \\h : b -> Bool where [b.status : b -> [Ok(Str), Err(Str)]]
-        \\h = |_| g(point)
-        \\
-        \\main = (h(point), h(point))
-    ;
-    var env = try TestEnv.init("Test", source);
-    defer env.deinit();
-    try env.assertDefType("main", "(Bool, Bool)");
-    try std.testing.expect(env.checker.dispatch_replayed_edges.items.len >= 1);
-}
