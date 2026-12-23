@@ -815,6 +815,9 @@ pub const Store = struct {
     /// capacity for later ones. Each conversion takes its own, so one that a
     /// conversion's step starts never moves the outer one's lists.
     convert_pool: std.ArrayList(ConvertScratch) = .empty,
+    /// The types whose children `Converter.convert` converted, counted in
+    /// tests.
+    test_converted_composites: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     /// The node `intern` gave each primitive, the variable of each low index,
     /// the empty record and the empty tag union, once one was asked for:
     /// these leaves are asked for far more often than they are new, and
@@ -959,20 +962,35 @@ pub const Store = struct {
         /// The row a `Converter.finish` of a record or tag union builds.
         fields: std.ArrayList(Field) = .empty,
         tags: std.ArrayList(TagInput) = .empty,
+        /// What this call converted that no table of the store keeps, so a
+        /// type the call reaches again is one it already converted.
+        converted: std.AutoHashMapUnmanaged(ClosedKey, ClosedMemo) = .empty,
+
+        /// The most entries `converted` keeps room for between calls:
+        /// clearing it costs its capacity, which one large conversion would
+        /// otherwise charge every later one.
+        const retained_converted_capacity = 256;
 
         fn isEmpty(self: *const ConvertScratch) bool {
             return self.frames.items.len == 0 and self.results.items.len == 0 and
                 self.pending.items.len == 0 and self.reaches.items.len == 0 and
-                self.fields.items.len == 0 and self.tags.items.len == 0;
+                self.fields.items.len == 0 and self.tags.items.len == 0 and
+                self.converted.count() == 0;
         }
 
-        fn clear(self: *ConvertScratch) void {
+        fn clear(self: *ConvertScratch, allocator: Allocator) void {
             self.frames.clearRetainingCapacity();
             self.results.clearRetainingCapacity();
             self.pending.clearRetainingCapacity();
             self.reaches.clearRetainingCapacity();
             self.fields.clearRetainingCapacity();
             self.tags.clearRetainingCapacity();
+            if (self.converted.count() != 0) {
+                if (self.converted.capacity() > retained_converted_capacity)
+                    self.converted.clearAndFree(allocator)
+                else
+                    self.converted.clearRetainingCapacity();
+            }
         }
 
         fn deinit(self: *ConvertScratch, allocator: Allocator) void {
@@ -982,6 +1000,7 @@ pub const Store = struct {
             self.reaches.deinit(allocator);
             self.fields.deinit(allocator);
             self.tags.deinit(allocator);
+            self.converted.deinit(allocator);
         }
     };
 
@@ -1589,7 +1608,7 @@ pub const Converter = struct {
         var scratch = self.store.convert_pool.pop() orelse Store.ConvertScratch{};
         std.debug.assert(scratch.isEmpty());
         defer {
-            scratch.clear();
+            scratch.clear(allocator);
             self.store.convert_pool.append(allocator, scratch) catch scratch.deinit(allocator);
         }
         const frames = &scratch.frames;
@@ -1620,6 +1639,11 @@ pub const Converter = struct {
                         try reaches.append(allocator, child_reaches);
                     },
                     .composite => |composite| {
+                        if (scratch.converted.count() != 0) if (scratch.converted.get(.{ .module = child.module, .ty = child.ty })) |known| {
+                            try results.append(allocator, known.ty);
+                            try reaches.append(allocator, known.reaches_row_node);
+                            continue;
+                        };
                         if (frames.items.len > 1_000_000) invariant("checked type conversion nested past every finite type");
                         try self.pushFrame(frames, pending, results.items.len, child.module, child.ty, composite);
                     },
@@ -1627,6 +1651,7 @@ pub const Converter = struct {
                 continue;
             }
             const frame = frames.pop().?;
+            if (@import("builtin").is_test) self.store.test_converted_composites += 1;
             const children = results.items[frame.results_start..];
             const built = try self.finish(&scratch, frame.module, frame.ty, frame.payload, children, env);
             const built_reaches = frame.ends_in_uncommitted_tail or std.mem.findScalar(bool, reaches.items[frame.results_start..], true) != null;
@@ -1638,8 +1663,12 @@ pub const Converter = struct {
             const memo: Store.ClosedMemo = .{ .ty = built, .reaches_row_node = built_reaches };
             if (frame.identity_variables == false and (!built_reaches or try self.namesNoRow(env, &shared))) {
                 try self.store.closed_memo.put(allocator, .{ .module = frame.module, .ty = frame.ty }, memo);
-            } else if (schemeKey(frame.module, frame.ty, env)) |key| {
-                if (!self.seal_undetermined_kinds) try self.store.scheme_memo.put(allocator, key, memo);
+            } else if (if (self.seal_undetermined_kinds) null else schemeKey(frame.module, frame.ty, env)) |key| {
+                try self.store.scheme_memo.put(allocator, key, memo);
+            } else if (frames.items.len != 0) {
+                // The environment is one for the whole call, so within it a
+                // type always converts alike.
+                try scratch.converted.put(allocator, .{ .module = frame.module, .ty = frame.ty }, memo);
             }
             if (frames.items.len == 0) return built;
             try results.append(allocator, built);
@@ -3053,6 +3082,35 @@ test "Boxy error reachability work stays bounded by shared graph nodes" {
         try std.testing.expectEqual(count, errors.stats().unique_expanded_nodes);
         try std.testing.expectEqual(count * 3 + 1, errors.stats().queries);
         try std.testing.expectEqual(capacity, errors.stats().retained_array_capacity_bytes);
+    }
+}
+
+// Repro for https://github.com/roc-lang/roc/issues/14365: a conversion visits
+// each type once, however many paths through its root reach it.
+test "issue 14365: Boxy conversion work stays bounded by shared graph nodes" {
+    const a = std.testing.allocator;
+    for ([_]usize{ 8, 12, 16 }) |count| {
+        var checked_store = try errorTestStore(a);
+        defer checked_store.deinit(a);
+        const variable = try checked_store.reserveSyntheticTypeRoot(a);
+        try checked_store.declareIdentityInstance(a, variable);
+        try checked_store.fillSyntheticTypeRoot(a, variable, .{ .flex = .{} });
+        var root = variable;
+        for (0..count) |_| {
+            root = try checked_store.appendSyntheticPayloadRoot(a, .{ .tuple = try a.dupe(checked.CheckedTypeId, &.{ root, root }) });
+        }
+        var empty_modules: Common.EmptyCheckedModulesForTest = undefined;
+        try empty_modules.init(a);
+        defer empty_modules.deinit(a);
+        var modules = Modules{ .allocator = a };
+        defer modules.deinit();
+        const module = try addErrorTestModule(&empty_modules, &modules, &checked_store);
+        var store = Store.init(a);
+        defer store.deinit();
+        const converter: Converter = .{ .store = &store, .modules = &modules };
+        const env: Env = .{ .module = module, .vars = &.{variable}, .bound = &.{try store.variable(0)} };
+        _ = try converter.convert(module, root, env);
+        try std.testing.expectEqual(count, store.test_converted_composites);
     }
 }
 

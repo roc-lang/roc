@@ -1260,7 +1260,13 @@ const Solver = struct {
             if (poly.images.get(key)) |existing| return existing;
             try poly.images.ensureUnusedCapacity(self.allocator, 1);
             try poly.entries.ensureUnusedCapacity(self.allocator, 1);
-            const image = try types.add(.{ .image = .{ .inst = chain, .node = node } });
+            // A scheme leaf stands for a fresh clone of its Monotype that
+            // nothing else references (`leafStandsAlone`), so its image is
+            // another such leaf.
+            const image = if (types.get(node) == .mono)
+                try self.monoLeaf(types.get(node).mono.id)
+            else
+                try types.add(.{ .image = .{ .inst = chain, .node = node } });
             const row = &poly.instantiations.items[@backingInt(chain)];
             types.owners.items[@backingInt(image)] = groupOwner(row.home);
             poly.entries.appendAssumeCapacity(.{ .node = node, .image = image, .next = row.last_entry });
@@ -1308,7 +1314,7 @@ const Solver = struct {
         return switch (content) {
             .link => Common.invariant("a scheme node was not a class root"),
             .unbound, .primitive, .zst, .hole => content,
-            .mono => Common.invariant("a scheme node was an unexpanded leaf"),
+            .mono => Common.invariant("a delayed image stood for a scheme leaf"),
             .image => Common.invariant("a delayed image stood for another delayed image"),
             .list => |elem| .{ .list = try self.imageUnder(elem, inst) },
             .box => |elem| .{ .box = try self.imageUnder(elem, inst) },
@@ -1458,7 +1464,9 @@ const Solver = struct {
         }
 
         // The group's function types, with every leaf whose expansion ties
-        // it to another var expanded, so a copy reproduces those ties.
+        // it to another var expanded, so a copy reproduces those ties. A
+        // callable-bearing leaf left unexpanded is a scheme node whose images
+        // are fresh leaves.
         self.gen_index.clearRetainingCapacity();
         self.gen_nodes.clearRetainingCapacity();
         self.gen_seed.clearRetainingCapacity();
@@ -1477,10 +1485,10 @@ const Solver = struct {
             if (Type.ownerOlder(types.owners.items[@backingInt(root)], owner)) continue;
             if (self.gen_env.contains(root)) continue;
             const content = types.get(root);
-            // `prepareGroupSignatures` left only callable-free leaves.
             if (content == .mono) {
-                std.debug.assert(self.isCallableFree(content.mono.id));
-                continue;
+                if (self.isCallableFree(content.mono.id)) continue;
+                // `prepareGroupSignatures` expanded every other leaf.
+                std.debug.assert(try self.leafStandsAlone(root, content.mono));
             }
             const entry = try self.gen_index.getOrPut(self.allocator, root);
             if (entry.found_existing) {
@@ -1494,7 +1502,7 @@ const Solver = struct {
             if (parent) |parent_index| try self.gen_edges.append(self.allocator, .{ parent_index, index });
             // A delayed image stands for a scheme node of the group it
             // instantiates, and every scheme node reaches a callable slot.
-            const seed = content == .unbound or content == .lambda_set or content == .erased or content == .image;
+            const seed = content == .unbound or content == .lambda_set or content == .erased or content == .image or content == .mono;
             try self.gen_seed.append(self.allocator, seed);
             self.gen_children.clearRetainingCapacity();
             try self.appendGeneralizationChildren(root, .made_images);
@@ -1585,11 +1593,12 @@ const Solver = struct {
         }
     }
 
-    /// Expand every callable-bearing leaf the group's function types reach,
-    /// so the scheme holds none: a copy must reproduce the ties a leaf's
-    /// expansion makes, and finalization would give an untouched one a clone
-    /// every untouched leaf shares. This runs before the group's boundaries
-    /// are erased, so erasure sees the expanded types. Claim unowned classes
+    /// Expand every callable-bearing leaf the group's function types reach
+    /// whose expansion ties it to another var, since a copy must reproduce
+    /// those ties. A leaf that stands alone (`leafStandsAlone`) stays a leaf,
+    /// so a type that reaches a function type along many paths costs its
+    /// graph, not its paths. This runs before the group's boundaries are
+    /// erased, so erasure sees the expanded types. Claim unowned classes
     /// here, even for groups that won't generalize: a monomorphic callee's
     /// signature is part of its callers' environment, not theirs to copy.
     fn prepareGroupSignatures(self: *Solver, fns: []const Lifted.FnId) Allocator.Error!void {
@@ -1608,7 +1617,7 @@ const Solver = struct {
                 types.owners.items[@backingInt(root)] = groupOwner(self.current_group.?);
             var content = types.get(root);
             while (content == .mono) {
-                if (self.isCallableFree(content.mono.id)) break;
+                if (self.isCallableFree(content.mono.id) or try self.leafStandsAlone(root, content.mono)) break;
                 _ = try self.expandMonoRoot(root, content.mono);
                 root = types.rootCompressed(root);
                 content = types.get(root);
@@ -1622,6 +1631,16 @@ const Solver = struct {
             try self.appendGeneralizationChildren(root, .made_images);
             try self.gen_stack.appendSlice(self.allocator, self.gen_children.items);
         }
+    }
+
+    /// Whether the unexpanded leaf at `root` stands for a fresh clone of its
+    /// Monotype that nothing else references: it is in no clone context, and
+    /// its expansion reads no binding of an argument scope it inherited.
+    /// Every such leaf of one Monotype expands to its own copy of one graph.
+    fn leafStandsAlone(self: *Solver, root: Type.TypeVarId, leaf: MonoLeaf) Allocator.Error!bool {
+        if (leaf.ctx != .none) return false;
+        const scope = self.leaf_arg_scopes.get(root) orelse return true;
+        return !try self.expansionReadsArgScope(leaf.id, scope);
     }
 
     /// Whether `root` is a callable naming one of `group`'s own lambdas.
@@ -3364,7 +3383,12 @@ const Solver = struct {
     fn resolvedContentAt(self: *Solver, root: Type.TypeVarId) Allocator.Error!Type.Content {
         const content = self.program.types.get(root);
         return switch (content) {
-            .mono => |leaf| try self.expandMonoRoot(root, leaf),
+            // A scheme leaf is read through a fresh leaf of its own, as an
+            // instantiation reads it, for the same reason.
+            .mono => |leaf| if (self.isSealedSchemeNode(root)) blk: {
+                const copy = try self.monoLeaf(leaf.id);
+                break :blk try self.expandMonoRoot(copy, self.program.types.get(copy).mono);
+            } else try self.expandMonoRoot(root, leaf),
             // A reader of a generalized group's types must leave them as
             // generalization found them, so it reads a delayed image there
             // without storing what it read.
@@ -3388,6 +3412,14 @@ const Solver = struct {
         return self.program.poly.schemes.items[home].isGeneric();
     }
 
+    /// Whether `root` is a scheme node of a generalized group that has
+    /// finished, which nothing expands or relates.
+    fn isSealedSchemeNode(self: *const Solver, root: Type.TypeVarId) bool {
+        const owner = self.program.types.ownerOf(root);
+        if (owner < Type.first_group_owner or owner >= Type.first_group_owner + self.program.poly.scheme_positions.items.len) return false;
+        return self.program.poly.scheme_positions.items[owner - Type.first_group_owner].contains(root);
+    }
+
     fn resolvedContent(self: *Solver, ty: Type.TypeVarId) Allocator.Error!Type.Content {
         return try self.resolvedContentAt(self.program.types.rootCompressed(ty));
     }
@@ -3396,7 +3428,9 @@ const Solver = struct {
     /// clone so program views never observe one. A leaf that survived solving
     /// was never unified: its clone's callable slots are erased under a box
     /// and otherwise close empty, so every untouched leaf of one Monotype
-    /// shares one clone, callable-bearing or not.
+    /// shares one clone, callable-bearing or not. A scheme leaf takes the
+    /// clone's content in place: a scheme node is named by its var, so two of
+    /// them are never one class.
     fn finalizeMonoLeaves(self: *Solver) Allocator.Error!void {
         var visited = collections.DenseMap(Type.TypeVarId, void).init(self.allocator);
         defer visited.deinit();
@@ -3410,6 +3444,12 @@ const Solver = struct {
         try work.appendSlice(self.allocator, self.program.pat_tys.items);
         for (self.program.layout_requests.items) |request| try work.append(self.allocator, request.ty);
         for (self.program.runtime_schema_requests.items) |request| try work.append(self.allocator, request.ty);
+        // Instance discovery reads every scheme node and image, whether or
+        // not a program view reaches it.
+        for (self.program.poly.scheme_nodes.items) |node| {
+            if (self.program.types.get(node) == .mono) try work.append(self.allocator, node);
+        }
+        for (self.program.poly.entries.items) |entry| try work.append(self.allocator, entry.image);
 
         while (work.pop()) |ty| {
             const root = self.program.types.rootCompressed(ty);
@@ -3418,8 +3458,14 @@ const Solver = struct {
             switch (self.program.types.get(root)) {
                 .link => Common.invariant("Lambda Solved root returned a link"),
                 .mono => |leaf| {
-                    const clone = try self.finalMonoClone(leaf.id);
-                    try self.program.types.setLink(root, self.program.types.rootCompressed(clone));
+                    const clone = self.program.types.rootCompressed(try self.finalMonoClone(leaf.id));
+                    if (self.isSealedSchemeNode(root)) {
+                        const content = self.program.types.get(clone);
+                        try self.program.types.set(root, content);
+                        self.registerNamedBacking(content);
+                    } else {
+                        try self.program.types.setLink(root, clone);
+                    }
                 },
                 .unbound, .primitive, .zst, .hole, .image => {},
                 .list, .box => |elem| try work.append(self.allocator, elem),

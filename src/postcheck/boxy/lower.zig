@@ -2128,7 +2128,11 @@ pub const Program = struct {
         try scheme_vars.appendSlice(self.arena.allocator(), closed_row_nodes);
         const bound = try self.arena.allocator().alloc(TypeId, scheme_vars.items.len);
         for (bound, 0..) |*slot, index| slot.* = try self.store.variable(@intCast(index));
-        const env: types.Env = .{ .module = module_index, .vars = scheme_vars.items, .bound = bound };
+        // The signature and the evidence parameters' types share what they
+        // convert (`types.Store.scheme_memo`).
+        const positions = try self.arena.allocator().create(types.VarPositions);
+        positions.* = try types.VarPositions.init(self.arena.allocator(), scheme_vars.items);
+        const env: types.Env = .{ .module = module_index, .vars = scheme_vars.items, .bound = bound, .positions = positions };
         const fn_ty = try self.converter().convert(module_index, template.checked_fn_root, env);
         const signature = switch (self.store.get(fn_ty)) {
             .function => |function| function,

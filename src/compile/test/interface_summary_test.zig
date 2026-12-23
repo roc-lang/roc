@@ -272,3 +272,93 @@ test "interface summary replay into a body's finished request lowers like a fres
         \\}
     );
 }
+
+test "interface summaries of local functions preserve enclosing variables and replay like a fresh expansion" {
+    var diagnostics: postcheck.Monotype.Lower.Diagnostics = .{};
+    try harness.expectInterfaceSummaryReplayFaithfulLirWithDiagnostics(
+        \\collect = |seed, items| {
+        \\    pair = |value| (seed, value)
+        \\    both = |value| {
+        \\        wrap = |inner| (pair(inner), pair(value))
+        \\        (wrap(value), wrap("local"))
+        \\    }
+        \\    (both(items), both(1), both(2), pair(items))
+        \\}
+        \\main! = |args| {
+        \\    echo!(Str.inspect(collect(args.len(), ["a"])))
+        \\    echo!(Str.inspect(collect("seed", [1.U8])))
+        \\    Ok({})
+        \\}
+    , &diagnostics);
+    try std.testing.expect(diagnostics.specialization.interface_summary_hits > 0);
+}
+
+test "interface summaries of local functions with requirements replay like a fresh expansion" {
+    var diagnostics: postcheck.Monotype.Lower.Diagnostics = .{};
+    try harness.expectInterfaceSummaryReplayFaithfulLirWithDiagnostics(
+        \\Celsius := { degrees : I64 }.{
+        \\    label : Celsius -> Str
+        \\    label = |celsius| celsius.degrees.to_str()
+        \\}
+        \\Name := { text : Str }.{
+        \\    label : Name -> Str
+        \\    label = |name| name.text
+        \\}
+        \\describe : a, List(b) -> Str where [a.label : a -> Str, b.label : b -> Str]
+        \\describe = |first, rest| {
+        \\    show = |value| value.label()
+        \\    twice = |value| "${show(value)} ${show(value)} ${show(first)}"
+        \\    tail = match rest {
+        \\        [item, ..] => twice(item)
+        \\        [] => ""
+        \\    }
+        \\    "${twice(first)} ${twice(first)} ${tail}"
+        \\}
+        \\main! = |args| {
+        \\    echo!(describe(Celsius.{ degrees: 21 }, [Name.{ text: "a" }]))
+        \\    echo!(describe(Name.{ text: "b" }, [Celsius.{ degrees: args.len().to_i64_wrap() }]))
+        \\    Ok({})
+        \\}
+    , &diagnostics);
+    try std.testing.expect(diagnostics.specialization.interface_summary_hits > 0);
+}
+
+test "interface summaries of local functions inside a recursive component replay like a fresh expansion" {
+    var diagnostics: postcheck.Monotype.Lower.Diagnostics = .{};
+    try harness.expectInterfaceSummaryReplayFaithfulLirWithDiagnostics(
+        \\countdown = |value, count| {
+        \\    next = |inner| if count == 0 inner else countdown(inner, count - 1)
+        \\    again = |inner| if count == 1 next(inner) else next(inner)
+        \\    if count == 2 again(value) else again(value)
+        \\}
+        \\nested = |value, count| {
+        \\    boxed = |item| if count == 0 [item] else nested(item, count - 1)
+        \\    if count == 1 boxed(value) else boxed(value)
+        \\}
+        \\main! = |args| {
+        \\    echo!(countdown("done", args.len()))
+        \\    echo!(countdown(7.U8, args.len()).to_str())
+        \\    echo!(Str.inspect(nested("item", args.len())))
+        \\    echo!(Str.inspect(nested({ x: 1.U8 }, 3)))
+        \\    Ok({})
+        \\}
+    , &diagnostics);
+    try std.testing.expect(diagnostics.specialization.interface_summary_hits > 0);
+}
+
+test "interface summaries of an annotated local function recurring at another type replay like a fresh expansion" {
+    var diagnostics: postcheck.Monotype.Lower.Diagnostics = .{};
+    try harness.expectInterfaceSummaryReplayFaithfulLirWithDiagnostics(
+        \\measure = |seed| {
+        \\    depth : a, U64 -> U64
+        \\    depth = |_, left| if left == 0 seed else depth("again", left - 1)
+        \\    depth(1.U8, 2) + depth("text", 3) + depth([1.I64], 1)
+        \\}
+        \\main! = |args| {
+        \\    echo!(measure(args.len()).to_str())
+        \\    echo!(measure(4).to_str())
+        \\    Ok({})
+        \\}
+    , &diagnostics);
+    try std.testing.expect(diagnostics.specialization.interface_summary_hits > 0);
+}
