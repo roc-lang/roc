@@ -1703,9 +1703,20 @@ pub fn solveWithOptions(
     return solution;
 }
 
+/// What a path has done with one entry parameter's unit.
+const EntryUnit = enum {
+    /// The exact unit is untouched and can be handed back.
+    present,
+    /// Components read out of the parameter moved on, and their units with
+    /// them, so the unit can no longer be handed back whole.
+    components_spent,
+    /// The unit itself moved on.
+    spent,
+};
+
 const OutcomeWalkState = struct {
     stmt: u32,
-    present: bool,
+    unit: EntryUnit,
     /// The discriminant `witness` was last tagged with, absent when no
     /// fixed-discriminant constructor witnesses a returned local.
     discriminant: OptionalU32,
@@ -1717,7 +1728,7 @@ const OutcomeWalkState = struct {
 /// One walk state a statement was entered with; `next` chains the other
 /// states of the same statement.
 const OutcomeSeenState = struct {
-    present: bool,
+    unit: EntryUnit,
     discriminant: OptionalU32,
     witness: u32,
     next: OptionalU32,
@@ -1756,11 +1767,11 @@ fn enterOutcomeWalk(
     var next = head;
     while (next) |cursor| {
         const state = states.items[cursor];
-        if (state.present == walk.present and state.discriminant == walk.discriminant and state.witness == walk.witness) return true;
+        if (state.unit == walk.unit and state.discriminant == walk.discriminant and state.witness == walk.witness) return true;
         next = state.next.get();
     }
     const position = try collections.nextBiasedId(states.items.len);
-    try states.append(allocator, .{ .present = walk.present, .discriminant = walk.discriminant, .witness = walk.witness, .next = .of(head) });
+    try states.append(allocator, .{ .unit = walk.unit, .discriminant = walk.discriminant, .witness = walk.witness, .next = .of(head) });
     heads.set(index, position);
     return false;
 }
@@ -1930,9 +1941,12 @@ fn outcomeLessThan(_: void, lhs: arc_sig.Outcome, rhs: arc_sig.Outcome) bool {
 /// `alias_source` names the pure aliases with one definition; `view_source`
 /// names each capture view with one definition; and `ambiguous` gives each
 /// binding with more than one definition the entry parameters some
-/// definition may carry, since its origin differs by path.
+/// definition may carry, since its origin differs by path. `component_source`
+/// is not a same-value relation: it names, for each refcounted field or tag
+/// payload read with one definition, the value it was read out of.
 const OutcomeOrigins = struct {
     solution: *const Solution,
+    component_source: *const collections.DenseMap(LIR.LocalId, LIR.LocalId),
     view_source: *const collections.DenseMap(LIR.LocalId, LIR.LocalId),
     ambiguous: *const collections.DenseMap(LIR.LocalId, arc_sig.ParamMask),
 
@@ -1957,6 +1971,20 @@ const OutcomeOrigins = struct {
         }
     }
 
+    /// Whether `origin` was read, through any depth of fields and payloads,
+    /// out of `container`.
+    fn isComponentOf(self: *const OutcomeOrigins, origin: LIR.LocalId, container: LIR.LocalId) bool {
+        var cursor = origin;
+        var steps: usize = 0;
+        while (self.component_source.get(cursor)) |source| {
+            cursor = self.originOf(source);
+            if (cursor == container) return true;
+            steps += 1;
+            if (steps > self.component_source.count()) solveInvariant("ARC outcome component chain contained a cycle");
+        }
+        return false;
+    }
+
     /// The entry parameters, as a mask over `params`, whose unit an
     /// occurrence of `local` may move.
     fn carriedParams(self: *const OutcomeOrigins, params: anytype, local: LIR.LocalId) arc_sig.ParamMask {
@@ -1975,25 +2003,26 @@ const OutcomeParam = struct {
     local: LIR.LocalId,
     bit: arc_sig.ParamMask,
 
-    /// Applies a consumption of `local` to the parameter's presence row.
-    /// False rejects the capability: the parameter was already spent on this
-    /// path, or `local`'s same-value origin is ambiguous and may be the
-    /// parameter.
-    fn consume(self: *const OutcomeParam, present: *bool, local: LIR.LocalId) bool {
+    /// Applies a consumption of `local` to the parameter's ownership row.
+    /// False rejects the capability: the parameter itself was already spent
+    /// on this path, or `local`'s same-value origin is ambiguous and may be
+    /// the parameter.
+    fn consume(self: *const OutcomeParam, unit: *EntryUnit, local: LIR.LocalId) bool {
         const origin = self.origins.originOf(local);
         if (origin != self.local) {
+            if (unit.* == .present and self.origins.isComponentOf(origin, self.local)) unit.* = .components_spent;
             const carried = self.origins.ambiguous.get(origin) orelse 0;
             return (carried & self.bit) == 0;
         }
-        if (!present.*) return false;
-        present.* = false;
+        if (unit.* == .spent) return false;
+        unit.* = .spent;
         return true;
     }
 
-    fn consumeSpan(self: *const OutcomeParam, store: *const LirStore, present: *bool, span: LIR.LocalSpan) bool {
+    fn consumeSpan(self: *const OutcomeParam, store: *const LirStore, unit: *EntryUnit, span: LIR.LocalSpan) bool {
         const locals = store.getLocalSpan(span);
         for (0..GuardedList.borrowLen(locals)) |index| {
-            if (!self.consume(present, GuardedList.at(locals, index))) return false;
+            if (!self.consume(unit, GuardedList.at(locals, index))) return false;
         }
         return true;
     }
@@ -2099,6 +2128,8 @@ fn computeOutcomeRestitution(
     defer joins.deinit();
     var view_source = collections.DenseMap(LIR.LocalId, LIR.LocalId).init(allocator);
     defer view_source.deinit();
+    var component_source = collections.DenseMap(LIR.LocalId, LIR.LocalId).init(allocator);
+    defer component_source.deinit();
     var ambiguous = collections.DenseMap(LIR.LocalId, arc_sig.ParamMask).init(allocator);
     defer ambiguous.deinit();
     var ambiguous_bindings = std.ArrayList(SameValueBinding).empty;
@@ -2183,6 +2214,7 @@ fn computeOutcomeRestitution(
 
         joins.clearRetainingCapacity();
         view_source.clearRetainingCapacity();
+        component_source.clearRetainingCapacity();
         ambiguous.clearRetainingCapacity();
         ambiguous_bindings.clearRetainingCapacity();
         const collect: SameValueCollect = .{
@@ -2194,13 +2226,24 @@ fn computeOutcomeRestitution(
         for (proc_stmts) |stmt_id| {
             const stmt = store.getCFStmtImmediate(stmt_id);
             try forEachSameValueBinding(store, stmt.*, &collect, SameValueCollect.visit);
+            if (stmt.* == .assign_ref) switch (stmt.assign_ref.op.kind) {
+                .field, .tag_payload, .tag_payload_struct => {
+                    const target = @backingInt(stmt.assign_ref.target);
+                    if (target < rc_local.len and rc_local[target] and
+                        (target >= solution.multiple_definitions.bit_length or !solution.multiple_definitions.isSet(target)))
+                    {
+                        try component_source.put(stmt.assign_ref.target, stmt.assign_ref.op.source);
+                    }
+                },
+                .local, .discriminant, .list_reinterpret, .nominal => {},
+            };
             if (stmt.* != .join) continue;
             const join_point = stmt.join;
             const entry = try joins.getOrPut(join_point.id);
             if (entry.found_existing) solveInvariant("ARC outcome solve saw duplicate join ids");
             entry.value_ptr.* = join_point.body;
         }
-        const origins: OutcomeOrigins = .{ .solution = solution, .view_source = &view_source, .ambiguous = &ambiguous };
+        const origins: OutcomeOrigins = .{ .solution = solution, .component_source = &component_source, .view_source = &view_source, .ambiguous = &ambiguous };
         // A binding with more than one definition carries every entry
         // parameter some definition's source may carry, through chains of
         // such bindings; each pass only adds bits.
@@ -2235,7 +2278,7 @@ fn computeOutcomeRestitution(
             seen_states.clearRetainingCapacity();
             try stack.append(allocator, .{
                 .stmt = @backingInt(body),
-                .present = true,
+                .unit = .present,
                 .discriminant = .none,
                 .witness = 0,
             });
@@ -2282,7 +2325,7 @@ fn computeOutcomeRestitution(
                         const args = store.getLocalSpan(assign.args);
                         for (0..GuardedList.borrowLen(args)) |position| {
                             if (callee_sig.paramMode(position) != .owned) continue;
-                            if (!active.consume(&next_state.present, GuardedList.at(args, position))) {
+                            if (!active.consume(&next_state.unit, GuardedList.at(args, position))) {
                                 valid = false;
                                 break;
                             }
@@ -2294,8 +2337,8 @@ fn computeOutcomeRestitution(
                         // its argument records, as an all-owned direct call
                         // does: neither returns to the caller on this path.
                         const assign = store.stmtRow(assign_stmt.data);
-                        if (!active.consume(&next_state.present, LIR.erasedCallOwner(assign)) or
-                            !active.consumeSpan(store, &next_state.present, assign.args))
+                        if (!active.consume(&next_state.unit, LIR.erasedCallOwner(assign)) or
+                            !active.consumeSpan(store, &next_state.unit, assign.args))
                         {
                             valid = false;
                             break;
@@ -2304,13 +2347,13 @@ fn computeOutcomeRestitution(
                     .assign_packed_erased_fn => |assign_stmt| {
                         const assign = store.stmtRow(assign_stmt.data);
                         if (assign.capture.get()) |capture| {
-                            if (!active.consume(&next_state.present, capture)) {
+                            if (!active.consume(&next_state.unit, capture)) {
                                 valid = false;
                                 break;
                             }
                         }
                         if (assign.reuse.get()) |reuse| {
-                            if (!active.consume(&next_state.present, reuse)) {
+                            if (!active.consume(&next_state.unit, reuse)) {
                                 valid = false;
                                 break;
                             }
@@ -2333,7 +2376,7 @@ fn computeOutcomeRestitution(
                             }
                             const bit = @as(u64, 1) << @as(u6, @intCast(position));
                             if ((transferred_args & bit) == 0) continue;
-                            if (!active.consume(&next_state.present, GuardedList.at(args, position))) {
+                            if (!active.consume(&next_state.unit, GuardedList.at(args, position))) {
                                 valid = false;
                                 break;
                             }
@@ -2341,20 +2384,20 @@ fn computeOutcomeRestitution(
                         if (!valid) break;
                     },
                     .assign_list => |assign| {
-                        if (!active.consumeSpan(store, &next_state.present, assign.elems)) {
+                        if (!active.consumeSpan(store, &next_state.unit, assign.elems)) {
                             valid = false;
                             break;
                         }
                     },
                     inline .assign_struct, .store_struct => |assign| {
-                        if (!active.consumeSpan(store, &next_state.present, assign.fields)) {
+                        if (!active.consumeSpan(store, &next_state.unit, assign.fields)) {
                             valid = false;
                             break;
                         }
                     },
                     .assign_tag => |assign| {
                         if (assign.payload) |payload| {
-                            if (!active.consume(&next_state.present, payload)) {
+                            if (!active.consume(&next_state.unit, payload)) {
                                 valid = false;
                                 break;
                             }
@@ -2366,7 +2409,7 @@ fn computeOutcomeRestitution(
                     },
                     .store_tag => |assign| {
                         if (assign.payload) |payload| {
-                            if (!active.consume(&next_state.present, payload)) {
+                            if (!active.consume(&next_state.unit, payload)) {
                                 valid = false;
                                 break;
                             }
@@ -2374,7 +2417,7 @@ fn computeOutcomeRestitution(
                     },
                     .set_local => |assign| {
                         if (assign.target != assign.value and
-                            !active.consume(&next_state.present, assign.value))
+                            !active.consume(&next_state.unit, assign.value))
                         {
                             valid = false;
                             break;
@@ -2401,14 +2444,14 @@ fn computeOutcomeRestitution(
                             .construct => {
                                 const Consume = struct {
                                     active: *const OutcomeParam,
-                                    present: *bool,
+                                    unit: *EntryUnit,
                                     valid: bool = true,
 
                                     fn visit(self: *@This(), value: LIR.LocalId) error{}!void {
-                                        if (!self.active.consume(self.present, value)) self.valid = false;
+                                        if (!self.active.consume(self.unit, value)) self.valid = false;
                                     }
                                 };
-                                var consume: Consume = .{ .active = &active, .present = &next_state.present };
+                                var consume: Consume = .{ .active = &active, .unit = &next_state.unit };
                                 DynOps.Operands.of(op).each(store, &consume, Consume.visit) catch |err| switch (err) {};
                                 if (!consume.valid) {
                                     valid = false;
@@ -2417,11 +2460,11 @@ fn computeOutcomeRestitution(
                             },
                             .call_erased => {
                                 const call = op.call_erased;
-                                if (!active.consume(&next_state.present, LIR.erasedCallOwner(call))) {
+                                if (!active.consume(&next_state.unit, LIR.erasedCallOwner(call))) {
                                     valid = false;
                                     break;
                                 }
-                                if (call.args) |args| if (!active.consume(&next_state.present, args)) {
+                                if (call.args) |args| if (!active.consume(&next_state.unit, args)) {
                                     valid = false;
                                     break;
                                 };
@@ -2444,9 +2487,9 @@ fn computeOutcomeRestitution(
                             const old = bit_escape_discriminants[stmt_index];
                             if (old == .none) {
                                 bit_escape_discriminants[stmt_index] = .of(discriminant);
-                                bit_escape_present[stmt_index] = next_state.present;
+                                bit_escape_present[stmt_index] = next_state.unit == .present;
                             } else if (old == EscapeDiscriminant.of(discriminant)) {
-                                bit_escape_present[stmt_index] = bit_escape_present[stmt_index] and next_state.present;
+                                bit_escape_present[stmt_index] = bit_escape_present[stmt_index] and next_state.unit == .present;
                             } else {
                                 bit_escape_discriminants[stmt_index] = .ambiguous;
                                 bit_escape_present[stmt_index] = false;
@@ -2462,18 +2505,18 @@ fn computeOutcomeRestitution(
                         const discriminant: u32 = next_state.discriminant.get().?;
                         const entry = try bit_accum.getOrPut(discriminant);
                         if (entry.found_existing) {
-                            entry.value_ptr.present_on_all_paths = entry.value_ptr.present_on_all_paths and next_state.present;
+                            entry.value_ptr.present_on_all_paths = entry.value_ptr.present_on_all_paths and next_state.unit == .present;
                         } else {
-                            entry.value_ptr.* = .{ .present_on_all_paths = next_state.present };
+                            entry.value_ptr.* = .{ .present_on_all_paths = next_state.unit == .present };
                         }
                         const stmt_index = statement_indices.get(current) orelse
                             solveInvariant("ARC outcome escape was outside its lifted procedure inventory");
                         const old = bit_escape_discriminants[stmt_index];
                         if (old == .none) {
                             bit_escape_discriminants[stmt_index] = .of(discriminant);
-                            bit_escape_present[stmt_index] = next_state.present;
+                            bit_escape_present[stmt_index] = next_state.unit == .present;
                         } else if (old == EscapeDiscriminant.of(discriminant)) {
-                            bit_escape_present[stmt_index] = bit_escape_present[stmt_index] and next_state.present;
+                            bit_escape_present[stmt_index] = bit_escape_present[stmt_index] and next_state.unit == .present;
                         } else {
                             bit_escape_discriminants[stmt_index] = .ambiguous;
                             bit_escape_present[stmt_index] = false;

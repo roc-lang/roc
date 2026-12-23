@@ -31174,6 +31174,14 @@ For a low-level operation, ownership-transferring positions are exactly
 operand supplies a stored unit to the result, and emission may move its existing
 unit instead of retaining it. That entry unit is therefore spent on this path,
 just like an aggregate operand; it cannot also be promised back to the caller.
+Moving a refcounted component read out of a parameter, a record field or a tag
+payload at any depth, spends the parameter's entry unit on that path too: the
+component's unit leaves with it, so the container cannot be handed back whole.
+Several components may move on one path, and a component may move from a
+container that itself moves, since each adds a retain rather than a second
+transfer of the entry unit. Only the path that moves the component is spent, so
+a function that takes a list out of its record argument, updates it, and
+rebuilds the record on success restitutes the untouched record on failure.
 Same-value bindings preserve this transfer identity: a pure alias, a list
 reinterpretation, a nominal wrap, a dynamic copy, and a string-pattern capture
 view, whose owned unit retains through the match source, so moving the capture

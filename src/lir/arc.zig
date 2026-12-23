@@ -19571,6 +19571,61 @@ fn solvedOutcomeRows(f: *ArcTest, proc: LIR.LirProcSpecId, rows: *std.ArrayList(
     try rows.appendSlice(testing.allocator, solution.outcomes[span.start..][0..span.len]);
 }
 
+/// One arm moves the list out of a record argument into tag 1, or, with
+/// `then_whole`, into another list before the record itself moves into tag 2.
+/// Another arm moves the whole record into tag 2, and the last returns tag 0.
+fn componentMoveOutcomeRows(then_whole: bool, rows: *std.ArrayList(arc_sig.Outcome)) (Allocator.Error || arc_solve.SolveError)!void {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const record_layout = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const outcome_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+        try f.layouts.ensureZstLayout(),
+        f.list_i64,
+        record_layout,
+    });
+    const param = try f.local(record_layout);
+    const choose = try f.local(.i64);
+    const choose_component = try f.local(.i64);
+    const items = try f.local(f.list_i64);
+    const other = try f.local(try f.layouts.insertList(f.list_i64));
+    const result = try f.local(outcome_layout);
+
+    const moves_component = try f.assignRefField(items, param, 0, if (then_whole)
+        try f.assignList(other, &.{items}, try f.assignTag(result, 2, param, try f.ret(result)))
+    else
+        try f.assignTag(result, 1, items, try f.ret(result)));
+    const moves_whole = try f.assignTag(result, 2, param, try f.ret(result));
+    const failure = try f.assignTag(result, 0, null, try f.ret(result));
+    const moves = try f.switchStmt(choose_component, moves_component, moves_whole, null);
+    const body = try f.switchStmt(choose, moves, failure, null);
+    const proc = try f.addProc(&.{ param, choose, choose_component }, body, outcome_layout);
+    try solvedOutcomeRows(&f, proc, rows);
+}
+
+test "ARC outcome capability spends a record whose field moves into the result" {
+    var rows = std.ArrayList(arc_sig.Outcome).empty;
+    defer rows.deinit(testing.allocator);
+    try componentMoveOutcomeRows(false, &rows);
+    try testing.expectEqualSlices(arc_sig.Outcome, &.{
+        .{ .discriminant = 0, .restituted_params = 1 },
+        .{ .discriminant = 1, .restituted_params = 0 },
+        .{ .discriminant = 2, .restituted_params = 0 },
+    }, rows.items);
+}
+
+test "ARC outcome capability spends a record that moves after one of its fields" {
+    var rows = std.ArrayList(arc_sig.Outcome).empty;
+    defer rows.deinit(testing.allocator);
+    try componentMoveOutcomeRows(true, &rows);
+    try testing.expectEqualSlices(arc_sig.Outcome, &.{
+        .{ .discriminant = 0, .restituted_params = 1 },
+        .{ .discriminant = 2, .restituted_params = 0 },
+    }, rows.items);
+}
+
 /// The success arm moves the entry list into tag 1 of one local and returns
 /// it. The failure arm builds tag 0 in `failure_target` and returns a second
 /// local.
