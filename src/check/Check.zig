@@ -49742,6 +49742,7 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
         .module => |module| !module.skip_numeric_defaults,
         .repl_expr => true,
     };
+    const literals_end = self.open_literal_vars.items.len;
     if (run_defaults) {
         try self.finalizeLiteralDefaults(env);
 
@@ -49778,6 +49779,14 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
         if (env.deferred_static_dispatch_constraints.items().len > 0) {
             try self.checkStaticDispatchConstraints(env, true);
             try self.checkAllConstraints(env);
+        }
+        // An instance copies the literals its method's requirements hold. No
+        // other use pins them, so they take their defaults here.
+        if (run_defaults and self.open_literal_vars.items.len != literals_end) {
+            try self.runLiteralDefaultingRounds(env, .{ .finalize = .{
+                .start = literals_end,
+                .end = self.open_literal_vars.items.len,
+            } });
         }
     }
     try self.settleDispatchRepeats(env);
@@ -49864,6 +49873,7 @@ fn inspectOverrideStrInstance(self: *Self, def_idx: CIR.Def.Idx, owner: CIR.Stat
 fn probeInspectOverrideStrInstance(self: *Self, probe: *Probe, def_idx: CIR.Def.Idx, owner: CIR.Statement.Idx, binding_var: Var, env: *Env) std.mem.Allocator.Error!?Var {
     const region = self.getRegionAt(binding_var);
     const use_var = try self.fresh(env, region);
+    const records_start = self.cir.scheme_uses.items().len;
     const generalized = self.isBindingSchemeVar(binding_var) or self.types.resolveVar(binding_var).desc.rank == .generalized;
     const instance = if (generalized)
         try self.instantiateBindingVar(binding_var, env, .use_last_var, .{ .dispatch_target = .{
@@ -49890,7 +49900,37 @@ fn probeInspectOverrideStrInstance(self: *Self, probe: *Probe, def_idx: CIR.Def.
     // instance's argument must still be the owner over distinct type
     // variables that carry no requirements.
     if (!self.isNominalOverDistinctUnconstrainedVars(func)) return null;
+    if (try self.instanceCodecNeedsOwnerVar(binding_var, records_start, use_var, func)) return null;
     return use_var;
+}
+
+/// Whether a generated codec relation of `binding_var`'s scheme is, in the
+/// instance `use_var` names, a relation on a type variable of the owner, which
+/// `func` takes. Such a relation is a requirement on the variable that no
+/// constraint of the variable's own states.
+fn instanceCodecNeedsOwnerVar(self: *Self, binding_var: Var, records_start: usize, use_var: Var, func: types_mod.Func) Allocator.Error!bool {
+    const scheme_idx = self.typeSchemeIndexForRoot(binding_var) orelse return false;
+    var relation = self.reach_marks.acquire();
+    defer self.reach_marks.release(&relation);
+    var holds_codec = false;
+    for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
+        if (!requirement.deferred_generated_codec) continue;
+        holds_codec = true;
+        try self.collectReachableVars(requirement.receiver_var, &relation);
+        try self.collectReachableVars(requirement.constraint.fn_var, &relation);
+    }
+    if (!holds_codec) return false;
+    const owner = self.types.resolveThroughAliases(self.types.sliceVars(func.args)[0]).desc.content.unwrapNominalType().?;
+    const owner_args = self.types.sliceNominalArgs(owner);
+    const record = self.dispatchTargetSchemeUse(records_start, use_var) orelse return false;
+    for (self.cir.schemeUsePairs(record)) |pair| {
+        if (!relation.contains(self.types.resolveVar(@fromBackingInt(pair.old_var)).var_)) continue;
+        const instance = self.types.resolveVar(@fromBackingInt(pair.fresh_var)).var_;
+        for (owner_args) |owner_arg| {
+            if (self.types.resolveVar(owner_arg).var_ == instance) return true;
+        }
+    }
+    return false;
 }
 
 /// A type variable of a `to_inspect` instance and the requirements it

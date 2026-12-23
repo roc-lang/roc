@@ -2544,10 +2544,16 @@ const MethodLookup = struct {
     /// binder ids identify source syntax, not the specialization-local capture
     /// environment in which that declaration was lowered.
     local_proc_context: ?DraftLocalProcContextId = null,
-    /// For inspection's lookup of an owner's `to_inspect` override, the
-    /// checked `T -> Str` instance inspection calls it at, in `view`
-    /// (`MethodRegistry.inspectOverride`).
-    inspect_override: ?checked.CheckedTypeId = null,
+    /// For inspection's lookup of an owner's `to_inspect` override, the use
+    /// inspection makes of it, in `view` (`MethodRegistry.inspectOverride`).
+    inspect_override: ?InspectUse = null,
+
+    const InspectUse = struct {
+        /// The checked `T -> Str` instance inspection calls the method at.
+        callable_ty: checked.CheckedTypeId,
+        /// The use's evidence, at that instance.
+        evidence: static_dispatch.EvidenceNodeId,
+    };
 };
 
 /// One resolved dispatch requirement supplied to a specialization: either a
@@ -14044,7 +14050,7 @@ const Builder = struct {
 
         pub fn found(views: InspectOverrideViews, candidate: ModuleView, _: static_dispatch.MethodKey, override: static_dispatch.InspectOverride) MethodLookup {
             var lookup = views.builder.registryMethodLookup(candidate, override.target);
-            lookup.inspect_override = override.callable_ty;
+            lookup.inspect_override = .{ .callable_ty = override.callable_ty, .evidence = override.evidence };
             return lookup;
         }
     };
@@ -28961,8 +28967,9 @@ const BodyContext = struct {
             prepared.get(value_ty) orelse
                 Common.invariant("deferred inspect method was not reserved before relation freeze")
         else blk: {
+            if (self.frozen_sealed_emission) Common.invariant("sealed inspection requested an unprepared callee");
             const callable_mono_ty = try self.methodTargetMonoTypeFromArgs(lookup, &.{value_ty}, str_ty);
-            break :blk try self.methodTargetCalleeWithMono(lookup, callable_mono_ty);
+            break :blk try self.inspectOverrideCalleeAtNode(lookup, try self.activeNodeFromType(callable_mono_ty));
         };
 
         const args = [_]DraftExprId{value};
@@ -28971,6 +28978,33 @@ const BodyContext = struct {
             .args = try self.addExprSpan(&args),
             .captures = try self.methodTargetCaptureSpan(lookup),
         } } });
+    }
+
+    /// Request the specialization of an inspect override at a callable
+    /// request. The use checking recorded is at `T -> Str`, whose variables
+    /// each inspected value binds to its own type arguments, so it is
+    /// instantiated in a context of its own and related to the request, and
+    /// its evidence is read there (design.md "Inspect Overrides").
+    fn inspectOverrideCalleeAtNode(self: *BodyContext, lookup: MethodLookup, request_fn_node: NodeId) Allocator.Error!DraftFnSlot {
+        const use = lookup.inspect_override orelse Common.invariant("inspection called a method that is no inspect override");
+        var use_ctx = try self.methodTargetContext(lookup);
+        defer use_ctx.deinit();
+        const use_node = try use_ctx.instNode(use.callable_ty);
+        try self.relateEvidenceTargetRootToRequest(lookup.view, use.callable_ty, use_node, request_fn_node);
+        const node = lookup.view.static_dispatch_plans.evidenceNode(use.evidence);
+        var target = lookup;
+        if (checkedTargetSubstitution(lookup.view, self.builder, node)) |substitution| target.substitution = .{ .own_body = substitution };
+        return try use_ctx.methodTargetCalleeAtNodeWithEvidence(target, request_fn_node, evidenceNodeSource(lookup.view, node));
+    }
+
+    /// The evidence a checked edge recorded for its target's requirements.
+    fn evidenceNodeSource(view: ModuleView, node: static_dispatch.EvidenceNode) TargetEvidenceSource {
+        const plans = view.static_dispatch_plans;
+        return switch (node.nested) {
+            .resolved => .{ .checked = .{ .view = view, .entries = plans.nestedEvidence(node) } },
+            .through_alias => .{ .alias_scope = .{ .view = view, .entries = plans.aliasScopeEvidence(node) } },
+            .from_callable => .derive,
+        };
     }
 
     /// Prepare the inspect method of every inspectable node reachable from
@@ -29051,7 +29085,7 @@ const BodyContext = struct {
         }
         const ret_node = try self.graph.importMono(str_ty);
         const request_node = try self.graphFunctionNode(&.{node}, ret_node);
-        const callee = try self.methodTargetCalleeAtNode(lookup, request_node, null);
+        const callee = try self.inspectOverrideCalleeAtNode(lookup, request_node);
         try self.draft.prepared_inspect_methods.append(self.allocator, .{
             .value_node = node,
             .callee = try self.preparedCallee(callee),
@@ -60417,8 +60451,8 @@ const BodyContext = struct {
         // The binding's type may keep a variable a requirement is on: the
         // dispatch supplies it, as a read of the binding does.
         const edge = try self.deriveTargetEdge(&target_ctx, self.methodTargetSchema(lookup), evidence_source);
-        const read: InstanceRead = if (lookup.inspect_override) |override_ty|
-            if (try lookup.view.types.rootHasIdentityVariables(override_ty)) .open_inspect_override else .named
+        const read: InstanceRead = if (lookup.inspect_override) |use|
+            if (try lookup.view.types.rootHasIdentityVariables(use.callable_ty)) .open_inspect_override else .named
         else
             .named;
         return .{ .callable_binding = .{ .module = binding.module, .template = binding.template, .fn_node = request_fn_node, .evidence = edge.vector, .read = read } };
@@ -65395,13 +65429,7 @@ const BodyContext = struct {
             .structural => Common.invariant("structural generated codec call had no callable evidence target"),
             .forwarded => Common.invariant("forwarded generated codec call had no checked evidence target"),
         };
-        const plans = call.view.static_dispatch_plans;
-        const node = plans.evidenceNode(node_id);
-        return switch (node.nested) {
-            .resolved => .{ .checked = .{ .view = call.view, .entries = plans.nestedEvidence(node) } },
-            .through_alias => .{ .alias_scope = .{ .view = call.view, .entries = plans.aliasScopeEvidence(node) } },
-            .from_callable => .derive,
-        };
+        return evidenceNodeSource(call.view, call.view.static_dispatch_plans.evidenceNode(node_id));
     }
 
     fn requiredGeneratedCodecTarget(
