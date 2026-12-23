@@ -3093,15 +3093,19 @@ pub const Program = struct {
     /// at each of `row_nodes`' positions, as a whole: a nominal type stays
     /// that nominal type (`Worker.row_nodes`).
     pub fn relateVariablesCapturing(self: *Program, allocator: Allocator, roots: []const [2]TypeId, count: usize, row_vars: ?[]bool, row_nodes: []const RowNode, captured: ?[]Related) Allocator.Error![]Related {
-        return try self.relateVariablesAgreeing(allocator, roots, count, row_vars, row_nodes, captured, null);
+        return try self.relateVariablesAgreeing(allocator, roots, count, row_vars, row_nodes, captured, null) orelse
+            invariant("a use's type does not relate to the type it uses, which checking relates");
     }
 
     /// `relateVariablesCapturing`, also recording in `agreements` each
     /// variable the types relate at a second position to a different type:
     /// the variable keeps the type of its first position, and the pair of
     /// the two types it is related to, which a well-typed relation makes
-    /// equal, is appended.
-    fn relateVariablesAgreeing(self: *Program, allocator: Allocator, roots: []const [2]TypeId, count: usize, row_vars: ?[]bool, row_nodes: []const RowNode, captured: ?[]Related, agreements: ?*std.ArrayList([2]TypeId)) Allocator.Error![]Related {
+    /// equal, is appended. Null when the types are apart: at some position
+    /// they are functions of different arity, tuples of different length, or
+    /// different nominal types, so no instantiation makes them equal. Only a
+    /// relation checking never made (a method taken by its name) is apart.
+    fn relateVariablesAgreeing(self: *Program, allocator: Allocator, roots: []const [2]TypeId, count: usize, row_vars: ?[]bool, row_nodes: []const RowNode, captured: ?[]Related, agreements: ?*std.ArrayList([2]TypeId)) Allocator.Error!?[]Related {
         const store = &self.store;
         const bound = try allocator.alloc(Related, count);
         defer allocator.free(bound);
@@ -3140,12 +3144,23 @@ pub const Program = struct {
             switch (formal) {
                 .list => |elem| try pending.append(allocator, .{ elem, other.list }),
                 .box => |payload| try pending.append(allocator, .{ payload, other.box }),
-                .tuple => |items| for (store.span(items), store.span(other.tuple)) |a, b| try pending.append(allocator, .{ a, b }),
+                .tuple => |items| {
+                    const own = store.span(items);
+                    const others = store.span(other.tuple);
+                    if (own.len != others.len) return null;
+                    for (own, others) |a, b| try pending.append(allocator, .{ a, b });
+                },
                 .function => |function| {
-                    for (store.span(function.args), store.span(other.function.args)) |a, b| try pending.append(allocator, .{ a, b });
+                    const own = store.span(function.args);
+                    const others = store.span(other.function.args);
+                    if (own.len != others.len) return null;
+                    for (own, others) |a, b| try pending.append(allocator, .{ a, b });
                     try pending.append(allocator, .{ function.ret, other.function.ret });
                 },
-                .nominal => |nominal| for (store.nominalArgs(nominal), store.nominalArgs(other.nominal)) |a, b| try pending.append(allocator, .{ a, b }),
+                .nominal => |nominal| {
+                    if (!std.meta.eql(nominal.decl, other.nominal.decl)) return null;
+                    for (store.nominalArgs(nominal), store.nominalArgs(other.nominal)) |a, b| try pending.append(allocator, .{ a, b });
+                },
                 .record => |record| {
                     var residual: std.ArrayList(types.Field) = .empty;
                     defer residual.deinit(allocator);
@@ -3650,7 +3665,8 @@ pub const Program = struct {
                     const worker_id = try self.templateRefWorker(template);
                     const target_worker = self.worker(worker_id).*;
                     const formal = try self.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
-                    const instance = try self.instantiateTarget(worker_id, formal, try self.overrideInterface(2, nominal_ty));
+                    const instance = try self.instantiateTarget(worker_id, formal, try self.overrideInterface(2, nominal_ty)) orelse
+                        invariant("a SIMD vector's to_inspect does not render the vector as a Str");
                     result[2] = .{ .procedure = .{ .entry = try self.methodEntryWorker(worker_id), .target = worker_id, .bound = instance.bound, .dicts = instance.requirements } };
                 }
                 try self.nominal_overrides.put(self.allocator, nominal_ty, result);
@@ -3676,11 +3692,8 @@ pub const Program = struct {
                 const target = if (std.mem.eql(u8, method_name, "to_inspect"))
                     (registry.inspectOverride(key) orelse continue).target
                 else switch (registry.lookup(key) orelse continue) {
-                    // A type whose method checking rejected compares and
-                    // hashes as checked-error code.
                     .rejected => {
-                        const crash = try self.crashDictionaryWorker(nominal.decl.module, .checked_error);
-                        slot.* = .{ .procedure = .{ .entry = crash, .target = crash, .bound = &.{}, .dicts = &.{} } };
+                        slot.* = try self.uncallableOverride(nominal.decl.module);
                         continue;
                     },
                     .target => |found| found,
@@ -3689,11 +3702,12 @@ pub const Program = struct {
                     .procedure => |procedure| procedure.template,
                     .structural => continue,
                     .local_proc => |local| {
-                        slot.* = .{ .local = .{
+                        const interface = try self.overrideInterface(method_index, nominal_ty);
+                        slot.* = if (try self.methodRelates(nominal.decl.module, target.callable_ty, interface)) .{ .local = .{
                             .module = nominal.decl.module,
                             .binding = .{ .binder = local.binder, .expr = local.expr, .dispatch_scope = local.dispatch_scope },
-                            .interface = try self.overrideInterface(method_index, nominal_ty),
-                        } };
+                            .interface = interface,
+                        } } else try self.uncallableOverride(nominal.decl.module);
                         continue;
                     },
                     // The entry restores the value when called, so the
@@ -3704,20 +3718,48 @@ pub const Program = struct {
                         const eval = self.callableEvalBinding(binding);
                         const entry = try self.callableEvalEntryWorker(nominal.decl.module, eval);
                         const wrapper = self.callableEvalWrapperId(eval);
-                        const instance = try self.instantiateTarget(wrapper, try self.entryFormal(entry), try self.overrideInterface(method_index, nominal_ty));
-                        slot.* = .{ .procedure = .{ .entry = entry, .target = wrapper, .bound = instance.bound, .dicts = instance.requirements } };
+                        slot.* = if (try self.instantiateTarget(wrapper, try self.entryFormal(entry), try self.overrideInterface(method_index, nominal_ty))) |instance|
+                            .{ .procedure = .{ .entry = entry, .target = wrapper, .bound = instance.bound, .dicts = instance.requirements } }
+                        else
+                            try self.uncallableOverride(nominal.decl.module);
                         continue;
                     },
                 };
                 const worker_id = try self.templateRefWorker(template);
                 const target_worker = self.worker(worker_id).*;
                 const formal = try self.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
-                const instance = try self.instantiateTarget(worker_id, formal, try self.overrideInterface(method_index, nominal_ty));
-                slot.* = .{ .procedure = .{ .entry = try self.methodEntryWorker(worker_id), .target = worker_id, .bound = instance.bound, .dicts = instance.requirements } };
+                slot.* = if (try self.instantiateTarget(worker_id, formal, try self.overrideInterface(method_index, nominal_ty))) |instance|
+                    .{ .procedure = .{ .entry = try self.methodEntryWorker(worker_id), .target = worker_id, .bound = instance.bound, .dicts = instance.requirements } }
+                else
+                    try self.uncallableOverride(nominal.decl.module);
             }
         }
         try self.nominal_overrides.put(self.allocator, nominal_ty, result);
         return result;
+    }
+
+    /// The `is_eq` or `to_hash` override of a type (declared in
+    /// `module_index`) that no program checking accepts compares or hashes:
+    /// checking rejected the method, or its type is apart from the
+    /// override's interface at the type (`instantiateTarget`). It crashes as
+    /// checked-error code.
+    fn uncallableOverride(self: *Program, module_index: ModuleIndex) Allocator.Error!NominalOverride {
+        const crash = try self.crashDictionaryWorker(module_index, .checked_error);
+        return .{ .procedure = .{ .entry = crash, .target = crash, .bound = &.{}, .dicts = &.{} } };
+    }
+
+    /// Whether `callable_ty`, the type of a method of `module_index`, relates
+    /// to `interface`: whether the two are not apart
+    /// (`relateVariablesAgreeing`).
+    fn methodRelates(self: *Program, module_index: ModuleIndex, callable_ty: checked.CheckedTypeId, interface: TypeId) Allocator.Error!bool {
+        const vars = try self.converter().typeVariables(self.arena.allocator(), module_index, callable_ty);
+        const bound = try self.allocator.alloc(TypeId, vars.len);
+        defer self.allocator.free(bound);
+        for (bound, 0..) |*slot, index| slot.* = try self.store.variable(@intCast(index));
+        const formal = try self.converter().convert(module_index, callable_ty, .{ .module = module_index, .vars = vars, .bound = bound });
+        const related = try self.relateVariablesAgreeing(self.allocator, &.{.{ formal, interface }}, vars.len, null, &.{}, null, null) orelse return false;
+        self.allocator.free(related);
+        return true;
     }
 
     /// The Builtin `Hasher`: the hasher every runtime `hash` operation
@@ -3899,12 +3941,21 @@ pub const Program = struct {
         fn visit(self: *DictionaryWalk, requirement: DictRequirement) Allocator.Error!void {
             const resolution = try self.program.resolveRequirement(requirement);
             switch (resolution) {
-                .target => |target| try self.enter(requirement, target, null, try self.program.targetAt(target, requirement.callable)),
+                .target => |target| if (try self.program.targetAt(target, requirement.callable)) |instance|
+                    return try self.enter(requirement, target, null, instance),
                 // The wrapper's value is the method: the wrapper takes the
                 // instantiation relating the entry's type to the callable.
-                .callable_eval => |eval| try self.enter(requirement, eval.wrapper, eval.entry, try self.program.instantiateTarget(eval.wrapper, try self.program.entryFormal(eval.entry), requirement.callable)),
-                .structural, .crash, .scope_variable, .derived => _ = try self.add(.{ .requirement = requirement, .kind = .{ .resolved = resolution } }),
+                .callable_eval => |eval| if (try self.program.instantiateTarget(eval.wrapper, try self.program.entryFormal(eval.entry), requirement.callable)) |instance|
+                    return try self.enter(requirement, eval.wrapper, eval.entry, instance),
+                .structural, .crash, .scope_variable, .derived => {
+                    _ = try self.add(.{ .requirement = requirement, .kind = .{ .resolved = resolution } });
+                    return;
+                },
             }
+            // The dispatcher's method cannot be called as the requirement
+            // calls it, so the requirement is unsatisfied, as it is where
+            // the dispatcher has no such method (`resolveRequirement`).
+            _ = try self.add(.{ .requirement = requirement, .kind = .{ .resolved = .{ .crash = .checked_error } } });
         }
 
         fn enter(self: *DictionaryWalk, requirement: ?DictRequirement, target: WorkerId, entry: ?WorkerId, instance: TargetInstance) Allocator.Error!void {
@@ -3946,7 +3997,7 @@ pub const Program = struct {
 
     /// `target` instantiated at the callable `callable` its requirement
     /// names (`instantiateTarget`).
-    pub fn targetAt(self: *Program, target: WorkerId, callable: TypeId) Allocator.Error!TargetInstance {
+    fn targetAt(self: *Program, target: WorkerId, callable: TypeId) Allocator.Error!?TargetInstance {
         const target_worker = self.worker(target).*;
         const formal = try self.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
         return try self.instantiateTarget(target, formal, callable);
@@ -3967,13 +4018,16 @@ pub const Program = struct {
     /// A numeric variable nothing determines takes its default, from which
     /// the requirements determine more (`relateThroughTargetRequirementsDefaulting`);
     /// any other variable nothing determines seals as a variable no use relates.
-    pub fn instantiateTarget(self: *Program, target: WorkerId, formal: TypeId, actual: TypeId) Allocator.Error!TargetInstance {
+    /// Null when `formal` and `actual` are apart (`relateVariablesAgreeing`):
+    /// `target` was selected by its method's name alone, and no program
+    /// checking accepts calls it at `actual`.
+    fn instantiateTarget(self: *Program, target: WorkerId, formal: TypeId, actual: TypeId) Allocator.Error!?TargetInstance {
         const target_worker = self.worker(target).*;
         const count = target_worker.scheme_vars.len;
         const captured = try self.allocator.alloc(Related, target_worker.row_nodes.len);
         defer self.allocator.free(captured);
         @memset(captured, .none);
-        const related = try self.relateVariablesCapturing(self.allocator, &.{.{ formal, actual }}, count, null, target_worker.row_nodes, captured);
+        const related = try self.relateVariablesAgreeing(self.allocator, &.{.{ formal, actual }}, count, null, target_worker.row_nodes, captured, null) orelse return null;
         defer self.allocator.free(related);
         try self.relateThroughTargetRequirementsDefaulting(target, related);
         const bound = try self.arena.allocator().alloc(TypeId, count);
@@ -4056,7 +4110,7 @@ pub const Program = struct {
                 const method_formal = try self.store.intern(.{ .function = .{ .args = method_worker.params, .ret = method_worker.ret, .effectful = false } });
                 var agreements: std.ArrayList([2]TypeId) = .empty;
                 defer agreements.deinit(self.allocator);
-                const method_related = try self.relateVariablesAgreeing(self.allocator, &.{.{ method_formal, callable }}, method_worker.scheme_vars.len, null, &.{}, null, &agreements);
+                const method_related = try self.relateVariablesAgreeing(self.allocator, &.{.{ method_formal, callable }}, method_worker.scheme_vars.len, null, &.{}, null, &agreements) orelse continue;
                 defer self.allocator.free(method_related);
                 // A method variable the callable names at two positions is
                 // one type, so a placeholder at one of them is the type the
@@ -4212,15 +4266,21 @@ pub const Program = struct {
     /// where the owner registers none; a crash where no value of the
     /// dispatcher can exist; a checked-error crash where the dispatcher has
     /// neither; and for a scope variable, a structural method over its
-    /// descriptor for a method descriptors carry, or else its scope's
-    /// dictionary.
+    /// descriptor for a method descriptors carry, at the interface they
+    /// carry it at (`overrideInterface`), or else its scope's dictionary.
     pub fn resolveRequirement(self: *Program, requirement: DictRequirement) Allocator.Error!RequirementResolution {
         const method_text = self.module(requirement.module).nameStore().methodNameText(requirement.method);
         switch (self.store.get(requirement.dispatcher)) {
-            .variable => |index| return if (std.meta.stringToEnum(StructuralMethod, method_text)) |method|
-                .{ .structural = .{ .method = method, .over = requirement.dispatcher } }
-            else
-                .{ .scope_variable = index },
+            .variable => |index| {
+                // A descriptor carries these methods at their override
+                // interfaces alone. A requirement naming one of them at any
+                // other type is an ordinary method's.
+                if (std.meta.stringToEnum(StructuralMethod, method_text)) |method| {
+                    if (requirement.callable == try self.overrideInterface(@backingInt(method), requirement.dispatcher))
+                        return .{ .structural = .{ .method = method, .over = requirement.dispatcher } };
+                }
+                return .{ .scope_variable = index };
+            },
             .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .function => {},
         }
         if (self.methodOwner(requirement.dispatcher)) |owned| {
