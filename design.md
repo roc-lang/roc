@@ -9667,16 +9667,16 @@ whose application lists that type's own context.
 The context is part of every application in the checker's type store. A
 nominal declaration's formals are its header's variables followed by its
 context variables (`NominalDecl.formals`, the last `flags.context_len` of
-them), and its template application, built when the declaration is
-generated, lists the context variables themselves after its header's. An
-instance of a body-local declaration's template shares the context variables
-rather than copying them (`typeDeclTemplateContext`), so every application
-inside the body means the body's own variables, and an application inside the
+them), and its template application, built when the declaration is generated,
+lists the context variables themselves after its header's. An instance of a
+body-local declaration's template shares the context variables rather than
+copying them (`typeDeclTemplateContext`), so every application inside the
+body means the body's own variables, and an application inside the
 declaration's own backing lists them too. Opening an application's backing
 substitutes its trailing arguments for the context formals by variable, as it
 substitutes its declared arguments for the declared formals, and so does
-instantiating a method of the declaration for a dispatch on an application,
-a source dispatch or a generated codec's call of a format method alike
+instantiating a method of the declaration for a dispatch on an application, a
+source dispatch or a generated codec's call of a format method alike
 (`receiverContext`): the method's scheme names the context variables as the
 enclosing functions' own, and its instance reads them as the receiver's
 context arguments. Where a context argument is a determined type, the
@@ -9684,32 +9684,34 @@ instance also gets its own copy of each requirement the variable's where
 clause declares, on that argument (`copyContextRequirements`), as any
 instantiation of the variable does: the copy is checked like any other
 requirement, and the instance's evidence names its callable, so the method's
-target, its instantiation and its rejection are all recorded facts. The use of
-the enclosing function that fixed the argument carries the same requirement, so
-a failure is reported there and the copy is rejected without a second report. A
-context argument that is itself a variable carries its own requirements, and
-the instance's evidence resolves through that variable. A method of a type an imported module declares in a
-function body is copied with the importing module's copy of the
-declaration's context formals in place of the context variables
+target, its instantiation and its rejection are all recorded facts. The use
+of the enclosing function that fixed the argument carries the same
+requirement, so a failure is reported there and the copy, with every relation
+derived from it, is rejected without a second report
+(`contextUseReportsRequirement`). A context argument that is itself a
+variable carries its own requirements, and the instance's evidence resolves
+through that variable. A method of a type an imported module declares in a
+function body is copied with the importing module's copy of the declaration's
+context formals in place of the context variables
 (`importedOwnerContextSubstitutions`), so its instance reads them as the
-receiver's context arguments the same way. A method whose signature does not name its type (a
-format's `encode_str : Str, s -> Try(s, e)`) is otherwise related to the
-receiver by nothing, so a fresh copy would make each derivation that
-instantiates it ask for a format no derivation in its chain matches. Instantiation
-and unification then treat context arguments like any other argument: an
-instantiation of the enclosing function's scheme substitutes its variables in
-every application of the type the scheme holds, including those in a
-requirement the scheme carries (a codec requirement naming a body-local
-format), and the generalizer ranks an application over all its arguments, so
-an application inside the body is no more general than the body's
-variables. Source types never write context arguments and printed types and
-diagnostics never show them (`Store.nominalDeclaredArgs`); arity checks and
-argument positions read the declared arguments, and a context argument is an
-invariant position. The escape rule (Body-Local Types Stay In Their Context)
-keeps a value of such a type inside the functions it depends on, so no
-diagnostic compares two applications that differ only in context arguments:
-a relation that fails there is the escape's consequence, and is withdrawn in
-favor of the escape's report.
+receiver's context arguments the same way. A method whose signature does not
+name its type (a format's `encode_str : Str, s -> Try(s, e)`) is otherwise
+related to the receiver by nothing, so a fresh copy would make each
+derivation that instantiates it ask for a format no derivation in its chain
+matches. Instantiation and unification then treat context arguments like any
+other argument: an instantiation of the enclosing function's scheme
+substitutes its variables in every application of the type the scheme holds,
+including those in a requirement the scheme carries (a codec requirement
+naming a body-local format), and the generalizer ranks an application over
+all its arguments, so an application inside the body is no more general than
+the body's variables. Source types never write context arguments and printed
+types and diagnostics never show them (`Store.nominalDeclaredArgs`); arity
+checks and argument positions read the declared arguments, and a context
+argument is an invariant position. The escape rule (Body-Local Types Stay In
+Their Context) keeps a value of such a type inside the functions it depends
+on, so no diagnostic compares two applications that differ only in context
+arguments: a relation that fails there is the escape's consequence, and is
+withdrawn in favor of the escape's report.
 
 Once every body is checked, `finalizeLocalTypeContexts` makes each candidate
 enclosing a recorded reference to a type with a context contextual from the
@@ -9750,6 +9752,26 @@ the procedure's value with its declaring module's view and switches back to
 the caller's view to read the evidence (`localMethodValue`,
 `localProcInstanceValue`). The instantiated context arguments give the
 procedure's declaration context its types.
+
+A type's context names only the enclosing functions whose variables it
+depends on, and a generic function between one of those and the declaration
+is not named. In a `describe` over `a`, a type that reads `a` can be declared
+in a nested `inner` over `b`; it has the same meaning at every instantiation
+of `inner`, so its values can leave `inner` for the rest of `describe`, and a
+requirement naming it belongs to `describe`'s scheme rather than `inner`'s.
+Its methods are still local procedures of `inner`'s scope, and evidence
+depths in them count that scope. A body or a dictionary that reaches such a
+method with no instance of `inner` therefore enters `inner`'s scope *unread*:
+its variables take types of their own, and its evidence and literal arguments
+are ones nothing reads. That is exact rather than a guess at an instance,
+since a method that read any of them would have put `b` in the type's
+context. Boxy enters it in `lexicalScope`, and Monotype in
+`evidenceAtDeclaringScope`; both first look for an instance, in the chain of
+bodies being lowered and in the declaration contexts of the dictionaries
+being built. A Monotype body that uses a method outside the body declaring it
+creates the method's declaration context itself
+(`outsideLocalProcContextId`), which holds no binder because methods capture
+none.
 
 Because every application lists the context variables, identity
 enumeration lists them too. A method of the type
@@ -11179,10 +11201,15 @@ call of it is an erased call. Its value is built only where the declaring
 body's hidden words are explicit: in a worker chain containing the declaring
 body, or from a *declaration context*, the declaring procedure's worker with
 the descriptors, dictionaries, and literal arguments of one instance of it.
-A caller building the dictionaries of a call instance (a direct call, a
-literal chain frame, or a platform requirement's root evidence) builds them
-in that instance's declaration context, since a caller-supplied codec
-requirement of the callee's scheme calls the callee's local procedures. A
+The declaring procedure is a template or a generalized local procedure, whose
+context holds the words its own scheme adds and names the scope declaring it,
+a worker of this body's chain or another declaration context (`LexicalScope`).
+A caller building the dictionaries of a call instance (a direct call, a use of
+a generalized local procedure, a literal chain frame, or a platform
+requirement's root evidence) builds them in that instance's declaration
+context, since a caller-supplied codec requirement of the callee's scheme calls
+the callee's local procedures. Each is built in the scope its evidence is read
+in, whatever scope first reads it. A
 callee whose body hands such a requirement on from a procedure it calls has
 that procedure's instance reached through the recorded edge (Sealed Result
 Rows). The procedure's worker is then a lambda of the declaring procedure's
@@ -11588,9 +11615,11 @@ and the absolute index of its owner parameter in the checked module's evidence
 pool. Monotype uses the lexical coordinate; Boxy uses the owner index to bind
 and capture a dictionary without recovering ownership from a receiver type.
 The owner parameter records the first edge at its scheme's own scope that
-hands it on, a use or a dispatch edge (whose evidence is the alias scope's
-when the edge is bound to an alias), with the parameter of the instantiated
-scheme that edge fills (`EvidenceParamRecord.forwarded`), so a caller building the requirement's
+hands it on, or the first in a generalized local procedure nested in that scope
+when there is none, a use or a dispatch edge (whose evidence is the alias
+scope's when the edge is bound to an alias), with the scope holding the edge
+and the parameter of the instantiated scheme that edge fills
+(`EvidenceParamRecord.forwarded`), so a caller building the requirement's
 codec reaches the instance of the procedure that declares the codec's local
 procedures (Sealed Result Rows). Every such edge instantiates its callee at
 the types the requirement's relation names and fills the callee's other
