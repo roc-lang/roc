@@ -1224,11 +1224,10 @@ test "sealed type view renders published types: bounded row extensions" {
 
 test "sealed type view renders published types: a row variable ending both a record and a tag union" {
     // Found by `fuzz-check-syntax`. A rigid written as both `{ ..v }` and
-    // `[A, ..v]` is never unified with either row's structure, so nothing
-    // rejected it and publication reached it as both kinds of row tail.
-    // Checking rejects the tag row instead, wherever the shared tail is
-    // written: in one annotation, through a caller's instantiation of it, and
-    // in an alias declaration.
+    // `[A, ..v]` is never unified with either row's structure, so checking
+    // rejects the tag row where the shared tail is written: once in an
+    // annotation, whose uses then report nothing more, and in an alias
+    // declaration.
     try expectViewRendersPublishedTypesAfterErrors(
         \\f : {..v}, [A, ..v] -> Str
         \\f = |_, _| ""
@@ -1238,7 +1237,7 @@ test "sealed type view renders published types: a row variable ending both a rec
         \\f = |_| A
         \\
         \\g = |r| f(r)
-    , &.{ "Type Mismatch", "Type Mismatch" });
+    , &.{"Type Mismatch"});
     try expectViewRendersPublishedTypesAfterErrors(
         \\T(v) : ({..v}, [A, ..v])
         \\

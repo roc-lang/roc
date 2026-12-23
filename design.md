@@ -7563,9 +7563,12 @@ a flex or rigid, and an uncommitted record tail drops it, being a record row
 already. A rigid relates to no structure, so within its definition it needs no
 check; only its copies, which are flexes, are checked against what they meet.
 A flex is never both a record row and a tag row. A rigid an annotation writes
-as both a record's and a tag union's `..` holds both marks, the checker
-rejects the tag row once at the annotation (`validateSettledValueRows`), and
-its copies are record rows.
+as both a record's and a tag union's `..` holds both marks, and the checker
+rejects each such tag row once, when it generates the annotation
+(`rejectTagRowsOfRecordVariables`). The annotation is then erroneous, so its
+definition and uses are retired rather than checked against it (Every
+Rejection Is Explicit Recovery). A copy of a rigid holding both marks
+is a record row.
 
 Every consumer after checking reads a record's extension chain as ending in a
 record row (Boxy's record conversion, dispatch evidence's row walk), so a
@@ -19553,7 +19556,9 @@ Other solved-graph mutations:
   is invalid content: a row variable is one kind of row, and a variable that
   is only ever a row's tail (a rigid written as both `{ ..a }` and `[A, ..a]`)
   is never unified with either row's structure. Alias declarations, which no
-  value reaches, apply the same rule in `validateAliasRows`.
+  value reaches, apply the same rule in `validateAliasRows`, and an annotation
+  that writes both rows itself in `rejectTagRowsOfRecordVariables`, which sets
+  its tag rows to `err` as the annotation is generated.
 - `omitRowLabels` (`setVarContent`)—policy: Row Union Normalization
   (above). Rewrites the row part holding an outer copy of a repeated label to
   omit it, after relating the occurrences through ordinary unification.

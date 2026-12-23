@@ -19,6 +19,21 @@ test "issue 14090: a where-constrained variable that is both a tag row and a rec
     try expectLowersToLirWithOptions(source, .{ .allow_user_errors = true, .expected_report_title = "Type Mismatch", .expected_report_count = 1, .specialization_strategy = .boxy });
 }
 
+test "issue 14090: a variable that is both a tag row and a record row is reported once however often it is used" {
+    const source =
+        \\f : { ..r }, [B, ..r] -> {} where [r.m : r -> {}]
+        \\f = |_, t| t.m()
+        \\
+        \\g = |a, b| f(a, b)
+        \\
+        \\h = f({ x: 1.U64 }, B)
+        \\
+        \\main! = |_args| Ok({})
+    ;
+    try expectLowersToLirWithOptions(source, .{ .allow_user_errors = true, .expected_report_title = "Type Mismatch", .expected_report_count = 1, .specialization_strategy = .lss });
+    try expectLowersToLirWithOptions(source, .{ .allow_user_errors = true, .expected_report_title = "Type Mismatch", .expected_report_count = 1, .specialization_strategy = .boxy });
+}
+
 test "issue 14090: a requirement about a record rejected for a conflicting field is no evidence parameter" {
     const source =
         \\g = |x| {

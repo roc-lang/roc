@@ -10678,9 +10678,7 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
     // shared tail is left the tail of record rows alone.
     for (tag_row_tails.items) |tag_row| {
         if (record_row_tails.get(tag_row.tail)) |record_row| {
-            const problem_idx = try self.reportInvalidRow(.tag_union, record_row, env, self.getRegionAt(tag_row.row), .none);
-            self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.types.actual_var = tag_row.row;
-            self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.actual_region = self.getRegionAt(tag_row.row);
+            try self.reportTagRowOfRecordVariable(tag_row.row, record_row, env);
             try invalid_rows.append(self.gpa, tag_row.row);
         } else if (tag_row.repeats) {
             try repeating_rows.append(self.gpa, tag_row.row);
@@ -10707,6 +10705,16 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
     for (invalid_rows.items) |row_root| {
         try self.types.setVarContent(row_root, .err);
     }
+}
+
+/// Report that `tag_row` ends in the variable `record_row` ends in, which is
+/// a record row (design.md "Record Row Variables").
+fn reportTagRowOfRecordVariable(self: *Self, tag_row: Var, record_row: Var, env: *Env) Allocator.Error!void {
+    const region = self.getRegionAt(tag_row);
+    const problem_idx = try self.reportInvalidRow(.tag_union, record_row, env, region, .none);
+    const mismatch = &self.problems.problems.items[@backingInt(problem_idx)].type_mismatch;
+    mismatch.types.actual_var = tag_row;
+    mismatch.actual_region = region;
 }
 
 /// Two occurrences of one label along a row's extension chain that cannot be
@@ -27417,10 +27425,15 @@ fn whereSignaturesContainError(self: *Self, where: ?CIR.WhereClause.Span) Alloca
 /// value where it had `r`, so every later stage reads the requirement as it
 /// reads one an inferred open row holds. Runs once per annotation, after its
 /// type is generated and before anything is related to it.
+///
+/// The same walk finds a variable the annotation writes as both a record's and
+/// a tag union's extension, and rejects its tag rows
+/// (`rejectTagRowsOfRecordVariables`).
 fn stateRowVariableRequirementsOnTheirValues(self: *Self, root: Var, env: *Env) Allocator.Error!void {
-    const Ending = struct { row: Var, value: Var };
-    var endings: std.ArrayListUnmanaged(Ending) = .empty;
+    var endings: std.ArrayListUnmanaged(AnnotatedRowEnding) = .empty;
     defer endings.deinit(self.gpa);
+    var both_kinds: std.ArrayListUnmanaged(AnnotatedRowEnding) = .empty;
+    defer both_kinds.deinit(self.gpa);
     var seen: collections.DenseMapUnmanaged(Var, void) = .empty;
     defer seen.deinit(self.gpa);
     var pending: std.ArrayListUnmanaged(Var) = .empty;
@@ -27460,8 +27473,10 @@ fn stateRowVariableRequirementsOnTheirValues(self: *Self, root: Var, env: *Env) 
                                 segment = self.types.getAliasBackingVar(alias);
                                 continue;
                             },
-                            .rigid => |rigid| if (self.holdsRowVariableWhereClause(rigid.constraints)) {
-                                try endings.append(self.gpa, .{ .row = current.var_, .value = resolved.var_ });
+                            .rigid => |rigid| {
+                                const ending: AnnotatedRowEnding = .{ .row = current.var_, .value = resolved.var_ };
+                                if (current.desc.flags.requires_tag_row and current.desc.flags.requires_record_row) try both_kinds.append(self.gpa, ending);
+                                if (self.holdsRowVariableWhereClause(rigid.constraints)) try endings.append(self.gpa, ending);
                             },
                             .flex, .err, .field_presence => {},
                         }
@@ -27478,6 +27493,7 @@ fn stateRowVariableRequirementsOnTheirValues(self: *Self, root: Var, env: *Env) 
             },
         }
     }
+    if (both_kinds.items.len != 0) try self.rejectTagRowsOfRecordVariables(both_kinds.items, env);
     if (endings.items.len == 0) return;
 
     var stated: std.ArrayListUnmanaged(StaticDispatchConstraint) = .empty;
@@ -27516,6 +27532,35 @@ fn stateRowVariableRequirementsOnTheirValues(self: *Self, root: Var, env: *Env) 
         const range = try self.types.appendStaticDispatchConstraints(stated.items);
         try self.types.setVarContent(ending.row, .{ .rigid = rigid.withConstraints(range) });
     }
+}
+
+/// A record or tag union an annotation writes, and the variable its row ends
+/// in.
+const AnnotatedRowEnding = struct { row: Var, value: Var };
+
+/// Reject each tag union among `endings` whose variable also ends a record
+/// there: the variable is a record row (design.md "Record Row Variables").
+/// The rejected tag union makes the whole annotation erroneous, so the
+/// definition and its uses are not checked against it.
+fn rejectTagRowsOfRecordVariables(self: *Self, endings: []AnnotatedRowEnding, env: *Env) Allocator.Error!void {
+    // Report in the order the annotation's types were generated.
+    std.mem.sort(AnnotatedRowEnding, endings, {}, struct {
+        fn lessThan(_: void, a: AnnotatedRowEnding, b: AnnotatedRowEnding) bool {
+            return @backingInt(a.value) < @backingInt(b.value);
+        }
+    }.lessThan);
+    var rejected: std.ArrayListUnmanaged(Var) = .empty;
+    defer rejected.deinit(self.gpa);
+    for (endings) |tag_ending| {
+        if (self.types.resolveVar(tag_ending.value).desc.content.structure != .tag_union) continue;
+        const record_row = for (endings) |ending| {
+            if (ending.row == tag_ending.row and self.types.resolveVar(ending.value).desc.content.structure == .record) break ending.value;
+        } else continue;
+        try self.reportTagRowOfRecordVariable(tag_ending.value, record_row, env);
+        try rejected.append(self.gpa, tag_ending.value);
+    }
+    // Every report shows the annotation as written.
+    for (rejected.items) |tag_row| try self.markErroneous(tag_row);
 }
 
 /// Whether a rigid's constraints include a `where` clause not yet stated on
@@ -37709,8 +37754,12 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             const destructured_alias = self.isBindingSchemeVar(decl_expr_var) and
                 body_analyses.destructuresLookup(self.cir, decl_stmt.pattern, decl_stmt.expr);
             if (!destructured_alias) try self.recordHoistBindingCandidate(decl_stmt.pattern, decl_stmt.expr, decl.expectation.hoist_position);
+            // An erroneous annotation declares no type, so every use of the
+            // name is erroneous at the use (design.md "Every Rejection Is
+            // Explicit Recovery").
+            const declares_type = if (applied_annotation) |annotation_idx| !self.cir.store.getAnnotation(annotation_idx).erroneous else false;
             if (self.erroneous_value_exprs.contains(decl_stmt.expr)) {
-                if (applied_annotation == null) try self.markErroneousValuePattern(decl_stmt.pattern);
+                if (!declares_type) try self.markErroneousValuePattern(decl_stmt.pattern);
                 // Destructuring an erroneous value binds nothing, so every
                 // name the pattern introduces is erroneous, annotated or not.
                 if (self.cir.store.patternKind(decl_stmt.pattern) != .assign) try self.markPatternBindingsErroneous(decl_stmt.pattern);

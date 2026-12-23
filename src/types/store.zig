@@ -3151,7 +3151,8 @@ pub const Store = struct {
     /// transparent; a known non-row is rejected by the annotation checker. A
     /// flex that must stay a record row keeps that requirement: relating it
     /// to the tag row's other uses reports the conflict. A rigid can hold
-    /// both, and checking rejects the tag row (`validateSettledValueRows`).
+    /// both, and checking rejects the tag row
+    /// (`Check.rejectTagRowsOfRecordVariables`).
     pub fn requireTagRow(self: *Self, target_var: Var) Allocator.Error!void {
         return self.requireTagRowWith(.plain, target_var);
     }
@@ -3190,7 +3191,7 @@ pub const Store = struct {
     /// already, and a flex that must stay a tag row keeps that requirement:
     /// relating it to the record's other uses reports the conflict. A rigid
     /// can hold both, and checking rejects the tag row
-    /// (`validateSettledValueRows`).
+    /// (`Check.rejectTagRowsOfRecordVariables`).
     pub fn requireRecordRow(self: *Self, target_var: Var) Allocator.Error!void {
         return self.requireRecordRowWith(.plain, target_var);
     }
