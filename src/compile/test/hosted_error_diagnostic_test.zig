@@ -103,6 +103,26 @@ fn checkHostErrorDiagnostic(wrapper: []const u8, expected: Expected) DiagnosticT
 
 /// The hosted `Host.stdout_line! : Str => Try({}, [StdoutErr(Str)])`, with its
 /// error row written inline and named through an alias.
+test "an ordinary value whose type names a hosted function's error alias is widened" {
+    try checkHostErrorDiagnosticWithHost(
+        \\Host := [].{
+        \\    LineError : [StdoutErr(Str)]
+        \\    Pair(a) := { get : a, set : a -> Str }
+        \\    stdout_line! : Str => Try({}, LineError)
+        \\    stdout_error! : LineError => Str
+        \\    pair : Pair(LineError)
+        \\    pair = { get: StdoutErr("local"), set: |_| "" }
+        \\}
+    ,
+        \\"roc_stdout_line": Host.stdout_line!, "roc_stdout_error": Host.stdout_error!
+    ,
+        \\line! = |s| {
+        \\    _ = Host.stdout_line!(s)
+        \\    Err(Host.pair.get)
+        \\}
+    , "[Exit(I32), StdoutErr(Str)]", .accepted);
+}
+
 const host_sources = [_][]const u8{
     \\Host := [].{
     \\    stdout_line! : Str => Try({}, [StdoutErr(Str)])
@@ -121,11 +141,15 @@ const host_sources = [_][]const u8{
 fn checkHostErrorDiagnosticAgainst(wrapper: []const u8, main_err_row: []const u8, expected: Expected) DiagnosticTestError!void {
     for (host_sources) |host_source| {
         errdefer std.debug.print("with Host.roc:\n{s}\n", .{host_source});
-        try checkHostErrorDiagnosticWithHost(host_source, wrapper, main_err_row, expected);
+        try checkHostErrorDiagnosticWithHost(host_source,
+            \\"roc_stdout_line": Host.stdout_line!
+        , wrapper, main_err_row, expected);
     }
 }
 
-fn checkHostErrorDiagnosticWithHost(host_source: []const u8, wrapper: []const u8, main_err_row: []const u8, expected: Expected) DiagnosticTestError!void {
+/// `hosted` lists the hosted functions `host_source` declares, as the platform
+/// header names them.
+fn checkHostErrorDiagnosticWithHost(host_source: []const u8, hosted: []const u8, wrapper: []const u8, main_err_row: []const u8, expected: Expected) DiagnosticTestError!void {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -141,26 +165,24 @@ fn checkHostErrorDiagnosticWithHost(host_source: []const u8, wrapper: []const u8
     , .{main_err_row});
     defer gpa.free(app_source);
     try tmp.dir.writeFile(io, .{ .sub_path = "app.roc", .data = app_source });
-    const files = .{
-        .{
-            "platform.roc",
-            \\platform ""
-            \\    requires {} { main! : List(Str) => Try({}, [Exit(I32), ..]) }
-            \\    exposes [Stdout]
-            \\    packages {}
-            \\    provides { "roc_main": main_for_host! }
-            \\    hosted { "roc_stdout_line": Host.stdout_line! }
-            \\import Host
-            \\import Stdout
-            \\main_for_host! : List(Str) => I32
-            \\main_for_host! = |args| match main!(args) {
-            \\    Ok({}) => 0
-            \\    Err(Exit(code)) => code
-            \\    Err(_) => 1
-            \\}
-        },
-    };
-    inline for (files) |file| try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
+    const platform_source = try std.fmt.allocPrint(gpa,
+        \\platform ""
+        \\    requires {{}} {{ main! : List(Str) => Try({{}}, [Exit(I32), ..]) }}
+        \\    exposes [Stdout]
+        \\    packages {{}}
+        \\    provides {{ "roc_main": main_for_host! }}
+        \\    hosted {{ {s} }}
+        \\import Host
+        \\import Stdout
+        \\main_for_host! : List(Str) => I32
+        \\main_for_host! = |args| match main!(args) {{
+        \\    Ok({{}}) => 0
+        \\    Err(Exit(code)) => code
+        \\    Err(_) => 1
+        \\}}
+    , .{hosted});
+    defer gpa.free(platform_source);
+    try tmp.dir.writeFile(io, .{ .sub_path = "platform.roc", .data = platform_source });
     try tmp.dir.writeFile(io, .{ .sub_path = "Host.roc", .data = host_source });
     const stdout_source = try std.fmt.allocPrint(gpa,
         \\import Host

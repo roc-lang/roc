@@ -13388,6 +13388,7 @@ fn instantiateVarPolarized(
     polarity_behavior: PolarityVarBehavior,
     polarity: Polarity,
     reach: Instantiator.AdapterReach,
+    host_fixed: bool,
     evidence: InstantiationEvidence,
 ) std.mem.Allocator.Error!Var {
     const trace = tracy.trace(@src());
@@ -13398,12 +13399,15 @@ fn instantiateVarPolarized(
     // it again would copy the same variable-free structure, and a large record
     // alias referenced from many annotations is copied once per reference.
     // The instance is frozen, so a mismatch against one annotation that refers
-    // to it leaves it as it is for the others.
+    // to it leaves it as it is for the others. A host-boundary annotation's
+    // rows are the host's, so its instances are marked before they are frozen
+    // and shared only with other host-boundary annotations.
     const instance_key: PolarizedInstanceKey = .{
         .declaration = var_to_instantiate,
         .polarity_behavior = polarity_behavior,
         .polarity = polarity,
         .reach = reach,
+        .host_fixed = host_fixed,
     };
     if (evidence == .none) {
         if (self.ground_polarized_instances.get(instance_key)) |cached| return cached;
@@ -13433,11 +13437,13 @@ fn instantiateVarPolarized(
     instantiate_ctx.nominal_argument_position = .{ .context = self, .resolve = nominalArgumentPosition };
     instantiate_ctx.alias_argument_unused = .{ .context = self, .resolve = aliasArgumentUnused };
     instantiate_ctx.shared_subtrees = recorded_subtrees orelse &.{};
+    instantiate_ctx.copy_frozen = host_fixed;
     var marker_choices_memo: Instantiator.MarkerChoicesMemo = .{ .sink = &self.polarized_marker_choice_items };
     self.polarizedMarkerChoices(&instantiate_ctx, instance_key, &marker_choices_memo);
     const instantiated = try self.instantiateVarHelp(var_to_instantiate, &instantiate_ctx, env, region_behavior, false, evidence);
     try self.recordPolarizedMarkerChoices(instance_key, &marker_choices_memo);
     try self.recordOpenedMarkerExts(opened_marker_exts.items, region_behavior);
+    if (host_fixed) try self.markHostFixedRows(instantiated);
     if (evidence == .none) {
         var marks = try self.computeGroundMarksKnowing(&.{instantiated}, null, .any);
         defer self.releaseGroundMarks(&marks);
@@ -13777,6 +13783,8 @@ const PolarizedInstanceKey = struct {
     polarity_behavior: PolarityVarBehavior,
     polarity: Polarity,
     reach: Instantiator.AdapterReach,
+    /// Whether the instance's tag rows are the host's (`markHostFixedRows`).
+    host_fixed: bool,
 };
 
 /// Record alias markers an annotation-position instantiation resolved open,
@@ -14201,8 +14209,9 @@ fn instantiateVarWithSubsPolarized(
     polarity_behavior: PolarityVarBehavior,
     polarity: Polarity,
     reach: Instantiator.AdapterReach,
+    host_fixed: bool,
 ) std.mem.Allocator.Error!Var {
-    return self.instantiateVarWithSubsPolarizedFromScheme(var_to_instantiate, var_to_instantiate, subs, &.{}, env, region_behavior, polarity_behavior, polarity, reach, .instantiation);
+    return self.instantiateVarWithSubsPolarizedFromScheme(var_to_instantiate, var_to_instantiate, subs, &.{}, env, region_behavior, polarity_behavior, polarity, reach, host_fixed, .instantiation);
 }
 
 /// A constructor projection changes the structural copy root, not the source
@@ -14222,6 +14231,7 @@ fn instantiateVarWithSubsPolarizedFromScheme(
     polarity_behavior: PolarityVarBehavior,
     polarity: Polarity,
     reach: Instantiator.AdapterReach,
+    host_fixed: bool,
     purpose: NominalOpeningPurpose,
 ) std.mem.Allocator.Error!Var {
     const trace = tracy.trace(@src());
@@ -14238,6 +14248,7 @@ fn instantiateVarWithSubsPolarizedFromScheme(
     instantiate_ctx.nominal_argument_position = .{ .context = self, .resolve = nominalArgumentPosition };
     instantiate_ctx.alias_argument_unused = .{ .context = self, .resolve = aliasArgumentUnused };
     instantiate_ctx.shared_subtrees = var_subs;
+    instantiate_ctx.copy_frozen = host_fixed;
     if (purpose == .diagnostic) {
         self.var_map.clearRetainingCapacity();
         for (var_subs) |sub| try self.var_map.put(self.types.resolveVar(sub.source).var_, sub.copy);
@@ -14251,6 +14262,7 @@ fn instantiateVarWithSubsPolarizedFromScheme(
         .polarity_behavior = polarity_behavior,
         .polarity = polarity,
         .reach = reach,
+        .host_fixed = host_fixed,
     };
     var marker_choices_memo: Instantiator.MarkerChoicesMemo = .{ .sink = &self.polarized_marker_choice_items };
     self.polarizedMarkerChoices(&instantiate_ctx, instance_key, &marker_choices_memo);
@@ -23299,6 +23311,7 @@ fn processRequiresTypes(self: *Self, env: *Env) std.mem.Allocator.Error!void {
         try self.generateAnnoTypeInPlace(required_type.type_anno, env, .{ .annotation = .{
             .where = null,
             .opening = .as_written,
+            .host_fixed = false,
         } }, .pos);
     }
 }
@@ -27072,7 +27085,7 @@ fn generateStandaloneTypeAnno(
 
     // Generate the type from the annotation
     const anno_var: Var = ModuleEnv.varFrom(type_anno.anno);
-    const ctx = GenTypeAnnoCtx{ .annotation = .{ .where = type_anno.where, .opening = .implicit_open } };
+    const ctx = GenTypeAnnoCtx{ .annotation = .{ .where = type_anno.where, .opening = .implicit_open, .host_fixed = false } };
     try self.generateAnnoTypeInPlace(type_anno.anno, env, ctx, .pos);
     if (type_anno.where) |where_span| {
         if (try self.generateRemainingWhereConstraintOwners(where_span, env, ctx)) {
@@ -27153,6 +27166,9 @@ const GenTypeAnnoCtx = union(enum) {
         /// `provides` defs): the host is not a Roc producer participating in
         /// unification, so those rows keep their written, closed meaning.
         opening: OpeningBehavior,
+        /// Whether every tag row this annotation writes is the host's
+        /// (`Check.markHostFixedRows`), at every depth.
+        host_fixed: bool,
         /// Where this position sits relative to the result rows a where-method
         /// use may widen (design.md "Closed Result Rows At Template
         /// Boundaries"). Only a reachable position gets `.per_use` opening;
@@ -27195,6 +27211,7 @@ const GenTypeAnnoCtx = union(enum) {
             .annotation => |anno_ctx| .{ .annotation = .{
                 .where = anno_ctx.where,
                 .opening = anno_ctx.opening,
+                .host_fixed = anno_ctx.host_fixed,
                 .adapter_reach = reach,
             } },
             // A declaration body has no use-site result position to reach.
@@ -27212,6 +27229,7 @@ const GenTypeAnnoCtx = union(enum) {
             .annotation => |anno_ctx| .{ .annotation = .{
                 .where = anno_ctx.where,
                 .opening = opening,
+                .host_fixed = anno_ctx.host_fixed,
                 .adapter_reach = anno_ctx.adapter_reach,
             } },
             // A declaration body mints no implicitly open row of its own.
@@ -27235,6 +27253,15 @@ const GenTypeAnnoCtx = union(enum) {
             },
             // A declaration body has no use-site result position to reach.
             .type_decl => .nested,
+        };
+    }
+
+    /// Whether the rows a referenced declaration contributes here are the
+    /// host's. A declaration's own body belongs to every reference to it.
+    fn hostFixed(self: GenTypeAnnoCtx) bool {
+        return switch (self) {
+            .annotation => |anno_ctx| anno_ctx.host_fixed,
+            .type_decl => false,
         };
     }
 
@@ -27324,11 +27351,12 @@ fn generateAnnotationType(self: *Self, annotation_idx: CIR.Annotation.Idx, env: 
     // Host-boundary annotations (hosted lambdas and `provides` defs) keep
     // their rows as written: the host side is a fixed ABI, not a Roc producer,
     // so implicit polarity opening does not apply across that boundary.
-    const opening: GenTypeAnnoCtx.AnnotationGenCtx.OpeningBehavior = if (self.host_boundary_annotations.contains(annotation_idx))
-        .as_written
-    else
-        .implicit_open;
-    const ctx = GenTypeAnnoCtx{ .annotation = .{ .where = annotation.where, .opening = opening } };
+    const host_fixed = self.host_boundary_annotations.contains(annotation_idx);
+    const ctx = GenTypeAnnoCtx{ .annotation = .{
+        .where = annotation.where,
+        .opening = if (host_fixed) .as_written else .implicit_open,
+        .host_fixed = host_fixed,
+    } };
     try self.generateAnnoTypeInPlace(annotation.anno, env, ctx, .pos);
     if (annotation.where) |where_span| {
         if (try self.generateRemainingWhereConstraintOwners(where_span, env, ctx)) {
@@ -27342,7 +27370,7 @@ fn generateAnnotationType(self: *Self, annotation_idx: CIR.Annotation.Idx, env: 
     });
     // The host was compiled against every tag row this annotation wrote, so
     // none of them ever joins a wider row (design.md "Row Joins").
-    if (opening == .as_written) try self.markHostFixedRows(ModuleEnv.varFrom(annotation.anno));
+    if (host_fixed) try self.markHostFixedRows(ModuleEnv.varFrom(annotation.anno));
 
     try self.stateRowVariableRequirementsOnTheirValues(ModuleEnv.varFrom(annotation.anno), env);
 
@@ -28509,13 +28537,13 @@ fn markHostFixedRows(self: *Self, root: Var) std.mem.Allocator.Error!void {
             },
             .structure => |flat| switch (flat) {
                 .tag_union => |tag_union| {
-                    try self.types.markHostFixedRow(resolved.var_);
+                    if (!resolved.desc.flags.host_fixed_row) try self.types.markHostFixedRow(resolved.var_);
                     for (self.types.getTagsSlice(tag_union.tags).items(.args)) |tag_args| {
                         try stack.appendSlice(self.gpa, self.types.sliceVars(tag_args));
                     }
                     try stack.append(self.gpa, tag_union.ext);
                 },
-                .empty_tag_union => try self.types.markHostFixedRow(resolved.var_),
+                .empty_tag_union => if (!resolved.desc.flags.host_fixed_row) try self.types.markHostFixedRow(resolved.var_),
                 .nominal_type => |nominal| try stack.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal)),
                 .fn_pure, .fn_effectful, .fn_unbound => |func| {
                     try stack.appendSlice(self.gpa, self.types.sliceVars(func.args));
@@ -29725,6 +29753,7 @@ fn unifyAnnoWithExternalType(
         ctx.polarityVarBehavior(),
         polarity,
         ctx.instantiationReach(),
+        ctx.hostFixed(),
         .none,
     );
     _ = try self.unify(anno_var, ext_instantiated_var, env);
@@ -29982,7 +30011,7 @@ fn instantiateWhereAliasConstraint(
         // A faithful copy: the declaration's where-method signatures keep
         // their polarity markers, which the referencing annotation's own body
         // uses and obligations resolve.
-        .fn_var = try self.instantiateVarWithSubsPolarized(constraint.fn_var, subs, env, .{ .explicit = region }, .preserve, .pos, .nested),
+        .fn_var = try self.instantiateVarWithSubsPolarized(constraint.fn_var, subs, env, .{ .explicit = region }, .preserve, .pos, .nested, false),
         .origin = .{ .where_clause = .{} },
     };
 }
@@ -30545,7 +30574,7 @@ fn stepDeclGen(self: *Self, frame: *DeclGenFrame, input: ?TypeGenResult, env: *E
     // A where alias: parameters, then the receiver, then any owners the
     // receiver did not reach.
     const where_alias = decl.s_where_alias_decl;
-    const ctx = GenTypeAnnoCtx{ .annotation = .{ .where = where_alias.where, .opening = .implicit_open } };
+    const ctx = GenTypeAnnoCtx{ .annotation = .{ .where = where_alias.where, .opening = .implicit_open, .host_fixed = false } };
     switch (frame.stage) {
         .where_params => {
             // Parameters are generated the same way as the receiver rather than as
@@ -30950,6 +30979,7 @@ fn stepAnnoGen(self: *Self, frame: *AnnoGenFrame, input: ?TypeGenResult, env: *E
                 ctx.polarityVarBehavior(),
                 polarity,
                 ctx.instantiationReach(),
+                ctx.hostFixed(),
                 .none,
             );
             _ = try self.unify(anno_var, instantiated_var, env);
@@ -31259,6 +31289,7 @@ fn whereMethodCtx(ctx: GenTypeAnnoCtx) GenTypeAnnoCtx {
                 .implicit_open, .per_use => .per_use,
                 .as_written => .as_written,
             },
+            .host_fixed = anno_ctx.host_fixed,
             .adapter_reach = .signature,
         } },
         .type_decl => ctx.withReach(.signature),
@@ -31486,6 +31517,7 @@ fn stepApplyAnnoGen(self: *Self, frame: *AnnoGenFrame, a: CIR.TypeAnno.Apply, in
                         ctx.polarityVarBehavior(),
                         polarity,
                         ctx.instantiationReach(),
+                        ctx.hostFixed(),
                     );
                     if (ext_is_alias and !try self.validateAliasRows(instantiated_var, env, anno_region)) {
                         try self.markErroneous(anno_var);
@@ -31584,6 +31616,7 @@ fn stepApplyAnnoGen(self: *Self, frame: *AnnoGenFrame, a: CIR.TypeAnno.Apply, in
         ctx.polarityVarBehavior(),
         polarity,
         ctx.instantiationReach(),
+        ctx.hostFixed(),
     );
     if (decl_is_alias and !try self.validateAliasRows(instantiated_var, env, anno_region)) {
         try self.markErroneous(anno_var);
@@ -45325,6 +45358,7 @@ fn openNominalBackingFromTemplate(
         .close,
         .pos,
         .nested,
+        false,
         purpose,
     );
     try self.types.markNominalBackingStructure(opened, minted_start, @intCast(self.types.len()));

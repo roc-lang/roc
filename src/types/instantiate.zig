@@ -861,6 +861,9 @@ pub const Instantiator = struct {
     /// (see `Check.instantiateVarPolarized`), or a variable substituted by
     /// variable (`Check.openNominalBackingFromTemplate`).
     shared_subtrees: []const SharedSubtree = &.{},
+    /// Copy frozen classes like any other. Set when the caller marks the copy
+    /// with something the frozen type does not record.
+    copy_frozen: bool = false,
     /// Share every leaf (flex, rigid, field presence, error) whatever its
     /// rank, copying only structure and resolving polarity markers. This is
     /// the shape of a where-method signature's per-use instantiation: the
@@ -1561,7 +1564,7 @@ pub const Instantiator = struct {
         // An instantiation's root belongs to the use that asked for it, which
         // may reject or poison it. A frozen class admits neither, so the use
         // gets an occurrence of its own.
-        if (!force_root_copy and self.opened_closed_exts == null) {
+        if (!force_root_copy and !self.copy_frozen and self.opened_closed_exts == null) {
             const root = self.store.resolveVarWord(initial_var);
             if (root.word.flags().frozen and !self.var_map.contains(root.var_)) {
                 const occurrence = try self.store.freshFrozenOccurrence(root.var_);
@@ -1656,8 +1659,9 @@ pub const Instantiator = struct {
         // Every copy of a frozen class would be the same ground type, and no
         // write reaches it through another occurrence, so the class itself
         // stands for the copy whatever the copy's rank behavior, named by its
-        // anchor. A copy that opens closed rows is not the same type.
-        if (!force_root_copy and resolved.word.flags().frozen and self.opened_closed_exts == null) {
+        // anchor. A copy that opens closed rows is not the same type, and
+        // neither is one the caller is about to mark (`copy_frozen`).
+        if (!force_root_copy and !self.copy_frozen and resolved.word.flags().frozen and self.opened_closed_exts == null) {
             self.shared_any = true;
             try machine.value_stack.append(self.store.gpa, resolved_var);
             return true;
@@ -1683,7 +1687,8 @@ pub const Instantiator = struct {
             try machine.value_stack.append(self.store.gpa, resolved_var);
             return true;
         }
-        if (!force_root_copy and self.rank_behavior == .respect_rank and resolved.word.rank != .generalized) {
+        const copies_frozen = self.copy_frozen and resolved.word.flags().frozen;
+        if (!force_root_copy and !copies_frozen and self.rank_behavior == .respect_rank and resolved.word.rank != .generalized) {
             const copy_structure = self.copy_scheme_structure and !is_leaf and
                 !self.reach_known_empty and (machine.reach_state.?.get(resolved_var) orelse false);
             if (!copy_structure and !is_polarity_marker) {

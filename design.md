@@ -15466,7 +15466,10 @@ definition) writes is marked (`DescriptorFlags.host_fixed_row`, set by
 instantiation and kept by unification), and the checker never widens a marked
 row. The mark is on the row itself, so an alias naming the row (`LoadError :
 [NotFound, PathInvalid]` written as `Try(U64, LoadError)`) is read through to
-it, exactly as an inline row is. `widenedRowCopy` shares a marked row, and `?`
+it, exactly as an inline row is. The alias itself stays unmarked: an instance
+of a declaration that a host-boundary annotation refers to is the host's alone
+(`PolarizedInstanceKey.host_fixed`), so a Roc annotation naming the same alias
+gets a row that widens. `widenedRowCopy` shares a marked row, and `?`
 composition relates it whole, so a result wider than the host's row is a type
 mismatch. The report says the row is fixed by the host, names the host
 function, and shows how to rebuild the value tag by tag
@@ -17843,10 +17846,10 @@ the representation does not make the weak receiver itself polymorphic.
 A ground type reaches no variable, undetermined field kind or error, no
 function whose effect is undecided, and no row that may still lift into a
 nominal type (Uncommitted Tag Tails, Declared Backing Structure), so no use
-can change it and every copy of it is the same type. While a module is checked, the ground parts of a
-type that is copied for each use are frozen in the type store
-(`Store.freezeClass`), and copying the type reads the frozen parts instead of
-making new ones. They are the ground parts of an imported scheme's template,
+can change it and every copy of it is the same type. While a module is
+checked, the ground parts of a type that is copied for each use are frozen in
+the type store (`Store.freezeClass`), and copying the type reads the frozen
+parts instead of making new ones. They are the ground parts of an imported scheme's template,
 the ground instances and ground parts of instances a declaration reference
 makes, and the instances concrete dispatch replay and whole-use replay share.
 
@@ -17889,6 +17892,11 @@ a diagnostic is about. A failed requirement on a frozen receiver is recorded
 as reported under the receiver itself, so each call of a missing method on
 such a value is reported, and a string literal whose type is frozen is found by
 its conversion's own callable.
+
+A frozen type stands only for copies that record what it records. An
+instance made for a host-boundary annotation has its tag rows marked as the
+host's, so it is copied whole from the declaration (`Instantiator.copy_frozen`),
+marked, and only then frozen, and later host-boundary annotations share it.
 
 Checking a module ends by thawing every frozen class, so no later stage,
 serialized store, or import sees the mark.
