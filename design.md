@@ -15160,6 +15160,23 @@ coercion record names the annotated result itself as the wide type, since
 the body's type is the enclosing function's data and never the result's own
 class, so its row coercion always stands and is lowered at the result's
 cell (Closed Result Rows At Template Boundaries).
+
+A `_` hole in the annotation declares nothing (Free Payload Variables Close
+Per Use), so there is no annotation there for the body to be verified
+against. Once the body is related to its annotation, and before the
+definition generalizes, a variable standing at a hole, or inside the type the
+body gave one, is related at once, as a relation that infers a result is
+(`Check.relateInferredResultPositions`): `one = "a"` with `item : {} -> _` and
+`item = |_| one` gives `item` the one type of `one`, and quantifying the hole
+instead would give each use a type nothing relates to `one`. A hole inside a
+position the annotation does write, as in `inner : {} -> Try(_, [Bad])` with
+`inner = |_| p`, is not known until `p` is: the position waits like any other,
+its declared rows are quantified, and the hole is held at the rank of `p`
+(`DeferredResultRelation.holes_rank`), so every use of `inner` shares it and
+the discharge relates it to `p` rather than to a fresh rigid. If a boundary
+finds that a scope further out owns `p`, it lowers the hole with it
+(`Check.holdResultHolesAtRank`). Accepted and rejected sides are pinned by
+the `issue 14088` tests in `type_checking_integration.zig`.
 `test/snapshots/deferred_result_relation.md` pins the accepted and rejected
 sides, and `test/cli/DestructuredStepWidenedMatch.roc` runs the widened
 calls inside the enclosing function on every backend.
@@ -19212,6 +19229,11 @@ site to any family below must classify it here.
 
 Other solved-graph mutations:
 
+- `relateInferredResultPositions` and `holdResultHolesAtRank`—policy: Row
+  Subsumption, "Deferred result relations". A result relation waiting for an
+  enclosing scope whose position is a `_` hole is related at once, and a hole
+  inside a position that keeps waiting is pinned at the rank of the variable
+  the relation waits for (`pinReachableVarsAtRank`).
 - `keepRequirementVarsWeak`—policy: Polymorphic Constants. At a polymorphic
   constant's generalization boundary, every class at the boundary's rank that
   carries a requirement, with every class the requirement reaches, is pinned

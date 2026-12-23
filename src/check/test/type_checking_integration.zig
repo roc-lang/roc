@@ -12919,6 +12919,167 @@ test "issue 13055: a copied requirement no default satisfies is rejected" {
     try checkTypesModule(source, .fail, "Missing Method");
 }
 
+// An `_` in an annotation is inferred, so a function returning a weak literal
+// through a `_` result shares the literal's one type, exactly as it does with
+// no annotation, and the literal still takes its default.
+test "issue 14088: a method requirement on a weak literal read through an inferred result" {
+    const source =
+        \\one = "a"
+        \\show : a -> Str where [a.to_str : a -> Str]
+        \\show = |v| v.to_str()
+        \\item : {} -> _
+        \\item = |_| one
+        \\txt = |d| show(item(d))
+        \\
+        \\expect txt({}) == "a"
+    ;
+    try checkTypesModuleDefs(source, &[_]DefAndExpectation{
+        .{ .def = "one", .expected = "Str" },
+        .{ .def = "item", .expected = "{} -> Str" },
+        .{ .def = "txt", .expected = "{} -> Str" },
+    });
+}
+
+test "issue 14088: each branch flowing into an inferred result shares its weak literal" {
+    const source =
+        \\one = "a"
+        \\two = "b"
+        \\item : Bool -> _
+        \\item = |c| if c one else two
+        \\a = item(True).count_utf8_bytes()
+    ;
+    try checkTypesModuleDefs(source, &[_]DefAndExpectation{
+        .{ .def = "one", .expected = "Str" },
+        .{ .def = "two", .expected = "Str" },
+        .{ .def = "item", .expected = "Bool -> Str" },
+    });
+}
+
+test "issue 14088: a returned weak literal shares an inferred result" {
+    const source =
+        \\one = 5
+        \\item : Bool -> _
+        \\item = |c| {
+        \\    if c {
+        \\        return one
+        \\    }
+        \\    one
+        \\}
+        \\a = item(True) + 1.U8
+    ;
+    try checkTypesModuleDefs(source, &[_]DefAndExpectation{
+        .{ .def = "one", .expected = "U8" },
+        .{ .def = "item", .expected = "Bool -> U8" },
+    });
+}
+
+test "issue 14088: an inferred tag payload shares a weak literal" {
+    const source =
+        \\one = 5
+        \\item : {} -> [A(_)]
+        \\item = |_| A(one)
+        \\a = match item({}) {
+        \\    A(n) => n + 1.U8
+        \\}
+    ;
+    try checkTypesModuleDefs(source, &[_]DefAndExpectation{
+        .{ .def = "one", .expected = "U8" },
+        .{ .def = "a", .expected = "U8" },
+    });
+}
+
+test "issue 14088: an inferred constant shares a weak literal" {
+    const source =
+        \\one = 5
+        \\x : _
+        \\x = if True one else one
+        \\a = x + 1.U8
+    ;
+    try checkTypesModuleDefs(source, &[_]DefAndExpectation{
+        .{ .def = "one", .expected = "U8" },
+        .{ .def = "x", .expected = "U8" },
+    });
+}
+
+// The nested function's result is its enclosing function's own parameter, so
+// the enclosing function still decides it, and generalizes over it.
+test "issue 14088: an inferred result shares the enclosing function's parameter" {
+    const source =
+        \\outer = |p| {
+        \\    inner : {} -> _
+        \\    inner = |_| p
+        \\    inner({})
+        \\}
+    ;
+    try checkTypesModule(source, .{ .pass = .last_def }, "a -> a");
+}
+
+// The annotation declares the `Try` and its error row and leaves the success
+// type to the body, which only the enclosing function knows.
+test "issue 14088: a hole inside a declared result belongs to the enclosing function" {
+    const source =
+        \\outer = |p| {
+        \\    inner : {} -> Try(_, [Bad])
+        \\    inner = |_| p
+        \\    match inner({}) {
+        \\        Ok(v) => v
+        \\        Err(Bad) => crash "bad"
+        \\    }
+        \\}
+        \\a = outer(Ok(1.U8))
+        \\b = outer(Ok("s"))
+    ;
+    try checkTypesModuleDefs(source, &[_]DefAndExpectation{
+        .{ .def = "outer", .expected = "Try(a, [Bad]) -> a" },
+        .{ .def = "a", .expected = "U8" },
+        .{ .def = "b", .expected = "Str" },
+    });
+}
+
+// The variable belongs to a scope two boundaries out, so the hole stays
+// shared through the boundary between them.
+test "issue 14088: a hole inside a declared result stays shared through an intermediate function" {
+    const source =
+        \\outer = |p| {
+        \\    mid = |q| {
+        \\        inner : {} -> Try(_, [Bad])
+        \\        inner = |_| p
+        \\        (q, inner({}))
+        \\    }
+        \\    (_, r) = mid(1.U8)
+        \\    (_, s) = mid("z")
+        \\    [r, s]
+        \\}
+        \\a = outer(Ok(1.U8))
+    ;
+    try checkTypesModuleDefs(source, &[_]DefAndExpectation{
+        .{ .def = "outer", .expected = "Try(a, [Bad]) -> List(Try(a, [Bad]))" },
+        .{ .def = "a", .expected = "List(Try(U8, [Bad]))" },
+    });
+}
+
+// Rejected side: a weak literal has one type however it is read.
+test "issue 14088: an inferred result does not make a weak literal polymorphic" {
+    const source =
+        \\one = 5
+        \\item : {} -> _
+        \\item = |_| one
+        \\a = item({}) + 1.U8
+        \\b = item({}) + 1.I64
+    ;
+    try checkTypesModule(source, .fail, "Type Mismatch");
+}
+
+test "issue 14088: branches of an inferred result that disagree are rejected" {
+    const source =
+        \\one = 5
+        \\two = "b"
+        \\item : Bool -> _
+        \\item = |c| if c one else two
+    ;
+    try checkTypesModule(source, .fail, "Type Mismatch");
+}
+
 // PRINCIPALITY. Writing an annotation may only ever NARROW an inferred type,
 // never widen it. These two modules differ ONLY in whether the dispatch
 // chain's receiver carries an annotation, so every def must infer the same
