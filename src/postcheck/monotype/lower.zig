@@ -4679,7 +4679,7 @@ fn compareSpecEvidenceVectors(
 
 /// Whether two targets carry the same substitution. A recorded substitution
 /// holds the cells of the one materialization that recorded it, so it is
-/// itself alone.
+/// interchangeable only with itself.
 fn targetSubstitutionsInterchangeable(a: ?EvidenceTargetSubstitution, b: ?EvidenceTargetSubstitution) Allocator.Error!bool {
     const a_subst = a orelse return b == null;
     const b_subst = b orelse return false;
