@@ -248,7 +248,7 @@ pub const SealedTypeView = struct {
             first = if (rows[first + half].var_ <= raw) first + half else first;
             span -= half;
         }
-        return if (rows[first].var_ == raw) rows[first].representation else null;
+        return if (std.math.order(rows[first].var_, raw) == .eq) rows[first].representation else null;
     }
 
     fn facts(self: SealedTypeView, var_: Var) SealedVarFacts {
@@ -337,7 +337,7 @@ pub const SealedTypeView = struct {
         const desc_idx = type_store.resolveDescIdx(var_);
         const word = type_store.wordAt(desc_idx);
         if (std.debug.runtime_safety) {
-            if (type_store.resolveVarWord(var_).var_ != var_) invariant("checked type {d} names a solver variable that is not its class's representative", .{@backingInt(var_)});
+            if (!type_store.isClassRoot(var_)) invariant("checked type {d} names a solver variable that is not its class's representative", .{@backingInt(var_)});
             if (!self.facts(var_).reached) invariant("checked type {d} names a solver variable publication never reached", .{@backingInt(var_)});
         }
         const flags = word.flags();

@@ -5717,7 +5717,7 @@ The rules:
   it. A row ending in it lifts into its own declaration again, which is how
   a widened copy of a value and the value itself, which share a tail, both
   become the type (`Check.liftKeptTailSources`), and into no other nominal
-  type (`tagRowLiftable`). Exhaustiveness treats it as a rigid tail, an
+  type (`Store.rowLift`). Exhaustiveness treats it as a rigid tail, an
   open alternative no match closes (`buildUnionFromTagUnion`, and an
   inhabited row in `InhabitedGraph`), so a match on any row ending in it
   needs a default branch. Every post-check stage reads it as the empty tag

@@ -409,7 +409,7 @@ pub const BackingOpenings = struct {
     fn templateUnchanged(self: *const BackingOpenings, store: *const TypesStore, recording: Recording) bool {
         for (self.pinned.items[recording.pinned_start..][0..recording.pinned_len]) |pinned| {
             const resolved = store.resolveVar(pinned.var_);
-            if (resolved.var_ != pinned.var_ or !std.meta.eql(store.rowAt(resolved.desc_idx), pinned.row)) return false;
+            if (!resolved.isRootedAt(pinned.var_) or !std.meta.eql(store.rowAt(resolved.desc_idx), pinned.row)) return false;
         }
         return true;
     }
@@ -1624,7 +1624,7 @@ pub const Instantiator = struct {
     /// `kept_row_tail` itself when it is that variable.
     fn requestRowExt(self: *Self, ext: Var) std.mem.Allocator.Error!bool {
         if (self.kept_row_tail) |row| {
-            if (self.store.resolveVar(ext).var_ == self.store.resolveVar(row).var_) {
+            if (self.store.sameVariable(ext, row)) {
                 try self.scratch().value_stack.append(self.store.gpa, row);
                 return true;
             }

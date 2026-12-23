@@ -897,7 +897,7 @@ const Unifier = struct {
         const resolved = self.types_store.resolveVar(var_);
         for (self.scratch.constraint_visited_vars.items()) |visited_var| {
             const visited_resolved = self.types_store.resolveVar(visited_var);
-            if (resolved.desc_idx == visited_resolved.desc_idx) return true;
+            if (resolved.sameClassAs(visited_resolved)) return true;
         }
         return false;
     }
@@ -1099,7 +1099,7 @@ const Unifier = struct {
             // that.
             const a = self.types_store.unifierResolveVarWord(a_var);
             const b = self.types_store.unifierResolveVarWord(b_var);
-            if (a.desc_idx == b.desc_idx) return;
+            if (a.sameClassAs(b)) return;
 
             // Check kind before the plain-flex and same-content fast paths.
             // The class may occur in another argument or in a result row;
@@ -2514,7 +2514,7 @@ const Unifier = struct {
             if (memo.args.count != args.len) continue;
             const memo_args = self.scratch.opened_nominal_args.sliceRange(memo.args);
             for (memo_args, args) |memo_arg, arg| {
-                if (self.types_store.resolveVar(memo_arg).var_ != self.types_store.resolveVar(arg).var_) {
+                if (!self.types_store.sameClass(memo_arg, arg)) {
                     continue :memo_check;
                 }
             }
@@ -2591,20 +2591,11 @@ const Unifier = struct {
         });
     }
 
-    /// A nominal value never lifts into structure written in an opened nominal
-    /// backing (design.md "Declared Backing Structure").
     /// The anonymous side of a nominal-versus-structure relation.
-    fn anonVar(vars: *const ResolvedVarDescs, direction: NominalDirection) Var {
+    fn anonSide(vars: *const ResolvedVarDescs, direction: NominalDirection) ResolvedVarDesc {
         return switch (direction) {
-            .a_is_nominal => vars.b.var_,
-            .b_is_nominal => vars.a.var_,
-        };
-    }
-
-    fn anonIsNominalBackingStructure(vars: *const ResolvedVarDescs, direction: NominalDirection) bool {
-        return switch (direction) {
-            .a_is_nominal => vars.b.desc.flags.nominal_backing_structure,
-            .b_is_nominal => vars.a.desc.flags.nominal_backing_structure,
+            .a_is_nominal => vars.b,
+            .b_is_nominal => vars.a,
         };
     }
 
@@ -2691,7 +2682,7 @@ const Unifier = struct {
 
             const resolved = self.types_store.resolveVar(ext_var);
             if (targets.contains(resolved.desc_idx)) {
-                const spliced = if (resolved.desc_idx == targets.a) &spliced_a else &spliced_b;
+                const spliced = if (std.meta.eql(resolved.desc_idx, targets.a)) &spliced_a else &spliced_b;
                 if (spliced.*) {
                     return try self.finishRowForMerge(kind, range, try self.freshParentAtRank(pair.rank, resolved.desc.content));
                 }
@@ -2907,15 +2898,16 @@ const Unifier = struct {
         const trace = tracy.trace(@src());
         defer trace.end();
 
-        if (anonIsNominalBackingStructure(vars, direction)) return error.TypeMismatch;
-        const anon_desc = switch (direction) {
-            .a_is_nominal => vars.b.desc,
-            .b_is_nominal => vars.a.desc,
-        };
         const unlisted_decl = self.unlistedTagsDecl(nominal_type);
-        if (!self.tagRowLiftable(anon_desc, anon_tag_union.ext, unlisted_decl)) {
-            if (self.rowEndsComparedPlain(anon_tag_union.ext)) self.refuseRecordTail(.{ .compared_plain_tags = nominal_type.ident.ident_idx }) else self.refusePlainRow(nominal_type, .tag_union, anonVar(vars, direction), direction);
-            return error.TypeMismatch;
+        switch (self.types_store.rowLift(anonSide(vars, direction))) {
+            .declared_backing => return error.TypeMismatch,
+            .variable, .uncommitted_tail, .backing_tail => {},
+            // A row ending in a declaration's own unlisted-tags tail lifts
+            // into that declaration.
+            .unlisted_tags_tail => |tail| if (unlisted_decl == null or self.types_store.unlistedTagTailDecl(tail) != unlisted_decl) {
+                return self.refuseCommittedRow(vars, nominal_type, anon_tag_union.ext, .tag_union, direction);
+            },
+            .committed => return self.refuseCommittedRow(vars, nominal_type, anon_tag_union.ext, .tag_union, direction),
         }
 
         // If this nominal is opaque and we're not in the origin module, error
@@ -3127,10 +3119,11 @@ const Unifier = struct {
         const trace = tracy.trace(@src());
         defer trace.end();
 
-        if (anonIsNominalBackingStructure(vars, direction)) return error.TypeMismatch;
-        if (!self.recordRowLiftable(anon_record_ext)) {
-            if (self.rowEndsComparedPlain(anon_record_ext)) self.refuseRecordTail(.{ .compared_plain = nominal_type.ident.ident_idx }) else self.refusePlainRow(nominal_type, .record, anonVar(vars, direction), direction);
-            return error.TypeMismatch;
+        switch (self.types_store.rowLift(anonSide(vars, direction))) {
+            .declared_backing => return error.TypeMismatch,
+            .variable, .backing_tail => {},
+            .committed => return self.refuseCommittedRow(vars, nominal_type, anon_record_ext, .record, direction),
+            .uncommitted_tail, .unlisted_tags_tail => unreachable, // only a tag row ends in either
         }
 
         // If this nominal is opaque and we're not in the origin module, error
@@ -3656,6 +3649,28 @@ const Unifier = struct {
         if (self.scratch.record_tail_refusal == null) self.scratch.record_tail_refusal = refusal;
     }
 
+    /// Fail a relation between `nominal_type` and an anonymous row, ending in
+    /// `ext`, that may no longer lift into it, recording why.
+    fn refuseCommittedRow(
+        self: *Self,
+        vars: *const ResolvedVarDescs,
+        nominal_type: NominalType,
+        ext: Var,
+        comptime row: enum { record, tag_union },
+        direction: NominalDirection,
+    ) Error {
+        if (self.rowEndsComparedPlain(ext)) {
+            self.refuseRecordTail(switch (row) {
+                .record => .{ .compared_plain = nominal_type.ident.ident_idx },
+                .tag_union => .{ .compared_plain_tags = nominal_type.ident.ident_idx },
+            });
+        } else self.refusePlainRow(nominal_type, switch (row) {
+            .record => .record,
+            .tag_union => .tag_union,
+        }, anonSide(vars, direction).var_, direction);
+        return error.TypeMismatch;
+    }
+
     /// Record why a nominal type over a record or tag union failed to relate
     /// to a committed plain one of the same kind: a plain record or tag union
     /// never becomes a nominal type, and a nominal type is never a plain one
@@ -3800,73 +3815,6 @@ const Unifier = struct {
                 .flex, .rigid, .field_presence, .err => return true,
             }
         }
-    }
-
-    /// Whether a record row may still be lifted into a nominal type: the
-    /// final extension of its row is an unbound flex variable, or the empty
-    /// record an opening of a nominal declaration's backing minted (design.md
-    /// "Uncommitted Record Tails").
-    fn recordRowLiftable(self: *Self, ext: Var) bool {
-        var current = ext;
-        var remaining = self.types_store.len();
-        while (remaining > 0) : (remaining -= 1) {
-            const resolved = self.types_store.resolveVar(current);
-            switch (resolved.desc.content) {
-                .alias => |alias| current = self.types_store.getAliasBackingVar(alias),
-                .structure => |flat_type| switch (flat_type) {
-                    .record => |record| current = record.ext,
-                    // A row closed against the row of an opening of a nominal
-                    // declaration's backing still lifts: the declaration
-                    // fixes only its own row.
-                    .empty_record => return resolved.desc.flags.nominal_backing_structure,
-                    .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .tag_union, .empty_tag_union => return false,
-                },
-                .flex => return !resolved.desc.flags.bounded_row_ext,
-                .rigid, .field_presence, .err => return false,
-            }
-        }
-        base.invariant("checker invariant violated: a record row's extension chain is cyclic", .{});
-    }
-
-    /// Whether a tag union may still be lifted into a nominal type: no
-    /// annotation wrote any part of its row, and the row's tail is an unbound
-    /// flex variable no annotation bounds or an uncommitted tag tail
-    /// (design.md "Uncommitted Record Tails", "Uncommitted Tag Tails").
-    /// `unlisted_decl` is the declaration being lifted into when it is
-    /// non-exhaustive: a row ending in its own unlisted-tags tail lifts into
-    /// it, and a row ending in any other unlisted-tags tail lifts into
-    /// nothing.
-    fn tagRowLiftable(self: *Self, union_desc: types_mod.Descriptor, ext: Var, unlisted_decl: ?types_mod.NominalDecl.Idx) bool {
-        if (union_desc.flags.annotation_tag_union) return false;
-        var current = ext;
-        var remaining = self.types_store.len();
-        while (remaining > 0) : (remaining -= 1) {
-            const resolved = self.types_store.resolveVar(current);
-            switch (resolved.desc.content) {
-                .alias => |alias| current = self.types_store.getAliasBackingVar(alias),
-                .structure => |flat_type| switch (flat_type) {
-                    .tag_union => |tag_union| {
-                        if (resolved.desc.flags.annotation_tag_union) return false;
-                        current = tag_union.ext;
-                    },
-                    // A row closed by inference still lifts, and so does
-                    // one closed against the row of an opening of a nominal
-                    // declaration's backing, which fixes only its own row;
-                    // one an annotation or a commitment closed does not.
-                    .empty_tag_union => {
-                        if (self.types_store.isUnlistedTagsTail(resolved.var_)) {
-                            const decl = unlisted_decl orelse return false;
-                            return self.types_store.unlistedTagTailDecl(resolved.var_) == decl;
-                        }
-                        return resolved.desc.flags.uncommitted_tag_tail or resolved.desc.flags.nominal_backing_structure;
-                    },
-                    .record, .empty_record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => return false,
-                },
-                .flex => return !resolved.desc.flags.bounded_row_ext,
-                .rigid, .field_presence, .err => return false,
-            }
-        }
-        base.invariant("checker invariant violated: a tag row's extension chain is cyclic", .{});
     }
 
     /// Retain the checked representatives of a record relation while its
@@ -4171,7 +4119,7 @@ const Unifier = struct {
     fn memberBinding(self: *Self, binder: Var, payload: Var) bool {
         const a = self.types_store.resolveVarWord(binder);
         const b = self.types_store.resolveVarWord(payload);
-        return a.desc_idx == b.desc_idx or (self.isPlainFlex(a) and !a.word.requiresRowKind() and
+        return a.sameClassAs(b) or (self.isPlainFlex(a) and !a.word.requiresRowKind() and
             self.storedContentMerge(a, b) != null);
     }
 
@@ -4229,7 +4177,7 @@ const Unifier = struct {
         }
         if (path.items.len != runs.len) return false;
         const end = store.resolveVarWord(part.var_);
-        if (!self.isPlainFlex(end) or end.word.rank != rank or end.word.flags().frozen or end.desc_idx == tail_word.desc_idx) return false;
+        if (!self.isPlainFlex(end) or end.word.rank != rank or end.word.flags().frozen or end.sameClassAs(tail_word)) return false;
         if (end.word.flags().deferred_callable or tail_word.word.flags().deferred_callable) return false;
 
         // A single run is `relateMember`'s to bind.

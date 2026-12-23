@@ -785,7 +785,7 @@ fn requestVar(self: *TypeWriter, writer: *ByteWrite, var_: Var, context: TypeCon
     }
 
     if (self.row_value_display) |display| {
-        if (display.value == resolved.var_) {
+        if (resolved.isRootedAt(display.value)) {
             try self.writeRowName(writer, display.row, root_var);
             return true;
         }
@@ -1482,7 +1482,7 @@ pub fn writeTagGet(self: *TypeWriter, tag: Tag, root_var: Var) error{ OutOfMemor
 fn collectLiteralDispatcher(self: *TypeWriter, root: Var, literal: types_mod.Flex.Literal) error{OutOfMemory}!void {
     if (self.omit_literal_conversion_constraints or self.omitted_dispatcher == root) return;
     for (self.literal_dispatchers.items) |existing| {
-        if (existing.var_ == root) return;
+        if (types_mod.sameOccurrence(existing.var_, root)) return;
     }
     try self.literal_dispatchers.append(.{ .var_ = root, .literal = literal });
 }
@@ -1503,7 +1503,7 @@ fn appendStaticDispatchConstraint(self: *TypeWriter, dispatcher_var: Var, constr
     if (@import("builtin").is_test) self.test_work += 1;
     if (self.omit_literal_conversion_constraints and constraint_to_add.origin == .from_literal) return;
     if (self.omitted_dispatcher) |omitted| {
-        if (self.types.resolveVar(dispatcher_var).var_ == omitted) return;
+        if (self.types.classHasRoot(dispatcher_var, omitted)) return;
     }
     const key = (@as(u64, @as(u32, @bitCast(constraint_to_add.fn_name))) << 32) | @backingInt(constraint_to_add.fn_var);
     if ((try self.constraint_keys.getOrPutContext(self.gpa, key, .{ .writer = self })).found_existing) return;
