@@ -15888,6 +15888,11 @@ requirements it copied for a receiver it shares with its definition apart
 from that receiver (`pending_scheme_requirement_dispatchers`), so those are
 pending choices too, and a use's deferred callables are linked before the
 signatures of its choices are read (Deferred requirement callables).
+Many functions can call methods on one outer receiver, and each function's
+quantified signature stays among the receiver's constraints. A quantified type
+no longer changes, so the unquantified classes it reaches are recorded the
+first time a walk enters it (`Check.quantified_outer_vars`), and a judgment
+that asks only about unquantified variables goes straight to those.
 
 A postponed site is judged again, against its settled scrutinee, by the
 scope whose method choice decides it:
@@ -25952,7 +25957,9 @@ relation and the evidence for the dropped requirement must still be recorded. A
 callable whose outer shape becomes known only later is held to it where the
 boundary relates the receiver's requirements or the receiver resolves. Once a scheme's public type is fixed, equivalent
 requirements whose only differences are private generalized variables collapse;
-public type variables remain identity anchors. Collapsing unifies the duplicate's
+public type variables remain identity anchors, and so does every variable the
+scheme does not quantify: it is an enclosing scope's own variable, one and the
+same in every use, so nothing it holds is part of the shape. Collapsing unifies the duplicate's
 callable with the retained one before dropping it, so the union-find records
 which retained private variable each dropped variable stands for: scheme-use
 pairs, nested evidence keys, and body expressions typed by the dropped callable
