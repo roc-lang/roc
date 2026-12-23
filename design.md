@@ -1962,7 +1962,11 @@ checker recovery. The recovery rules:
   literal pattern whose conversion fails, or a record-destructure binder that
   the kind-directed judgment cannot relate to its field (a closed nested
   record pattern missing a field, or a binder whose uses demand another
-  type). The binder judgment relates the binder to the field without
+  type before its field kind is decided). A binder whose field kind is
+  decided where the pattern meets its value is bound to its field there
+  (related pattern destructure binding, under Field Kinds), so a use that
+  demands another type is an ordinary mismatch reported at that use, and
+  the pattern's owner stays live. The binder judgment relates the binder to the field without
   poisoning either side, because the field is the destructured value's own
   type and the binder's class is shared with every use of the name, and it
   reports with the `record_destructure` context. Such a judgment can run at a
