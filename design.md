@@ -21086,9 +21086,10 @@ with that method's own requirements resolved the same way; a structural
 derivation where the owner registers none; a crashing dictionary where no
 value of the dispatcher can exist; and for a scope variable, a structural
 method over its descriptor for a method descriptors carry, required at the
-interface they carry it at (below), or else its scope's dictionary, adapted from the interface its scope's requirement names
-to the requirement's callable (Sealed Result Rows). A target's scheme
-variables its callable leaves open are fixed by relating each resolved
+interface they carry it at (below), or else its scope's dictionary, adapted
+from the interface its scope's requirement names to the requirement's
+callable (Sealed Result Rows). A target's scheme variables its callable
+leaves open are fixed by relating each resolved
 requirement's method back to the requirement's callable. A nominal override
 is instantiated at its method's interface:
 `is_eq` at `T, T -> Bool`, `to_hash` at `T, Hasher -> Hasher` with the
