@@ -2168,7 +2168,7 @@ pub const Builder = struct {
                     const literal_count = self.program.worker(procedure.target).literal_params;
                     const hidden = try self.program.arena.allocator().alloc(Word, procedure.bound.len + procedure.dicts.len + literal_count);
                     for (procedure.bound, hidden[0..procedure.bound.len]) |bound_ty, *desc| desc.* = try self.descWord(bound_ty);
-                    for (procedure.dicts, hidden[procedure.bound.len..][0..procedure.dicts.len]) |requirement, *dict| dict.* = try self.dictionaryOfTree(.{ .requirement = requirement }, .checked_error);
+                    for (procedure.dicts, hidden[procedure.bound.len..][0..procedure.dicts.len]) |requirement, *dict| dict.* = try self.dictionaryOfGraph(.{ .requirement = requirement }, .checked_error);
                     for (hidden[procedure.bound.len + procedure.dicts.len ..], 0..) |*literal, index| literal.* = try self.derivedLiteralArg(procedure.target, procedure.bound, @intCast(index));
                     try self.recipes.set(id.?, try self.dictionaryRecipe(procedure.entry, hidden));
                 },
@@ -8665,9 +8665,9 @@ pub const Builder = struct {
 
     /// The dictionary of `root`, resolved from its dispatcher's type
     /// (`Program.resolveRequirement`), with each method target's own
-    /// requirements resolved the same way (`Program.dictionaryTree`).
+    /// requirements resolved the same way (`Program.dictionaryGraph`).
     pub fn dictionaryFromType(self: *Builder, root: lower.DictRequirement) Allocator.Error!Word {
-        return try self.dictionaryOfTree(.{ .requirement = root }, .invariant);
+        return try self.dictionaryOfGraph(.{ .requirement = root }, .invariant);
     }
 
     /// What a dictionary tree holds for a requirement on a scope variable
@@ -8680,30 +8680,33 @@ pub const Builder = struct {
     /// checked error.
     const MissingScopeDictionary = enum { invariant, checked_error };
 
-    /// The dictionary of the requirement tree `root`: a target's dictionary
+    /// The dictionary of the requirement graph `root`: a target's dictionary
     /// is its entry capturing the descriptors of the types its scheme takes,
     /// its children's dictionaries, and literal thunks derived from those
-    /// types, each adapted to the callable its requirement names. A target a
-    /// back edge returns to is reserved before its children are built, so
-    /// the dictionaries of a requirement that reaches itself capture one
-    /// another (`materializeCallable`). Children follow their parents in the
-    /// tree, so building it from the last node builds every child first.
-    fn dictionaryOfTree(self: *Builder, root: lower.DictionaryRoot, missing: MissingScopeDictionary) Allocator.Error!Word {
-        const tree = try self.program.dictionaryTree(root);
-        const words = try self.allocator.alloc(?Word, tree.len);
+    /// types, each adapted to the callable its requirement names. Entries are
+    /// built in completion order, so a target's children are built before it,
+    /// and every requirement that shares a target takes the one dictionary
+    /// built for it. A target its own requirements lead back to is reserved
+    /// before its children are built, so the dictionaries of a requirement
+    /// that reaches itself capture one another (`materializeCallable`).
+    fn dictionaryOfGraph(self: *Builder, root: lower.DictionaryRoot, missing: MissingScopeDictionary) Allocator.Error!Word {
+        const graph = try self.program.dictionaryGraph(root);
+        const nodes = graph.nodes;
+        // Each entry's dictionary, at the callable its requirement names.
+        const words = try self.allocator.alloc(?Word, nodes.len);
         defer self.allocator.free(words);
         @memset(words, null);
-        // The reserved recipe of each target a back edge returns to.
-        const heads = try self.allocator.alloc(collections.OptionalId(Tables.RecipeId), tree.len);
-        defer self.allocator.free(heads);
-        for (tree, heads) |node, *head| head.* = switch (node.kind) {
-            .target => |target| if (target.recursive) .some(try self.recipes.reserve()) else .none,
-            .resolved, .back_edge => .none,
+        // Each target's dictionary at the target's own callable: the reserved
+        // recipe of one its requirements lead back to, and otherwise the
+        // dictionary built for it, null until it is.
+        const targets = try self.allocator.alloc(?Word, nodes.len);
+        defer self.allocator.free(targets);
+        for (nodes, targets) |node, *target_word| target_word.* = switch (node.kind) {
+            .target => |target| if (target.recursive) .{ .recipe = try self.recipes.reserve() } else null,
+            .resolved, .shared => null,
         };
-        var index = tree.len;
-        while (index > 0) {
-            index -= 1;
-            const node = tree[index];
+        for (graph.completion_order) |index| {
+            const node = nodes[index];
             words[index] = switch (node.kind) {
                 .resolved => |resolution| switch (resolution) {
                     .structural => |structural| try self.composeDictionary(try self.program.structuralWorker(self.module, structural.method), &.{try self.descWord(structural.over)}),
@@ -8715,7 +8718,7 @@ pub const Builder = struct {
                     .derived => invariant("a derived codec or map dictionary is resolved from a type alone, but checking records each with its plan at the dispatch it serves"),
                     .target, .callable_eval => invariant("a dictionary's target requirement is not a resolved node"),
                 },
-                .back_edge => |head| try self.adaptTargetDictionary(.{ .recipe = heads[head].get().? }, tree[head].kind.target, node.requirement.?.callable),
+                .shared => |head| try self.adaptTargetDictionary(targets[head].?, nodes[head].kind.target, node.requirement.?.callable),
                 .target => |target| blk: {
                     const worker = self.program.worker(target.target).*;
                     const bound = target.instance.bound;
@@ -8724,10 +8727,12 @@ pub const Builder = struct {
                     for (target.children, hidden[bound.len..][0..target.children.len]) |child, *dictionary| dictionary.* = words[child].?;
                     try self.derivedLiteralArgs(target.target, bound, hidden[bound.len + target.children.len ..]);
                     const entry = try self.program.targetEntry(target);
-                    const dictionary: Word = if (heads[index].get()) |head| head: {
-                        try self.recipes.set(head, try self.dictionaryRecipe(entry, hidden));
-                        break :head .{ .recipe = head };
-                    } else try self.composeDictionary(entry, hidden);
+                    if (targets[index]) |reserved| {
+                        try self.recipes.set(reserved.recipe, try self.dictionaryRecipe(entry, hidden));
+                    } else {
+                        targets[index] = try self.composeDictionary(entry, hidden);
+                    }
+                    const dictionary = targets[index].?;
                     break :blk if (node.requirement) |requirement| try self.adaptTargetDictionary(dictionary, target, requirement.callable) else dictionary;
                 },
             };

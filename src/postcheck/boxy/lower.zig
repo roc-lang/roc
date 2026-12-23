@@ -965,9 +965,9 @@ pub const RequirementResolution = union(enum) {
 /// scheme takes and the requirements of its dictionaries.
 pub const TargetInstance = struct { bound: []const TypeId, requirements: []const DictRequirement };
 
-/// One entry of a dictionary's requirement tree (`Program.dictionaryTree`).
+/// One entry of a dictionary's requirement graph (`Program.dictionaryGraph`).
 pub const DictionaryNode = struct {
-    /// The requirement this entry resolves; null for a tree's root target.
+    /// The requirement this entry resolves; null for a graph's root target.
     requirement: ?DictRequirement,
     kind: Kind,
 
@@ -975,9 +975,11 @@ pub const DictionaryNode = struct {
         /// A requirement no method target resolves.
         resolved: RequirementResolution,
         target: Target,
-        /// A requirement resolving to the target instance at this node, which
-        /// is on the path from the root: the dictionaries capture one another.
-        back_edge: u32,
+        /// A requirement resolving to the target instance at this earlier
+        /// node. When that target is still open where this entry is reached,
+        /// the dictionaries capture one another
+        /// (`DictionaryGraph.completion_order`).
+        shared: u32,
     };
 
     pub const Target = struct {
@@ -987,12 +989,22 @@ pub const DictionaryNode = struct {
         instance: TargetInstance,
         /// The node of each of `instance.requirements`.
         children: []const u32,
-        /// Whether a back edge returns to this target.
+        /// Whether this target's own requirements lead back to it.
         recursive: bool = false,
     };
 };
 
-/// Where a dictionary's requirement tree starts.
+/// The requirement graph of a dictionary (`Program.dictionaryGraph`).
+pub const DictionaryGraph = struct {
+    /// Every entry, each after the target that requires it. The root is first.
+    nodes: []const DictionaryNode,
+    /// The position of every entry, each target after the entries of its own
+    /// requirements. An entry that shares a target appears after that target
+    /// unless the target requires the entry, directly or not.
+    completion_order: []const u32,
+};
+
+/// Where a dictionary's requirement graph starts.
 pub const DictionaryRoot = union(enum) {
     requirement: DictRequirement,
     target: struct { target: WorkerId, instance: TargetInstance },
@@ -3827,13 +3839,14 @@ pub const Program = struct {
     }
 
     /// The requirements of the dictionary `root`, each method target's own
-    /// requirements resolved the same way, as a tree in pre-order. A target
-    /// instance appears once on a path: a requirement that resolves to one
-    /// already on its path is a back edge. Checking keeps the instances a
-    /// chain of requirements reaches finite, so the tree is too.
-    pub fn dictionaryTree(self: *Program, root: DictionaryRoot) Allocator.Error![]const DictionaryNode {
+    /// requirements resolved the same way. A target instance is one entry
+    /// however many requirements resolve to it, so methods that call one
+    /// another add an entry per call rather than one per path of calls.
+    /// Checking keeps the instances a chain of requirements reaches finite,
+    /// so the graph is too.
+    pub fn dictionaryGraph(self: *Program, root: DictionaryRoot) Allocator.Error!DictionaryGraph {
         var walk: DictionaryWalk = .{ .program = self };
-        defer walk.frames.deinit(self.allocator);
+        defer walk.deinit();
         switch (root) {
             .requirement => |requirement| try walk.visit(requirement),
             .target => |target| try walk.enter(null, target.target, null, target.instance),
@@ -3850,17 +3863,19 @@ pub const Program = struct {
             const done = walk.frames.pop().?;
             const entry = &walk.nodes.items[done.node];
             entry.kind.target.children = done.children.items;
+            try walk.complete(done.node);
         }
-        return walk.nodes.items;
+        return .{ .nodes = walk.nodes.items, .completion_order = walk.completion_order.items };
     }
 
     /// Whether the dictionary of `target` at the closed types `bound` holds a
     /// dictionary that captures itself.
     pub fn dictionaryCapturesItself(self: *Program, target: WorkerId, bound: []const TypeId) Allocator.Error!bool {
         const instance = try self.targetRequirements(target, bound);
-        for (try self.dictionaryTree(.{ .target = .{ .target = target, .instance = instance } })) |node| switch (node.kind) {
+        const graph = try self.dictionaryGraph(.{ .target = .{ .target = target, .instance = instance } });
+        for (graph.nodes) |node| switch (node.kind) {
             .target => |entry| if (entry.recursive) return true,
-            .resolved, .back_edge => {},
+            .resolved, .shared => {},
         };
         return false;
     }
@@ -3868,7 +3883,22 @@ pub const Program = struct {
     const DictionaryWalk = struct {
         program: *Program,
         nodes: std.ArrayList(DictionaryNode) = .empty,
+        completion_order: std.ArrayList(u32) = .empty,
         frames: std.ArrayList(Frame) = .empty,
+        /// The node of each target instance entered so far.
+        entered: std.HashMapUnmanaged(Instance, u32, InstanceContext, std.hash_map.default_max_load_percentage) = .empty,
+
+        const Instance = struct { target: WorkerId, bound: []const TypeId };
+
+        const InstanceContext = struct {
+            pub fn hash(_: InstanceContext, instance: Instance) u64 {
+                return std.hash.Wyhash.hash(@backingInt(instance.target), std.mem.sliceAsBytes(instance.bound));
+            }
+
+            pub fn eql(_: InstanceContext, a: Instance, b: Instance) bool {
+                return a.target == b.target and std.mem.eql(TypeId, a.bound, b.bound);
+            }
+        };
 
         const Frame = struct {
             node: u32,
@@ -3876,8 +3906,24 @@ pub const Program = struct {
             children: std.ArrayList(u32) = .empty,
         };
 
+        fn deinit(self: *DictionaryWalk) void {
+            self.frames.deinit(self.program.allocator);
+            self.entered.deinit(self.program.allocator);
+        }
+
         fn arena(self: *DictionaryWalk) Allocator {
             return self.program.arena.allocator();
+        }
+
+        /// Record that the entry at `node` and everything it requires has
+        /// been added.
+        fn complete(self: *DictionaryWalk, node: u32) Allocator.Error!void {
+            try self.completion_order.append(self.arena(), node);
+        }
+
+        /// Add an entry that requires nothing more.
+        fn addComplete(self: *DictionaryWalk, node: DictionaryNode) Allocator.Error!void {
+            try self.complete(try self.add(node));
         }
 
         /// Add `node`, a child of the target on top of the path.
@@ -3895,18 +3941,22 @@ pub const Program = struct {
                 // The wrapper's value is the method: the wrapper takes the
                 // instantiation relating the entry's type to the callable.
                 .callable_eval => |eval| try self.enter(requirement, eval.wrapper, eval.entry, try self.program.instantiateTarget(eval.wrapper, try self.program.entryFormal(eval.entry), requirement.callable)),
-                .structural, .crash, .scope_variable, .derived => _ = try self.add(.{ .requirement = requirement, .kind = .{ .resolved = resolution } }),
+                .structural, .crash, .scope_variable, .derived => try self.addComplete(.{ .requirement = requirement, .kind = .{ .resolved = resolution } }),
             }
         }
 
         fn enter(self: *DictionaryWalk, requirement: ?DictRequirement, target: WorkerId, entry: ?WorkerId, instance: TargetInstance) Allocator.Error!void {
-            for (self.frames.items) |frame| {
-                const on_path = &self.nodes.items[frame.node].kind.target;
-                if (on_path.target != target or !std.mem.eql(TypeId, on_path.instance.bound, instance.bound)) continue;
-                on_path.recursive = true;
-                _ = try self.add(.{ .requirement = requirement, .kind = .{ .back_edge = frame.node } });
+            const entered = try self.entered.getOrPut(self.program.allocator, .{ .target = target, .bound = instance.bound });
+            if (entered.found_existing) {
+                const head = entered.value_ptr.*;
+                const is_open = for (self.frames.items) |frame| {
+                    if (frame.node == head) break true;
+                } else false;
+                if (is_open) self.nodes.items[head].kind.target.recursive = true;
+                try self.addComplete(.{ .requirement = requirement, .kind = .{ .shared = head } });
                 return;
             }
+            entered.value_ptr.* = @intCast(self.nodes.items.len);
             const node = try self.add(.{ .requirement = requirement, .kind = .{ .target = .{
                 .target = target,
                 .entry = entry,
@@ -3924,13 +3974,13 @@ pub const Program = struct {
         return try self.store.intern(.{ .function = .{ .args = entry_worker.params, .ret = entry_worker.ret, .effectful = false } });
     }
 
-    /// The erased entry of the dictionary a requirement tree's target node
+    /// The erased entry of the dictionary a requirement graph's target node
     /// builds.
     pub fn targetEntry(self: *Program, target: DictionaryNode.Target) Allocator.Error!WorkerId {
         return target.entry orelse try self.methodEntryWorker(target.target);
     }
 
-    /// The function type of the dictionary a requirement tree's target node
+    /// The function type of the dictionary a requirement graph's target node
     /// builds, over the target's scheme variables.
     pub fn targetFormal(self: *Program, target: DictionaryNode.Target) Allocator.Error!TypeId {
         return try self.entryFormal(target.entry orelse target.target);
