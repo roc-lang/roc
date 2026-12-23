@@ -37232,8 +37232,8 @@ failure.
 
 A shared library's host is prelinked as one (`-shared`, `-dylib`, `/dll`),
 exporting the provides and the host inputs' own exports, with its windows in
-sections of the host as a Mach-O or COFF program binary's are, so its key waits
-for the provides' layouts in every format. An ELF shared host's generated
+sections of the host as a Mach-O or COFF program binary's are, so its key covers
+the provides' layouts in every format. An ELF shared host's generated
 object also carries one absolute word against its reserve, whose relocation
 makes LLD write a dynamic relocation table; the patch link places a new
 table after the app's code holding the host's entries and one relative
@@ -37410,8 +37410,11 @@ error. For ELF PIE/shared hosts, macOS and Windows the
 windows are sections of the host itself, a procedure's 16 bytes of code for a
 long jump and a value's layout size of writable data, where the pointers in
 the copied value can be relocated; which provides are procedures and how
-large the values are is part of the host's key, read from the program's
-images, so those hosts' lookups wait for them and nothing is ever too large.
+large the values are is part of the host's key, so nothing is ever too large.
+A procedure's window has one size, so when every provide is a procedure the
+checked platform module, which completes before the app is checked, tells the
+layouts (`Coordinator.platform_checked_observer`). Otherwise the program's
+images do, and the host's lookup waits for them.
 The object also reserves what the patch link appends: in an ELF host room
 in the host's first segment for a program header table with spare entries, on macOS
 a header pad for the app's segment load commands; on Windows the prelink's
@@ -37445,9 +37448,13 @@ other unresolved name is a compiler invariant.
 
 **The link.** The output is created in the destination directory when the
 build starts (an anonymous file on Linux, a temporary name elsewhere), and a
-background job hashes the host inputs, looks the host up and copies it into
-the output while the program compiles;
-on a miss the link step prelinks the host. The link then walks atoms from
+background job (`HostJob`) hashes the host inputs, looks the host up, on a
+miss prelinks and files it, and copies it into the output, while the program
+compiles. The record of a host it linked goes to a scratch file and is mapped
+from there, as a cached one is from the cache, so the build holds no host in
+its own memory. The job reports nothing: the link step waits for it, then
+reports what the linker said and any failure, so a program that does not check
+reports only that. The link then walks atoms from
 the `provides` symbols, places the reached images after the host at
 addresses that are a function of their content digests (in an ELF link,
 each run of an image's consecutive reached atoms keeps its bytes together
@@ -37600,20 +37607,17 @@ The section headers of `__eh_frame` and `__unwind_info` then point into the
 room.
 
 The room's size is a class: 64 KiB times a power of 4. The class is part of
-the host's key. The room holds the host's own tables and the program's.
-What the program reaches does not depend on the host, since an import
-resolves to an image's export before the host's symbol. So a link reaches
-the program and plans the records it keeps before it looks the host up,
-and binds the imports no image defines once the host is known. The
-program's tables are then exactly its kept records and an `__unwind_info`
-entry for each of their FDEs. The link starts from the smallest class that
-holds them. The host's
-tables are known only once the host is linked, and they do not depend on
-the room, which follows the host's code. So the host record stores how much
-of the room they take. When they leave too little for the program's tables,
-the link moves to the class that holds both, whether the host came from the
-cache or from a fresh link. A host links once unless its own tables do not
-fit beside the program's in the first class.
+the host's key. The room holds the host's own tables and the program's. Every
+host is linked at one class first, a 1 MiB room (`first_unwind_class`), so
+the host does not wait for the program, and one link of it serves every
+program whose tables fit. What the program reaches does not depend on the
+host, since an import resolves to an image's export before the host's symbol,
+so the program's tables are exactly its kept records and an `__unwind_info`
+entry for each of their FDEs. The host record stores how much of the room the
+host's own tables take, which do not depend on the room, as it follows the
+host's code. When a program's tables do not fit beside them, the link step
+moves to the smallest class that holds both and finds or links the host of
+that class.
 
 A Mach-O object stores an FDE's address and length as 8-byte fields. The
 linker reads a 4-byte address that carries no relocation as unsigned. An

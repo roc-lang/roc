@@ -1124,6 +1124,16 @@ test "the host link object defines windows and trampolines" {
     try std.testing.expectEqual(@as(i64, -4), alloc_site.addend);
 }
 
+test "every program takes the first unwind class until its tables outgrow it" {
+    const first = unwindClassSize(first_unwind_class);
+    try std.testing.expectEqual(@as(u64, 1 << 20), first);
+    try std.testing.expectEqual(@as(?UnwindClass, first_unwind_class), unwindClass(0));
+    try std.testing.expectEqual(@as(?UnwindClass, first_unwind_class), unwindClass(first));
+    try std.testing.expectEqual(@as(?UnwindClass, first_unwind_class + 1), unwindClass(first + 1));
+    try std.testing.expectEqual(@as(?UnwindClass, max_unwind_class), unwindClass(unwindClassSize(max_unwind_class)));
+    try std.testing.expectEqual(@as(?UnwindClass, null), unwindClass(unwindClassSize(max_unwind_class) + 1));
+}
+
 test "an executable whose load commands or link-edit data overrun it does not parse" {
     var bytes: [0x1100]u8 align(8) = @splat(0);
     const Command = struct {
