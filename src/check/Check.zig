@@ -16663,17 +16663,17 @@ fn ensureBuiltinNominalDeclEntries(self: *Self) Allocator.Error!void {
     self.var_map.clearRetainingCapacity();
     const first_new_var: usize = @intCast(self.types.len());
 
-    inline for (CIR.builtin_type_specs) |spec| {
-        try copy_import.ensureNominalDeclForStatement(
-            &builtin_env.types,
-            self.types,
-            @backingInt(@field(indices, spec.type_field)),
-            &self.var_map,
-            builtin_env,
-            self.cir,
-            self.gpa,
-        );
-    }
+    var statements: [CIR.builtin_type_specs.len]u32 = undefined;
+    inline for (CIR.builtin_type_specs, &statements) |spec, *statement| statement.* = @backingInt(@field(indices, spec.type_field));
+    try copy_import.ensureNominalDeclsForStatements(
+        &builtin_env.types,
+        self.types,
+        &statements,
+        &self.var_map,
+        builtin_env,
+        self.cir,
+        self.gpa,
+    );
 
     try self.postProcessCopiedVars(first_new_var, Region.zero());
 }
@@ -55329,10 +55329,10 @@ fn importedOwnerContextSubstitutions(
 
     self.var_map.clearRetainingCapacity();
     const first_new_var: usize = @intCast(self.types.len());
-    try copy_import.ensureNominalDeclForStatement(
+    try copy_import.ensureNominalDeclsForStatements(
         &source_env.types,
         self.types,
-        owner_statement,
+        &.{owner_statement},
         &self.var_map,
         source_env,
         self.cir,
