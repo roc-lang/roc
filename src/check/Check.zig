@@ -72565,7 +72565,7 @@ test "every checker frame stack and frame's own storage is checked for balance" 
     }
 }
 
-test "a dispatch state repeats a row label exactly when the canonical key writer reports a row" {
+test "structure walks find a repeated row label exactly when the canonical key writer reports a row" {
     const TestEnv = @import("test/TestEnv.zig");
     var test_env = try TestEnv.initExprOpen("RowLabelRepeats", "1.U64");
     defer test_env.deinit();
@@ -72610,6 +72610,9 @@ test "a dispatch state repeats a row label exactly when the canonical key writer
         fn expectAgreement(checker_: *Self, receiver: Var, fn_var: Var, expected: bool) (Allocator.Error || error{TestExpectedEqual})!void {
             try std.testing.expectEqual(expected, try writerReports(checker_, receiver, fn_var));
             try std.testing.expectEqual(expected, try checker_.dispatchStateRepeatsRowLabel(receiver, fn_var));
+            // Each callable below reaches every repeating row its case
+            // builds. The second answer reads what the first one settled.
+            for (0..2) |_| try std.testing.expectEqual(expected, try checker_.generalizedSchemeHasDeduplicationWork(fn_var));
         }
     };
     const empty_tags = try store.freshFromContent(.{ .structure = .empty_tag_union });
@@ -72649,6 +72652,28 @@ test "a dispatch state repeats a row label exactly when the canonical key writer
         const receiver = try Case.tagRow(store, &.{a}, try store.fresh());
         const other = try Case.tagRow(store, &.{a}, empty_tags);
         try Case.expectAgreement(checker, receiver, try Case.callable(store, other), false);
+    }
+    // `[A, ..tail]` settles; giving `tail` another `[A]` forgets that.
+    {
+        const tail = try store.fresh();
+        const fn_var = try Case.callable(store, try Case.tagRow(store, &.{a}, tail));
+        try Case.expectAgreement(checker, fn_var, fn_var, false);
+        try std.testing.expect(store.isSettled(fn_var));
+        try store.setVarContent(tail, store.resolveVar(try Case.tagRow(store, &.{a}, empty_tags)).desc.content);
+        try Case.expectAgreement(checker, fn_var, fn_var, true);
+    }
+    // One identity with two method requirements is work for deduplication and
+    // no row at all.
+    {
+        const requirement: StaticDispatchConstraint = .{
+            .fn_name = a,
+            .fn_var = try Case.callable(store, try store.fresh()),
+            .origin = .method_call,
+        };
+        const methods = try store.appendStaticDispatchConstraints(&.{ requirement, requirement });
+        const fn_var = try Case.callable(store, try store.freshFromContent(.{ .flex = Flex.init().withConstraints(methods) }));
+        try std.testing.expect(!try checker.dispatchStateRepeatsRowLabel(fn_var, fn_var));
+        try std.testing.expect(try checker.generalizedSchemeHasDeduplicationWork(fn_var));
     }
 }
 

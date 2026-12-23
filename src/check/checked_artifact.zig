@@ -7241,6 +7241,10 @@ pub const CheckedTypeStore = struct {
         source: CheckedTypeId,
         substitution: *CheckedTypeSubstitution,
     ) Allocator.Error!union(enum) { done: CheckedTypeId, clone: struct { target: CheckedTypeId, snapshot: CheckedTypePayloadBuild } } {
+        // Every formal is a variable, so a root settled to reach none is its
+        // own image.
+        if (self.rootIdentity(source) == .free) return .{ .done = source };
+
         // A formal is matched by identity: an earlier substitution that
         // passed over a variable it did not bind cloned it as a synthetic
         // root naming the variable as its identity origin, so a scheme's
@@ -9615,7 +9619,8 @@ pub const CheckedTypeSubstitution = struct {
     /// image.
     independent: ?*const CheckedTypeSet = null,
 
-    /// `formals` and `actuals` must outlive the substitution.
+    /// Every formal is a flex or rigid variable. `formals` and `actuals` must
+    /// outlive the substitution.
     pub fn init(
         allocator: Allocator,
         formals: []const CheckedTypeId,
@@ -9648,7 +9653,13 @@ pub const CheckedTypeSubstitution = struct {
     fn boundActual(self: *CheckedTypeSubstitution, store: *const CheckedTypeStore, source: CheckedTypeId) Allocator.Error!?CheckedTypeId {
         if (self.formal_origins.items.len != self.formals.len) {
             try self.formal_origins.ensureTotalCapacityPrecise(self.images.allocator, self.formals.len);
-            for (self.formals) |formal| self.formal_origins.appendAssumeCapacity(store.identityOrigin(formal));
+            for (self.formals) |formal| {
+                std.debug.assert(switch (store.payloadTag(formal)) {
+                    .flex, .rigid => true,
+                    .pending, .field_kind, .err, .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union => false,
+                });
+                self.formal_origins.appendAssumeCapacity(store.identityOrigin(formal));
+            }
         }
         const index = std.mem.indexOfScalar(CheckedTypeId, self.formal_origins.items, store.identityOrigin(source)) orelse return null;
         return self.actuals[index];
@@ -25009,7 +25020,7 @@ fn publishLiteralArgumentRoots(
             switch (ref) {
                 .template => |tref| {
                     if (tref.artifact.eql(owner)) {
-                        const template = templates_.templates.items()[@backingInt(tref.template)];
+                        const template = &templates_.templates.items()[@backingInt(tref.template)];
                         const key: SchemeKey = .{ .template = @backingInt(tref.template) };
                         return .{
                             .key = key,
@@ -25020,7 +25031,7 @@ fn publishLiteralArgumentRoots(
                     }
                     const view = views.viewForKey(tref.artifact) orelse return null;
                     const table = view.checked_procedure_templates;
-                    const template = table.get(tref.template);
+                    const template = &table.templates.items()[@backingInt(tref.template)];
                     return .{
                         .key = null,
                         .obligations = table.literal_requirements_pool.items()[template.literal_requirements.start..][0..template.literal_requirements.len],
@@ -25029,7 +25040,7 @@ fn publishLiteralArgumentRoots(
                     };
                 },
                 .scope => |id| {
-                    const scope = templates_.dispatch_scopes.items()[@backingInt(id)];
+                    const scope = &templates_.dispatch_scopes.items()[@backingInt(id)];
                     const key: SchemeKey = .{ .scope = @backingInt(id) };
                     return .{
                         .key = key,
@@ -25077,7 +25088,7 @@ fn publishLiteralArgumentRoots(
     // Edges are visited in rounds, each in edge order: an edge whose callee
     // grows is revisited later in the same round when it comes after the
     // edge that grew it, and in the next round otherwise. The first round
-    // visits every edge.
+    // visits every edge, so it walks the list and queues nothing.
     const EdgeOrder = struct {
         fn order(_: void, a: u32, b: u32) std.math.Order {
             return std.math.order(a, b);
@@ -25091,9 +25102,12 @@ fn publishLiteralArgumentRoots(
     defer in_this_round.deinit(allocator);
     var in_next_round = try std.DynamicBitSetUnmanaged.initEmpty(allocator, edges.items.len);
     defer in_next_round.deinit(allocator);
-    for (0..edges.items.len) |edge_index| try this_round.push(allocator, @intCast(edge_index));
+    var first_round_visited: u32 = 0;
     while (true) {
-        const edge_index = this_round.pop() orelse {
+        const edge_index = if (first_round_visited < edges.items.len) index: {
+            defer first_round_visited += 1;
+            break :index first_round_visited;
+        } else this_round.pop() orelse {
             if (next_round.items.len == 0) break;
             for (next_round.items) |next| {
                 in_next_round.unset(next);
@@ -25105,7 +25119,7 @@ fn publishLiteralArgumentRoots(
         };
         in_this_round.unset(edge_index);
         {
-            const edge = edges.items[edge_index];
+            const edge = &edges.items[edge_index];
             const args = &edge_args.items[edge_index];
             const callee = resolveCallee(edge.callee, owner_artifact, templates, &scope_states, import_views) orelse continue;
             if (args.items.len >= callee.obligations.len) continue;
@@ -25370,10 +25384,7 @@ fn publishLiteralArgumentRoots(
                 });
                 if (arg == .root) {
                     const id: ComptimeRootId = @fromBackingInt(@intCast(@as(u32, @intCast(first_root + arg.root))));
-                    for (holders.items) |template_index| {
-                        const list = &demand[template_index];
-                        if (!sliceContains(ComptimeRootId, list.items, id)) try list.append(allocator, id);
-                    }
+                    for (holders.items) |template_index| try demand[template_index].append(allocator, id);
                 }
             }
             const entry: LiteralEdgeEntry = .{
@@ -25410,7 +25421,10 @@ fn publishLiteralArgumentRoots(
         for (templates.templates.items()[0..template_count], demand) |*template, list| {
             const start: u32 = @intCast(demand_pool.items.len);
             std.sort.pdq(ComptimeRootId, list.items, {}, comptimeRootIdLessThan);
-            try demand_pool.appendSlice(allocator, list.items);
+            // Several edges of one template can supply one root.
+            for (list.items, 0..) |id, index| {
+                if (index == 0 or id != list.items[index - 1]) try demand_pool.append(allocator, id);
+            }
             template.literal_argument_demand = .{ .start = start, .len = @intCast(demand_pool.items.len - start) };
         }
         templates.literal_argument_demand_pool.deinit(allocator);
