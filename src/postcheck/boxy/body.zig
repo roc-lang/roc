@@ -660,6 +660,11 @@ const LocalProcScope = struct {
 /// A `literal_argument` root of a module, whose thunk a body composes once.
 const RootThunkKey = struct { module: ModuleIndex, root: checked.ComptimeRootId };
 
+/// The position of each literal argument of a worker's scope by the literal
+/// and its type in that scope's variables, which name it uniquely (design.md
+/// "Literal Arguments").
+const OwnLiterals = std.AutoHashMapUnmanaged(struct { site: checked.LiteralSite, ty: TypeId }, u32);
+
 /// A destructuring scheme alias's lookup being lowered at a use of a name it
 /// binds (`Builder.destructured_use`).
 const DestructuredUse = struct { module: ModuleIndex, lookup: ExprId, use: ExprId };
@@ -760,6 +765,9 @@ pub const Builder = struct {
     layout: Tables.InputLayout = .{},
     /// The thunk composed for each `literal_argument` root this body reads.
     root_thunks: std.AutoHashMapUnmanaged(RootThunkKey, Word) = .empty,
+    /// The literal arguments of this worker's scope, once an instantiation
+    /// derived from its types reads them (`ownLiterals`).
+    own_literals: ?OwnLiterals = null,
     /// While lowering a destructuring scheme alias's declaration at a use
     /// of a name it binds: its lookup is instantiated at that use, whose
     /// edge checking recorded (design.md "Polymorphic Constants").
@@ -1118,6 +1126,7 @@ pub const Builder = struct {
         self.recursive_slots.deinit(self.allocator);
         self.declared_captures.deinit(self.allocator);
         self.root_thunks.deinit(self.allocator);
+        if (self.own_literals) |*own| own.deinit(self.allocator);
         self.type_descs.deinit(self.allocator);
         self.product_shapes.deinit(self.allocator);
         self.constant_slots.deinit(self.allocator);
@@ -2181,7 +2190,7 @@ pub const Builder = struct {
                     const hidden = try self.program.arena.allocator().alloc(Word, procedure.bound.len + procedure.dicts.len + literal_count);
                     for (procedure.bound, hidden[0..procedure.bound.len]) |bound_ty, *desc| desc.* = try self.descWord(bound_ty);
                     for (procedure.dicts, hidden[procedure.bound.len..][0..procedure.dicts.len]) |requirement, *dict| dict.* = try self.dictionaryOfTree(.{ .requirement = requirement }, .checked_error);
-                    for (hidden[procedure.bound.len + procedure.dicts.len ..], 0..) |*literal, index| literal.* = try self.derivedLiteralArg(procedure.target, procedure.bound, @intCast(index));
+                    try self.derivedLiteralArgs(procedure.target, procedure.bound, hidden[procedure.bound.len + procedure.dicts.len ..]);
                     try self.recipes.set(id.?, try self.dictionaryRecipe(procedure.entry, hidden));
                 },
                 // The local procedure's immortal callable is the override.
@@ -5286,24 +5295,65 @@ pub const Builder = struct {
     }
 
     /// The literal arguments of `worker` whose scheme takes `bound`, for an
-    /// instantiation checking recorded no edge for: a thunk per literal requirement
-    /// of each of its scopes, converting the literal at those types
-    /// (`WorkerKey.literal_thunk`), captured scopes' after its own.
+    /// instantiation checking recorded no edge for, captured scopes' after
+    /// its own (design.md "Literal Arguments"): all of them, or those of its
+    /// innermost scopes that `out` holds. A literal requirement this
+    /// body's own scope has at the same type is that scope's literal
+    /// argument; any other is at a type naming no variable of this body, and
+    /// takes a thunk converting the literal there (`WorkerKey.literal_thunk`).
     pub fn derivedLiteralArgs(self: *Builder, worker_id: WorkerId, bound: []const TypeId, out: []Word) Allocator.Error!void {
         if (out.len == 0) return;
-        const entries = try self.program.literalThunks(self.allocator, worker_id, bound);
-        defer self.allocator.free(entries);
-        if (entries.len != out.len) invariant("a worker's literal arguments differ from its scopes' literal_requirements");
-        for (entries, out) |entry, *literal| literal.* = try self.composeDictionary(entry, &.{});
+        const owners = try self.scopeOwners(worker_id);
+        defer self.allocator.free(owners);
+        var filled: usize = 0;
+        for (owners) |owner| {
+            if (filled == out.len) break;
+            const scope = self.program.worker(owner).*;
+            const scope_bound = bound[0..scope.scheme_vars.len];
+            const requirements = scope.literal_scopes[0];
+            if (requirements.len > out.len - filled) invariant("a worker's literal arguments differ from its scopes' literal_requirements");
+            for (requirements, out[filled..][0..requirements.len], 0..) |requirement, *literal, index| {
+                literal.* = if (try self.ownLiteralAt(requirement, scope.module, .{ .module = scope.module, .vars = scope.scheme_vars, .bound = scope_bound })) |position|
+                    try self.literalInputWord(position)
+                else
+                    try self.composeDictionary(try self.program.literalThunkWorker(owner, scope_bound, @intCast(index)), &.{});
+            }
+            filled += requirements.len;
+        }
+        if (filled != out.len) invariant("a worker's literal arguments differ from its scopes' literal_requirements");
     }
 
-    /// Literal argument `index` of `worker_id` whose scheme takes `bound`,
-    /// derived as `derivedLiteralArgs` derives every one.
-    fn derivedLiteralArg(self: *Builder, worker_id: WorkerId, bound: []const TypeId, index: u32) Allocator.Error!Word {
-        const entries = try self.program.literalThunks(self.allocator, worker_id, bound);
-        defer self.allocator.free(entries);
-        if (index >= entries.len) invariant("a worker's literal arguments differ from its scopes' literal_requirements");
-        return try self.composeDictionary(entries[index], &.{});
+    /// The literal argument this worker's scope has for `requirement`'s
+    /// literal at the type `env` gives it, or null when it has none, which
+    /// only a type naming no variable of this body allows: checking forwards
+    /// each literal requirement at an open type to the scheme whose variables
+    /// the type names, one per literal and type.
+    fn ownLiteralAt(self: *Builder, requirement: checked.LiteralRequirement, module: ModuleIndex, env: types.Env) Allocator.Error!?u32 {
+        const own = try self.ownLiterals();
+        const ty = try self.program.rowNodesAsVariables(self.worker_id, try self.program.converter().convert(module, requirement.ty, env));
+        if (own.get(.{ .site = requirement.site, .ty = ty })) |position| return position;
+        if (!self.program.store.isVariableFree(ty)) invariant("a literal requirement derived at a type variable of this body has no literal argument in its scope");
+        return null;
+    }
+
+    /// The position of each literal argument of this worker's scope by its
+    /// literal and type, read once per body.
+    fn ownLiterals(self: *Builder) Allocator.Error!*const OwnLiterals {
+        if (self.own_literals) |*known| return known;
+        self.own_literals = .empty;
+        const own = &self.own_literals.?;
+        const worker = self.currentWorker().*;
+        const env = (try self.program.scopeEnv(self.worker_id)).*;
+        var position: u32 = 0;
+        for (worker.literal_scopes) |scope| for (scope) |requirement| {
+            const ty = try self.program.rowNodesAsVariables(self.worker_id, try self.program.converter().convert(worker.module, requirement.ty, env));
+            // An inner scope's argument for a literal its creator's scope
+            // also takes at that type is the same value.
+            const slot = try own.getOrPut(self.allocator, .{ .site = requirement.site, .ty = ty });
+            if (!slot.found_existing) slot.value_ptr.* = position;
+            position += 1;
+        };
+        return own;
     }
 
     /// The workers whose own scopes are the scopes of `worker_id`, innermost

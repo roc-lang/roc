@@ -17530,9 +17530,11 @@ method that recurses by dispatching on another method's result
 receiver of `is_odd`. The edge reuses the ancestor's selected method instance; it
 does not instantiate another copy of the same requirements. Checking records
 this recursive target explicitly, and call-edge evidence analysis emits a finite
-callable-based evidence recipe; Monotype derives the target's evidence from the
-concrete callable, relating each selected requirement target to its constraint
-callable to a fixpoint, which binds the receivers reached through those
+callable-based evidence recipe over the target procedure itself, whatever alias
+the method is bound to, since the edge instantiates no alias scheme; Monotype
+derives the target's evidence from the concrete callable, relating each
+selected requirement target to its constraint callable to a fixpoint, which
+binds the receivers reached through those
 callables. The ancestor's other requirements must still check successfully. A
 state equal to an ancestor's only up to renaming holds other variables, which
 inference may yet separate from the ancestor's, so its selection waits for them
@@ -21332,11 +21334,21 @@ it captures their dictionaries, after them.
 
 An instantiation checking recorded no edge for (a platform's call of the
 app's binding, a stored closure restored from a constant store, a target
-derived from its callable type) derives its literal arguments from its
-types as it derives its dictionaries: a *literal thunk* worker per
-literal requirement (`WorkerKey.literal_thunk`, keyed by the worker, the types its
-scheme takes, and the literal requirement), whose body enters the worker's scopes at
-those types with dictionaries resolved from types
+derived from its callable type) derives its literal arguments from its types
+as it derives its dictionaries (`Body.derivedLiteralArgs`). As a requirement
+on a variable of the body composing the instantiation takes the dictionary
+the body's own scope holds, a literal requirement at a type naming one takes
+the literal argument that scope has for the literal at that type. A literal
+and a type name one literal requirement of a scheme, and the scope has this
+one: such an instantiation restates one whose edge checking recorded in the
+scope. A recursive dispatch (`inner.depth()` in an unannotated method
+`depth` of `Chain`) reuses the instance of the edge it repeats, which
+forwarded each of its literal requirements at an open type to the scheme
+around it, a polymorphic constant's instance included. Any other literal
+requirement is at a type naming no variable, and takes a *literal thunk*
+worker (`WorkerKey.literal_thunk`, keyed by the worker, the types its scheme
+takes, and the literal requirement), whose body enters the worker's scopes
+at those types with dictionaries resolved from types
 (`Program.resolveRequirement`) and converts the literal there. Its frames
 compose their dictionaries at the first read too, so a derived codec or map
 requirement of a scope, which no conversion reads, is never resolved from a

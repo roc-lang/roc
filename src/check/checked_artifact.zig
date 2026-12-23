@@ -18175,6 +18175,30 @@ const EvidencePass = struct {
             .procedure => self.procedureEvidenceSchema(target),
             .local_proc, .structural, .callable_binding => null,
         };
+        if (record_idx) |idx| {
+            const record = self.module.moduleEnvConst().scheme_uses.items()[idx];
+            if (record.slot_kind == @backingInt(ModuleEnv.SchemeUseRecord.Slot.recursive_dispatch_target)) {
+                // The checker closed an exact concrete backedge and proved
+                // every requirement is determined by the target's callable,
+                // directly or through the callables of determined
+                // requirements. Publish its finite recipe instead of
+                // expanding it again. The recipe is the procedure's own, so
+                // an alias the method is bound to has no part in it: the
+                // backedge instantiates no scheme, the alias's included.
+                if (target.kind == .procedure and !self.procedureEvidenceDerivesFromCallable(target)) {
+                    checkedArtifactInvariant("recursive dispatch target did not have callable-derived evidence", .{});
+                }
+                var procedure = target;
+                procedure.alias = null;
+                return .{ .done = try self.internEvidenceNode(.{
+                    .target = procedure,
+                    .dispatcher_ty = .of(dispatcher_ty),
+                    .generated_codec_derivation = .of(generated_codec_derivation),
+                    .instantiation = .{ .callable = callable_ty.? },
+                    .nested = if (procedure_schema == .none) .{ .resolved = .{} } else .from_callable,
+                }) };
+            }
+        }
         if (target.alias != null) {
             // The dispatch edge instantiated the alias's scheme, whose
             // requirements are not the target's. Its record substitutes the
@@ -18196,23 +18220,6 @@ const EvidencePass = struct {
         }
         if (record_idx) |idx| {
             const record = self.module.moduleEnvConst().scheme_uses.items()[idx];
-            if (target.alias == null and record.slot_kind == @backingInt(ModuleEnv.SchemeUseRecord.Slot.recursive_dispatch_target)) {
-                // The checker closed an exact concrete backedge and proved
-                // every requirement is determined by the target's callable,
-                // directly or through the callables of determined
-                // requirements. Publish its finite recipe instead of
-                // expanding it again.
-                if (target.kind == .procedure and !self.procedureEvidenceDerivesFromCallable(target)) {
-                    checkedArtifactInvariant("recursive dispatch target did not have callable-derived evidence", .{});
-                }
-                return .{ .done = try self.internEvidenceNode(.{
-                    .target = target,
-                    .dispatcher_ty = .of(dispatcher_ty),
-                    .generated_codec_derivation = .of(generated_codec_derivation),
-                    .instantiation = .{ .callable = callable_ty.? },
-                    .nested = if (procedure_schema == .none) .{ .resolved = .{} } else .from_callable,
-                }) };
-            }
             if (self.node_by_record.get(idx)) |memoized| {
                 const existing = self.evidence_nodes.items[@backingInt(memoized)];
                 const checked_view = self.checked_types.store.view();
