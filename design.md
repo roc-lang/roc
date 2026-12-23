@@ -21232,6 +21232,17 @@ literal's own closed type, whose evidence names no scope, so a read of an
 unentered scope is a compiler invariant. A frame descriptor is never read: a
 frame's types are its environment.
 
+A frame records two scopes (`AliasScopes.Entered`): the one it was entered
+from, which holds its edge, and the one enclosing it, around its scheme's
+declaration. Its edge's evidence and forwarded literal arguments are read in
+the first. Evidence depths count the second, as checking counts them. The two
+differ for a local function used by a sibling: with `next` and `again` both
+declared in `pick`, `again`'s use of `next` enters `next`'s frame from
+`again`'s, and depth 1 in `next` names `pick`. A local function is used only
+within the scope declaring it, so its enclosing frame is the frame it is
+entered from or one enclosing that (`Body.declaringFrame`). A procedure's own
+frame has none.
+
 Literal frames retain checked substitutions rather than runtime call instances.
 Each demanded type reads its variables' actuals through those scoped
 substitutions before ordinary type conversion, including field kinds and
