@@ -8348,15 +8348,20 @@ it compares types (`InstGraph.specializationChoiceTypeViewForNode`), as the
 graph's relation freeze would give them; `items = match node { Leaf(_, x)
 => [x], Empty => [] }` reads `node` at `Leaf`'s `_` payload, which no
 instance of `items` fixes. A read that finds no instance is a compiler bug,
-with one exception:
-inspection's call of a `to_inspect` override whose owner takes type arguments
-(`T(a) -> Str`) computes the binding it is bound to in place
-(`InstanceRead.open_inspect_override`). Inspection reaches the owner at
-whatever arguments the inspected value has, in generic code too, where
-`Str.inspect` carries no requirement that could forward the instance to a
-caller, so no checked edge can name the instance at a closed type. The
-binding's body computes at the call the value an instance root at that type
-would store, and a `dbg` or `expect` in it runs there too.
+with one exception: an instance only inspection reaches is computed where it
+is read. Inspection calls a `to_inspect` override whose owner takes type
+arguments (`T(a) -> Str`) at whatever arguments the inspected value has, in
+generic code too, where `Str.inspect` carries no requirement that could
+forward an instance to a caller, so no checked edge can name at a closed type
+an instance the override leaves open in them: the binding the override is
+bound to, and every constant its body, or a function its body calls, reads at
+the owner's arguments (`empty` in `|g| g.items.concat(empty)`). Those are the
+constants among the uses' own literal requirements
+(`CheckedProcedureTemplateTable.inspectionLeavesInstanceOpen`). An edge or an
+owner without arguments can still give one of their instances a root, which
+every read at that type then restores. Otherwise the constant's body computes
+at the read the value an instance root at that type would store, and a `dbg`
+or `expect` in it runs there too.
 No global mutable state and no adapter or re-tagging wrapper exists. Each
 instance's stored functions are built at that closed instance, so their type
 descriptors are that instance's.

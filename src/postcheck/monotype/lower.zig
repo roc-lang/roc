@@ -9085,7 +9085,6 @@ const Builder = struct {
                 root_node,
                 &.{},
                 null,
-                .named,
             );
             const completed_fn = try graph.functionNodes(root_node);
             const completed_ret = DraftTypeCell.fromGraphNode(completed_fn.ret);
@@ -9305,7 +9304,7 @@ const Builder = struct {
             arg.* = .{ .local = local, .ty = arg_cell };
             arg_expr.* = try ctx.addExprWithTypeCell(arg_cell, .{ .local = local });
         }
-        const callee = try ctx.lowerCallableEvalBindingValueAtNode(view, template_id, try ctx.activeNodeFromType(fn_ty), evidence, null, .named);
+        const callee = try ctx.lowerCallableEvalBindingValueAtNode(view, template_id, try ctx.activeNodeFromType(fn_ty), evidence, null);
         const body = try ctx.addExprWithTypeCell(DraftTypeCell.fromSealed(fn_data.ret), .{ .call_value = .{
             .callee = callee,
             .args = try body_draft.addExprSpan(arg_exprs),
@@ -13342,6 +13341,16 @@ const Builder = struct {
             .import => |index| self.importModuleView(index),
             .relation => |index| self.relationModuleView(index),
         };
+    }
+
+    /// Whether an inspection of some type can read an instance of the
+    /// polymorphic constant `constant` of `view` that no compile-time root
+    /// holds (`CheckedProcedureTemplateTable.inspectionLeavesInstanceOpen`).
+    fn openInspectionReads(self: *Builder, view: ModuleView, constant: checked.ComptimeRootId) bool {
+        for (self.moduleViews()) |*reader| {
+            if (reader.templates.inspectionLeavesInstanceOpen(reader.method_registry, .{ .bytes = view.key.bytes }, constant)) return true;
+        }
+        return false;
     }
 
     /// The checked edge a codec edge of a function stored in `store_view`'s
@@ -17732,22 +17741,6 @@ const DraftCallableBindingCallee = struct {
     template: checked.CallableEvalTemplateId,
     fn_node: NodeId,
     evidence: []const SpecEvidence,
-    read: InstanceRead = .named,
-};
-
-/// How a read of a polymorphic constant finds the instance it reads
-/// (`restoredConstantInstance`).
-const InstanceRead = enum {
-    /// A compile-time root names the instance: the read's edge, or the
-    /// read's closed type.
-    named,
-    /// Inspection's call of a `to_inspect` override whose `T -> Str`
-    /// instance mentions the owner's type arguments: inspection reaches the
-    /// owner at whatever arguments the inspected value has, generic code
-    /// included, where no checked edge names them, so no root holds the
-    /// instance and the read computes the binding in place (design.md
-    /// "Polymorphic Constants").
-    open_inspect_override,
 };
 
 const ClosedDirectDraftSpecialization = struct {
@@ -43254,7 +43247,6 @@ const BodyContext = struct {
         request_fn_node: NodeId,
         evidence: []const SpecEvidence,
         use_edge: ?checked.LiteralEdge,
-        read: InstanceRead,
     ) Allocator.Error!DraftExprId {
         const raw = @backingInt(template_id);
         if (raw >= view.callable_eval_templates.templates.len) {
@@ -43271,7 +43263,7 @@ const BodyContext = struct {
             // compilation evaluated yet computes a monomorphic callable in
             // place.
             .pending, .unevaluated => {
-                if (try self.restoredConstantInstance(view, template.root, request_fn_node, use_edge, read)) |restored| return restored;
+                if (try self.restoredConstantInstance(view, template.root, request_fn_node, use_edge)) |restored| return restored;
                 return try self.lowerPendingCallableEvalBindingValueAtNode(view, template, root, request_fn_node, evidence);
             },
             .discarded, .expect, .runtime => Common.invariant("callable eval binding root output a non-callable payload"),
@@ -51694,7 +51686,6 @@ const BodyContext = struct {
                 request_fn_node,
                 edge.vector,
                 self.useEdge(site_expr),
-                .named,
             );
         }
         const edge = try self.evidenceForProcedureUseAtNode(proc, site_expr, root_evidence, request_fn_node, .body_lowering);
@@ -52160,9 +52151,10 @@ const BodyContext = struct {
     /// variable of that type at its one instantiation. Null, and the
     /// reader computes the constant at the read, exactly for a monomorphic
     /// constant (which has no instances), for the instance root's own
-    /// evaluation, and for a `.open_inspect_override` read. Any other read
-    /// that finds no instance is a compiler bug.
-    fn restoredConstantInstance(self: *BodyContext, view: ModuleView, constant: checked.ComptimeRootId, request_node: NodeId, edge: ?checked.LiteralEdge, read: InstanceRead) Allocator.Error!?DraftExprId {
+    /// evaluation, and for an instance only inspection reaches
+    /// (`openInspectionReads`). Any other read that finds no instance is a
+    /// compiler bug.
+    fn restoredConstantInstance(self: *BodyContext, view: ModuleView, constant: checked.ComptimeRootId, request_node: NodeId, edge: ?checked.LiteralEdge) Allocator.Error!?DraftExprId {
         const wrapper = view.entry_wrappers.lookupByRoot(constant) orelse return null;
         if (view.templates.constantInstanceRequirement(&view.templates.get(wrapper.template.template)) == null) return null;
         // An instance root's own evaluation computes the constant; it reads
@@ -52196,10 +52188,10 @@ const BodyContext = struct {
                 Common.invariant("a polymorphic constant's instance root is not evaluated before a program that reads it");
             }
         }
-        return switch (read) {
-            .open_inspect_override => null,
-            .named => Common.invariantFmt("a read of polymorphic constant root {d} names no instance (edge {s})", .{ @backingInt(constant), if (edge) |use_edge| @tagName(use_edge) else "none" }),
-        };
+        if (@import("builtin").mode == .debug and !self.builder.openInspectionReads(view, constant)) {
+            Common.invariantFmt("a read of polymorphic constant root {d} names no instance (edge {s})", .{ @backingInt(constant), if (edge) |use_edge| @tagName(use_edge) else "none" });
+        }
+        return null;
     }
 
     /// The Monotype of the type of a polymorphic constant's instance root
@@ -52318,7 +52310,7 @@ const BodyContext = struct {
         if (self.builder.comptimeValueReadDeclared(store_view, body.root)) {
             return self.declaredComptimeValueRead(store_view, body.root, DraftTypeCell.fromGraphNode(request_node), const_use);
         }
-        if (try self.restoredConstantInstance(store_view, body.root, request_node, use_edge, .named)) |restored| return restored;
+        if (try self.restoredConstantInstance(store_view, body.root, request_node, use_edge)) |restored| return restored;
         return try self.lowerConstBodyAtNode(store_view, eval, const_use, request_node, source_region_override, current_entry_root, evidence);
     }
 
@@ -60531,11 +60523,7 @@ const BodyContext = struct {
         // The binding's type may keep a variable a requirement is on: the
         // dispatch supplies it, as a read of the binding does.
         const edge = try self.deriveTargetEdge(&target_ctx, self.methodTargetSchema(lookup), evidence_source);
-        const read: InstanceRead = if (lookup.inspect_override) |use|
-            if (try lookup.view.types.rootHasIdentityVariables(use.callable_ty)) .open_inspect_override else .named
-        else
-            .named;
-        return .{ .callable_binding = .{ .module = binding.module, .template = binding.template, .fn_node = request_fn_node, .evidence = edge.vector, .read = read } };
+        return .{ .callable_binding = .{ .module = binding.module, .template = binding.template, .fn_node = request_fn_node, .evidence = edge.vector } };
     }
 
     /// The procedure callee a call of `slot` names. A computed callable's
@@ -60549,7 +60537,6 @@ const BodyContext = struct {
                 binding.fn_node,
                 binding.evidence,
                 null,
-                binding.read,
             ) },
             .callable_entry => |entry| .{ .value = try self.addExprWithTypeCell(
                 DraftTypeCell.fromGraphNode(entry.fn_node),

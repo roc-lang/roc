@@ -4725,14 +4725,16 @@ pub const Program = struct {
             const target_worker = self.worker(target).*;
             if (target_worker.literal_scopes.len != 0 and literal_requirement < target_worker.literal_scopes[0].len) {
                 const requirement = target_worker.literal_scopes[0][literal_requirement];
-                // A polymorphic constant's instance is never computed where
-                // it is read: it is the compile-time root of the constant at
-                // the instance's closed type.
+                // A polymorphic constant's instance is the compile-time root
+                // of the constant at the instance's closed type. An instance
+                // only inspection reaches has no root, and its thunk
+                // computes the constant (design.md "Polymorphic Constants").
                 if (requirement.site.kind == .constant_instance) {
                     const ty = try self.converter().convert(target_worker.module, requirement.ty, .{ .module = target_worker.module, .vars = target_worker.scheme_vars, .bound = bound });
-                    const instance = try self.constantInstance(requirement.site, ty) orelse
+                    if (try self.constantInstance(requirement.site, ty)) |instance| return try self.rootThunkEntry(instance.module, instance.root, ty);
+                    if (@import("builtin").mode == .debug and !self.openInspectionReads(requirement.site)) {
                         invariant("a polymorphic constant is read at a closed instance no compile-time root evaluates");
-                    return try self.rootThunkEntry(instance.module, instance.root, ty);
+                    }
                 }
             }
         }
@@ -4948,6 +4950,16 @@ pub const Program = struct {
             self.constant_instances = instances;
         }
         return self.constant_instances.?.get(.{ .module = site.module.bytes, .constant = site.node, .ty = ty });
+    }
+
+    /// Whether an inspection of some type can read an instance of the
+    /// polymorphic constant `site` names that no compile-time root holds
+    /// (`CheckedProcedureTemplateTable.inspectionLeavesInstanceOpen`).
+    fn openInspectionReads(self: *const Program, site: checked.LiteralSite) bool {
+        for (self.modules.views.items) |*reader| {
+            if (reader.view.checked_procedure_templates.inspectionLeavesInstanceOpen(reader.view.method_registry, site.module, site.constantRoot())) return true;
+        }
+        return false;
     }
 
     /// Whether this program evaluates compile-time root `root` of module
