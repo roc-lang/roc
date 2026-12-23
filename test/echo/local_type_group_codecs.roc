@@ -16,7 +16,7 @@ through = |n, v| {
 	Local := [L].{
 		encoder_for = |encoding| |_local, state| Str.encoder_for(encoding)(inner(7), state)
 	}
-	if (n == 0) Json.to_str({ v: v }) else "${Json.to_str([Local.L])} ${Json.to_str({ v: v })}"
+	if (n == 0) Json.to_str({ v: v }) else "${Json.to_str({ l: Local.L })} ${Json.to_str({ v: v })}"
 }
 
 # One local type's encoder selects another's.
@@ -31,17 +31,17 @@ paired = |n, v| {
 }
 
 # The parser's body calls back into the group.
-parsing = |n, v| {
+parsing = |n, v, input| {
 	Local := [L(Str)].{
 		parser_for = |encoding| |state| {
 			text = Str.parser_for(encoding)(state)?
-			Ok({ value: Local.L("${text.value} ${parsing(0, 7)}"), rest: text.rest })
+			Ok({ value: Local.L("${text.value} ${parsing(0, 7, input)}"), rest: text.rest })
 		}
 	}
 	if (n == 0) {
 		Json.to_str({ v: v })
 	} else {
-		match Json.parse("{\"inner\":\"p\"}") {
+		match Json.parse(input) {
 			Ok({ inner: Local.L(text) }) => "${text} ${Json.to_str({ v: v })}"
 			Err(_) => "bad"
 		}
@@ -85,7 +85,7 @@ main! = |_| {
 	echo!("${settled(0, 3.U8)} ${settled(1, 3.U8)} ${settled(1, 4.5)}\n")
 	echo!("${through(1, 3.U8)} ${through(1, 4.5)}\n")
 	echo!("${paired(1, 3.U8)} ${paired(1, 4.5)}\n")
-	echo!("${parsing(1, 3.U8)} ${parsing(1, 4.5)}\n")
+	echo!("${parsing(1, 3.U8, "{\"inner\":\"p\"}")} ${parsing(1, 4.5, "{\"inner\":\"q\"}")}\n")
 	echo!("${sharing(1, 3.U8).text} ${Json.to_str([sharing(0, 3.U8).local])} ${sharing(1, 3.U8).local.text()}\n")
 	echo!("${inspected(1, 3.U8)} ${inspected(1, 4.5)}\n")
 	echo!("${compared(0, 3.U8)} ${compared(1, 3.U8)}\n")

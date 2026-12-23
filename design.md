@@ -17547,7 +17547,11 @@ it unified with an enclosing-scope variable, which only rank adjustment
 proves—so the capture before generalization leaves such candidates owned by
 their root and `captureEscapedSchemeDispatchRequirements` decides them right
 after `generalize`: an escaped receiver is captured, a quantified one carries
-its own constraint into every instantiation. This is explicit producer data; no later
+its own constraint into every instantiation. A generated codec relation waits
+the same way while one of its inputs is at the boundary's own rank. In
+`f = |h| { g = |_| Json.to_str({ y: h(0) }); g({}) }` the codec's input is what
+`h` returns, which belongs to `f`, so `g`'s scheme takes the relation once
+adjustment proves it. This is explicit producer data; no later
 pass may recover ownership from reachability, creation order, rank shape, or
 source syntax. An explicit owner index lets each boundary consume only its own
 candidates instead of rescanning module-wide dispatch sites; the backing arena

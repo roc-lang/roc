@@ -3057,6 +3057,10 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type takes what its recursive functions need (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_type_group_codecs.roc", .exit = .success, .stdout_exact = local_type_group_codecs_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type takes what its recursive functions need (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_type_group_codecs.roc", .exit = .success, .stdout_exact = local_type_group_codecs_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type takes what its recursive functions need (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_type_group_codecs.roc", .exit = .success, .stdout_exact = local_type_group_codecs_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a local function encodes what a parameter of the function around it returns (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_codec_of_outer_result.roc", .exit = .success, .stdout_exact = local_codec_of_outer_result_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a local function encodes what a parameter of the function around it returns (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_codec_of_outer_result.roc", .exit = .success, .stdout_exact = local_codec_of_outer_result_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a local function encodes what a parameter of the function around it returns (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_codec_of_outer_result.roc", .exit = .success, .stdout_exact = local_codec_of_outer_result_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a local function encodes what a parameter of the function around it returns (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_codec_of_outer_result.roc", .exit = .success, .stdout_exact = local_codec_of_outer_result_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type reads local names for functions outside its function (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_method_names.roc", .exit = .success, .stdout_exact = local_method_names_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type reads local names for functions outside its function (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_method_names.roc", .exit = .success, .stdout_exact = local_method_names_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type reads local names for functions outside its function (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_method_names.roc", .exit = .success, .stdout_exact = local_method_names_stdout } } },
@@ -12455,12 +12459,20 @@ const local_method_names_stdout =
     \\
 ;
 
+/// `test/echo/local_codec_of_outer_result.roc`'s output.
+const local_codec_of_outer_result_stdout =
+    \\{"y":0} {"y":"s"}
+    \\{"y":{"a":1}}{"y":{"a":1}} {"y":["s"]}{"y":["s"]}
+    \\7 s
+    \\
+;
+
 /// `test/echo/local_type_group_codecs.roc`'s output.
 const local_type_group_codecs_stdout =
     \\{"v":3} {"inner":"{\"v\":7.0}"} {"v":3} {"inner":"{\"v\":7.0}"} {"v":4.5}
-    \\["{\"v\":7.0}"] {"v":3} ["{\"v\":7.0}"] {"v":4.5}
+    \\{"l":"{\"v\":7.0}"} {"v":3} {"l":"{\"v\":7.0}"} {"v":4.5}
     \\{"o":"[\"{\\\"v\\\":7.0}\"]"} {"v":3} {"o":"[\"{\\\"v\\\":7.0}\"]"} {"v":4.5}
-    \\p {"v":7.0} {"v":3} p {"v":7.0} {"v":4.5}
+    \\p {"v":7.0} {"v":3} q {"v":7.0} {"v":4.5}
     \\{"inner":"{\"y\":0.0}","v":3} ["{\"y\":0.0}"] {"y":0.0}
     \\[{"v":7.0}] {"v":3} [{"v":7.0}] {"v":4.5}
     \\other { local: seven, n: 1 }

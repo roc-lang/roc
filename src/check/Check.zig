@@ -53647,6 +53647,16 @@ fn refinableVarsEscapeRank(self: *Self, vars: *const collections.EpochBitSet(Var
     return false;
 }
 
+/// Whether a use could still refine a variable of `vars` that the boundary at
+/// `rank` created, if the variable outlives the boundary.
+fn refinableVarAtRank(self: *Self, vars: *const collections.EpochBitSet(Var, .insertion), rank: Rank) bool {
+    var iter = vars.constKeyIterator();
+    while (iter.next()) |var_| {
+        if (self.types.resolveVar(var_).desc.rank == rank and self.laterUseCanRefine(var_)) return true;
+    }
+    return false;
+}
+
 /// A codec's output error row is a constraint result, not an input to shape
 /// selection. Settled inputs can produce those constraints before the result
 /// generalizes, while the exact calls wait for final row settlement. Adds the
@@ -53712,12 +53722,13 @@ fn captureSchemeDispatchRequirements(
     const rank = env.rank();
     for (roots) |root| {
         const owner_chain = (self.scheme_requirement_candidate_chains_by_owner.fetchRemove(root.owner) orelse continue).value;
-        // Candidates whose receiver still carries this boundary's rank are
-        // undecided until generalization adjusts ranks: a receiver created
-        // here that unified with an enclosing-scope variable escapes only
-        // then. They stay owned by this root for the capture that runs
-        // after generalization, where an escaped receiver is captured and a
-        // quantified one carries its own constraint.
+        // Candidates whose receiver, or whose codec's input, still carries
+        // this boundary's rank are undecided until generalization adjusts
+        // ranks: a variable created here that unified with an enclosing-scope
+        // variable escapes only then. They stay owned by this root for the
+        // capture that runs after generalization, where an escaped receiver
+        // or codec is captured and a quantified receiver carries its own
+        // constraint.
         // Undecided candidates are relinked, in order, into the owner's
         // remaining chain.
         var undecided: ?SchemeRequirementCandidateChain = null;
@@ -53782,22 +53793,21 @@ fn captureSchemeDispatchRequirements(
                 // that scope's uses rather than this boundary's, so the
                 // relation escapes exactly as an outer-rank ordinary receiver
                 // does and needs an explicit requirement to reach them.
-                break :blk self.refinableVarsEscapeRank(&codec_relation_vars, rank);
+                if (self.refinableVarsEscapeRank(&codec_relation_vars, rank)) break :blk true;
+                // An input at this boundary's rank escapes when generalization
+                // finds that it unified with an enclosing scope's variable, as
+                // the result of calling a function parameter does.
+                if (boundary_codecs != null and self.refinableVarAtRank(&codec_relation_vars, rank)) {
+                    self.keepSchemeCandidateUndecided(&undecided, candidate_idx);
+                }
+                break :blk false;
             } else blk: {
                 if (receiver.desc.content != .flex) break :blk false;
                 if (receiver.desc.rank == .generalized) break :blk false;
                 break :blk switch (candidate.source) {
                     .creation => created: {
                         if (receiver.desc.rank == rank) {
-                            const candidates = self.scheme_requirement_candidates.items;
-                            if (undecided) |*chain| {
-                                candidates[chain.last].next_of_owner = .some(candidate_idx);
-                                candidates[candidate_idx].prev_of_owner = .some(chain.last);
-                                chain.last = candidate_idx;
-                            } else {
-                                candidates[candidate_idx].prev_of_owner = .none;
-                                undecided = .{ .first = candidate_idx, .last = candidate_idx };
-                            }
+                            self.keepSchemeCandidateUndecided(&undecided, candidate_idx);
                             break :created false;
                         }
                         break :created @backingInt(receiver.desc.rank) < @backingInt(rank);
@@ -53842,10 +53852,25 @@ fn captureSchemeDispatchRequirements(
     }
 }
 
+/// Leave a candidate its boundary's capture unlinked owned by the same root,
+/// in order.
+fn keepSchemeCandidateUndecided(self: *Self, undecided: *?SchemeRequirementCandidateChain, candidate_idx: u32) void {
+    const candidates = self.scheme_requirement_candidates.items;
+    if (undecided.*) |*chain| {
+        candidates[chain.last].next_of_owner = .some(candidate_idx);
+        candidates[candidate_idx].prev_of_owner = .some(chain.last);
+        chain.last = candidate_idx;
+    } else {
+        candidates[candidate_idx].prev_of_owner = .none;
+        undecided.* = .{ .first = candidate_idx, .last = candidate_idx };
+    }
+}
+
 /// `captureSchemeDispatchRequirements` after generalization adjusted ranks:
 /// every candidate the pre-generalization capture left undecided now has
-/// either an escaped receiver (captured) or a quantified one (dropped: the
-/// variable carries its own constraint into every instantiation).
+/// either an escaped receiver or codec input (captured) or a quantified one
+/// (dropped: a receiver carries its own constraint into every instantiation,
+/// and nothing outside the definition can refine a codec's input).
 fn captureEscapedSchemeDispatchRequirements(
     self: *Self,
     roots: []const BoundaryRoot,
@@ -53875,7 +53900,8 @@ fn assertSchemeRequirementBoundaryQuiescent(self: *const Self, roots: []const Bo
 }
 
 /// Before generalization a boundary is quiescent when only rank-undecided
-/// creation candidates remain for its roots.
+/// candidates remain for its roots: codecs, and created relations on a
+/// receiver of the boundary's own rank.
 fn assertSchemeRequirementBoundaryDecided(self: *const Self, roots: []const BoundaryRoot, env: *const Env) void {
     if (builtin.mode != .debug) return;
     const rank = env.rank();
@@ -53885,6 +53911,7 @@ fn assertSchemeRequirementBoundaryDecided(self: *const Self, roots: []const Boun
         while (next_candidate.get()) |candidate_idx| {
             const candidate = self.scheme_requirement_candidates.items[candidate_idx];
             next_candidate = candidate.next_of_owner;
+            if (isGeneratedCodecMethod(self.cir, candidate.constraint.fn_name)) continue;
             const receiver = self.types.resolveVar(candidate.receiver_var);
             std.debug.assert(candidate.source == .creation);
             std.debug.assert(receiver.desc.content == .flex and receiver.desc.rank == rank);

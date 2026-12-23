@@ -162,3 +162,36 @@ test "a codec that waits for a function's uses finds a local type's own encoder"
     try test_env.assertNoErrors();
     try test_env.assertDefType("main", "List(Str)");
 }
+
+test "a local function's codec of what an outer parameter returns waits for the outer function's uses" {
+    var test_env = try TestEnv.init("Test",
+        \\once = |h| {
+        \\    encode = |_| {
+        \\        y = h(0.U8)
+        \\        Json.to_str({ y: y })
+        \\    }
+        \\    encode({})
+        \\}
+        \\main = [once(|n| n), once(|_| "s")]
+    );
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+    try test_env.assertDefType("main", "List(Str)");
+}
+
+test "a local function's codec of what an outer parameter returns is checked at each use" {
+    var test_env = try TestEnv.init("Test",
+        \\once = |h| {
+        \\    encode = |_| {
+        \\        y = h(0.U8)
+        \\        Json.to_str({ y: y })
+        \\    }
+        \\    encode({})
+        \\}
+        \\main = once(|n| |_| n)
+    );
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeError("Missing Method");
+}
