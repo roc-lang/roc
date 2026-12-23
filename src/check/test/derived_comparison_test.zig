@@ -59,7 +59,16 @@ test "a comparison stays a dispatch only while its components need evidence" {
         \\Foo(a) := [L(a)].{
         \\    is_eq = |Foo.L(x), Foo.L(y)| x.to_str() == y.to_str()
         \\}
+        \\Closed := [C(U8)].{
+        \\    is_eq = |Closed.C(x), Closed.C(y)| x == y
+        \\}
+        \\Grouped := [G(U8)].{
+        \\    is_eq = |Grouped.G(_), Grouped.G(_)| show(0, 7) == "7"
+        \\}
+        \\show = |n, v| if n == 0 v.to_str() else if Grouped.G(1) == Grouped.G(2) v.to_str() else ""
         \\plain = { n: 1.U8, s: "s" } == { n: 2.U8, s: "s" }
+        \\closed = { v: Closed.C(1), n: 1.U8 } == { v: Closed.C(2), n: 1.U8 }
+        \\grouped = { v: Grouped.G(1), n: 1.U8 } == { v: Grouped.G(2), n: 1.U8 }
         \\needs = { v: Foo.L(1.U8) } == { v: Foo.L(1.U8) }
         \\payload_free = Some(Foo.L(1.U8)) == None
     );
@@ -70,6 +79,8 @@ test "a comparison stays a dispatch only while its components need evidence" {
     const Expected = struct { name: []const u8, dispatches: bool };
     const expected = [_]Expected{
         .{ .name = "plain", .dispatches = false },
+        .{ .name = "closed", .dispatches = false },
+        .{ .name = "grouped", .dispatches = true },
         .{ .name = "needs", .dispatches = true },
         .{ .name = "payload_free", .dispatches = false },
     };
