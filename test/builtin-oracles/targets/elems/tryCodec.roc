@@ -22,6 +22,20 @@ Desc : { flags : List(U8), tries : List((U8, List(U8))), boxes : List(List(U8)),
 
 Input : Desc
 
+## Recursive nominal inside structural values (#13429) and unannotated custom
+## `to_inspect` via `Str.inspect` (#13732).
+TryRec := [Leaf(U8), Branch(TryRec)].{
+	is_eq : _
+	to_hash : _
+	encoder_for : _
+	parser_for : _
+}
+
+TryShown := { tag : U8, flags : List(Bool) }.{
+	is_eq : _
+	to_inspect = |s| "TryShown(${s.tag.to_str()},${Str.inspect(s.flags.map(|_| 65))})"
+}
+
 Built : {
 	flags : List(Bool),
 	tries : List(Try(Str, List(Str))),
@@ -331,6 +345,31 @@ check! = |d| {
 	if input.flags.any(|f| f) and input.flags.any(|f| !f) {
 		Star.mark!("both flags")
 	}
+
+	# Structural values holding recursive nominal (#13429) and custom `to_inspect` (#13732).
+	n_tag = d.flags.len().to_u8_wrap()
+	tr0 = if (n_tag % 2 == 0) TryRec.Leaf(n_tag) else TryRec.Branch(TryRec.Leaf(n_tag))
+	tr1 = TryRec.Branch(tr0)
+	t_rec : Try({ node : TryRec }, [Alt(TryRec)])
+	t_rec = if (n_tag % 2 == 0) Ok({ node: tr0 }) else Err(Alt(tr1))
+	t_rec_back : Try(Try({ node : TryRec }, [Alt(TryRec)]), _)
+	t_rec_back = Json.parse(Json.to_str(t_rec))
+	if t_rec_back != Ok(t_rec) or t_rec == Err(Alt(tr0)) or Fuzz.encode(t_rec) != Fuzz.encode(t_rec) {
+		crash "Try structural recursive nominal failed: ${Str.inspect(t_rec_back)}"
+	}
+	t_shown : Try(TryShown, U8)
+	t_shown = Ok(TryShown.{ tag: n_tag, flags: [Bool.False] })
+	shown = Str.inspect(t_shown)
+	expected_shown = "Ok(TryShown(${n_tag.to_str()},[65.0]))"
+	if shown != expected_shown or Str.inspect({ wrapped: t_shown }) == "{}" or shown == "{}" {
+		crash "Try custom to_inspect disagreed: ${shown}, expected ${expected_shown}"
+	}
+	if "{}" == expected_shown {
+		crash "empty braces accepted for non-empty Try inspect"
+	}
+	Star.mark!("custom to_inspect")
+	Star.mark!("structural recursive nominal eq")
+	Star.mark!("mutant:inspect try as empty braces")
 }
 
 test! : Input => Fuzz.Outcome
@@ -380,7 +419,7 @@ property = Fuzz.target_with!({
 	generator: desc_gen,
 	test!,
 	show: Str.inspect,
-}).with_goals(["whole input", "json roundtrip", "Ok", "Err", "Ok(Box(Bool))", "Err(Ok(Str))", "Err(Err(Bool))", "both flags", "mutant:negated flag", "mutant:swapped variant", "mutant:dropped box", "mutant:wrong nesting"])
+}).with_goals(["whole input", "json roundtrip", "Ok", "Err", "Ok(Box(Bool))", "Err(Ok(Str))", "Err(Err(Bool))", "both flags", "custom to_inspect", "structural recursive nominal eq", "mutant:negated flag", "mutant:swapped variant", "mutant:dropped box", "mutant:wrong nesting", "mutant:inspect try as empty braces"])
 
 target = Star.suite([
 	property,

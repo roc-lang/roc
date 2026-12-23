@@ -6,6 +6,921 @@ import pf.Star
 import TokenFormat
 import OraclePolicy
 
+## Out-of-order custom `parser_for` / `encoder_for` uses declared BEFORE `LaterMember` (#13477).
+parse_later_rec : Str -> Try({ member : LaterMember }, [InvalidJson(Str)])
+parse_later_rec = |text| Json.parse(text)
+
+parse_later_any = |text| Json.parse(text)
+
+LaterWrap := { member : LaterMember }.{
+	parser_for : _
+	encoder_for : _
+	is_eq : _
+}
+
+LaterMember := [LmText(Str), LmNum(U8)].{
+	parser_for = |encoding| |state|
+		match Json.parse_str(encoding, state) {
+			Ok(parsed) => Ok({ value: LmText(parsed.value), rest: parsed.rest })
+			Err(_) =>
+				match Json.parse_u8(encoding, state) {
+					Ok(parsed) => Ok({ value: LmNum(parsed.value), rest: parsed.rest })
+					Err(err) => Err(err)
+				}
+		}
+
+	encoder_for = |encoding| |member, state|
+		match member {
+			LmText(text) => Str.encoder_for(encoding)(text, state)
+			LmNum(num) => U8.encoder_for(encoding)(num, state)
+		}
+
+	is_eq : LaterMember, LaterMember -> Bool
+	is_eq = |a, b| match (a, b) {
+		(LmText(x), LmText(y)) => x == y
+		(LmNum(x), LmNum(y)) => x == y
+		_ => False
+	}
+}
+
+## A compact custom format tracing exact Dict key routes (`enc_key_str` vs
+## `enc_key_start` + item) and container dispatch (#14052, #14053, #14021).
+EState : { tokens : List(Str), log : List(Str) }
+
+PState : { tokens : List(Str), pos : U64, log : List(Str) }
+
+peek_tok : PState -> Try(Str, [Bad(Str)])
+peek_tok = |state| match state.tokens.get(state.pos) {
+	Ok(tok) => Ok(tok)
+	Err(_) => Err(Bad("eof"))
+}
+
+take_tok : PState -> Try({ tok : Str, rest : PState }, [Bad(Str)])
+take_tok = |state| match state.tokens.get(state.pos) {
+	Ok(tok) => Ok({ tok, rest: { tokens: state.tokens, pos: state.pos + 1, log: state.log } })
+	Err(_) => Err(Bad("eof"))
+}
+
+add_par_log : PState, Str -> PState
+add_par_log = |state, entry| { tokens: state.tokens, pos: state.pos, log: state.log.append(entry) }
+
+RoleFmt := [Default].{
+	rename_field : RoleFmt, Str -> Str
+	rename_field = |_, name| name
+
+	missing_field : RoleFmt, Str -> [Bad(Str)]
+	missing_field = |_, name| Bad("missing:${name}")
+
+	invalid_value : RoleFmt, PState -> [Bad(Str)]
+	invalid_value = |_, _| Bad("invalid")
+
+	encode_u8 : U8, EState -> Try(EState, [Bad(Str)])
+	encode_u8 = |v, state| Ok({ tokens: state.tokens.append("U8(${v.to_str()})"), log: state.log.append("enc_u8") })
+
+	encode_str : Str, EState -> Try(EState, [Bad(Str)])
+	encode_str = |v, state| Ok({ tokens: state.tokens.append("S(${v})"), log: state.log.append("enc_str") })
+
+	encode_key_start : RoleFmt, EState -> Try(EState, [Bad(Str)])
+	encode_key_start = |_, state| Ok({ tokens: state.tokens, log: state.log.append("enc_key_start") })
+
+	encode_key_str : RoleFmt, Str, EState -> Try(EState, [Bad(Str)])
+	encode_key_str = |_, text, state| Ok({ tokens: state.tokens.append("KS(${text})"), log: state.log.append("enc_key_str") })
+
+	encode_key_u8 : RoleFmt, U8, EState -> Try(EState, [Bad(Str)])
+	encode_key_u8 = |_, v, state| Ok({ tokens: state.tokens.append("KU8(${v.to_str()})"), log: state.log.append("enc_key_u8") })
+
+	encode_list : EState, U64, (EState, (EState, (EState -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])
+	encode_list = |state, count, write| {
+		started = { tokens: state.tokens.append("L[${count.to_str()}]"), log: state.log.append("enc_list") }
+		finished = write(started, |s, write_item| write_item(s))?
+		Ok({ tokens: finished.tokens.append("]L"), log: finished.log })
+	}
+
+	encode_tuple : EState, U64, (EState, (EState, (EState -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])
+	encode_tuple = |state, count, write| {
+		started = { tokens: state.tokens.append("T(${count.to_str()})"), log: state.log.append("enc_tuple") }
+		finished = write(started, |s, write_item| write_item(s))?
+		Ok({ tokens: finished.tokens.append(")T"), log: finished.log })
+	}
+
+	encode_record : EState, U64, (EState, (EState, Str, (EState -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])
+	encode_record = |state, count, write| {
+		started = { tokens: state.tokens.append("R{${count.to_str()}}"), log: state.log.append("enc_record") }
+		finished = write(started, |s, name, write_field| write_field({ tokens: s.tokens.append("F:${name}"), log: s.log }))?
+		Ok({ tokens: finished.tokens.append("}R"), log: finished.log })
+	}
+
+	encode_tag : EState, Str, U64, (EState, (EState, (EState -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])
+	encode_tag = |state, tag, count, write| {
+		started = { tokens: state.tokens.append("G:${tag}:${count.to_str()}"), log: state.log.append("enc_tag:${tag}") }
+		finished = write(started, |s, write_payload| write_payload(s))?
+		Ok({ tokens: finished.tokens.append(":G"), log: finished.log })
+	}
+
+	encode_dict : EState, U64, (EState, (EState, (EState -> Try(EState, [Bad(Str)])), (EState -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])
+	encode_dict = |state, count, write| {
+		started = { tokens: state.tokens.append("D{${count.to_str()}}"), log: state.log.append("enc_dict") }
+		finished = write(started, |s, write_key, write_val| write_val(write_key(s)?))?
+		Ok({ tokens: finished.tokens.append("}D"), log: finished.log })
+	}
+
+	parse_u8 : RoleFmt, PState -> Try({ value : U8, rest : PState }, [Bad(Str)])
+	parse_u8 = |_, state| {
+		tok = take_tok(state)?
+		rest = add_par_log(tok.rest, "par_u8")
+		if Str.starts_with(tok.tok, "U8(") and Str.ends_with(tok.tok, ")") {
+			match U8.from_str(Str.drop_suffix(Str.drop_prefix(tok.tok, "U8("), ")")) {
+				Ok(n) => Ok({ value: n, rest })
+				Err(_) => Err(Bad("bad u8"))
+			}
+		} else {
+			Err(Bad("expected u8"))
+		}
+	}
+
+	parse_str : RoleFmt, PState -> Try({ value : Str, rest : PState }, [Bad(Str)])
+	parse_str = |_, state| {
+		tok = take_tok(state)?
+		rest = add_par_log(tok.rest, "par_str")
+		if Str.starts_with(tok.tok, "S(") and Str.ends_with(tok.tok, ")") {
+			Ok({ value: Str.drop_suffix(Str.drop_prefix(tok.tok, "S("), ")"), rest })
+		} else {
+			Err(Bad("expected str"))
+		}
+	}
+
+	parse_key_start : RoleFmt, PState -> Try(PState, [Bad(Str)])
+	parse_key_start = |_, state| Ok(add_par_log(state, "par_key_start"))
+
+	parse_key_str : RoleFmt, PState -> Try({ value : Str, rest : PState }, [Bad(Str)])
+	parse_key_str = |_, state| {
+		tok = take_tok(state)?
+		rest = add_par_log(tok.rest, "par_key_str")
+		if Str.starts_with(tok.tok, "KS(") and Str.ends_with(tok.tok, ")") {
+			Ok({ value: Str.drop_suffix(Str.drop_prefix(tok.tok, "KS("), ")"), rest })
+		} else {
+			Err(Bad("expected key_str"))
+		}
+	}
+
+	parse_key_u8 : RoleFmt, PState -> Try({ value : U8, rest : PState }, [Bad(Str)])
+	parse_key_u8 = |_, state| {
+		tok = take_tok(state)?
+		rest = add_par_log(tok.rest, "par_key_u8")
+		if Str.starts_with(tok.tok, "KU8(") and Str.ends_with(tok.tok, ")") {
+			match U8.from_str(Str.drop_suffix(Str.drop_prefix(tok.tok, "KU8("), ")")) {
+				Ok(n) => Ok({ value: n, rest })
+				Err(_) => Err(Bad("bad key u8"))
+			}
+		} else {
+			Err(Bad("expected key_u8"))
+		}
+	}
+
+	parse_list_start : RoleFmt, PState -> Try([Counted({ len : U64, rest : PState }), Uncounted(PState)], [Bad(Str)])
+	parse_list_start = |_, state| {
+		tok = take_tok(state)?
+		rest = add_par_log(tok.rest, "par_list")
+		if (Str.starts_with(tok.tok, "L[") and Str.ends_with(tok.tok, "]")) Ok(Uncounted(rest)) else Err(Bad("expected list"))
+	}
+
+	parse_list_next : RoleFmt, PState -> Try([Item(PState), Done(PState)], [Bad(Str)])
+	parse_list_next = |_, state|
+		if (peek_tok(state)? == "]L") Ok(Done(take_tok(state)?.rest)) else Ok(Item(state))
+
+	parse_list_after_item : RoleFmt, PState -> Try([Continue(PState), Done(PState)], [Bad(Str)])
+	parse_list_after_item = |_, state|
+		if (peek_tok(state)? == "]L") Ok(Done(take_tok(state)?.rest)) else Ok(Continue(state))
+
+	parse_tuple_start : RoleFmt, PState, U64 -> Try(PState, [Bad(Str)])
+	parse_tuple_start = |_, state, expected_len| {
+		tok = take_tok(state)?
+		if (tok.tok == "T(${expected_len.to_str()})") Ok(add_par_log(tok.rest, "par_tuple")) else Err(Bad("expected tuple"))
+	}
+
+	parse_tuple_next : RoleFmt, PState, U64, U64 -> Try(PState, [Bad(Str)])
+	parse_tuple_next = |_, state, _, _| Ok(state)
+
+	parse_tuple_end : RoleFmt, PState, U64 -> Try(PState, [Bad(Str)])
+	parse_tuple_end = |_, state, _| {
+		tok = take_tok(state)?
+		if (tok.tok == ")T") Ok(tok.rest) else Err(Bad("expected tuple end"))
+	}
+
+	parse_record_start : RoleFmt, PState -> Try([Counted({ len : U64, rest : PState }), Uncounted(PState)], [Bad(Str)])
+	parse_record_start = |_, state| {
+		tok = take_tok(state)?
+		if (Str.starts_with(tok.tok, "R{") and Str.ends_with(tok.tok, "}")) Ok(Uncounted(add_par_log(tok.rest, "par_record"))) else Err(Bad("expected record"))
+	}
+
+	parse_record_field : RoleFmt,
+	Encoding.FieldName.FieldNames(_shape),
+	PState -> Try(
+		[
+			Field({ field : Encoding.FieldName(_shape), rest : PState }),
+			TryField({ name : Str, rest : PState }),
+			TryFieldCaseless({ name : Str, rest : PState }),
+			Continue(PState),
+			Done(PState),
+		],
+		[Bad(Str)],
+	)
+	parse_record_field = |_, _, state| {
+		tok = take_tok(state)?
+		if tok.tok == "}R" {
+			Ok(Done(tok.rest))
+		} else if Str.starts_with(tok.tok, "F:") {
+			Ok(TryField({ name: Str.drop_prefix(tok.tok, "F:"), rest: tok.rest }))
+		} else {
+			Err(Bad("expected field"))
+		}
+	}
+
+	parse_record_after_field : RoleFmt, PState -> Try([Continue(PState), Done(PState)], [Bad(Str)])
+	parse_record_after_field = |_, state|
+		if (peek_tok(state)? == "}R") Ok(Done(take_tok(state)?.rest)) else Ok(Continue(state))
+
+	skip_record_field : RoleFmt, PState -> Try(PState, [Bad(Str)])
+	skip_record_field = |_, _| Err(Bad("skip"))
+
+	parse_dict_start : RoleFmt, PState -> Try([Counted({ len : U64, rest : PState }), Uncounted(PState)], [Bad(Str)])
+	parse_dict_start = |_, state| {
+		tok = take_tok(state)?
+		if (Str.starts_with(tok.tok, "D{") and Str.ends_with(tok.tok, "}")) Ok(Uncounted(add_par_log(tok.rest, "par_dict"))) else Err(Bad("expected dict"))
+	}
+
+	parse_dict_next : RoleFmt, PState -> Try([Entry(PState), Done(PState)], [Bad(Str)])
+	parse_dict_next = |_, state|
+		if (peek_tok(state)? == "}D") Ok(Done(take_tok(state)?.rest)) else Ok(Entry(state))
+
+	parse_dict_after_key : RoleFmt, PState -> Try(PState, [Bad(Str)])
+	parse_dict_after_key = |_, state| Ok(state)
+
+	parse_dict_after_entry : RoleFmt, PState -> Try([Continue(PState), Done(PState)], [Bad(Str)])
+	parse_dict_after_entry = |_, state|
+		if (peek_tok(state)? == "}D") Ok(Done(take_tok(state)?.rest)) else Ok(Continue(state))
+
+	parse_tag_union : RoleFmt, Encoding.ParseTagUnionSpec(a, RoleFmt, PState, [Bad(Str)]), PState -> Try({ value : a, rest : PState }, [Bad(Str)])
+	parse_tag_union = |encoding, spec, state| {
+		tok = take_tok(state)?
+		if Str.starts_with(tok.tok, "G:") {
+			match Str.split_on(Str.drop_prefix(tok.tok, "G:"), ":") {
+				[tag_name, _] => {
+					logged = add_par_log(tok.rest, "par_tag:${tag_name}")
+					parsed = Encoding.ParseTagUnionSpec.parse(
+						spec,
+						{
+							tag: tag_name,
+							encoding,
+							state: logged,
+							start_payloads: |s, _| Ok(s),
+							next_payload: |s, _, _| Ok(s),
+							finish_payloads: |s, _| Ok(s),
+							missing: Bad("missing tag"),
+						},
+					)?
+					end_tok = take_tok(parsed.rest)?
+					if (end_tok.tok == ":G") Ok({ value: parsed.value, rest: end_tok.rest }) else Err(Bad("expected :G"))
+				}
+				_ => Err(Bad("bad tag"))
+			}
+		} else {
+			Err(Bad("expected tag"))
+		}
+	}
+}
+
+role_encode : a -> Try(EState, [Bad(Str)])
+	where [a.encoder_for : RoleFmt -> (a, EState -> Try(EState, [Bad(Str)]))]
+role_encode = |value| {
+	Shape : a
+	Shape.encoder_for(RoleFmt.Default)(value, { tokens: [], log: [] })
+}
+
+role_parse : List(Str) -> Try({ value : a, log : List(Str) }, [Bad(Str)])
+	where [a.parser_for : RoleFmt -> (PState -> Try({ value : a, rest : PState }, [Bad(Str)]))]
+role_parse = |tokens| {
+	Shape : a
+	parsed = Shape.parser_for(RoleFmt.Default)({ tokens, pos: 0, log: [] })?
+	Ok({ value: parsed.value, log: parsed.rest.log })
+}
+
+## Exact procedure alias (`callable_binding`) forwarding constraint dictionaries (#14053).
+wrap_role_parse_impl : RoleFmt -> (PState -> Try({ value : WrapRole(a), rest : PState }, [Bad(Str)]))
+	where [a.parser_for : RoleFmt -> (PState -> Try({ value : a, rest : PState }, [Bad(Str)]))]
+wrap_role_parse_impl = |fmt| |state| {
+	Shape : a
+	parsed = Shape.parser_for(fmt)(state)?
+	Ok({ value: WrapRole.WrapRole(parsed.value), rest: parsed.rest })
+}
+
+wrap_role_parse_fwd : RoleFmt -> (PState -> Try({ value : WrapRole(a), rest : PState }, [Bad(Str)]))
+	where [a.parser_for : RoleFmt -> (PState -> Try({ value : a, rest : PState }, [Bad(Str)]))]
+wrap_role_parse_fwd = wrap_role_parse_impl
+
+wrap_role_enc_impl : RoleFmt -> (WrapRole(a), EState -> Try(EState, [Bad(Str)]))
+	where [a.encoder_for : RoleFmt -> (a, EState -> Try(EState, [Bad(Str)]))]
+wrap_role_enc_impl = |fmt| |WrapRole.WrapRole(inner), state| {
+	Shape : a
+	Shape.encoder_for(fmt)(inner, state)
+}
+
+wrap_role_enc_fwd : RoleFmt -> (WrapRole(a), EState -> Try(EState, [Bad(Str)]))
+	where [a.encoder_for : RoleFmt -> (a, EState -> Try(EState, [Bad(Str)]))]
+wrap_role_enc_fwd = wrap_role_enc_impl
+
+WrapRole(a) := [WrapRole(a)].{
+	parser_for = wrap_role_parse_fwd
+	encoder_for = wrap_role_enc_fwd
+	is_eq : _
+}
+
+AliasKey(k) : k
+
+EnumKey := [EkA, EkB].{
+	is_eq : _
+	to_hash : _
+	encoder_for : _
+	parser_for : _
+}
+
+BothDicts(k) : { concrete : Dict(Str, U8), forwarded : Dict(k, U8) }
+
+PhantomDict(p, k) := { label : Str, d : Dict(k, U8) }.{
+	encoder_for : _
+	parser_for : _
+	is_eq : _
+}
+
+RoleTree(k) := [RtLeaf(k), RtBranch(List(RoleTree(k)), Dict(k, RoleTree(k)))].{
+	encoder_for : _
+	parser_for : _
+	is_eq : _
+}
+
+enc_both_inline : Dict(k, U8) -> Try(EState, [Bad(Str)])
+	where [k.encoder_for : RoleFmt -> (k, EState -> Try(EState, [Bad(Str)]))]
+enc_both_inline = |d| role_encode({ concrete: Dict.single("c", 1.U8), forwarded: d })
+
+par_both_inline : List(Str) -> Try({ value : { concrete : Dict(Str, U8), forwarded : Dict(k, U8) }, log : List(Str) }, [Bad(Str)])
+	where [
+		k.parser_for : RoleFmt -> (PState -> Try({ value : k, rest : PState }, [Bad(Str)])),
+		k.is_eq : k, k -> Bool,
+		k.to_hash : k, Hasher -> Hasher,
+	]
+par_both_inline = |tokens| {
+	parsed = role_parse(tokens)?
+	rec = parsed.value
+	concrete : Dict(Str, U8)
+	concrete = rec.concrete
+	forwarded : Dict(k, U8)
+	forwarded = rec.forwarded
+	Ok({ value: { concrete, forwarded }, log: parsed.log })
+}
+
+enc_both : BothDicts(k) -> Try(EState, [Bad(Str)])
+	where [k.encoder_for : RoleFmt -> (k, EState -> Try(EState, [Bad(Str)]))]
+enc_both = |v| role_encode(v)
+
+par_both : List(Str) -> Try({ value : BothDicts(k), log : List(Str) }, [Bad(Str)])
+	where [
+		k.parser_for : RoleFmt -> (PState -> Try({ value : k, rest : PState }, [Bad(Str)])),
+		k.is_eq : k, k -> Bool,
+		k.to_hash : k, Hasher -> Hasher,
+	]
+par_both = |tokens| role_parse(tokens)
+
+enc_wrapped_dict : WrapRole(Dict(AliasKey(k), U8)) -> Try(EState, [Bad(Str)])
+	where [k.encoder_for : RoleFmt -> (k, EState -> Try(EState, [Bad(Str)]))]
+enc_wrapped_dict = |v| role_encode(v)
+
+par_wrapped_dict : List(Str) -> Try({ value : WrapRole(Dict(AliasKey(k), U8)), log : List(Str) }, [Bad(Str)])
+	where [
+		k.parser_for : RoleFmt -> (PState -> Try({ value : k, rest : PState }, [Bad(Str)])),
+		k.is_eq : k, k -> Bool,
+		k.to_hash : k, Hasher -> Hasher,
+	]
+par_wrapped_dict = |tokens| role_parse(tokens)
+
+enc_phantom : PhantomDict(p, k) -> Try(EState, [Bad(Str)])
+	where [k.encoder_for : RoleFmt -> (k, EState -> Try(EState, [Bad(Str)]))]
+enc_phantom = |v| role_encode(v)
+
+par_phantom : List(Str) -> Try({ value : PhantomDict(p, k), log : List(Str) }, [Bad(Str)])
+	where [
+		k.parser_for : RoleFmt -> (PState -> Try({ value : k, rest : PState }, [Bad(Str)])),
+		k.is_eq : k, k -> Bool,
+		k.to_hash : k, Hasher -> Hasher,
+	]
+par_phantom = |tokens| role_parse(tokens)
+
+enc_tree : RoleTree(k) -> Try(EState, [Bad(Str)])
+	where [k.encoder_for : RoleFmt -> (k, EState -> Try(EState, [Bad(Str)]))]
+enc_tree = |t| role_encode(t)
+
+par_tree : List(Str) -> Try({ value : RoleTree(k), log : List(Str) }, [Bad(Str)])
+	where [
+		k.parser_for : RoleFmt -> (PState -> Try({ value : k, rest : PState }, [Bad(Str)])),
+		k.is_eq : k, k -> Bool,
+		k.to_hash : k, Hasher -> Hasher,
+	]
+par_tree = |tokens| role_parse(tokens)
+
+## 264-tag nominal union exercising >256-tag `is_eq`, `encoder_for`, and `parser_for` (RM+D #4).
+Tag264 := [
+	T000,
+	T001,
+	T002,
+	T003,
+	T004,
+	T005,
+	T006,
+	T007,
+	T008,
+	T009,
+	T010,
+	T011,
+	T012,
+	T013,
+	T014,
+	T015,
+	T016,
+	T017,
+	T018,
+	T019,
+	T020,
+	T021,
+	T022,
+	T023,
+	T024,
+	T025,
+	T026,
+	T027,
+	T028,
+	T029,
+	T030,
+	T031,
+	T032,
+	T033,
+	T034,
+	T035,
+	T036,
+	T037,
+	T038,
+	T039,
+	T040,
+	T041,
+	T042,
+	T043,
+	T044,
+	T045,
+	T046,
+	T047,
+	T048,
+	T049,
+	T050,
+	T051,
+	T052,
+	T053,
+	T054,
+	T055,
+	T056,
+	T057,
+	T058,
+	T059,
+	T060,
+	T061,
+	T062,
+	T063,
+	T064,
+	T065,
+	T066,
+	T067,
+	T068,
+	T069,
+	T070,
+	T071,
+	T072,
+	T073,
+	T074,
+	T075,
+	T076,
+	T077,
+	T078,
+	T079,
+	T080,
+	T081,
+	T082,
+	T083,
+	T084,
+	T085,
+	T086,
+	T087,
+	T088,
+	T089,
+	T090,
+	T091,
+	T092,
+	T093,
+	T094,
+	T095,
+	T096,
+	T097,
+	T098,
+	T099,
+	T100,
+	T101,
+	T102,
+	T103,
+	T104,
+	T105,
+	T106,
+	T107,
+	T108,
+	T109,
+	T110,
+	T111,
+	T112,
+	T113,
+	T114,
+	T115,
+	T116,
+	T117,
+	T118,
+	T119,
+	T120,
+	T121,
+	T122,
+	T123,
+	T124,
+	T125,
+	T126,
+	T127,
+	T128,
+	T129,
+	T130,
+	T131,
+	T132,
+	T133,
+	T134,
+	T135,
+	T136,
+	T137,
+	T138,
+	T139,
+	T140,
+	T141,
+	T142,
+	T143,
+	T144,
+	T145,
+	T146,
+	T147,
+	T148,
+	T149,
+	T150,
+	T151,
+	T152,
+	T153,
+	T154,
+	T155,
+	T156,
+	T157,
+	T158,
+	T159,
+	T160,
+	T161,
+	T162,
+	T163,
+	T164,
+	T165,
+	T166,
+	T167,
+	T168,
+	T169,
+	T170,
+	T171,
+	T172,
+	T173,
+	T174,
+	T175,
+	T176,
+	T177,
+	T178,
+	T179,
+	T180,
+	T181,
+	T182,
+	T183,
+	T184,
+	T185,
+	T186,
+	T187,
+	T188,
+	T189,
+	T190,
+	T191,
+	T192,
+	T193,
+	T194,
+	T195,
+	T196,
+	T197,
+	T198,
+	T199,
+	T200,
+	T201,
+	T202,
+	T203,
+	T204,
+	T205,
+	T206,
+	T207,
+	T208,
+	T209,
+	T210,
+	T211,
+	T212,
+	T213,
+	T214,
+	T215,
+	T216,
+	T217,
+	T218,
+	T219,
+	T220,
+	T221,
+	T222,
+	T223,
+	T224,
+	T225,
+	T226,
+	T227,
+	T228,
+	T229,
+	T230,
+	T231,
+	T232,
+	T233,
+	T234,
+	T235,
+	T236,
+	T237,
+	T238,
+	T239,
+	T240,
+	T241,
+	T242,
+	T243,
+	T244,
+	T245,
+	T246,
+	T247,
+	T248,
+	T249,
+	T250,
+	T251,
+	T252,
+	T253,
+	T254,
+	T255,
+	T256,
+	T257,
+	T258,
+	T259,
+	T260,
+	T261,
+	T262,
+	T263,
+].{
+	is_eq : _
+	encoder_for : _
+	parser_for : _
+}
+
+pick_264 : U64 -> Tag264
+pick_264 = |n| match n % 8 {
+	0 => T000
+	1 => T001
+	2 => T127
+	3 => T128
+	4 => T255
+	5 => T256
+	6 => T260
+	_ => T263
+}
+
+## Mixed-payload nested tag unions with unwritten tail/inter-field padding (RM+D #4).
+PaddedRec : { hi : U64, lo : U8 }
+
+PaddedInner : [InnerSmall(U8), InnerWide(U64, U16, U8)]
+
+PaddedOuter : [Tiny(U8), Pair(PaddedRec, PaddedInner), Big(U64, U64, U8)]
+
+mk_padded_clean : U64, U8, U64 -> PaddedOuter
+mk_padded_clean = |hi, lo, kind| match kind % 3 {
+	0 => Tiny(lo)
+	1 => Pair({ hi, lo }, InnerSmall(lo))
+	_ => Big(hi, hi.bitwise_xor(0xA5A5A5A5A5A5A5A5), lo)
+}
+
+mk_padded_dirty : U64, U64, U8, U64 -> PaddedOuter
+mk_padded_dirty = |a, b, lo, kind| {
+	# Seed stack/union payload space with runtime `a` and `b` bytes before building the smaller variant.
+	first : PaddedOuter
+	first = if (a % 2 == 0) Big(a, b, a.to_u8_wrap()) else Pair({ hi: a, lo: b.to_u8_wrap() }, InnerWide(a, b.to_u16_wrap(), 0xFF))
+	kept = match first {
+		Big(x, y, _) => x.bitwise_xor(y)
+		Pair(r, _) => r.hi
+		Tiny(z) => z.to_u64()
+	}
+	match kind % 3 {
+		0 => Tiny(lo)
+		1 => Pair({ hi: a, lo }, InnerSmall(lo))
+		_ => Big(a, a.bitwise_xor(0xA5A5A5A5A5A5A5A5), if (kept == 0 and lo == 0) 0 else lo)
+	}
+}
+
+check_dispatch_hardening! : U64, U64, Str => {}
+check_dispatch_hardening! = |a, b, s| {
+	# 1. Local procedure (.local_proc) & callable binding (.callable_binding) forwarding (#14053).
+	local_enc : (Dict(Str, U8), Dict(U8, U8)) -> Try(EState, [Bad(Str)])
+	local_enc = |v| role_encode(v)
+	local_par : List(Str) -> Try({ value : (Dict(Str, U8), Dict(U8, U8)), log : List(Str) }, [Bad(Str)])
+	local_par = |toks| role_parse(toks)
+	local_both : Dict(k, U8) -> Try(EState, [Bad(Str)])
+		where [k.encoder_for : RoleFmt -> (k, EState -> Try(EState, [Bad(Str)]))]
+	local_both = |d| role_encode({ concrete: Dict.single("c", 1.U8), forwarded: d })
+	proc_alias = role_encode
+	match local_both(Dict.single(s, 2.U8)) {
+		Ok(enc) => if enc.log != ["enc_record", "enc_dict", "enc_key_str", "enc_u8", "enc_dict", "enc_key_start", "enc_str", "enc_u8"] {
+			crash "local_both encode log wrong: ${Str.inspect(enc.log)}"
+		} else {}
+		Err(e) => crash "local_both failed: ${Str.inspect(e)}"
+	}
+
+	# 2. Multi-Dict role-cursor checks (#14052).
+	fwd_str = Dict.single(s, 2.U8)
+	both_str : BothDicts(Str)
+	both_str = { concrete: Dict.single("c", 1), forwarded: fwd_str }
+	match (enc_both_inline(fwd_str), enc_both(both_str)) {
+		(Ok(enc), Ok(enc_alias)) => {
+			if enc.log != ["enc_record", "enc_dict", "enc_key_str", "enc_u8", "enc_dict", "enc_key_start", "enc_str", "enc_u8"] {
+				crash "multi-Dict inline encode log wrong for BothDicts(Str): ${Str.inspect(enc.log)}"
+			}
+			if enc_alias.log != ["enc_record", "enc_dict", "enc_key_str", "enc_u8", "enc_dict", "enc_key_str", "enc_u8"] {
+				crash "multi-Dict alias encode log wrong for BothDicts(Str): ${Str.inspect(enc_alias.log)}"
+			}
+			collapsed_log = ["enc_record", "enc_dict", "enc_key_str", "enc_u8", "enc_dict", "enc_key_str", "enc_u8"]
+			if collapsed_log == enc.log {
+				crash "collapsed key route went undetected"
+			}
+			Star.mark!("mutant:collapsed key route")
+			parsed : Try({ value : { concrete : Dict(Str, U8), forwarded : Dict(Str, U8) }, log : List(Str) }, [Bad(Str)])
+			parsed = par_both_inline(enc.tokens)
+			parsed_alias : Try({ value : BothDicts(Str), log : List(Str) }, [Bad(Str)])
+			parsed_alias = par_both(enc_alias.tokens)
+			match (parsed, parsed_alias) {
+				(Ok(res), Ok(res_a)) if res.value == both_str and res.log == ["par_record", "par_dict", "par_key_str", "par_u8", "par_dict", "par_key_start", "par_str", "par_u8"] and res_a.value == both_str => {}
+				other => crash "multi-Dict parse failed for BothDicts(Str): ${Str.inspect(other)}"
+			}
+		}
+		other => crash "enc_both(Str) failed: ${Str.inspect(other)}"
+	}
+
+	both_u8 : BothDicts(U8)
+	both_u8 = { concrete: Dict.single("c", 1), forwarded: Dict.single(a.to_u8_wrap(), 2) }
+	match enc_both(both_u8) {
+		Ok(enc) => {
+			if enc.log != ["enc_record", "enc_dict", "enc_key_str", "enc_u8", "enc_dict", "enc_key_u8", "enc_u8"] {
+				crash "multi-Dict encode log wrong for BothDicts(U8): ${Str.inspect(enc.log)}"
+			}
+			parsed : Try({ value : BothDicts(U8), log : List(Str) }, [Bad(Str)])
+			parsed = par_both(enc.tokens)
+			match parsed {
+				Ok(res) if res.value == both_u8 => {}
+				other => crash "multi-Dict parse failed for BothDicts(U8): ${Str.inspect(other)}"
+			}
+		}
+		Err(e) => crash "enc_both(U8) failed: ${Str.inspect(e)}"
+	}
+
+	# Forwarded Dict(k, U8) inside WrapRole via callable_binding + local_proc at EnumKey and Str.
+	ek = if (a % 2 == 0) EnumKey.EkA else EnumKey.EkB
+	ek_name = if (a % 2 == 0) "EkA" else "EkB"
+	wrapped_enum : WrapRole(Dict(EnumKey, U8))
+	wrapped_enum = WrapRole(Dict.single(ek, b.to_u8_wrap()))
+	match (enc_wrapped_dict(wrapped_enum), proc_alias(wrapped_enum)) {
+		(Ok(enc), Ok(enc2)) if enc.tokens == enc2.tokens and enc.log == ["enc_dict", "enc_key_start", "enc_tag:${ek_name}", "enc_u8"] => {
+			parsed : Try({ value : WrapRole(Dict(EnumKey, U8)), log : List(Str) }, [Bad(Str)])
+			parsed = par_wrapped_dict(enc.tokens)
+			match parsed {
+				Ok(res) if res.value == wrapped_enum and res.log == ["par_dict", "par_key_start", "par_tag:${ek_name}", "par_u8"] => {}
+				other => crash "wrapped EnumKey dict parse failed: ${Str.inspect(other)}"
+			}
+		}
+		other => crash "wrapped EnumKey dict encode failed: ${Str.inspect(other)}"
+	}
+
+	# Local generic procedure forwarding constraints on Tuple (Dict(k, U8), Dict(Str, U8)).
+	local_pair : (Dict(Str, U8), Dict(U8, U8))
+	local_pair = (Dict.single(s, 3), Dict.single(b.to_u8_wrap(), 4))
+	match local_enc(local_pair) {
+		Ok(enc) => {
+			parsed : Try({ value : (Dict(Str, U8), Dict(U8, U8)), log : List(Str) }, [Bad(Str)])
+			parsed = local_par(enc.tokens)
+			match parsed {
+				Ok(res) if res.value == local_pair => {}
+				other => crash "local_proc roundtrip failed: ${Str.inspect(other)}"
+			}
+		}
+		Err(e) => crash "local_enc failed: ${Str.inspect(e)}"
+	}
+
+	# Recursive generic nominal RoleTree(k) forwarded vs concrete.
+	tree_val : RoleTree(Str)
+	tree_val = RtBranch([RtLeaf("leaf")], Dict.single("k", RtLeaf(s)))
+	match enc_tree(tree_val) {
+		Ok(enc) => {
+			if enc.log != ["enc_tag:RtBranch", "enc_list", "enc_tag:RtLeaf", "enc_str", "enc_dict", "enc_key_start", "enc_str", "enc_tag:RtLeaf", "enc_str"] {
+				crash "RoleTree forwarded log wrong: ${Str.inspect(enc.log)}"
+			}
+			parsed : Try({ value : RoleTree(Str), log : List(Str) }, [Bad(Str)])
+			parsed = par_tree(enc.tokens)
+			match parsed {
+				Ok(res) if res.value == tree_val => {}
+				other => crash "RoleTree forwarded parse failed: ${Str.inspect(other)}"
+			}
+		}
+		Err(e) => crash "enc_tree failed: ${Str.inspect(e)}"
+	}
+
+	# 3. Phantom-nominal role-cursor checks (#14021).
+	ph1 : PhantomDict(Str, Str)
+	ph1 = PhantomDict.{ label: s, d: Dict.single("p", 9) }
+	ph2 : PhantomDict([PhA, PhB], U8)
+	ph2 = PhantomDict.{ label: "b", d: Dict.single(a.to_u8_wrap(), 5) }
+	match (enc_phantom(ph1), enc_phantom(ph2)) {
+		(Ok(e1), Ok(e2)) => {
+			p1 : Try({ value : PhantomDict(Str, Str), log : List(Str) }, [Bad(Str)])
+			p1 = par_phantom(e1.tokens)
+			p2 : Try({ value : PhantomDict([PhA, PhB], U8), log : List(Str) }, [Bad(Str)])
+			p2 = par_phantom(e2.tokens)
+			match (p1, p2) {
+				(Ok(r1), Ok(r2)) if r1.value == ph1 and r2.value == ph2 => {}
+				other => crash "PhantomDict RoleFmt parse failed: ${Str.inspect(other)}"
+			}
+		}
+		other => crash "PhantomDict RoleFmt encode failed: ${Str.inspect(other)}"
+	}
+	ph_json : Try(PhantomDict({ unused : U64 }, U8), _)
+	ph_json = Json.parse(Json.to_str(PhantomDict.{ label: s, d: Dict.single(a.to_u8_wrap(), 11) }))
+	if ph_json != Ok(PhantomDict.{ label: s, d: Dict.single(a.to_u8_wrap(), 11) }) {
+		crash "PhantomDict Json roundtrip failed: ${Str.inspect(ph_json)}"
+	}
+	Star.mark!("role cursor forwarding")
+
+	# 4. Out-of-order parser_for (#13477).
+	lm1 = LaterMember.LmText(s)
+	lm2 = LaterMember.LmNum(a.to_u8_wrap())
+	if parse_later_rec(Json.to_str({ member: lm1 })) != Ok({ member: lm1 }) or parse_later_rec(Json.to_str({ member: lm2 })) != Ok({ member: lm2 }) {
+		crash "out-of-order parse_later_rec failed"
+	}
+	later_any_res : Try(List(LaterMember), _)
+	later_any_res = parse_later_any(Json.to_str([lm1, lm2]))
+	later_wrap_res : Try(LaterWrap, _)
+	later_wrap_res = Json.parse(Json.to_str(LaterWrap.{ member: lm1 }))
+	if later_any_res != Ok([lm1, lm2]) or later_wrap_res != Ok(LaterWrap.{ member: lm1 }) {
+		crash "out-of-order generic/wrapper parser_for failed"
+	}
+	Star.mark!("out-of-order parser_for")
+
+	# 5. 264+ tag `is_eq` and JSON roundtrip (RM+D #4).
+	t1 = pick_264(a)
+	t2 = pick_264(b)
+	if (t1 == t2) != (a % 8 == b % 8) or t1 != pick_264(a) {
+		crash "Tag264 is_eq disagreed with tag index"
+	}
+	t264_back : Try(Tag264, _)
+	t264_back = Json.parse(Json.to_str(t1))
+	if t264_back != Ok(t1) {
+		crash "Tag264 JSON roundtrip failed: ${Str.inspect(t264_back)}"
+	}
+	Star.mark!("264+ tag is_eq")
+
+	# 6. Tail-padding structural `==` on mixed-payload nested tag unions (RM+D #4).
+	lo = b.to_u8_wrap()
+	for kind in [0.U64, 1, 2] {
+		clean = mk_padded_clean(a, lo, kind)
+		dirty = mk_padded_dirty(a, b, lo, kind)
+		diff = mk_padded_clean(a, lo.plus_wrap(1), kind)
+		if clean != dirty or dirty != clean or clean == diff {
+			crash "tail-padding structural == failed at kind=${kind.to_str()}: clean=${Str.inspect(clean)}, dirty=${Str.inspect(dirty)}"
+		}
+	}
+	Star.mark!("tail-padding structural eq")
+}
+
 ## The format protocol behind `encode` and `decode` on Str, Bool, every
 ## numeric type, and `List.decode`, driven through a custom format
 ## (TokenFormat). Each `encode` must return exactly the result of the format
@@ -469,6 +1384,7 @@ test! = |input| {
 			{}
 		},
 	)
+	check_dispatch_hardening!(a, b, s)
 	Star.mark!("mutant:wrong encode width")
 	Star.mark!("mutant:wrong decode width")
 	Star.mark!("mutant:source not advanced")
@@ -495,8 +1411,8 @@ property = Fuzz.target_with!({
 }).with_goals(
 	["encode U8", "encode I8", "encode U16", "encode I16", "encode U32", "encode I32", "encode U64", "encode I64", "encode U128", "encode I128", "encode Dec", "encode F32", "encode F64", "encode Str"]
 		.concat(["decode U8", "decode I8", "decode U16", "decode I16", "decode U32", "decode I32", "decode U64", "decode I64", "decode U128", "decode I128", "decode Dec", "decode F32", "decode F64", "decode Str"])
-		.concat(["bool true", "bool false", "empty list", "nonempty list", "sliced source", "unique source"])
-		.concat(["mutant:inverted bool", "mutant:dropped list item", "mutant:wrong item decoder", "mutant:wrong encode width", "mutant:wrong decode width", "mutant:source not advanced"]),
+		.concat(["bool true", "bool false", "empty list", "nonempty list", "sliced source", "unique source", "role cursor forwarding", "out-of-order parser_for", "264+ tag is_eq", "tail-padding structural eq"])
+		.concat(["mutant:inverted bool", "mutant:dropped list item", "mutant:wrong item decoder", "mutant:wrong encode width", "mutant:wrong decode width", "mutant:source not advanced", "mutant:collapsed key route"]),
 )
 
 ## List.decode hands each token to the item decoder once.

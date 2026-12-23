@@ -16,6 +16,21 @@ Input : List(U8)
 
 Sets : { words : Set(Str), nested : Set(List(Str)), bytes : Set(U8) }
 
+## Recursive nominal inside structural values (#13429) and unannotated custom
+## `to_inspect` via `Str.inspect` (#13732).
+RecElem := [Nil, Cons(U8, RecElem)].{
+	is_eq : _
+	to_hash : _
+	encoder_for : _
+	parser_for : _
+}
+
+ShownElem := { code : U8, flags : List(Bool) }.{
+	is_eq : _
+	to_hash : _
+	to_inspect = |s| "Shown(${s.code.to_str()},${Str.inspect(s.flags.map(|_| 65))})"
+}
+
 text : U8 -> Str
 text = |k| "k".repeat(24 + k.to_u64())
 
@@ -133,6 +148,30 @@ check! = |keys| {
 	check_set!("nested", nested_set, expected, nested, |xs| key_of(xs.first() ?? crash "empty member"))
 	check_set!("bytes", bytes_set, expected, |k| k, |k| k)
 	check_bytes!(keys)
+	# Structural values holding recursive nominal (#13429) and custom `to_inspect` (#13732).
+	base_n = keys.first() ?? 0
+	r0 = if (base_n % 2 == 0) RecElem.Nil else RecElem.Cons(base_n, RecElem.Nil)
+	r1 = RecElem.Cons(base_n.plus_wrap(1), r0)
+	s_rec : Set({ tag : [Wrap(RecElem)] })
+	s_rec = Set.empty().insert({ tag: Wrap(r0) }).insert({ tag: Wrap(r1) })
+	s_rec_back : Try(Set({ tag : [Wrap(RecElem)] }), _)
+	s_rec_back = Json.parse(Json.to_str(s_rec))
+	if s_rec_back != Ok(s_rec) or !s_rec.contains({ tag: Wrap(r0) }) or s_rec.contains({ tag: Wrap(RecElem.Cons(250, r1)) }) {
+		crash "Set structural recursive nominal failed: ${Str.inspect(s_rec_back)}"
+	}
+	code = keys.len().to_u8_wrap()
+	s_shown = Set.single(ShownElem.{ code, flags: [Bool.True] })
+	shown = Str.inspect(s_shown)
+	expected_shown = "Set.from_list([Shown(${code.to_str()},[65.0])])"
+	if shown != expected_shown or Str.inspect({ set: s_shown }) == "{}" or shown == "{}" {
+		crash "Set custom to_inspect disagreed: ${shown}, expected ${expected_shown}"
+	}
+	if "{}" == expected_shown {
+		crash "empty braces accepted for non-empty Set inspect"
+	}
+	Star.mark!("custom to_inspect")
+	Star.mark!("structural recursive nominal eq")
+	Star.mark!("mutant:inspect set as empty braces")
 	if expected.is_empty() {
 		Star.mark!("empty")
 	}
@@ -162,7 +201,7 @@ property = Fuzz.target_with!({
 		Fuzz.keep
 	},
 	show: Str.inspect,
-}).with_goals(["words", "nested", "bytes", "encode", "empty", "duplicates", "mutant:reversed decoding", "mutant:dropped member", "mutant:broken table"])
+}).with_goals(["words", "nested", "bytes", "encode", "empty", "duplicates", "custom to_inspect", "structural recursive nominal eq", "mutant:reversed decoding", "mutant:dropped member", "mutant:broken table", "mutant:inspect set as empty braces"])
 
 target = Star.suite([
 	property,
