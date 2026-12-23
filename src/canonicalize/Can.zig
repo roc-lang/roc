@@ -9276,6 +9276,15 @@ fn canonicalizedMalformedExpr(self: *Self, diagnostic: Diagnostic) std.mem.Alloc
     };
 }
 
+/// The result of an expression rejected after its operands were
+/// canonicalized. `idx` keeps none of them, so it reads no variables: the
+/// ones they added since `free_vars_start` are dropped with them, and an
+/// enclosing expression collects none of them.
+fn canonicalizedRejectedExpr(self: *Self, idx: Expr.Idx, free_vars_start: u32) CanonicalizedExpr {
+    self.scratch_free_vars.clearFrom(free_vars_start);
+    return .{ .idx = idx, .free_vars = DataSpan.empty(), .diverges = false };
+}
+
 fn canonicalizedRuntimeErrorExpr(self: *Self, diagnostic: Diagnostic) std.mem.Allocator.Error!CanonicalizedExpr {
     return CanonicalizedExpr{
         .idx = try self.env.pushRuntimeErrorExpr(Expr.Idx, diagnostic),
@@ -10616,6 +10625,12 @@ fn finishSingleQuestionBinop(
         };
 
         const branch_value_idx = try self.addTryErrBranchValue(try_target, transformed_err_idx, region);
+        if (self.env.store.exprKind(branch_value_idx) == .e_runtime_error) {
+            // A rejected `?` keeps no handler, so it reads only the variables
+            // of the tried expression, which come before the handler's.
+            const lhs_vars = can_lhs.free_vars;
+            self.scratch_free_vars.clearFrom(if (lhs_vars.len == 0) free_vars_start else lhs_vars.start + lhs_vars.len);
+        }
 
         try self.appendTryMatchBranch(err_branch_pat_span, branch_value_idx, region);
     }
@@ -13392,6 +13407,7 @@ fn runExprKernel(
                     try stacks.push(.finish_record_builder, frame_allocator, .{
                         .region = region,
                         .mapper = mapper_expr.tag,
+                        .free_vars_start = self.scratch_free_vars.top(),
                         .captures_top = self.scratch_captures.top(),
                         .fields = .{ .start = fields_start, .len = field_work.items.len - fields_start },
                         .explicit_value_count = explicit_value_count,
@@ -13610,6 +13626,7 @@ fn runExprKernel(
                     try self.warnRedundantReturn(@backingInt(idx), e.region);
                     try stacks.push(.finish_return, frame_allocator, .{
                         .region = self.parse_ir.tokenizedRegionToRegion(e.region),
+                        .free_vars_start = self.scratch_free_vars.top(),
                         .redundant = self.isRedundantReturn(@backingInt(idx)),
                     });
                     try stacks.push(.parse, frame_allocator, .{ .idx = e.expr, .target = .scratch });
@@ -15121,10 +15138,12 @@ fn runExprKernel(
                     .context = .return_expr,
                 } });
 
-            // A rejected return keeps no operand, so it reads no variables.
-            const diverges = self.env.store.exprKind(return_expr) == .e_return;
+            const result = if (self.env.store.exprKind(return_expr) == .e_return)
+                CanonicalizedExpr{ .idx = return_expr, .free_vars = can_inner.free_vars, .diverges = true }
+            else
+                self.canonicalizedRejectedExpr(return_expr, state.free_vars_start);
             child_slots.shrinkRetainingCapacity(result_start);
-            try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = return_expr, .free_vars = if (diverges) can_inner.free_vars else DataSpan.empty(), .diverges = diverges });
+            try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, result);
 
             continue :expr_kernel_loop .dispatch;
         },
@@ -15142,7 +15161,7 @@ fn runExprKernel(
                     .region = state.region,
                 } });
                 child_slots.shrinkRetainingCapacity(result_start);
-                try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = expr_idx, .free_vars = DataSpan.empty(), .diverges = false });
+                try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, self.canonicalizedRejectedExpr(expr_idx, state.free_vars_start));
                 continue :expr_kernel_loop .dispatch;
             };
 
@@ -15257,7 +15276,7 @@ fn runExprKernel(
                                 .region = state.region,
                             } });
                             child_slots.shrinkRetainingCapacity(result_start);
-                            try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = malformed_idx, .free_vars = DataSpan.empty(), .diverges = false });
+                            try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, self.canonicalizedRejectedExpr(malformed_idx, state.free_vars_start));
                             continue :expr_kernel_loop .dispatch;
                         }
                     }
@@ -15275,7 +15294,7 @@ fn runExprKernel(
                         .region = state.region,
                     } });
                     child_slots.shrinkRetainingCapacity(result_start);
-                    try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = expr_idx, .free_vars = DataSpan.empty(), .diverges = false });
+                    try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, self.canonicalizedRejectedExpr(expr_idx, state.free_vars_start));
                     continue :expr_kernel_loop .dispatch;
                 }
 
@@ -15292,7 +15311,7 @@ fn runExprKernel(
                     .region = state.region,
                 } });
                 child_slots.shrinkRetainingCapacity(result_start);
-                try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = expr_idx, .free_vars = DataSpan.empty(), .diverges = false });
+                try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, self.canonicalizedRejectedExpr(expr_idx, state.free_vars_start));
                 continue :expr_kernel_loop .dispatch;
             };
 
@@ -15472,7 +15491,7 @@ fn runExprKernel(
                     .region = state.region,
                 } });
                 child_slots.shrinkRetainingCapacity(result_start);
-                try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = malformed_idx, .free_vars = DataSpan.empty(), .diverges = false });
+                try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, self.canonicalizedRejectedExpr(malformed_idx, state.free_vars_start));
                 continue :expr_kernel_loop .dispatch;
             };
 
@@ -15531,7 +15550,7 @@ fn runExprKernel(
                     .region = state.region,
                 } });
                 child_slots.shrinkRetainingCapacity(result_start);
-                try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = malformed_idx, .free_vars = DataSpan.empty(), .diverges = false });
+                try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, self.canonicalizedRejectedExpr(malformed_idx, state.free_vars_start));
                 continue :expr_kernel_loop .dispatch;
             };
 
@@ -15793,7 +15812,7 @@ fn runExprKernel(
                 .malformed => |diagnostic| {
                     child_slots.shrinkRetainingCapacity(result_start);
                     const expr_idx = try self.env.pushMalformed(Expr.Idx, diagnostic);
-                    try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = expr_idx, .free_vars = DataSpan.empty(), .diverges = false });
+                    try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, self.canonicalizedRejectedExpr(expr_idx, state.free_vars_start));
                     continue :expr_kernel_loop .dispatch;
                 },
             };
@@ -18710,6 +18729,7 @@ const ExprFinishCrashWork = struct {
 
 const ExprFinishReturnWork = struct {
     region: Region,
+    free_vars_start: u32,
     /// The parser recorded this return in its function's result position.
     redundant: bool,
 };
@@ -18858,6 +18878,7 @@ const ExprFinishIfWithoutElseWork = struct {
 const ExprFinishRecordBuilderWork = struct {
     region: Region,
     mapper: AST.TagExpr,
+    free_vars_start: u32,
     captures_top: u32,
     fields: ExprWorkSpan,
     explicit_value_count: usize,

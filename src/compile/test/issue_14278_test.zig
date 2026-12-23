@@ -132,3 +132,48 @@ test "issue 14278: a method using a rejected sibling method at a mismatched type
         \\}
     , "Method Captures a Local Value");
 }
+
+test "issue 14278: a method naming an enclosing value in a chained range inside a list lowers under both strategies" {
+    try expectReportsAndLowersUnderBothStrategies(
+        \\main! = |_| {
+        \\    n = 1.U64
+        \\    C := [A].{
+        \\        get = |_| [n..<n..<n]
+        \\    }
+        \\    _ = C.A.get()
+        \\    Ok({})
+        \\}
+    , "Chained Range");
+}
+
+test "issue 14278: a method naming an enclosing value in a rejected return inside a list lowers under both strategies" {
+    try expectReportsAndLowersUnderBothStrategies(
+        \\main! = |_| {
+        \\    n = 1.U64
+        \\    C := [A].{
+        \\        get = |_| {
+        \\            expect [return n] == []
+        \\            1
+        \\        }
+        \\    }
+        \\    _ = C.A.get()
+        \\    Ok({})
+        \\}
+    , "Return In Expect");
+}
+
+test "issue 14278: a method naming an enclosing value in the handler of a rejected question operator lowers under both strategies" {
+    try expectReportsAndLowersUnderBothStrategies(
+        \\main! = |_| {
+        \\    n = 1.U64
+        \\    C := [A].{
+        \\        get = |_| {
+        \\            expect (Ok(1.U64) ? |_| n) == 1
+        \\            1
+        \\        }
+        \\    }
+        \\    _ = C.A.get()
+        \\    Ok({})
+        \\}
+    , "Try Operator In Expect");
+}
