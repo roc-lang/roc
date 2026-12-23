@@ -11,7 +11,7 @@ n = d.len()
 ~~~
 # EXPECTED
 TYPE MISMATCH - infinite_type_use_of_rejected_constant.md:1:52:1:53
-INFINITE TYPE - infinite_type_use_of_rejected_constant.md:1:1:1:55
+INFINITE TYPE - infinite_type_use_of_rejected_constant.md:1:1:1:2
 INFINITE TYPE - infinite_type_use_of_rejected_constant.md:3:5:3:6
 # PROBLEMS
 ~~~clojure
