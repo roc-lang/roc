@@ -782,18 +782,25 @@ pub const ErasedSlots = enum(u32) { none = 0, single = 1, several = 2 };
 
 /// The program-wide type store.
 pub const Store = struct {
+    /// What is reachable from a node.
+    const Reach = packed struct(u8) {
+        /// Whether the node's representation is independent of every type
+        /// variable: no `variable` node is reachable from it except through a
+        /// function type, whose values are erased callables.
+        closed: bool,
+        /// Unlike representation closure, includes function arguments and results.
+        variable_free: bool,
+        /// Whether no variable, kind variable or closed row node
+        /// (`tail_node_of`) is reachable from the node, function arguments and
+        /// results included. Such a type has no position an instantiation binds.
+        binding_free: bool,
+        _: u5 = 0,
+    };
+
     allocator: Allocator,
     nodes: std.ArrayList(Node) = .empty,
-    /// Whether each node's representation is independent of every type
-    /// variable: no `variable` node is reachable from it except through a
-    /// function type, whose values are erased callables.
-    closed_flags: std.ArrayList(bool) = .empty,
-    /// Unlike representation closure, includes function arguments and results.
-    variable_free_flags: std.ArrayList(bool) = .empty,
-    /// Whether no variable, kind variable or closed row node (`tail_node_of`)
-    /// is reachable from each node, function arguments and results included.
-    /// Such a type has no position an instantiation binds.
-    binding_free_flags: std.ArrayList(bool) = .empty,
+    /// What is reachable from each node, computed as it is interned.
+    reach: std.ArrayList(Reach) = .empty,
     /// The payload of each presence-slot type (design.md "Field Kinds"),
     /// recorded as `intern` meets its reserved labels, which no source type
     /// can spell, however the type came to be interned.
@@ -922,9 +929,7 @@ pub const Store = struct {
     pub fn deinit(self: *Store) void {
         self.presence_payloads.deinit(self.allocator);
         self.nodes.deinit(self.allocator);
-        self.closed_flags.deinit(self.allocator);
-        self.variable_free_flags.deinit(self.allocator);
-        self.binding_free_flags.deinit(self.allocator);
+        self.reach.deinit(self.allocator);
         self.type_ids.deinit(self.allocator);
         self.fields.deinit(self.allocator);
         self.tags.deinit(self.allocator);
@@ -1072,11 +1077,11 @@ pub const Store = struct {
     }
 
     pub fn isClosed(self: *const Store, id: TypeId) bool {
-        return self.closed_flags.items[@backingInt(id)];
+        return self.reach.items[@backingInt(id)].closed;
     }
 
     pub fn isVariableFree(self: *const Store, id: TypeId) bool {
-        return self.variable_free_flags.items[@backingInt(id)];
+        return self.reach.items[@backingInt(id)].variable_free;
     }
 
     /// Computed once from interned children; adapters need signature variables
@@ -1086,9 +1091,9 @@ pub const Store = struct {
     }
 
     /// Whether `id` has no position an instantiation binds
-    /// (`binding_free_flags`), so relating it to another type binds nothing.
+    /// (`Reach.binding_free`), so relating it to another type binds nothing.
     pub fn isBindingFree(self: *const Store, id: TypeId) bool {
-        return self.binding_free_flags.items[@backingInt(id)];
+        return self.reach.items[@backingInt(id)].binding_free;
     }
 
     fn inputBindingFree(self: *const Store, node: NodeInput) bool {
@@ -1352,9 +1357,7 @@ pub const Store = struct {
             .tag_union => |tag_union| if (tag_union.tail_node) |position| try self.tail_node_of.put(self.allocator, id, position),
             .primitive, .empty_record, .tuple, .list, .box, .nominal, .function, .variable => {},
         }
-        try self.closed_flags.append(self.allocator, closed);
         const variable_free = self.inputVariableFree(node);
-        try self.variable_free_flags.append(self.allocator, variable_free);
         const binding_free = variable_free and self.inputBindingFree(node);
         // A closed remainder's fields or tags are the row's own, so
         // instantiating a binding-free type leaves it as it is.
@@ -1363,7 +1366,7 @@ pub const Store = struct {
             .tag_union => |tag_union| std.debug.assert(tag_union.ext == null),
             .primitive, .empty_record, .tuple, .list, .box, .nominal, .function, .variable => {},
         };
-        try self.binding_free_flags.append(self.allocator, binding_free);
+        try self.reach.append(self.allocator, .{ .closed = closed, .variable_free = variable_free, .binding_free = binding_free });
         switch (node) {
             .tag_union => |tag_union| if (tag_union.ext == null and tag_union.tags.len == 2 and
                 std.mem.eql(u8, self.nameText(tag_union.tags[0].name), missing_label) and
