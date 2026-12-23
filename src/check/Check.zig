@@ -52279,6 +52279,7 @@ fn activateSchemeDeferredCodecConstraints(
 /// the boundary at `rank` that inference can still determine
 /// (`enclosingVarsAwaitInference`).
 fn relationAwaitsEnclosingInference(self: *Self, requirement: SchemeDispatchRequirement, rank: Rank) Allocator.Error!bool {
+    if (!hasEnclosingDefinition(rank)) return false;
     var relation_vars = self.reach_sets.acquire();
     defer self.reach_sets.release(&relation_vars);
     try self.collectReachableVars(requirement.receiver_var, &relation_vars);
@@ -52308,6 +52309,7 @@ fn copyRelationToEnclosingScope(
     env: *Env,
 ) Allocator.Error!void {
     const rank = env.rank();
+    if (!hasEnclosingDefinition(rank)) return;
     var relation_vars = self.reach_sets.acquire();
     defer self.reach_sets.release(&relation_vars);
     try self.collectReachableVars(requirement.receiver_var, &relation_vars);
@@ -52509,6 +52511,12 @@ fn refinableVarsEscapeRank(self: *Self, vars: *const collections.EpochBitSet(Var
         if (var_rank > @backingInt(Rank.outermost) and var_rank < @backingInt(rank)) return true;
     }
     return false;
+}
+
+/// Whether a definition encloses the generalization boundary at `rank`, so a
+/// variable can belong to one.
+fn hasEnclosingDefinition(rank: Rank) bool {
+    return @backingInt(rank) > @backingInt(Rank.outermost) + 1;
 }
 
 /// Whether any var in `vars` belongs to a definition enclosing the boundary at
