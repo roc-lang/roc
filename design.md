@@ -5333,6 +5333,14 @@ the diagnostic itself, and marks only the consuming expression erroneous. The
 producer keeps the type it was solved to, so a rejected relation neither
 cascades into unrelated uses of that producer nor leaves an `.err` on a binding
 whose value post-check lowering must still instantiate.
+A top-level definition relates its pattern to its body the same way. The
+pattern's class already holds every use of the binding checked before the
+body, since an in-group use joins the in-flight type monomorphically, and
+each such use's consumer has related its own operands to that class: in
+`r = C == a` followed by `a = || r`, the tag `C` shares `a`'s class. A body the
+pattern rejects therefore retires the definition (its right-hand side
+becomes the runtime error, its name erroneous, and each use a runtime error)
+and poisons neither class, so `C` keeps the tag type it was checked at.
 A derived structural `is_eq` or `to_hash` relates the dispatcher, its operands,
 and its result the same way: a rejected relation rejects the dispatch and is
 reported once per dispatcher and method, like any other dispatch failure.
