@@ -1918,6 +1918,9 @@ pending_function_effect_dependency_calls: std.ArrayListUnmanaged(Region) = .empt
 function_effect_dependency_frame_starts: std.ArrayListUnmanaged(usize) = .empty,
 /// Active function frames below this offset belong to a forcing definition.
 function_effect_dependency_scope_start: usize = 0,
+/// The functions of the boundary being finalized whose formulas
+/// `reduceBoundaryEffectFormulas` reduces.
+boundary_effect_formulas: std.ArrayListUnmanaged(Var) = .empty,
 /// Reusable sparse directed solver. Sessions never cross source-store mutations.
 function_effect_resolution: effect_solver.Solver,
 /// True while an instantiating probe is open (`InstantiatingProbe`): the checker
@@ -2453,6 +2456,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .pending_function_effect_dependency_calls = .frame_partitioned,
     .function_effect_dependency_frame_starts = .frame_stack,
     .function_effect_dependency_scope_start = .lexical,
+    .boundary_effect_formulas = .scratch,
     .function_effect_resolution = .scratch,
     .commit_probe_active = .lexical,
     .probe_depth = .lexical,
@@ -22593,8 +22597,9 @@ fn recordCurrentFunctionEffectDependency(self: *Self, function_var: Var, call_re
     // demands it, which needs the dependency to already have a function shape.
     std.debug.assert(self.varIsFunctionType(function_var) or self.types.resolveVar(function_var).desc.content == .err);
     const root = self.types.resolveVar(function_var).var_;
-    // Each call contributes one edge. Repeated calls may share a target; keeping
-    // those edges is linear in source calls and needs no mutable-root index.
+    // Two calls may record the same dependency. The boundary that generalizes
+    // this function keeps one (`reduceBoundaryEffectFormulas`), once every
+    // relation that can make two dependencies the same has settled.
     try self.pending_function_effect_dependencies.append(self.gpa, root);
     try self.pending_function_effect_dependency_calls.append(self.gpa, call_region);
 }
@@ -26138,13 +26143,122 @@ fn finalizeFunctionEffectsAtBoundary(self: *Self, roots: []const BoundaryRoot) A
         if (content != .structure or content.structure != .fn_unbound) continue;
         const func = content.structure.fn_unbound;
         if (func.effect_deps.len() == 0) continue;
-        if (self.function_effect_resolution.solvedState(resolved.var_) == .effectful) {
+        switch (self.function_effect_resolution.solvedState(resolved.var_)) {
             // An effectful function's effect is decided, so it keeps no
             // dependency formula.
-            try self.types.setVarContent(resolved.var_, .{ .structure = .{ .fn_effectful = .{ .args = func.args, .ret = func.ret } } });
+            .effectful => try self.types.setVarContent(resolved.var_, .{ .structure = .{ .fn_effectful = .{ .args = func.args, .ret = func.ret } } }),
+            // A single dependency on a function outside the boundary is
+            // already the smallest formula.
+            .unresolved => if (func.effect_deps.len() > 1 or roots.len > 1) try self.boundary_effect_formulas.append(self.gpa, resolved.var_),
+            // A call of a pure function records no dependency.
+            .pure => {},
         }
     }
     self.function_effect_resolution.reset();
+    if (self.boundary_effect_formulas.items.len != 0) try self.reduceBoundaryEffectFormulas(roots);
+}
+
+/// Give each function of `boundary_effect_formulas`, roots of one boundary
+/// whose effects are unresolved, the smallest formula with the same meaning:
+/// each dependency once, and none that is already pure. A call contributes a
+/// copy of the callee's dependencies to its caller, so a dependency this
+/// formula repeated would be repeated twice as often in a function that calls
+/// this one twice, and again in that function's own callers.
+///
+/// A dependency on a root of the boundary, which a recursive call records, is
+/// replaced by that root's own dependencies. Each use of the scheme would
+/// otherwise copy the root, and no later relation joins those copies. A root
+/// that the scheme's types also reach stays a dependency, because a use can
+/// relate its copy of those types to an effectful function.
+fn reduceBoundaryEffectFormulas(self: *Self, roots: []const BoundaryRoot) Allocator.Error!void {
+    defer self.boundary_effect_formulas.clearRetainingCapacity();
+    var members = self.reach_marks.acquire();
+    defer self.reach_marks.release(&members);
+    for (roots) |root| _ = try members.testAndInsert(self.types.resolveVar(root.interface).var_);
+
+    var reached: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer reached.deinit(self.gpa);
+    if (self.boundaryFormulasReachMember(&members)) {
+        var positions: std.ArrayListUnmanaged(Var) = .empty;
+        defer positions.deinit(self.gpa);
+        for (self.boundary_effect_formulas.items) |function| {
+            const func = self.unresolvedEffectFunction(function).?;
+            try positions.appendSlice(self.gpa, self.types.sliceVars(func.args));
+            try positions.append(self.gpa, func.ret);
+            for (self.types.sliceVars(func.effect_deps)) |dep| {
+                if (!members.contains(self.types.resolveVar(dep).var_)) try positions.append(self.gpa, dep);
+            }
+        }
+        try self.collectRelationVars(positions.items, &reached, true);
+    }
+
+    var pending: std.ArrayListUnmanaged(Var) = .empty;
+    defer pending.deinit(self.gpa);
+    var reduced: std.ArrayListUnmanaged(Var) = .empty;
+    defer reduced.deinit(self.gpa);
+    for (self.boundary_effect_formulas.items) |function| {
+        const func = self.unresolvedEffectFunction(function).?;
+        reduced.clearRetainingCapacity();
+        var seen = self.reach_marks.acquire();
+        defer self.reach_marks.release(&seen);
+        // A function's effect follows from its other dependencies, so its
+        // dependency on itself adds nothing unless its type is reached.
+        if (!reached.contains(function)) try seen.insert(function);
+        var is_smallest = true;
+        try pending.append(self.gpa, function);
+        while (pending.pop()) |member| {
+            const member_func = self.unresolvedEffectFunction(member) orelse continue;
+            for (self.types.sliceVars(member_func.effect_deps)) |dep| {
+                const resolved = self.types.resolveVar(dep);
+                if (try seen.testAndInsert(resolved.var_) or effectIsPure(resolved.desc.content)) {
+                    is_smallest = false;
+                } else if (members.contains(resolved.var_) and !reached.contains(resolved.var_)) {
+                    is_smallest = false;
+                    try pending.append(self.gpa, resolved.var_);
+                } else {
+                    try reduced.append(self.gpa, resolved.var_);
+                }
+            }
+        }
+        if (is_smallest) continue;
+        // The effect is unresolved, so a dependency that leaves it unresolved
+        // is among the ones collected.
+        std.debug.assert(reduced.items.len != 0);
+        const effect_deps = try self.types.appendVars(reduced.items);
+        try self.types.setVarContent(function, .{ .structure = .{ .fn_unbound = .{ .args = func.args, .ret = func.ret, .effect_deps = effect_deps } } });
+    }
+}
+
+/// Whether a formula of `boundary_effect_formulas` depends on one of
+/// `members`.
+fn boundaryFormulasReachMember(self: *const Self, members: *const collections.EpochBitSet(Var, .unlisted)) bool {
+    for (self.boundary_effect_formulas.items) |function| {
+        for (self.types.sliceVars(self.unresolvedEffectFunction(function).?.effect_deps)) |dep| {
+            if (members.contains(self.types.resolveVar(dep).var_)) return true;
+        }
+    }
+    return false;
+}
+
+/// Whether a dependency with this content is decided and adds no effect.
+fn effectIsPure(content: Content) bool {
+    return switch (content) {
+        .err => true,
+        .structure => |flat| flat == .fn_pure,
+        .alias, .flex, .rigid, .field_presence => false,
+    };
+}
+
+/// The function type of `function` when its effect depends on other
+/// functions' effects, or null when its effect is decided.
+fn unresolvedEffectFunction(self: *const Self, function: Var) ?Func {
+    return switch (self.types.resolveVar(function).desc.content) {
+        .structure => |flat| switch (flat) {
+            .fn_unbound => |func| func,
+            .fn_pure, .fn_effectful, .record, .tuple, .nominal_type, .empty_record, .tag_union, .empty_tag_union => null,
+        },
+        .alias, .flex, .rigid, .field_presence, .err => null,
+    };
 }
 
 /// Drain the current frame's pending dispatch targets: check each target's
