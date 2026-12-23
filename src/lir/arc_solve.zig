@@ -5884,7 +5884,22 @@ pub const BorrowFacts = struct {
 
 const FieldStoreEdge = struct { source: u32, container: u32, field: u32, stmt: u32 };
 const MaskAliasEdge = struct { source: u32, target: u32 };
-const FieldReadEdge = struct { container: u32, target: u32, field: u32, stmt: u32, take: bool };
+const FieldReadEdge = struct {
+    container: u32,
+    target: u32,
+    field: u32,
+    stmt: u32,
+    take: bool,
+    /// A take whose value the next statement drops, which is how emission
+    /// releases a dying field. It hands its value to no one, so no copy of
+    /// the field or the container that reaches it can be observed through it.
+    released: bool,
+
+    /// Whether the read hands the container's stored unit on.
+    fn moves(self: FieldReadEdge) bool {
+        return self.take and !self.released;
+    }
+};
 /// One definition's statement about a container's fields: the fields in
 /// `mask` are born under no condition, the fields in `vetoed` are unborn,
 /// and the rest are left to the container's other inputs.
@@ -8668,13 +8683,13 @@ fn computeUniquenessDetailed(
         for (0..local_count) |container_index| {
             const reads = read_rows.row(@intCast(container_index));
             var any_take = false;
-            for (reads) |read_index| any_take = any_take or field_reads.items[read_index].take;
+            for (reads) |read_index| any_take = any_take or field_reads.items[read_index].moves();
             if (!any_take) continue;
             const container: LIR.LocalId = @fromBackingInt(@intCast(index_to_local[container_index]));
             // Marks: the container's takes. A consume of the container
             // from which a take follows kills the container's takes.
             sources.clearRetainingCapacity();
-            for (reads) |read_index| if (field_reads.items[read_index].take) try sources.append(allocator, field_reads.items[read_index].stmt);
+            for (reads) |read_index| if (field_reads.items[read_index].moves()) try sources.append(allocator, field_reads.items[read_index].stmt);
             try order.markAmong(container, sources.items);
             var container_killed = false;
             for (consume_rows.row(@intCast(container_index))) |consume_index| {
@@ -8684,18 +8699,18 @@ fn computeUniquenessDetailed(
                 }
             }
             if (container_killed) {
-                for (reads) |read_index| if (field_reads.items[read_index].take) killed.set(read_index);
+                for (reads) |read_index| if (field_reads.items[read_index].moves()) killed.set(read_index);
                 continue;
             }
             // Per field: a retained read of the field from which a take of
             // that field follows kills the field's takes.
             for (reads) |take_index| {
                 const take = field_reads.items[take_index];
-                if (!take.take or killed.isSet(take_index)) continue;
+                if (!take.moves() or killed.isSet(take_index)) continue;
                 sources.clearRetainingCapacity();
                 for (reads) |read_index| {
                     const read = field_reads.items[read_index];
-                    if (read.take and read.field == take.field) try sources.append(allocator, read.stmt);
+                    if (read.moves() and read.field == take.field) try sources.append(allocator, read.stmt);
                 }
                 try order.markAmong(container, sources.items);
                 var field_killed = false;
@@ -8714,7 +8729,7 @@ fn computeUniquenessDetailed(
                 if (field_killed) {
                     for (reads) |read_index| {
                         const read = field_reads.items[read_index];
-                        if (read.take and read.field == take.field) killed.set(read_index);
+                        if (read.moves() and read.field == take.field) killed.set(read_index);
                     }
                 }
             }
@@ -8831,12 +8846,25 @@ fn noteFieldRead(
 ) SolveError!void {
     const target = marks.indexOf(target_local) orelse return;
     const container = marks.indexOf(container_local) orelse return;
+    var released = false;
     const take = switch (takes) {
         .none => false,
-        .stamped => store.stmtRowOrDefault(store.getCFStmtImmediate(@fromBackingInt(@intCast(stmt))).assign_ref.extra).take_kind == .take,
+        .stamped => stamped: {
+            const read = store.getCFStmtImmediate(@fromBackingInt(@intCast(stmt))).assign_ref;
+            const next = store.getCFStmtImmediate(read.next);
+            released = next.* == .decref and next.decref.value == target_local;
+            break :stamped store.stmtRowOrDefault(read.extra).take_kind == .take;
+        },
         .set => |set| set.takes.isSet(stmt),
     };
-    try reads.append(allocator, .{ .container = container, .target = target, .field = field, .stmt = stmt, .take = take });
+    try reads.append(allocator, .{
+        .container = container,
+        .target = target,
+        .field = field,
+        .stmt = stmt,
+        .take = take,
+        .released = take and released,
+    });
 }
 
 /// Strongly connected components of the direct-call graph.
