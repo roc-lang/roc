@@ -251,34 +251,27 @@ test "a local nothing calls relates an enclosing variable around an annotated fu
         \\main = nested_unused_encoder(5.U64)
     );
     defer rejected.deinit();
-    try rejected.assertTypeErrorTitles(&.{"Missing Method"});
+    try rejected.assertTypeErrorTitles(&.{ "Missing Method", "Missing Method" });
 }
 
-test "a use of a local settles the input its relation infers before the enclosing variable is checked" {
-    const nested =
-        \\describe = |start| {
-        \\    middle = |y| {
-        \\        inner = |_| encode({ y, z: "k" }, start)
-        \\        match inner(1.U64) { Ok(_) => 3.U64 }
-        \\    }
-        \\    middle("a")
-        \\}
-        \\
-    ;
-    var accepted = try TestEnv.init("Test", forwarding_prelude ++ nested ++
-        \\main = describe(Log.Log("s"))
+const inferred_input =
+    \\describe = |x| {
+    \\    middle = |y| encode({ x, y }, Log.Log("s"))
+    \\    match middle("m") { Ok(_) => 3.U64 }
+    \\}
+    \\
+;
+
+test "a local whose input is inferred relates the enclosing variable at each of its uses" {
+    var accepted = try TestEnv.init("Test", forwarding_prelude ++ inferred_input ++
+        \\main = describe("x")
     );
     defer accepted.deinit();
     try accepted.assertNoErrors();
 
-    var unused = try TestEnv.init("Test", forwarding_prelude ++
-        \\describe = |start| {
-        \\    _middle = |y| encode({ y, z: "k" }, start)
-        \\    3.U64
-        \\}
-        \\
-        \\main = describe(Log.Log("s"))
+    var rejected = try TestEnv.init("Test", forwarding_prelude ++ inferred_input ++
+        \\main = describe(5.U64)
     );
-    defer unused.deinit();
-    try unused.assertNoErrors();
+    defer rejected.deinit();
+    try rejected.assertOneTypeError("Missing Method");
 }
