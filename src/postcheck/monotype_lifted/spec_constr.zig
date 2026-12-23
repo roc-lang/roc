@@ -3870,7 +3870,6 @@ const Pass = struct {
     /// the source function with the arguments the worker's pattern
     /// describes. The pattern's leaves are the worker's arguments, in order.
     fn callWorkerSource(self: *Pass, expr_id: Ast.ExprId, call: @import("../monotype/ast.zig").CallProc, source: WorkerSource) Common.LowerError!void {
-
         const leaves_rows = try ownedWalkRows(self.program, self.allocator, Ast.ExprId, call.args);
         defer leaves_rows.deinit(self.allocator);
         var cloner = Cloner.initForRewrite(self);
