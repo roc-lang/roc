@@ -3839,10 +3839,9 @@ const Pass = struct {
             index -= 1;
             const site = calls[index];
             if (sources[@backingInt(site.owner)] != null) continue;
-            const call = switch (self.program.getExpr(site.expr).data) {
-                .call_proc => |call| call,
-                else => Common.invariant("a recorded worker call was no longer a call"),
-            };
+            const data = self.program.getExpr(site.expr).data;
+            if (data != .call_proc) Common.invariant("a recorded worker call was no longer a call");
+            const call = data.call_proc;
             const callee = Ast.localDirectCallee(call) orelse Common.invariant("a recorded worker call had no direct callee");
             const source = sources[@backingInt(callee)] orelse continue;
             // A redirected call may make a worker's source function call
