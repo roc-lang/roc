@@ -26,10 +26,8 @@ h = |_x| {
 # EXPECTED
 TYPE MISMATCH - statement_while_condition_requirement.md:4:9:4:10
 MISSING METHOD - statement_while_condition_requirement.md:4:9:4:13
-TYPE MISMATCH - statement_while_condition_requirement.md:4:11:4:12
 TYPE MISMATCH - statement_while_condition_requirement.md:13:8:13:9
 MISSING METHOD - statement_while_condition_requirement.md:13:8:13:12
-TYPE MISMATCH - statement_while_condition_requirement.md:13:10:13:11
 # PROBLEMS
 ~~~clojure
 (reports
@@ -102,26 +100,6 @@ TYPE MISMATCH - statement_while_condition_requirement.md:13:10:13:11
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
-		(region (start 4 11) (end 4 12))
-		(headline
-			(reflow "This number is being used where a non-number type is needed."))
-		(document
-			(source-region (file "statement_while_condition_requirement.md") (start 4 11) (end 4 12) (annotation error) (line-text "\t\twhile g(5) {"))
-			(line-break)
-			(reflow "It gets that type from here:")
-			(line-break)
-			(source-region (file "statement_while_condition_requirement.md") (start 4 9) (end 4 13) (annotation error) (line-text "\t\twhile g(5) {"))
-			(line-break)
-			(reflow "Other code expects this to have the type:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "Bool")
-			(annotation-end)))
-	(report
-		(severity runtime_error)
-		(title "Type Mismatch")
 		(region (start 13 8) (end 13 9))
 		(headline
 			(reflow "This use needs a number in the definition it uses to have a non-number type."))
@@ -184,27 +162,7 @@ TYPE MISMATCH - statement_while_condition_requirement.md:13:10:13:11
 			(line-break)
 			(reflow "This use needs that because of this code in the definition it uses:")
 			(line-break)
-			(source-region (file "statement_while_condition_requirement.md") (start 12 10) (end 12 15) (annotation error) (line-text "\tg = |a| a + 0"))))
-	(report
-		(severity runtime_error)
-		(title "Type Mismatch")
-		(region (start 13 10) (end 13 11))
-		(headline
-			(reflow "This number is being used where a non-number type is needed."))
-		(document
-			(source-region (file "statement_while_condition_requirement.md") (start 13 10) (end 13 11) (annotation error) (line-text "\twhile g(5) {"))
-			(line-break)
-			(reflow "It gets that type from here:")
-			(line-break)
-			(source-region (file "statement_while_condition_requirement.md") (start 13 8) (end 13 12) (annotation error) (line-text "\twhile g(5) {"))
-			(line-break)
-			(reflow "Other code expects this to have the type:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "Bool")
-			(annotation-end))))
+			(source-region (file "statement_while_condition_requirement.md") (start 12 10) (end 12 15) (annotation error) (line-text "\tg = |a| a + 0")))))
 ~~~
 # TOKENS
 ~~~zig

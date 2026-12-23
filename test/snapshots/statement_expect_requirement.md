@@ -22,10 +22,8 @@ h = |_x| {
 # EXPECTED
 TYPE MISMATCH - statement_expect_requirement.md:4:10:4:11
 MISSING METHOD - statement_expect_requirement.md:4:10:4:14
-TYPE MISMATCH - statement_expect_requirement.md:4:12:4:13
 TYPE MISMATCH - statement_expect_requirement.md:11:9:11:10
 MISSING METHOD - statement_expect_requirement.md:11:9:11:13
-TYPE MISMATCH - statement_expect_requirement.md:11:11:11:12
 # PROBLEMS
 ~~~clojure
 (reports
@@ -98,26 +96,6 @@ TYPE MISMATCH - statement_expect_requirement.md:11:11:11:12
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
-		(region (start 4 12) (end 4 13))
-		(headline
-			(reflow "This number is being used where a non-number type is needed."))
-		(document
-			(source-region (file "statement_expect_requirement.md") (start 4 12) (end 4 13) (annotation error) (line-text "\t\texpect g(5)"))
-			(line-break)
-			(reflow "It gets that type from here:")
-			(line-break)
-			(source-region (file "statement_expect_requirement.md") (start 4 10) (end 4 14) (annotation error) (line-text "\t\texpect g(5)"))
-			(line-break)
-			(reflow "Other code expects this to have the type:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "Bool")
-			(annotation-end)))
-	(report
-		(severity runtime_error)
-		(title "Type Mismatch")
 		(region (start 11 9) (end 11 10))
 		(headline
 			(reflow "This use needs a number in the definition it uses to have a non-number type."))
@@ -180,27 +158,7 @@ TYPE MISMATCH - statement_expect_requirement.md:11:11:11:12
 			(line-break)
 			(reflow "This use needs that because of this code in the definition it uses:")
 			(line-break)
-			(source-region (file "statement_expect_requirement.md") (start 10 10) (end 10 15) (annotation error) (line-text "\tg = |a| a + 0"))))
-	(report
-		(severity runtime_error)
-		(title "Type Mismatch")
-		(region (start 11 11) (end 11 12))
-		(headline
-			(reflow "This number is being used where a non-number type is needed."))
-		(document
-			(source-region (file "statement_expect_requirement.md") (start 11 11) (end 11 12) (annotation error) (line-text "\texpect g(5)"))
-			(line-break)
-			(reflow "It gets that type from here:")
-			(line-break)
-			(source-region (file "statement_expect_requirement.md") (start 11 9) (end 11 13) (annotation error) (line-text "\texpect g(5)"))
-			(line-break)
-			(reflow "Other code expects this to have the type:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "Bool")
-			(annotation-end))))
+			(source-region (file "statement_expect_requirement.md") (start 10 10) (end 10 15) (annotation error) (line-text "\tg = |a| a + 0")))))
 ~~~
 # TOKENS
 ~~~zig

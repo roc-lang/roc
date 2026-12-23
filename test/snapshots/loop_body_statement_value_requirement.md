@@ -16,7 +16,6 @@ f = |s| {
 # EXPECTED
 TYPE MISMATCH - loop_body_statement_value_requirement.md:4:3:4:4
 MISSING METHOD - loop_body_statement_value_requirement.md:4:3:4:7
-TYPE MISMATCH - loop_body_statement_value_requirement.md:4:5:4:6
 # PROBLEMS
 ~~~clojure
 (reports
@@ -68,27 +67,7 @@ TYPE MISMATCH - loop_body_statement_value_requirement.md:4:5:4:6
 			(line-break)
 			(reflow "This use needs that because of this code in the definition it uses:")
 			(line-break)
-			(source-region (file "loop_body_statement_value_requirement.md") (start 2 10) (end 2 15) (annotation error) (line-text "\tg = |a| a + 0"))))
-	(report
-		(severity runtime_error)
-		(title "Type Mismatch")
-		(region (start 4 5) (end 4 6))
-		(headline
-			(reflow "This number is being used where a non-number type is needed."))
-		(document
-			(source-region (file "loop_body_statement_value_requirement.md") (start 4 5) (end 4 6) (annotation error) (line-text "\t\tg(5)"))
-			(line-break)
-			(reflow "It gets that type from here:")
-			(line-break)
-			(source-region (file "loop_body_statement_value_requirement.md") (start 4 3) (end 4 7) (annotation error) (line-text "\t\tg(5)"))
-			(line-break)
-			(reflow "Other code expects this to have the type:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "{}")
-			(annotation-end))))
+			(source-region (file "loop_body_statement_value_requirement.md") (start 2 10) (end 2 15) (annotation error) (line-text "\tg = |a| a + 0")))))
 ~~~
 # TOKENS
 ~~~zig

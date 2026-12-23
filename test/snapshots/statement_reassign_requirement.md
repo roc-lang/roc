@@ -24,10 +24,8 @@ h = |_x| {
 # EXPECTED
 TYPE MISMATCH - statement_reassign_requirement.md:5:8:5:9
 MISSING METHOD - statement_reassign_requirement.md:5:8:5:12
-TYPE MISMATCH - statement_reassign_requirement.md:5:10:5:11
 TYPE MISMATCH - statement_reassign_requirement.md:13:7:13:8
 MISSING METHOD - statement_reassign_requirement.md:13:7:13:11
-TYPE MISMATCH - statement_reassign_requirement.md:13:9:13:10
 # PROBLEMS
 ~~~clojure
 (reports
@@ -83,26 +81,6 @@ TYPE MISMATCH - statement_reassign_requirement.md:13:9:13:10
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
-		(region (start 5 10) (end 5 11))
-		(headline
-			(reflow "This number is being used where a non-number type is needed."))
-		(document
-			(source-region (file "statement_reassign_requirement.md") (start 5 10) (end 5 11) (annotation error) (line-text "\t\t$y = g(5)"))
-			(line-break)
-			(reflow "It gets that type from here:")
-			(line-break)
-			(source-region (file "statement_reassign_requirement.md") (start 5 8) (end 5 12) (annotation error) (line-text "\t\t$y = g(5)"))
-			(line-break)
-			(reflow "Other code expects this to have the type:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "{}")
-			(annotation-end)))
-	(report
-		(severity runtime_error)
-		(title "Type Mismatch")
 		(region (start 13 7) (end 13 8))
 		(headline
 			(reflow "This use needs a number in the definition it uses to have a non-number type."))
@@ -148,27 +126,7 @@ TYPE MISMATCH - statement_reassign_requirement.md:13:9:13:10
 			(line-break)
 			(reflow "This use needs that because of this code in the definition it uses:")
 			(line-break)
-			(source-region (file "statement_reassign_requirement.md") (start 11 10) (end 11 15) (annotation error) (line-text "\tg = |a| a + 0"))))
-	(report
-		(severity runtime_error)
-		(title "Type Mismatch")
-		(region (start 13 9) (end 13 10))
-		(headline
-			(reflow "This number is being used where a non-number type is needed."))
-		(document
-			(source-region (file "statement_reassign_requirement.md") (start 13 9) (end 13 10) (annotation error) (line-text "\t$y = g(5)"))
-			(line-break)
-			(reflow "It gets that type from here:")
-			(line-break)
-			(source-region (file "statement_reassign_requirement.md") (start 13 7) (end 13 11) (annotation error) (line-text "\t$y = g(5)"))
-			(line-break)
-			(reflow "Other code expects this to have the type:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "{}")
-			(annotation-end))))
+			(source-region (file "statement_reassign_requirement.md") (start 11 10) (end 11 15) (annotation error) (line-text "\tg = |a| a + 0")))))
 ~~~
 # TOKENS
 ~~~zig

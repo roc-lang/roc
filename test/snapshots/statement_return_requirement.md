@@ -41,16 +41,12 @@ j = |x| {
 UNREACHABLE CODE - statement_return_requirement.md:14:2:14:4
 TYPE MISMATCH - statement_return_requirement.md:5:10:5:11
 MISSING METHOD - statement_return_requirement.md:5:10:5:14
-TYPE MISMATCH - statement_return_requirement.md:5:12:5:13
 TYPE MISMATCH - statement_return_requirement.md:13:9:13:10
 MISSING METHOD - statement_return_requirement.md:13:9:13:13
-TYPE MISMATCH - statement_return_requirement.md:13:11:13:12
 TYPE MISMATCH - statement_return_requirement.md:20:10:20:11
 MISSING METHOD - statement_return_requirement.md:20:10:20:14
-TYPE MISMATCH - statement_return_requirement.md:20:12:20:13
 TYPE MISMATCH - statement_return_requirement.md:28:10:28:11
 MISSING METHOD - statement_return_requirement.md:28:10:28:14
-TYPE MISMATCH - statement_return_requirement.md:28:12:28:13
 # PROBLEMS
 ~~~clojure
 (reports
@@ -121,26 +117,6 @@ TYPE MISMATCH - statement_return_requirement.md:28:12:28:13
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
-		(region (start 5 12) (end 5 13))
-		(headline
-			(reflow "This number is being used where a non-number type is needed."))
-		(document
-			(source-region (file "statement_return_requirement.md") (start 5 12) (end 5 13) (annotation error) (line-text "\t\treturn g(5)"))
-			(line-break)
-			(reflow "It gets that type from here:")
-			(line-break)
-			(source-region (file "statement_return_requirement.md") (start 5 10) (end 5 14) (annotation error) (line-text "\t\treturn g(5)"))
-			(line-break)
-			(reflow "Other code expects this to have the type:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "{}")
-			(annotation-end)))
-	(report
-		(severity runtime_error)
-		(title "Type Mismatch")
 		(region (start 13 9) (end 13 10))
 		(headline
 			(reflow "This use needs a number in the definition it uses to have a non-number type."))
@@ -187,26 +163,6 @@ TYPE MISMATCH - statement_return_requirement.md:28:12:28:13
 			(reflow "This use needs that because of this code in the definition it uses:")
 			(line-break)
 			(source-region (file "statement_return_requirement.md") (start 12 10) (end 12 15) (annotation error) (line-text "\tg = |a| a + 0"))))
-	(report
-		(severity runtime_error)
-		(title "Type Mismatch")
-		(region (start 13 11) (end 13 12))
-		(headline
-			(reflow "This number is being used where a non-number type is needed."))
-		(document
-			(source-region (file "statement_return_requirement.md") (start 13 11) (end 13 12) (annotation error) (line-text "\treturn g(5)"))
-			(line-break)
-			(reflow "It gets that type from here:")
-			(line-break)
-			(source-region (file "statement_return_requirement.md") (start 13 9) (end 13 13) (annotation error) (line-text "\treturn g(5)"))
-			(line-break)
-			(reflow "Other code expects this to have the type:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "{}")
-			(annotation-end)))
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
@@ -259,26 +215,6 @@ TYPE MISMATCH - statement_return_requirement.md:28:12:28:13
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
-		(region (start 20 12) (end 20 13))
-		(headline
-			(reflow "This number is being used where a non-number type is needed."))
-		(document
-			(source-region (file "statement_return_requirement.md") (start 20 12) (end 20 13) (annotation error) (line-text "\t\treturn g(5)"))
-			(line-break)
-			(reflow "It gets that type from here:")
-			(line-break)
-			(source-region (file "statement_return_requirement.md") (start 20 10) (end 20 14) (annotation error) (line-text "\t\treturn g(5)"))
-			(line-break)
-			(reflow "Other code expects this to have the type:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "{}")
-			(annotation-end)))
-	(report
-		(severity runtime_error)
-		(title "Type Mismatch")
 		(region (start 28 10) (end 28 11))
 		(headline
 			(reflow "This use needs a number in the definition it uses to have a non-number type."))
@@ -324,27 +260,7 @@ TYPE MISMATCH - statement_return_requirement.md:28:12:28:13
 			(line-break)
 			(reflow "This use needs that because of this code in the definition it uses:")
 			(line-break)
-			(source-region (file "statement_return_requirement.md") (start 26 10) (end 26 15) (annotation error) (line-text "\tg = |a| a + 0"))))
-	(report
-		(severity runtime_error)
-		(title "Type Mismatch")
-		(region (start 28 12) (end 28 13))
-		(headline
-			(reflow "This number is being used where a non-number type is needed."))
-		(document
-			(source-region (file "statement_return_requirement.md") (start 28 12) (end 28 13) (annotation error) (line-text "\t\treturn g(5)"))
-			(line-break)
-			(reflow "It gets that type from here:")
-			(line-break)
-			(source-region (file "statement_return_requirement.md") (start 28 10) (end 28 14) (annotation error) (line-text "\t\treturn g(5)"))
-			(line-break)
-			(reflow "Other code expects this to have the type:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "{}")
-			(annotation-end))))
+			(source-region (file "statement_return_requirement.md") (start 26 10) (end 26 15) (annotation error) (line-text "\tg = |a| a + 0")))))
 ~~~
 # TOKENS
 ~~~zig

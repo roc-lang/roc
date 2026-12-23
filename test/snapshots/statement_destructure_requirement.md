@@ -22,10 +22,8 @@ h = |_x| {
 # EXPECTED
 TYPE MISMATCH - statement_destructure_requirement.md:4:8:4:9
 MISSING METHOD - statement_destructure_requirement.md:4:8:4:12
-TYPE MISMATCH - statement_destructure_requirement.md:4:10:4:11
 TYPE MISMATCH - statement_destructure_requirement.md:11:7:11:8
 MISSING METHOD - statement_destructure_requirement.md:11:7:11:11
-TYPE MISMATCH - statement_destructure_requirement.md:11:9:11:10
 # PROBLEMS
 ~~~clojure
 (reports
@@ -81,26 +79,6 @@ TYPE MISMATCH - statement_destructure_requirement.md:11:9:11:10
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
-		(region (start 4 10) (end 4 11))
-		(headline
-			(reflow "This number is being used where a non-number type is needed."))
-		(document
-			(source-region (file "statement_destructure_requirement.md") (start 4 10) (end 4 11) (annotation error) (line-text "\t\t{} = g(5)"))
-			(line-break)
-			(reflow "It gets that type from here:")
-			(line-break)
-			(source-region (file "statement_destructure_requirement.md") (start 4 8) (end 4 12) (annotation error) (line-text "\t\t{} = g(5)"))
-			(line-break)
-			(reflow "Other code expects this to have the type:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "{}")
-			(annotation-end)))
-	(report
-		(severity runtime_error)
-		(title "Type Mismatch")
 		(region (start 11 7) (end 11 8))
 		(headline
 			(reflow "This use needs a number in the definition it uses to have a non-number type."))
@@ -146,27 +124,7 @@ TYPE MISMATCH - statement_destructure_requirement.md:11:9:11:10
 			(line-break)
 			(reflow "This use needs that because of this code in the definition it uses:")
 			(line-break)
-			(source-region (file "statement_destructure_requirement.md") (start 10 10) (end 10 15) (annotation error) (line-text "\tg = |a| a + 0"))))
-	(report
-		(severity runtime_error)
-		(title "Type Mismatch")
-		(region (start 11 9) (end 11 10))
-		(headline
-			(reflow "This number is being used where a non-number type is needed."))
-		(document
-			(source-region (file "statement_destructure_requirement.md") (start 11 9) (end 11 10) (annotation error) (line-text "\t{} = g(5)"))
-			(line-break)
-			(reflow "It gets that type from here:")
-			(line-break)
-			(source-region (file "statement_destructure_requirement.md") (start 11 7) (end 11 11) (annotation error) (line-text "\t{} = g(5)"))
-			(line-break)
-			(reflow "Other code expects this to have the type:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "{}")
-			(annotation-end))))
+			(source-region (file "statement_destructure_requirement.md") (start 10 10) (end 10 15) (annotation error) (line-text "\tg = |a| a + 0")))))
 ~~~
 # TOKENS
 ~~~zig
