@@ -2190,10 +2190,19 @@ pub const Builder = struct {
         callable_ty: checked.CheckedTypeId,
         operand_ty: checked.CheckedTypeId,
     ) Allocator.Error![]const Tables.ScopedOverride {
-        const table = self.view.view.static_dispatch_plans;
-        const derivations = table.generated_codec_derivations.items();
-        const contract = derivations[@backingInt(id)];
-        const key: ComparisonKey = .{
+        const key = try self.comparisonKey(id, callable_ty);
+        if (self.comparison_overrides.get(key)) |known| return known;
+        var walk: OverrideWalk = .{};
+        defer walk.deinit(self.allocator);
+        try walk.seen.put(self.allocator, key, {});
+        try self.appendContractSources(&walk, slot, id, callable_ty, operand_ty);
+        return try self.overridesOf(&walk, key);
+    }
+
+    /// The contract `id` as this body's scope and environment name it at the
+    /// callable `callable_ty`.
+    fn comparisonKey(self: *Builder, id: static_dispatch.GeneratedCodecDerivationId, callable_ty: checked.CheckedTypeId) Allocator.Error!ComparisonKey {
+        return .{
             .module = self.module,
             .derivation = id,
             .callable = try self.convert(callable_ty),
@@ -2201,37 +2210,34 @@ pub const Builder = struct {
             .scope = self.alias_scopes.innermostSerial(),
             .foreign_scopes = self.foreign_scopes,
         };
-        if (self.comparison_overrides.get(key)) |known| return known;
+    }
 
-        const saved_env = self.env;
-        defer self.env = saved_env;
+    /// Append the components of the contract `id`, used at `callable_ty` and
+    /// `operand_ty` in this environment, to `walk`.
+    fn appendContractSources(
+        self: *Builder,
+        walk: *OverrideWalk,
+        slot: usize,
+        id: static_dispatch.GeneratedCodecDerivationId,
+        callable_ty: checked.CheckedTypeId,
+        operand_ty: checked.CheckedTypeId,
+    ) Allocator.Error!void {
+        const table = self.view.view.static_dispatch_plans;
+        const contract = &table.generated_codec_derivations.items()[@backingInt(id)];
         // A codec's contract names its own copies of the scope's variables.
-        if (contract.constructor_ty != callable_ty or contract.shape_ty != operand_ty) {
-            self.env = try Codec.nestedDerivationEnv(self.program, self.program.arena.allocator(), self.module, table, self.env, operand_ty, callable_ty, id);
-        }
-
-        var sources: std.ArrayList(OverrideSource) = .empty;
-        defer sources.deinit(self.allocator);
-        // The contract and those its components nest, which are of the same
-        // method and name one scope's variables.
-        var seen: collections.DenseMapUnmanaged(static_dispatch.GeneratedCodecDerivationId, void) = .empty;
-        defer seen.deinit(self.allocator);
-        var pending: std.ArrayList(static_dispatch.GeneratedCodecDerivationId) = .empty;
-        defer pending.deinit(self.allocator);
-        try seen.put(self.allocator, id, {});
-        try pending.append(self.allocator, id);
-        while (pending.pop()) |nested_id| {
-            for (derivations[@backingInt(nested_id)].callsSlice(table)) |call| switch (call.resolution) {
-                .pending => invariant("a derived comparison's contract retained an unlinked call"),
-                // The component's descriptor carries what the scope's caller
-                // gave it.
-                .forwarded => {},
-                .structural => |inner| if (!(try seen.getOrPut(self.allocator, inner)).found_existing) try pending.append(self.allocator, inner),
-                .callable => |node| try sources.append(self.allocator, .{ .slot = slot, .evidence = .{ .dispatcher_ty = call.dispatcher_ty, .resolution = .{ .direct = node } } }),
-                .checked_error => try sources.append(self.allocator, .{ .slot = slot, .evidence = .{ .dispatcher_ty = call.dispatcher_ty, .resolution = .checked_error } }),
-            };
-        }
-        return try self.overridesOf(&sources, key);
+        const env = if (contract.constructor_ty == callable_ty and contract.shape_ty == operand_ty)
+            self.env
+        else
+            try Codec.nestedDerivationEnv(self.program, self.program.arena.allocator(), self.module, table, self.env, operand_ty, callable_ty, id);
+        for (contract.callsSlice(table)) |call| switch (call.resolution) {
+            .pending => invariant("a derived comparison's contract retained an unlinked call"),
+            // The component's descriptor carries what the scope's caller
+            // gave it.
+            .forwarded => {},
+            .structural => |inner| try walk.sources.append(self.allocator, .{ .slot = slot, .env = env, .component = .{ .contract = inner } }),
+            .callable => |node| try walk.sources.append(self.allocator, .{ .slot = slot, .env = env, .component = .{ .evidence = .{ .dispatcher_ty = call.dispatcher_ty, .resolution = .{ .direct = node } } } }),
+            .checked_error => try walk.sources.append(self.allocator, .{ .slot = slot, .env = env, .component = .{ .evidence = .{ .dispatcher_ty = call.dispatcher_ty, .resolution = .checked_error } } }),
+        };
     }
 
     /// The overrides the evidence vector `evidence` for `params`, read in
@@ -2241,27 +2247,48 @@ pub const Builder = struct {
     /// the types its variables stand for through their descriptors, so each
     /// takes these.
     fn evidenceOverrides(self: *Builder, evidence: []const static_dispatch.CheckedEvidence, params: []const static_dispatch.EvidenceParamRecord) Allocator.Error![]const Tables.ScopedOverride {
-        var sources: std.ArrayList(OverrideSource) = .empty;
-        defer sources.deinit(self.allocator);
-        try self.appendOverrideSources(evidence, params, &sources);
-        if (sources.items.len == 0) return &.{};
-        return try self.overridesOf(&sources, null);
+        var walk: OverrideWalk = .{};
+        defer walk.deinit(self.allocator);
+        try self.appendOverrideSources(evidence, params, &walk);
+        if (walk.sources.items.len == 0) return &.{};
+        return try self.overridesOf(&walk, null);
     }
 
-    /// Evidence of a method in the `Methods` slot `slot`.
-    const OverrideSource = struct { slot: usize, evidence: static_dispatch.CheckedEvidence };
+    /// What the `Methods` slot `slot` compares or hashes one component with,
+    /// whose types name variables of `env`.
+    const OverrideSource = struct {
+        slot: usize,
+        env: types.Env,
+        component: union(enum) {
+            evidence: static_dispatch.CheckedEvidence,
+            contract: static_dispatch.GeneratedCodecDerivationId,
+        },
+    };
 
-    /// Append the entries of `evidence` that compare or hash a type.
+    /// The sources a walk for overrides has yet to read, and the contracts it
+    /// has read. A recursive type's contracts are a cyclic graph.
+    const OverrideWalk = struct {
+        sources: std.ArrayList(OverrideSource) = .empty,
+        seen: std.AutoHashMapUnmanaged(ComparisonKey, void) = .empty,
+
+        fn deinit(walk: *OverrideWalk, allocator: Allocator) void {
+            walk.sources.deinit(allocator);
+            walk.seen.deinit(allocator);
+        }
+    };
+
+    /// Append the entries of `evidence`, read in this environment, that
+    /// compare or hash a type.
     fn appendOverrideSources(
         self: *Builder,
         evidence: []const static_dispatch.CheckedEvidence,
         params: []const static_dispatch.EvidenceParamRecord,
-        sources: *std.ArrayList(OverrideSource),
+        walk: *OverrideWalk,
     ) Allocator.Error!void {
         for (params, 0..) |param, index| {
             if (index >= evidence.len) break;
             const slot = overrideSlot(param.structural.get()) orelse continue;
-            try sources.append(self.allocator, .{ .slot = slot, .evidence = evidence[index] });
+            try walk.sources.append(self.allocator, .{ .slot = slot, .env = self.env, .component = .{ .evidence = evidence[index] } });
         }
     }
 
@@ -2274,65 +2301,98 @@ pub const Builder = struct {
         };
     }
 
-    /// The overrides `sources` give: the nominal type each dispatches on takes
-    /// its method, a builtin container's elements give theirs, and a derived
-    /// comparison its contract's. Overrides read under `key` are recorded for
-    /// it before their methods are built.
-    fn overridesOf(self: *Builder, sources: *std.ArrayList(OverrideSource), key: ?ComparisonKey) Allocator.Error![]const Tables.ScopedOverride {
+    /// The overrides the sources of `walk` give: the nominal type each
+    /// dispatches on takes its method, a builtin container's elements give
+    /// theirs, and a derived comparison its contract's. Overrides read under
+    /// `key` are recorded for it before their methods are built, so a method
+    /// that compares through the same contract takes them.
+    fn overridesOf(self: *Builder, walk: *OverrideWalk, key: ?ComparisonKey) Allocator.Error![]const Tables.ScopedOverride {
         const table = self.view.view.static_dispatch_plans;
-        const Reserved = struct { slot: usize, evidence: static_dispatch.CheckedEvidence, nominal: TypeId, recipe: Tables.RecipeId };
+        const saved_env = self.env;
+        defer self.env = saved_env;
+        const Reserved = struct { slot: usize, env: types.Env, evidence: static_dispatch.CheckedEvidence, nominal: TypeId, recipe: Tables.RecipeId };
         var reserved: std.ArrayList(Reserved) = .empty;
         defer reserved.deinit(self.allocator);
         var given: std.AutoHashMapUnmanaged(struct { nominal: TypeId, slot: usize }, void) = .empty;
         defer given.deinit(self.allocator);
         var overrides: std.ArrayList(Tables.ScopedOverride) = .empty;
         defer overrides.deinit(self.allocator);
-        while (sources.pop()) |source| switch (source.evidence.resolution) {
-            // A variable's descriptor carries the overrides its caller gave
-            // it, and the rest select no method a type does not.
-            .constraint, .from_callable, .from_scheme, .unreachable_value => {},
-            .structural => |structural| if (structural.generated_codec_derivation) |id| {
-                try overrides.appendSlice(self.allocator, try self.comparisonOverrides(source.slot, id, structural.callable_ty, structural.dispatcher_ty));
-            },
-            .checked_error, .direct => {
-                const node: ?static_dispatch.EvidenceNode = switch (source.evidence.resolution) {
-                    .direct => |id| table.evidenceNode(id),
-                    .checked_error, .constraint, .structural, .from_callable, .from_scheme, .unreachable_value => null,
-                };
-                if (node) |known| if (known.determined_by_type) continue;
-                const ty = try self.convert(source.evidence.dispatcher_ty);
-                if (self.program.store.get(ty) == .nominal) {
-                    if ((try given.getOrPut(self.allocator, .{ .nominal = ty, .slot = source.slot })).found_existing) continue;
-                    const recipe = try self.recipes.reserve();
-                    try reserved.append(self.allocator, .{ .slot = source.slot, .evidence = source.evidence, .nominal = ty, .recipe = recipe });
-                    var methods: [3]?Word = .{ null, null, null };
-                    methods[source.slot] = .{ .recipe = recipe };
-                    try overrides.append(self.allocator, .{ .nominal = ty, .methods = methods });
+        while (walk.sources.pop()) |source| {
+            self.env = source.env;
+            const evidence = switch (source.component) {
+                .evidence => |evidence| evidence,
+                .contract => |id| {
+                    const contract = &table.generated_codec_derivations.items()[@backingInt(id)];
+                    try self.visitContract(walk, &overrides, source.slot, id, contract.constructor_ty, contract.shape_ty);
                     continue;
-                }
-                const container = node orelse continue;
-                const nested = switch (container.nested) {
-                    .resolved => table.nestedEvidence(container),
-                    .from_callable, .through_alias => continue,
-                };
-                switch (container.target.kind) {
-                    .procedure => |procedure| {
-                        const templates = self.program.moduleByKey(.{ .bytes = procedure.template.artifact.bytes }).view.checked_procedure_templates;
-                        try self.appendOverrideSources(nested, templates.evidenceParams(&templates.templates.items()[@backingInt(procedure.template.template)]), sources);
-                    },
-                    .local_proc, .callable_binding, .structural => {},
-                }
-            },
-        };
+                },
+            };
+            switch (evidence.resolution) {
+                // A variable's descriptor carries the overrides its caller
+                // gave it, and the rest select no method a type does not.
+                .constraint, .from_callable, .from_scheme, .unreachable_value => {},
+                .structural => |structural| if (structural.generated_codec_derivation) |id| {
+                    try self.visitContract(walk, &overrides, source.slot, id, structural.callable_ty, structural.dispatcher_ty);
+                },
+                .checked_error, .direct => {
+                    const node: ?static_dispatch.EvidenceNode = switch (evidence.resolution) {
+                        .direct => |id| table.evidenceNode(id),
+                        .checked_error, .constraint, .structural, .from_callable, .from_scheme, .unreachable_value => null,
+                    };
+                    if (node) |known| if (known.determined_by_type) continue;
+                    const ty = try self.convert(evidence.dispatcher_ty);
+                    if (self.program.store.get(ty) == .nominal) {
+                        if ((try given.getOrPut(self.allocator, .{ .nominal = ty, .slot = source.slot })).found_existing) continue;
+                        const recipe = try self.recipes.reserve();
+                        try reserved.append(self.allocator, .{ .slot = source.slot, .env = source.env, .evidence = evidence, .nominal = ty, .recipe = recipe });
+                        var methods: [3]?Word = .{ null, null, null };
+                        methods[source.slot] = .{ .recipe = recipe };
+                        try overrides.append(self.allocator, .{ .nominal = ty, .methods = methods });
+                        continue;
+                    }
+                    const container = node orelse continue;
+                    const nested = switch (container.nested) {
+                        .resolved => table.nestedEvidence(container),
+                        .from_callable, .through_alias => continue,
+                    };
+                    switch (container.target.kind) {
+                        .procedure => |procedure| {
+                            const templates = self.program.moduleByKey(.{ .bytes = procedure.template.artifact.bytes }).view.checked_procedure_templates;
+                            try self.appendOverrideSources(nested, templates.evidenceParams(&templates.templates.items()[@backingInt(procedure.template.template)]), walk);
+                        },
+                        .local_proc, .callable_binding, .structural => {},
+                    }
+                },
+            }
+        }
         const result = try self.program.arena.allocator().dupe(Tables.ScopedOverride, overrides.items);
         if (key) |comparison| try self.comparison_overrides.put(self.allocator, comparison, result);
         for (reserved.items) |override| {
+            self.env = override.env;
             switch (try self.dictionaryOfAt(override.evidence, try self.program.overrideInterface(override.slot, override.nominal))) {
                 .recipe => |recipe| self.recipes.setSame(override.recipe, recipe),
                 .static => invariant("a comparison override has no callable recipe"),
             }
         }
         return result;
+    }
+
+    /// Add what the contract `id`, used at `callable_ty` and `operand_ty` in
+    /// this environment, gives: its recorded overrides, or its components to
+    /// `walk` unless `walk` has read it.
+    fn visitContract(
+        self: *Builder,
+        walk: *OverrideWalk,
+        overrides: *std.ArrayList(Tables.ScopedOverride),
+        slot: usize,
+        id: static_dispatch.GeneratedCodecDerivationId,
+        callable_ty: checked.CheckedTypeId,
+        operand_ty: checked.CheckedTypeId,
+    ) Allocator.Error!void {
+        const key = try self.comparisonKey(id, callable_ty);
+        if (self.comparison_overrides.get(key)) |known| return try overrides.appendSlice(self.allocator, known);
+        if ((try walk.seen.getOrPut(self.allocator, key)).found_existing) return;
+        try self.appendContractSources(walk, slot, id, callable_ty, operand_ty);
     }
 
     /// The descriptor words of `tys`.
@@ -2663,8 +2723,9 @@ pub const Builder = struct {
         const id = derivation orelse return try self.opDescOf(ty, op);
         const contract = self.view.view.static_dispatch_plans.generated_codec_derivations.items()[@backingInt(id)];
         const word = try self.descWordIn(ty, try self.comparisonOverrides(@backingInt(op), id, contract.constructor_ty, contract.shape_ty));
+        const local = try self.materialize(word);
         try self.demandDescriptor(word, op);
-        return try self.materialize(word);
+        return local;
     }
 
     /// The descriptor of scope variable `index` as the operand of the

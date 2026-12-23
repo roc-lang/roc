@@ -67026,12 +67026,19 @@ fn publishDispatchRelationMerges(self: *Self) Allocator.Error!void {
 /// answers a type alone may not determine (design.md "Derived Comparison
 /// Evidence"): a component whose type is a variable or an open row, which its
 /// caller answers, a nominal with arguments, whose method can have
-/// requirements of its own, and an application with components of its own. Any
+/// requirements of its own, an application with components of its own, and a
+/// nominal without arguments whose method has requirements its type does not
+/// mention, which a method in a recursive group shares from the group. Any
 /// other nominal without arguments names one closed method, which its type
 /// selects. Then decide the form of each comparison and hash expression.
 fn publishStructuralComponents(self: *Self) Allocator.Error!void {
     var published = collections.DenseMap(Var, void).init(self.gpa);
     defer published.deinit();
+    // The dispatches whose target's scheme has requirements or variables,
+    // which are the ones checking recorded an instantiation for, read once
+    // the first nominal without arguments needs them.
+    var instantiated: ?collections.DenseMap(Var, void) = null;
+    defer if (instantiated) |*map| map.deinit();
     for (self.component_derivations.items) |derivation| {
         const holds_components = switch (derivation.kind) {
             .dispatch => false,
@@ -67044,7 +67051,11 @@ fn publishStructuralComponents(self: *Self) Allocator.Error!void {
             .err, .field_presence => continue,
             .flex, .rigid => {},
             .structure => |flat_type| switch (flat_type) {
-                .nominal_type => |nominal| if (!holds_components and self.types.sliceNominalArgs(nominal).len == 0) continue,
+                .nominal_type => |nominal| if (!holds_components and self.types.sliceNominalArgs(nominal).len == 0) {
+                    if (nominal.originIsBuiltin()) continue;
+                    if (instantiated == null) instantiated = try self.instantiatedDispatches();
+                    if (!instantiated.?.contains(self.types.resolveVar(derivation.child_fn_var).var_)) continue;
+                },
                 .record,
                 .tuple,
                 .fn_pure,
@@ -67067,6 +67078,18 @@ fn publishStructuralComponents(self: *Self) Allocator.Error!void {
         try published.put(self.types.resolveVar(derivation.parent_fn_var).var_, {});
     }
     self.finalizeDerivedComparisonExprs(&published);
+}
+
+/// The settled callable of every dispatch checking recorded an instantiation
+/// of its target's scheme for.
+fn instantiatedDispatches(self: *Self) Allocator.Error!collections.DenseMap(Var, void) {
+    var result = collections.DenseMap(Var, void).init(self.gpa);
+    errdefer result.deinit();
+    for (self.cir.scheme_uses.items()) |record| {
+        if (record.slot_kind != @backingInt(ModuleEnv.SchemeUseRecord.Slot.dispatch_target)) continue;
+        try result.put(self.types.resolveVar(@fromBackingInt(record.slot_data)).var_, {});
+    }
+    return result;
 }
 
 /// Seal every live literal record with the exact decision checking made. The

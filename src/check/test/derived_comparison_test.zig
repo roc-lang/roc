@@ -3,7 +3,10 @@
 //! `to_hash` is checked as if the program had compared it itself.
 
 const std = @import("std");
+const can = @import("can");
 const TestEnv = @import("TestEnv.zig");
+
+const CIR = can.CIR;
 
 test "a derived marker's component needs what the component's own method requires" {
     var test_env = try TestEnv.init("Test",
@@ -78,7 +81,8 @@ test "a comparison stays a dispatch only while its components need evidence" {
         for (expected) |want| {
             if (!std.mem.eql(u8, env.getIdent(pattern.assign.ident), want.name)) continue;
             found += 1;
-            try std.testing.expect(env.store.exprKind(def.expr) == if (want.dispatches) .e_method_eq else .e_structural_eq);
+            const form: CIR.Expr.Kind = if (want.dispatches) .e_method_eq else .e_structural_eq;
+            try std.testing.expectEqual(form, env.store.exprKind(def.expr));
         }
     }
     try std.testing.expectEqual(expected.len, found);

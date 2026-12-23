@@ -19239,7 +19239,7 @@ const EvidencePass = struct {
                 => true,
                 // A scheme alias of a constant reads that constant at each
                 // use of the alias.
-                .local_proc => |local| local.is_alias and !bindsProcedureAlias(self.module, local.binder, local.expr),
+                .local_proc => |local| local.is_alias and !sourceTypeIsFunction(self.module, self.module.patternType(local.binder)),
                 .top_level_proc,
                 .imported_proc,
                 .hosted_proc,

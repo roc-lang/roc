@@ -875,6 +875,14 @@ pub const StaticDescs = struct {
         } }, override.entry);
     }
 
+    /// The static dictionary in descriptor `owner` that crashes as `kind`.
+    fn crashDictionary(self: *StaticDescs, owner: u32, module: types.ModuleIndex, kind: lower.CrashDictionary) Allocator.Error!ExportIndex {
+        self.extra_nodes += 1;
+        const program_ = self.program();
+        const worker = program_.worker(try program_.crashDictionaryWorker(module, kind)).*;
+        return try self.staticCallableOf(owner, 16 + self.extra_nodes, worker.proc, &.{});
+    }
+
     /// The static dictionary of the closed requirement tree `root`
     /// (`Program.dictionaryTree`): each target an immortal erased callable of
     /// its dictionary entry (`root_entry` for a target root, which may name
@@ -954,12 +962,13 @@ pub const StaticDescs = struct {
                         const worker = program_.worker(structural_id).*;
                         nodes[position] = try self.staticCallableOf(owner, 16 + self.extra_nodes, worker.proc, &.{.{ .table = (try self.table(structural_id, &.{.{ .desc = structural.over }})).node }});
                     },
-                    .crash => |kind| {
-                        self.extra_nodes += 1;
-                        const worker = program_.worker(try program_.crashDictionaryWorker(modules[position], kind)).*;
-                        nodes[position] = try self.staticCallableOf(owner, 16 + self.extra_nodes, worker.proc, &.{});
-                    },
-                    .derived => types.invariant("a closed requirement tree names a derived codec or map, which checking records with its plan at the dispatch it serves"),
+                    .crash => |kind| nodes[position] = try self.crashDictionary(owner, modules[position], kind),
+                    // The method needs a codec whose plan only a use's
+                    // evidence names. A dispatch that performs it takes
+                    // the method from that evidence, in the descriptor's
+                    // override scope, so nothing calls it through this
+                    // descriptor (design.md "Derived Comparison Evidence").
+                    .derived => nodes[position] = try self.crashDictionary(owner, modules[position], .checked_error),
                     .scope_variable => types.invariant("a closed requirement tree names a scope variable"),
                     .target, .callable_eval => types.invariant("a dictionary's target requirement is not a resolved node"),
                 },

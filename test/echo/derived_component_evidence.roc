@@ -68,30 +68,30 @@ tree = |a, b, c| Tree.Node(Coded.L(a), [Tree.Leaf, Tree.Node(Coded.L(b), [Tree.N
 
 held = { check: |x, y| lists_same(Marked.M(Shown.S(x), 1), Marked.M(Shown.S(y), 1)) and x != 9.U8 }
 
-line = |label, bools| echo!("${label}: ${Str.join_with(bools.map(Str.inspect), " ")}\n")
+line! = |label, bools| echo!("${label}: ${Str.join_with(bools.map(Str.inspect), " ")}\n")
 
 main! = |_| {
-	line("direct", [Coded.L(1.U8) == Coded.L(1), Coded.L(1.U8) == Coded.L(2)])
-	line("structure", [{ a: Coded.L(1.U8), b: 1.U8 } == { a: Coded.L(2), b: 1 }, (Coded.L("s"), 1.U8) == (Coded.L("s"), 1)])
-	line("marker", [Pair.P(Coded.L(1), 2) == Pair.P(Coded.L(1), 2), Pair.P(Coded.L(1), 2) == Pair.P(Coded.L(3), 2)])
-	line("generic marker", [marked_same(1.U8, 1), marked_same(2.I64, 3)])
-	line("generic list", [lists_same([Coded.L(1.U8)], [Coded.L(1)]), lists_same({ a: Coded.L("s") }, { a: Coded.L("t") })])
+	line!("direct", [Coded.L(1.U8) == Coded.L(1), Coded.L(1.U8) == Coded.L(2)])
+	line!("structure", [{ a: Coded.L(1.U8), b: 1.U8 } == { a: Coded.L(2), b: 1 }, (Coded.L("s"), 1.U8) == (Coded.L("s"), 1)])
+	line!("marker", [Pair.P(Coded.L(1), 2) == Pair.P(Coded.L(1), 2), Pair.P(Coded.L(1), 2) == Pair.P(Coded.L(3), 2)])
+	line!("generic marker", [marked_same(1.U8, 1), marked_same(2.I64, 3)])
+	line!("generic list", [lists_same([Coded.L(1.U8)], [Coded.L(1)]), lists_same({ a: Coded.L("s") }, { a: Coded.L("t") })])
 
 	fork = |n| Branch.Fork(Branch.Tip, Coded.L(1.U8), Branch.Fork(Branch.Tip, Coded.L(n), Branch.Tip))
-	line("recursive", [fork(2) == fork(2), fork(2) == fork(3)])
-	line("recursive list", [tree("a", "b", "c") == tree("a", "b", "c"), tree("a", "b", "c") == tree("a", "b", "d")])
+	line!("recursive", [fork(2) == fork(2), fork(2) == fork(3)])
+	line!("recursive list", [tree("a", "b", "c") == tree("a", "b", "c"), tree("a", "b", "c") == tree("a", "b", "d")])
 
 	right = |n| Right.B(Left.F(1, [Right.E, Right.B(Left.F(n, []), 2)]), 3)
-	line("mutual", [right(4) == right(4), right(4) == right(5)])
+	line!("mutual", [right(4) == right(4), right(4) == right(5)])
 
 	table = |k| Table.T(Dict.empty().insert(Coded.L(k), 1), Set.empty().insert(Coded.L(k)))
-	line("containers", [table("k") == table("k"), table("k") == table("j")])
+	line!("containers", [table("k") == table("k"), table("k") == table("j")])
 
 	turn = |s| Turn.X(Coded.L(s), Turn.X(Coded.L(1), Turn.End))
-	line("changing", [turn("a") == turn("a"), turn("a") == turn("b")])
+	line!("changing", [turn("a") == turn("a"), turn("a") == turn("b")])
 
 	check = held.check
-	line("constant", [check(1, 1), check(1, 2)])
+	line!("constant", [check(1, 1), check(1, 2)])
 
 	keyed = Dict.empty().insert({ k: Coded.L(1.U8) }, "one").insert({ k: Coded.L(2) }, "two").insert({ k: Coded.L(1) }, "uno")
 	echo!("keys: ${keyed.len().to_str()} ${Str.inspect(keyed.get({ k: Coded.L(1) }))}\n")

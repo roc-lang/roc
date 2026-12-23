@@ -11530,6 +11530,10 @@ evidence, and no later stage selects its method again.
   application once, and a repeat links to the relation the application already
   has, so a recursive type's derivation is a cyclic graph as finite as the
   type's applications.
+  A component whose type is a nominal without arguments is recorded only when
+  checking recorded an instantiation of its method, which it does where the
+  method's scheme has requirements: a method in a recursive group shares the
+  group's.
 - **Publication** gives each derived comparison with components a derivation
   contract, of the same form a generated codec has
   (`GeneratedCodecDerivation` with the kind `equality` or `hash`), whose calls
@@ -11570,7 +11574,16 @@ evidence (`evidenceOverrides`), so a callee comparing a value of its type
 variable reaches the method its caller's evidence selected. The overrides of
 one contract in one scope are reserved before their methods are built, so a
 method that compares through the same contract captures the descriptor that
-holds it.
+holds it. One walk reads every contract a comparison reaches, each under the
+environment that names its types' variables, once (`overridesOf`).
+
+A descriptor also holds methods no dispatch in its scope can perform:
+`Set.len` composes the descriptor of `Set(item)`, whose `is_eq` compares
+items, with no evidence for comparing one. Where a type alone supplies such a
+method's requirement, the entry is complete. Where the requirement is a codec
+whose plan only a use's evidence names, the entry crashes when called
+(`StaticDescs.staticDictionaryTree`, `Body.dictionaryOfTree`): every
+comparison that checking accepted takes the method from its override.
 
 ### Structural Serialization Methods
 
@@ -25708,7 +25721,17 @@ generalized local alias lowers the alias's forwarded lookup in the alias's
 scope as the use instantiates it, and the procedure the lookup names (or the
 next alias) is used at the alias's type at that use. A local alias whose
 binding is not generalized is bound once where it is declared, at its one
-checked type, which its uses fix.
+checked type, which its uses fix, unless it is a method of a local type.
+
+A local method bound to a function by name is a scheme alias whether or not
+its binding generalizes (`ModuleIndex.Builder.indexDeclarations`), because a
+dispatch reaches it without reading the binding's value. Where its annotation
+mentions a type variable of the enclosing function (`conv : Local, t -> Str`),
+its scope's scheme holds that variable, and each dispatch substitutes it as it
+substitutes the alias's own. A dispatch can also be in another function or
+module than the alias, on a value of a type that left its declaring function.
+Such a type mentions no type variable of that function, so the alias's scope
+is entered with no enclosing frame (`enterAliasScope`).
 
 A method bound to an exact alias dispatches to the procedure the alias chain
 reaches, and the method target records the alias binding it was reached

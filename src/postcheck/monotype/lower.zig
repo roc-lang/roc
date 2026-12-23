@@ -3385,6 +3385,8 @@ fn rootEvidenceWithSubstitution(
     };
 }
 
+/// The frame of a generalized local scope entered from a frame of the
+/// procedure that declares it.
 fn enterEvidenceScope(
     builder: *Builder,
     evidence: EvidenceChain,
@@ -3392,14 +3394,66 @@ fn enterEvidenceScope(
     checked_expr: CIR.Expr.Idx,
     edge: EdgeEvidence,
 ) Allocator.Error!EvidenceChain {
-    const vector = edge.vector;
     const owner = evidence.scope.owner;
     const view = builder.moduleForDigest(names.procTemplateModuleDigest(owner));
+    // A local use may come from a sibling scope. Its checked declaration
+    // parent, not the use-site head, owns the enclosing evidence depths.
+    const lexical_parent = evidence.atScope(.{
+        .owner = owner,
+        .lexical = declaringScope(view, scope_id),
+    }) orelse Common.invariant("local procedure evidence omitted its checked lexical parent");
+    const parent = try builder.evidence_arena.allocator().create(EvidenceChain);
+    parent.* = lexical_parent;
+    return localScopeFrame(view, owner, scope_id, checked_expr, edge, parent);
+}
+
+/// The frame of the scope `scope_id` a local procedure alias of `view` owns,
+/// entered by a dispatch on the method bound to it. A dispatch inside the
+/// scope that declares the alias holds that scope's frame. A dispatch
+/// anywhere else reads a method of a type that left its declaring function,
+/// which mentions none of the function's type variables, so the alias's own
+/// frame answers for everything its lookup requires.
+fn enterAliasScope(
+    builder: *Builder,
+    evidence: EvidenceChain,
+    owner_template: names.ProcTemplate,
+    view: ModuleView,
+    scope_id: checked.DispatchScopeId,
+    lookup: CIR.Expr.Idx,
+    edge: EdgeEvidence,
+) Allocator.Error!EvidenceChain {
+    const owner = evidence.scope.owner;
+    if (moduleBytesEqual(names.procTemplateModuleDigest(owner).bytes, view.key.bytes)) {
+        if (evidence.atScope(.{ .owner = owner, .lexical = declaringScope(view, scope_id) })) |enclosing| {
+            const parent = try builder.evidence_arena.allocator().create(EvidenceChain);
+            parent.* = enclosing;
+            return localScopeFrame(view, owner, scope_id, lookup, edge, parent);
+        }
+    }
+    return localScopeFrame(view, owner_template, scope_id, lookup, edge, null);
+}
+
+/// The scope that declares the local scope `scope_id` of `view`.
+fn declaringScope(view: ModuleView, scope_id: checked.DispatchScopeId) LexicalDispatchScope {
     const raw_scope = @backingInt(scope_id);
     if (raw_scope >= view.templates.dispatch_scopes.items().len) {
         Common.invariant("local procedure evidence scope was outside the checked scope table");
     }
-    const scope_record = view.templates.dispatch_scopes.items()[raw_scope];
+    return if (view.templates.dispatch_scopes.items()[raw_scope].parent.get()) |parent|
+        .{ .generalized = parent }
+    else
+        .root;
+}
+
+fn localScopeFrame(
+    view: ModuleView,
+    owner: names.ProcTemplate,
+    scope_id: checked.DispatchScopeId,
+    checked_expr: CIR.Expr.Idx,
+    edge: EdgeEvidence,
+    parent: ?*const EvidenceChain,
+) EvidenceChain {
+    const scope_record = view.templates.dispatch_scopes.items()[@backingInt(scope_id)];
     if (scope_record.checked_expr != checked_expr) {
         Common.invariant("local procedure evidence scope did not own the checked local expression");
     }
@@ -3410,28 +3464,16 @@ fn enterEvidenceScope(
     {
         Common.invariant("local procedure evidence scope requirements were outside the checked params pool");
     }
-    if (vector.len != params_len) {
+    if (edge.vector.len != params_len) {
         Common.invariant("local procedure use did not supply its exact checked evidence vector");
     }
-    const expected_parent: LexicalDispatchScope = if (scope_record.parent.get()) |parent|
-        .{ .generalized = parent }
-    else
-        .root;
-    // A local use may come from a sibling scope. Its checked declaration
-    // parent, not the use-site head, owns the enclosing evidence depths.
-    const lexical_parent = evidence.atScope(.{
-        .owner = owner,
-        .lexical = expected_parent,
-    }) orelse Common.invariant("local procedure evidence omitted its checked lexical parent");
     const scheme_vars = view.templates.scopeSchemeVars(&scope_record);
     if (edge.subst.len != scheme_vars.len) {
         Common.invariant("local procedure evidence substitution length differed from its scope's quantified variables");
     }
-    const parent = try builder.evidence_arena.allocator().create(EvidenceChain);
-    parent.* = lexical_parent;
     return .{
         .scope = .{ .owner = owner, .lexical = .{ .generalized = scope_id } },
-        .vector = vector,
+        .vector = edge.vector,
         .schema = .{
             .view = view,
             .root = scope_record.scheme_root,
@@ -60158,7 +60200,7 @@ const BodyContext = struct {
                 alias_ctx.evidence = switch (step) {
                     .callable_eval => rootEvidenceWithSubstitution(owner_template, schema, edge),
                     .local => |local| if (local.dispatch_scope) |scope_id|
-                        try enterEvidenceScope(self.builder, self.evidence, scope_id, lookup, edge)
+                        try enterAliasScope(self.builder, self.evidence, owner_template, view, scope_id, lookup, edge)
                     else
                         self.evidence,
                 };
