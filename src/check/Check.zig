@@ -17477,17 +17477,7 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
         }
     }
 
-    // Next, capture all top level defs
-    // This is used to support out-of-order defs
-    for (0..self.cir.all_defs.span.len) |def_offset| {
-        const def_idx = self.cir.store.defAt(self.cir.all_defs, def_offset);
-        const def = self.cir.store.getDef(def_idx);
-        try self.setTopLevelPattern(def.pattern, DefProcessed{
-            .def_idx = def_idx,
-            .def_name = null,
-            .status = .not_processed,
-        });
-    }
+    try self.registerModuleDefs();
 
     // Set the rank to be outermost
     try env.var_pool.pushRank();
@@ -17499,20 +17489,7 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
 
     try self.processAppPlatformRequirements(&env);
 
-    // Declare every annotated def's scheme before any body is checked, then
-    // check defs as binding groups in dependency order. A name reference
-    // between groups always points at an already-checked (or pre-declared)
-    // def; dispatch-discovered dependencies resolve at group boundaries.
-    try self.setupCheckOrder();
-    try self.rejectTopLevelValueAnnotations();
-    try self.predeclareAnnotatedDefSchemes(&env);
-    const group_count: u32 = @intCast(self.check_order.?.sccs.len);
-    var group_index: u32 = 0;
-    while (group_index < group_count) : (group_index += 1) {
-        try self.ensureGroupChecked(group_index, &env);
-        std.debug.assert(env.rank() == .outermost);
-    }
-    try self.releaseRetainedAnnotations();
+    try self.checkModuleDefs(&env);
 
     // Finally, type-check top-level statements (like expect)
     // These are separate from defs and need to be checked after all defs are processed
@@ -24220,6 +24197,37 @@ fn generateForClauseAliasApplication(
     );
 }
 
+/// Register every definition of the module by its pattern, before any is
+/// checked, so a reference reaches a definition written after it.
+fn registerModuleDefs(self: *Self) std.mem.Allocator.Error!void {
+    for (0..self.cir.all_defs.span.len) |def_offset| {
+        const def_idx = self.cir.store.defAt(self.cir.all_defs, def_offset);
+        const def = self.cir.store.getDef(def_idx);
+        try self.setTopLevelPattern(def.pattern, DefProcessed{
+            .def_idx = def_idx,
+            .def_name = null,
+            .status = .not_processed,
+        });
+    }
+}
+
+/// Declare every annotated def's scheme before any body is checked, then
+/// check defs as binding groups in dependency order. A name reference
+/// between groups always points at an already-checked (or pre-declared)
+/// def; dispatch-discovered dependencies resolve at group boundaries.
+fn checkModuleDefs(self: *Self, env: *Env) std.mem.Allocator.Error!void {
+    try self.setupCheckOrder();
+    try self.rejectTopLevelValueAnnotations();
+    try self.predeclareAnnotatedDefSchemes(env);
+    const group_count: u32 = @intCast(self.check_order.?.sccs.len);
+    var group_index: u32 = 0;
+    while (group_index < group_count) : (group_index += 1) {
+        try self.ensureGroupChecked(group_index, env);
+        std.debug.assert(env.rank() == .outermost);
+    }
+    try self.releaseRetainedAnnotations();
+}
+
 // repl //
 
 /// Check an expr for the repl
@@ -24253,9 +24261,15 @@ pub fn checkExprRepl(self: *Self, expr_idx: CIR.Expr.Idx) std.mem.Allocator.Erro
     // Validate nominal declaration recursion before checking values.
     try self.finalizeTypeDeclarationValidity();
 
+    try self.registerModuleDefs();
+
     // Set the rank to be outermost
     try env.var_pool.pushRank();
     std.debug.assert(env.rank() == .outermost);
+
+    // The declarations the expression's blocks write that name no value are
+    // definitions of the module.
+    try self.checkModuleDefs(&env);
 
     // Check the expr
     _ = try self.checkExpr(expr_idx, &env, &Expected.none());

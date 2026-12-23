@@ -124,8 +124,9 @@ test "issue 14166: a use of an associated declaration with no body on a type dec
 test "issue 14166: a declaration with no body in a function body is reported once" {
     try harness.expectLowersToLirWithOptions(
         \\main! = |_args| {
+        \\    arg = 1.U8
         \\    level : U8 -> U8
-        \\    Ok({})
+        \\    level(arg)
         \\}
     , .{ .allow_user_errors = true, .expected_report_title = "Declaration Has No Value", .expected_report_count = 1 });
 }

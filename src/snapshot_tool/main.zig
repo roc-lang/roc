@@ -1067,6 +1067,7 @@ fn processSnapshotContent(
                 .expr => {
                     const expr_idx: AST.Expr.Idx = @fromBackingInt(@intCast(parse_ast.root_node_idx));
                     maybe_expr_idx = try czer.canonicalizeExpr(expr_idx);
+                    can_ir.all_defs = try can_ir.store.defSpanFrom(0);
                 },
                 .statement => {
                     const ast_stmt_idx: AST.Statement.Idx = @fromBackingInt(@intCast(parse_ast.root_node_idx));
@@ -4688,6 +4689,7 @@ fn renderSnapshotReplTypeProblems(
         },
     };
     if (source_kind == .expr and can_ir.store.scratch != null) {
+        can_ir.all_defs = try can_ir.store.defSpanFrom(0);
         can_ir.diagnostics = try can_ir.store.diagnosticSpanFrom(0);
     }
 
