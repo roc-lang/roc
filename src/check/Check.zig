@@ -13550,6 +13550,15 @@ fn computeGroundMarksKnowing(
     return marks;
 }
 
+/// Whether a row that ends in the empty row `end` may still lift into a
+/// nominal type (`unify.tagRowLiftable`, `unify.recordRowLiftable`). Each use
+/// decides that for itself, so a type holding such a row is not ground.
+fn emptyRowMayLift(self: *const Self, end: types_mod.ResolvedVarDesc) bool {
+    return end.desc.flags.uncommitted_tag_tail or
+        end.desc.flags.nominal_backing_structure or
+        self.types.isUnlistedTagsTail(end.var_);
+}
+
 /// Mark every var reachable from the walk's pending roots.
 fn walkGroundMarks(
     self: *Self,
@@ -13588,6 +13597,9 @@ fn walkGroundMarks(
                     for (self.types.sliceNominalArgs(nominal)) |arg| try pending.append(self.gpa, .{ .var_ = arg, .parent = index });
                 },
                 .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                    // A use still decides an unbound effect, and an effect
+                    // other functions flow into can still be decided by them.
+                    if (flat_type == .fn_unbound or func.effect_deps.len() != 0) marks.ground.items[index] = false;
                     for (self.types.sliceVars(func.args)) |arg| try pending.append(self.gpa, .{ .var_ = arg, .parent = index });
                     try pending.append(self.gpa, .{ .var_ = func.ret, .parent = index });
                 },
@@ -13606,7 +13618,9 @@ fn walkGroundMarks(
                     }
                     try pending.append(self.gpa, .{ .var_ = tag_union.ext, .parent = index });
                 },
-                .empty_record, .empty_tag_union => {},
+                .empty_record, .empty_tag_union => if (self.emptyRowMayLift(resolved)) {
+                    marks.ground.items[index] = false;
+                },
             },
         }
     }
@@ -13896,8 +13910,9 @@ fn retainedAnnotationBackup(self: *Self, annotation_idx: CIR.Annotation.Idx) ?Ex
     return .{ .var_ = scheme_var, .shared = true };
 }
 
-/// A structural hash of a ground type, or null when any variable leaf is
-/// reachable. Equal ground types hash equally; `groundTypesIdentical`
+/// A structural hash of a ground type, or null when any variable leaf or a
+/// row that may still lift (`emptyRowMayLift`) is reachable. Equal ground
+/// types hash equally; `groundTypesIdentical`
 /// decides equality.
 fn groundTypeHash(self: *Self, var_: Var) std.mem.Allocator.Error!?u64 {
     var hasher = std.hash.Wyhash.init(0);
@@ -13930,7 +13945,7 @@ fn groundTypeHash(self: *Self, var_: Var) std.mem.Allocator.Error!?u64 {
             .structure => |flat| {
                 std.hash.autoHash(&hasher, std.meta.activeTag(flat));
                 switch (flat) {
-                    .empty_record, .empty_tag_union => {},
+                    .empty_record, .empty_tag_union => if (self.emptyRowMayLift(resolved)) return null,
                     .tuple => |tuple| {
                         const elems = self.types.sliceVars(tuple.elems);
                         std.hash.autoHash(&hasher, elems.len);

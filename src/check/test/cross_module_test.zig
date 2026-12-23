@@ -591,3 +591,66 @@ test "cross-module - ambiguous instantiation of an imported where-clause scheme 
 
     try test_env_b.assertOneTypeError("Missing Method");
 }
+
+const inferred_union_lib =
+    \\Lib := [].{
+    \\    describe = |c| match c {
+    \\        Red => "red"
+    \\        Green => "green"
+    \\    }
+    \\
+    \\    same = |a, b| describe(a) == describe(b)
+    \\}
+;
+
+const inferred_union_types =
+    \\import Lib
+    \\
+    \\Paint := [Red, Green]
+    \\
+    \\Light := [Green, Red]
+    \\
+    \\paint : Paint
+    \\paint = Red
+    \\
+    \\light : Light
+    \\light = Green
+    \\
+    \\
+;
+
+test "cross-module - each use of an inferred closed union lifts it into its own nominal type" {
+    var lib = try TestEnv.init("Lib", inferred_union_lib);
+    defer lib.deinit();
+
+    const source = inferred_union_types ++
+        \\one = Lib.describe(paint)
+        \\two = Lib.describe(light)
+        \\three = Lib.describe(paint)
+        \\four = Lib.same(Red, paint)
+        \\five = Lib.same(paint, light)
+        \\six = Lib.describe(Green)
+    ;
+    var test_env = try TestEnv.initWithImport("Main", source, "Lib", &lib);
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+}
+
+test "cross-module - each nested use of an inferred closed union lifts it into its own nominal type" {
+    var lib = try TestEnv.init("Lib", inferred_union_lib);
+    defer lib.deinit();
+
+    const source = inferred_union_types ++
+        \\show = |str| Str.concat(str, "!")
+        \\
+        \\all = |_| {
+        \\    one = show(Lib.describe(paint))
+        \\    two = show(Lib.describe(light))
+        \\    three = show(Lib.describe(paint))
+        \\    [one, two, three]
+        \\}
+    ;
+    var test_env = try TestEnv.initWithImport("Main", source, "Lib", &lib);
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+}

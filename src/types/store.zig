@@ -4792,7 +4792,14 @@ pub const Store = struct {
         kept_flags.frozen = true;
         const other = if (b_frozen) a else b;
         const other_word = if (b_frozen) a_word else b_word;
-        if ((a_frozen and b_frozen) or self.partsJoinedFrozen(other)) {
+        if (a_frozen and b_frozen) {
+            // Joining changes the type every use of one of the two holds, so
+            // the two must be the same type down to what each class records.
+            if (a_word.flags() != b_word.flags() or !self.sameParts(a.storage_var, b.storage_var)) return;
+            try self.linkStorageRoots(family, a, b, b.desc_idx, b.meta.checked_var);
+            return self.freeDesc(family, a.desc_idx, a.storage_var);
+        }
+        if (self.partsJoinedFrozen(other)) {
             if (b_frozen and b_word.flags() == kept_flags) {
                 try self.linkStorageRoots(family, a, b, b.desc_idx, b.meta.checked_var);
                 return self.freeDesc(family, a.desc_idx, a.storage_var);
@@ -4802,7 +4809,6 @@ pub const Store = struct {
                 return self.freeDesc(family, b.desc_idx, b.storage_var);
             }
         }
-        if (a_frozen and b_frozen) return;
         const own_parts = other_word.kind == frozen_word.kind or
             (kindIsFunction(other_word.kind) and kindIsFunction(frozen_word.kind));
         if (own_parts and (other_word.kind == .record or other_word.kind == .tag_union)) {
@@ -4942,6 +4948,65 @@ pub const Store = struct {
             part = self.resolveThroughAliases(tag_union.ext).desc.content;
         }
         return null;
+    }
+
+    /// Whether two related types have the same shape over the same classes. A
+    /// row whose entries are split otherwise than the other's does not.
+    fn sameParts(self: *const Self, a: Var, b: Var) bool {
+        const a_content = self.resolveVar(a).desc.content;
+        const b_content = self.resolveVar(b).desc.content;
+        if (types.ContentKind.of(a_content) != types.ContentKind.of(b_content)) return false;
+        switch (a_content) {
+            .flex, .rigid, .field_presence, .err => return false,
+            .alias => |alias| return alias.origin_module == b_content.alias.origin_module and
+                alias.ident.ident_idx.eql(b_content.alias.ident.ident_idx) and
+                alias.source_decl.eql(b_content.alias.source_decl) and
+                self.sameClass(self.getAliasBackingVar(alias), self.getAliasBackingVar(b_content.alias)) and
+                self.sameClasses(self.sliceAliasAllArgs(alias), self.sliceAliasAllArgs(b_content.alias)),
+            .structure => |flat| switch (flat) {
+                .empty_record, .empty_tag_union => return true,
+                .tuple => |tuple| return self.sameClasses(self.sliceVars(tuple.elems), self.sliceVars(b_content.structure.tuple.elems)),
+                // Two related nominal types name one declaration.
+                .nominal_type => |nominal| return self.sameClasses(self.sliceNominalArgs(nominal), self.sliceNominalArgs(b_content.structure.nominal_type)),
+                .fn_pure, .fn_effectful, .fn_unbound => |a_func| {
+                    const b_func = b_content.unwrapFunc() orelse unreachable; // the two kinds are equal
+                    return self.sameClass(a_func.ret, b_func.ret) and
+                        self.sameClasses(self.sliceVars(a_func.args), self.sliceVars(b_func.args));
+                },
+                .record => |a_record| {
+                    const b_record = b_content.structure.record;
+                    const a_fields = self.getRecordFieldsSlice(a_record.fields);
+                    const b_fields = self.getRecordFieldsSlice(b_record.fields);
+                    if (a_fields.len != b_fields.len) return false;
+                    for (a_fields.items(.name), b_fields.items(.name), a_fields.items(.presence), b_fields.items(.presence)) |a_name, b_name, a_presence, b_presence| {
+                        if (!a_name.eql(b_name) or !self.sameClass(a_presence.typeVar(), b_presence.typeVar())) return false;
+                        const a_kind = a_presence.presenceVar() orelse if (b_presence.presenceVar() == null) continue else return false;
+                        if (!self.sameClass(a_kind, b_presence.presenceVar() orelse return false)) return false;
+                    }
+                    return self.sameClass(a_record.ext, b_record.ext);
+                },
+                .tag_union => |a_union| {
+                    const b_union = b_content.structure.tag_union;
+                    const a_tags = self.getTagsSlice(a_union.tags);
+                    const b_tags = self.getTagsSlice(b_union.tags);
+                    if (a_tags.len != b_tags.len) return false;
+                    for (a_tags.items(.name), b_tags.items(.name), a_tags.items(.args), b_tags.items(.args)) |a_name, b_name, a_args, b_args| {
+                        if (!a_name.eql(b_name) or !self.sameClasses(self.sliceVars(a_args), self.sliceVars(b_args))) return false;
+                    }
+                    return self.sameClass(a_union.ext, b_union.ext);
+                },
+            },
+        }
+    }
+
+    fn sameClass(self: *const Self, a: Var, b: Var) bool {
+        return self.findStorageRoot(a).desc_idx == self.findStorageRoot(b).desc_idx;
+    }
+
+    fn sameClasses(self: *const Self, a: []const Var, b: []const Var) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |a_var, b_var| if (!self.sameClass(a_var, b_var)) return false;
+        return true;
     }
 
     fn allPartsJoinedFrozen(self: *const Self, parts: []const Var) bool {

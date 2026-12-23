@@ -14787,7 +14787,9 @@ expression's own errors can later be related to the type as it was. A frozen
 expected type never changes, so its anchor is that copy. Any other ground
 expected type can change only through an explicit write, so one pristine copy
 serves every later expression expecting a structurally identical type
-(`Check.expectedTypeBackup`); a consumer that needs to unify with a shared
+(`Check.expectedTypeBackup`); a type with a row that may still lift into a
+nominal type is not ground, and each expression expecting one gets its own
+copy; a consumer that needs to unify with a shared
 copy takes its own copy first, so the shared one stays pristine. A body that
 took over its annotation's predeclared generation (Def Checking Order) already
 has such a copy when the predeclared scheme quantifies a variable: the scheme
@@ -17843,8 +17845,10 @@ the representation does not make the weak receiver itself polymorphic.
 
 #### Shared Ground Types
 
-A ground type reaches no variable, undetermined field kind or error, so every
-copy of it is the same type. While a module is checked, the ground parts of a
+A ground type reaches no variable, undetermined field kind or error, no
+function whose effect is undecided, and no row that may still lift into a
+nominal type (Uncommitted Tag Tails, Declared Backing Structure), so no use
+can change it and every copy of it is the same type. While a module is checked, the ground parts of a
 type that is copied for each use are frozen in the type store
 (`Store.freezeClass`), and copying the type reads the frozen parts instead of
 making new ones. They are the ground parts of an imported scheme's template,
@@ -17881,7 +17885,9 @@ otherwise takes the merged row's entries, so it has the field kinds and tag
 marks the two sides came to agree on. A row that lists some of a frozen row's
 entries has the others in a new row as its tail, and the tail's own parts
 decide whether it joins. Relating a frozen class to an error leaves the two
-apart.
+apart. Joining two frozen classes would change the type that every use of one
+of them holds, so they join only when they record the same facts and have the
+same shape over the same classes, and otherwise stay apart as equal types.
 
 Unrelated uses of one type can be one class, so a class does not say which use
 a diagnostic is about. A failed requirement on a frozen receiver is recorded
@@ -17896,8 +17902,10 @@ These rules are pinned by the type store's tests ("poisoning a use of a frozen
 class detaches it alone", "a class a default chose keeps that mark when it
 meets a frozen class", "a record with a marked field keeps it and takes the
 field kind of a frozen record", and the tests beside them) and by the checker
-tests "each unrelated use of one type reports its own missing method" and "a
-pattern naming some tags of a declared union matches a value of it".
+tests "each unrelated use of one type reports its own missing method", "a
+pattern naming some tags of a declared union matches a value of it", and
+"cross-module - each use of an inferred closed union lifts it into its own
+nominal type".
 
 ### Field Kinds (All-Dynamic Optional Fields)
 
