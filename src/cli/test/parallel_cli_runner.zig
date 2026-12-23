@@ -12708,6 +12708,7 @@ const local_method_aliases_stdout =
     \\shown 3 shown 3 { l: shown 3, other: "s" } shown 4 shown 4 { l: shown 4, other: 5 }
     \\pair 7 ignored pair 7 pair 7 pair 7 pair s
     \\pair 9.0 ignored pair 9.0 pair 9.0 pair 9.0 pair s
+    \\shown 7 shown 7 { v: 3 } [{ v: 3 }] shown 7 shown 7 { v: "s" } [{ v: "s" }]
     \\2 1 done 3 2 1 done 3 2 1 done
     \\
 ;

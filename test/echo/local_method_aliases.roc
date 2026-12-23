@@ -46,6 +46,21 @@ annotated = |v, w| {
 	"${l.conv(w)} ${l.skip(w)} ${Local.conv(l, w)} ${nested(w, "s")}"
 }
 
+# Inspecting a value cannot use a method that needs one only this body can build
+contextual : t -> Str
+contextual = |v| {
+	Local := { v : t }.{
+		num : Local -> U8
+		num = |_| 7
+		label : Local -> Str
+		label = shown
+		to_inspect : Local -> Str
+		to_inspect = shown
+	}
+	l = Local.({ v: v })
+	"${l.label()} ${l.to_inspect()} ${Str.inspect(l)} ${Str.inspect([l])}"
+}
+
 # A bound function that calls the method bound to it
 countdown : a, U8 -> Str where [a.go : a, U8 -> Str]
 countdown = |x, n| if (n == 0) "done" else "${n.to_str()} ${x.go(n - 1)}"
@@ -71,6 +86,7 @@ main! = |_| {
 	echo!("${within(3, "s")} ${within(4, 5.U8)}\n")
 	echo!("${annotated(6.U8, 7)}\n")
 	echo!("${annotated(8.5.Dec, 9)}\n")
+	echo!("${contextual(3.U8)} ${contextual("s")}\n")
 	echo!("${Top.({ v: 1 }).go(2)} ${recursive(1.U8)} ${recursive("s")}\n")
 	Ok({})
 }

@@ -23,17 +23,17 @@ local_loop = |v| {
 }
 
 # Two bound functions that call each other's methods
-ping : a, U8 -> Str where [a.pong : a, U8 -> Str]
-ping = |x, n| if (n == 0) "ping" else x.pong(n - 1)
+serve : a, U8 -> Str where [a.pong : a, U8 -> Str]
+serve = |x, n| if (n == 0) "ping" else x.pong(n - 1)
 
-pong : a, U8 -> Str where [a.ping : a, U8 -> Str]
-pong = |x, n| if (n == 0) "pong" else x.ping(n - 1)
+answer : a, U8 -> Str where [a.ping : a, U8 -> Str]
+answer = |x, n| if (n == 0) "pong" else x.ping(n - 1)
 
 Game := { v : U8 }.{
 	ping : Game, U8 -> Str
-	ping = ping
+	ping = serve
 	pong : Game, U8 -> Str
-	pong = pong
+	pong = answer
 }
 
 # The recursion ends by encoding a payload

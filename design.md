@@ -17602,7 +17602,10 @@ declared in a function body that checking did not promote is a local procedure
 whose declaration context is enclosing type variables: inspection calls an
 override from rendering workers, specialized generic code, and erased
 descriptor slots, none of which hold that context, so such a method is not an
-inspect override. A top-level method bound to a computed callable (see
+inspect override, and neither is one that requires such a method: a
+`to_inspect` bound to a top-level function that calls the owner's `label`, where
+`label` is a local procedure (`EvidencePass.sealDerivations` decides this from
+the use's evidence). A top-level method bound to a computed callable (see
 "Procedure Aliases") has no such context: its stored value is restored
 wherever inspection calls it, so it is an override when its instance
 qualifies. `Wrap(a) -> Str` qualifies, and so do an unconstrained `a -> Str`, whose

@@ -16828,9 +16828,11 @@ const EvidencePass = struct {
     /// Finish the derivation contracts and evidence nodes now that every edge
     /// between them is final. Record which contracts reach an enclosing
     /// evidence parameter (`GeneratedCodecDerivation.forwarded`) and which
-    /// nodes their type determines (`EvidenceNode.determined_by_type`), then
-    /// drop from the plan table each comparison, and each comparison call,
-    /// that no site selected or that its type determines.
+    /// nodes their type determines (`EvidenceNode.determined_by_type`), and
+    /// decide that a `to_inspect` whose evidence reaches a method a local
+    /// procedure implements is no inspect override (design.md "Inspect
+    /// Overrides"). Then drop from the plan table each comparison, and each
+    /// comparison call, that no site selected or that its type determines.
     fn sealDerivations(self: *EvidencePass) Allocator.Error!void {
         const table = self.plan_table;
         const derivations = table.generated_codec_derivations.items();
@@ -16844,6 +16846,10 @@ const EvidencePass = struct {
         defer forwards.deinit(self.allocator);
         var undetermined = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, item_count);
         defer undetermined.deinit(self.allocator);
+        // The items that reach a method a local procedure implements, whose
+        // declaring body alone holds the context it is built in.
+        var body_bound = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, item_count);
+        defer body_bound.deinit(self.allocator);
 
         for (derivations, 0..) |derivation, raw| {
             if (!derivation.kind.isComparison()) undetermined.set(raw);
@@ -16865,6 +16871,7 @@ const EvidencePass = struct {
         for (self.evidence_nodes.items, 0..) |node, node_index| {
             const item: u32 = node_base + @as(u32, @intCast(node_index));
             if (!self.targetDerivesFromType(node.target)) undetermined.set(item);
+            if (node.target.kind == .local_proc) body_bound.set(item);
             switch (node.nested) {
                 .from_callable => {},
                 .recursive => |repeated| try edges.append(self.allocator, .{ .from = item, .to = node_base + @backingInt(repeated) }),
@@ -16906,7 +16913,7 @@ const EvidencePass = struct {
         }
         var pending = std.ArrayListUnmanaged(u32).empty;
         defer pending.deinit(self.allocator);
-        for ([_]*std.DynamicBitSetUnmanaged{ &forwards, &undetermined }) |marks| {
+        for ([_]*std.DynamicBitSetUnmanaged{ &forwards, &undetermined, &body_bound }) |marks| {
             var seeds = marks.iterator(.{});
             while (seeds.next()) |seed| try pending.append(self.allocator, @intCast(seed));
             while (pending.pop()) |item| for (sources[starts[item]..starts[item + 1]]) |dependent| {
@@ -16918,6 +16925,12 @@ const EvidencePass = struct {
 
         for (derivations, 0..) |*derivation, raw| derivation.forwarded = forwards.isSet(raw);
         for (self.evidence_nodes.items, 0..) |*node, node_index| node.determined_by_type = !undetermined.isSet(node_base + node_index);
+        for (self.local_method_registry.entries.items()) |*entry| {
+            const use = entry.inspect_evidence.get() orelse continue;
+            if (!body_bound.isSet(node_base + @backingInt(use))) continue;
+            entry.inspect_override = .none;
+            entry.inspect_evidence = .none;
+        }
         if (derivations.len == self.first_comparison) return;
 
         // A comparison's calls only move toward the front, so both tables
@@ -43033,8 +43046,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0x72, 0x2F, 0xDD, 0xCC, 0x78, 0xBF, 0x0D, 0xFF, 0xC6, 0xDD, 0x9F, 0x55, 0xB1, 0x20, 0x49, 0xBA,
-        0x5C, 0x77, 0x8A, 0x0B, 0x3B, 0x2A, 0xE5, 0x9C, 0xC7, 0xA0, 0x38, 0x69, 0x20, 0x68, 0xF9, 0x16,
+        0x55, 0x4E, 0xBE, 0x49, 0x36, 0xC4, 0xB6, 0x51, 0x8E, 0x4F, 0xC5, 0xD1, 0x39, 0x1A, 0x29, 0x52,
+        0x12, 0x8F, 0x44, 0x8A, 0xCD, 0xB9, 0x88, 0xC1, 0xE4, 0x87, 0x89, 0x30, 0x31, 0x78, 0x2C, 0xC2,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }
