@@ -432,3 +432,17 @@ test "a type's definition can name its own nested type by its qualified name" {
         \\t = T.W(T.I.Foo)
     );
 }
+
+test "a top-level type's definition cannot reach into its nested type by plain name" {
+    // `I` names nothing where `T`'s definition is written, so `I.J` does not
+    // either, exactly as if `I` were an unknown module.
+    try expectOnlyDiagnostic(
+        \\Test := [A]
+        \\
+        \\T := [W(I.J)].{
+        \\    I := [].{
+        \\        J := [Foo]
+        \\    }
+        \\}
+    , .module_not_imported);
+}
