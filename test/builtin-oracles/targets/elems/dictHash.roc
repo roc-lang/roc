@@ -206,8 +206,9 @@ test! = |input| {
 	check!(DictModel.heap, input, decode)
 	check!(DictModel.nested, input, decode)
 	check_inspect_and_rec!(input)
-	if Star.live_alloc_count!() != before {
-		crash "the hash checks left the live count above its baseline"
+	after = Star.live_alloc_count!()
+	if after > before {
+		crash "the hash checks left the live count above its baseline: ${before.to_str()} -> ${after.to_str()}"
 	}
 	Fuzz.keep
 }

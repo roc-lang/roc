@@ -150,7 +150,7 @@ run! = |input, extra| {
 		return ChangedAlias
 	}
 	limit = {
-		own: if (op == Update) OraclePolicy.when_boxy(1, 0) else if (op == DualLoop) 2 else 0,
+		own: if (!OraclePolicy.allows_in_place(op != Clear)) 1 else if (op == Update) OraclePolicy.when_boxy(1, 0) else if (op == DualLoop) 2 else 0,
 		copy: if (grows(op, n)) 3 else 2,
 		in_place: shape == Unique or (shape == Tight and !grows(op, n)),
 		scaffold: Ctx.scaffold_of(input.fixed, plan, input.knob),

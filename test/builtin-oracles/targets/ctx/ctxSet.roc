@@ -5,6 +5,7 @@ import pf.Fuzz
 import pf.Star
 import Ctx
 import Verdict
+import OraclePolicy
 
 ## In-place `Set(Str)` builtins reached through composed delivery contexts.
 ## Items are heap strings. The item an operation names is built before
@@ -100,7 +101,7 @@ run! = |input, extra| {
 	# Inserting into an empty set always adds an item.
 	grows = op == InsertNew or (op == InsertExisting and n == 0)
 	limit = {
-		own: 0,
+		own: if (OraclePolicy.allows_in_place(op != Clear)) 0 else 1,
 		copy: if (grows) 3 else 2,
 		in_place: shape == Unique or (shape == Tight and !grows),
 		scaffold: Ctx.scaffold_of(input.fixed, plan, input.knob),

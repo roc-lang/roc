@@ -321,7 +321,8 @@ witnesses! = |{ keys, rule, probe, .. }| {
 		strings = ListHoProbe.fresh(keys, ListHoProbe.text)
 		found = Star.measure!("retained control", || strings.find_first(|s| s.count_utf8_bytes() >= 24))
 		alone = found_owned(Unique, found.value, ListHoProbe.heap_text)
-		if ListHoProbe.balance(base + alone, Star.live_alloc_count!()) != Leaked or strings != texts {
+		now = Star.live_alloc_count!()
+		if ListHoProbe.balance(base + alone, now) != Leaked or strings != texts or keys.is_empty() {
 			crash "items kept alive past the search went undetected"
 		}
 		Star.mark!("mutant:retained haystack")

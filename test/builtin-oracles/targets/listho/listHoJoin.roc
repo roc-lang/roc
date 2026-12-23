@@ -326,7 +326,7 @@ witnesses! = |{ groups, sep, .. }| {
 		inner = flatten(groups, ListHoProbe.u64)
 		joined = Star.measure!("retained control", || [inner].join())
 		now = Star.live_alloc_count!()
-		if ListHoProbe.balance(base + ListHoProbe.own(joined.value), now) != Leaked or inner != expected or joined.value != expected {
+		if ListHoProbe.balance(base + ListHoProbe.own(joined.value), now) != Leaked or inner != expected or joined.value != expected or groups.is_empty() {
 			crash "an inner list kept alive past the join went undetected"
 		}
 		Star.mark!("mutant:retained inner list")
