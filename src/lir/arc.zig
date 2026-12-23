@@ -13251,6 +13251,48 @@ test "RC join param whose source is bound inside its own join stays owned" {
     try testing.expect(f.countRc(state, .decref) >= 1);
 }
 
+test "RC loop state owned through its entry value takes its own rewrapped payload back" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const again = try f.local(.i64);
+    const first = try f.local(.str);
+    const wrapped = try f.local(f.tag_str);
+    const state = try f.local(f.tag_str);
+    const payload = try f.local(.str);
+    const rewrapped = try f.local(f.tag_str);
+    const result = try f.local(.i64);
+    const join_id = f.freshJoinPointId();
+
+    // first = make()
+    // join j(state) {
+    //     switch again { payload = state.1; rewrapped = Tag(payload); state = rewrapped; jump j } default { ret 0 }
+    // }
+    // remainder: wrapped = Tag(first); state = wrapped; jump j
+    const finish = try f.assignI64(result, 0, try f.ret(result));
+    const back_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const rebind = try f.setLocal(state, rewrapped, .initialize_join_param, back_jump);
+    const rewrap = try f.assignTag(rewrapped, 1, payload, rebind);
+    const read_payload = try f.assignTagPayload(payload, state, rewrap);
+    const body = try f.switchStmt(again, read_payload, finish, null);
+    const entry_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_state = try f.setLocal(state, wrapped, .initialize_join_param, entry_jump);
+    const remainder = try f.assignTag(wrapped, 1, first, init_state);
+    const join = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.span(&.{state}),
+        .body = body,
+        .remainder = remainder,
+    } }, .test_fixture);
+
+    _ = try f.addProc(&.{again}, try f.assignFreshStr(first, join), .i64);
+    try f.run();
+    // `wrapped` takes the unit of `first`, whose last use it is, so the state
+    // owns its value. The back edge then moves that one unit out of the state
+    // and back into it, and only leaving the loop releases it.
+    try f.expectRc(state, 0, 1, 0);
+    try testing.expectEqual(@as(usize, 1), f.countAllRc());
+}
+
 /// Asserts `start` is the call that writes `param`, followed immediately by
 /// the param's release and then the jump into its join.
 fn expectReleasedRightAfterCall(f: *const ArcTest, start: LIR.CFStmtId, param: LIR.LocalId) ArcTest.ExpectError!void {

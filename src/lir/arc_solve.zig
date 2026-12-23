@@ -1456,16 +1456,24 @@ pub fn solveWithOptions(
     // Merged borrows that a consumer would have to retain are demanded. A
     // demand can flip a parameter to owned, which can leave a borrowed
     // return without its lender; such a return becomes owned, its callers'
-    // results become fresh, and the demands settle again.
+    // results become fresh, and the demands settle again. A demanded
+    // dead-lender borrow anchors what borrows through it, which can leave a
+    // join parameter without a qualifying lender; that parameter owns its
+    // value, so its demand settles with the others.
     {
         var merged_borrows = try mergedBorrowTargets(&solver);
         defer merged_borrows.deinit(allocator);
         const call_of_target = try callOfTarget(&solver);
         defer allocator.free(call_of_target);
-        while (true) {
+        var lender_inputs = try lenderBorrowInputs(&solver);
+        defer lender_inputs.deinit(allocator);
+        settle: while (true) {
             changed.clearRetainingCapacity();
             try demandConsumedMergedBorrows(&solver, &binding, &merged_borrows, call_of_target, &changed);
-            if (changed.items.len == 0) break;
+            while (changed.items.len == 0) {
+                if (!try demandDeadLenderBorrows(&solver, &binding_updates, &binding, &lender_inputs)) break :settle;
+                try demandOwnedJoinParams(&solver, &binding, &changed);
+            }
             try propagateDemands(&solver, &param_graph, &changed);
             try updateBindings(&solver, &binding_updates, &binding, changed.items);
             if (try withdrawUnlentReturns(&solver, &binding)) {
@@ -1475,7 +1483,6 @@ pub fn solveWithOptions(
             }
         }
     }
-    try demandDeadLenderBorrows(&solver, &binding_updates, &binding);
     try collectMergeLenders(&solver, &binding);
 
     // Allocation-level cleanup ends at this ownership-transfer boundary.
@@ -4293,68 +4300,80 @@ fn withdrawUnlentReturns(solver: *Solver, binding: *const BindingResult) SolveEr
 /// items it drops at once, an aggregate owns its operand's unit, and the
 /// lender is released at its own last use. A demand removes the borrow's
 /// readers from its lender's place, which can leave another borrow of that
-/// place outliving the rest of it in turn, so the demands are settled to a
-/// fixpoint.
-fn demandDeadLenderBorrows(solver: *Solver, updates: *BindingUpdates, binding: *BindingResult) SolveError!void {
-    if (solver.lender_borrows.items.len == 0) return;
+/// place outliving the rest of it in turn, so the caller settles the demands
+/// to a fixpoint. Runs one round and returns whether it demanded any borrow.
+/// `inputs` is `lenderBorrowInputs` of the solver.
+fn demandDeadLenderBorrows(solver: *Solver, updates: *BindingUpdates, binding: *BindingResult, inputs: *const EdgeRows) SolveError!bool {
+    if (solver.lender_borrows.items.len == 0) return false;
     const allocator = solver.allocator;
-    var inputs = try lenderBorrowInputs(solver);
-    defer inputs.deinit(allocator);
     var demanded = std.ArrayList(u32).empty;
     defer demanded.deinit(allocator);
     // Locals holding the unit of a borrow this round demanded.
     var units = std.ArrayList(struct { local: u32, lender: u32 }).empty;
     defer units.deinit(allocator);
-    while (true) {
-        var places = try BorrowPlaces.init(solver, binding);
-        defer places.deinit(allocator);
-        demanded.clearRetainingCapacity();
-        for (solver.lender_borrows.items) |slice| {
-            const target = solver.domain.indexOf(slice.flow.target) orelse continue;
-            if (solver.demand[target] or !binding.borrowed.isSet(target)) continue;
-            const lender = binding.leader[target];
-            if (binding.borrowed.isSet(lender)) continue;
-            if (binding.extrasOf(target).len != 0) continue;
-            if (!unitIsLenders(solver, slice.flow.source, lender)) continue;
-            if (!try places.borrowOutlivesLender(slice, lender, target)) continue;
-            try demandUnit(solver, &demanded, slice, lender, target);
+    var places = try BorrowPlaces.init(solver, binding);
+    defer places.deinit(allocator);
+    for (solver.lender_borrows.items) |slice| {
+        const target = solver.domain.indexOf(slice.flow.target) orelse continue;
+        if (solver.demand[target] or !binding.borrowed.isSet(target)) continue;
+        const lender = binding.leader[target];
+        if (binding.borrowed.isSet(lender)) continue;
+        if (binding.extrasOf(target).len != 0) continue;
+        if (!unitIsLenders(solver, slice.flow.source, lender)) continue;
+        if (!try places.borrowOutlivesLender(slice, lender, target)) continue;
+        try demandUnit(solver, &demanded, slice, lender, target);
 
-            // The demanded borrow owns the unit from here on, so it is the
-            // lender of the borrows that take their input from it, and the
-            // same question decides each of them. Its place is its part of
-            // the lender's, and a merge, which may leave that part, still
-            // counts as a reader. That can only withhold a demand, which the
-            // next round then makes. Asking here rather than in the next
-            // round hands a unit down a chain of nested borrows in one round
-            // instead of one round per link.
-            units.clearRetainingCapacity();
-            if (ownsOnceDemanded(solver, target)) try units.append(allocator, .{ .local = target, .lender = target });
-            while (units.pop()) |unit| {
-                for (inputs.row(unit.local)) |index| {
-                    const nested = solver.lender_borrows.items[index];
-                    const nested_target = solver.domain.indexOf(nested.flow.target) orelse continue;
-                    // A join parameter's other definitions decide with it.
-                    if (solver.join_param.isSet(nested_target)) continue;
-                    if (solver.demand[nested_target] or !binding.borrowed.isSet(nested_target)) continue;
-                    if (binding.extrasOf(nested_target).len != 0) continue;
-                    if (!try places.borrowOutlivesLender(nested, unit.lender, nested_target)) continue;
-                    try demandUnit(solver, &demanded, nested, unit.lender, nested_target);
-                    if (ownsOnceDemanded(solver, nested_target)) try units.append(allocator, .{ .local = nested_target, .lender = nested_target });
-                }
-                for (places.borrowers.row(unit.local)) |borrower| {
-                    if (solver.alias_source[borrower] == OptionalU32.some(unit.local)) {
-                        try units.append(allocator, .{ .local = borrower, .lender = unit.lender });
-                    }
+        // The demanded borrow owns the unit from here on, so it is the
+        // lender of the borrows that take their input from it, and the
+        // same question decides each of them. Its place is its part of
+        // the lender's, and a merge, which may leave that part, still
+        // counts as a reader. That can only withhold a demand, which the
+        // next round then makes. Asking here rather than in the next
+        // round hands a unit down a chain of nested borrows in one round
+        // instead of one round per link.
+        units.clearRetainingCapacity();
+        if (ownsOnceDemanded(solver, target)) try units.append(allocator, .{ .local = target, .lender = target });
+        while (units.pop()) |unit| {
+            for (inputs.row(unit.local)) |index| {
+                const nested = solver.lender_borrows.items[index];
+                const nested_target = solver.domain.indexOf(nested.flow.target) orelse continue;
+                // A join parameter's other definitions decide with it.
+                if (solver.join_param.isSet(nested_target)) continue;
+                if (solver.demand[nested_target] or !binding.borrowed.isSet(nested_target)) continue;
+                if (binding.extrasOf(nested_target).len != 0) continue;
+                if (!try places.borrowOutlivesLender(nested, unit.lender, nested_target)) continue;
+                try demandUnit(solver, &demanded, nested, unit.lender, nested_target);
+                if (ownsOnceDemanded(solver, nested_target)) try units.append(allocator, .{ .local = nested_target, .lender = nested_target });
+            }
+            for (places.borrowers.row(unit.local)) |borrower| {
+                if (solver.alias_source[borrower] == OptionalU32.some(unit.local)) {
+                    try units.append(allocator, .{ .local = borrower, .lender = unit.lender });
                 }
             }
         }
-        if (demanded.items.len == 0) return;
-        try updateBindings(solver, updates, binding, demanded.items);
+    }
+    if (demanded.items.len == 0) return false;
+    try updateBindings(solver, updates, binding, demanded.items);
+    return true;
+}
+
+/// Demands each join parameter that owns its value although nothing demands
+/// it, appending it to `demanded`. An owned parameter takes a unit from every
+/// value written into it, so each of those values must be demanded too: one
+/// left borrowed may borrow from the parameter's own previous value, which
+/// the write releases.
+fn demandOwnedJoinParams(solver: *Solver, binding: *const BindingResult, demanded: *std.ArrayList(u32)) Allocator.Error!void {
+    var join_params = solver.join_param.iterator(.{});
+    while (join_params.next()) |index| {
+        if (solver.demand[index] or binding.borrowed.isSet(index)) continue;
+        solver.demand[index] = true;
+        try demanded.append(solver.allocator, @intCast(index));
     }
 }
 
 /// The indices of `solver.lender_borrows` by the input each borrows.
 fn lenderBorrowInputs(solver: *const Solver) Allocator.Error!EdgeRows {
+    if (solver.lender_borrows.items.len == 0) return .{ .offsets = &.{}, .items = &.{} };
     const local_count = solver.domain.arc_to_local.len;
     const keys = try solver.allocator.alloc(u32, solver.lender_borrows.items.len);
     defer solver.allocator.free(keys);

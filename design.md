@@ -30002,7 +30002,12 @@ rules, when:
 
 A demand can flip a parameter to owned and so make another procedure's
 return owned in turn, so the solver settles these demands to a fixpoint
-before it decides which returns borrow. A join parameter's demand flows
+before it decides which returns borrow. A demanded dead-lender aggregate
+anchors itself, which can leave a loop's join parameter with an anchor bound
+inside its own join and so make the parameter owned; that parameter's demand
+settles in the same fixpoint, so every value written into an owned join
+parameter supplies a unit and none still borrows from the parameter's previous
+value. A join parameter's demand flows
 only through the values that jumps write into it: each written value supplies
 the unit, as an owned join parameter's incoming values always have. A
 parameter the join binds directly, by an operation such as a copy of a
