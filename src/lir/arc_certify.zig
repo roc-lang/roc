@@ -4484,6 +4484,8 @@ const Certifier = struct {
 
         // A take must be the only observation of the hidden capture address:
         // on the unique path its bytes no longer own the values they encode.
+        // A borrowed load of words that own nothing (a dynamic record's
+        // descriptor and table words) observes none of those values.
         const CaptureReads = struct {
             arg: LIR.LocalId,
             count: usize = 0,
@@ -4516,7 +4518,10 @@ const Certifier = struct {
             }
             if (first_visit) try self.erased_owners.noteStmt(self.store, self.layouts, current_stmt.*);
             if (first_visit) if (capture_reads) |*reads| {
-                body_clone.forEachStmtRead(self.store, current_stmt.*, reads, CaptureReads.note);
+                const owns_nothing = current_stmt.* == .assign_low_level and
+                    current_stmt.assign_low_level.op == .erased_capture_load_borrowed and
+                    !self.isRc(current_stmt.assign_low_level.target);
+                if (!owns_nothing) body_clone.forEachStmtRead(self.store, current_stmt.*, reads, CaptureReads.note);
             };
             switch (current_stmt.*) {
                 .assign_ref => |assign| {
@@ -6577,7 +6582,45 @@ const Certifier = struct {
                     cursor = rc.next;
                 },
                 .dyn => |dyn_stmt| {
-                    try self.applyDyn(&state, dyn_stmt.target, self.store.stmtRow(dyn_stmt.data));
+                    const op = self.store.stmtRow(dyn_stmt.data);
+                    try self.applyDyn(&state, dyn_stmt.target, op);
+                    switch (op) {
+                        // A descriptor read of a call result's discriminant
+                        // refines that call's outcomes, as a layout read does.
+                        .tag_discriminant => |read| {
+                            const target = dyn_stmt.target.?;
+                            const source_value = try self.requireAggregateRepresentation(&state, read.base);
+                            try state.removeOutcomeDiscriminant(target);
+                            if (source_value != no_value and
+                                !self.values.items[source_value].call_outcomes.isEmpty())
+                            {
+                                try state.setOutcomeDiscriminant(target, source_value);
+                            }
+                        },
+                        .frame_alloc,
+                        .erased_slot,
+                        .table_entry,
+                        .copy,
+                        .field_addr,
+                        .list_item_addr,
+                        .box_payload_addr,
+                        .tag_payload_addr,
+                        .record,
+                        .record_update,
+                        .tag,
+                        .list,
+                        .box,
+                        .slot_alloc,
+                        .slot_store,
+                        .eq,
+                        .hash,
+                        .inspect,
+                        .call_erased,
+                        .closure,
+                        .view,
+                        .adapt,
+                        => {},
+                    }
                     cursor = dyn_stmt.next;
                 },
                 .decref_if_initialized => |rc| {
@@ -8436,6 +8479,52 @@ test "certify rejects a second acquisition from an empty erased shell" {
     proc.erased_call_args = .of(plan);
     try testing.expectError(error.Certification, f.certify());
     try testing.expect(std.mem.find(u8, f.diag.message(), "only be taken once") != null);
+}
+
+/// An erased worker that reads its capture pointer twice: a borrowed load
+/// into a local of `first_layout`, then a take of a string record.
+fn certifyCaptureTakeAfterBorrowedLoad(f: *CertifyTest, first_layout: layout_mod.Idx) (Allocator.Error || CertifyError)!void {
+    const owner = try f.local(try f.layouts.insertErasedCallable());
+    const capture = try f.local(.opaque_ptr);
+    const args = try f.store.addLocalSpan(&.{ capture, owner });
+    const first = try f.local(first_layout);
+    const record = try f.local(.str);
+    const take_op = LIR.LowLevel.erased_capture_take;
+    const take = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = record,
+        .op = take_op,
+        .args = args,
+        .rc_effect = try f.store.addRcEffect(take_op.rcEffect()),
+        .next = try f.decrefStmt(owner, f.store.getLocal(owner).layout_idx, try f.ret(record)),
+    } }, .test_fixture);
+    const load_op = LIR.LowLevel.erased_capture_load_borrowed;
+    const body = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = first,
+        .op = load_op,
+        .args = args,
+        .rc_effect = try f.store.addRcEffect(load_op.rcEffect()),
+        .next = take,
+    } }, .test_fixture);
+    const plan = try f.store.internErasedCallArgsPlan(&f.layouts, &.{});
+    const proc = f.store.getProcSpecPtr(try f.addProc(&.{ capture, owner }, body, .str));
+    proc.abi = .erased_callable;
+    proc.erased_capture_arg = .of(capture);
+    proc.erased_reuse_arg = .of(owner);
+    proc.erased_call_args = .of(plan);
+    try f.certify();
+}
+
+test "certify accepts a capture take beside a borrowed load of words that own nothing" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try certifyCaptureTakeAfterBorrowedLoad(&f, .opaque_ptr);
+}
+
+test "certify rejects a capture take beside a borrowed load of refcounted captures" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try testing.expectError(error.Certification, certifyCaptureTakeAfterBorrowedLoad(&f, .str));
+    try testing.expect(std.mem.find(u8, f.diag.message(), "exclusive use of the capture pointer") != null);
 }
 
 test "certify rejects releasing a transferred deferred call's owner again" {
