@@ -5145,6 +5145,36 @@ fn BoxPool(comptime T: type) type {
     };
 }
 
+/// Frame stacks kept with their capacity for the next run that needs one. Any
+/// number may be out at once; taking one reserves the room it returns to, so
+/// giving it back neither allocates nor fails.
+fn StackPool(comptime Frame: type) type {
+    return struct {
+        const Self = @This();
+        spare: std.ArrayList(std.ArrayList(Frame)) = .empty,
+        /// Stacks taken and not yet given back.
+        outstanding: usize = 0,
+
+        fn take(self: *Self, allocator: Allocator) Allocator.Error!std.ArrayList(Frame) {
+            try self.spare.ensureUnusedCapacity(allocator, self.outstanding + 1);
+            self.outstanding += 1;
+            return self.spare.pop() orelse .empty;
+        }
+
+        fn give(self: *Self, stack: *std.ArrayList(Frame)) void {
+            self.outstanding -= 1;
+            stack.clearRetainingCapacity();
+            self.spare.appendAssumeCapacity(stack.*);
+            stack.* = .empty;
+        }
+
+        fn deinit(self: *Self, allocator: Allocator) void {
+            for (self.spare.items) |*stack| stack.deinit(allocator);
+            self.spare.deinit(allocator);
+        }
+    };
+}
+
 /// A list a computation takes for its run and gives back afterwards. A nested
 /// run of the same computation finds the slot empty and starts its own list.
 fn ScratchSlot(comptime T: type) type {
@@ -5178,8 +5208,8 @@ fn ScratchSlot(comptime T: type) type {
 /// See `Builder.task_storage`. Every body context of a builder allocates with
 /// the builder's allocator, so any context may release what another took.
 const TaskStorage = struct {
-    inst_frames: std.ArrayList(std.ArrayList(BodyContext.InstFrame)) = .empty,
-    evidence_frames: std.ArrayList(std.ArrayList(BodyContext.EvidenceFrame)) = .empty,
+    inst_frames: StackPool(BodyContext.InstFrame) = .{},
+    evidence_frames: StackPool(BodyContext.EvidenceFrame) = .{},
     contexts: BoxPool(BodyContext) = .{},
     blocks: BoxPool(BodyContext.BlockTask) = .{},
     nested_fns: BoxPool(BodyContext.NestedFnTask) = .{},
@@ -5215,15 +5245,7 @@ const TaskStorage = struct {
     }
 
     fn deinit(self: *TaskStorage, allocator: Allocator) void {
-        for (self.inst_frames.items) |*frames| frames.deinit(allocator);
-        self.inst_frames.deinit(allocator);
-        for (self.evidence_frames.items) |*frames| frames.deinit(allocator);
-        self.evidence_frames.deinit(allocator);
-        inline for (info.field_names, info.field_types) |name, FieldType| {
-            if (FieldType != @TypeOf(self.inst_frames) and FieldType != @TypeOf(self.evidence_frames)) {
-                @field(self, name).deinit(allocator);
-            }
-        }
+        inline for (info.field_names) |name| @field(self, name).deinit(allocator);
     }
 };
 
@@ -6759,7 +6781,7 @@ const Builder = struct {
     /// capacity for the next run. Each run takes its own stack, so a nested
     /// run never moves the frame an outer step is still working on, and a
     /// body's lowering does not grow a stack from empty per nested run.
-    lower_frame_pool: std.ArrayList(std.ArrayList(BodyContext.LowerFrame)) = .empty,
+    lower_frame_pool: StackPool(BodyContext.LowerFrame) = .{},
     /// Declaration-backing scope maps of finished nominal backings, emptied
     /// with their capacity kept for the next backing. Scope maps are never
     /// forked.
@@ -7311,7 +7333,6 @@ const Builder = struct {
     fn deinit(self: *Builder) void {
         self.resolution_profile.report();
         deinitSpecJobLanes(self.allocator, self.spec_job_lanes);
-        for (self.lower_frame_pool.items) |*frames| frames.deinit(self.allocator);
         self.lower_frame_pool.deinit(self.allocator);
         for (self.decl_scope_pool.items) |scope| {
             scope.deinit();
@@ -30940,14 +30961,12 @@ const BodyContext = struct {
     }
 
     fn runInst(self: *BodyContext, root: InstTask) Allocator.Error!InstResult {
-        // Reserve the slot this run's stack returns to before taking one.
-        const spare = &self.builder.task_storage.inst_frames;
-        try spare.ensureUnusedCapacity(self.allocator, 1);
-        var frames: std.ArrayList(InstFrame) = spare.pop() orelse .empty;
-        defer {
-            frames.clearRetainingCapacity();
-            spare.appendAssumeCapacity(frames);
-        }
+        const stacks = &self.builder.task_storage.inst_frames;
+        var frames = stacks.take(self.allocator) catch |err| {
+            self.destroyInstTaskBox(root);
+            return err;
+        };
+        defer stacks.give(&frames);
         errdefer {
             // Scopes nest, so the innermost frame releases first.
             var index = frames.items.len;
@@ -31812,9 +31831,12 @@ const BodyContext = struct {
         args: []const NodeId,
     ) Allocator.Error!void {
         if (!moduleBytesEqual(view.key.bytes, self.view.key.bytes)) {
+            // `task.outer` tells cleanup to release the inner context, so it is
+            // set only once there is one.
+            const inner = try TypeInstantiationContext.initPooled(self.builder, self.builder.allocateInstantiationScope(), view.key.bytes);
             task.outer = .{ .view = self.view, .instantiation = self.instantiation };
             self.view = view;
-            self.instantiation = try TypeInstantiationContext.initPooled(self.builder, self.builder.allocateInstantiationScope(), view.key.bytes);
+            self.instantiation = inner;
         }
 
         const formal_args = declaration.formalArgs(self.view.types);
@@ -34830,8 +34852,9 @@ const BodyContext = struct {
 
     fn stepHostedEvidence(self: *BodyContext, task: *HostedEvidenceTask) Allocator.Error!LowerStep {
         if (!task.started) {
-            const spare = &self.builder.task_storage.evidence_frames;
-            task.frames = spare.pop() orelse .empty;
+            const stacks = &self.builder.task_storage.evidence_frames;
+            task.frames = try stacks.take(self.allocator);
+            errdefer stacks.give(&task.frames);
             try task.frames.append(self.allocator, .{ .ctx = self, .task = task.root });
             task.started = true;
         }
@@ -35256,17 +35279,13 @@ const BodyContext = struct {
     /// Run an evidence computation to completion on an explicit frame stack,
     /// drafting each nested callable it needs in place.
     fn runEvidence(self: *BodyContext, root: EvidenceTask) Allocator.Error!EvidenceResult {
-        const spare = &self.builder.task_storage.evidence_frames;
-        spare.ensureUnusedCapacity(self.allocator, 1) catch |err| {
+        const stacks = &self.builder.task_storage.evidence_frames;
+        var frames = stacks.take(self.allocator) catch |err| {
             var unstarted: EvidenceFrame = .{ .ctx = self, .task = root };
             self.releaseEvidenceFrame(&unstarted);
             return err;
         };
-        var frames: std.ArrayList(EvidenceFrame) = spare.pop() orelse .empty;
-        defer {
-            frames.clearRetainingCapacity();
-            spare.appendAssumeCapacity(frames);
-        }
+        defer stacks.give(&frames);
         errdefer releaseEvidenceFrames(&frames);
         frames.append(self.allocator, .{ .ctx = self, .task = root }) catch |err| {
             var unstarted: EvidenceFrame = .{ .ctx = self, .task = root };
@@ -39448,11 +39467,12 @@ const BodyContext = struct {
     /// Run a lowering computation to completion on an explicit frame stack.
     fn runLower(self: *BodyContext, root: LowerTask) Allocator.Error!LowerResult {
         const frames_allocator = self.builder.allocator;
-        var frames = self.builder.lower_frame_pool.pop() orelse std.ArrayList(LowerFrame).empty;
-        defer {
-            frames.clearRetainingCapacity();
-            self.builder.lower_frame_pool.append(frames_allocator, frames) catch frames.deinit(frames_allocator);
-        }
+        var frames = self.builder.lower_frame_pool.take(frames_allocator) catch |err| {
+            var unstarted: LowerFrame = .{ .ctx = self, .task = root };
+            self.releaseLowerFrame(&unstarted);
+            return err;
+        };
+        defer self.builder.lower_frame_pool.give(&frames);
         errdefer {
             while (frames.pop()) |frame| {
                 var owned = frame;
@@ -39900,10 +39920,7 @@ const BodyContext = struct {
                     self.releaseEvidenceFrame(&unstarted);
                 }
                 releaseEvidenceFrames(&task.frames);
-                const spare = &self.builder.task_storage.evidence_frames;
-                task.frames.clearRetainingCapacity();
-                spare.append(self.allocator, task.frames) catch task.frames.deinit(self.allocator);
-                task.frames = .empty;
+                if (task.started) self.builder.task_storage.evidence_frames.give(&task.frames);
                 self.destroyLowerTaskBox(task);
             },
             .draft_callables => |task| {
@@ -51330,9 +51347,11 @@ const BodyContext = struct {
         evidence.entered_by = entry;
         const scope = self.view.templates.dispatch_scopes.items()[@backingInt(scope_id)];
         const saved = try self.allocator.create(SchemeAliasSavedScope);
+        errdefer if (task.saved == null) self.allocator.destroy(saved);
+        const instantiation = try TypeInstantiationContext.initPooled(self.builder, self.builder.allocateInstantiationScope(), self.view.key.bytes);
         saved.* = .{ .instantiation = self.instantiation, .evidence = self.evidence };
         task.saved = saved;
-        self.instantiation = try TypeInstantiationContext.initPooled(self.builder, self.builder.allocateInstantiationScope(), self.view.key.bytes);
+        self.instantiation = instantiation;
         self.evidence = evidence;
         try self.seedSubstitution(evidence.schema.?, edge.subst);
         try relateFunctionRequestInterface(self.graph, try self.instNode(scope.scheme_root), task.expected_node);
@@ -54695,6 +54714,11 @@ const BodyContext = struct {
             self.instantiation = try TypeInstantiationContext.initPooled(self.builder, self.builder.allocateInstantiationScope(), self.view.key.bytes);
             const previous_in_default_expr = self.in_default_expr;
             self.in_default_expr = true;
+            defer {
+                self.in_default_expr = previous_in_default_expr;
+                self.instantiation.deinit();
+                self.instantiation = previous_instantiation;
+            }
             // The default is a closed expression: it binds nothing from the
             // consuming body, so it gets fresh binder state even in its own
             // module.
@@ -54707,9 +54731,6 @@ const BodyContext = struct {
             defer {
                 self.evidence = previous_evidence;
                 self.restoreBinderEnvironment(saved_binders);
-                self.in_default_expr = previous_in_default_expr;
-                self.instantiation.deinit();
-                self.instantiation = previous_instantiation;
             }
             return try self.lowerExprAtTypeCell(ExprSite.read(default_expr), field_cell);
         }
@@ -54721,12 +54742,12 @@ const BodyContext = struct {
         const previous_view = self.view;
         const previous_source_file_id = self.source_file_id;
         const previous_instantiation = self.instantiation;
-        self.view = declaring_view;
-        self.source_file_id = self.builder.sourceFileId(declaring_view);
         // Checked-type lookups validate instantiation-context ownership, so
         // the foreign expression gets its own context, exactly like a
         // foreign nominal backing instantiation.
         self.instantiation = try TypeInstantiationContext.initPooled(self.builder, self.builder.allocateInstantiationScope(), declaring_view.key.bytes);
+        self.view = declaring_view;
+        self.source_file_id = self.builder.sourceFileId(declaring_view);
         defer {
             self.instantiation.deinit();
             self.instantiation = previous_instantiation;
@@ -78449,6 +78470,26 @@ test "issue 11362: checked instantiation reserves only recursive node identities
     try std.testing.expectEqual(cycle, try ctx.instNode(recursive));
     var entries = ctx.instantiation.node_map.valueIterator();
     while (entries.next()) |entry| try std.testing.expect(entry.* == .node);
+}
+
+test "a stack pool takes back every stack that was out at once" {
+    const allocator = std.testing.allocator;
+    var pool: StackPool(u64) = .{};
+    defer pool.deinit(allocator);
+
+    var stacks: [40]std.ArrayList(u64) = undefined;
+    for ([_]usize{ 1, stacks.len, 7 }) |count| {
+        for (stacks[0..count]) |*stack| {
+            stack.* = try pool.take(allocator);
+            try std.testing.expectEqual(@as(usize, 0), stack.items.len);
+            // Room for this stack and for every other one still out.
+            try std.testing.expect(pool.spare.capacity >= pool.spare.items.len + pool.outstanding);
+            try stack.append(allocator, count);
+        }
+        for (stacks[0..count]) |*stack| pool.give(stack);
+        try std.testing.expectEqual(@as(usize, 0), pool.outstanding);
+    }
+    try std.testing.expectEqual(stacks.len, pool.spare.items.len);
 }
 
 test "issue 11362: allocation failure removes active checked instantiation markers" {
