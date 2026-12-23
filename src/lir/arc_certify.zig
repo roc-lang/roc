@@ -1153,6 +1153,8 @@ const State = struct {
     /// along this exact path. The initial restitution capability consumes it
     /// before a terminal jump/return, so it never crosses a join summary.
     result_discriminant: OptionalU32 = .none,
+    /// The returned local `result_discriminant` describes.
+    result_witness: ?LIR.LocalId = null,
     /// Producer-declared maybe-uninitialized payload conditions not yet
     /// refined by an explicit initialized-payload switch on this path. The
     /// declaration is an exact LIR scope boundary: nested joins preserve its
@@ -1197,6 +1199,7 @@ const State = struct {
             .known_variants = ArcSnapshot(collections.OptionalU32, .none).init(proc_local_count),
             .variant_discriminants = ArcSnapshot(ValueId, no_value).init(local_dense.len),
             .result_discriminant = .none,
+            .result_witness = null,
             .maybe_uninitialized_unresolved = ArcSnapshot(bool, false).init(proc_local_count),
             .maybe_uninitialized_released = ArcSnapshot(bool, false).init(proc_local_count),
             .negative_balance = ArcSnapshot(u64, 0).init((proc_local_count + 63) / 64),
@@ -2178,7 +2181,9 @@ const Certifier = struct {
     current_proc: LIR.LirProcSpecId = undefined,
     current_sig: arc_sig.RcSig = arc_sig.RcSig.all_owned,
     current_proc_body: LIR.CFStmtId = undefined,
-    current_return_local: ?LIR.LocalId = null,
+    /// The locals an outcome-specialized procedure returns, whose
+    /// constructors are its discriminant witnesses. Empty for any other.
+    returned_locals: std.AutoHashMapUnmanaged(LIR.LocalId, void) = .empty,
     current_stmt: LIR.CFStmtId = undefined,
     /// Join whose body the current segment certifies, for diagnostics.
     current_origin_join: ?LIR.JoinPointId = null,
@@ -2291,6 +2296,7 @@ const Certifier = struct {
         self.erased_owners.deinit();
         self.erased_call_owner_checks.deinit(self.allocator);
         self.seen_outcomes.deinit();
+        self.returned_locals.deinit(self.allocator);
         self.value_walk_scratch.deinit(self.allocator);
         self.proven_live.deinit(self.allocator);
     }
@@ -3270,9 +3276,10 @@ const Certifier = struct {
         return arc_sig.outcomeMaskForValue(self.sigs.outcomesOf(self.current_sig), discriminant);
     }
 
-    fn applyOutcomeRestitution(self: *Certifier, state: *State) CertifyError!void {
+    fn applyOutcomeRestitution(self: *Certifier, state: *State, returned: LIR.LocalId) CertifyError!void {
         if (self.current_sig.outcomes.isEmpty()) return;
-        const discriminant: u32 = state.result_discriminant.get() orelse {
+        const discriminant: u32 = witness: {
+            if (state.result_witness == returned) if (state.result_discriminant.get()) |witnessed| break :witness witnessed;
             return self.fail("outcome-specialized return lacked an exact current result discriminant witness", .{});
         };
         const mask = self.restitutedParamsForDiscriminant(discriminant) orelse {
@@ -5820,7 +5827,7 @@ const Certifier = struct {
         self.current_sig = self.sigs.get(proc_id);
         self.current_proc_body = body;
         _ = self.state_arena.reset(.retain_capacity);
-        self.current_return_local = null;
+        self.returned_locals.clearRetainingCapacity();
         self.values.clearRetainingCapacity();
         self.provenance_interner.clearRetainingCapacity();
         _ = self.lender_arena.reset(.retain_capacity);
@@ -5833,27 +5840,18 @@ const Certifier = struct {
         var proc_stmts = std.ArrayList(LIR.CFStmtId).empty;
         defer proc_stmts.deinit(self.allocator);
         try arc_solve.collectProcStatements(self.allocator, self.store, body, &proc_stmts);
-        var return_local_mismatch = false;
-        for (proc_stmts.items) |stmt_id| {
-            const stmt = self.store.getCFStmtImmediate(stmt_id);
-            if (stmt.* != .ret) continue;
-            if (self.current_return_local) |expected| {
-                if (expected != stmt.ret.value) {
-                    return_local_mismatch = true;
-                    break;
-                }
-            } else {
-                self.current_return_local = stmt.ret.value;
-            }
-        }
-        if (return_local_mismatch) self.current_return_local = null;
         const published_outcomes = self.sigs.outcomesOf(self.current_sig);
         if (published_outcomes.len != 0) {
             self.current_stmt = body;
-            const return_local = self.current_return_local orelse
-                return self.fail("outcome-specialized proc did not have one exact return local", .{});
-            if (!self.isRc(return_local) or (self.layouts.getLayout(proc.ret_layout).tag != .tag_union and proc.dyn_result.get() != return_local)) {
-                return self.fail("outcome-specialized proc did not return an RC-bearing top-level tag union", .{});
+            const returns_tag_union = self.layouts.getLayout(proc.ret_layout).tag == .tag_union;
+            for (proc_stmts.items) |stmt_id| {
+                const stmt = self.store.getCFStmtImmediate(stmt_id);
+                if (stmt.* != .ret) continue;
+                const returned = stmt.ret.value;
+                if (!self.isRc(returned) or (!returns_tag_union and proc.dyn_result.get() != returned)) {
+                    return self.fail("outcome-specialized proc did not return an RC-bearing top-level tag union", .{});
+                }
+                try self.returned_locals.put(self.allocator, returned, {});
             }
             const params = self.store.getLocalSpan(proc.args);
             var previous: ?u32 = null;
@@ -6142,6 +6140,7 @@ const Certifier = struct {
             }
         }
         merged.result_discriminant = record_state.result_discriminant;
+        merged.result_witness = record_state.result_witness;
         merged.unique = false;
         return merged;
     }
@@ -6343,9 +6342,17 @@ const Certifier = struct {
             }
             // Check the constructor on the emitted path, never the solver's
             // witness. Any other write invalidates the previous tag.
-            if (self.current_return_local) |return_local| {
+            if (self.returned_locals.count() != 0) {
                 if (body_clone.writtenLocal(stmt.*)) |target| {
-                    if (target == return_local) state.result_discriminant = .of(body_clone.constructedDiscriminant(self.store, stmt.*));
+                    if (self.returned_locals.contains(target)) {
+                        if (body_clone.constructedDiscriminant(self.store, stmt.*)) |discriminant| {
+                            state.result_discriminant = .of(discriminant);
+                            state.result_witness = target;
+                        } else if (state.result_witness == target) {
+                            state.result_discriminant = .none;
+                            state.result_witness = null;
+                        }
+                    }
                 }
             }
             if (state.outcomeDiscriminantCount() != 0) {
@@ -6844,12 +6851,8 @@ const Certifier = struct {
                     const record = self.records.getPtr(jump_stmt.target) orelse {
                         return self.fail("jump to join {d} before its definition", .{@backingInt(jump_stmt.target)});
                     };
-                    if (self.current_return_local) |return_local| {
-                        const target_stmt = self.store.getCFStmtImmediate(record.body);
-                        if (target_stmt.* == .ret and target_stmt.ret.value == return_local) {
-                            try self.applyOutcomeRestitution(&state);
-                        }
-                    }
+                    const target_stmt = self.store.getCFStmtImmediate(record.body);
+                    if (target_stmt.* == .ret) try self.applyOutcomeRestitution(&state, target_stmt.ret.value);
                     try self.processJump(work, segment.walk, &state, jump_stmt.target);
                     return;
                 },
@@ -6860,14 +6863,12 @@ const Certifier = struct {
                     {
                         if (self.current_origin_join) |join_id| {
                             if (self.records.getPtr(join_id)) |record| {
-                                restitution_applied_at_terminal_join = record.body == cursor and
-                                    self.current_return_local != null and
-                                    ret_stmt.value == self.current_return_local.?;
+                                restitution_applied_at_terminal_join = record.body == cursor;
                             }
                         }
                     }
                     if (!restitution_applied_at_terminal_join) {
-                        try self.applyOutcomeRestitution(&state);
+                        try self.applyOutcomeRestitution(&state, ret_stmt.value);
                     }
                     if (self.isRc(ret_stmt.value)) {
                         const value = try self.requireLive(&state, ret_stmt.value);
@@ -11982,6 +11983,46 @@ test "certify rejects an outcome-specialized return without an exact discriminan
         .restituted_params = arc_sig.paramBit(0).?,
     }};
 
+    try testing.expectError(error.Certification, f.certifyWith(.{
+        .sigs = &sigs,
+        .outcomes = &outcomes,
+    }));
+    try testing.expect(std.mem.find(
+        u8,
+        f.diag.message(),
+        "outcome-specialized return lacked an exact current result discriminant witness",
+    ) != null);
+}
+
+test "certify rejects an outcome-specialized return witnessed only through another returned local" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+
+    const result_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{ .str, .str });
+    const choose = try f.local(.i64);
+    const text = try f.local(.str);
+    const witnessed = try f.local(result_layout);
+    const unwitnessed = try f.local(result_layout);
+
+    const returns_witnessed = try f.store.addCFStmt(.{ .assign_tag = .{
+        .target = witnessed,
+        .variant_index = 0,
+        .discriminant = 0,
+        .payload = text,
+        .next = try f.ret(witnessed),
+    } }, .test_fixture);
+    const returns_other = try f.store.addCFStmt(.{ .assign_tag = .{
+        .target = witnessed,
+        .variant_index = 0,
+        .discriminant = 0,
+        .payload = text,
+        .next = try f.ret(unwitnessed),
+    } }, .test_fixture);
+    const body = try f.switchStmt(choose, returns_witnessed, returns_other);
+    _ = try f.addProc(&.{ choose, unwitnessed }, try f.assignStr(text, body), result_layout);
+
+    const sigs = [_]arc_sig.RcSig{.{ .outcomes = .{ .start = 0, .len = 1 } }};
+    const outcomes = [_]arc_sig.Outcome{.{ .discriminant = 0, .restituted_params = 0 }};
     try testing.expectError(error.Certification, f.certifyWith(.{
         .sigs = &sigs,
         .outcomes = &outcomes,

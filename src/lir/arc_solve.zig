@@ -1706,9 +1706,12 @@ pub fn solveWithOptions(
 const OutcomeWalkState = struct {
     stmt: u32,
     present: bool,
-    /// The discriminant the returned local was last tagged with, absent
-    /// when no fixed-discriminant constructor witnesses it.
+    /// The discriminant `witness` was last tagged with, absent when no
+    /// fixed-discriminant constructor witnesses a returned local.
     discriminant: OptionalU32,
+    /// The returned local `discriminant` describes. Meaningful only while
+    /// `discriminant` is present, and zero otherwise.
+    witness: u32,
 };
 
 /// One walk state a statement was entered with; `next` chains the other
@@ -1716,6 +1719,7 @@ const OutcomeWalkState = struct {
 const OutcomeSeenState = struct {
     present: bool,
     discriminant: OptionalU32,
+    witness: u32,
     next: OptionalU32,
 };
 
@@ -1752,11 +1756,11 @@ fn enterOutcomeWalk(
     var next = head;
     while (next) |cursor| {
         const state = states.items[cursor];
-        if (state.present == walk.present and state.discriminant == walk.discriminant) return true;
+        if (state.present == walk.present and state.discriminant == walk.discriminant and state.witness == walk.witness) return true;
         next = state.next.get();
     }
     const position = try collections.nextBiasedId(states.items.len);
-    try states.append(allocator, .{ .present = walk.present, .discriminant = walk.discriminant, .next = .of(head) });
+    try states.append(allocator, .{ .present = walk.present, .discriminant = walk.discriminant, .witness = walk.witness, .next = .of(head) });
     heads.set(index, position);
     return false;
 }
@@ -2089,6 +2093,8 @@ fn computeOutcomeRestitution(
     defer bit_discriminant_buffer.deinit(allocator);
     var bit_present_buffer = std.ArrayList(bool).empty;
     defer bit_present_buffer.deinit(allocator);
+    var returned_locals = collections.DenseMap(LIR.LocalId, void).init(allocator);
+    defer returned_locals.deinit();
     var joins = collections.DenseMap(LIR.JoinPointId, LIR.CFStmtId).init(allocator);
     defer joins.deinit();
     var view_source = collections.DenseMap(LIR.LocalId, LIR.LocalId).init(allocator);
@@ -2127,7 +2133,7 @@ fn computeOutcomeRestitution(
         }
 
         const proc_stmts = statements_by_proc.of(proc_index);
-        var returned_local: ?LIR.LocalId = null;
+        returned_locals.clearRetainingCapacity();
         const dyn_result = proc.dyn_result.get();
         var has_result_constructor = dyn_result == null;
         var return_shape_valid = true;
@@ -2138,20 +2144,14 @@ fn computeOutcomeRestitution(
             }
             if (stmt.* != .ret) continue;
             const local = stmt.ret.value;
-            if (returned_local) |expected| {
-                if (local != expected) {
-                    return_shape_valid = false;
-                    break;
-                }
-            } else {
-                returned_local = local;
+            const local_index = @backingInt(local);
+            if ((dyn_result != null and dyn_result != local) or local_index >= rc_local.len or !rc_local[local_index]) {
+                return_shape_valid = false;
+                break;
             }
+            try returned_locals.put(local, {});
         }
-        if (!return_shape_valid or returned_local == null or !has_result_constructor) continue;
-        const ret_local = returned_local.?;
-        if (dyn_result != null and dyn_result != ret_local) continue;
-        const ret_index = @backingInt(ret_local);
-        if (ret_index >= rc_local.len or !rc_local[ret_index]) continue;
+        if (!return_shape_valid or returned_locals.count() == 0 or !has_result_constructor) continue;
 
         var initial: arc_sig.ParamMask = 0;
         const params = store.getLocalSpan(proc.args);
@@ -2237,6 +2237,7 @@ fn computeOutcomeRestitution(
                 .stmt = @backingInt(body),
                 .present = true,
                 .discriminant = .none,
+                .witness = 0,
             });
             while (stack.pop()) |walk| {
                 const walk_index = statement_indices.get(@fromBackingInt(walk.stmt)) orelse
@@ -2246,10 +2247,19 @@ fn computeOutcomeRestitution(
                 const current: LIR.CFStmtId = @fromBackingInt(@intCast(walk.stmt));
                 const stmt = store.getCFStmtImmediate(current);
                 var next_state = walk;
-                // A constructor with a fixed discriminant can establish a new
-                // witness. Every write first kills the previous one.
+                // A constructor of a returned local with a fixed discriminant
+                // establishes a new witness. Any other write of the witnessed
+                // local kills the previous one.
                 if (body_clone.writtenLocal(stmt.*)) |target| {
-                    if (target == ret_local) next_state.discriminant = .of(body_clone.constructedDiscriminant(store, stmt.*));
+                    if (returned_locals.contains(target)) {
+                        if (body_clone.constructedDiscriminant(store, stmt.*)) |discriminant| {
+                            next_state.discriminant = .of(discriminant);
+                            next_state.witness = @backingInt(target);
+                        } else if (next_state.discriminant != .none and next_state.witness == @backingInt(target)) {
+                            next_state.discriminant = .none;
+                            next_state.witness = 0;
+                        }
+                    }
                 }
 
                 const pushNext = struct {
@@ -2424,13 +2434,11 @@ fn computeOutcomeRestitution(
                             break;
                         };
                         const target_stmt = store.getCFStmtImmediate(target);
-                        if (next_state.discriminant != .none and
-                            !(target_stmt.* == .ret and target_stmt.ret.value == ret_local))
-                        {
-                            valid = false;
-                            break;
-                        }
-                        if (target_stmt.* == .ret and target_stmt.ret.value == ret_local) if (next_state.discriminant.get()) |discriminant| {
+                        if (next_state.discriminant.get()) |discriminant| {
+                            if (target_stmt.* != .ret or @backingInt(target_stmt.ret.value) != next_state.witness) {
+                                valid = false;
+                                break;
+                            }
                             const stmt_index = statement_indices.get(current) orelse
                                 solveInvariant("ARC outcome escape was outside its lifted procedure inventory");
                             const old = bit_escape_discriminants[stmt_index];
@@ -2443,11 +2451,11 @@ fn computeOutcomeRestitution(
                                 bit_escape_discriminants[stmt_index] = .ambiguous;
                                 bit_escape_present[stmt_index] = false;
                             }
-                        };
+                        }
                         try pushNext(&stack, allocator, next_state, target);
                     },
                     .ret => |ret_stmt| {
-                        if (ret_stmt.value != ret_local or next_state.discriminant == .none) {
+                        if (next_state.discriminant == .none or @backingInt(ret_stmt.value) != next_state.witness) {
                             valid = false;
                             break;
                         }

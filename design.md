@@ -31217,16 +31217,24 @@ result variants. A work item or visited key containing the complete remaining
 parameter mask is forbidden, because independent branches can otherwise
 materialize every subset of sixteen parameters.
 
-Every write to the returned local first kills the current discriminant witness;
-only an `assign_tag` or a `dyn.tag` with an immediate discriminant to that
-exact binding establishes a replacement. A fixed tag row has the same
+A procedure may return through several locals: each `ret` names the one its
+path constructed, as a tag built in one arm and a nested construct's join
+parameter in another do. The witness is the returned local last constructed on
+the path together with its discriminant, so it stays one finite control state
+however many locals the procedure returns. A `ret`, or a jump to one, has a
+witness only when the witness names the local it returns. A descriptor-backed
+result has one storage local, so every `ret` of such a procedure names it.
+
+Every write to the witnessed local first kills the current witness; only an
+`assign_tag` or a `dyn.tag` with an immediate discriminant to a returned local
+establishes a replacement. A fixed tag row has the same
 label-ordered discriminants at every instantiation, even if a payload needs a
 descriptor. Lowering emits those indices directly; when the row itself is
 open, a table-supplied index proves no outcome. Thus an
 alias, `set_local`, call result, store, or other rebind between tag construction
 and return rejects the capability rather than reusing stale tag information.
 The initial join rule carries a known witness only across a jump whose body is
-the exact `ret` of that returned local; any other join-carried witness is
+the exact `ret` of the witnessed local; any other join-carried witness is
 unsupported. The capability is rejected as a whole, rather than weakened or
 guessed, when any normal return lacks a current witness; a returned
 discriminant is not covered; the procedure or an invoked ownership operation
