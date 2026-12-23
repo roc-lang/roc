@@ -15361,6 +15361,30 @@ test "RC atomicity: an interpolated literal's first part shares nothing with a h
     try f.expectRcAtomicity(joined, .single_thread);
 }
 
+test "RC atomicity: a string made from a host-visible one is not host-visible" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const text = try f.local(.str);
+    const inspected = try f.local(.str);
+    const result = try f.local(.i64);
+
+    // text = fresh; inspected = Str.inspect(text); expect inspected;
+    // host(text); result = 1; ret result
+    const finish = try f.assignI64(result, 1, try f.ret(result));
+    const call = try f.assignCall(try f.local(.i64), &.{text}, finish);
+    const inspect = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = inspected,
+        .op = .str_inspect,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_inspect.rcEffect()),
+        .args = try f.span(&.{text}),
+        .next = try f.expectStmt(inspected, call),
+    } }, .test_fixture);
+    _ = try f.addProc(&.{}, try f.assignFreshStr(text, inspect), .i64);
+
+    _ = try insert(&f.store, &f.layouts, .{ .thread_confined_rc = true });
+    try f.expectRcAtomicity(inspected, .single_thread);
+}
+
 test "RC atomicity: a value loaded through an address is what was stored there" {
     inline for (.{ .slot, .cell, .caller_struct }) |memory| {
         var f = try ArcTest.init(testing.allocator);

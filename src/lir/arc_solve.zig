@@ -4925,21 +4925,10 @@ fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) 
                         try liftVisibilityLink(solver, GuardedList.at(args, address), GuardedList.at(args, stored));
                     }
                 }
-                const share_mask = rc_effect.result_aliases_consumed_args |
-                    rc_effect.result_borrows_args |
-                    rc_effect.retain_args |
-                    rc_effect.result_shares_args;
-                if (share_mask != 0) {
-                    for (0..GuardedList.borrowLen(args)) |position| {
-                        if (position >= 64) break;
-                        const bit = @as(u64, 1) << @as(u6, @intCast(position));
-                        if ((share_mask & bit) == 0) continue;
-                        try liftVisibilityLink(solver, assign.target, GuardedList.at(args, position));
-                    }
-                } else if (rc_effect.consume_args == 0) {
-                    for (0..GuardedList.borrowLen(args)) |arg_index| {
-                        try liftVisibilityLink(solver, assign.target, GuardedList.at(args, arg_index));
-                    }
+                const shared = resultSharedArgs(assign.op, rc_effect);
+                for (0..@min(GuardedList.borrowLen(args), 64)) |position| {
+                    if ((shared & (@as(u64, 1) << @as(u6, @intCast(position)))) == 0) continue;
+                    try liftVisibilityLink(solver, assign.target, GuardedList.at(args, position));
                 }
             }
             for (0..GuardedList.borrowLen(args)) |position| {
@@ -5383,6 +5372,20 @@ fn computeVisibilityFromFacts(
     return visible;
 }
 
+/// The argument positions whose allocations a low-level operation's result
+/// may share, which host visibility flows through. When the operation's
+/// ownership effect names none and consumes nothing, the operation's own
+/// declaration says which ones the result may hold; a retained result holds
+/// something the effect does not name, so it may share any of them.
+fn resultSharedArgs(op: LIR.LowLevel, effect: LIR.LowLevel.RcEffect) u64 {
+    const named = effect.result_aliases_consumed_args |
+        effect.result_borrows_args |
+        effect.retain_args |
+        effect.result_shares_args;
+    if (named != 0 or effect.consume_args != 0) return named;
+    return if (effect.retain_result) std.math.maxInt(u64) else op.resultMayHoldArgMask();
+}
+
 /// Marks every local that may hold a host-visible allocation: a may-bit
 /// propagated to a fixpoint over same-value, containment, call, and
 /// low-level sharing edges, seeded from pinned procs' parameters and
@@ -5657,28 +5660,10 @@ fn computeVisibilityFromLift(
                         addEdge(&sets, carries, @backingInt(GuardedList.at(args, address)), @backingInt(GuardedList.at(args, stored)));
                     }
                 }
-                const share_mask = effect.result_aliases_consumed_args |
-                    effect.result_borrows_args |
-                    effect.retain_args |
-                    effect.result_shares_args;
-                if (share_mask != 0) {
-                    for (0..GuardedList.borrowLen(args)) |position| {
-                        const arg = GuardedList.at(args, position);
-                        if (position >= 64) break;
-                        const bit = @as(u64, 1) << @as(u6, @intCast(position));
-                        if ((share_mask & bit) == 0) continue;
-                        addEdge(&sets, carries, target, @backingInt(arg));
-                    }
-                } else if (effect.consume_args == 0) {
-                    // The effect names no argument the result shares, so the
-                    // operation's own declaration says which ones it may
-                    // hold. A retained result is a holder of something the
-                    // effect does not name.
-                    const held = if (effect.retain_result) std.math.maxInt(u64) else assign.op.resultMayHoldArgMask();
-                    for (0..@min(GuardedList.borrowLen(args), 64)) |position| {
-                        if ((held & (@as(u64, 1) << @as(u6, @intCast(position)))) == 0) continue;
-                        addEdge(&sets, carries, target, @backingInt(GuardedList.at(args, position)));
-                    }
+                const shared = resultSharedArgs(assign.op, effect);
+                for (0..@min(GuardedList.borrowLen(args), 64)) |position| {
+                    if ((shared & (@as(u64, 1) << @as(u6, @intCast(position)))) == 0) continue;
+                    addEdge(&sets, carries, target, @backingInt(GuardedList.at(args, position)));
                 }
             },
             .dyn => |dyn_stmt| {
