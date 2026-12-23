@@ -96,7 +96,7 @@ pub const StaticDescs = struct {
     /// The procedure each static callable enters, from its reservation on.
     callable_procs: std.AutoHashMapUnmanaged(ExportIndex, LIR.LirProcSpecId) = .empty,
     next_unfilled: usize = 0,
-    /// The root callable of each static dictionary tree, by its root.
+    /// The root callable of each static dictionary graph, by its root.
     dictionary_graphs: std.StringHashMapUnmanaged(ExportIndex) = .empty,
     /// Whether each type table ends with its position among the reserved
     /// tables, which reading a stored function value's table names
