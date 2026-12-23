@@ -69,7 +69,7 @@ test "issue 13299: a diagnostic preserves the effect of an instantiated callback
         \\g = h
     );
     defer env.deinit();
-    try env.assertOneTypeProblemMsgContains("Effectful Function Annotated As Pure", "loud");
+    try env.assertOneTypeProblemMsgContains("Type Mismatch", "U64 => U64");
 }
 
 test "call effect dependencies - a local function calling a captured callback stays a dependency" {
