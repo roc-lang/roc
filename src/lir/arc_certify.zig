@@ -2183,7 +2183,7 @@ const Certifier = struct {
     current_proc_body: LIR.CFStmtId = undefined,
     /// The locals an outcome-specialized procedure returns, whose
     /// constructors are its discriminant witnesses. Empty for any other.
-    returned_locals: std.AutoHashMapUnmanaged(LIR.LocalId, void) = .empty,
+    returned_locals: collections.DenseMapUnmanaged(LIR.LocalId, void) = .empty,
     current_stmt: LIR.CFStmtId = undefined,
     /// Join whose body the current segment certifies, for diagnostics.
     current_origin_join: ?LIR.JoinPointId = null,
@@ -12018,7 +12018,12 @@ test "certify rejects an outcome-specialized return witnessed only through anoth
         .payload = text,
         .next = try f.ret(unwitnessed),
     } }, .test_fixture);
-    const body = try f.switchStmt(choose, returns_witnessed, returns_other);
+    const body = try f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = choose,
+        .branches = try f.store.addCFSwitchBranches(&.{.{ .value = 1, .body = returns_witnessed }}),
+        .default_branch = returns_other,
+        .continuation = null,
+    } }, .test_fixture);
     _ = try f.addProc(&.{ choose, unwitnessed }, try f.assignStr(text, body), result_layout);
 
     const sigs = [_]arc_sig.RcSig{.{ .outcomes = .{ .start = 0, .len = 1 } }};
