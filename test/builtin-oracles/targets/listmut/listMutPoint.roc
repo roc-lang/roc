@@ -598,12 +598,11 @@ noop_result_unique_chains! = |values, salt| {
 		crash "noop rev->mutate corrupted 0/1-item alias"
 	}
 
-	expected_mut = ListMut.take(snap_vals, 0).concat([9999]).concat(ListMut.skip(snap_vals, 1))
-	_ = expected_mut
+	expected_texts = [fresh_s].concat(ListMut.skip(snap_vals, 1).map(ListMut.text))
 	ListMut.check_keep(keep_str, snap_vals, ListMut.text_kind, "noop chain keep_str")
 	ListMut.check_keep(keep_tight, snap_vals, ListMut.text_kind, "noop chain keep_tight")
-	if after_swap.len() != snap_vals.len() or after_res.len() != snap_vals.len() or after_rel.len() != snap_vals.len() {
-		crash "noop chain wrong length"
+	if after_swap != expected_texts or after_res != expected_texts or after_rel != expected_texts {
+		crash "noop chain wrong elements"
 	}
 	Star.mark!("noop result_unique chain")
 }

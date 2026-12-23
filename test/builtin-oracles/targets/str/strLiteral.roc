@@ -224,17 +224,20 @@ seq_guarded = |bytes, tag| {
 	}
 }
 
+guarded_match_ok : (Str, List(U8)), (Str, List(U8)) -> Bool
+guarded_match_ok = |got, want| got == want
+
 check_guarded_match! : List(U8), U64, StrKit.Kind => {}
 check_guarded_match! = |bytes, tag, kind| {
 	{ value, held } = StrKit.shape(bytes, kind)
 	(got_arm, got_out) = match_guarded(value, tag)
 	(want_arm, want_bytes) = seq_guarded(bytes, tag)
-	if got_arm != want_arm or StrKit.bytes_of(got_out) != want_bytes or !StrKit.holder_intact(held) {
+	if !guarded_match_ok((got_arm, StrKit.bytes_of(got_out)), (want_arm, want_bytes)) or !StrKit.holder_intact(held) {
 		crash "guarded string match on ${Str.inspect(bytes)} (tag ${tag.to_str()}) gave (${got_arm}, ${Str.inspect(StrKit.bytes_of(got_out))}), expected (${want_arm}, ${Str.inspect(want_bytes)})"
 	}
 	if bytes == ['a', 'b'] and tag % 2 == 1 {
 		Star.mark!("guarded match fallthrough")
-		if want_arm == "exact-even" or got_arm == "exact-even" {
+		if guarded_match_ok(("exact-even", StrKit.bytes_of(got_out)), (want_arm, want_bytes)) {
 			crash "failed guard on literal pattern did not fall through"
 		}
 		Star.mark!("mutant:guarded match skips fallback")

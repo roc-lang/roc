@@ -334,6 +334,9 @@ clear_statement! = |shape, keys, shared| {
 ## `#14056`: `Set.reserve` followed by a second `Set.reserve` (`ReserveAgain`), both
 ## uniquely owned and aliased, must keep list-header uniqueness intact and meet
 ## the new capacity without leaking or corrupting members.
+reserve_capacity_ok : U64, U64 -> Bool
+reserve_capacity_ok = |cap, needed| cap >= needed
+
 reserve_again_statement! : Shape(item), List(U8), Bool => {}
 	where [item.is_eq : item, item -> Bool, item.to_hash : item, Hasher -> Hasher]
 reserve_again_statement! = |shape, keys, shared| {
@@ -343,13 +346,13 @@ reserve_again_statement! = |shape, keys, shared| {
 	alias = if (shared) s1 else Set.empty()
 	s2 = s1.reserve(32)
 	expected = first_seen(keys)
-	if s2.capacity() < expected.len() + 32 or s2.to_list().map(shape.token) != expected or Set.from_list(s2.to_list()) != s2 {
+	if !reserve_capacity_ok(s2.capacity(), expected.len() + 32) or s2.to_list().map(shape.token) != expected or Set.from_list(s2.to_list()) != s2 {
 		crash "Set.reserve ReserveAgain (shared: ${Str.inspect(shared)}) failed capacity or members"
 	}
 	if shared and (alias.to_list().map(shape.token) != expected or alias.capacity() != cap1) {
 		crash "Set.reserve ReserveAgain mutated retained alias"
 	}
-	if s2.len() + 31 >= expected.len() + 32 {
+	if reserve_capacity_ok(s2.len() + 31, expected.len() + 32) {
 		crash "insufficient ReserveAgain capacity went undetected"
 	}
 	Star.mark!("reserve again")

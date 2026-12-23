@@ -278,6 +278,15 @@ check_swap_and_match! = |c| {
 	Star.mark!("swap and match")
 }
 
+repack_count_ok : Star.Stats, U64 -> Bool
+repack_count_ok = |stats, steps| stats.allocs + stats.reallocs < steps and stats.allocs <= 4 and stats.reallocs <= 4
+
+zero_alloc_stats_ok : Star.Stats -> Bool
+zero_alloc_stats_ok = |stats| stats.allocs + stats.reallocs == 0
+
+open_pair_ok : (a, b), Star.Stats, (a, b) -> Bool where [a.is_eq : a, a -> Bool, b.is_eq : b, b -> Bool]
+open_pair_ok = |got, stats, want| got == want and zero_alloc_stats_ok(stats)
+
 check_erased_repack! : Case => {}
 check_erased_repack! = |c| {
 	steps = 16 + (c.n % 8).to_u64()
@@ -288,10 +297,10 @@ check_erased_repack! = |c| {
 		crash "run_one_steps returned ${len.to_str()}, expected ${steps.to_str()}"
 	}
 	# Erased repack + list growth must stay sub-linear in allocations (<< steps).
-	if OraclePolicy.lss_violated(s_one.allocs > 4 or s_one.reallocs > 4) {
+	if OraclePolicy.lss_violated(!repack_count_ok(s_one, steps)) {
 		crash "erased self-rebuilding closure failed repack reuse: ${Str.inspect(s_one)}"
 	}
-	if s_one.allocs + 20 <= steps and steps <= s_one.allocs {
+	if repack_count_ok({ ..s_one, allocs: steps + 20 }, steps) {
 		crash "mutant:repack count went undetected"
 	}
 	Star.mark!("mutant:repack count")
@@ -328,7 +337,7 @@ check_step_slots! = |c| {
 	got_utf8 = sum_utf8_loop(text)
 	s_utf8 = m_utf8.finish!()
 	expected_utf8 = text.to_utf8().fold(0.U64, |acc, b| acc.plus_wrap(b.to_u64()))
-	if got_utf8 != expected_utf8 or s_utf8.allocs + s_utf8.reallocs != 0 {
+	if got_utf8 != expected_utf8 or !zero_alloc_stats_ok(s_utf8) {
 		crash "sum_utf8_loop failed: got=${got_utf8.to_str()}, expected=${expected_utf8.to_str()}, stats=${Str.inspect(s_utf8)}"
 	}
 
@@ -339,7 +348,7 @@ check_step_slots! = |c| {
 	if got_iter != expected_iter {
 		crash "sum_iter_map_loop disagreed"
 	}
-	if OraclePolicy.lss_violated(s_iter.allocs + s_iter.reallocs != 0) or s_iter.allocs + s_iter.reallocs > 2 {
+	if OraclePolicy.lss_violated(!zero_alloc_stats_ok(s_iter)) or s_iter.allocs + s_iter.reallocs > 2 {
 		crash "sum_iter_map_loop allocated too much: ${Str.inspect(s_iter)}"
 	}
 
@@ -348,11 +357,11 @@ check_step_slots! = |c| {
 	got_range = sum_range_loop(limit)
 	s_range = m_range.finish!()
 	expected_range = limit * (limit - 1) // 2
-	if got_range != expected_range or OraclePolicy.lss_violated(s_range.allocs + s_range.reallocs != 0) or s_range.allocs + s_range.reallocs > 1 {
+	if got_range != expected_range or OraclePolicy.lss_violated(!zero_alloc_stats_ok(s_range)) or s_range.allocs + s_range.reallocs > 1 {
 		crash "sum_range_loop failed: stats=${Str.inspect(s_range)}"
 	}
 
-	if s_utf8.allocs + 1 == 0 {
+	if zero_alloc_stats_ok({ ..s_utf8, allocs: s_utf8.allocs + 1 }) {
 		crash "mutant:step slot alloc went undetected"
 	}
 	Star.mark!("loop step slots")
@@ -363,15 +372,21 @@ check_open_pair! : Case => {}
 check_open_pair! = |c| {
 	s_b = TryProbe.fence!((TryProbe.text.make)(c.spec).concat("-open-pair-heap-pad-012345"))
 	xs_a = TryProbe.fence!(List.with_capacity(8).append(c.n.to_u64()))
-	p_scalar = Star.measure!("open_pair scalar", || open_pair((c.n, s_b), |x| x.plus_wrap(1)))
-	if p_scalar.value != (c.n.plus_wrap(1), s_b) or p_scalar.stats.allocs + p_scalar.stats.reallocs != 0 {
-		crash "open_pair scalar failed or allocated: ${Str.inspect(p_scalar.stats)}"
+	m_scalar = Star.start_measure!("open_pair scalar")
+	v_scalar = open_pair((c.n, s_b), |x| x.plus_wrap(1))
+	s_scalar = m_scalar.finish!()
+	want_scalar = (c.n.plus_wrap(1), s_b)
+	if !open_pair_ok(v_scalar, s_scalar, want_scalar) {
+		crash "open_pair scalar failed or allocated: ${Str.inspect(s_scalar)}"
 	}
-	p_list = Star.measure!("open_pair list", || open_pair((xs_a, s_b), |xs| xs.set(0, 99) ?? xs))
-	if p_list.value != ([99], s_b) or p_list.stats.allocs + p_list.stats.reallocs != 0 {
-		crash "open_pair list failed or allocated: ${Str.inspect(p_list.stats)}"
+	m_list = Star.start_measure!("open_pair list")
+	v_list = open_pair((xs_a, s_b), |xs| xs.set(0, 99) ?? xs)
+	s_list = m_list.finish!()
+	want_list = ([99], s_b)
+	if !open_pair_ok(v_list, s_list, want_list) {
+		crash "open_pair list failed or allocated: ${Str.inspect(s_list)}"
 	}
-	if p_scalar.value == (c.n, s_b) {
+	if open_pair_ok((c.n, s_b), s_scalar, want_scalar) {
 		crash "mutant:generic pair write went undetected"
 	}
 	Star.mark!("generic pair write")

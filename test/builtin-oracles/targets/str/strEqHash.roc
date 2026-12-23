@@ -190,7 +190,8 @@ check_inspect! = |left, right, kind| {
 		crash "custom to_inspect disagreed: grid=${Str.inspect(grid)}, codes=${Str.inspect(codes)}"
 	}
 	wrapped_inspect = Str.inspect({ c: codes, g: grid, z: {} })
-	if wrapped_inspect != "{ c: ${expected_codes}, g: ${expected_grid}, z: {} }" {
+	expected_wrapped = "{ c: ${expected_codes}, g: ${expected_grid}, z: {} }"
+	if !record_inspect_ok(wrapped_inspect, expected_wrapped) {
 		crash "composite custom to_inspect disagreed: ${wrapped_inspect}"
 	}
 	# Structural values holding recursive nominal `is_eq` and `to_hash` (#13429).
@@ -208,13 +209,16 @@ check_inspect! = |left, right, kind| {
 			crash "non-empty structural value inspected as {}"
 		}
 	}
-	if "{}" == "{ name: ${a}, count: ${n.to_str()} }" {
+	if record_inspect_ok("{}", expected_wrapped) {
 		crash "empty braces accepted for non-empty record"
 	}
 	Star.mark!("custom to_inspect")
 	Star.mark!("mutant:non-empty inspect as empty braces")
 	Star.mark!("structural recursive nominal eq")
 }
+
+record_inspect_ok : Str, Str -> Bool
+record_inspect_ok = |got, expected| got == expected and got != "{}"
 
 test! : Input => Fuzz.Outcome
 test! = |input| {

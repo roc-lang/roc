@@ -163,10 +163,10 @@ check! = |keys| {
 	s_shown = Set.single(ShownElem.{ code, flags: [Bool.True] })
 	shown = Str.inspect(s_shown)
 	expected_shown = "Set.from_list([Shown(${code.to_str()},[65.0])])"
-	if shown != expected_shown or Str.inspect({ set: s_shown }) == "{}" or shown == "{}" {
+	if !inspect_non_empty_ok(shown, expected_shown) or Str.inspect({ set: s_shown }) == "{}" {
 		crash "Set custom to_inspect disagreed: ${shown}, expected ${expected_shown}"
 	}
-	if "{}" == expected_shown {
+	if inspect_non_empty_ok("{}", expected_shown) {
 		crash "empty braces accepted for non-empty Set inspect"
 	}
 	Star.mark!("custom to_inspect")
@@ -179,6 +179,9 @@ check! = |keys| {
 		Star.mark!("duplicates")
 	}
 }
+
+inspect_non_empty_ok : Str, Str -> Bool
+inspect_non_empty_ok = |got, expected| got == expected and got != "{}"
 
 cases : List((Str, List(U8)))
 cases = [

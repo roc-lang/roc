@@ -37,6 +37,7 @@ context:branch ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
 context:break ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
 context:closure_ops elemsClosureOps
 context:closure_record ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
+context:cross_module ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
 context:ctfe_constants ctfeConstants
 context:curried ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
 context:dicted ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
@@ -68,6 +69,7 @@ context:recur ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
 context:recursive ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
 context:residual ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
 context:spec_state ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
+context:str_match_join ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
 context:tag_closure ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
 context:try_join ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr
 context:tuple ctxDict,ctxList,ctxListStr,ctxRecord,ctxSet,ctxStr

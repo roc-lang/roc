@@ -721,15 +721,18 @@ check_json_hardening! = |doc| {
 	}
 	rec_back : Try(List({ name : Str, note : Str }), [InvalidJson(Str)])
 	rec_back = Json.parse(rec_encoded.value)
-	if rec_back != Ok(rec_list) {
+	if !record_list_roundtrip_ok(rec_back, rec_list) {
 		crash "record list JSON roundtrip failed: ${Str.inspect(rec_back)}"
 	}
-	if rec_back == Ok(rec_list.drop_last(1)) {
+	if record_list_roundtrip_ok(Ok(rec_list.drop_last(1)), rec_list) {
 		crash "mutant:record list codec went undetected"
 	}
 	Star.mark!("record list codec")
 	Star.mark!("mutant:record list codec")
 }
+
+record_list_roundtrip_ok : Try(List({ name : Str, note : Str }), [InvalidJson(Str)]), List({ name : Str, note : Str }) -> Bool
+record_list_roundtrip_ok = |decoded, expected| decoded == Ok(expected)
 
 parse_with : JsonDoc.Mode, Str -> Try(Doc, [InvalidJson(Str)])
 parse_with = |mode, text| match mode {

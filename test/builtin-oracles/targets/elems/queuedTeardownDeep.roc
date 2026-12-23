@@ -107,6 +107,9 @@ check_list_chain! = |depth| {
 	Star.mark!("list chain teardown")
 }
 
+no_leak_ok : U64, U64 -> Bool
+no_leak_ok = |before, after| before == after
+
 check_mixed_chain! : U64 => {}
 check_mixed_chain! = |depth| {
 	before = Star.live_alloc_count!()
@@ -115,10 +118,10 @@ check_mixed_chain! = |depth| {
 	head = consume_mixed_head(chain)
 	s_drop = m_drop.finish!()
 	after = Star.live_alloc_count!()
-	if head != depth - 1 or s_drop.allocs + s_drop.reallocs != 0 or after != before {
+	if head != depth - 1 or s_drop.allocs + s_drop.reallocs != 0 or !no_leak_ok(before, after) {
 		crash "deep mixed chain teardown failed: head=${head.to_str()}, before=${before.to_str()}, after=${after.to_str()}, stats=${Str.inspect(s_drop)}"
 	}
-	if before + 1 == before {
+	if no_leak_ok(before, before + 1) {
 		crash "mutant:chain leak went undetected"
 	}
 	Star.mark!("mixed chain teardown")

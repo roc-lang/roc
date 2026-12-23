@@ -188,6 +188,12 @@ widen_zst_box = |pick_empty, s| if (pick_empty) empty_poly_box() else Box.box(Te
 widen_zst_generic : Bool, a -> Box([Empty, Val(a)])
 widen_zst_generic = |pick_empty, x| if (pick_empty) empty_poly_box() else Box.box(Val(x))
 
+widen_zst_ok : [Empty, Text(Str)], Bool, Str -> Bool
+widen_zst_ok = |got, pick_empty, expected| match got {
+	Empty => pick_empty
+	Text(s) => !pick_empty and s == expected
+}
+
 check_widen_zst! : Case => {}
 check_widen_zst! = |c|
 	TryProbe.balanced!(
@@ -196,27 +202,13 @@ check_widen_zst! = |c|
 			text = TryProbe.fence!((TryProbe.text.make)(c.spec))
 			expected_text = Str.join_with((TryProbe.text.ref)(c.spec), "")
 			r = Star.measure!("widen zst box", || widen_zst_box(c.shared, text))
-			match Box.unbox(r.value) {
-				Empty =>
-					if !c.shared {
-						crash "widen_zst_box returned Empty when False"
-					}
-				Text(got) =>
-					if c.shared or got != expected_text {
-						crash "widen_zst_box returned Text(${Str.inspect(got)}), expected ${Str.inspect(expected_text)}"
-					}
+			if !widen_zst_ok(Box.unbox(r.value), c.shared, expected_text) {
+				crash "widen_zst_box returned ${Str.inspect(Box.unbox(r.value))}, shared=${Str.inspect(c.shared)}, expected=${Str.inspect(expected_text)}"
 			}
 			# Exercise both Empty and non-ZST branches of generic Box(ZST) widening.
 			other = Box.unbox(widen_zst_box(!c.shared, expected_text))
-			match other {
-				Empty =>
-					if c.shared {
-						crash "widen_zst_box(!shared) returned Empty"
-					}
-				Text(got) =>
-					if !c.shared or got != expected_text {
-						crash "widen_zst_box(!shared) returned wrong payload"
-					}
+			if !widen_zst_ok(other, !c.shared, expected_text) {
+				crash "widen_zst_box(!shared) returned wrong payload"
 			}
 			gen_box = widen_zst_generic(c.shared, c.scalar)
 			match Box.unbox(gen_box) {
@@ -229,7 +221,7 @@ check_widen_zst! = |c|
 						crash "widen_zst_generic returned wrong scalar"
 					}
 			}
-			if Empty == Text(expected_text) {
+			if widen_zst_ok(Empty, Bool.False, expected_text) or widen_zst_ok(Text(expected_text), Bool.True, expected_text) {
 				crash "mutant:widen zst tag went undetected"
 			}
 			Star.mark!("widen zst box")
@@ -320,6 +312,9 @@ node_summary = |node|
 			(n.plus_wrap(cn), s.concat(cs))
 		}
 	}
+
+box_reuse_ok : U64, U64 -> Bool
+box_reuse_ok = |got, expected| got == expected
 
 check_box_reuse! : Case => {}
 check_box_reuse! = |c|
@@ -438,7 +433,7 @@ check_box_reuse! = |c|
 				Err(_) => {}
 			}
 
-			if expected_flat == k and k != 0 {
+			if !box_reuse_ok(Box.unbox(r_flat), expected_flat) or box_reuse_ok(expected_flat.plus_wrap(1), expected_flat) {
 				crash "mutant:box reuse stale went undetected"
 			}
 			Star.mark!("box reuse")
@@ -476,6 +471,9 @@ tree_show = |tree| match tree {
 	}
 }
 
+tuple_match_ok : Str, Str -> Bool
+tuple_match_ok = |got, want| got == want
+
 check_tuple_match_boxes! : Case => {}
 check_tuple_match_boxes! = |c|
 	TryProbe.balanced!(
@@ -493,7 +491,7 @@ check_tuple_match_boxes! = |c|
 			t2 = Tree.Fork(Box.box({ bit: b2, left: Tree.Fork(Box.box({ bit: b1, left: Tree.Leaf("x"), right: Tree.Leaf("y") })), right: Tree.Leaf("z") }))
 			m1 = Star.measure!("tuple match boxes else", || tree_show(meet(t1, t2)))
 			want1 = "${b0.to_str()}(${b1.to_str()}(x y) ${b2.to_str()}(${leaf_tag} r))"
-			if m1.value != want1 {
+			if !tuple_match_ok(m1.value, want1) {
 				crash "meet(t1, t2) gave ${m1.value}, expected ${want1}"
 			}
 			# Branch 2 (`b1 > 100`): hits mutually recursive `under(two, first)` tail call.
@@ -501,10 +499,10 @@ check_tuple_match_boxes! = |c|
 			u2 = Tree.Fork(Box.box({ bit: b0, left: Tree.Leaf("p"), right: Tree.Leaf("q") }))
 			m2 = Star.measure!("tuple match boxes tail", || tree_show(meet(u1, u2)))
 			want2 = "${b0.to_str()}(${b1.to_str()}(u v) q)"
-			if m2.value != want2 {
+			if !tuple_match_ok(m2.value, want2) {
 				crash "meet(u1, u2) gave ${m2.value}, expected ${want2}"
 			}
-			if want1 == "${b2.to_str()}(${b1.to_str()}(x y) ${b2.to_str()}(${leaf_tag} r))" {
+			if tuple_match_ok("${b2.to_str()}(${b1.to_str()}(x y) ${b2.to_str()}(${leaf_tag} r))", want1) {
 				crash "mutant:tuple match boxes went undetected"
 			}
 			Star.mark!("tuple match boxes")

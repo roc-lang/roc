@@ -361,16 +361,19 @@ check! = |d| {
 	t_shown = Ok(TryShown.{ tag: n_tag, flags: [Bool.False] })
 	shown = Str.inspect(t_shown)
 	expected_shown = "Ok(TryShown(${n_tag.to_str()},[65.0]))"
-	if shown != expected_shown or Str.inspect({ wrapped: t_shown }) == "{}" or shown == "{}" {
+	if !inspect_non_empty_ok(shown, expected_shown) or Str.inspect({ wrapped: t_shown }) == "{}" {
 		crash "Try custom to_inspect disagreed: ${shown}, expected ${expected_shown}"
 	}
-	if "{}" == expected_shown {
+	if inspect_non_empty_ok("{}", expected_shown) {
 		crash "empty braces accepted for non-empty Try inspect"
 	}
 	Star.mark!("custom to_inspect")
 	Star.mark!("structural recursive nominal eq")
 	Star.mark!("mutant:inspect try as empty braces")
 }
+
+inspect_non_empty_ok : Str, Str -> Bool
+inspect_non_empty_ok = |got, expected| got == expected and got != "{}"
 
 test! : Input => Fuzz.Outcome
 test! = |d| {

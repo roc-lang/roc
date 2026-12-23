@@ -747,6 +747,18 @@ check_update_inner_list_zero_alloc! = |seed| {
 	Star.mark!("mutant:update inner list copied")
 }
 
+zst_dict_ok : U64, U64 -> Bool
+zst_dict_ok = |got_len, want_len| got_len == want_len
+
+match_insert_alias_ok : Dict(Str, List(Str)), Str, List(Str) -> Bool
+match_insert_alias_ok = |d, k, want| d.len() == 1 and d.get(k) == Ok(want)
+
+list_key_alias_ok : Dict(List(U64), U8), List(U64), U8 -> Bool
+list_key_alias_ok = |d, k, want| d.len() == 2 and d.get(k) == Ok(want)
+
+table_folded_ok : U64, Star.Stats, U64 -> Bool
+table_folded_ok = |got, stats, want| got == want and !OraclePolicy.lss_violated(stats.allocs + stats.reallocs != 0)
+
 ## `#13748`: Zero-sized `Dict({}, {})` built dynamically from runtime state.
 check_zst_dict! : U8 => {}
 check_zst_dict! = |seed| {
@@ -758,19 +770,19 @@ check_zst_dict! = |seed| {
 	d3 = d1.update({}, |r| if (r.is_ok()) Ok({}) else Err(Missing))
 	d4 = d1.remove({})
 	d5 = d1.clear()
-	if d1.len() != 1 or d1.is_empty() or d1 != d2 or d1.get({}) != Ok({}) or !d1.contains({}) {
+	if !zst_dict_ok(d1.len(), 1) or d1.is_empty() or d1 != d2 or d1.get({}) != Ok({}) or !d1.contains({}) {
 		crash "ZST Dict({}, {}) membership or equality failed"
 	}
 	if d1.to_list() != [({}, {})] or d1.keys() != [{}] or d1.values() != [{}] or d1.fold(0.U64, |acc, _, _| acc + 1) != 1 {
 		crash "ZST Dict({}, {}) iteration or fold failed"
 	}
-	if d3 != d1 or d4.len() != 0 or !d4.is_empty() or d4.get({}) != Err(KeyNotFound) or !d5.is_empty() {
+	if d3 != d1 or !zst_dict_ok(d4.len(), 0) or !d4.is_empty() or d4.get({}) != Err(KeyNotFound) or !d5.is_empty() {
 		crash "ZST Dict({}, {}) update, remove, or clear failed"
 	}
 	if Dict.to_inspect(d1) != "Dict.from_list([({}, {})])" {
 		crash "ZST Dict({}, {}) to_inspect disagreed"
 	}
-	if d1.len() == d4.len() {
+	if zst_dict_ok(d4.len(), 1) {
 		crash "ZST Dict len failure went undetected"
 	}
 	Star.mark!("zst dict")
@@ -793,7 +805,7 @@ check_match_get_then_insert! = |seed| {
 		Ok(v) => d0.insert(k_absent, v)
 		Err(_) => d0.insert(k_absent, ["new"])
 	}
-	if caller_alias.len() != 1 or caller_alias.get(k_present) != Ok(["v0"]) or caller_alias.get(k_absent) != Err(KeyNotFound) {
+	if !match_insert_alias_ok(caller_alias, k_present, ["v0"]) or caller_alias.get(k_absent) != Err(KeyNotFound) {
 		crash "MatchGetThenInsert mutated caller alias"
 	}
 	if hit_res.get(k_present) != Ok(["v0", "v1"]) or miss_res.get(k_absent) != Ok(["new"]) or miss_res.len() != 2 {
@@ -808,7 +820,7 @@ check_match_get_then_insert! = |seed| {
 	if uniq_miss.len() != 2 or uniq_miss.get(k_absent) != Ok(["u1"]) {
 		crash "unique MatchGetThenInsert produced wrong dictionary"
 	}
-	if caller_alias == hit_res {
+	if match_insert_alias_ok(hit_res, k_present, ["v0"]) {
 		crash "MatchGetThenInsert alias drift went undetected"
 	}
 	Star.mark!("match get then insert")
@@ -832,10 +844,10 @@ check_list_u64_keys! = |seed| {
 	d_live = DictModel.build(DictModel.list_keys, [(k0, 10), (k1, 20)], 2)
 	kept = d_live
 	after_cow = d_live.insert((DictModel.list_keys.key)(k1), 88).insert([9.U64, 109], 44)
-	if kept.len() != 2 or kept.get((DictModel.list_keys.key)(k1)) != Ok(20) or after_cow.get((DictModel.list_keys.key)(k1)) != Ok(88) {
+	if !list_key_alias_ok(kept, (DictModel.list_keys.key)(k1), 20) or after_cow.get((DictModel.list_keys.key)(k1)) != Ok(88) {
 		crash "List(U64)-keyed Dict shared mutation corrupted kept alias"
 	}
-	if kept == after_cow {
+	if list_key_alias_ok(after_cow, (DictModel.list_keys.key)(k1), 20) {
 		crash "List(U64)-keyed Dict drift went undetected"
 	}
 	Star.mark!("list u64 keys")
@@ -910,13 +922,10 @@ check_table_folded! = |seed| {
 		}
 	}
 	res = Star.measure!("table folded", || tbl.folded(lookup_keys))
-	if res.value != $expected_sum {
-		crash "Table.folded returned ${res.value.to_str()}, expected ${$expected_sum.to_str()}"
+	if !table_folded_ok(res.value, res.stats, $expected_sum) {
+		crash "Table.folded failed: got=${res.value.to_str()}, expected=${$expected_sum.to_str()}, stats=${Str.inspect(res.stats)}"
 	}
-	if OraclePolicy.lss_violated(res.stats.allocs + res.stats.reallocs != 0) {
-		crash "Table.folded allocated during read-only Dict fold: ${Str.inspect(res.stats)}"
-	}
-	if $expected_sum.plus_wrap(1) == $expected_sum {
+	if table_folded_ok(res.value.plus_wrap(1), res.stats, $expected_sum) {
 		crash "mutant:table folded went undetected"
 	}
 	Star.mark!("table folded")
@@ -1078,10 +1087,10 @@ target = Star.suite([
 				Dict.with_capacity(n),
 				|d, i| d.insert("key-${i.to_str()}-padded-beyond-small", { row: ["v${i.to_str()}"], serial: i + 1 }),
 			)
-			keys = List.from_iter((0.U64).until(16).iter()).map(|i| "key-${(i % n).to_str()}-padded-beyond-small")
+			keys = List.from_iter((0.U64).until(n).iter()).map(|i| "key-${i.to_str()}-padded-beyond-small")
 			(Table.{ rows }, keys)
 		},
 		run: |(tbl, keys)| tbl.folded(keys),
-		max_growth: Constant,
+		max_growth: Linear,
 	}),
 ])

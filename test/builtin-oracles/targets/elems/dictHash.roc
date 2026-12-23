@@ -172,6 +172,9 @@ check! = |shape, input, parse| {
 	Star.mark!(shape.name)
 }
 
+inspect_non_empty_ok : Str, Str -> Bool
+inspect_non_empty_ok = |got, expected| got == expected and got != "{}"
+
 check_inspect_and_rec! : Input => {}
 check_inspect_and_rec! = |input| {
 	tag = input.pairs.len().to_u8_wrap()
@@ -185,10 +188,10 @@ check_inspect_and_rec! = |input| {
 	d_insp = Dict.single(InspKey.{ tag, items: [Bool.True] }, v0)
 	shown = Str.inspect(d_insp)
 	expected_shown = "Dict.from_list([(K(${tag.to_str()},[65.0]), ${Str.inspect(v0)})])"
-	if shown != expected_shown or Str.inspect({ entry: d_insp }) == "{}" or shown == "{}" {
+	if !inspect_non_empty_ok(shown, expected_shown) or Str.inspect({ entry: d_insp }) == "{}" {
 		crash "Dict custom to_inspect disagreed: ${shown}, expected ${expected_shown}"
 	}
-	if "{}" == expected_shown {
+	if inspect_non_empty_ok("{}", expected_shown) {
 		crash "empty braces accepted for non-empty Dict inspect"
 	}
 	Star.mark!("custom to_inspect")

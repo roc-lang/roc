@@ -218,6 +218,9 @@ run! = |input, extra| {
 	})
 }
 
+method_aliases_ok : Bool -> Bool
+method_aliases_ok = |ok| ok
+
 test! : Input => Fuzz.Outcome
 test! = |input| {
 	if input.items.len() > 200 or input.steps.len() > 4 {
@@ -227,12 +230,17 @@ test! = |input| {
 	shape = Verdict.shape(input.shape)
 	knob = clamp_knob(input.knob)
 	Verdict.require(run!(input, []))
-	if !CtxCross.check_method_aliases(knob) {
+	aliases_ok = CtxCross.check_method_aliases(knob)
+	if !method_aliases_ok(aliases_ok) {
 		crash "cross-module method alias check failed"
+	}
+	if method_aliases_ok(!aliases_ok) {
+		crash "mutant:method aliases went undetected"
 	}
 	Verdict.mark!(input.fixed, Ctx.plan(input.steps), shape)
 	Star.mark!(op_name(op))
 	Star.mark!("method aliases")
+	Star.mark!("mutant:method aliases")
 	snapshot = { items: input.items, label: label_bytes(input.items.len()) }
 	changed = expected(op, snapshot, knob)
 
@@ -266,7 +274,7 @@ property = Fuzz.target_with!({
 	examples: Verdict.examples(ops.len(), example),
 	test!,
 	show: Str.inspect,
-}).with_goals(Verdict.goals.concat(ops.map(op_name)).concat(["method aliases"]).concat(Verdict.mutant_goals))
+}).with_goals(Verdict.goals.concat(ops.map(op_name)).concat(["method aliases", "mutant:method aliases"]).concat(Verdict.mutant_goals))
 
 bench_churn : Rec -> Rec
 bench_churn = |rec| {
