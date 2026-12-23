@@ -14,13 +14,24 @@ fallback_reads_both = |strs, index, item| match strs.set(index, item) {
 
 success_reads_item : List(Str), U64, Str -> List(Str)
 success_reads_item = |strs, index, item| match strs.set(index, item) {
-	Ok(next) => if item.is_empty() { [] } else { next }
+	Ok(next) => if item.is_empty() {
+		[]
+	} else {
+		next
+	}
 	Err(OutOfBounds) => strs
 }
 
 record_success_reads_item : { strs : List(Str), writes : U64 }, U64, Str -> { strs : List(Str), writes : U64 }
 record_success_reads_item = |record, index, item| match record.strs.set(index, item) {
-	Ok(next) => { strs: next, writes: if item.is_empty() { 0 } else { record.writes + 1 } }
+	Ok(next) => {
+		strs: next,
+		writes: if item.is_empty() {
+			0
+		} else {
+			record.writes + 1
+		},
+	}
 	Err(OutOfBounds) => record
 }
 
@@ -32,8 +43,12 @@ write_all = |strs, item| {
 	var $index = 0
 	while $index < count and !$failed {
 		match $strs.set($index, item) {
-			Ok(next) => { $strs = next }
-			Err(OutOfBounds) => { $failed = Bool.True }
+			Ok(next) => {
+				$strs = next
+			}
+			Err(OutOfBounds) => {
+				$failed = Bool.True
+			}
 		}
 		$index = $index + 1
 	}
