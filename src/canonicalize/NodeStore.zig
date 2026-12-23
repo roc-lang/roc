@@ -5778,6 +5778,31 @@ pub fn sliceCaptures(store: *const NodeStore, span: CIR.Expr.Capture.Span) []CIR
     return store.sliceFromSpan(CIR.Expr.Capture.Idx, span.span);
 }
 
+/// Removes from every closure's captures each capture whose binder
+/// `context.retiresCapture(binder)` names, keeping the others in order. Checking
+/// calls this when it retires every use of such a binder: the closure's body no
+/// longer reads the binder, so constructing the closure reads nothing for it.
+/// A closure that changes gets a fresh capture span, so a span another closure
+/// shares is never rewritten.
+pub fn removeRetiredClosureCaptures(store: *NodeStore, context: anytype) Allocator.Error!void {
+    try store.ensureScratch();
+    for (store.closure_data.items()) |*entry| {
+        const span: CIR.Expr.Capture.Span = .{ .span = .{ .start = entry.captures_start, .len = entry.captures_len } };
+        const retires_any = for (store.sliceCaptures(span)) |capture_idx| {
+            if (context.retiresCapture(store.getCapture(capture_idx).pattern_idx)) break true;
+        } else false;
+        if (!retires_any) continue;
+        const scratch_start = store.scratchTop("captures");
+        for (store.sliceCaptures(span)) |capture_idx| {
+            if (context.retiresCapture(store.getCapture(capture_idx).pattern_idx)) continue;
+            try store.addScratchCapture(capture_idx);
+        }
+        const kept = try store.capturesSpanFrom(scratch_start);
+        entry.captures_start = kept.span.start;
+        entry.captures_len = kept.span.len;
+    }
+}
+
 /// Returns a slice of statements from the store.
 pub fn sliceStatements(store: *const NodeStore, span: CIR.Statement.Span) []CIR.Statement.Idx {
     return store.sliceFromSpan(CIR.Statement.Idx, span.span);

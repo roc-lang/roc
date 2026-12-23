@@ -1808,6 +1808,13 @@ checker recovery. The recovery rules:
   `match`, so its name is erroneous too. A lambda parameter binds from no
   value at its definition; the call that supplies an erroneous argument is
   retired instead (Erroneous Call Operand Retirement).
+- A closure's capture of a binder whose every use checking retires (a name
+  that binds nothing, or one whose own type is erroneous) is a use too, and is
+  removed from the closure's captures once the last erroneous-use sweep has
+  run (`Check.removeRetiredClosureCaptures`). The closure's body no longer
+  reads the binder, so constructing the closure reads nothing for it, and no
+  procedure that encloses the closure lists a binder its own body declares
+  as a value it needs from outside.
 - A value's rejection can be decided after the names bound from it were
   checked: a literal's conversion is a dispatch on the literal's own type,
   which only a later relation determines (`"abc"?` relates the literal to
