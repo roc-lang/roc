@@ -938,11 +938,11 @@ implicit_open_exts: std.ArrayListUnmanaged(ImplicitOpenExt) = .empty,
 /// Scratch for `computeCoercionReach`: the positions the row coercion
 /// reaches from a value's type, and the positions below one it does not.
 coercion_reach_stack: std.ArrayListUnmanaged(Var) = .empty,
-coercion_reach_seen: std.AutoHashMapUnmanaged(Var, void) = .empty,
+coercion_reach_seen: collections.DenseMapUnmanaged(Var, void) = .empty,
 coercion_outside_stack: std.ArrayListUnmanaged(Var) = .empty,
-coercion_outside_seen: std.AutoHashMapUnmanaged(Var, void) = .empty,
+coercion_outside_seen: collections.DenseMapUnmanaged(Var, void) = .empty,
 /// Scratch for `widenedReachCopy`: each reached variable's copy.
-widened_use_copies: std.AutoHashMapUnmanaged(Var, Var) = .empty,
+widened_use_copies: collections.DenseMapUnmanaged(Var, Var) = .empty,
 /// Whether the copy in progress re-opens only rows whose tail is closed
 /// (`widenedClosedRowsCopy`), leaving every open row shared.
 widen_closed_rows_only: bool = false,
@@ -28586,8 +28586,8 @@ fn widenedReachCopy(self: *Self, root: Var, use_expr: CIR.Expr.Idx, env: *Env, r
     const Step = struct { var_: Var, expanded: bool };
     var stack: std.ArrayListUnmanaged(Step) = .empty;
     defer stack.deinit(self.gpa);
-    var in_progress: std.AutoHashMapUnmanaged(Var, void) = .empty;
-    defer in_progress.deinit(self.gpa);
+    var in_progress = self.reach_marks.acquire();
+    defer self.reach_marks.release(&in_progress);
     var children: std.ArrayListUnmanaged(Var) = .empty;
     defer children.deinit(self.gpa);
     try stack.append(self.gpa, .{ .var_ = root, .expanded = false });
@@ -28596,7 +28596,8 @@ fn widenedReachCopy(self: *Self, root: Var, use_expr: CIR.Expr.Idx, env: *Env, r
         if (!self.coercionMayWiden(resolved.var_)) continue;
         if (self.widened_use_copies.contains(resolved.var_)) continue;
         if (!step.expanded) {
-            if ((try in_progress.getOrPut(self.gpa, resolved.var_)).found_existing) continue;
+            if (in_progress.contains(resolved.var_)) continue;
+            try in_progress.insert(resolved.var_);
             try stack.append(self.gpa, .{ .var_ = resolved.var_, .expanded = true });
             children.clearRetainingCapacity();
             try self.appendWidenedReachChildren(resolved.var_, &children);
