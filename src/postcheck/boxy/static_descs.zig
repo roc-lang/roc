@@ -168,7 +168,7 @@ pub const StaticDescs = struct {
 
     /// A table reserved by `table` whose words its worker's needs give.
     /// `index` is its position among the reserved tables.
-    pub const UnfilledTable = struct { worker: WorkerId, inputs: []const CaptureWord, reserved: Reserved, index: u32 };
+    pub const UnfilledTable = struct { worker: WorkerId, inputs: []const CaptureWord, reserved: Reserved };
 
     pub const CapturedCallable = struct { identity: LIR.ProcIdentity, words: []const CaptureWord };
     pub const CapturedRecord = struct { leading: u32, elems: []const CaptureWord };
@@ -538,10 +538,10 @@ pub const StaticDescs = struct {
         const owned_key = try self.allocator.dupe(u8, key.items);
         errdefer self.allocator.free(owned_key);
         try self.tables.put(self.allocator, owned_key, reserved);
-        self.unfilled_tables.appendAssumeCapacity(.{ .worker = worker, .inputs = owned_inputs, .reserved = reserved, .index = @intCast(self.unfilled_tables.items.len) });
+        self.unfilled_tables.appendAssumeCapacity(.{ .worker = worker, .inputs = owned_inputs, .reserved = reserved });
         const position: u32 = @intCast(self.unfilled_tables.items.len - 1);
         self.captured_tables.putAssumeCapacity(reserved.node, position);
-        self.exports.items[reserved.node].capture_record = .{ .table = position };
+        if (self.records_captures) self.exports.items[reserved.node].capture_record = .{ .table = position };
         return reserved;
     }
 

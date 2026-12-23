@@ -2699,7 +2699,6 @@ fn captureSerializationScratchCase(allocator: Allocator) (Allocator.Error || err
         .worker = worker_id,
         .inputs = try setup.dupe(StaticDescs.CaptureWord, &.{ desc, .{ .table = 5 } }),
         .reserved = undefined,
-        .index = 0,
     });
     try producer.captured_tables.put(setup, 5, 0);
     try producer.captured_callables.ensureUnusedCapacity(setup, 1);
