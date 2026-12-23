@@ -65,6 +65,17 @@ valid = |input, snapshot, actual, expected|
 ref_str : U64 -> Str
 ref_str = |v| "list-alias-heap-${v.to_str()}-padded-past-24"
 
+consume_and_read : List(Str), List(Str) -> List(Str)
+consume_and_read = |owned, borrowed| {
+	var $acc = owned.clear()
+	var $i = 0
+	while $i < borrowed.len() {
+		$acc = $acc.append(borrowed.get($i) ?? crash "borrowed index")
+		$i = $i + 1
+	}
+	$acc
+}
+
 check_extra_shapes! : List(U64) => {}
 check_extra_shapes! = |snapshot| {
 	n = snapshot.len()
@@ -108,6 +119,41 @@ check_extra_shapes! = |snapshot| {
 		crash "ZST append_sublist failed"
 	}
 	Star.mark!("shapes and zst")
+
+	# #13447: dying-unique self-slice + non-inlined f(owned, borrowed) aliasing call.
+	dying_dst = snapshot.map(ref_str)
+	dying_res = dying_dst.append_sublist(dying_dst.sublist({ start: 1, len: width }), { start: 1, len: width })
+	if dying_res != str_exp {
+		crash "dying-unique self-slice append_sublist failed"
+	}
+	owned_slice_arg = snapshot.map(ref_str)
+	if consume_and_read(owned_slice_arg, owned_slice_arg.sublist({ start: 1, len: width })) != copy_range(snapshot, 1, 1 + width).map(ref_str) {
+		crash "non-inlined f(owned, borrowed slice) failed"
+	}
+	owned_same_arg = snapshot.map(ref_str)
+	if consume_and_read(owned_same_arg, owned_same_arg) != snapshot.map(ref_str) {
+		crash "non-inlined f(owned, borrowed same) failed"
+	}
+
+	# #13882: overlapping-buffer append_sublist (slice dst + wider src from same backing, and whole dst growing from non-zero-offset src slice).
+	if n >= 3 {
+		backing = snapshot.map(ref_str)
+		dst_slice = backing.sublist({ start: 1, len: width })
+		src_wider = backing.sublist({ start: 0, len: n })
+		overlap_slice = dst_slice.append_sublist(src_wider, { start: 0, len: n })
+		overlap_exp = copy_range(snapshot, 1, 1 + width).concat(snapshot).map(ref_str)
+		if overlap_slice != overlap_exp {
+			crash "overlapping slice append_sublist copied wrong range"
+		}
+		whole_grow = snapshot.map(ref_str)
+		sub_grow = whole_grow.sublist({ start: 1, len: n - 1 })
+		grown_res = whole_grow.append_sublist(sub_grow, { start: 0, len: n - 1 })
+		grown_exp = snapshot.concat(copy_range(snapshot, 1, n)).map(ref_str)
+		if grown_res != grown_exp {
+			crash "whole dst growth from non-zero-offset same-backing slice failed"
+		}
+		Star.mark!("dying self-slice and overlap")
+	}
 }
 
 test! : List(U64) => Fuzz.Outcome
@@ -185,7 +231,7 @@ aliases = Fuzz.target_with!({
 	show: Str.inspect,
 	examples: [0.U64, 1, 2, 3, 4, 5, 8, 31, 32, 63, 128, 257, 512].map(|n|
 		Fuzz.example({ name: "length-${n.to_str()}", revision: "1", make: || sample(n) })),
-}).with_goals(["empty", "clamped", "overlapping windows", "offset", "interior", "siblings", "fold", "shapes and zst", "mutant:offset", "mutant:alias", "mutant:short range"])
+}).with_goals(["empty", "clamped", "overlapping windows", "offset", "interior", "siblings", "fold", "shapes and zst", "dying self-slice and overlap", "mutant:offset", "mutant:alias", "mutant:short range"])
 
 sizes : List(U64)
 sizes = [256, 512, 1024, 2048, 4096, 8192]

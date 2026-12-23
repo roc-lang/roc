@@ -3,6 +3,7 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 import pf.Bench
 import pf.Fuzz
 import pf.Star
+import FoldHelper
 import HoEffect
 import ListHoProbe
 import OraclePolicy
@@ -349,6 +350,63 @@ zst! = |keys, rule, shape| {
 	ListHoProbe.live!(base, now_fe, 0, || "ZST list for_each")
 }
 
+## #13737: integer-backed nominal fold.
+NomNum := U64.{
+	to_u64 : NomNum -> U64
+	to_u64 = |NomNum.(n)| n
+
+	zero : NomNum
+	zero = NomNum.(0)
+
+	one : NomNum
+	one = NomNum.(1)
+
+	two : NomNum
+	two = NomNum.(2)
+
+	add : NomNum, NomNum -> NomNum
+	add = |NomNum.(a), NomNum.(b)| NomNum.(a.plus_wrap(b))
+}
+
+## #13667: cross-module generic fold over record state + refcounted List(Str).
+apply_fold : (s, a -> s), s, a -> s
+apply_fold = |f, s, a| f(s, a)
+
+extra_fold_checks! : List(U8) => {}
+extra_fold_checks! = |keys| {
+	salt = keys.len()
+	# #13737
+	const_sum = [NomNum.one, NomNum.two].fold(NomNum.zero, NomNum.add).to_u64()
+	dyn_items = keys.map(|k| NomNum.(k.to_u64())).append(NomNum.(salt))
+	dyn_sum = dyn_items.fold(NomNum.(0), NomNum.add).to_u64()
+	var $expected_sum = salt
+	for k in keys {
+		$expected_sum = $expected_sum.plus_wrap(k.to_u64())
+	}
+	if const_sum != 3 or dyn_sum != $expected_sum {
+		crash "nominal integer fold wrong result: ${const_sum.to_str()} / ${dyn_sum.to_str()}"
+	}
+	Star.mark!("nominal u64 fold")
+
+	# #13667
+	texts = ListHoProbe.fresh(keys, ListHoProbe.text)
+	init = { out: List.with_capacity(keys.len()), n: 0 }
+	w = Star.start_measure!("cross-module generic fold")
+	folded = texts.fold(init, |state, item| apply_fold(FoldHelper.push, state, item))
+	stats = w.finish!()
+	var $expected_out = List.with_capacity(keys.len())
+	for k in keys {
+		$expected_out = $expected_out.append((ListHoProbe.text_len(k) % 256).to_u8_wrap())
+	}
+	if folded.out != $expected_out or folded.n != keys.len() {
+		crash "cross-module generic fold wrong result"
+	}
+	if OraclePolicy.lss_violated(stats.allocs + stats.reallocs > 0) {
+		crash "cross-module generic fold copied pre-reserved record List field: ${Str.inspect(stats)}"
+	}
+	Star.mark!("cross-module generic fold")
+}
+
 test! : Input => Fuzz.Outcome
 test! = |input| {
 	{ keys, rule } = input
@@ -372,6 +430,8 @@ test! = |input| {
 	}
 	poisoned!(input)
 	ListHoProbe.settled!(base, || "poisoned folds")
+	extra_fold_checks!(keys)
+	ListHoProbe.settled!(base, || "nominal and cross-module folds")
 	n = keys.len()
 	b = first_break(keys, ListHoProbe.u64, |x| x, rule)
 	if n == 0 {
@@ -418,6 +478,8 @@ property = Fuzz.target_with!({
 	"interior break",
 	"no break",
 	"stopped at Break",
+	"nominal u64 fold",
+	"cross-module generic fold",
 	"mutant:reversed",
 	"mutant:index off by one",
 	"mutant:repeated step",
