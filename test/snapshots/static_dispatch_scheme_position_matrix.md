@@ -43,7 +43,6 @@ UNBOUND WHERE RECEIVER - static_dispatch_scheme_position_matrix.md:24:32:24:50
 UNBOUND WHERE RECEIVER - static_dispatch_scheme_position_matrix.md:24:52:24:69
 POLYMORPHIC VALUE - static_dispatch_scheme_position_matrix.md:22:1:22:13
 MISSING METHOD - static_dispatch_scheme_position_matrix.md:22:16:22:19
-MISSING METHOD - static_dispatch_scheme_position_matrix.md:28:9:28:19
 # PROBLEMS
 ~~~clojure
 (reports
@@ -131,28 +130,6 @@ MISSING METHOD - static_dispatch_scheme_position_matrix.md:28:9:28:19
 			(reflow "method."))
 		(document
 			(source-region (file "static_dispatch_scheme_position_matrix.md") (start 22 16) (end 22 19) (annotation error) (line-text "unpinned_ret = gen({})"))
-			(line-break)
-			(reflow "Using the value somewhere that requires a specific type, or annotating it, will give it one.")))
-	(report
-		(severity runtime_error)
-		(title "Missing Method")
-		(region (start 28 9) (end 28 19))
-		(headline
-			(reflow "This")
-			(reflow " ")
-			(annotated code "show")
-			(reflow " ")
-			(reflow "call is on")
-			(reflow " ")
-			(reflow "a value whose type never resolved to a concrete type,")
-			(reflow " ")
-			(reflow "so it has no")
-			(reflow " ")
-			(annotated code "show")
-			(reflow " ")
-			(reflow "method."))
-		(document
-			(source-region (file "static_dispatch_scheme_position_matrix.md") (start 28 9) (end 28 19) (annotation error) (line-text "    v = A.parse(s)"))
 			(line-break)
 			(reflow "Using the value somewhere that requires a specific type, or annotating it, will give it one."))))
 ~~~

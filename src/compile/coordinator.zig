@@ -5103,7 +5103,10 @@ pub const Coordinator = struct {
     /// A stage-independent view over the persistent compilation workers.
     /// A session may be opened on any thread, a running task included; its
     /// owner runs the session's queued tasks itself while it waits for a
-    /// completion none of the workers has delivered.
+    /// completion none of the workers has delivered. A command that stops
+    /// early shuts the coordinator down while workers still run tasks (the
+    /// module objects a build no longer needs, say); a session such a task
+    /// opens then has its owner run every one of its tasks.
     pub fn postCheckExecutor(self: *Coordinator) post_check_executor.Executor {
         if (self.shutting_down.load(.acquire)) {
             base.invariant("{s}", .{"post-check executor requested after the coordinator shut down"});
@@ -5138,9 +5141,6 @@ pub const Coordinator = struct {
 
     fn beginPostCheckSession(context: *anyopaque) Allocator.Error!*anyopaque {
         const self: *Coordinator = @ptrCast(@alignCast(context));
-        if (self.shutting_down.load(.acquire)) {
-            base.invariant("{s}", .{"post-check session started after the coordinator shut down"});
-        }
         const box = self.free_session_boxes.tryRecv() orelse blk: {
             const allocator = self.sessionBoxAllocator();
             const box = try allocator.create(SessionBox);
@@ -5178,7 +5178,12 @@ pub const Coordinator = struct {
         // before taking the session queue's lock; this is the same lock order.
         var wake = self.task_channel.reserveSendGrowable() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Closed => base.invariant("{s}", .{"a post-check task was submitted after the worker channel closed"}),
+            // Shutdown closed the workers' queue while the task that owns
+            // this session was still running, so its owner runs the tasks.
+            error.Closed => {
+                box.tasks.send(task) catch base.invariant("{s}", .{"a post-check session's task queue refused a task within its window"});
+                return;
+            },
         };
         defer wake.deinit();
         // The session window guarantees room in this preallocated queue.
@@ -13346,6 +13351,69 @@ test "Coordinator post-check executor supports incremental sessions and repeated
     try std.testing.expectEqual(tasks.len + 3, retained_runs);
     coord.shutdown();
     try std.testing.expectEqual(initialized_lanes, destroyed_lane_data.load(.monotonic));
+}
+
+test "a task still running when the coordinator shuts down can run a session of its own" {
+    if (is_freestanding or !threads_available) return error.SkipZigTest;
+
+    var coord = try Coordinator.init(
+        std.testing.allocator,
+        .multi_threaded,
+        2,
+        roc_target.RocTarget.detectNative(),
+        undefined,
+        "test",
+        null,
+        CoreCtx.os(std.testing.allocator, std.testing.allocator, std.testing.io),
+        .lss,
+    );
+    defer coord.deinit();
+    try coord.start();
+    try coord.coordinatorLoop();
+    try coord.finishCheckedProgram(.none);
+
+    const Inner = struct {
+        fn run(context: *anyopaque, _: post_check_executor.Worker) ?*anyopaque {
+            const runs: *std.atomic.Value(usize) = @ptrCast(@alignCast(context));
+            _ = runs.fetchAdd(1, .monotonic);
+            return context;
+        }
+    };
+    const Outer = struct {
+        coord: *Coordinator,
+        executor: post_check_executor.Executor,
+        started: std.atomic.Value(bool) = .init(false),
+        inner_runs: std.atomic.Value(usize) = .init(0),
+
+        fn run(context: *anyopaque, _: post_check_executor.Worker) ?*anyopaque {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.started.store(true, .release);
+            // Wait until shutdown has closed the workers' queue.
+            while (self.coord.task_channel.reserveSendGrowable()) |reservation| {
+                var wake = reservation;
+                wake.deinit();
+                std.atomic.spinLoopHint();
+            } else |err| switch (err) {
+                error.Closed => {},
+                else => @panic("post-check test could not poll the worker queue"),
+            }
+            const task: post_check_executor.Task = .{ .id = 0, .context = &self.inner_runs, .run = Inner.run };
+            var completions: [3]post_check_executor.Completion = undefined;
+            self.executor.run(&.{ task, task, task }, &completions) catch
+                @panic("post-check test could not run a nested session");
+            return self;
+        }
+    };
+
+    const executor = coord.postCheckExecutor();
+    var outer: Outer = .{ .coord = &coord, .executor = executor };
+    var session = try executor.begin();
+    try session.submit(.{ .id = 1, .context = &outer, .run = Outer.run });
+    while (!outer.started.load(.acquire)) std.atomic.spinLoopHint();
+    coord.shutdown();
+    try std.testing.expectEqual(@as(usize, 1), session.receive().id);
+    session.end();
+    try std.testing.expectEqual(@as(usize, 3), outer.inner_runs.load(.monotonic));
 }
 
 test "Coordinator inline post-check executor supports repeated session tasks" {
