@@ -2121,11 +2121,16 @@ const Pass = struct {
         try self.createSpecializations(original_fn_count);
         try self.renormalizeSplitBodies(original_fn_count);
         try self.projectUnusedLoopResults();
-        var program_usage = try ProgramProcedureUsage.collect(self.allocator, self.program);
+        var worker_calls: std.ArrayList(ProgramProcedureUsage.CallSite) = .empty;
+        defer worker_calls.deinit(self.allocator);
+        var program_usage = try ProgramProcedureUsage.collectRecordingCalls(self.allocator, self.program, switch (self.call_pattern_copies) {
+            .beside_original => null,
+            .replacing_original => .{ .first = original_fn_count, .calls = &worker_calls },
+        });
         defer program_usage.deinit();
         switch (self.call_pattern_copies) {
             .beside_original => {},
-            .replacing_original => try self.callOriginalsInsteadOfWorkersBeside(&program_usage),
+            .replacing_original => try self.callOriginalsInsteadOfWorkersBeside(&program_usage, worker_calls.items),
         }
         var procedure_usage = try self.localizeSingleUseTailRecursiveWorkers(original_fn_count, &program_usage);
         errdefer procedure_usage.deinit();
@@ -3564,7 +3569,7 @@ const Pass = struct {
         if (self.options.metrics_out) |metrics| metrics.workers_written +|= 1;
     }
 
-    fn rewriteExistingCalls(self: *Pass) Common.LowerError!void {
+    fn rewriteExistingCalls(self: *Pass) Allocator.Error!void {
         const done = try self.allocator.alloc(bool, self.program.exprCount());
         defer self.allocator.free(done);
         @memset(done, false);
@@ -3583,7 +3588,7 @@ const Pass = struct {
             // A redirected call names the specialization it now targets, which
             // may be this very body; its shapes are recorded against this owner.
             const outer_shapes = self.program.beginFnShapes(fn_id);
-            try self.rewriteCallsInExpr(body, done, .{ .to_workers = {} });
+            try self.rewriteCallsInExpr(body, done);
             fn_.shapes = self.program.finishFnShapes(outer_shapes).merged(fn_.shapes);
             self.program.setFn(fn_id, fn_);
         }
@@ -3757,29 +3762,14 @@ const Pass = struct {
         return true;
     }
 
-    /// Where `rewriteCallsInExpr` sends the direct calls it rewrites.
-    const CallRewrite = union(enum) {
-        /// A call that matches a worker's pattern calls the worker.
-        to_workers,
-        /// A call to a worker that has an entry here calls that worker's
-        /// source function. Indexed by function.
-        to_sources: []const ?WorkerSource,
-    };
-
-    /// The function a worker copies and the pattern it was copied for.
-    const WorkerSource = struct {
-        fn_id: Ast.FnId,
-        pattern: CallPattern,
-    };
-
-    /// Redirect every direct call in `expr_id` as `rewrite` says, children
-    /// before the call that uses them. `done` marks expressions already
-    /// visited, so a shared subtree is rewritten once.
-    fn rewriteCallsInExpr(self: *Pass, expr_id: Ast.ExprId, done: []bool, rewrite: CallRewrite) Common.LowerError!void {
+    /// Redirect every direct call in `expr_id` to its selected
+    /// specialization, children before the call that uses them. `done`
+    /// marks expressions already visited, so a shared subtree is rewritten
+    /// once.
+    fn rewriteCallsInExpr(self: *Pass, expr_id: Ast.ExprId, done: []bool) Allocator.Error!void {
         const Visitor = struct {
             pass: *Pass,
             done: []bool,
-            rewrite: CallRewrite,
 
             pub fn enterExpr(visitor: @This(), id: Ast.ExprId) Allocator.Error!Ast.ExprWalk {
                 const index = @backingInt(id);
@@ -3799,28 +3789,32 @@ const Pass = struct {
                 };
             }
 
-            pub fn exitExpr(visitor: @This(), id: Ast.ExprId) Common.LowerError!void {
-                const call = visitor.pass.program.getExpr(id).data.call_proc;
-                switch (visitor.rewrite) {
-                    .to_workers => try visitor.pass.rewriteCallProc(id, call),
-                    .to_sources => |sources| try visitor.pass.callWorkerSource(id, call, sources),
-                }
+            pub fn exitExpr(visitor: @This(), id: Ast.ExprId) Allocator.Error!void {
+                try visitor.pass.rewriteCallProc(id, visitor.pass.program.getExpr(id).data.call_proc);
             }
         };
-        try Ast.walkExprs(self.allocator, self.program, .{ .expr = expr_id }, Visitor{ .pass = self, .done = done, .rewrite = rewrite });
+        try Ast.walkExprs(self.allocator, self.program, .{ .expr = expr_id }, Visitor{ .pass = self, .done = done });
     }
+
+    /// The function a worker copies and the pattern it was copied for.
+    const WorkerSource = struct {
+        fn_id: Ast.FnId,
+        pattern: CallPattern,
+    };
 
     /// Keep only the workers that replace their functions
     /// (`CallPatternCopies.replacing_original`), keeping `usage` the use
-    /// inventory of the program as it is. A worker whose source function the
-    /// program's roots still reach would leave two copies of the body in the
-    /// program, so each call to it becomes a call to the source function,
-    /// passing the pattern's constructors rebuilt around the worker's
-    /// arguments, and the worker is left unreached. Each redirected call targets a function the roots
-    /// already reach, so a kept worker's function stays unreached. Only
-    /// reached bodies can hold a call that lowering follows, so only they
-    /// are rewritten.
-    fn callOriginalsInsteadOfWorkersBeside(self: *Pass, usage: *ProgramProcedureUsage) Common.LowerError!void {
+    /// inventory of the program as it is. `calls` are the reached direct
+    /// calls to functions SpecConstr added, in the order `usage` counted
+    /// them. A worker whose source function the program's roots still reach
+    /// would leave two copies of the body in the program, so each call to it
+    /// becomes a call to the source function, passing the pattern's
+    /// constructors rebuilt around the worker's arguments, and the worker is
+    /// left unreached. Each redirected call targets a function the roots
+    /// already reach, so a kept worker's function stays unreached. A call in
+    /// a redirected worker's own body is left as it is, since that body is
+    /// left unreached.
+    fn callOriginalsInsteadOfWorkersBeside(self: *Pass, usage: *ProgramProcedureUsage, calls: []const ProgramProcedureUsage.CallSite) Common.LowerError!void {
         const fn_count = self.program.fnCount();
         const sources = try self.allocator.alloc(?WorkerSource, fn_count);
         defer self.allocator.free(sources);
@@ -3837,44 +3831,44 @@ const Pass = struct {
         }
         if (!redirects) return;
 
-        const done = try self.allocator.alloc(bool, self.program.exprCount());
-        defer self.allocator.free(done);
-        @memset(done, false);
-        var reached = usage.reached.iterator(.{});
-        while (reached.next()) |index| {
-            if (sources[index] != null) continue;
-            const fn_id: Ast.FnId = @fromBackingInt(@as(u32, @intCast(index)));
-            var fn_ = self.program.getFn(fn_id);
-            const body = switch (fn_.body) {
-                .roc => |body| body,
-                .hosted => continue,
+        // A call is counted before the calls among its arguments, so the
+        // reverse order rebuilds each call's arguments before the call.
+        var index = calls.len;
+        while (index > 0) {
+            index -= 1;
+            const site = calls[index];
+            if (sources[@backingInt(site.owner)] != null) continue;
+            const call = switch (self.program.getExpr(site.expr).data) {
+                .call_proc => |call| call,
+                else => Common.invariant("a recorded worker call was no longer a call"),
             };
+            const callee = Ast.localDirectCallee(call) orelse Common.invariant("a recorded worker call had no direct callee");
+            const source = sources[@backingInt(callee)] orelse continue;
             // A redirected call may make a worker's source function call
             // itself; its shapes are recorded against this owner.
-            const outer_shapes = self.program.beginFnShapes(fn_id);
-            try self.rewriteCallsInExpr(body, done, .{ .to_sources = sources });
-            fn_.shapes = self.program.finishFnShapes(outer_shapes).merged(fn_.shapes);
-            self.program.setFn(fn_id, fn_);
+            var owner = self.program.getFn(site.owner);
+            const outer_shapes = self.program.beginFnShapes(site.owner);
+            try self.callWorkerSource(site.expr, call, source);
+            owner.shapes = self.program.finishFnShapes(outer_shapes).merged(owner.shapes);
+            self.program.setFn(site.owner, owner);
         }
 
         const fresh = try ProgramProcedureUsage.collect(self.allocator, self.program);
         usage.deinit();
         usage.* = fresh;
         if (builtin.mode == .debug) {
-            for (sources, 0..) |source, index| {
-                if (source != null and usage.reached.isSet(index)) {
-                    invariant("call-pattern worker {d} stayed reached after its calls were redirected to its source function", .{index});
+            for (sources, 0..) |source, fn_index| {
+                if (source != null and usage.reached.isSet(fn_index)) {
+                    invariant("call-pattern worker {d} stayed reached after its calls were redirected to its source function", .{fn_index});
                 }
             }
         }
     }
 
-    /// Turn a call to a worker listed in `sources` into a call to the
-    /// worker's source function with the arguments the worker's pattern
+    /// Turn `call`, a call to a worker copied from `source`, into a call to
+    /// the source function with the arguments the worker's pattern
     /// describes. The pattern's leaves are the worker's arguments, in order.
-    fn callWorkerSource(self: *Pass, expr_id: Ast.ExprId, call: @import("../monotype/ast.zig").CallProc, sources: []const ?WorkerSource) Common.LowerError!void {
-        const callee = Ast.localDirectCallee(call) orelse return;
-        const source = sources[@backingInt(callee)] orelse return;
+    fn callWorkerSource(self: *Pass, expr_id: Ast.ExprId, call: @import("../monotype/ast.zig").CallProc, source: WorkerSource) Common.LowerError!void {
 
         const leaves_rows = try ownedWalkRows(self.program, self.allocator, Ast.ExprId, call.args);
         defer leaves_rows.deinit(self.allocator);
@@ -14929,6 +14923,9 @@ const ProgramProcedureUsage = struct {
     /// Whether `countBody` records `referenced` and `lost` functions, which
     /// only `moveCalledBody` reads.
     tracking: bool,
+    /// While `collectRecordingCalls` counts the program, where it records
+    /// the calls it counts to functions from `first` on.
+    recording: ?CallRecording = null,
     stack: std.ArrayList(Ast.ExprChild),
 
     const CallSiteSum = struct {
@@ -14936,9 +14933,28 @@ const ProgramProcedureUsage = struct {
         owner: u32 = 0,
     };
 
+    /// A direct call to another function, and the function whose body holds
+    /// it.
+    const CallSite = struct {
+        expr: Ast.ExprId,
+        owner: Ast.FnId,
+    };
+
+    const CallRecording = struct {
+        first: usize,
+        calls: *std.ArrayList(CallSite),
+    };
+
     const Direction = enum { add, remove };
 
     fn collect(allocator: Allocator, program: *const Ast.Program) Allocator.Error!ProgramProcedureUsage {
+        return collectRecordingCalls(allocator, program, null);
+    }
+
+    /// `collect`, also appending to `recording.calls` each counted call to a
+    /// function at index `recording.first` or later, in the order the count
+    /// meets them: a call before every call among its arguments.
+    fn collectRecordingCalls(allocator: Allocator, program: *const Ast.Program, recording: ?CallRecording) Allocator.Error!ProgramProcedureUsage {
         const fn_count = program.fnCount();
         var self: ProgramProcedureUsage = .{
             .allocator = allocator,
@@ -15002,6 +15018,8 @@ const ProgramProcedureUsage = struct {
         }
         var seeds = self.seeds.iterator(.{});
         while (seeds.next()) |index| try self.reach(@fromBackingInt(@intCast(index)));
+        self.recording = recording;
+        defer self.recording = null;
         try self.countPending(program);
         return self;
     }
@@ -15279,6 +15297,9 @@ const ProgramProcedureUsage = struct {
                         if (is_call) {
                             site.expr +%= @backingInt(id);
                             site.owner +%= @backingInt(owner);
+                            if (self.recording) |recording| {
+                                if (index >= recording.first) try recording.calls.append(allocator, .{ .expr = id, .owner = owner });
+                            }
                         }
                         if (self.tracking and !self.referenced.isSet(index)) {
                             self.referenced.set(index);
