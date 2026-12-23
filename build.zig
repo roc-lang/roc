@@ -381,11 +381,18 @@ const BtiObjects = struct {
         if (!roc_target.usesBranchTargetIdentification(resolved.result)) return lib.getEmittedBin();
         const b = self.b;
         std.debug.assert(lib.kind == .lib and lib.linkage == .static);
+        // The C and assembly members compile with `lib`'s own settings, so
+        // a stripped archive carries no debug information naming the build
+        // directory.
         const out = b.addLibrary(.{
             .name = lib.name,
             .root_module = b.createModule(.{
                 .target = resolved,
                 .optimize = lib.root_module.optimize,
+                .strip = lib.root_module.strip,
+                .pic = lib.root_module.pic,
+                .omit_frame_pointer = lib.root_module.omit_frame_pointer,
+                .unwind_tables = lib.root_module.unwind_tables,
             }),
             .linkage = .static,
         });

@@ -7,11 +7,16 @@ const std = @import("std");
 
 /// The section holding an object's program properties.
 pub const section_name = ".note.gnu.property";
+/// The section type of a note section.
 pub const SHT_NOTE = 7;
 /// The program header naming an executable's property note.
 pub const PT_GNU_PROPERTY = 0x6474e553;
+/// The note type of a GNU program property note.
 pub const NT_GNU_PROPERTY_TYPE_0 = 5;
+/// The property whose 32-bit word holds AArch64 features, ANDed across a
+/// link's inputs.
 pub const GNU_PROPERTY_AARCH64_FEATURE_1_AND = 0xc0000000;
+/// The bit of that word claiming Branch Target Identification.
 pub const GNU_PROPERTY_AARCH64_FEATURE_1_BTI = 1;
 
 /// The `.note.gnu.property` contents of an ELF64 object whose code uses

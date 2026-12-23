@@ -99,6 +99,7 @@ const reloc_pic: c_int = 2;
 const code_model_default: c_int = 0;
 const float_abi_default: c_int = 0;
 
+/// Compile `<in.bc>` to `<out.o>` with landing pads and the BTI property note.
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);

@@ -3003,8 +3003,7 @@ test "excerpt metadata queues unresolved targets, preserves same-offset line ord
             self.refs[self.refs_len] = ref;
             self.refs_len += 1;
         }
-        pub fn registerAssembledRefVeneer(self: *Self, site: usize, form: LirCodeGenMod.SymbolicRefForm, veneer: ?usize) Allocator.Error!void {
-            _ = form;
+        pub fn registerAssembledRefVeneer(self: *Self, site: usize, _: LirCodeGenMod.SymbolicRefForm, veneer: ?usize) Allocator.Error!void {
             self.veneer_site = site;
             self.veneer_offset = veneer orelse 0;
         }

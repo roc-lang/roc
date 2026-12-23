@@ -121,9 +121,12 @@ cd "$repo_root"
 # result against `n`, instead of deferring the release to that branch. Both
 # targets keep the pinned eight-byte compare loop and byte tail unchanged:
 # x64musl goes from 113 to 114 and arm64musl goes from 91 to 90.
+# On 64-bit ARM Linux every function a host can call through a pointer starts
+# with a Branch Target Identification landing pad, and roc_main is one: its
+# first instruction is `bti c`, 90 to 91. The loops are unchanged.
 expectations=(
     "x64musl:114"
-    "arm64musl:90"
+    "arm64musl:91"
 )
 
 failed=0
