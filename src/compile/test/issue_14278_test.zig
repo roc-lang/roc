@@ -87,34 +87,6 @@ test "issue 14278: a method calling a rejected sibling method lowers under both 
     , "Method Captures a Local Value");
 }
 
-test "issue 14278: a method naming an enclosing value in a rejected return lowers under both strategies" {
-    try expectReportsAndLowersUnderBothStrategies(
-        \\main! = |args| {
-        \\    C := [A].{
-        \\        get = |_| {
-        \\            expect { return args }
-        \\            1
-        \\        }
-        \\    }
-        \\    _ = C.A.get()
-        \\    Ok({})
-        \\}
-    , "Return In Expect");
-}
-
-test "issue 14278: a method naming an enclosing value in a string with an unknown type suffix lowers under both strategies" {
-    try expectReportsAndLowersUnderBothStrategies(
-        \\main! = |_| {
-        \\    name = "x"
-        \\    C := [A].{
-        \\        get = |_| "${name}".Missing
-        \\    }
-        \\    _ = C.A.get()
-        \\    Ok({})
-        \\}
-    , "Undeclared Type");
-}
-
 test "issue 14278: a method using a rejected sibling method at a mismatched type lowers under both strategies" {
     try expectReportsAndLowersUnderBothStrategies(
         \\main! = |_| {
@@ -133,47 +105,50 @@ test "issue 14278: a method using a rejected sibling method at a mismatched type
     , "Method Captures a Local Value");
 }
 
-test "issue 14278: a method naming an enclosing value in a chained range inside a list lowers under both strategies" {
+/// Expect `statement`, in the body of a method that names a type variable of
+/// the function declaring its type, to be rejected with `title` and the program
+/// to lower. Naming the type variable keeps the method a local procedure, whose
+/// closure's capture list lowering reads. `statement` names `n`, a value of the
+/// enclosing function, only in an operand canonicalization drops.
+fn expectDroppedOperandCapturesNothing(comptime statement: []const u8, title: []const u8) harness.LowerToLirHarnessError!void {
     try expectReportsAndLowersUnderBothStrategies(
-        \\main! = |_| {
-        \\    n = 1.U64
-        \\    C := [A].{
-        \\        get = |_| [n..<n..<n]
-        \\    }
-        \\    _ = C.A.get()
-        \\    Ok({})
-        \\}
-    , "Chained Range");
+        "wrap : a -> U64\n" ++
+            "wrap = |x| {\n" ++
+            "    n = 1.U64\n" ++
+            "    C := [A].{\n" ++
+            "        get : C, a -> U64\n" ++
+            "        get = |_, _| {\n" ++
+            "            " ++ statement ++ "\n" ++
+            "            1\n" ++
+            "        }\n" ++
+            "    }\n" ++
+            "    C.A.get(x)\n" ++
+            "}\n" ++
+            "\n" ++
+            "main! = |_| {\n" ++
+            "    _ = wrap(\"hi\")\n" ++
+            "    Ok({})\n" ++
+            "}\n",
+        title,
+    );
 }
 
-test "issue 14278: a method naming an enclosing value in a rejected return inside a list lowers under both strategies" {
-    try expectReportsAndLowersUnderBothStrategies(
-        \\main! = |_| {
-        \\    n = 1.U64
-        \\    C := [A].{
-        \\        get = |_| {
-        \\            expect [return n] == []
-        \\            1
-        \\        }
-        \\    }
-        \\    _ = C.A.get()
-        \\    Ok({})
-        \\}
-    , "Return In Expect");
+test "issue 14278: a rejected return's operand is no capture of its method" {
+    try expectDroppedOperandCapturesNothing("expect { return n }", "Return In Expect");
 }
 
-test "issue 14278: a method naming an enclosing value in the handler of a rejected question operator lowers under both strategies" {
-    try expectReportsAndLowersUnderBothStrategies(
-        \\main! = |_| {
-        \\    n = 1.U64
-        \\    C := [A].{
-        \\        get = |_| {
-        \\            expect (Ok(1.U64) ? |_| n) == 1
-        \\            1
-        \\        }
-        \\    }
-        \\    _ = C.A.get()
-        \\    Ok({})
-        \\}
-    , "Try Operator In Expect");
+test "issue 14278: the operand of a rejected return inside a list is no capture of its method" {
+    try expectDroppedOperandCapturesNothing("expect [return n] == []", "Return In Expect");
+}
+
+test "issue 14278: the handler of a rejected question operator is no capture of its method" {
+    try expectDroppedOperandCapturesNothing("expect (Ok(1.U64) ? |_| n) == 1", "Try Operator In Expect");
+}
+
+test "issue 14278: the operands of a chained range inside a list are no captures of their method" {
+    try expectDroppedOperandCapturesNothing("_ = [n..<n..<n]", "Chained Range");
+}
+
+test "issue 14278: the interpolated values of a string with an unknown type suffix are no captures of their method" {
+    try expectDroppedOperandCapturesNothing("_ = \"${n.to_str()}\".Missing", "Undeclared Type");
 }
