@@ -9739,14 +9739,17 @@ procedure is the binding's own lambda or closure, or the local function its
 chain of local bindings reaches, as the method registry resolves it.
 
 Conditional diagnostics treat a dispatch as a reference to everything it
-selects. Only a module that declares a method in a function body can select a
-local procedure, so elsewhere a dispatch records nothing. In such a module, a
-receiver already of nominal type whose method binding is a local procedure
-records the promotion dependency a lookup of that procedure's binding would.
-Every other dispatch, including a lookup's instantiated scheme requirement,
-records a dispatch proof keyed by its constraint callable. Once targets and
-promotion settle, the proof is unavailable exactly when that dispatch, or a
-dispatch derived from it, selects an unpromoted local procedure. Derivation
+selects. Only a module that declares a method can select a local procedure or a
+method of the dispatch's own recursive group, so elsewhere a dispatch records
+nothing. In such a module, a dispatch, including a lookup's instantiated scheme
+requirement, records a dispatch proof keyed by its constraint callable, and one
+whose receiver is already of nominal type with a local procedure for its method
+also records the promotion dependency a lookup of that procedure's binding
+would. Once targets and promotion settle, the proof is unavailable exactly when
+that dispatch, or a dispatch derived from it, selects an unpromoted local
+procedure or takes a requirement from the scheme around it (Requirements Of A
+Recursive Group). A name of a definition whose group is still open records the
+same proof keyed by its expression. Derivation
 follows each selected target's parent, recorded derivation edges, and the
 component edges that link each component dispatch of a structural
 comparison or hash to that operation's constraint callable.

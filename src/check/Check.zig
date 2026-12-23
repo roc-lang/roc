@@ -4069,8 +4069,13 @@ const HoistPromotionDependency = struct {
     proof: union(enum) {
         procedure: CIR.Pattern.Idx,
         /// The constraint callable of a dispatch, available unless it or a
-        /// dispatch derived from it selected an unpromoted local procedure.
+        /// dispatch derived from it needs the context of the definition around
+        /// it (`Check.contextual_dispatch_fn_vars`).
         dispatch: Var,
+        /// A name of an in-flight definition, available unless it takes a
+        /// requirement from the scheme around it
+        /// (`Check.scheme_supplied_references`).
+        in_flight_lookup: CIR.Expr.Idx,
         both: struct { left: HoistPromotionDependencyId, right: HoistPromotionDependencyId },
     },
     available: bool = false,
@@ -6811,31 +6816,6 @@ fn finalizeContextualDispatches(self: *Self) Allocator.Error!void {
     }
 }
 
-/// Whether evaluating `root` evaluates an expression of
-/// `contextual_dispatch_exprs`.
-fn exprReachesContextualDispatch(self: *Self, root: CIR.Expr.Idx) Allocator.Error!bool {
-    const Collector = struct {
-        work: *std.ArrayListUnmanaged(CIR.Expr.Idx),
-        gpa: Allocator,
-
-        fn expr(collector: @This(), child: CIR.Expr.Idx) Allocator.Error!void {
-            try collector.work.append(collector.gpa, child);
-        }
-
-        fn boundPattern(_: @This(), _: CIR.Pattern.Idx) Allocator.Error!void {}
-
-        fn reassignTarget(_: @This(), _: CIR.Pattern.Idx) Allocator.Error!void {}
-    };
-    var work: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
-    defer work.deinit(self.gpa);
-    try work.append(self.gpa, root);
-    while (work.pop()) |expr| {
-        if (self.contextual_dispatch_exprs.contains(expr)) return true;
-        try self.visitExprChildren(expr, Collector{ .work = &work, .gpa = self.gpa });
-    }
-    return false;
-}
-
 /// Mark the dispatch edge of `constraint_fn_var` and each edge it was derived
 /// from as needing their definition's context (`finalizeContextualDispatches`).
 fn markContextualDispatch(self: *Self, constraint_fn_var: Var) Allocator.Error!void {
@@ -7460,12 +7440,11 @@ fn emitComptimeCondition(self: *Self, expr: CIR.Expr.Idx, kind: @FieldType(probl
 }
 
 /// A condition's type can be Bool even when evaluation of a required
-/// operand fails, or when its value depends on evidence that each use of the
-/// definition around it supplies. Filter only warning candidates, and only in
-/// modules with rejections or references that take such evidence. A diagnostic on a skipped operand remains a source error
+/// operand fails. Filter only warning candidates, and only in modules with
+/// rejections. A diagnostic on a skipped operand remains a source error
 /// without preventing the operator itself from returning a value.
 fn withdrawUnavailableConditionWarnings(self: *Self) Allocator.Error!void {
-    if (self.erroneous_value_exprs.count() == 0 and self.scheme_supplied_references.items.len == 0) return;
+    if (self.erroneous_value_exprs.count() == 0) return;
     const items = self.problems.problems.items;
     var outcomes = std.AutoHashMapUnmanaged(CIR.Expr.Idx, ConditionOutcome).empty;
     defer outcomes.deinit(self.gpa);
@@ -7473,7 +7452,6 @@ fn withdrawUnavailableConditionWarnings(self: *Self) Allocator.Error!void {
     for (items, 0..) |item, i| {
         if (item == .comptime_condition) {
             const condition = item.comptime_condition;
-            if (self.scheme_supplied_references.items.len != 0 and try self.exprReachesContextualDispatch(condition.expr)) continue;
             const boolean = condition.kind != .match_scrutinee or bool_scrutinee: {
                 const nominal = self.resolvedNominalOrNull(ModuleEnv.varFrom(condition.expr)) orelse break :bool_scrutinee false;
                 break :bool_scrutinee self.nominalIsBuiltinBoolType(nominal);
@@ -7640,7 +7618,7 @@ fn combineHoistPromotionDependencies(
 fn hoistPromotionConjunctionHolds(self: *const Self, conjunction: HoistPromotionDependencyId, part: HoistPromotionDependencyId) bool {
     return switch (self.hoist_promotion_dependencies.items[@backingInt(conjunction)].proof) {
         .both => |both| both.left == part or both.right == part,
-        .procedure, .dispatch => false,
+        .procedure, .dispatch, .in_flight_lookup => false,
     };
 }
 
@@ -7671,9 +7649,9 @@ fn noteHoistProcedureDependency(self: *Self, pattern: CIR.Pattern.Idx, candidate
 
 /// A dispatch refers to the target checking selects for it, exactly as a
 /// lookup refers to the binding it names, and that target may be a local
-/// procedure, reached directly or through what the dispatch derives. Only a
-/// module that declares a method in a function body has one to reach. There,
-/// a receiver whose type is already a nominal with a local procedure method
+/// procedure or a method of the dispatch's own recursive group, reached
+/// directly or through what the dispatch derives. Only a module that declares
+/// a method has one to reach. There, a receiver whose type is already a nominal with a local procedure method
 /// records what a lookup of that procedure's binding would; every other
 /// dispatch records a proof keyed by its constraint callable, read once
 /// targets and promotion settle.
@@ -7681,16 +7659,18 @@ fn noteHoistDispatchDependency(self: *Self, receiver_var: Var, method_name: Iden
     try self.recordDispatchCandidateFrames(constraint_fn_var);
     if (self.hoist_frames.items.len == 0) return;
     if (!self.hoist_frames.items[self.hoist_frames.items.len - 1].eligible()) return;
-    if (!try self.moduleDeclaresLocalMethods()) return;
+    if (self.cir.method_defs.entries.items().len == 0) return;
     if (try self.receiverLocalProcedureMethod(receiver_var, method_name)) |pattern| {
         if (self.local_procedure_candidates.getPtr(pattern)) |candidate| {
-            if (!candidate.contextual) {
-                try self.noteHoistProcedureDependency(pattern, candidate);
+            if (candidate.contextual) {
+                self.markCurrentHoistRuntimeDependency();
                 return;
             }
+            try self.noteHoistProcedureDependency(pattern, candidate);
+        } else {
+            self.markCurrentHoistRuntimeDependency();
+            return;
         }
-        self.markCurrentHoistRuntimeDependency();
-        return;
     }
     // A proof names a callable that only a committed relation keeps.
     std.debug.assert(self.probe_depth == 0);
@@ -7799,6 +7779,7 @@ fn finalizeComptimeConditions(self: *Self) Allocator.Error!void {
         dependency.available = switch (dependency.proof) {
             .procedure => |pattern| self.promoted_local_procedure_patterns.contains(pattern),
             .dispatch => |fn_var| !self.contextual_dispatch_fn_vars.contains(fn_var),
+            .in_flight_lookup => |expr| !self.contextual_dispatch_exprs.contains(expr),
             .both => |both| blk: {
                 std.debug.assert(@backingInt(both.left) < index and @backingInt(both.right) < index);
                 break :blk self.hoist_promotion_dependencies.items[@backingInt(both.left)].available and
@@ -49876,23 +49857,23 @@ fn isNominalOverDistinctUnconstrainedVars(self: *Self, func: types_mod.Func) boo
 /// boundary. Both lengths are SNAPSHOTS taken before the first round: committing
 /// a default appends fresh vars (the default itself, method instantiations) to
 /// the same worklist / pool entry, and those must never be rescanned by a later
-/// round.
+/// round of the same call. A call for what they add starts where the last ended.
 const LiteralDefaultUniverse = union(enum) {
     /// `finalizeLiteralDefaults`: the entries of the open-literal worklist from
     /// `start` up to `end`; a candidate is still flex, not generalized
     /// (let-polymorphism preserved), with literal-conversion provenance.
     finalize: struct { start: usize, end: usize },
-    /// `defaultLiteralsAtGeneralizationBoundary`: the first `pool_len` entries of
-    /// the var-pool rank the boundary's generalize call will promote; a candidate
+    /// `defaultLiteralsAtGeneralizationBoundary`: the entries from `start` up to
+    /// `end` of the var-pool rank the boundary's generalize call will promote; a candidate
     /// is still flex AT that rank with literal-conversion provenance AND not
     /// signature-reachable (`boundary_reachable_vars`, populated by the caller for
     /// the current boundary before the rounds run)—signature-reachable literals
     /// must stay open so generalization quantifies them. The pool slice is
     /// re-fetched every round (commits can grow and reallocate the pool), but only
-    /// the snapshotted prefix is scanned. Boundary commits additionally carry the
+    /// the snapshotted range is scanned. Boundary commits additionally carry the
     /// per-literal LITERAL DEFAULTED leak warning (see
     /// `boundaryWarningBeforeCommit`).
-    boundary: struct { rank: Rank, pool_len: usize },
+    boundary: struct { rank: Rank, start: usize, end: usize },
 };
 
 /// Default every still-open literal in `universe`, independently of the order
@@ -49980,10 +49961,10 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
             },
             .boundary => |boundary| {
                 // Re-fetch the pool slice each round (commits may have grown and
-                // reallocated it) but scan only the snapshotted prefix: defaulting
+                // reallocated it) but scan only the snapshotted range: defaulting
                 // appends fresh default vars to this same pool entry, and those
                 // must not be rescanned.
-                for (env.var_pool.getVarsForRank(boundary.rank)[0..boundary.pool_len]) |pool_var| {
+                for (env.var_pool.getVarsForRank(boundary.rank)[boundary.start..boundary.end]) |pool_var| {
                     const resolved = self.types.resolveVar(pool_var);
                     if (resolved.desc.content != .flex) continue;
                     if (resolved.desc.rank != boundary.rank) continue;
@@ -52146,6 +52127,10 @@ fn recordInFlightLookup(
         .expr = .some(expr_idx),
         .use = .{ .value = expr_idx },
     });
+    if (self.hoist_frames.items.len == 0 or !self.hoist_frames.items[self.hoist_frames.items.len - 1].eligible()) return;
+    const proof: HoistPromotionDependencyId = @fromBackingInt(@intCast(self.hoist_promotion_dependencies.items.len));
+    try self.hoist_promotion_dependencies.append(self.gpa, .{ .proof = .{ .in_flight_lookup = expr_idx } });
+    try self.addHoistPromotionDependency(proof);
 }
 
 fn appendInFlightReference(self: *Self, reference: InFlightReference) Allocator.Error!void {
@@ -53913,12 +53898,12 @@ fn boundaryDefaultsReceiver(self: *Self, defaulting: BoundaryDefaulting, resolve
     };
 }
 
-/// Whether this boundary's pool holds an open literal: a var still flex at
-/// this rank with literal-conversion provenance.
-fn boundaryHasLiteralCandidate(self: *Self, env: *Env) Allocator.Error!bool {
+/// Whether this boundary's pool holds an open literal at or after `start`: a
+/// var still flex at this rank with literal-conversion provenance.
+fn boundaryHasLiteralCandidate(self: *Self, env: *Env, start: usize) Allocator.Error!bool {
     const rank = env.rank();
     self.literal_candidate_scanned_roots.clearRetainingCapacity();
-    for (env.var_pool.getVarsForRank(rank)) |pool_var| {
+    for (env.var_pool.getVarsForRank(rank)[start..]) |pool_var| {
         const resolved = self.types.resolveVar(pool_var);
         if (resolved.desc.content != .flex) continue;
         if (resolved.desc.rank != rank) continue;
@@ -53965,7 +53950,7 @@ fn collectBoundaryReachableVars(self: *Self, roots: []const BoundaryRoot) std.me
 /// revisited until a pass relates no new interpolation. Returns whether any
 /// same-method requirements were related.
 fn relateBoundaryRequirements(self: *Self, roots: []const BoundaryRoot, env: *Env) std.mem.Allocator.Error!bool {
-    const defaulting: BoundaryDefaulting = if (try self.boundaryHasLiteralCandidate(env)) .gated else .none;
+    const defaulting: BoundaryDefaulting = if (try self.boundaryHasLiteralCandidate(env, 0)) .gated else .none;
     var related_interpolations: std.AutoHashMapUnmanaged(Var, void) = .empty;
     defer related_interpolations.deinit(self.gpa);
     var related_methods = false;
@@ -54012,21 +53997,38 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
     // checked mid-flight runs in its own env at the same numeric rank, so rank
     // alone cannot tell this def's literals from an enclosing def's.) A candidate
     // is still flex at this rank with literal-conversion provenance.
-    const pool_vars = env.var_pool.getVarsForRank(rank);
-
-    // Fast path: no open literal at this boundary, nothing to do.
-    if (!try self.boundaryHasLiteralCandidate(env)) {
+    var defaulted: usize = 0;
+    if (try self.boundaryHasLiteralCandidate(env, 0)) {
+        defaulted = try self.defaultBoundaryPoolLiterals(roots, env, 0);
+    } else {
         // A boundary without literals still owns the instantiated relations
         // its definition created, so they settle here, in this definition's
         // context, exactly as the literal path's round zero settles them.
         // Left queued, the next boundary that has literals would resolve
         // them and attribute what they instantiate to its own definition.
+        defaulted = env.var_pool.getVarsForRank(rank).len;
         try self.checkInstantiatedStaticDispatchConstraints(env, false, .ordinary);
         try self.quiesceConstraints(env, false);
-        try self.quiesceSchemeRequirementsAtBoundary(roots, env, &boundary_codecs);
-        return;
     }
+    try self.quiesceSchemeRequirementsAtBoundary(roots, env, &boundary_codecs);
 
+    // A codec validated there, or a dispatch a default grounded, can select a
+    // method whose scheme states requirements on a literal its body passes on,
+    // and copies the literal into this boundary's pool.
+    while (try self.boundaryHasLiteralCandidate(env, defaulted)) {
+        defaulted = try self.defaultBoundaryPoolLiterals(roots, env, defaulted);
+        try self.quiesceSchemeRequirementsAtBoundary(roots, env, &boundary_codecs);
+    }
+}
+
+/// Default the unreachable literals among this boundary's pool entries from
+/// `start` on, and return where the entries this call did not scan begin.
+fn defaultBoundaryPoolLiterals(
+    self: *Self,
+    roots: []const BoundaryRoot,
+    env: *Env,
+    start: usize,
+) std.mem.Allocator.Error!usize {
     // A literal this boundary's pool holds at its own rank may still belong
     // to an enclosing scope: unification lowers only the rank of the class
     // it merges, so a literal passed to a captured function keeps this rank
@@ -54042,14 +54044,11 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
     // identical to `finalizeLiteralDefaults` except for the candidate universe
     // and the per-commit leak warnings—and cascade the dispatches whose
     // receivers each round defaulted, pinning their signatures' other vars before
-    // generalization promotes them. The pool length is snapshotted here:
-    // defaulting appends fresh default vars to this same pool entry, and those
-    // must not be rescanned.
-    try self.runLiteralDefaultingRounds(env, .{ .boundary = .{
-        .rank = rank,
-        .pool_len = pool_vars.len,
-    } });
-    try self.quiesceSchemeRequirementsAtBoundary(roots, env, &boundary_codecs);
+    // generalization promotes them.
+    const rank = env.rank();
+    const end = env.var_pool.getVarsForRank(rank).len;
+    try self.runLiteralDefaultingRounds(env, .{ .boundary = .{ .rank = rank, .start = start, .end = end } });
+    return end;
 }
 
 /// The boundary defaulting pass's shared epilogue: drive the grounded
