@@ -17860,7 +17860,8 @@ the representation does not make the weak receiver itself polymorphic.
 A ground type reaches no variable, undetermined field kind or error, no
 function whose effect is undecided, and no row that may still lift into a
 nominal type (Uncommitted Tag Tails, Declared Backing Structure), so no use
-can change it and every copy of it is the same type. While a module is
+can change it and every copy of it is the same type. An alias reaches its
+hidden row parameters as well as its arguments and backing. While a module is
 checked, the ground parts of a type that is copied for each use are frozen in
 the type store (`Store.freezeClass`), and copying the type reads the frozen
 parts instead of making new ones. They are the ground parts of an imported scheme's template,
@@ -17927,7 +17928,8 @@ class is ever frozen, no declaration instance or expected-type copy is kept,
 nothing is replayed, and no requirement callable is deferred, so each use
 makes a whole copy at once. `test/fuzzing/ground_sharing_differential.zig`
 checks every snapshot program and a fixed set of generated multi-module
-programs both ways (`zig build run-test-ground-sharing-differential`) and
+programs, whose unannotated functions infer closed rows that values of several
+nominal types are passed to, both ways (`zig build run-test-ground-sharing-differential`) and
 requires equal reports and structurally equal types at every node. Full CI
 runs (`ci_zig.yml` with `full-run`) run it; pull request CI does not.
 
@@ -17967,7 +17969,10 @@ Diagnostics follow from this. A failed requirement is reported once for each
 relation: its callable's class carries `static_dispatch_rejected` once a
 report exists, whether or not its receiver is shared, so two calls of a method
 a type does not have are two reports. A literal's region is found by its
-conversion's callable, not by its type.
+conversion's callable, not by its type. A literal conversion is rejected
+without a report when its type came from an expression that already has a
+report (`Check.literalTypeComesFromReportedExpr`), because correcting that
+expression decides the literal's type again.
 
 The type-checker-patterns lint rejects `==` and `!=` on resolved classes in
 `src/check/` and `src/types/`.
