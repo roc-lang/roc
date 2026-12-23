@@ -1400,8 +1400,8 @@ pub const EvidenceParamRecord = struct {
     source: EvidenceParamSource = .scheme_callable,
     path: EvidencePath = .{},
     /// For a captured codec requirement (`.scheme_requirement`) that the
-    /// owning scheme's body hands on from an edge at its own scope rather
-    /// than dispatching it itself: that edge, and the evidence parameter of
+    /// owning scheme's body hands on from an edge rather than dispatching it
+    /// itself: that edge, the scope it is in, and the evidence parameter of
     /// the scheme the edge instantiates that this one fills there.
     forwarded: ForwardedRequirement = .{},
 };
@@ -1416,13 +1416,16 @@ pub const RequirementEdge = union(enum(u8)) {
 };
 
 /// Where a captured codec requirement of a scheme comes from when the
-/// scheme's body hands it on (`EvidenceParamRecord.forwarded`): the edge at
-/// the scheme's own scope whose evidence fills `callee_param` of the
-/// instantiated scheme with this requirement. A requirement the body
-/// dispatches itself has no edge.
+/// scheme's body hands it on (`EvidenceParamRecord.forwarded`): the edge
+/// whose evidence fills `callee_param` of the instantiated scheme with this
+/// requirement. A requirement the body dispatches itself has no edge.
 pub const ForwardedRequirement = struct {
     edge: RequirementEdge = .none,
     callee_param: u32 = 0,
+    /// The innermost generalized local whose body holds the edge, or `.none`
+    /// for an edge in the template's own body. It is the scheme's own scope,
+    /// or one its scope encloses.
+    scope: collections.OptionalId(DispatchScopeId) = .none,
 };
 
 /// Exact producer-authored source of an evidence parameter's dispatcher.
@@ -1570,7 +1573,7 @@ pub const StaticDispatchCallPlan = struct {
 comptime {
     std.debug.assert(@sizeOf(StaticDispatchCallPlan) == 88);
     std.debug.assert(@sizeOf(StoredEvidenceNode) == 136);
-    std.debug.assert(@sizeOf(EvidenceParamRecord) == 56);
+    std.debug.assert(@sizeOf(EvidenceParamRecord) == 60);
     std.debug.assert(@sizeOf(MethodRegistryEntry) == 128);
 }
 

@@ -1258,6 +1258,19 @@ pub const Program = struct {
         return self.local_scopes.get(.{ .module = module_index, .expr = expr });
     }
 
+    /// The generalized local whose body holds nested procedure site `site`
+    /// of `view`, or none where the site stands in no generalized local but
+    /// the one it owns.
+    pub fn enclosingLocal(self: *Program, view: *const types.ModuleView, site: checked.NestedProcSite) Allocator.Error!collections.OptionalId(checked.DispatchScopeId) {
+        const scope_id = switch (site.lexical_scope) {
+            .root => return .none,
+            .generalized => |scope_id| scope_id,
+        };
+        const expr = site.checked_expr.get() orelse return .some(scope_id);
+        if (try self.localScope(view.index, expr) != scope_id) return .some(scope_id);
+        return view.view.checked_procedure_templates.dispatch_scopes.items()[@backingInt(scope_id)].parent;
+    }
+
     pub fn localProcBinding(self: *Program, module_index: ModuleIndex, binder: BinderId) Allocator.Error!?checked.LocalProcedureBinding {
         try self.indexBodyMetadata(module_index);
         return self.local_proc_bindings.get(.{ .module = module_index, .binder = binder });
@@ -5968,7 +5981,7 @@ fn seedUnitWorkers(program: *Program) Allocator.Error!void {
 /// is a method of a type `view` declares in a function body, is built from
 /// in a declaration context. A caller of the declaring function in another
 /// module builds one when a dictionary it passes calls the method, as a
-/// lambda of the function's own worker capturing the instantiation of the
+/// lambda of the worker of the scope declaring it capturing the instantiation of the
 /// method's scheme (`Builder.localProcDeclaration`), and with it the other
 /// local procedures the method refers to. `seeded` holds the local procedures
 /// of `view` already set up, so each is visited once however many methods
@@ -5996,20 +6009,30 @@ fn seedLocalMethod(program: *Program, view: *const types.ModuleView, method: Exp
         }
         // A procedure only direct calls reach has no function value.
         if (site.direct_calls_only) continue;
-        // Its own scheme is the only generalized local it stands in, so the
-        // template's scope is its whole scope (`Body.localProcWorker`).
-        switch (site.lexical_scope) {
-            .root => {},
-            .generalized => |scope| if (try program.localScope(view.index, procedure) != scope)
-                invariant("a local type's method is declared in a generalized local"),
+        // The generalized locals it is declared in, innermost first
+        // (`Body.Builder.lexicalScope`).
+        var enclosing: std.ArrayList(ExprId) = .empty;
+        defer enclosing.deinit(program.allocator);
+        var next = (try program.enclosingLocal(view, site)).get();
+        while (next) |scope_id| {
+            const scope = view.view.checked_procedure_templates.dispatch_scopes.items()[@backingInt(scope_id)];
+            try enclosing.append(program.allocator, scope.checked_expr);
+            next = scope.parent.get();
         }
-        const lambda_expr = if (bodies.exprDataKind(procedure) == .closure) bodies.exprDataOf(procedure, .closure).lambda else procedure;
-        const outer = try program.templateRefScope(owner);
-        var builder = try Body.Builder.init(program, outer);
+        const template = try program.templateRefScope(owner);
+        var builder = try Body.Builder.init(program, template);
         defer builder.deinit();
+        var outer = template;
+        while (enclosing.pop()) |scope_expr| outer = try builder.storedLambdaWorker(outer, procedureLambda(bodies, scope_expr), false);
+        const lambda_expr = procedureLambda(bodies, procedure);
         _ = try builder.storedLambdaWorker(outer, lambda_expr, false);
         _ = try builder.storedLambdaWorker(outer, lambda_expr, true);
     }
+}
+
+/// The lambda of the procedure expression `expr`, a lambda or a closure.
+fn procedureLambda(bodies: *const checked.CheckedBodies, expr: ExprId) ExprId {
+    return if (bodies.exprDataKind(expr) == .closure) bodies.exprDataOf(expr, .closure).lambda else expr;
 }
 
 /// Set up the workers the stored function values of `view`'s compile-time

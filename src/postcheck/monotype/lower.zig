@@ -24693,6 +24693,9 @@ const BodyContext = struct {
     binders: BinderMap,
     typed_binders: TypedBinders,
     local_proc_contexts: LocalProcContexts,
+    /// The declaration contexts of the local procedures this body reaches
+    /// outside the bodies declaring them (`outsideLocalProcContextId`).
+    outside_local_proc_contexts: LocalProcContexts,
     restored_local_proc_scope: ?RestoredLocalProcScope = null,
     /// The stored function this body restores. Its evidence frames after the
     /// head frame are the evidence chain of the template that declares the
@@ -25883,6 +25886,7 @@ const BodyContext = struct {
             .binders = binders,
             .typed_binders = TypedBinders.init(allocator),
             .local_proc_contexts = LocalProcContexts.init(allocator),
+            .outside_local_proc_contexts = LocalProcContexts.init(allocator),
             .graph = graph,
             .draft = draft,
             .evidence = rootEvidence(owner_template, &.{}),
@@ -25919,6 +25923,7 @@ const BodyContext = struct {
         self.releaseMemos();
         self.instantiation.deinit();
         self.local_proc_contexts.deinit();
+        self.outside_local_proc_contexts.deinit();
         self.typed_binders.deinit();
         self.binders.deinit();
         if (self.owned_relation_base) |relation_base| destroyRelationBase(self.allocator, relation_base);
@@ -29453,6 +29458,7 @@ const BodyContext = struct {
             .binders = self.binders.fork(),
             .typed_binders = self.typed_binders.fork(),
             .local_proc_contexts = self.local_proc_contexts.fork(),
+            .outside_local_proc_contexts = self.outside_local_proc_contexts.fork(),
             .restored_local_proc_scope = self.restored_local_proc_scope,
             .restored_const_fn = self.restored_const_fn,
             .restored_declaring_evidence = self.restored_declaring_evidence,
@@ -71845,17 +71851,8 @@ const BodyContext = struct {
         if (self.local_proc_contexts.get(address)) |context| return context;
 
         const restored = self.restored_local_proc_scope orelse
-            Common.invariant("local procedure use reached Monotype before its declaration context");
-        var context_anchor: ?CIR.Statement.Idx = null;
-        for (view.local_proc_methods.by_anchor) |local| {
-            if (local.binder != binder or local.expr != expr) continue;
-            if (context_anchor) |existing| {
-                if (existing != local.context_anchor) {
-                    Common.invariant("restored local procedure had conflicting checked declaration anchors");
-                }
-            } else context_anchor = local.context_anchor;
-        }
-
+            return try self.outsideLocalProcContextId(view, address);
+        const context_anchor = localProcAnchor(view, address);
         const declaration = DraftLocalProcDeclaration{
             .module = view.key.bytes,
             .binder = binder,
@@ -71890,6 +71887,139 @@ const BodyContext = struct {
         return context_id;
     }
 
+    /// The declaration context of a local procedure that this body reaches
+    /// outside the body declaring it: a method of a type declared in a
+    /// function nested in this body's template, whose value left that
+    /// function, or a local procedure such a method refers to. Methods never
+    /// capture values (design.md "Methods Never Capture"), so the context
+    /// holds no binder, and its evidence is this body's own at the scope
+    /// declaring the procedure.
+    fn outsideLocalProcContextId(
+        self: *BodyContext,
+        view: ModuleView,
+        address: DraftLocalProcAddress,
+    ) Allocator.Error!DraftLocalProcContextId {
+        if (self.outside_local_proc_contexts.get(address)) |context| return context;
+        const site = self.localProcSite(view, address.expr);
+        const owner = self.localProcSiteOwner(site);
+        const context_anchor = localProcAnchor(view, address);
+        const context: LocalProcContext = .{
+            .declaration = .{
+                .module = address.module,
+                .binder = address.binder,
+                .expr = address.expr,
+                .context_anchor = context_anchor,
+                .method = context_anchor != null,
+            },
+            .lexical_owner = self.draft.current_owner,
+            .owner_template = owner,
+            .base_key = self.current_fn_key,
+            .entries = &.{},
+            .evidence = try self.evidenceAtDeclaringScope(view, self.evidence, owner, declaringScopeOfSite(view, site, address.expr)),
+        };
+        const context_id: DraftLocalProcContextId = @fromBackingInt(@intCast(@as(u32, @intCast(self.draft.local_proc_contexts.items.len))));
+        try self.draft.local_proc_contexts.append(self.allocator, context);
+        try self.outside_local_proc_contexts.put(address, context_id);
+        return context_id;
+    }
+
+    /// The statement anchoring the type whose method the local procedure at
+    /// `address` is, or null for one that is no method.
+    fn localProcAnchor(view: ModuleView, address: DraftLocalProcAddress) ?CIR.Statement.Idx {
+        var anchor: ?CIR.Statement.Idx = null;
+        for (view.local_proc_methods.by_anchor) |local| {
+            if (local.binder != address.binder or local.expr != address.expr) continue;
+            if (anchor) |existing| {
+                if (existing != local.context_anchor) {
+                    Common.invariant("local procedure had conflicting checked declaration anchors");
+                }
+            } else anchor = local.context_anchor;
+        }
+        return anchor;
+    }
+
+    /// The checked nested site of local procedure `expr`.
+    fn localProcSite(self: *const BodyContext, view: ModuleView, expr: CIR.Expr.Idx) checked.NestedProcSite {
+        var site: ?checked.NestedProcSite = null;
+        for (view.nested_proc_sites.sites.items()) |candidate| {
+            if (candidate.checked_expr.get() != expr) continue;
+            switch (candidate.owner) {
+                .template => if (self.in_default_expr) continue,
+                .default_root => if (!self.in_default_expr) continue,
+            }
+            if (site != null) Common.invariant("local procedure matched multiple checked nested sites");
+            site = candidate;
+        }
+        return site orelse Common.invariant("local procedure had no checked nested site");
+    }
+
+    /// The template whose body holds nested site `site`.
+    fn localProcSiteOwner(self: *const BodyContext, site: checked.NestedProcSite) names.ProcTemplate {
+        return switch (site.owner) {
+            .template => |site_owner| site_owner,
+            .default_root => self.owner_template,
+        };
+    }
+
+    /// The dispatch scope that declares the local procedure `expr` at its
+    /// nested site `site`: the one around its own scheme's.
+    fn declaringScopeOfSite(view: ModuleView, site: checked.NestedProcSite, expr: CIR.Expr.Idx) LexicalDispatchScope {
+        const scope_id = switch (site.lexical_scope) {
+            .root => return .root,
+            .generalized => |scope_id| scope_id,
+        };
+        const raw_scope = @backingInt(scope_id);
+        if (raw_scope >= view.templates.dispatch_scopes.items().len) {
+            Common.invariant("local procedure nested site named an unknown evidence scope");
+        }
+        const scope = view.templates.dispatch_scopes.items()[raw_scope];
+        if (scope.checked_expr != expr) return .{ .generalized = scope_id };
+        return if (scope.parent.get()) |parent| .{ .generalized = parent } else .root;
+    }
+
+    /// `chain` at the scope `declaring` of template `owner`, a template of
+    /// `view`, which declares a local procedure a body reaches.
+    ///
+    /// The body can be outside a generalized local that encloses the
+    /// declaration: a type declared in a function body goes wherever the
+    /// variables its context names are in scope (design.md "Body-Local Type
+    /// Context"). `chain` then has no frame for that local, and nothing the
+    /// procedure reads names the local's variables, so its frame here gives
+    /// them types of their own and evidence nothing reads.
+    fn evidenceAtDeclaringScope(
+        self: *BodyContext,
+        view: ModuleView,
+        chain: EvidenceChain,
+        owner: names.ProcTemplate,
+        declaring: LexicalDispatchScope,
+    ) Allocator.Error!EvidenceChain {
+        const scopes = view.templates.dispatch_scopes.items();
+        var unread = std.ArrayList(checked.DispatchScopeId).empty;
+        defer unread.deinit(self.allocator);
+        var wanted = declaring;
+        var reached = while (true) {
+            if (chain.atScope(.{ .owner = owner, .lexical = wanted })) |frame| break frame;
+            const scope_id = switch (wanted) {
+                .root => Common.invariant("local procedure use reached a body its declaring template does not enclose"),
+                .generalized => |scope_id| scope_id,
+            };
+            try unread.append(self.allocator, scope_id);
+            wanted = if (scopes[@backingInt(scope_id)].parent.get()) |parent| .{ .generalized = parent } else .root;
+        };
+        while (unread.pop()) |scope_id| {
+            const scope = scopes[@backingInt(scope_id)];
+            var scheme_ctx = try BodyContext.init(self.allocator, self.builder, view, owner, self.graph, self.draft);
+            defer scheme_ctx.deinit();
+            const vector = try self.builder.evidence_arena.allocator().alloc(SpecEvidence, scope.evidence_params.len);
+            @memset(vector, .unreachable_value);
+            reached = try enterEvidenceScope(self.builder, reached, scope_id, scope.checked_expr, .{
+                .subst = try self.substitutionFromSchemeVars(&scheme_ctx, view.templates.scopeSchemeVars(&scope)),
+                .vector = vector,
+            });
+        }
+        return reached;
+    }
+
     const RestoredLocalProcDeclaration = struct {
         owner: names.ProcTemplate,
         evidence: EvidenceChain,
@@ -71908,46 +72038,15 @@ const BodyContext = struct {
         expr: CIR.Expr.Idx,
         declaring_local_edges: *StoredLocalEdges,
     ) Allocator.Error!RestoredLocalProcDeclaration {
-        var site: ?checked.NestedProcSite = null;
-        for (view.nested_proc_sites.sites.items()) |candidate| {
-            if (candidate.checked_expr.get() != expr) continue;
-            switch (candidate.owner) {
-                .template => if (self.in_default_expr) continue,
-                .default_root => if (!self.in_default_expr) continue,
-            }
-            if (site != null) Common.invariant("restored local procedure matched multiple checked nested sites");
-            site = candidate;
-        }
-        const nested_site = site orelse
-            Common.invariant("restored local procedure had no checked nested site");
-        const owner = switch (nested_site.owner) {
-            .template => |site_owner| site_owner,
-            .default_root => self.owner_template,
-        };
-        const wanted: LexicalDispatchScope = switch (nested_site.lexical_scope) {
-            .root => .root,
-            .generalized => |scope_id| blk: {
-                const raw_scope = @backingInt(scope_id);
-                if (raw_scope >= view.templates.dispatch_scopes.items().len) {
-                    Common.invariant("restored local procedure nested site named an unknown evidence scope");
-                }
-                const scope = view.templates.dispatch_scopes.items()[raw_scope];
-                break :blk if (scope.checked_expr == expr)
-                    (if (scope.parent.get()) |parent| .{ .generalized = parent } else .root)
-                else
-                    .{ .generalized = scope_id };
-            },
-        };
+        const site = self.localProcSite(view, expr);
+        const owner = self.localProcSiteOwner(site);
         const chain = if (names.procedureTemplateRefEql(owner, self.owner_template))
             self.evidence
         else
             try self.storedDeclaringEvidence(owner, declaring_local_edges);
         return .{
             .owner = owner,
-            .evidence = chain.atScope(.{
-                .owner = owner,
-                .lexical = wanted,
-            }) orelse Common.invariant("restored local procedure evidence omitted its checked lexical parent"),
+            .evidence = try self.evidenceAtDeclaringScope(view, chain, owner, declaringScopeOfSite(view, site, expr)),
         };
     }
 

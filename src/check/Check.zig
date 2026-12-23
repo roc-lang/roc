@@ -6479,7 +6479,12 @@ fn rejectEscapingLocalTypes(self: *Self) Allocator.Error!void {
     const collector: Collector = .{ .work = &work, .judge = &judge, .gpa = gpa };
     for (walked.items) |def_idx| {
         std.debug.assert(judge.inside.items.len == 0);
-        try work.append(gpa, .{ .expr = self.cir.store.getDef(def_idx).expr });
+        const def = self.cir.store.getDef(def_idx);
+        // The definition's body encloses every binding in it, so its own
+        // type variables are in context there.
+        try work.append(gpa, .leave_owner);
+        try work.append(gpa, .{ .expr = def.expr });
+        try work.append(gpa, .{ .enter_owner = def.pattern });
         while (work.pop()) |item| switch (item) {
             .leave_owner => _ = judge.inside.pop(),
             .expr => |expr| {
