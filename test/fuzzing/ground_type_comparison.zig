@@ -24,6 +24,8 @@ gpa: Allocator,
 scratch: std.heap.ArenaAllocator,
 left: *const ModuleEnv,
 right: *const ModuleEnv,
+/// What an alias is compared as.
+aliases: Aliases,
 /// Pairs of classes already compared, or being compared further up: a
 /// recursive type is equal when every other path through it is.
 related: std.AutoHashMapUnmanaged(Pair, void) = .empty,
@@ -36,8 +38,15 @@ trail: std.ArrayList(union(enum) { related: Pair, variables: Pair }) = .empty,
 /// The innermost pair the last comparison that found a difference stopped at.
 difference: ?Pair = null,
 
-pub fn init(gpa: Allocator, left: *const ModuleEnv, right: *const ModuleEnv) Self {
-    return .{ .gpa = gpa, .scratch = .init(gpa), .left = left, .right = right };
+pub const Aliases = enum {
+    /// A name of its own, which the other type must have too.
+    named,
+    /// The type it names.
+    transparent,
+};
+
+pub fn init(gpa: Allocator, left: *const ModuleEnv, right: *const ModuleEnv, aliases: Aliases) Self {
+    return .{ .gpa = gpa, .scratch = .init(gpa), .left = left, .right = right, .aliases = aliases };
 }
 
 pub fn deinit(self: *Self) void {
@@ -83,8 +92,14 @@ fn same(self: *Self, left: Var, right: Var) Allocator.Error!bool {
 }
 
 fn sameStructure(self: *Self, left_var: Var, right_var: Var) Allocator.Error!bool {
-    const left = self.left.types.resolveVar(left_var);
-    const right = self.right.types.resolveVar(right_var);
+    const left = switch (self.aliases) {
+        .named => self.left.types.resolveVar(left_var),
+        .transparent => self.left.types.resolveThroughAliases(left_var),
+    };
+    const right = switch (self.aliases) {
+        .named => self.right.types.resolveVar(right_var),
+        .transparent => self.right.types.resolveThroughAliases(right_var),
+    };
     const pair: Pair = .{ .left = left.var_, .right = right.var_ };
     const related = try self.related.getOrPut(self.gpa, pair);
     if (related.found_existing) return true;

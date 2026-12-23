@@ -3985,7 +3985,7 @@ test "a type error reported beside a discarded speculative import leaves every s
         \\    send = |_| Ok({ status: 200, body: [] })
         \\}
         \\
-        \\main : {} -> Try(Str, [Exit(I32), ..])
+        \\main : {} -> Try(Str, [Exit(I32)])
         \\main = |_| {
         \\    response = Send.send({})?
         \\    if response.status == 200 {

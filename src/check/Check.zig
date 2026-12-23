@@ -13330,7 +13330,7 @@ fn resolvePendingTupleAccess(
                 if (pending.elem_index < elems.len) {
                     const result = try self.unifyOwnedRelation(pending.result_var, elems[pending.elem_index], env, .none, .construction);
                     if (result.isEstablished()) return .resolved;
-                    // The element is a part of the tuple's type, which other
+                    // The item is a part of the tuple's type, which other
                     // values can share, so its region is no place in this
                     // access.
                     if (result == .problem) {

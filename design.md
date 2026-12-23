@@ -17932,7 +17932,7 @@ to poison.
 A variable's region says where that variable came from. A part of a shared type
 has the region of whatever froze it, so a relation between a use and a part
 reports at the use: a rejected tuple access is reported at the access
-(`Check.resolvePendingTupleAccess`), not at the element of the tuple's type.
+(`Check.resolvePendingTupleAccess`), not at the item in the tuple's type.
 
 A merge with a frozen class (`Store.unionWithFrozen`) keeps the frozen
 descriptor, which already holds the type both sides agreed on. The merge also
@@ -17991,7 +17991,10 @@ checks every snapshot program, the programs directly in `test/cli`, `test/fx`
 and `test/fx-open`, and a fixed set of generated multi-module programs, whose
 unannotated functions infer closed rows that values of several nominal types
 are passed to, both ways (`zig build run-test-ground-sharing-differential`) and
-requires equal reports and structurally equal types at every node. Full CI
+requires equal reports and structurally equal types at every node. Two frozen
+types that name different parts by an alias keep their own names where a merge
+would give both the same ones, so types that differ only in alias names are
+counted and accepted, except in a report or a requirement's callable. Full CI
 runs (`ci_zig.yml` with `full-run`) run it; pull request CI does not.
 
 These rules are pinned by the type store's tests ("poisoning a use of a frozen

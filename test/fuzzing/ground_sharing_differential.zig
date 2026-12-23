@@ -7,6 +7,12 @@
 //! way to exempt a program. A mistake checking makes both ways is not a
 //! difference, so this test says nothing about it.
 //!
+//! Where two written types meet and only one names a part by an alias, a merge
+//! without sharing gives both types the name, while shared types stay as they
+//! were written (design.md "Shared Ground Types"). Types that differ only so
+//! are counted and are no failure. A report that shows the difference is one,
+//! and so is a requirement's callable, whose type belongs to one use.
+//!
 //!   zig build run-test-ground-sharing-differential
 //!   zig build run-test-ground-sharing-differential -- --filter record
 //!   zig build run-test-ground-sharing-differential -- path/to/app.roc
@@ -90,6 +96,8 @@ const Shared = struct {
     show: bool,
     next: std.atomic.Value(usize) = .init(0),
     modules_compared: std.atomic.Value(usize) = .init(0),
+    /// How many types differ only in which parts they name by an alias.
+    named_differently: std.atomic.Value(usize) = .init(0),
     failures: std.atomic.Value(usize) = .init(0),
     output: std.Io.Mutex = .init,
 };
@@ -181,8 +189,8 @@ pub fn main(init: std.process.Init) anyerror!void {
     for (threads) |thread| thread.join();
 
     const failures = shared.failures.load(.monotonic);
-    std.debug.print("{d} programs ({d} modules) checked with ground type sharing on and off, {d} differ\n", .{
-        programs.items.len, shared.modules_compared.load(.monotonic), failures,
+    std.debug.print("{d} programs ({d} modules) checked with ground type sharing on and off, {d} differ; {d} types differ only in alias names\n", .{
+        programs.items.len, shared.modules_compared.load(.monotonic), failures, shared.named_differently.load(.monotonic),
     });
     if (failures != 0) return fail("ground type sharing changed what checking a program reports or infers", .{});
 }
@@ -452,8 +460,10 @@ fn compareModules(shared: *Shared, out: *std.Io.Writer, on: CheckedModule, off: 
         try out.print("{s}: {d} nodes with sharing on, {d} with it off\n", .{ on.name, on_nodes.len(), off_nodes.len() });
         return;
     }
-    var comparison = GroundTypeComparison.init(shared.gpa, on.env, off.env);
+    var comparison = GroundTypeComparison.init(shared.gpa, on.env, off.env, .named);
     defer comparison.deinit();
+    var unnamed = GroundTypeComparison.init(shared.gpa, on.env, off.env, .transparent);
+    defer unnamed.deinit();
 
     var differing: usize = 0;
     for (0..@intCast(on_nodes.len())) |raw| {
@@ -463,7 +473,10 @@ fn compareModules(shared: *Shared, out: *std.Io.Writer, on: CheckedModule, off: 
         const node_var = ModuleEnv.varFrom(node);
         var on_var = node_var;
         var off_var = node_var;
-        if (tag == other_tag and try comparison.sameType(node_var, node_var)) {
+        const same_named = tag == other_tag and try comparison.sameType(node_var, node_var);
+        const same = same_named or (tag == other_tag and try unnamed.sameType(node_var, node_var));
+        if (same and !same_named) _ = shared.named_differently.fetchAdd(1, .monotonic);
+        if (same) {
             on_var = callableOf(on.env, node, tag) orelse {
                 if (callableOf(off.env, node, tag) == null) continue;
                 differing += 1;
@@ -489,7 +502,7 @@ fn compareModules(shared: *Shared, out: *std.Io.Writer, on: CheckedModule, off: 
         if (tag != other_tag) try out.print("  node with sharing off: {s}\n", .{@tagName(other_tag)});
         try writeType(out, "on ", on.env, on_var);
         try writeType(out, "off", off.env, off_var);
-        if (tag == other_tag) if (comparison.difference) |difference| {
+        if (tag == other_tag) if (if (same) comparison.difference else unnamed.difference) |difference| {
             try out.writeAll("  which differ in:\n");
             try writeType(out, "on ", on.env, difference.left);
             try writeType(out, "off", off.env, difference.right);
