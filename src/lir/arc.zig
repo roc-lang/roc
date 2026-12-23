@@ -19626,8 +19626,8 @@ test "ARC outcome capability spends a record that moves after one of its fields"
     }, rows.items);
 }
 
-/// The success arm moves the entry list into tag 1 of one local and returns
-/// it. The failure arm builds tag 0 in `failure_target` and returns a second
+/// The success arm reverses the entry list into tag 1 of one local and
+/// returns it. The failure arm builds tag 0 in `failure_target` and returns a second
 /// local.
 fn separateReturnOutcomeRows(failure_target: enum { returned_local, other_returned_local }, rows: *std.ArrayList(arc_sig.Outcome)) (Allocator.Error || arc_solve.SolveError)!void {
     var f = try ArcTest.init(testing.allocator);
@@ -19641,7 +19641,14 @@ fn separateReturnOutcomeRows(failure_target: enum { returned_local, other_return
     const success_result = try f.local(outcome_layout);
     const failure_result = try f.local(outcome_layout);
 
-    const success = try f.assignTag(success_result, 1, param, try f.ret(success_result));
+    const consumed = try f.local(f.list_i64);
+    const success = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = consumed,
+        .op = .list_reverse,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.RcEffect.runtimeUniqueness(1)),
+        .args = try f.span(&.{param}),
+        .next = try f.assignTag(success_result, 1, consumed, try f.ret(success_result)),
+    } }, .test_fixture);
     const failure = try f.assignTag(switch (failure_target) {
         .returned_local => failure_result,
         .other_returned_local => success_result,

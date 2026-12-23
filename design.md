@@ -31182,6 +31182,10 @@ container that itself moves, since each adds a retain rather than a second
 transfer of the entry unit. Only the path that moves the component is spent, so
 a function that takes a list out of its record argument, updates it, and
 rebuilds the record on success restitutes the untouched record on failure.
+When every outcome's paths move a component, as when a function takes a field
+before it knows its outcome, no outcome could hand the container back whole that
+way; the components are then retained instead of moved, and every outcome
+restitutes the container, unless a path spends the container itself.
 Same-value bindings preserve this transfer identity: a pure alias, a list
 reinterpretation, a nominal wrap, a dynamic copy, and a string-pattern capture
 view, whose owned unit retains through the match source, so moving the capture

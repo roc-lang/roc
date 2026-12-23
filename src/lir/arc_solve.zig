@@ -1704,7 +1704,7 @@ pub fn solveWithOptions(
 }
 
 /// What a path has done with one entry parameter's unit.
-const EntryUnit = enum {
+const EntryUnit = enum(u8) {
     /// The exact unit is untouched and can be handed back.
     present,
     /// Components read out of the parameter moved on, and their units with
@@ -1712,6 +1712,17 @@ const EntryUnit = enum {
     components_spent,
     /// The unit itself moved on.
     spent,
+
+    /// The state of a unit that is `self` on one path and `other` on another.
+    fn meet(self: EntryUnit, other: EntryUnit) EntryUnit {
+        return @fromBackingInt(@max(@backingInt(self), @backingInt(other)));
+    }
+
+    /// Whether an outcome in this state hands the unit back, where `worst` is
+    /// the most a path may have done with a unit that goes back.
+    fn handedBack(self: EntryUnit, worst: EntryUnit) bool {
+        return @backingInt(self) <= @backingInt(worst);
+    }
 };
 
 const OutcomeWalkState = struct {
@@ -1799,7 +1810,8 @@ const OutcomeSuccessors = struct {
 };
 
 const OutcomeBitAccum = struct {
-    present_on_all_paths: bool,
+    /// The parameter's unit met over every path returning the discriminant.
+    unit: EntryUnit,
 };
 
 /// Whether RC statements may lie between a call and the switch that refines
@@ -2120,8 +2132,8 @@ fn computeOutcomeRestitution(
     defer mask_buffer.deinit(allocator);
     var bit_discriminant_buffer = std.ArrayList(EscapeDiscriminant).empty;
     defer bit_discriminant_buffer.deinit(allocator);
-    var bit_present_buffer = std.ArrayList(bool).empty;
-    defer bit_present_buffer.deinit(allocator);
+    var bit_unit_buffer = std.ArrayList(EntryUnit).empty;
+    defer bit_unit_buffer.deinit(allocator);
     var returned_locals = collections.DenseMap(LIR.LocalId, void).init(allocator);
     defer returned_locals.deinit();
     var joins = collections.DenseMap(LIR.JoinPointId, LIR.CFStmtId).init(allocator);
@@ -2201,12 +2213,12 @@ fn computeOutcomeRestitution(
         try discriminant_buffer.resize(allocator, proc_stmts.len);
         try mask_buffer.resize(allocator, proc_stmts.len);
         try bit_discriminant_buffer.resize(allocator, proc_stmts.len);
-        try bit_present_buffer.resize(allocator, proc_stmts.len);
+        try bit_unit_buffer.resize(allocator, proc_stmts.len);
         try seen_heads.ensureLen(allocator, proc_stmts.len);
         const escape_discriminants = discriminant_buffer.items;
         const escape_masks = mask_buffer.items;
         const bit_escape_discriminants = bit_discriminant_buffer.items;
-        const bit_escape_present = bit_present_buffer.items;
+        const bit_escape_units = bit_unit_buffer.items;
         // Per-procedure scratch over its own statements, read by full scans.
         @memset(escape_discriminants, .none);
         @memset(escape_masks, 0);
@@ -2270,8 +2282,8 @@ fn computeOutcomeRestitution(
             const active_param = GuardedList.at(params, param_position);
             const active: OutcomeParam = .{ .origins = &origins, .local = active_param, .bit = param_bit };
             @memset(bit_escape_discriminants, .none);
-            @memset(bit_escape_present, false);
-            if (@import("builtin").mode == .debug) outcome_scratch_entries += bit_escape_discriminants.len + bit_escape_present.len;
+            @memset(bit_escape_units, .spent);
+            if (@import("builtin").mode == .debug) outcome_scratch_entries += bit_escape_discriminants.len + bit_escape_units.len;
             bit_accum.clearRetainingCapacity();
             stack.clearRetainingCapacity();
             seen_heads.reset();
@@ -2487,12 +2499,12 @@ fn computeOutcomeRestitution(
                             const old = bit_escape_discriminants[stmt_index];
                             if (old == .none) {
                                 bit_escape_discriminants[stmt_index] = .of(discriminant);
-                                bit_escape_present[stmt_index] = next_state.unit == .present;
+                                bit_escape_units[stmt_index] = next_state.unit;
                             } else if (old == EscapeDiscriminant.of(discriminant)) {
-                                bit_escape_present[stmt_index] = bit_escape_present[stmt_index] and next_state.unit == .present;
+                                bit_escape_units[stmt_index] = bit_escape_units[stmt_index].meet(next_state.unit);
                             } else {
                                 bit_escape_discriminants[stmt_index] = .ambiguous;
-                                bit_escape_present[stmt_index] = false;
+                                bit_escape_units[stmt_index] = .spent;
                             }
                         }
                         try pushNext(&stack, allocator, next_state, target);
@@ -2505,21 +2517,21 @@ fn computeOutcomeRestitution(
                         const discriminant: u32 = next_state.discriminant.get().?;
                         const entry = try bit_accum.getOrPut(discriminant);
                         if (entry.found_existing) {
-                            entry.value_ptr.present_on_all_paths = entry.value_ptr.present_on_all_paths and next_state.unit == .present;
+                            entry.value_ptr.unit = entry.value_ptr.unit.meet(next_state.unit);
                         } else {
-                            entry.value_ptr.* = .{ .present_on_all_paths = next_state.unit == .present };
+                            entry.value_ptr.* = .{ .unit = next_state.unit };
                         }
                         const stmt_index = statement_indices.get(current) orelse
                             solveInvariant("ARC outcome escape was outside its lifted procedure inventory");
                         const old = bit_escape_discriminants[stmt_index];
                         if (old == .none) {
                             bit_escape_discriminants[stmt_index] = .of(discriminant);
-                            bit_escape_present[stmt_index] = next_state.unit == .present;
+                            bit_escape_units[stmt_index] = next_state.unit;
                         } else if (old == EscapeDiscriminant.of(discriminant)) {
-                            bit_escape_present[stmt_index] = bit_escape_present[stmt_index] and next_state.unit == .present;
+                            bit_escape_units[stmt_index] = bit_escape_units[stmt_index].meet(next_state.unit);
                         } else {
                             bit_escape_discriminants[stmt_index] = .ambiguous;
-                            bit_escape_present[stmt_index] = false;
+                            bit_escape_units[stmt_index] = .spent;
                         }
                     },
                     .assign_literal, .debug, .expect, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .crash => {},
@@ -2533,11 +2545,21 @@ fn computeOutcomeRestitution(
             }
             if (!valid) break;
 
+            // An outcome that leaves the unit untouched hands it back, and the
+            // paths that move components spend it. When no outcome does, each
+            // component a path moves is retained instead, and the unit goes
+            // back whole.
+            var worst_handed_back: EntryUnit = .components_spent;
+            var unit_iter = bit_accum.valueIterator();
+            while (unit_iter.next()) |outcome| {
+                if (outcome.unit == .present) worst_handed_back = .present;
+            }
+
             if (solved_param_count == 0) {
                 var bit_iter = bit_accum.iterator();
                 while (bit_iter.next()) |entry| {
                     try accum.put(entry.key_ptr.*, .{
-                        .remaining_on_all_paths = if (entry.value_ptr.present_on_all_paths) param_bit else 0,
+                        .remaining_on_all_paths = if (entry.value_ptr.unit.handedBack(worst_handed_back)) param_bit else 0,
                     });
                 }
             } else {
@@ -2551,7 +2573,7 @@ fn computeOutcomeRestitution(
                         valid = false;
                         break;
                     };
-                    if (bit_result.present_on_all_paths) entry.value_ptr.remaining_on_all_paths |= param_bit;
+                    if (bit_result.unit.handedBack(worst_handed_back)) entry.value_ptr.remaining_on_all_paths |= param_bit;
                 }
                 if (!valid) break;
             }
@@ -2567,7 +2589,7 @@ fn computeOutcomeRestitution(
                     escape_masks[stmt_index] = 0;
                     continue;
                 }
-                if (discriminant != .ambiguous and bit_escape_present[stmt_index]) {
+                if (discriminant != .ambiguous and bit_escape_units[stmt_index].handedBack(worst_handed_back)) {
                     escape_masks[stmt_index] |= param_bit;
                 }
             }
