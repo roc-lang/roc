@@ -1574,6 +1574,10 @@ component_derivation_by_child_fn_var: collections.DenseMapUnmanaged(Var, Var) = 
 /// components are derived exactly once, however many queue entries carry it.
 component_derived_relations: std.ArrayListUnmanaged(Var) = .empty,
 component_derived_relation_set: std.AutoHashMapUnmanaged(Var, void) = .empty,
+/// Whether a derived `is_eq` or `to_hash` of a nominal declaration dispatches
+/// components of its backing at each application's own arguments
+/// (`derivedBackingDispatches`). A declaration's answer never changes.
+derived_backing_dispatches: std.EnumArray(EqHashDerivation, collections.DenseMapUnmanaged(types_mod.NominalDecl.Idx, bool)) = .initFill(.empty),
 /// The scheme that created each dispatch relation, keyed by the relation's
 /// constraint callable: the innermost prospective scheme root active where
 /// the relation was minted or copied, or null outside every scheme. Resolving
@@ -2398,6 +2402,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .component_derivations = .keyed,
     .component_derived_relations = .keyed,
     .component_derived_relation_set = .keyed,
+    .derived_backing_dispatches = .keyed,
     .dispatch_relation_owners = .keyed,
     .dispatch_relation_owner_log = .keyed,
     .scheme_owner_parents = .keyed,
@@ -14822,14 +14827,29 @@ fn groundTypeHash(self: *Self, var_: Var) std.mem.Allocator.Error!?u64 {
     return hasher.final();
 }
 
-/// A pair of vars compared by `groundTypesIdentical`.
+/// A pair of vars compared by `typesIdentical`.
 const GroundVarPair = struct { left: Var, right: Var };
 
-/// Whether `left` and `right` are ground types with identical structure and
-/// copied descriptor flags (`DescriptorFlags.copied`), compared node by node,
-/// so a type equals the copy `expectedTypeBackup` takes of it. Any variable
-/// leaf makes the answer false.
+/// What `typesIdentical` compares.
+const TypeIdentity = enum {
+    /// Ground types with identical structure and copied descriptor flags
+    /// (`DescriptorFlags.copied`), so a type equals the copy
+    /// `expectedTypeBackup` takes of it. Any variable leaf makes the answer
+    /// false.
+    ground_copy,
+    /// The structure alone, where a variable leaf equals only itself.
+    structure,
+};
+
+/// Whether `left` and `right` are ground types one of which is a copy of the
+/// other (`TypeIdentity.ground_copy`).
 fn groundTypesIdentical(self: *Self, left: Var, right: Var) std.mem.Allocator.Error!bool {
+    return self.typesIdentical(.ground_copy, left, right);
+}
+
+/// Whether `left` and `right` are identical in the sense `identity` names,
+/// compared node by node.
+fn typesIdentical(self: *Self, comptime identity: TypeIdentity, left: Var, right: Var) std.mem.Allocator.Error!bool {
     const pending = &self.ground_identical_pending;
     const seen = &self.ground_identical_seen;
     pending.clearRetainingCapacity();
@@ -14839,8 +14859,13 @@ fn groundTypesIdentical(self: *Self, left: Var, right: Var) std.mem.Allocator.Er
         const l = self.types.resolveVar(pair.left);
         const r = self.types.resolveVar(pair.right);
         if ((try seen.getOrPut(self.gpa, .{ .left = l.var_, .right = r.var_ })).found_existing) continue;
-        if (l.desc.flags.copied() != r.desc.flags.copied()) return false;
-        if (self.types.isUnlistedTagsTail(l.var_) != self.types.isUnlistedTagsTail(r.var_)) return false;
+        switch (identity) {
+            .ground_copy => {
+                if (l.desc.flags.copied() != r.desc.flags.copied()) return false;
+                if (self.types.isUnlistedTagsTail(l.var_) != self.types.isUnlistedTagsTail(r.var_)) return false;
+            },
+            .structure => if (l.var_ == r.var_) continue,
+        }
         switch (l.desc.content) {
             .flex, .rigid, .field_presence, .err => return false,
             .alias => |la| {
@@ -17991,6 +18016,7 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
     // like those of any other erroneous binding.
     try self.poisonErroneousValueUses();
     try self.publishDispatchRelationMerges();
+    try self.publishStructuralComponents();
     try self.finalizeLiteralDispatchResolutions();
     try self.finalizeTopLevelDemandDependencies();
     try self.finalizeExpectEffectSlots();
@@ -64354,7 +64380,82 @@ fn deriveStructuralEqHashComponentObligations(
     defer self.active_scheme_root = saved_scheme_root;
     var visited = self.reach_marks.acquire();
     defer self.reach_marks.release(&visited);
-    try self.varDeriveComponentObligations(dispatcher_var, derivation, &visited, env, parent_constraint, false, owner);
+    try self.varDeriveComponentObligations(dispatcher_var, derivation, &visited, env, parent_constraint, owner);
+}
+
+/// Whether a derived `is_eq` or `to_hash` of `nominal`'s declaration
+/// dispatches components of its backing at each application's own arguments
+/// (design.md "Derived Comparison Evidence"). It does when the declaration's
+/// backing, or the backing of a derived-marker nominal inside it, holds a
+/// nominal with a method of its own whose requirements an application's
+/// arguments can change or whose signature no builtin declaration vouches for:
+/// any nominal the program declares, and a builtin container of a formal.
+/// Every other component is a structure, a formal, whose argument is a
+/// component of its own, or a builtin at closed builtin arguments, which
+/// answers the same way at every application.
+fn derivedBackingDispatches(self: *Self, nominal: types_mod.NominalType, derivation: EqHashDerivation) Allocator.Error!bool {
+    const decl_idx = self.types.lookupNominalDecl(nominal) orelse return false;
+    const memo = self.derived_backing_dispatches.getPtr(derivation);
+    if (memo.get(decl_idx)) |known| return known;
+    const backing = self.nominalDeclBackingTemplate(nominal) orelse return false;
+
+    const Item = struct { var_: Var, in_container: bool };
+    var pending: std.ArrayList(Item) = .empty;
+    defer pending.deinit(self.gpa);
+    // A var reached both inside and outside a builtin container is walked
+    // once for each.
+    var visited = self.reach_marks.acquire();
+    defer self.reach_marks.release(&visited);
+    var visited_in_container = self.reach_marks.acquire();
+    defer self.reach_marks.release(&visited_in_container);
+
+    try pending.append(self.gpa, .{ .var_ = backing, .in_container = false });
+    const dispatches = while (pending.pop()) |item| {
+        const resolved = self.types.resolveVar(item.var_);
+        const seen = if (item.in_container) &visited_in_container else &visited;
+        if (try seen.testAndInsert(resolved.var_)) continue;
+        switch (resolved.desc.content) {
+            .flex, .rigid => if (item.in_container) break true,
+            .err, .field_presence => {},
+            .alias => |alias| try pending.append(self.gpa, .{ .var_ = self.types.getAliasBackingVar(alias), .in_container = item.in_container }),
+            .structure => |flat_type| switch (flat_type) {
+                .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => {},
+                .record => |record| {
+                    for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
+                        try pending.append(self.gpa, .{ .var_ = presence.typeVar(), .in_container = item.in_container });
+                    }
+                    try pending.append(self.gpa, .{ .var_ = record.ext, .in_container = item.in_container });
+                },
+                .tag_union => |tag_union| {
+                    for (self.types.getTagsSlice(tag_union.tags).items(.args)) |args| {
+                        for (self.types.sliceVars(args)) |arg| {
+                            try pending.append(self.gpa, .{ .var_ = arg, .in_container = item.in_container });
+                        }
+                    }
+                    try pending.append(self.gpa, .{ .var_ = tag_union.ext, .in_container = item.in_container });
+                },
+                .tuple => |tuple| for (self.types.sliceVars(tuple.elems)) |elem| {
+                    try pending.append(self.gpa, .{ .var_ = elem, .in_container = item.in_container });
+                },
+                .nominal_type => |component| {
+                    const method_lookup = self.nominalEqHashMethod(component, derivation) orelse continue;
+                    const derived = staticDispatchBindingIsDerivedMarker(method_lookup);
+                    if (!derived and !component.originIsBuiltin()) break true;
+                    if (derived and self.nominalIsBuiltinDecl(component, .box)) continue;
+                    for (self.types.sliceNominalArgs(component)) |arg| {
+                        try pending.append(self.gpa, .{ .var_ = arg, .in_container = item.in_container or !derived });
+                    }
+                    // A formal of the component's declaration stands for an
+                    // argument walked above.
+                    if (derived) if (self.nominalDeclBackingTemplate(component)) |template| {
+                        try pending.append(self.gpa, .{ .var_ = template, .in_container = false });
+                    };
+                },
+            },
+        }
+    } else false;
+    try memo.put(self.gpa, decl_idx, dispatches);
+    return dispatches;
 }
 
 fn varDeriveComponentObligations(
@@ -64364,7 +64465,6 @@ fn varDeriveComponentObligations(
     visited: *collections.EpochBitSet(Var, .unlisted),
     env: *Env,
     parent_constraint: StaticDispatchConstraint,
-    root_admits_rigids: bool,
     owner: DeferredDispatchObligationOwner,
 ) Allocator.Error!void {
     // Components are visited in order: each popped var pushes its
@@ -64373,11 +64473,20 @@ fn varDeriveComponentObligations(
     // slice.
     const Item = struct {
         var_: Var,
+        /// Whether the var belongs to the backing template of a declaration
+        /// that dispatches none of its components
+        /// (`derivedBackingDispatches`).
         admit_rigids: bool,
     };
     var pending: std.ArrayList(Item) = .empty;
     defer pending.deinit(self.gpa);
-    try pending.append(self.gpa, .{ .var_ = root, .admit_rigids = root_admits_rigids });
+    // The derived-marker nominals whose backings this walk opened. A
+    // recursive declaration's backing holds its own applications, and
+    // checking accepts only declarations whose applications reach finitely
+    // many argument lists (`validateNominalDeclArgumentGrowth`).
+    var opened: std.ArrayList(types_mod.NominalType) = .empty;
+    defer opened.deinit(self.gpa);
+    try pending.append(self.gpa, .{ .var_ = root, .admit_rigids = false });
     while (pending.pop()) |item| {
         const admit_rigids = item.admit_rigids;
         const resolved = self.types.resolveVar(item.var_);
@@ -64449,11 +64558,16 @@ fn varDeriveComponentObligations(
                     for (0..nominal_args.count) |offset| {
                         try pending.append(self.gpa, .{ .var_ = self.types.getVarAt(nominal_args, @intCast(offset)), .admit_rigids = admit_rigids });
                     }
-                    // Formals in the template stand for the args checked above; a
-                    // method nominal inside a template compares formal-typed values,
-                    // whose contracts belong to the derived method's own design, so
-                    // the whole template is admitted rather than dispatched.
-                    if (self.nominalDeclBackingTemplate(nominal)) |template| {
+                    // A backing whose components' methods depend on the
+                    // application is a component itself, at its arguments.
+                    // In any other backing the formals stand for the args
+                    // checked above and nothing else needs an answer here.
+                    if (try self.derivedBackingDispatches(nominal, derivation)) {
+                        std.debug.assert(!admit_rigids);
+                        if (!try self.recordOpenedNominal(&opened, nominal)) break :blk;
+                        const backing = try self.openNominalBackingForApp(nominal, env, self.getRegionAt(parent_constraint.fn_var)) orelse break :blk;
+                        try pending.append(self.gpa, .{ .var_ = backing, .admit_rigids = false });
+                    } else if (self.nominalDeclBackingTemplate(nominal)) |template| {
                         try pending.append(self.gpa, .{ .var_ = template, .admit_rigids = true });
                     }
                 },
@@ -64468,6 +64582,25 @@ fn varDeriveComponentObligations(
         }
         std.mem.reverse(Item, pending.items[start..]);
     }
+}
+
+/// Append `nominal` to `opened`, or return false when an application of the
+/// same declaration to identical arguments is already there.
+fn recordOpenedNominal(self: *Self, opened: *std.ArrayList(types_mod.NominalType), nominal: types_mod.NominalType) Allocator.Error!bool {
+    next: for (opened.items) |earlier| {
+        if (earlier.origin_module != nominal.origin_module or !std.meta.eql(earlier.source, nominal.source)) continue;
+        const args = types_mod.Store.getNominalArgsRange(nominal);
+        const earlier_args = types_mod.Store.getNominalArgsRange(earlier);
+        std.debug.assert(args.count == earlier_args.count);
+        for (0..args.count) |offset| {
+            const arg = self.types.getVarAt(args, @intCast(offset));
+            const earlier_arg = self.types.getVarAt(earlier_args, @intCast(offset));
+            if (!try self.typesIdentical(.structure, arg, earlier_arg)) continue :next;
+        }
+        return false;
+    }
+    try opened.append(self.gpa, nominal);
+    return true;
 }
 
 /// Enqueue the static-dispatch obligation that a direct comparison on
@@ -66676,6 +66809,40 @@ fn publishDispatchRelationMerges(self: *Self) Allocator.Error!void {
         _ = self.cir.dispatch_relation_merges.appendAssumeCapacity(.{
             .dropped_fn_var = @backingInt(dropped),
             .retained_fn_var = @backingInt(retained),
+        });
+    }
+}
+
+/// Publish the component dispatches of derived comparisons and hashes whose
+/// answers a type alone may not determine (design.md "Derived Comparison
+/// Evidence"): a component whose type is a variable or an open row, which its
+/// caller answers, and a nominal with arguments, whose method can have
+/// requirements of its own. A nominal without arguments names one closed
+/// method, which its type selects.
+fn publishStructuralComponents(self: *Self) Allocator.Error!void {
+    for (self.component_derivations.items) |derivation| {
+        const func = self.types.resolveThroughAliases(derivation.child_fn_var).desc.content.unwrapFunc() orelse continue;
+        const dispatcher = self.types.sliceVars(func.args)[0];
+        switch (self.types.resolveThroughAliases(dispatcher).desc.content) {
+            .alias => unreachable, // resolveThroughAliases follows alias backings until the content is not an alias
+            .err, .field_presence => continue,
+            .flex, .rigid => {},
+            .structure => |flat_type| switch (flat_type) {
+                .nominal_type => |nominal| if (self.types.sliceNominalArgs(nominal).len == 0) continue,
+                .record,
+                .tuple,
+                .fn_pure,
+                .fn_effectful,
+                .fn_unbound,
+                .empty_record,
+                .tag_union,
+                .empty_tag_union,
+                => {},
+            },
+        }
+        _ = try self.cir.structural_components.append(self.gpa, .{
+            .parent_fn_var = @backingInt(derivation.parent_fn_var),
+            .child_fn_var = @backingInt(derivation.child_fn_var),
         });
     }
 }

@@ -829,6 +829,19 @@ pub const GeneratedCodecRecurrence = extern struct {
     pub const SafeList = collections.SafeList(@This());
 };
 
+/// One component comparison of a derived `is_eq` or `to_hash`: the dispatch
+/// checking resolved for it, exactly as if the program compared or hashed the
+/// component itself (design.md "Derived Comparison Evidence").
+pub const StructuralComponent = extern struct {
+    /// The raw constraint function variable of the derived relation (`Var`).
+    parent_fn_var: u32,
+    /// The raw constraint function variable of the component's own relation,
+    /// whose first argument is the component (`Var`).
+    child_fn_var: u32,
+
+    pub const SafeList = collections.SafeList(@This());
+};
+
 /// One static-dispatch obligation checking rejected. The raw constraint
 /// function variable is the obligation identity used by dispatch expressions,
 /// instantiated scheme evidence, and checked-artifact publication.
@@ -1418,6 +1431,10 @@ generated_codec_calls: GeneratedCodecCall.SafeList,
 generated_codec_renamings: GeneratedCodecRenaming.SafeList,
 /// Generated codec relations that resolve to a derivation they recur.
 generated_codec_recurrences: GeneratedCodecRecurrence.SafeList,
+/// The component comparisons of derived `is_eq`s and `to_hash`es whose
+/// evidence a type alone may not determine, in the order checking derived
+/// them.
+structural_components: StructuralComponent.SafeList,
 /// Static-dispatch obligations explicitly rejected by checking. Publication
 /// consumes these records instead of inferring rejection from erroneous types.
 rejected_static_dispatches: RejectedStaticDispatch.SafeList,
@@ -1850,6 +1867,7 @@ pub fn initWithSourceDigest(
         .generated_codec_calls = try GeneratedCodecCall.SafeList.initCapacity(gpa, 16),
         .generated_codec_renamings = try GeneratedCodecRenaming.SafeList.initCapacity(gpa, 4),
         .generated_codec_recurrences = try GeneratedCodecRecurrence.SafeList.initCapacity(gpa, 0),
+        .structural_components = try StructuralComponent.SafeList.initCapacity(gpa, 0),
         .rejected_static_dispatches = try RejectedStaticDispatch.SafeList.initCapacity(gpa, 4),
         .record_omitted_defaults = try RecordOmittedDefault.SafeList.initCapacity(gpa, 4),
         .inspect_override_instances = try InspectOverrideInstance.SafeList.initCapacity(gpa, 0),
@@ -1919,6 +1937,7 @@ pub fn deinit(self: *Self) void {
     self.generated_codec_calls.deinit(self.gpa);
     self.generated_codec_renamings.deinit(self.gpa);
     self.generated_codec_recurrences.deinit(self.gpa);
+    self.structural_components.deinit(self.gpa);
     self.rejected_static_dispatches.deinit(self.gpa);
     self.record_omitted_defaults.deinit(self.gpa);
     self.inspect_override_instances.deinit(self.gpa);
@@ -4579,6 +4598,7 @@ pub const Serialized = extern struct {
     generated_codec_calls: GeneratedCodecCall.SafeList.Serialized,
     generated_codec_renamings: GeneratedCodecRenaming.SafeList.Serialized,
     generated_codec_recurrences: GeneratedCodecRecurrence.SafeList.Serialized,
+    structural_components: StructuralComponent.SafeList.Serialized,
     rejected_static_dispatches: RejectedStaticDispatch.SafeList.Serialized,
     record_omitted_defaults: RecordOmittedDefault.SafeList.Serialized,
     inspect_override_instances: InspectOverrideInstance.SafeList.Serialized,
@@ -4716,6 +4736,7 @@ pub const Serialized = extern struct {
         try self.generated_codec_calls.serialize(&env.generated_codec_calls, allocator, writer);
         try self.generated_codec_renamings.serialize(&env.generated_codec_renamings, allocator, writer);
         try self.generated_codec_recurrences.serialize(&env.generated_codec_recurrences, allocator, writer);
+        try self.structural_components.serialize(&env.structural_components, allocator, writer);
         try self.rejected_static_dispatches.serialize(&env.rejected_static_dispatches, allocator, writer);
         try self.record_omitted_defaults.serialize(&env.record_omitted_defaults, allocator, writer);
         try self.inspect_override_instances.serialize(&env.inspect_override_instances, allocator, writer);
@@ -4838,6 +4859,7 @@ pub const Serialized = extern struct {
             .generated_codec_calls = self.generated_codec_calls.deserializeInto(base_addr),
             .generated_codec_renamings = self.generated_codec_renamings.deserializeInto(base_addr),
             .generated_codec_recurrences = self.generated_codec_recurrences.deserializeInto(base_addr),
+            .structural_components = self.structural_components.deserializeInto(base_addr),
             .rejected_static_dispatches = self.rejected_static_dispatches.deserializeInto(base_addr),
             .record_omitted_defaults = self.record_omitted_defaults.deserializeInto(base_addr),
             .inspect_override_instances = self.inspect_override_instances.deserializeInto(base_addr),
@@ -5192,6 +5214,10 @@ pub fn visitSealHolders(self: *Self, visitor: anytype) void {
         visitor.rawVar(&recurrence.constraint_fn_var);
         visitor.rawVar(&recurrence.derivation_source_fn_var);
     }
+    for (self.structural_components.items()) |*component| {
+        visitor.rawVar(&component.parent_fn_var);
+        visitor.rawVar(&component.child_fn_var);
+    }
     for (self.rejected_static_dispatches.items()) |*rejected| visitor.rawVar(&rejected.constraint_fn_var);
     for (self.inspect_override_instances.items()) |*instance| visitor.rawVar(&instance.callable_var);
     for (self.row_coerced_results.items()) |*result| visitor.rawVar(&result.wide_var);
@@ -5493,6 +5519,15 @@ pub fn recordInspectOverrideInstance(self: *Self, def_idx: CIR.Def.Idx, callable
         .def_idx = @backingInt(def_idx),
         .callable_var = @backingInt(callable_var),
     });
+}
+
+/// The component a derived comparison or hash compares or hashes in
+/// `component`: the first argument of the component's own relation.
+pub fn structuralComponentVar(self: *const Self, component: StructuralComponent) TypeVar {
+    const child_fn_var: TypeVar = @fromBackingInt(@intCast(component.child_fn_var));
+    const func = self.types.resolveThroughAliases(child_fn_var).desc.content.unwrapFunc() orelse
+        base.invariant("a component comparison's relation was not a function", .{});
+    return self.types.sliceVars(func.args)[0];
 }
 
 /// The use inspection makes of the `to_inspect` method `def_idx`, or null

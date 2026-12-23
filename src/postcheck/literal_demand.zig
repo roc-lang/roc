@@ -273,7 +273,7 @@ pub const LiteralDemand = struct {
         defer pending.deinit(allocator);
         try pending.appendSlice(allocator, evidence);
         while (pending.pop()) |entry| {
-            try pending.appendSlice(allocator, plans.evidence_refs.items()[entry.callable_contracts.start..][0..entry.callable_contracts.len]);
+            for (entry.ownedRefs()) |owned| try pending.appendSlice(allocator, plans.evidenceRefs(owned));
             switch (entry.resolution) {
                 .direct => |node_id| {
                     const node = plans.evidenceNode(node_id);
@@ -596,8 +596,8 @@ const Builder = struct {
         evidence: static_dispatch.CheckedEvidence,
         pending: *std.ArrayList(static_dispatch.EvidenceNodeId),
     ) Allocator.Error!void {
-        for (plans.evidence_refs.items()[evidence.callable_contracts.start..][0..evidence.callable_contracts.len]) |contract| {
-            try self.addCheckedEvidence(from, plans, contract, pending);
+        for (evidence.ownedRefs()) |owned| {
+            for (plans.evidenceRefs(owned)) |ref| try self.addCheckedEvidence(from, plans, ref, pending);
         }
         switch (evidence.resolution) {
             .direct => |node_id| try pending.append(self.allocator, node_id),

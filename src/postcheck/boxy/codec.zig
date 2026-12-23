@@ -451,9 +451,7 @@ fn appendNodeConstraintRefs(
             while (rev > 0) {
                 rev -= 1;
                 const ref = slice[rev];
-                if (ref.callable_contracts.len != 0) {
-                    try stack.append(allocator, .{ .span = ref.callable_contracts });
-                }
+                for (ref.ownedRefs()) |owned| if (owned.len != 0) try stack.append(allocator, .{ .span = owned });
                 switch (ref.resolution) {
                     .direct => |nested_node| try stack.append(allocator, .{ .node = nested_node }),
                     .structural => |structural| if (structural.generated_codec_derivation) |nested| {
@@ -771,7 +769,7 @@ fn appendNodeConstraintSubjects(
         },
         .span => |span| {
             for (table.evidence_refs.items()[span.start..][0..span.len]) |ref| {
-                if (ref.callable_contracts.len != 0) try stack.append(allocator, .{ .span = ref.callable_contracts });
+                for (ref.ownedRefs()) |owned| if (owned.len != 0) try stack.append(allocator, .{ .span = owned });
                 switch (ref.resolution) {
                     .constraint => try appendMappedSubjectLeaves(program, store, parent_map, ref.dispatcher_ty, subjects),
                     .direct => |nested_node| try stack.append(allocator, .{ .node = nested_node }),
@@ -1052,9 +1050,9 @@ fn collectNodeDictSlots(
                     }
                     break :blk null;
                 } else null;
-                if (ref.callable_contracts.len != 0) {
-                    try stack.append(allocator, .{ .span = .{ .span = ref.callable_contracts, .param_info = null, .owns_param_info = false, .env = entry.env } });
-                }
+                for (ref.ownedRefs()) |owned| if (owned.len != 0) {
+                    try stack.append(allocator, .{ .span = .{ .span = owned, .param_info = null, .owns_param_info = false, .env = entry.env } });
+                };
                 switch (ref.resolution) {
                     .constraint => {
                         if (!(try slots_seen.getOrPut(allocator, ref_index)).found_existing) {

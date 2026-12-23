@@ -2679,9 +2679,7 @@ fn appendCodecNodeConstraintRefs(
             while (rev > 0) {
                 rev -= 1;
                 const ref = slice[rev];
-                if (ref.callable_contracts.len != 0) {
-                    try stack.append(allocator, .{ .span = ref.callable_contracts });
-                }
+                for (ref.ownedRefs()) |owned| if (owned.len != 0) try stack.append(allocator, .{ .span = owned });
                 switch (ref.resolution) {
                     .direct => |nested_node| try stack.append(allocator, .{ .node = nested_node }),
                     .structural => |structural| if (structural.generated_codec_derivation) |nested| {
@@ -56654,7 +56652,10 @@ const BodyContext = struct {
                 specEvidenceSelectsLocalProc(selectCallableContract(entry, dependent.callable_contract) orelse entry)
             else
                 false,
-            .direct_pending, .structural, .checked_error, .@"unreachable" => false,
+            .structural => |call| for (self.view.static_dispatch_plans.evidenceRefs(call.components)) |component| {
+                if (self.checkedEvidenceSelectsLocalProc(component)) break true;
+            } else false,
+            .direct_pending, .checked_error, .@"unreachable" => false,
         };
     }
 
@@ -56681,8 +56682,8 @@ const BodyContext = struct {
 
     fn checkedEvidenceSelectsLocalProc(self: *BodyContext, evidence: static_dispatch.CheckedEvidence) bool {
         const plans = self.view.static_dispatch_plans;
-        for (plans.evidence_refs.items()[evidence.callable_contracts.start..][0..evidence.callable_contracts.len]) |contract| {
-            if (self.checkedEvidenceSelectsLocalProc(contract)) return true;
+        for (evidence.ownedRefs()) |owned| {
+            for (plans.evidenceRefs(owned)) |ref| if (self.checkedEvidenceSelectsLocalProc(ref)) return true;
         }
         return switch (evidence.resolution) {
             .direct => |child| self.checkedEvidenceNodeSelectsLocalProc(child),

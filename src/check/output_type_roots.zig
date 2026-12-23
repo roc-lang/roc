@@ -95,7 +95,8 @@ pub fn forEachStaticDispatchTypeRoot(module_env: *const ModuleEnv, expr_idx: CIR
 }
 
 /// The roots of recorded codec requirements, scheme uses, platform invocations,
-/// and generated codec derivations.
+/// generated codec derivations, and the component comparisons of derived
+/// `is_eq`s and `to_hash`es.
 pub fn forEachRecordedTypeRoot(module_env: *const ModuleEnv, visitor: anytype) Allocator.Error!void {
     for (module_env.platform_requirement_solutions.items()) |solution| {
         try forEachPlatformRequirementTypeRoot(solution.solved_var, module_env.platformRequirementIdentityVars(solution), visitor);
@@ -107,6 +108,12 @@ pub fn forEachRecordedTypeRoot(module_env: *const ModuleEnv, visitor: anytype) A
     }
     for (module_env.scheme_use_pairs.items()) |pair| {
         try visitor.visit(@fromBackingInt(@intCast(pair.fresh_var)));
+    }
+    for (module_env.structural_components.items()) |component| {
+        // The callable's type holds the component, its first argument, too.
+        const child_fn_var: Var = @fromBackingInt(@intCast(component.child_fn_var));
+        try visitor.visit(child_fn_var);
+        try visitor.visit(module_env.structuralComponentVar(component));
     }
     for (module_env.generated_codec_derivations.items()) |derivation| {
         inline for (.{
