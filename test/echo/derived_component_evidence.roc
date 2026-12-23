@@ -1,0 +1,102 @@
+# Derived equality and hashing whose components' own methods need more than their types say
+
+# Equality that encodes its payload
+Coded(a) := [L(a)].{
+	is_eq = |Coded.L(x), Coded.L(y)| Json.to_str({ v: x }) == Json.to_str({ v: y })
+	to_hash = |Coded.L(x), hasher| Json.to_str({ v: x }).to_hash(hasher)
+}
+
+# Equality that calls a method of its payload
+Shown(a) := [S(a)].{
+	is_eq = |Shown.S(x), Shown.S(y)| x.to_str() == y.to_str()
+}
+
+Pair := [P(Coded(U8), U8)].{
+	is_eq : _
+	to_hash : _
+}
+
+Marked(a) := [M(Shown(a), U8)].{
+	is_eq : _
+}
+
+Tree(a) := [Node(a, List(Tree(a))), Leaf].{
+	is_eq : _
+	to_hash : _
+}
+
+Branch(a) := [Tip, Fork(Branch(a), Coded(a), Branch(a))].{
+	is_eq : _
+}
+
+# Two types that recur through each other, one through its own method
+Left := [F(U8, List(Right))].{
+	is_eq = |Left.F(a, xs), Left.F(b, ys)| Json.to_str({ a }) == Json.to_str({ a: b }) and xs == ys
+}
+
+Right := [B(Left, U8), E].{
+	is_eq : _
+}
+
+# A backing whose containers hold the component
+Table(a) := [T(Dict(Coded(a), U8), Set(Coded(a)))].{
+	is_eq : _
+}
+
+# Arguments that change once and then settle
+Turn(a) := [X(Coded(a), Turn(U8)), End].{
+	is_eq : _
+}
+
+Both(a, b) := [Both(a, b)].{
+	is_eq : _
+	to_hash : _
+}
+
+marked_same = |x, y| Marked.M(Shown.S(x), 1) == Marked.M(Shown.S(y), 1)
+
+lists_same : a, a -> Bool where [a.is_eq : a, a -> Bool]
+lists_same = |x, y| [x] == [y]
+
+count : List(k) -> U64 where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher]
+count = |ks| Set.from_list(ks).len()
+
+nested_count : List(k) -> U64 where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher]
+nested_count = |ks| count(ks.map(|k| Both.Both(k, [k])))
+
+tree = |a, b, c| Tree.Node(Coded.L(a), [Tree.Leaf, Tree.Node(Coded.L(b), [Tree.Node(Coded.L(c), [])])])
+
+held = { check: |x, y| lists_same(Marked.M(Shown.S(x), 1), Marked.M(Shown.S(y), 1)) and x != 9.U8 }
+
+line = |label, bools| echo!("${label}: ${Str.join_with(bools.map(Str.inspect), " ")}\n")
+
+main! = |_| {
+	line("direct", [Coded.L(1.U8) == Coded.L(1), Coded.L(1.U8) == Coded.L(2)])
+	line("structure", [{ a: Coded.L(1.U8), b: 1.U8 } == { a: Coded.L(2), b: 1 }, (Coded.L("s"), 1.U8) == (Coded.L("s"), 1)])
+	line("marker", [Pair.P(Coded.L(1), 2) == Pair.P(Coded.L(1), 2), Pair.P(Coded.L(1), 2) == Pair.P(Coded.L(3), 2)])
+	line("generic marker", [marked_same(1.U8, 1), marked_same(2.I64, 3)])
+	line("generic list", [lists_same([Coded.L(1.U8)], [Coded.L(1)]), lists_same({ a: Coded.L("s") }, { a: Coded.L("t") })])
+
+	fork = |n| Branch.Fork(Branch.Tip, Coded.L(1.U8), Branch.Fork(Branch.Tip, Coded.L(n), Branch.Tip))
+	line("recursive", [fork(2) == fork(2), fork(2) == fork(3)])
+	line("recursive list", [tree("a", "b", "c") == tree("a", "b", "c"), tree("a", "b", "c") == tree("a", "b", "d")])
+
+	right = |n| Right.B(Left.F(1, [Right.E, Right.B(Left.F(n, []), 2)]), 3)
+	line("mutual", [right(4) == right(4), right(4) == right(5)])
+
+	table = |k| Table.T(Dict.empty().insert(Coded.L(k), 1), Set.empty().insert(Coded.L(k)))
+	line("containers", [table("k") == table("k"), table("k") == table("j")])
+
+	turn = |s| Turn.X(Coded.L(s), Turn.X(Coded.L(1), Turn.End))
+	line("changing", [turn("a") == turn("a"), turn("a") == turn("b")])
+
+	check = held.check
+	line("constant", [check(1, 1), check(1, 2)])
+
+	keyed = Dict.empty().insert({ k: Coded.L(1.U8) }, "one").insert({ k: Coded.L(2) }, "two").insert({ k: Coded.L(1) }, "uno")
+	echo!("keys: ${keyed.len().to_str()} ${Str.inspect(keyed.get({ k: Coded.L(1) }))}\n")
+	trees = Set.empty().insert(tree(1.U8, 2, 3)).insert(tree(1, 2, 4)).insert(tree(1, 2, 3))
+	both = |n| Both.Both(Coded.L(n), { inner: Coded.L("t") })
+	echo!("sizes: ${trees.len().to_str()} ${count([both(1.U8), both(2), both(1)]).to_str()} ${nested_count([both("a"), both("a"), both("b")]).to_str()}\n")
+	Ok({})
+}

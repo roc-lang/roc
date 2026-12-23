@@ -1595,7 +1595,7 @@ pub const StaticDispatchCallPlan = struct {
 
 comptime {
     std.debug.assert(@sizeOf(StaticDispatchCallPlan) == 88);
-    std.debug.assert(@sizeOf(StoredEvidenceNode) == 136);
+    std.debug.assert(@sizeOf(StoredEvidenceNode) == 140);
     std.debug.assert(@sizeOf(EvidenceParamRecord) == 56);
     std.debug.assert(@sizeOf(MethodRegistryEntry) == 136);
 }
