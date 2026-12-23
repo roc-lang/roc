@@ -11497,6 +11497,70 @@ item type is the parts' type, so the caller's descriptor for the parts is
 the item descriptor that dictionary receives, and the iterator is
 constructed at `Iter`'s backing instantiated at that item type.
 
+### Derived Comparison Evidence
+
+A derived `is_eq` or `to_hash` compares or hashes a value's components. Where
+a component has a method of its own, that method can require more than its
+type says: `Foo(a) := [L(a)].{ is_eq = |x, y| Json.to_str(...) == ... }` needs
+an encoder for `a` in a format, with a number's defaulted type and a codec
+derivation chosen at one use. A component is therefore a dispatch like any
+other, exactly as if the program had written `x.component == y.component`:
+checking validates it, reports it when it is missing, and records its
+evidence, and no later stage selects its method again.
+
+- **Checking** gives each component of a derived comparison a relation of its
+  own and records it (`ModuleEnv.StructuralComponent`): the derived relation,
+  the component's relation, and the method both are of. The components of a
+  record, tuple, or tag union are its fields, items, and payloads, through any
+  nesting of such types. An application of a nominal with a derived marker
+  (`is_eq : _`) whose backing dispatches its components
+  (`derivedBackingDispatches`) is itself a relation, which holds the
+  components of its backing at the application's arguments. One comparison
+  derives each application once, and a repeat links to the relation the
+  application already has, so a recursive type's derivation is a cyclic graph
+  as finite as the type's applications.
+- **Publication** gives each derived comparison with components a derivation
+  contract, of the same form a generated codec has
+  (`GeneratedCodecDerivation` with the kind `equality` or `hash`), whose calls
+  are its components. A call resolves to a method target with its nested
+  evidence (`.callable`), to a component's own contract (`.structural`), to
+  what the enclosing scheme's caller supplies (`.forwarded`), or to a rejected
+  dispatch (`.checked_error`). Contracts share the codecs' content identity,
+  forwarding, storage in compile-time values, and importing.
+- **Sealing.** Most components need nothing their types do not say: the
+  method registry gives a type's method, and the method's requirements derive
+  from the request. `sealDerivations` drops every comparison call, and every
+  contract left with none, whose evidence its type determines, in one pass
+  over the graph of contracts and evidence nodes once every edge is final. An
+  evidence node records the same fact (`EvidenceNode.determined_by_type`). A
+  structural equality or hash resolution with no contract means precisely that
+  its operand's type determines every method it calls. An ordinary program
+  publishes no contract.
+
+A consumer derives a component from its type unless a contract it holds names
+the component, and then uses what the contract recorded.
+
+**Monotype** defers a derivation that has a contract until its operand's
+relations are produced, instantiates the contract once against the operand
+(`comparedComponents`), and looks up each component it reaches among the
+contract's by structural type identity (`InstGraph.sameType`, which relates
+nothing). A matched component calls the recorded target under the recorded
+evidence, or crashes where its dispatch was rejected. A forwarded component
+with a contract from its caller contributes that contract's components.
+Specializations are identified by the contract's content and its forwarded
+evidence, so the recursive calls of a recursive type's comparison share one.
+
+**Boxy** compares through descriptors, whose nominal types carry the methods
+that compare them. A body that compares under a contract gives the
+descriptor it compares with an override for each nominal type the contract
+names (`comparisonOverrides`), and a body that instantiates a scheme gives the
+descriptors it passes the overrides of the scheme's `is_eq` and `to_hash`
+evidence (`evidenceOverrides`), so a callee comparing a value of its type
+variable reaches the method its caller's evidence selected. The overrides of
+one contract in one scope are reserved before their methods are built, so a
+method that compares through the same contract captures the descriptor that
+holds it.
+
 ### Structural Serialization Methods
 
 Parsing and encoding are ordinary static-dispatch methods. Roc does not expose a
@@ -20958,7 +21022,9 @@ The closure has these seeds and propagation rules:
   descriptors from it.
 - **Propagation** (`StaticDescs.followDemand`) follows the walkers exactly. A
   nominal type with an override for the operation (its override scope's
-  callable where the scope names the type, otherwise its static override)
+  callable where the scope names the type, as the scope of a derived
+  comparison's contract names its components' types, otherwise its static
+  override)
   builds that one override callable and stops. A nominal type without one
   continues into its backing, except that inspection stops at an opaque type.
   Records, tuples (padding excluded), tag payloads, list items, box payloads,
@@ -21302,7 +21368,8 @@ context with the caller's frame or reconstructing it during restoration.
 Compiler-derived structural evidence (equality, hashing, inspection) is a
 callable over the dispatcher's descriptor: the dictionary for `[a.is_eq]` with
 a structural resolution is the runtime's descriptor-guided equality closed
-over `a`'s descriptor. Generated structural codec derivations are workers of
+over `a`'s descriptor, with the overrides of the resolution's contract when it
+has one (Derived Comparison Evidence). Generated structural codec derivations are workers of
 their own, lowered once per checked derivation with hidden descriptors for the
 derivation's type variables, and reached through dictionaries like any other
 target.
