@@ -2607,21 +2607,15 @@ pub const BuildEnv = struct {
         }
     }
 
-    fn remapSyntheticRootReport(self: *BuildEnv, report: *Report) Allocator.Error!void {
-        if (self.synthetic_root_original_path == null or self.synthetic_root_original_source == null) return;
-
+    /// Point `report` at the synthetic root's original source, whose lines
+    /// start at `original_line_starts`.
+    fn remapSyntheticRootReport(self: *BuildEnv, report: *Report, original_line_starts: []const u32) Allocator.Error!void {
         if (report.file) |file| {
             if (self.syntheticRootDisplayPath(file)) |original_path| try report.setFile(original_path);
         }
 
-        var original_line_starts = try base.RegionInfo.findLineStarts(self.gpa, self.synthetic_root_original_source.?);
-        defer original_line_starts.deinit(self.gpa);
         for (report.document.elements.items) |*element| {
-            try self.remapSyntheticRootDocumentElement(
-                &report.document,
-                element,
-                original_line_starts.items(),
-            );
+            try self.remapSyntheticRootDocumentElement(&report.document, element, original_line_starts);
         }
     }
 
@@ -2636,6 +2630,14 @@ pub const BuildEnv = struct {
 
         var noted_pkgs = std.StringHashMapUnmanaged(void){};
         defer noted_pkgs.deinit(self.gpa);
+
+        // The lines of a synthetic root's original source, which every report
+        // is remapped to.
+        var original_line_starts = if (self.synthetic_root_original_path != null and drained.len != 0)
+            if (self.synthetic_root_original_source) |source| try base.RegionInfo.findLineStarts(self.gpa, source) else null
+        else
+            null;
+        defer if (original_line_starts) |*line_starts| line_starts.deinit(self.gpa);
 
         var out = try self.gpa.alloc(DrainedModuleReports, drained.len);
         var i: usize = 0;
@@ -2665,8 +2667,8 @@ pub const BuildEnv = struct {
                 }
             }
 
-            for (drained[i].reports) |*report| {
-                try self.remapSyntheticRootReport(report);
+            if (original_line_starts) |line_starts| {
+                for (drained[i].reports) |*report| try self.remapSyntheticRootReport(report, line_starts.items());
             }
 
             out[i] = .{
