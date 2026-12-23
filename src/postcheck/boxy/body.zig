@@ -5945,7 +5945,7 @@ pub const Builder = struct {
     };
 
     /// The use or construction `site` makes of a generalized local.
-    fn siteLocalUse(self: *const Builder, site: ExprId) LocalFrameUse {
+    fn siteLocalUse(self: *Builder, site: ExprId) LocalFrameUse {
         return .{
             .subst = self.siteSubstitution(site),
             .evidence = self.view.view.static_dispatch_plans.siteEvidence(site) orelse &.{},
