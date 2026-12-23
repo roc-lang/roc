@@ -422,6 +422,12 @@ fn collectContainingRegionsFromExpr(
         .arrow_call => |d| {
             try collectContainingRegionsFromExpr(allocator, ast, d.left, target_offset, regions);
         },
+        .var_update_call => |v| {
+            try collectContainingRegionsFromExpr(allocator, ast, v.target, target_offset, regions);
+            for (ast.store.exprSlice(v.args)) |arg| {
+                try collectContainingRegionsFromExpr(allocator, ast, arg, target_offset, regions);
+            }
+        },
         inline .unary_op, .suffix_single_question => |u| {
             try collectContainingRegionsFromExpr(allocator, ast, u.expr, target_offset, regions);
         },
