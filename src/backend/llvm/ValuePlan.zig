@@ -289,6 +289,7 @@ fn lowLevelAccess(op: LowLevel) OpAccess {
         .str_split_on,
         .str_join_with,
         .str_from_parts,
+        .str_from_parts_borrowed,
         .str_inspect,
         .u8_to_str,
         .i8_to_str,
@@ -1009,7 +1010,7 @@ pub fn plan(
                 const arms = store.getStrMatchArms(s.arms);
                 for (0..arms.len) |i| try self.noteDeferredCaptures(store, s.source, GuardedList.at(arms, i).steps);
             },
-            .assign_low_level => |assign| if (assign.op == .str_from_parts) {
+            .assign_low_level => |assign| if (assign.op == .str_from_parts or assign.op == .str_from_parts_borrowed) {
                 self.max_str_parts = @max(self.max_str_parts, @as(u32, @intCast(assign.args.len)));
             },
             .assign_struct => |assign| {

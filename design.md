@@ -10623,7 +10623,10 @@ sums the lengths and copies each part into one string. It consumes the first
 part and borrows the others. When nothing else holds the first part's
 allocation, the others are appended to it, growing it by the same geometric
 step as `Str.concat`, so `$out = "${$out}, ${item}"` is linear; otherwise one
-small or heap string of exactly the total length is allocated. An empty segment
+small or heap string of exactly the total length is allocated. A first part
+that lives on after the literal could never be appended to, so ARC selects
+`str_from_parts_borrowed` for it, which borrows every part and needs no
+reference count traffic. An empty segment
 writes nothing, so it is not a part
 (`CheckedBodyStoreView.isEmptyStrSegment`); a literal that is one part is
 that part. The op takes any number of parts and every backend marshals them
@@ -30152,7 +30155,11 @@ before solving and never weakened:
 - low-level ops: each concrete operation's `RcEffect` is its signature; it is
   explicit static data on the op, never inferred. An ARC-only borrowed-result
   variant is likewise an explicit operation and signature, selected only by
-  the ARC rule above.
+  the ARC rule above. So is an ARC-only live-arguments variant
+  (`LowLevel.arcLiveArgsVariant`), which borrows every argument the source
+  operation consumes. Emission selects it when each of those arguments would
+  need a retain before the operation: the operation could then take none of
+  them over, and would only copy what it was given and release it.
 
 ### Interprocedural Solving
 

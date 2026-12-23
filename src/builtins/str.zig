@@ -1675,23 +1675,41 @@ pub fn strFromParts(parts: []const RocStr, update_mode: UpdateMode, roc_ops: *Ro
     var total: usize = 0;
     for (parts) |part| total +|= part.len();
     const first = parts[0];
-    var result = if (first.canReuseAllocation(update_mode))
-        first.reallocateForAppend(total, update_mode, roc_ops)
-    else fresh: {
-        var fresh = RocStr.allocate(total, roc_ops);
-        first.memcpy(fresh.asU8ptrMut());
-        first.decref(roc_ops);
-        break :fresh fresh;
-    };
-    const dest = result.asU8ptrMut();
-    var offset: usize = first.len();
-    for (parts[1..]) |part| {
-        const part_len = part.len();
-        // A part may be a seamless slice into the buffer `result` reuses.
-        @memmove(dest[offset..][0..part_len], part.asU8ptr()[0..part_len]);
-        offset += part_len;
+    if (first.canReuseAllocation(update_mode)) {
+        var grown = first.reallocateForAppend(total, update_mode, roc_ops);
+        const dest = grown.asU8ptrMut();
+        var offset: usize = first.len();
+        for (parts[1..]) |part| {
+            const part_len = part.len();
+            // A part may be a seamless slice into the buffer `grown` reuses.
+            @memmove(dest[offset..][0..part_len], part.asU8ptr()[0..part_len]);
+            offset += part_len;
+        }
+        return grown.uniqueResult(roc_ops);
     }
-    return result.uniqueResult(roc_ops);
+
+    const result = strWritingParts(parts, total, roc_ops);
+    first.decref(roc_ops);
+    return result;
+}
+
+/// `strFromParts` with every part borrowed: always one fresh small or heap
+/// string of exactly the total length.
+pub fn strFromPartsBorrowed(parts: []const RocStr, roc_ops: *RocOps) RocStr {
+    var total: usize = 0;
+    for (parts) |part| total +|= part.len();
+    return strWritingParts(parts, total, roc_ops);
+}
+
+inline fn strWritingParts(parts: []const RocStr, total: usize, roc_ops: *RocOps) RocStr {
+    var result = RocStr.allocate(total, roc_ops);
+    const dest = result.asU8ptrMut();
+    var offset: usize = 0;
+    for (parts) |part| {
+        part.memcpy(dest + offset);
+        offset += part.len();
+    }
+    return result;
 }
 
 test "strFromParts: small, big and empty parts, and one" {
@@ -1750,6 +1768,13 @@ test "strFromParts: appends to a first part nothing else holds, and copies a sha
     defer text.decref(ops);
     try std.testing.expectEqual(big_text.len + 2 * 4096, text.len());
     try std.testing.expect(moves < 32);
+
+    // Borrowed, a first part nothing else holds is left as it was.
+    const borrowed = strFromPartsBorrowed(&.{ text, RocStr.fromSliceSmall("!") }, ops);
+    defer borrowed.decref(ops);
+    try std.testing.expect(borrowed.asU8ptr() != text.asU8ptr());
+    try std.testing.expectEqual(text.len() + 1, borrowed.len());
+    try std.testing.expect(text.isUnique());
 
     // Another reference holds the first part: it keeps its bytes.
     const shared = reserve(RocStr.fromSlice(big_text, ops), 64, .Immutable, ops);

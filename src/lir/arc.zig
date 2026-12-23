@@ -3913,6 +3913,13 @@ const Inserter = struct {
                     if (borrowed_variant != null) {
                         step.low_level_selection = selected_op;
                     }
+                    if (assign.op.arcLiveArgsVariant()) |live_args_op| {
+                        // No unit moves into the operation, so it borrows.
+                        if (transfer.preserve_consumed_args == selected_effect.consume_args) {
+                            step.low_level_selection = live_args_op;
+                            step.preserve_consumed_args = 0;
+                        }
+                    }
                     const singles = [_]LIR.LocalId{assign.target};
                     try self.finishArcPlanStepDeaths(step, &segment.owned, &singles, assign.args, assign.next);
                 },
