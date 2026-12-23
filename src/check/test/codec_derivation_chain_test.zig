@@ -3,7 +3,6 @@
 //! generated codec makes the derivation that calls it require another. The
 //! chain is accepted when it recurs or ends, and rejected otherwise.
 
-const std = @import("std");
 const TestEnv = @import("TestEnv.zig");
 
 fn expectNoErrors(source: []const u8) TestEnv.TestEnvError!void {
