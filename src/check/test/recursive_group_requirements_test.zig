@@ -114,3 +114,32 @@ test "a recursive use that changes the type of a method its target shares is a t
 
     try test_env.assertOneTypeError("Type Mismatch");
 }
+
+test "a method that takes turns with a function can compare a number they share" {
+    var test_env = try TestEnv.init("Test",
+        \\Hop := [Hop].{
+        \\    enc = |_hop, n, a| if n == 0 Str.inspect(a) else bounce(n - 1, a)
+        \\}
+        \\bounce = |n, a| Hop.Hop.enc(n, a)
+        \\main = bounce(1.U64, "s")
+    );
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+}
+
+test "a local type's method calls back into the function that declares the type" {
+    var test_env = try TestEnv.init("Test",
+        \\show = |n, v| {
+        \\    Local := [L].{
+        \\        encoder_for = |encoding| |_local, state| Str.encoder_for(encoding)(relay(0), state)
+        \\    }
+        \\    if n == 0 Json.to_str({ v: v }) else Json.to_str({ inner: Local.L, v: v })
+        \\}
+        \\relay = |n| show(n, 41)
+        \\main = show(1.U8, "s")
+    );
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+}
