@@ -423,7 +423,7 @@ LocalTypeNestedScopesLib :: [].{
 			one : b
 			one = 1
 			here = Str.concat((n + one).to_str(), (x + seven).to_str())
-			if again Str.concat(here, step(7.U8, Bool.False)) else here
+			if (again) Str.concat(here, step(7.U8, Bool.False)) else here
 		}
 		Str.concat(step(3.I64, Bool.True), step(x, Bool.False))
 	}
