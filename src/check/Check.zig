@@ -672,7 +672,7 @@ pending_predeclared_scheme_uses: std.ArrayListUnmanaged(PendingPredeclaredScheme
 type_schemes: std.ArrayListUnmanaged(TypeScheme) = .empty,
 /// Local schemes leave the solver's active scope before module publication.
 /// Preserve their codec contracts for checked local-procedure bodies.
-retired_binding_scheme_codec_requirements: std.ArrayListUnmanaged(ModuleEnv.BindingSchemeCodecRequirement) = .empty,
+retired_binding_scheme_codec_requirements: std.ArrayListUnmanaged(RetiredBindingSchemeRequirement) = .empty,
 /// Active scheme lookup by stable source vars. Union-find representatives are
 /// deliberately not identities: unification may replace one at any time. Each
 /// binding explicitly registers its expression, pattern, and definition vars
@@ -1874,12 +1874,22 @@ tag_tail_closings: std.ArrayListUnmanaged(problem.TagTailClosing) = .empty,
 /// Every `match` and destructure whose exhaustiveness check would close a
 /// tag row that a pending method choice decides (design.md "Exhaustiveness
 /// Waits For Pending Method Choices"). Each recorded a provisional pending
-/// diagnostic where it was checked; the boundary that owns its rows, or the
-/// module's final pass, analyzes it once more against the settled type.
+/// diagnostic where it was checked. The sites here wait for a generalization
+/// boundary, which analyzes each once more against the types its method
+/// choices leave, or hands it to the enclosing one.
 postponed_exhaustiveness: std.ArrayListUnmanaged(PostponedExhaustiveness) = .empty,
-/// The lambdas enclosing each site in `postponed_exhaustiveness`, outermost
-/// first (`PostponedExhaustiveness.lambdas`).
+/// The postponed sites no generalization boundary is left to decide, which
+/// the module's final pass judges.
+module_end_exhaustiveness: std.ArrayListUnmanaged(PostponedExhaustiveness) = .empty,
+/// The lambdas enclosing each postponed site, outermost first
+/// (`PostponedExhaustiveness.lambdas`).
 postponed_exhaustiveness_lambdas: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty,
+/// The rows generalization boundaries quantified while a postponed site
+/// waited to decide them (`PostponedExhaustiveness.rows`).
+postponed_exhaustiveness_rows: std.ArrayListUnmanaged(PostponedRow) = .empty,
+/// The rows the exhaustiveness judgment that just ran left for a pending
+/// method choice to decide.
+waiting_exhaustiveness_rows: std.ArrayListUnmanaged(Var) = .empty,
 /// Every tag pattern of a user-written `match` branch, in check order. Each is
 /// judged once the module's types are settled (`reportPatternOnlyMatchTags`):
 /// whether its tag is still pattern-only depends on every later relation of
@@ -2443,7 +2453,10 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .tag_tail_closings = .keyed,
     .match_tag_patterns = .settled,
     .postponed_exhaustiveness = .boundary,
+    .module_end_exhaustiveness = .settled,
     .postponed_exhaustiveness_lambdas = .keyed,
+    .postponed_exhaustiveness_rows = .keyed,
+    .waiting_exhaustiveness_rows = .scratch,
     .useless_match_parts = .keyed,
     .matching_lambda_params = .settled,
     .effectful_lambda_bodies = .keyed,
@@ -9049,13 +9062,13 @@ fn exprHoistRoles(self: *Self, expr: CIR.Expr.Idx, want_binding_root: bool) Allo
         .e_num_from_numeral,
         .e_typed_num_from_numeral,
         => blk: {
-            const binding_root = want_binding_root and !self.exprHasDedicatedLiteralConversionRoot(expr);
+            const binding_root = want_binding_root and !self.literalBindingNeedsConversionRoot(expr);
             break :blk .{ .root = false, .cover = false, .binding_root = binding_root, .binding_value = binding_root };
         },
         .e_str => blk: {
             const str = self.cir.store.exprView(expr).e_str.decode();
             const interpolated = self.stringHasInterpolation(str.span);
-            const binding_root = want_binding_root and !self.exprHasDedicatedLiteralConversionRoot(expr);
+            const binding_root = want_binding_root and !self.literalBindingNeedsConversionRoot(expr);
             break :blk .{ .root = interpolated, .cover = interpolated, .binding_root = binding_root, .binding_value = binding_root };
         },
         // A tag with no payload is the same value as a zero-argument tag,
@@ -19550,6 +19563,16 @@ fn hoistedTopLevelDefForNode(module: *const ModuleEnv, node: CIR.Node.Idx) ?Hois
     return .{ .module = module, .def = def };
 }
 
+/// Whether the literal `expr`, the value of a binding just checked, is known
+/// to need a conversion root of its own. A later use or literal defaulting can
+/// still decide the type of an unannotated binding's literal. Such a binding is
+/// a candidate until then, and a root that reads it is kept or dropped at the
+/// settled type (`hoistedRootExprStep`).
+fn literalBindingNeedsConversionRoot(self: *Self, expr: CIR.Expr.Idx) bool {
+    if (!self.exprHasDedicatedLiteralConversionRoot(expr)) return false;
+    return self.types.resolveThroughAliases(ModuleEnv.varFrom(expr)).desc.content != .flex;
+}
+
 fn exprHasDedicatedLiteralConversionRoot(self: *Self, expr: CIR.Expr.Idx) bool {
     const node = ModuleEnv.nodeIdxFrom(expr);
     if (self.cir.numeralDispatchPlanForNode(node) != null) {
@@ -26009,6 +26032,7 @@ fn finishRecursiveGroupBoundary(self: *Self, defs: []const CIR.Def.Idx, member_r
         try self.generalizeRank(env, interfaces.items);
     }
     try self.captureEscapedSchemeDispatchRequirements(member_roots, env);
+    try self.shareGroupSchemeDispatchRequirements(member_roots, env);
     for (defs) |member_def_idx| {
         const member_def = self.cir.store.getDef(member_def_idx);
         const expr_var = ModuleEnv.varFrom(member_def.expr);
@@ -40543,7 +40567,7 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
         try self.judgeRecordDestructBinds(env);
         if (self.erroneous_value_exprs.contains(expr_idx)) return .done;
 
-        _ = try self.judgeMatchExhaustiveness(expr_idx, &.{}, env, .at_site);
+        _ = try self.judgeMatchExhaustiveness(expr_idx, null, env, .at_site);
     }
 
     // A match whose pattern matrix, guard contract, or branch result failed
@@ -40560,20 +40584,17 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
 /// Judge a `match`'s exhaustiveness and redundancy against its scrutinee
 /// type, close the inferred rows its branches cover, and record what is
 /// missing. `judgment` says where the judgment runs (`ExhaustivenessJudgment`),
-/// and `enclosing_lambdas` are a postponed match's own (`PostponedExhaustiveness`).
-fn judgeMatchExhaustiveness(self: *Self, expr_idx: CIR.Expr.Idx, enclosing_lambdas: []const CIR.Expr.Idx, env: *Env, judgment: ExhaustivenessJudgment) Allocator.Error!ExhaustivenessVerdict {
+/// and `postponed` is what a postponed match kept since its own check.
+fn judgeMatchExhaustiveness(self: *Self, expr_idx: CIR.Expr.Idx, postponed: ?PostponedSite, env: *Env, judgment: ExhaustivenessJudgment) Allocator.Error!ExhaustivenessVerdict {
     std.debug.assert(judgment != .settled);
+    std.debug.assert((postponed != null) == (judgment == .boundary or judgment == .module_end));
     const source: ProblemStore.ExhaustivenessSiteSource = .{ .match_expr = expr_idx };
 
     // A postponed match judges its binds again, since its scrutinee's rows
     // have changed since it was checked. A match a later relation retired,
     // which may no longer be a match expression, or whose scrutinee became
     // erroneous, has a type error of its own and is no longer analyzed.
-    const postponed = switch (judgment) {
-        .at_site, .settled => false,
-        .boundary, .module_end => true,
-    };
-    if (postponed) {
+    if (postponed != null) {
         try self.judgeRecordDestructBinds(env);
         if (self.cir.store.exprKind(expr_idx) == .e_runtime_error or self.erroneous_value_exprs.contains(expr_idx)) {
             self.problems.settlePendingStaticExhaustiveness(source, null);
@@ -40582,7 +40603,7 @@ fn judgeMatchExhaustiveness(self: *Self, expr_idx: CIR.Expr.Idx, enclosing_lambd
     }
     const match = self.cir.store.getExpr(expr_idx).e_match;
     const cond_var = ModuleEnv.varFrom(match.cond);
-    if (postponed and self.types.resolveVar(cond_var).desc.content == .err) {
+    if (postponed != null and self.types.resolveVar(cond_var).desc.content == .err) {
         self.problems.settlePendingStaticExhaustiveness(source, null);
         return .covered;
     }
@@ -40636,13 +40657,11 @@ fn judgeMatchExhaustiveness(self: *Self, expr_idx: CIR.Expr.Idx, enclosing_lambd
                 try branch_patterns.append(self.gpa, self.cir.store.getMatchBranchPattern(branch_pattern_idx).pattern);
             }
         }
-        if (!try self.closeFreeUncoveredPayloadVars(branch_patterns.items, cond_constructed_tags, enclosing_lambdas, env, match_region, &awaiting_payloads)) break attempt;
+        if (!try self.closeFreeUncoveredPayloadVars(branch_patterns.items, cond_constructed_tags, if (postponed) |site| site.lambdas else &.{}, env, match_region, &awaiting_payloads)) break attempt;
     };
 
-    var waiting_rows: std.ArrayListUnmanaged(Var) = .empty;
-    defer waiting_rows.deinit(self.gpa);
-    const awaits_choice = try self.exhaustivenessAwaitsMethodChoice(result, awaiting_payloads.items, cond_var, judgment, env, &waiting_rows);
-    try self.closeExhaustiveVars(result, waiting_rows.items, env, match_region, expr_idx);
+    const awaits_choice = try self.exhaustivenessAwaitsMethodChoice(result, awaiting_payloads.items, cond_var, judgment, env);
+    try self.closeExhaustiveVars(result, postponed, env, match_region, expr_idx);
     if (awaits_choice) {
         if (judgment == .at_site) {
             try self.postponeExhaustiveness(.{ .match = expr_idx }, env, match_region);
@@ -42167,15 +42186,24 @@ fn endExhaustivenessArena(self: *Self) void {
 }
 
 /// Close the inferred rows an exhaustiveness analysis covers, leaving each
-/// row in `waiting` for the pending method choice that decides it.
+/// row in `waiting_exhaustiveness_rows` for the pending method choice that
+/// decides it. Closing a row a postponed site's scheme quantified closes every
+/// use's copy of it too.
 fn closeExhaustiveVars(
     self: *Self,
     result: exhaustive.CheckResult,
-    waiting: []const Var,
+    postponed: ?PostponedSite,
     env: *Env,
     region: Region,
     match_expr: ?CIR.Expr.Idx,
 ) std.mem.Allocator.Error!void {
+    const waiting = self.waiting_exhaustiveness_rows.items;
+    // A use's copy is found by the class it copies, which closing changes.
+    var copied_rows: std.ArrayListUnmanaged(CopiedRow) = .empty;
+    defer copied_rows.deinit(self.gpa);
+    if (postponed) |site| {
+        if (result.ext_vars_to_close.len > waiting.len) try self.collectClosingRowCopies(site, result.ext_vars_to_close, waiting, env, &copied_rows);
+    }
     // An exhaustive match closes the inferred rows it covers, and a relation
     // may still lift them (design.md "Uncommitted Tag Tails"). The tail a
     // match closes records the match, and the row no branch covers with
@@ -42197,6 +42225,178 @@ fn closeExhaustiveVars(
         });
         try self.types.setTagTailClosing(empty_tu_var, closing);
     }
+    if (postponed) |site| try self.closeRowCopies(site.copies, &copied_rows, env);
+}
+
+/// A part of a tag row about to close, with the copies uses made of it.
+const CopiedRow = struct {
+    row: Var,
+    copies: collections.OptionalU32,
+};
+
+/// The copies the module's uses made of the quantified variables of the
+/// schemes they instantiated, read from the uses' recorded substitutions
+/// (`ModuleEnv.SchemeUseRecord`) when a judgment first closes a row a scheme
+/// quantified, and shared by the judgments of one pass.
+const SchemeUseCopies = struct {
+    /// The first use that can copy a row of the sites the pass judges.
+    first_use: u32,
+    indexed: bool = false,
+    /// The last recorded copy of each class.
+    by_source: collections.DenseMap(Var, u32),
+    copies: std.ArrayListUnmanaged(Copy) = .empty,
+
+    const Copy = struct {
+        var_: Var,
+        record: u32,
+        prev: collections.OptionalU32,
+    };
+
+    fn deinit(self: *SchemeUseCopies, gpa: Allocator) void {
+        self.by_source.deinit();
+        self.copies.deinit(gpa);
+    }
+
+    fn of(self: *const SchemeUseCopies, root: Var) collections.OptionalU32 {
+        return if (self.by_source.get(root)) |last| .some(last) else .none;
+    }
+};
+
+/// Index the copies the uses recorded since `copies.first_use` made of each
+/// variable that is, or is the tail of, a tag row.
+fn indexSchemeUseCopies(self: *Self, copies: *SchemeUseCopies, env: *Env) Allocator.Error!void {
+    if (copies.indexed) return;
+    copies.indexed = true;
+    // A use names the copies its deferred callables hold once it is linked.
+    try self.linkDeferredUsesFrom(env.rank());
+    const all_pairs = self.cir.scheme_use_pairs.items();
+    for (self.cir.scheme_uses.items()[copies.first_use..], copies.first_use..) |record, record_idx| {
+        for (all_pairs[record.pairs_start..][0..record.pairs_len]) |pair| {
+            if (pair.old_var == pair.fresh_var) continue;
+            const source = self.types.resolveVar(@fromBackingInt(pair.old_var));
+            switch (source.desc.content) {
+                .flex => {},
+                .structure => |flat| if (flat != .tag_union) continue,
+                .rigid, .alias, .field_presence, .err => continue,
+            }
+            const entry = try copies.by_source.getOrPut(source.var_);
+            const index: u32 = @intCast(copies.copies.items.len);
+            try copies.copies.append(self.gpa, .{
+                .var_ = @fromBackingInt(pair.fresh_var),
+                .record = @intCast(record_idx),
+                .prev = if (entry.found_existing) .some(entry.value_ptr.*) else .none,
+            });
+            entry.value_ptr.* = index;
+        }
+    }
+}
+
+/// List each part of the rows `site`'s scheme quantified that ends in one of
+/// `closing`, the tails its judgment is about to close, and that a use copied.
+fn collectClosingRowCopies(self: *Self, site: PostponedSite, closing: []const Var, waiting: []const Var, env: *Env, out: *std.ArrayListUnmanaged(CopiedRow)) Allocator.Error!void {
+    var next = site.rows;
+    while (next.get()) |row_idx| {
+        const postponed_row = self.postponed_exhaustiveness_rows.items[row_idx];
+        next = postponed_row.next;
+        const tail = self.tagRowTail(postponed_row.row);
+        const closes = for (closing) |closing_tail| {
+            if (self.types.resolveVar(closing_tail).var_ == tail and !varListContains(waiting, closing_tail)) break true;
+        } else false;
+        if (!closes) continue;
+        try self.indexSchemeUseCopies(site.copies, env);
+        try self.appendCopiedRowParts(postponed_row.row, site.copies, out);
+    }
+}
+
+/// List each part of the tag row `row`, from its head to its tail, that a use
+/// copied. A use copies the row as it stood when the use was checked, so the
+/// tail the row had then may have gained tags since.
+fn appendCopiedRowParts(self: *Self, row: Var, copies: *const SchemeUseCopies, out: *std.ArrayListUnmanaged(CopiedRow)) Allocator.Error!void {
+    var current = row;
+    var guard = types_mod.debug.IterationGuard.init("appendCopiedRowParts");
+    while (true) {
+        guard.tick();
+        const resolved = self.types.resolveVar(current);
+        const copied = copies.of(resolved.var_);
+        if (copied != .none) try out.append(self.gpa, .{ .row = resolved.var_, .copies = copied });
+        switch (resolved.desc.content) {
+            .alias => |alias| current = self.types.getAliasBackingVar(alias),
+            .structure => |flat| if (flat == .tag_union) {
+                current = flat.tag_union.ext;
+            } else return,
+            .flex, .rigid, .field_presence, .err => return,
+        }
+    }
+}
+
+/// Close every use's copy of each closed row in `rows`, and the copies later
+/// uses made of those copies: the patterns that close a definition's row run
+/// for every use of the definition, so no use may hold a tag they leave out.
+fn closeRowCopies(self: *Self, copies: *const SchemeUseCopies, rows: *std.ArrayListUnmanaged(CopiedRow), env: *Env) Allocator.Error!void {
+    while (rows.pop()) |copied| {
+        var next = copied.copies;
+        while (next.get()) |copy_idx| {
+            const copy = copies.copies.items[copy_idx];
+            next = copy.prev;
+            // Closing the copy changes the class its own copies are found by.
+            const own_copies = rows.items.len;
+            try self.appendCopiedRowParts(copy.var_, copies, rows);
+            if (!try self.closeRowCopy(copied.row, copy, env)) rows.shrinkRetainingCapacity(own_copies);
+        }
+    }
+}
+
+/// Close a use's copy of the closed row `source` as `source` is closed.
+/// Returns false when the use gave its copy a tag `source` lacks, which is a
+/// type mismatch of that use: its copy is then erroneous.
+fn closeRowCopy(self: *Self, source: Var, copy: SchemeUseCopies.Copy, env: *Env) Allocator.Error!bool {
+    const copy_tail = self.types.resolveVar(self.tagRowTail(copy.var_));
+    switch (copy_tail.desc.content) {
+        .flex => {},
+        .structure => |flat| if (flat != .empty_tag_union) return true,
+        .rigid, .alias, .field_presence, .err => return true,
+    }
+    const closed = try self.freshUncommittedTagTail(env, self.getRegionAt(copy.var_));
+    try self.types.carryTagTailClosing(self.tagRowTail(source), closed);
+    if (self.tagRowTagsWithin(copy.var_, source)) {
+        if (copy_tail.desc.content == .flex) _ = try self.unify(copy_tail.var_, closed, env);
+        return true;
+    }
+
+    const relation = try self.runUnify(closed, copy.var_, env, &ownedRelationOptions(.none, .construction, .ordinary, .none));
+    std.debug.assert(!relation.isAccepted());
+    // The report names the whole type the use gave the definition beside the
+    // definition's own.
+    const record = self.cir.scheme_uses.items()[copy.record];
+    const is_value_use = record.slot_kind == @backingInt(ModuleEnv.SchemeUseRecord.Slot.value_use);
+    const use_var: Var = @fromBackingInt(if (is_value_use) record.node_idx else record.slot_data);
+    const problem_idx = try self.appendTypeMismatch(use_var, @fromBackingInt(record.scheme_root), .none);
+    self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.actual_region = self.getRegionAt(use_var);
+    if (record.node_idx != 0) try self.markErroneousValueExpr(@fromBackingInt(record.node_idx));
+    try self.markErroneous(copy.var_);
+    return false;
+}
+
+/// Whether the row `other` has every tag of the row `row`.
+fn tagRowTagsWithin(self: *const Self, row: Var, other: Var) bool {
+    var current = row;
+    while (self.tagRowPart(current)) |part| {
+        for (self.types.getTagsSlice(part.tags).items(.name)) |name| {
+            if (!self.tagRowHasTag(other, name)) return false;
+        }
+        current = part.ext;
+    }
+    return true;
+}
+
+/// The tag union segment `var_` is, through aliases, or null when the row it
+/// is part of ends there.
+fn tagRowPart(self: *const Self, var_: Var) ?types_mod.TagUnion {
+    const resolved = self.types.resolveThroughAliases(var_);
+    return switch (resolved.desc.content) {
+        .structure => |flat| if (flat == .tag_union) flat.tag_union else null,
+        .flex, .rigid, .alias, .field_presence, .err => null,
+    };
 }
 
 fn appendUniqueIdent(gpa: std.mem.Allocator, out: *std.ArrayList(Ident.Idx), ident: Ident.Idx) Allocator.Error!void {
@@ -42344,11 +42544,13 @@ fn closeFreeUncoveredPayloadVars(self: *Self, patterns: []const CIR.Pattern.Idx,
 /// Append the signature of every pending method choice that can decide a
 /// variable `roots` reach: a static-dispatch constraint on a variable they
 /// reach, the constraints of every receiver whose method choice is still
-/// open (`pendingMethodReceivers`), every constraint deferred to a
+/// open (`pendingMethodReceivers`), every requirement a use copied for such a
+/// receiver and holds apart from it, every constraint deferred to a
 /// generalization boundary, and every generated-codec relation parked for
 /// finalization. A pending method choice decides every variable its
 /// signature mentions.
 fn appendPendingMethodChoiceSignatures(self: *Self, roots: []const Var, env: *Env, signature_vars: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
+    try self.linkPendingMethodChoices();
     {
         var roots_reach: collections.DenseMapUnmanaged(Var, void) = .empty;
         defer roots_reach.deinit(self.gpa);
@@ -42360,13 +42562,89 @@ fn appendPendingMethodChoiceSignatures(self: *Self, roots: []const Var, env: *En
         try signature_vars.append(self.gpa, receiver);
         try self.appendReceiverConstraintSignatures(receiver, signature_vars);
     }
+    for (self.pending_scheme_requirement_dispatchers.items) |dispatcher_idx| {
+        const dispatcher = self.instantiation_dispatchers.items[dispatcher_idx];
+        if (dispatcher.deferred_enqueued) continue;
+        try signature_vars.append(self.gpa, dispatcher.dispatcher_var);
+        try self.appendConstraintSignatures(dispatcher.constraints, signature_vars);
+    }
     for (env.deferred_static_dispatch_constraints.items()) |deferred| {
         try signature_vars.append(self.gpa, deferred.var_);
-        for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |constraint| try signature_vars.append(self.gpa, constraint.fn_var);
+        try self.appendConstraintSignatures(deferred.constraints, signature_vars);
     }
     for (self.final_codec_dispatch_constraints.items) |parked| {
         try signature_vars.append(self.gpa, parked.dispatcher_var);
         try signature_vars.append(self.gpa, parked.constraint.fn_var);
+    }
+}
+
+/// Append the signature of every pending method choice an enclosing scope
+/// makes: one whose receiver is at a lower rank than this boundary's, so this
+/// boundary does not quantify it. The signature's own variables can be ones
+/// this boundary quantifies, or one inside it did. The ranks of the enclosing
+/// scopes' variables must already have reached what they hold
+/// (`Generalizer.adjustEscapes`).
+fn appendEnclosingMethodChoiceSignatures(self: *Self, env: *Env, signature_vars: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
+    for (try self.pendingMethodReceivers()) |receiver| {
+        if (self.enclosingScopeDecides(receiver, env)) try self.appendReceiverConstraintSignatures(receiver, signature_vars);
+    }
+    for (self.pending_scheme_requirement_dispatchers.items) |dispatcher_idx| {
+        const dispatcher = self.instantiation_dispatchers.items[dispatcher_idx];
+        if (dispatcher.deferred_enqueued or !self.enclosingScopeDecides(dispatcher.dispatcher_var, env)) continue;
+        try self.appendConstraintSignatures(dispatcher.constraints, signature_vars);
+    }
+    for (env.deferred_static_dispatch_constraints.items()) |deferred| {
+        if (self.enclosingScopeDecides(deferred.var_, env)) try self.appendConstraintSignatures(deferred.constraints, signature_vars);
+    }
+}
+
+/// Whether `receiver` is an unresolved variable of a scope enclosing this
+/// boundary's.
+fn enclosingScopeDecides(self: *const Self, receiver: Var, env: *const Env) bool {
+    const resolved = self.types.resolveVar(receiver);
+    return switch (resolved.desc.content) {
+        .flex, .rigid => resolved.desc.rank != .generalized and @backingInt(resolved.desc.rank) < @backingInt(env.rank()),
+        .alias, .structure, .field_presence, .err => false,
+    };
+}
+
+fn appendConstraintSignatures(self: *Self, constraints: StaticDispatchConstraint.SafeList.Range, signature_vars: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
+    for (self.types.sliceStaticDispatchConstraints(constraints)) |constraint| try signature_vars.append(self.gpa, constraint.fn_var);
+}
+
+/// Link the deferred callables of every use that still has a method choice to
+/// make: until then the signature of its choice is a placeholder that mentions
+/// nothing (design.md "Deferred requirement callables").
+fn linkPendingMethodChoices(self: *Self) Allocator.Error!void {
+    if (self.uses_with_deferred_callables.items.len == 0) return;
+    var linked: usize = 0;
+    while (true) {
+        // Linking a use can record receivers of its own, after these.
+        const receivers = try self.pendingMethodReceivers();
+        if (linked == receivers.len) break;
+        for (linked..receivers.len) |index| {
+            const constraints = switch (self.types.resolveVar(self.pending_method_receivers.items[index]).desc.content) {
+                .flex => |flex| flex.constraints,
+                .rigid => |rigid| rigid.constraints,
+                .alias, .structure, .field_presence, .err => continue,
+            };
+            try self.linkConstraintUses(constraints);
+        }
+        linked = receivers.len;
+    }
+    var index: usize = 0;
+    while (index < self.pending_scheme_requirement_dispatchers.items.len) : (index += 1) {
+        try self.linkConstraintUses(self.instantiation_dispatchers.items[self.pending_scheme_requirement_dispatchers.items[index]].constraints);
+    }
+}
+
+/// Link the deferred callables of every use that owns one of `constraints`.
+fn linkConstraintUses(self: *Self, constraints: StaticDispatchConstraint.SafeList.Range) Allocator.Error!void {
+    var remaining = self.types.static_dispatch_constraints.iterRange(constraints);
+    while (remaining.next()) |constraint| {
+        const use_idx = self.use_instance_by_fn_var.get(constraint.fn_var) orelse continue;
+        if (self.use_instances.items[use_idx].state == .replayed) continue;
+        try self.linkUseCallables(.checker, use_idx);
     }
 }
 
@@ -42378,7 +42656,7 @@ fn appendReceiverConstraintSignatures(self: *Self, receiver: Var, signature_vars
         .rigid => |rigid| rigid.constraints,
         .alias, .structure, .field_presence, .err => return,
     };
-    for (self.types.sliceStaticDispatchConstraints(constraints)) |constraint| try signature_vars.append(self.gpa, constraint.fn_var);
+    try self.appendConstraintSignatures(constraints, signature_vars);
 }
 
 /// The receivers whose method choice is still open: a dispatch-constrained
@@ -42525,7 +42803,7 @@ fn checkDestructureExhaustiveness(
     region: Region,
 ) std.mem.Allocator.Error!bool {
     if (!try self.patternNeedsExhaustiveness(pattern_idx)) return false;
-    return switch (try self.judgePatternExhaustiveness(pattern_idx, value_var, value_expr_idx, &.{}, env, region, .at_site)) {
+    return switch (try self.judgePatternExhaustiveness(pattern_idx, value_var, value_expr_idx, null, env, region, .at_site)) {
         .covered => false,
         .uncovered, .waiting => true,
     };
@@ -42545,6 +42823,13 @@ const PostponedExhaustiveness = struct {
     /// The callers of each choose what its signature reaches, so no judgment
     /// of the site closes a payload variable found there.
     lambdas: struct { start: usize, len: usize },
+    /// How many scheme uses were recorded when the site was checked. A use of
+    /// a scheme that quantifies one of the site's rows is recorded later.
+    first_use: u32,
+    /// The rows a boundary quantified while the site waited to decide them,
+    /// chained in `postponed_exhaustiveness_rows`. Each later use of that
+    /// boundary's scheme has its own copy of them.
+    rows: collections.OptionalU32 = .none,
 
     const Site = union(enum) {
         match: CIR.Expr.Idx,
@@ -42554,6 +42839,19 @@ const PostponedExhaustiveness = struct {
             value_var: Var,
         },
     };
+};
+
+/// One row of `PostponedExhaustiveness.rows`.
+const PostponedRow = struct {
+    row: Var,
+    next: collections.OptionalU32,
+};
+
+/// What a postponed site's judgment reads of its `PostponedExhaustiveness`.
+const PostponedSite = struct {
+    lambdas: []const CIR.Expr.Idx,
+    rows: collections.OptionalU32,
+    copies: *SchemeUseCopies,
 };
 
 /// Where an exhaustiveness judgment runs, which decides what it does with a
@@ -42566,8 +42864,9 @@ const ExhaustivenessJudgment = enum {
     /// A check made once every definition's types have settled.
     settled,
     /// A postponed site judged at a generalization boundary: the boundary
-    /// decides a row it quantifies, and a row at an enclosing rank keeps the
-    /// site waiting for the boundary that owns it.
+    /// decides a row its own method choices decide, and a row an enclosing
+    /// scope owns, or whose method an enclosing scope's receiver chooses,
+    /// keeps the site waiting for that scope's boundary.
     boundary,
     /// A postponed site judged by the module's final pass, after every method
     /// choice the module makes.
@@ -42589,8 +42888,9 @@ const ExhaustivenessVerdict = enum {
 /// values uncovered, a payload variable that only that choice kept from
 /// closing (`awaiting_payloads`). Deciding either from the patterns alone
 /// would decide a type the method's signature decides (design.md
-/// "Exhaustiveness Waits For Pending Method Choices"). The rows such a choice
-/// decides go to `waiting_rows`; every other row is the patterns' to close.
+/// "Exhaustiveness Waits For Pending Method Choices"). Sets
+/// `waiting_exhaustiveness_rows` to the rows such a choice decides; every
+/// other row is the patterns' to close.
 fn exhaustivenessAwaitsMethodChoice(
     self: *Self,
     result: exhaustive.CheckResult,
@@ -42598,21 +42898,31 @@ fn exhaustivenessAwaitsMethodChoice(
     scrutinee: Var,
     judgment: ExhaustivenessJudgment,
     env: *Env,
-    waiting_rows: *std.ArrayListUnmanaged(Var),
 ) Allocator.Error!bool {
+    const waiting_rows = &self.waiting_exhaustiveness_rows;
+    waiting_rows.clearRetainingCapacity();
     switch (judgment) {
         .settled, .module_end => return false,
         .at_site, .boundary => {},
     }
-    var awaits = false;
-    if (!result.is_exhaustive) {
-        for (awaiting_payloads) |payload| if (self.methodChoiceKeepsWaiting(payload, judgment, env)) {
-            awaits = true;
-        };
-    }
-    if (result.ext_vars_to_close.len == 0) return awaits;
+    const payloads: []const Var = if (result.is_exhaustive) &.{} else awaiting_payloads;
+    if (payloads.len == 0 and result.ext_vars_to_close.len == 0) return false;
     var signature_vars: std.ArrayListUnmanaged(Var) = .empty;
     defer signature_vars.deinit(self.gpa);
+    // Every variable an enclosing scope's method choice decides. A site's own
+    // check waits for every choice, so it does not ask whose the choice is.
+    var enclosing: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer enclosing.deinit(self.gpa);
+    if (judgment == .boundary) {
+        try self.appendEnclosingMethodChoiceSignatures(env, &signature_vars);
+        try self.collectReachedVars(signature_vars.items, &enclosing);
+        signature_vars.clearRetainingCapacity();
+    }
+    var awaits = false;
+    for (payloads) |payload| {
+        if (judgment == .at_site or self.enclosingScopeKeeps(payload, &enclosing, env)) awaits = true;
+    }
+    if (result.ext_vars_to_close.len == 0) return awaits;
     try self.appendPendingMethodChoiceSignatures(&.{scrutinee}, env, &signature_vars);
     if (signature_vars.items.len == 0) return awaits;
     var decided: collections.DenseMapUnmanaged(Var, void) = .empty;
@@ -42620,25 +42930,24 @@ fn exhaustivenessAwaitsMethodChoice(
     try self.collectReachedVars(signature_vars.items, &decided);
     for (result.ext_vars_to_close) |row| {
         const resolved = self.types.resolveVar(row);
-        if (!decided.contains(resolved.var_) or !self.methodChoiceKeepsWaiting(resolved.var_, judgment, env)) continue;
+        if (!decided.contains(resolved.var_)) continue;
+        if (judgment == .boundary and !self.enclosingScopeKeeps(resolved.var_, &enclosing, env)) continue;
         try waiting_rows.append(self.gpa, row);
         awaits = true;
     }
     return awaits;
 }
 
-/// Whether a judgment waits for the pending method choice that decides
-/// `decided`. The site's own check always waits. A boundary decides what it
-/// quantifies, since a choice still pending there stays pending into the
-/// scheme as a `where` requirement; a variable at an enclosing rank waits for
-/// the boundary that owns it.
-fn methodChoiceKeepsWaiting(self: *Self, decided: Var, judgment: ExhaustivenessJudgment, env: *Env) bool {
-    return switch (judgment) {
-        .at_site => true,
-        .boundary => !env.var_pool.generalizesInnermostScope() or
-            @backingInt(self.types.resolveVar(decided).desc.rank) < @backingInt(env.rank()),
-        .settled, .module_end => false,
-    };
+/// Whether a boundary leaves `decided`, a variable a pending method choice
+/// decides, to an enclosing scope: it is that scope's variable, or that
+/// scope's receiver chooses the method (`enclosing`), even though this
+/// boundary quantifies the variable. A choice on a receiver this boundary
+/// quantifies is one its scheme's callers make, through a `where`
+/// requirement, so the boundary decides what such a choice decides.
+fn enclosingScopeKeeps(self: *const Self, decided: Var, enclosing: *const collections.DenseMapUnmanaged(Var, void), env: *const Env) bool {
+    const resolved = self.types.resolveVar(decided);
+    if (enclosing.contains(resolved.var_)) return true;
+    return resolved.desc.rank != .generalized and @backingInt(resolved.desc.rank) < @backingInt(env.rank());
 }
 
 /// Judge one pattern in an irrefutable binding position against its
@@ -42646,19 +42955,20 @@ fn methodChoiceKeepsWaiting(self: *Self, decided: Var, judgment: ExhaustivenessJ
 /// payload variables close, and the tags it constructs are known when it is a
 /// tag construction. Function parameters and iterator items have no such
 /// expression, are judged once types have settled, and must cover every
-/// inhabitant of their type. `enclosing_lambdas` are a postponed
-/// destructure's own (`PostponedExhaustiveness`).
+/// inhabitant of their type. `postponed` is what a postponed destructure kept
+/// since its own check.
 fn judgePatternExhaustiveness(
     self: *Self,
     pattern_idx: CIR.Pattern.Idx,
     value_var: Var,
     value_expr_idx: ?CIR.Expr.Idx,
-    enclosing_lambdas: []const CIR.Expr.Idx,
+    postponed: ?PostponedSite,
     env: *Env,
     region: Region,
     judgment: ExhaustivenessJudgment,
 ) std.mem.Allocator.Error!ExhaustivenessVerdict {
     std.debug.assert((judgment == .settled) == (value_expr_idx == null));
+    std.debug.assert((postponed != null) == (judgment == .boundary or judgment == .module_end));
     const source: ProblemStore.ExhaustivenessSiteSource = .{ .destructure_pattern = pattern_idx };
 
     // Same reasoning as the match-expression analysis site: the analysis and
@@ -42703,14 +43013,12 @@ fn judgePatternExhaustiveness(
         };
         if (attempt.is_exhaustive or closed_free_payloads) break attempt;
         closed_free_payloads = true;
-        if (!try self.closeFreeUncoveredPayloadVars(&.{pattern_idx}, value_constructed_tags, enclosing_lambdas, env, region, &awaiting_payloads)) break attempt;
+        if (!try self.closeFreeUncoveredPayloadVars(&.{pattern_idx}, value_constructed_tags, if (postponed) |site| site.lambdas else &.{}, env, region, &awaiting_payloads)) break attempt;
     };
 
     const empirical_region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(pattern_idx));
-    var waiting_rows: std.ArrayListUnmanaged(Var) = .empty;
-    defer waiting_rows.deinit(self.gpa);
-    const awaits_choice = try self.exhaustivenessAwaitsMethodChoice(result, awaiting_payloads.items, value_var, judgment, env, &waiting_rows);
-    try self.closeExhaustiveVars(result, waiting_rows.items, env, region, null);
+    const awaits_choice = try self.exhaustivenessAwaitsMethodChoice(result, awaiting_payloads.items, value_var, judgment, env);
+    try self.closeExhaustiveVars(result, postponed, env, region, null);
     if (awaits_choice) {
         if (judgment == .at_site) {
             try self.postponeExhaustiveness(.{ .destructure = .{ .pattern = pattern_idx, .value_expr = value_expr_idx.?, .value_var = value_var } }, env, region);
@@ -42766,42 +43074,89 @@ fn formatMissingPatterns(self: *Self, missing: []const exhaustive.Pattern) Alloc
 fn postponeExhaustiveness(self: *Self, site: PostponedExhaustiveness.Site, env: *Env, region: Region) Allocator.Error!void {
     const start = self.postponed_exhaustiveness_lambdas.items.len;
     for (self.return_constraint_frames.items) |frame| try self.postponed_exhaustiveness_lambdas.append(self.gpa, frame.lambda);
-    try self.postponed_exhaustiveness.append(self.gpa, .{
+    const rank = env.rank();
+    const sites = if (rank == .outermost) &self.module_end_exhaustiveness else &self.postponed_exhaustiveness;
+    try sites.append(self.gpa, .{
         .site = site,
-        .rank = env.rank(),
+        .rank = rank,
         .region = region,
         .lambdas = .{ .start = start, .len = self.return_constraint_frames.items.len },
+        .first_use = @intCast(self.cir.scheme_uses.items().len),
     });
 }
 
-/// Judge every postponed exhaustiveness site this point owns
-/// (`postponed_exhaustiveness`). A generalization boundary judges the sites
-/// at its rank or deeper before it generalizes, after its pending method
-/// choices are made; a site whose rows a still-pending choice decides at an
-/// enclosing rank stays for that rank's boundary. The module's final pass
-/// judges every site that remains.
-fn judgePostponedExhaustiveness(self: *Self, judgment: ExhaustivenessJudgment, env: *Env) Allocator.Error!void {
-    std.debug.assert(judgment == .boundary or judgment == .module_end);
-    var index: usize = 0;
-    while (index < self.postponed_exhaustiveness.items.len) {
-        const postponed = self.postponed_exhaustiveness.items[index];
-        if (judgment == .boundary and @backingInt(postponed.rank) < @backingInt(env.rank())) {
-            index += 1;
-            continue;
+/// Judge every postponed exhaustiveness site at this generalization
+/// boundary's rank or deeper, before it generalizes and after its pending
+/// method choices are made. A site that must wait for an enclosing scope's
+/// method choice goes to the enclosing boundary, or to the module's final
+/// pass when there is none, along with the rows this boundary quantifies.
+fn judgePostponedExhaustivenessAtBoundary(self: *Self, env: *Env) Allocator.Error!void {
+    // A scope that quantifies nothing leaves its sites to the scope that
+    // quantifies its variables.
+    if (!env.var_pool.generalizesInnermostScope()) return;
+    const rank = env.rank();
+    var copies: SchemeUseCopies = .{
+        .first_use = for (self.postponed_exhaustiveness.items) |postponed| {
+            if (@backingInt(postponed.rank) >= @backingInt(rank)) break postponed.first_use;
+        } else return,
+        .by_source = .init(self.gpa),
+    };
+    defer copies.deinit(self.gpa);
+    try self.generalizer.adjustEscapes(&env.var_pool);
+
+    var kept: usize = 0;
+    for (0..self.postponed_exhaustiveness.items.len) |index| {
+        var postponed = self.postponed_exhaustiveness.items[index];
+        if (@backingInt(postponed.rank) >= @backingInt(rank)) {
+            switch (try self.judgePostponedSite(postponed, &copies, .boundary, env)) {
+                .covered, .uncovered => continue,
+                .waiting => {},
+            }
+            for (self.waiting_exhaustiveness_rows.items) |waiting_row| {
+                const row = self.types.resolveVar(waiting_row);
+                if (row.desc.rank != rank) continue;
+                const row_idx = try collections.nextBiasedId(self.postponed_exhaustiveness_rows.items.len);
+                try self.postponed_exhaustiveness_rows.append(self.gpa, .{ .row = row.var_, .next = postponed.rows });
+                postponed.rows = .some(row_idx);
+            }
+            postponed.rank = rank.prev();
+            if (postponed.rank == .outermost) {
+                try self.module_end_exhaustiveness.append(self.gpa, postponed);
+                continue;
+            }
         }
-        const enclosing_lambdas = self.postponed_exhaustiveness_lambdas.items[postponed.lambdas.start..][0..postponed.lambdas.len];
-        const verdict = switch (postponed.site) {
-            .match => |match_expr| try self.judgeMatchExhaustiveness(match_expr, enclosing_lambdas, env, judgment),
-            .destructure => |destructure| try self.judgePatternExhaustiveness(destructure.pattern, destructure.value_var, destructure.value_expr, enclosing_lambdas, env, postponed.region, judgment),
-        };
-        switch (verdict) {
-            .waiting => index += 1,
-            // Judging a site can relate types, but never postpones another,
-            // so removing by index keeps the list's order.
-            .covered, .uncovered => _ = self.postponed_exhaustiveness.orderedRemove(index),
-        }
+        self.postponed_exhaustiveness.items[kept] = postponed;
+        kept += 1;
     }
-    if (judgment == .module_end) std.debug.assert(self.postponed_exhaustiveness.items.len == 0);
+    self.postponed_exhaustiveness.shrinkRetainingCapacity(kept);
+}
+
+/// Judge every postponed exhaustiveness site that remains, once every method
+/// choice the module makes is done.
+fn judgePostponedExhaustivenessAtModuleEnd(self: *Self, env: *Env) Allocator.Error!void {
+    try self.module_end_exhaustiveness.appendSlice(self.gpa, self.postponed_exhaustiveness.items);
+    self.postponed_exhaustiveness.clearRetainingCapacity();
+    var first_use: u32 = std.math.maxInt(u32);
+    for (self.module_end_exhaustiveness.items) |postponed| first_use = @min(first_use, postponed.first_use);
+    var copies: SchemeUseCopies = .{ .first_use = first_use, .by_source = .init(self.gpa) };
+    defer copies.deinit(self.gpa);
+    for (self.module_end_exhaustiveness.items) |postponed| {
+        const verdict = try self.judgePostponedSite(postponed, &copies, .module_end, env);
+        std.debug.assert(verdict != .waiting);
+    }
+    self.module_end_exhaustiveness.clearRetainingCapacity();
+}
+
+fn judgePostponedSite(self: *Self, postponed: PostponedExhaustiveness, copies: *SchemeUseCopies, judgment: ExhaustivenessJudgment, env: *Env) Allocator.Error!ExhaustivenessVerdict {
+    const site: PostponedSite = .{
+        .lambdas = self.postponed_exhaustiveness_lambdas.items[postponed.lambdas.start..][0..postponed.lambdas.len],
+        .rows = postponed.rows,
+        .copies = copies,
+    };
+    return switch (postponed.site) {
+        .match => |match_expr| try self.judgeMatchExhaustiveness(match_expr, site, env, judgment),
+        .destructure => |destructure| try self.judgePatternExhaustiveness(destructure.pattern, destructure.value_var, destructure.value_expr, site, env, postponed.region, judgment),
+    };
 }
 
 /// The display name of the non-exhaustive nominal type whose unlisted tags
@@ -42849,7 +43204,7 @@ fn checkPatternExhaustivenessWithoutValue(
 
     const value_var = ModuleEnv.varFrom(pattern_idx);
     const region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(pattern_idx));
-    _ = try self.judgePatternExhaustiveness(pattern_idx, value_var, null, &.{}, env, region, .settled);
+    _ = try self.judgePatternExhaustiveness(pattern_idx, value_var, null, null, env, region, .settled);
 }
 
 // stmts //
@@ -47565,7 +47920,7 @@ fn pendingAccessJudgmentCounts(self: *const Self) PendingAccessJudgmentCounts {
 fn judgePendingAccessesAtBoundary(self: *Self, env: *Env) std.mem.Allocator.Error!void {
     try self.judgeFieldKindsAtBoundary(env);
     try self.judgeTupleAccessesAtBoundary(env);
-    try self.judgePostponedExhaustiveness(.boundary, env);
+    try self.judgePostponedExhaustivenessAtBoundary(env);
 }
 
 fn judgeRecordUpdates(self: *Self, env: *Env) std.mem.Allocator.Error!void {
@@ -49229,7 +49584,7 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
     // matches and destructures that waited for one are judged against the
     // settled types, and the rows they close are closed before any method on
     // a plain tag union is decided below.
-    try self.judgePostponedExhaustiveness(.module_end, env);
+    try self.judgePostponedExhaustivenessAtModuleEnd(env);
 
     // Every definition has reached its boundary, so the methods called on the
     // plain records and tag unions still waiting are decided now, against
@@ -50897,7 +51252,9 @@ fn nestedTemplateEscapes(
 /// has been decided from the uses' records. Every dispatch the nested body
 /// makes through the template then names the receiver's one published
 /// requirement of that method. The live requirement holds an instance of the
-/// template, so the identification always establishes.
+/// template, so the identification establishes unless a rejected use left that
+/// instance erroneous (`closeRowCopy`). The nested body's dispatch then has no
+/// requirement to name and is rejected with the use.
 ///
 /// Identifying a template identifies the nested definition's variables its
 /// callable mentions with the ones a use gave them. Such a variable then
@@ -50932,8 +51289,13 @@ fn identifyReplacedTemplates(self: *Self, env: *Env) Allocator.Error!void {
 
     for (self.replaced_templates.items) |replaced| {
         if (self.types.resolveVar(replaced.template_fn_var).var_ == self.types.resolveVar(replaced.live_fn_var).var_) continue;
-        const identified = try self.unifyEquivalentGeneralizedCallables(replaced.live_fn_var, replaced.template_fn_var, env);
-        std.debug.assert(identified);
+        if (try self.unifyEquivalentGeneralizedCallables(replaced.live_fn_var, replaced.template_fn_var, env)) continue;
+        if (builtin.mode == .debug) {
+            var errors = ErroneousTypeMemo.init(self);
+            defer errors.deinit();
+            std.debug.assert(try errors.contains(replaced.live_fn_var));
+        }
+        try self.markStaticDispatchFnRejected(replaced.template_fn_var);
     }
 
     var related_any = true;
@@ -51465,6 +51827,33 @@ fn requirementReachesUnrootedSchemeVar(self: *Self, scheme_root: Var, requiremen
     return false;
 }
 
+/// A relation published on a binding's scheme when the binding left scope.
+const RetiredBindingSchemeRequirement = struct {
+    published: ModuleEnv.BindingSchemeCodecRequirement,
+    generated_codec: bool,
+};
+
+/// Whether a use of the binding whose scheme publishes the relation of
+/// `fn_var` on `receiver_var` still has evidence to supply for it: a choice
+/// of method for the receiver, or for another variable the relation mentions.
+/// Neither is left when an enclosing scope decided the receiver after the
+/// binding left scope and every method the relation mentions is chosen.
+fn publishedRequirementNeedsEvidence(self: *Self, receiver_var: Var, fn_var: Var) Allocator.Error!bool {
+    switch (self.types.resolveVar(receiver_var).desc.content) {
+        .flex, .rigid => return true,
+        .alias, .structure, .field_presence, .err => {},
+    }
+    var reached = self.reach_sets.acquire();
+    defer self.reach_sets.release(&reached);
+    try self.collectReachableVars(fn_var, &reached);
+    var iter = reached.keyIterator();
+    while (iter.next()) |var_| {
+        const constraints = contentConstraintRange(self.types.resolveVar(var_.*).desc.content) orelse continue;
+        if (self.types.sliceStaticDispatchConstraints(constraints).len != 0) return true;
+    }
+    return false;
+}
+
 /// Publish a binding-scheme relation (`ModuleEnv.BindingSchemeCodecRequirement`)
 /// for every source node that names its binding scheme. The exact constraint is placed in the serialized TypeStore once and
 /// every alias points to it; import copying later copies the scheme root,
@@ -51482,12 +51871,15 @@ fn publishBindingSchemeCodecRequirement(
         if (!self.isBindingSchemeVar(indexed_var)) continue;
         if (destination == .retired) {
             try self.retired_binding_scheme_codec_requirements.append(self.gpa, .{
-                .node_idx = @intCast(raw_var),
-                .scheme_root = @backingInt(scheme.root_var),
-                .receiver_var = @backingInt(requirement.receiver_var),
-                .constraint_index = constraint_index,
-                .requires_instantiation = @intFromBool(requirement.pristine_codec_is_scheme_only and !requirement.validates_final_instance),
-                .is_synthetic = @intFromBool(self.synthetic_binding_schemes.contains(indexed_var)),
+                .published = .{
+                    .node_idx = @intCast(raw_var),
+                    .scheme_root = @backingInt(scheme.root_var),
+                    .receiver_var = @backingInt(requirement.receiver_var),
+                    .constraint_index = constraint_index,
+                    .requires_instantiation = @intFromBool(requirement.pristine_codec_is_scheme_only and !requirement.validates_final_instance),
+                    .is_synthetic = @intFromBool(self.synthetic_binding_schemes.contains(indexed_var)),
+                },
+                .generated_codec = requirement.deferred_generated_codec,
             });
             continue;
         }
@@ -51512,7 +51904,10 @@ fn finalizeTypeSchemeRequirementsAtCheckedBoundary(self: *Self) Allocator.Error!
     try self.retireResolvedTypeSchemeRequirements();
 
     self.cir.binding_scheme_codec_requirements.clearRetainingCapacity();
-    for (self.retired_binding_scheme_codec_requirements.items) |requirement| {
+    for (self.retired_binding_scheme_codec_requirements.items) |retired| {
+        const requirement = retired.published;
+        const fn_var = self.types.getStaticDispatchConstraintAt(requirement.constraint_index).fn_var;
+        if (!retired.generated_codec and !try self.publishedRequirementNeedsEvidence(@fromBackingInt(@intCast(requirement.receiver_var)), fn_var)) continue;
         try self.cir.recordBindingSchemeCodecRequirement(
             @fromBackingInt(@intCast(requirement.node_idx)),
             @fromBackingInt(@intCast(requirement.scheme_root)),
@@ -52050,6 +52445,89 @@ fn captureEscapedSchemeDispatchRequirements(
     try self.captureSchemeDispatchRequirements(roots, env, null);
     self.assertSchemeRequirementBoundaryQuiescent(roots);
     for (roots) |root| try self.captured_scheme_owners.put(self.gpa, root.owner, {});
+}
+
+/// Give every member of a recursive group each requirement that decides a
+/// variable its type quantifies. The members share their variables, so a
+/// requirement one member's body created also decides the types of the others,
+/// and a use of any of them needs its own copy. A requirement decides a
+/// variable its callable reaches, and one that another such requirement's
+/// callable reaches too.
+fn shareGroupSchemeDispatchRequirements(self: *Self, roots: []const BoundaryRoot, env: *Env) Allocator.Error!void {
+    if (roots.len <= 1) return;
+    const Shared = struct {
+        requirement: SchemeDispatchRequirement,
+        /// Another requirement that shares a quantified variable with this
+        /// one, or this one's own index.
+        linked: u32,
+
+        fn representative(items: []const @This(), index: u32) u32 {
+            var current = index;
+            while (items[current].linked != current) current = items[current].linked;
+            return current;
+        }
+    };
+    var shared: std.ArrayListUnmanaged(Shared) = .empty;
+    defer shared.deinit(self.gpa);
+    for (roots) |root| {
+        const scheme_idx = self.typeSchemeIndexForRoot(root.owner) orelse continue;
+        for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
+            try shared.append(self.gpa, .{ .requirement = requirement, .linked = @intCast(shared.items.len) });
+        }
+    }
+    if (shared.items.len == 0) return;
+
+    // The first requirement whose callable reaches each quantified variable.
+    var reached_by: collections.DenseMapUnmanaged(Var, u32) = .empty;
+    defer reached_by.deinit(self.gpa);
+    var reached: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer reached.deinit(self.gpa);
+    for (0..shared.items.len) |index| {
+        const requirement = shared.items[index].requirement;
+        reached.clearRetainingCapacity();
+        // The receiver belongs to an enclosing scope and holds every other
+        // definition's requirements too.
+        try reached.put(self.gpa, self.types.resolveVar(requirement.receiver_var).var_, {});
+        try self.collectReachedVars(&.{requirement.constraint.fn_var}, &reached);
+        var vars = reached.keyIterator();
+        while (vars.next()) |var_| {
+            if (!self.isQuantifiedVar(var_.*)) continue;
+            const first = try reached_by.getOrPut(self.gpa, var_.*);
+            if (!first.found_existing) {
+                first.value_ptr.* = @intCast(index);
+                continue;
+            }
+            const representative = Shared.representative(shared.items, first.value_ptr.*);
+            shared.items[Shared.representative(shared.items, @intCast(index))].linked = representative;
+        }
+    }
+
+    const needed = try self.gpa.alloc(bool, shared.items.len);
+    defer self.gpa.free(needed);
+    for (roots) |root| {
+        @memset(needed, false);
+        reached.clearRetainingCapacity();
+        try self.collectReachedVars(&.{root.interface}, &reached);
+        var vars = reached.keyIterator();
+        while (vars.next()) |var_| {
+            if (reached_by.get(var_.*)) |index| needed[Shared.representative(shared.items, index)] = true;
+        }
+        for (shared.items, 0..) |item, index| {
+            if (!needed[Shared.representative(shared.items, @intCast(index))]) continue;
+            const scheme_idx = self.typeSchemeIndexForRoot(root.owner) orelse try self.ensureTypeScheme(root.owner, env.rank());
+            if (self.typeSchemeRequirementIndex(scheme_idx, item.requirement.receiver_var, item.requirement.constraint) != null) continue;
+            try self.type_schemes.items[scheme_idx].dispatch_requirements.append(self.gpa, item.requirement);
+        }
+    }
+}
+
+/// Whether `var_` is a type variable a generalization boundary quantified.
+fn isQuantifiedVar(self: *const Self, var_: Var) bool {
+    const resolved = self.types.resolveVar(var_);
+    return switch (resolved.desc.content) {
+        .flex, .rigid => resolved.desc.rank == .generalized,
+        .alias, .structure, .field_presence, .err => false,
+    };
 }
 
 fn addSchemeDispatchRequirementsToBoundaryReachability(
@@ -62859,7 +63337,8 @@ fn decideOpenRowsAtModuleEnd(self: *Self, env: *Env) Allocator.Error!void {
 }
 
 /// A row no binding reaches is still supplied by the enclosing scope if it
-/// escaped through a capture. Only the current pool's adjusted, owned rows
+/// escaped through a capture, or if that scope's receiver chooses the method
+/// whose signature decides it. Only the current pool's adjusted, owned rows
 /// can be bounded here (design.md "Methods On Open Rows").
 fn decideUnreachedOpenRowsAtBoundary(self: *Self, roots: []const BoundaryRoot, env: *Env) Allocator.Error!void {
     if (self.open_row_holders.items.len == 0 or !env.var_pool.generalizesInnermostScope()) return;
@@ -62891,10 +63370,16 @@ fn decideUnreachedOpenRowsAtBoundary(self: *Self, roots: []const BoundaryRoot, e
     // Numeric ranks alone do not identify a pool. Another definition can
     // be suspended at the same rank; decide only members of this boundary.
     try self.generalizer.adjustEscapes(&env.var_pool);
+    var signature_vars: std.ArrayListUnmanaged(Var) = .empty;
+    defer signature_vars.deinit(self.gpa);
+    try self.appendEnclosingMethodChoiceSignatures(env, &signature_vars);
+    var enclosing: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer enclosing.deinit(self.gpa);
+    try self.collectReachedVars(signature_vars.items, &enclosing);
     var decided = false;
     for (env.var_pool.getVarsForRank(rank)) |pool_var| {
         const row = self.types.resolveVarWord(pool_var);
-        if (row.word.rank != rank or !candidates.remove(row.var_)) continue;
+        if (row.word.rank != rank or !candidates.remove(row.var_) or enclosing.contains(row.var_)) continue;
         if (try self.decideOpenRowAsPlain(row.var_, env)) decided = true;
     }
     if (decided) {

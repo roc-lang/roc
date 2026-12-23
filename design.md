@@ -9171,6 +9171,17 @@ binding's scheme that each use of the binding supplies, so a caller-less root
 has none to read: `check = |{}| Q.ready(view)` keeps `Q.ready(view)` in its
 body when the generated parser for `view`'s record type is a requirement of
 `check`'s scheme (a use of `check` can still lift that record into a nominal).
+A nested definition publishes its requirements when it leaves scope, and an
+enclosing scope can decide one's receiver after that, as literal defaulting
+decides a top-level string's. An ordinary requirement whose receiver is
+settled by the end of checking, and whose callable mentions no variable with a
+method still to choose, leaves a use no evidence to supply, so it is not
+published (`Check.publishedRequirementNeedsEvidence`) and the expression that
+made it is as available as if the receiver had been annotated.
+A local binding whose value is an unannotated literal is compile-time-known
+from the start, although its type may be decided later: it is a root candidate
+as an annotated one is, and pruning drops the roots that read it when the type
+it settles at converts the literal through a method of its own.
 Low-level operations may participate only through explicit checked purity and
 totality metadata; they must never be allowed by whitelist, name, or backend
 knowledge.
@@ -15865,32 +15876,55 @@ payload variable the free-payload rule left open only because that choice
 reaches it, so that once the choice is made the variable may be free and the
 alternative empty. When one can, the site leaves the rows the choice decides
 open and reports nothing yet. Every other row the analysis names closes at
-once: the patterns decide it, and a function's boundary may quantify it
-before the choice is made, after which each use has its own copy of the row
-that closing the original could not reach. The site records itself
+once, because the patterns decide it. The site records itself
 (`Check.postponed_exhaustiveness`, by the rank it was checked at, with the
-lambdas around it) and records a provisional pending diagnostic, so compile-time evaluation and hoisting
-treat it as a site that may need deciding, exactly as they treat a
-non-exhaustive one. The receivers whose choice is open come from the
+lambdas around it) and records a provisional pending diagnostic, so
+compile-time evaluation and hoisting treat it as a site that may need
+deciding, exactly as they treat a non-exhaustive one. The receivers whose choice is open come from the
 ambiguity worklist, which records every receiver the moment it gains a
 constraint; `Check.pendingMethodReceivers` keeps the ones still pending, and
-drops one for good once it is resolved or quantified.
+drops one for good once it is resolved or quantified. A use also holds the
+requirements it copied for a receiver it shares with its definition apart
+from that receiver (`pending_scheme_requirement_dispatchers`), so those are
+pending choices too, and a use's deferred callables are linked before the
+signatures of its choices are read (Deferred requirement callables).
 
 A postponed site is judged again, against its settled scrutinee, by the
-first point that owns it (`Check.judgePostponedExhaustiveness`):
+scope whose method choice decides it:
 
 - A value generalization boundary, after its method choices are made and
-  before it generalizes (`judgePendingAccessesAtBoundary`), judges each site
-  at its rank or deeper. A row or payload variable a still-pending choice
-  decides keeps the site waiting when it is at an enclosing rank, which this
-  boundary does not quantify. When this boundary quantifies it, the site is
-  judged now: the choice stays pending into the scheme as a `where`
-  requirement, so a row closes to the patterns' row, as it does for
+  before it generalizes (`Check.judgePostponedExhaustivenessAtBoundary`),
+  judges each site at its rank or deeper. Which scope a still-pending choice
+  belongs to is decided by the choice's receiver. When this boundary
+  quantifies the receiver, the choice stays pending into the scheme as a
+  `where` requirement that each caller's type must meet, so the site is
+  judged now: a row closes to the patterns' row, as it does for
   `f = |s| { Ok(n) = s.get() ... }`, and a payload variable the requirement
-  reaches is not free.
+  reaches is not free. When an enclosing scope owns the receiver, one method
+  is chosen for every use, after this boundary, so the site moves to the
+  enclosing boundary. That holds even when this boundary quantifies the row
+  the choice decides, as `f = |_| { Ok(x) = str.to_utf8().first() ... }` does
+  for the top-level `str`: only the receiver is shared, and each use has its
+  own copy of the method's result.
 - The module's final pass, once literal defaulting and every method choice
-  the module makes are done and before plain-type method decisions, judges
-  every site that remains.
+  the module makes are done and before plain-type method decisions
+  (`Check.judgePostponedExhaustivenessAtModuleEnd`), judges every site that
+  remains.
+
+A boundary that moves a site outward records the rows it is about to quantify
+with the site (`PostponedExhaustiveness.rows`). Each use's copy of such a row
+meets the method's signature through the requirement the use copied, exactly
+as the definition's row does, so once the method is chosen the copies and the
+definition agree about every tag the method can return. The site's patterns
+run for every use, though, and a row the method leaves open is still the
+patterns' to close. So when the site's judgment closes a row a scheme
+quantified, it closes every use's copy of that row as well
+(`Check.closeRowCopies`), including copies that later uses made of a copy. It
+finds them in the recorded substitutions of the uses checked since the site
+was (`ModuleEnv.SchemeUseRecord`), which are read only when a judgment closes
+such a row. A copy that its use already gave a tag the closed row lacks is a
+type mismatch at that use, reported as the type the use needs beside the
+definition's own, and the copy becomes erroneous.
 
 The callers of the lambdas around a postponed site still choose what those
 lambdas' signatures reach after they have been checked, so the free-payload
@@ -15905,7 +15939,9 @@ the language reference describes, so the example above checks and binds
 `ids`; a runtime value whose settled type has an `Err` gets the
 non-exhaustive report naming `Err(_)`.
 
-Pinned by `src/check/test/issue_13677_test.zig`.
+Pinned by `src/check/test/issue_13677_test.zig` and
+`src/check/test/issue_14123_test.zig`, and run by
+`test/cli/Issue14123OkDestructureOuterString.roc`.
 
 ### Hosted Try Question Widening Removed
 
@@ -16951,7 +16987,11 @@ that none of its bindings reach (`is_red(Fn(|x| x + 1))` inside `check`), and
 when the module finishes, an open row no scheme quantified (in an `expect`).
 A local `on = |p| field(p) == On` does not decide the result of a captured
 `field`: that row escapes through `field`, and the enclosing function may
-still match it against `Unset`. A row that is decided is bounded rather than
+still match it against `Unset`. Nor does a function decide a row that an
+enclosing scope's pending method choice decides, even one it quantifies: in
+`f = |_| { r = str.to_utf8().first() ... r.is_ok() }`, with `str` a top-level
+string literal, `first`'s signature says what `r` is once `str` is a `Str`
+(Exhaustiveness Waits For Pending Method Choices). A row that is decided is bounded rather than
 closed (Polarity's bounded row): nothing extends it or makes its value a
 nominal type, its requirements leave it as they are decided, and it stays a
 variable that later stages close as they close every unreached row, so its
@@ -17296,7 +17336,16 @@ source syntax. An explicit owner index lets each boundary consume only its own
 candidates instead of rescanning module-wide dispatch sites; the backing arena
 is cleared when the last active owner is consumed. Exact duplicate
 receiver/relation roots are stored once. A newly created relation needs the
-side table only when its receiver belongs to an outer rank. An attached
+side table only when its receiver belongs to an outer rank. The members of a
+recursive group share their variables, so a requirement one member's body
+created can decide a variable another member's type quantifies: in
+`a = |n| if n == 0 b(n) else a(n - 1)` beside
+`b = |n| if n > 5 a(n - 1) else str.count_utf8_bytes()`, the method on the
+outer `str` decides the result of both. Right after the capture that follows
+generalization, `shareGroupSchemeDispatchRequirements` therefore gives each
+member every requirement of the group whose callable reaches a quantified
+variable the member's type reaches, directly or through another such
+requirement. An attached
 constraint copied by instantiating a constrained scheme lives on its fresh
 receiver's descriptor exactly like a creation-site attached constraint and is
 indexed as a creation candidate under the same owner rule: it becomes an
@@ -19351,9 +19400,13 @@ Other solved-graph mutations:
 - `closeExhaustiveVars` and closed tag patterns
   (`markUncommittedTagTail`)—policy: Uncommitted Tag Tails (above). A row an
   exhaustive match or a closed tag pattern closes is closed with an
-  uncommitted tag tail rather than a committed empty tag union. The accepted side (a match-closed union lifts at
-  a call) and the rejected side (it gains no tag) are pinned by the tests
-  that section names.
+  uncommitted tag tail rather than a committed empty tag union. The accepted
+  side (a match-closed union lifts at a call) and the rejected side (it gains
+  no tag) are pinned by the tests that section names. When the row belongs to
+  a site that waited for an enclosing scope's method choice, every use's copy
+  of the row closes with it, by ordinary unification with the same kind of
+  tail (`closeRowCopies`; policy: Exhaustiveness Waits For Pending Method
+  Choices, above, whose tests pin both sides).
 - `markAnnotationTagUnion`—mechanism: provenance on a tag union an
   annotation or type alias generated, written before any relation reads it.
   Unification consults it under the rule in Uncommitted Record Tails (an
@@ -19698,8 +19751,10 @@ Other solved-graph mutations:
   `rejectPolymorphicRecursion`) identifies each replaced template, and each
   nested scheme's template between it and a live copy
   (`appendTemplatesBetween`, from `nested_template_links`), with its
-  live requirement once no use can instantiate it; the relation always
-  establishes, which Debug builds assert. It then relates each requirement
+  live requirement once no use can instantiate it; the relation establishes
+  unless a use whose copy of a closed row was rejected left the live
+  requirement erroneous (`closeRowCopy`), which Debug builds assert, and the
+  template's dispatch is then rejected too. It then relates each requirement
   an identified variable holds from the nested definition to the copy the
   use's scheme-use record pairs it with
   (`relateIdentifiedVariableRequirements`, committed probe, then
@@ -25825,7 +25880,8 @@ Once module checking has decided polymorphic recursion, nothing reads the
 template as a scheme any more, and each replaced template is identified with
 the live requirement that replaced it (`identifyReplacedTemplates`): the
 live requirement holds an instance of the template, so the identification
-always establishes, and every dispatch in the nested body then names the
+establishes unless an already reported error left that instance erroneous, and
+every dispatch in the nested body then names the
 receiver's one published requirement, as evidence lookup by callable class
 requires. Nesting can be any depth. A definition between the receiver's
 boundary and the one that calls the method (`h1` around
