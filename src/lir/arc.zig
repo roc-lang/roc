@@ -20147,19 +20147,8 @@ test "RC interpolated literal borrows a first part still in use and consumes a d
         _ = try f.addProc(&.{}, body, .i64);
         _ = try insert(&f.store, &f.layouts, .{});
 
-        var consuming: usize = 0;
-        var borrowing: usize = 0;
-        for (0..f.store.cfStmtCount()) |index| {
-            const stmt = f.store.getCFStmt(@fromBackingInt(@intCast(index)));
-            if (stmt != .assign_low_level) continue;
-            switch (stmt.assign_low_level.op) {
-                .str_from_parts => consuming += 1,
-                .str_from_parts_borrowed => borrowing += 1,
-                else => {},
-            }
-        }
-        try testing.expectEqual(@as(usize, if (used_after) 0 else 1), consuming);
-        try testing.expectEqual(@as(usize, if (used_after) 1 else 0), borrowing);
+        const selected: LIR.LowLevel = if (used_after) .str_from_parts_borrowed else .str_from_parts;
+        try testing.expectEqual(selected, f.reachableLowLevelAssign(joined).op);
         try testing.expectEqual(@as(usize, 0), f.countRc(first, .incref));
         try testing.expectEqual(@as(usize, if (used_after) 1 else 0), f.countRc(first, .decref));
     }
