@@ -67183,7 +67183,8 @@ fn stepDerivedMethodCall(self: *Self, task: *ExprTask, state: *CallCheck, env: *
     }
     if (try self.callLikeOperandsContainErroneousValue(arg_expr_idxs)) {
         try self.retired_derived_method_callees.put(self.gpa, call.func, {});
-        _ = try self.retireCallLikeExprForErroneousOperands(expr_idx, expr_var, true);
+        try self.retireCallLikeExpr(expr_idx, expr_var);
+        try self.recordRetiredOperandSequence(expr_idx);
         return .done;
     }
 

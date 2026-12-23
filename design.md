@@ -10765,8 +10765,8 @@ because an operand is erroneous (here or by the error-typed-value rule), the
 checker records, in `retired_operand_sequences`, its operands in evaluation
 order up to and including the first erroneous one: a call's callee then its
 arguments (only its arguments when the callee names a derived method, which is
-a dispatch and not a value), a method call's receiver then its arguments, a binary operator's
-two operands, an interpolation's parts, a tuple's, list's, or tag's items, a
+a dispatch and not a value), a method call's receiver then its arguments, a
+binary operator's two operands, an interpolation's parts, a tuple's, list's, or tag's items, a
 record's update base then its fields in source order, a field or tuple
 access's receiver, a `dbg`'s operand, and a `for` loop's iterable. The erroneous-value sweep records that sequence as the runtime
 error's `evaluated` operands (`CIR.Expr.e_runtime_error.evaluated`, checked
@@ -11124,8 +11124,9 @@ of that method on that type, so it shares the same generated-codec derivation
 and needs no lowering of its own. A call with an erroneous argument is retired
 before it becomes a dispatch (Erroneous Call Operand Retirement). Its callee is
 no operand, so the runtime error that replaces it evaluates only its arguments,
-up to and including the first erroneous one. A reference that is not the direct callee of a
-call has no dispatch to perform; checking reports it and marks it erroneous.
+up to and including the first erroneous one. A reference that is not the direct
+callee of a call has no dispatch to perform; checking reports it and marks it
+erroneous.
 
 A generated parser or encoder is built from its format's methods, so its
 relation cannot be validated while the format is still a flex var. Checking
