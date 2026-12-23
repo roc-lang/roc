@@ -227,6 +227,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/where_clause_erroneous_type_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12999_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12587_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13734_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12677_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12794_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12873_test.zig"));

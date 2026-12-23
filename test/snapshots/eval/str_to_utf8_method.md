@@ -56,7 +56,7 @@ NO CHANGE
 (can-ir
 	(d-let
 		(p-assign (ident "bytes"))
-		(e-dispatch-call (method "to_utf8") (constraint-fn-var 270)
+		(e-dispatch-call (method "to_utf8") (constraint-fn-var 263)
 			(receiver
 				(e-string
 					(e-literal (string "hello"))))
@@ -128,11 +128,11 @@ NO CHANGE
 					(e-expect-err (snippet "expect bytes == [104, 101, 108, 108, 111]")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 310)
+								(e-call (constraint-fn-var 289)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 314)
+								(e-call (constraint-fn-var 293)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))

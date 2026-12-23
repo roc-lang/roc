@@ -337,6 +337,15 @@ optional_field_accesses: std.ArrayList(OptionalFieldAccess) = .empty,
 /// `literal_field_kind_watermark` tracks the swept prefix (REPL sessions
 /// finalize repeatedly on one Check).
 literal_field_kinds: std.ArrayList(LiteralFieldKind) = .empty,
+/// Every fresh copy of an undetermined field kind that instantiating a scheme
+/// mints (`Instantiator.field_kind_copies`). A scheme's undetermined kinds are
+/// literal-minted kinds its boundary left open, so each copy is the same
+/// literal kind at one use: the finalize sweep commits it to `required` when
+/// it is still undetermined and outside every scheme, exactly like the
+/// literal's own kind (`defaultLiteralFieldKinds`).
+/// `instantiated_field_kind_watermark` tracks the swept prefix.
+instantiated_field_kinds: std.ArrayListUnmanaged(Var) = .empty,
+instantiated_field_kind_watermark: usize = 0,
 /// Decisions retained until the contributing record classes have settled.
 absorbed_defaults: std.ArrayList(unifier.AbsorbedRecordDefault) = .empty,
 /// Fresh record expressions registered while checking their construction.
@@ -2021,6 +2030,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .widened_results = .settled,
     .deferred_result_relations = .boundary,
     .literal_field_kind_watermark = .keyed,
+    .instantiated_field_kinds = .settled,
+    .instantiated_field_kind_watermark = .keyed,
     .pending_record_updates = .boundary,
     .pending_record_destructs = .boundary,
     .pending_destruct_schemes = .keyed,
@@ -10063,8 +10074,8 @@ fn checkForInfiniteType(
     const err_var = self.occurs_scratch.err_var.?;
     const data: problem.VarWithSnapshot = .{
         .var_ = var_,
-        .region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(idx)),
-        .snapshot = try self.snapshotVarForError(err_var),
+        .region = self.bindingRootRegion(Idx, idx),
+        .snapshot = try self.snapshotSettledVarForError(err_var),
         .def_name = self.bindingRootName(Idx, idx),
     };
     _ = try self.problems.appendProblem(switch (occurs_result) {
@@ -11177,7 +11188,7 @@ fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_ro
         const data: problem.VarWithSnapshot = .{
             .var_ = source_var,
             .region = self.getRegionAt(source_var),
-            .snapshot = try self.snapshotVarForError(err_var),
+            .snapshot = try self.snapshotSettledVarForError(err_var),
             .def_name = null,
         };
         _ = try self.problems.appendProblem(switch (occurs_result) {
@@ -12135,6 +12146,17 @@ fn expressionErrorAlreadyEncloses(self: *const Self, region: Region, reported: [
         if (outer.start.offset <= region.start.offset and region.end.offset <= outer.end.offset) return true;
     }
     return false;
+}
+
+/// The region a report about a binding root's type points at: the binding's
+/// pattern for a top-level def, as for a local binding, so the report names
+/// the binding without quoting its whole definition.
+fn bindingRootRegion(self: *const Self, comptime Idx: anytype, idx: Idx) Region {
+    if (comptime Idx == CIR.Def.Idx) {
+        const def = self.cir.store.getDef(idx);
+        return self.cir.store.getPatternRegion(def.pattern);
+    }
+    return self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(idx));
 }
 
 /// The display name for a binding root being occurs-checked, when it has one.
@@ -13387,6 +13409,7 @@ fn baseInstantiator(self: *Self, rank: types_mod.Rank, rigid_behavior: Instantia
         .rigid_behavior = rigid_behavior,
         .polarity_var_ident = self.cir.idents.polarity_var,
         .anonymous_ext_ident = self.cir.idents.open_ext,
+        .field_kind_copies = &self.instantiated_field_kinds,
     };
 }
 
@@ -16755,17 +16778,13 @@ const CanonicalVars = struct {
     regions: VarRegions.Mark,
 };
 
-/// Canonicalize and seal the solved type store, flattening the rows the
-/// module's checked output can name and closing the gaps its dead entries
-/// leave (design.md "Sealing"). The variables canonicalization made keep
+/// Canonicalize and seal the solved type store, which keeps only the classes
+/// the module's checked output can reach (design.md "Sealing"). The variables canonicalization made keep
 /// their numbers; every variable and constraint index checking recorded
 /// outside the store is renumbered with it.
 pub fn sealTypes(self: *Self) std.mem.Allocator.Error!void {
     const canonical = self.canonical_vars orelse base.invariant("a type store was sealed before checking began", .{});
-    try self.types.canonicalizeAndSealReached(self.cir.getIdentStoreConst(), SealRoots{
-        .env = self.cir,
-        .node_vars = @intCast(@min(self.cir.store.nodes.len(), self.types.len())),
-    }, canonical.count, SealHolders{ .cir = self.cir, .problems = &self.problems });
+    try self.types.canonicalizeAndSeal(self.cir.getIdentStoreConst(), canonical.count, SealHolders{ .cir = self.cir, .problems = &self.problems });
     // Sealing renumbered every variable checking made; their regions served
     // only checking, which has finished.
     self.var_regions.truncate(canonical.regions);
@@ -16781,46 +16800,6 @@ const SealHolders = struct {
     pub fn visitSealHolders(self: SealHolders, visitor: anytype) void {
         self.cir.visitSealHolders(visitor);
         self.problems.visitSealHolders(visitor);
-    }
-};
-
-/// Every variable a reader of the module's sealed type store may start from:
-/// each CIR node's own variable, and each variable a node or a recorded
-/// checker output names besides.
-const SealRoots = struct {
-    env: *const ModuleEnv,
-    /// How many CIR nodes have a variable of their own.
-    node_vars: u32,
-
-    pub fn forEach(self: SealRoots, visitor: anytype) std.mem.Allocator.Error!void {
-        const env = self.env;
-        const node_count: u32 = @intCast(env.store.nodes.len());
-        try visitor.visitLeading(self.node_vars);
-        var node_idx: u32 = CIR.Node.first_idx;
-        while (node_idx < node_count) : (node_idx += 1) {
-            const expr_idx: CIR.Expr.Idx = @fromBackingInt(@intCast(node_idx));
-            switch (output_type_roots.nodeTypeRoots(env.store.nodes.get(@fromBackingInt(@intCast(node_idx))).tag)) {
-                .call => try output_type_roots.forEachCallTypeRoot(env, expr_idx, visitor),
-                .static_dispatch => try output_type_roots.forEachStaticDispatchTypeRoot(env, expr_idx, visitor),
-                .none => {},
-            }
-        }
-        for (env.for_loop_dispatch_plans.items()) |plan| try output_type_roots.forEachForLoopDispatchTypeRoot(plan, visitor);
-        try output_type_roots.forEachLiteralDispatchTypeRoot(env, visitor);
-        try output_type_roots.forEachRecordedTypeRoot(env, visitor);
-        try output_type_roots.forEachSchemeUseTypeRoot(env, visitor);
-        for (env.scheme_uses.items()) |record| try visitor.visit(@fromBackingInt(@intCast(record.scheme_root)));
-        for (env.row_coerced_results.items()) |result| try visitor.visit(@fromBackingInt(@intCast(result.wide_var)));
-        for (env.inspect_override_instances.items()) |instance| try visitor.visit(instance.callableVar());
-        for (env.dispatch_relation_merges.items()) |merge| {
-            try visitor.visit(@fromBackingInt(@intCast(merge.dropped_fn_var)));
-            try visitor.visit(@fromBackingInt(@intCast(merge.retained_fn_var)));
-        }
-        for (env.generated_codec_recurrences.items()) |recurrence| {
-            try visitor.visit(@fromBackingInt(@intCast(recurrence.constraint_fn_var)));
-            try visitor.visit(@fromBackingInt(@intCast(recurrence.derivation_source_fn_var)));
-        }
-        for (env.rejected_static_dispatches.items()) |rejected| try visitor.visit(@fromBackingInt(@intCast(rejected.constraint_fn_var)));
     }
 };
 
@@ -24222,8 +24201,14 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: Fx, env: *Env) std.m
         try self.checkEffectfulFunctionName(def.pattern, def.expr);
     }
 
-    // Unify the ptrn and the expr
-    const ptrn_result = try self.unify(ptrn_var, expr_var, env);
+    // Relate the pattern and the body. The definition owns this relation: a
+    // rejection reports the mismatch and retires the definition below, and
+    // poisons neither side. The pattern's class is shared with every use of
+    // the binding checked so far (an in-group use joins it monomorphically),
+    // and those uses' consumers relate their own operands to it, so
+    // poisoning it would make an unrelated, already-checked expression
+    // erroneous (design.md "Every Rejection Is Explicit Recovery").
+    const ptrn_result = try self.unifyOwnedRelation(ptrn_var, expr_var, env, .none, .construction);
     if (ptrn_result.isProblem() and self.exprNodeTag(def.expr) != .malformed) {
         const diagnostic = try self.cir.addDiagnostic(.{ .erroneous_value_expr = .{
             .region = self.cir.store.getExprRegion(def.expr),
@@ -40590,26 +40575,31 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
 /// and `enclosing_lambdas` are a postponed match's own (`PostponedExhaustiveness`).
 fn judgeMatchExhaustiveness(self: *Self, expr_idx: CIR.Expr.Idx, enclosing_lambdas: []const CIR.Expr.Idx, env: *Env, judgment: ExhaustivenessJudgment) Allocator.Error!ExhaustivenessVerdict {
     std.debug.assert(judgment != .settled);
-    const match = self.cir.store.getExpr(expr_idx).e_match;
-    const cond_var = ModuleEnv.varFrom(match.cond);
-    const branch_idxs = self.cir.store.sliceMatchBranches(match.branches);
-    const match_region = self.cir.store.getExprRegion(expr_idx);
     const source: ProblemStore.ExhaustivenessSiteSource = .{ .match_expr = expr_idx };
 
-    switch (judgment) {
-        .at_site, .settled => {},
-        // A postponed match judges its binds again, since its scrutinee's
-        // rows have changed since it was checked. A match a later relation
-        // retired, or whose scrutinee became erroneous, has a type error of
-        // its own and is no longer analyzed.
-        .boundary, .module_end => {
-            try self.judgeRecordDestructBinds(env);
-            if (self.erroneous_value_exprs.contains(expr_idx) or self.types.resolveVar(cond_var).desc.content == .err) {
-                self.problems.settlePendingStaticExhaustiveness(source, null);
-                return .covered;
-            }
-        },
+    // A postponed match judges its binds again, since its scrutinee's rows
+    // have changed since it was checked. A match a later relation retired,
+    // which may no longer be a match expression, or whose scrutinee became
+    // erroneous, has a type error of its own and is no longer analyzed.
+    const postponed = switch (judgment) {
+        .at_site, .settled => false,
+        .boundary, .module_end => true,
+    };
+    if (postponed) {
+        try self.judgeRecordDestructBinds(env);
+        if (self.cir.store.exprKind(expr_idx) == .e_runtime_error or self.erroneous_value_exprs.contains(expr_idx)) {
+            self.problems.settlePendingStaticExhaustiveness(source, null);
+            return .covered;
+        }
     }
+    const match = self.cir.store.getExpr(expr_idx).e_match;
+    const cond_var = ModuleEnv.varFrom(match.cond);
+    if (postponed and self.types.resolveVar(cond_var).desc.content == .err) {
+        self.problems.settlePendingStaticExhaustiveness(source, null);
+        return .covered;
+    }
+    const branch_idxs = self.cir.store.sliceMatchBranches(match.branches);
+    const match_region = self.cir.store.getExprRegion(expr_idx);
 
     const cond_constructed_tags = try self.scrutineeConstructedTags(match.cond);
 
@@ -47025,6 +47015,7 @@ const InstantiationMark = struct {
     imported_schemes_len: usize,
     probe_links_len: usize,
     probe_link_copies_len: usize,
+    instantiated_field_kinds_len: usize,
 
     fn rollback(self: *InstantiationMark) void {
         std.debug.assert(self.check.probe_depth > 0);
@@ -47108,6 +47099,9 @@ const InstantiationMark = struct {
         }
         self.check.probe_links.shrinkRetainingCapacity(self.probe_links_len);
         self.check.probe_link_copies.shrinkRetainingCapacity(self.probe_link_copies_len);
+        // Field kind copies minted in the probe name variables the discarded
+        // probe drops.
+        self.check.instantiated_field_kinds.shrinkRetainingCapacity(self.instantiated_field_kinds_len);
         self.check.shrinkDispatchDerivationsTo(self.dispatch_derivations_len);
         self.check.nested_template_links.shrinkRetainingCapacity(self.nested_template_links_len);
         self.check.codec_derivation_frames.shrinkRetainingCapacity(self.codec_derivation_frames_len);
@@ -47183,6 +47177,7 @@ fn markInstantiations(self: *Self, mark: *InstantiationMark, env: ?*Env) void {
         .env = env,
         .probe_links_len = self.probe_links.items.len,
         .probe_link_copies_len = self.probe_link_copies.items.len,
+        .instantiated_field_kinds_len = self.instantiated_field_kinds.items.len,
         .deferred_constraints_len = if (env) |probe_env|
             probe_env.deferred_static_dispatch_constraints.items().len
         else
@@ -47248,6 +47243,10 @@ const Probe = struct {
     /// The first variable the probe created.
     first_var: Var,
     deferred_len: usize,
+    /// The length of `instantiated_field_kinds` when the probe began: an
+    /// instantiation the probe runs (a deferred-callable link included)
+    /// records copies the discarded probe drops.
+    instantiated_field_kinds_len: usize,
     /// A relation stopped at a row that repeats a label and predates the
     /// probe, and the actual operand of that relation.
     repeated_label_row: ?struct { row: Var, actual: Var } = null,
@@ -47316,6 +47315,7 @@ fn beginProbe(self: *Self, site: SpeculationSite, env: ?*Env) Probe {
         .env = env,
         .first_var = @fromBackingInt(@intCast(self.types.len())),
         .deferred_len = if (env) |probe_env| probe_env.deferred_static_dispatch_constraints.items().len else 0,
+        .instantiated_field_kinds_len = self.instantiated_field_kinds.items.len,
         .side_lists = self.probeSideLists(),
     };
 }
@@ -47402,6 +47402,7 @@ fn discardProbe(self: *Self, probe: *Probe) void {
     }
     self.probe_links.clearRetainingCapacity();
     self.probe_link_copies.clearRetainingCapacity();
+    self.instantiated_field_kinds.shrinkRetainingCapacity(probe.instantiated_field_kinds_len);
     self.probe_absorbed_defaults.clearRetainingCapacity();
     self.probe_determined_literals.clearRetainingCapacity();
     if (probe.env) |env| {
@@ -47908,13 +47909,14 @@ fn freshGeneralizedFromContent(self: *Self, content: Content, new_region: Region
 }
 
 /// Kind defaulting as a checker pass (design.md "Field Kinds"): commit every
-/// literal-minted field kind that is still undetermined at finalize—nothing
-/// ever pinned it to either kind—to `required`, the zero-cost kind, by
-/// ordinary unification. After this sweep a MONOMORPHIC module-level type can
-/// no longer carry a literal-minted flex kind, so the read boundaries
-/// (TypeWriter rendering, checked-artifact publication, canonical-key
-/// writing) read one committed fact instead of each re-applying a
-/// flex-means-required convention.
+/// literal-minted field kind, and every instantiated copy of a scheme's
+/// undetermined kind (`instantiated_field_kinds`), that is still undetermined
+/// at finalize—nothing ever pinned it to either kind—to `required`, the
+/// zero-cost kind, by ordinary unification. After this sweep a MONOMORPHIC
+/// module-level type can no longer carry a literal-minted flex kind, so the
+/// read boundaries (TypeWriter rendering, checked-artifact publication,
+/// canonical-key writing) read one committed fact instead of each re-applying
+/// a flex-means-required convention.
 ///
 /// A kind var whose root is GENERALIZED is skipped, permanently: it is the
 /// interior of a scheme (e.g. `mk = |v| { a: v }`), and instantiations of
@@ -47939,6 +47941,19 @@ fn defaultLiteralFieldKinds(self: *Self, env: *Env) std.mem.Allocator.Error!void
             entry.region,
         );
         _ = try self.unify(entry.presence_var, required_var, env);
+    }
+    while (self.instantiated_field_kind_watermark < self.instantiated_field_kinds.items.len) {
+        const kind_var = self.instantiated_field_kinds.items[self.instantiated_field_kind_watermark];
+        self.instantiated_field_kind_watermark += 1;
+        const resolved = self.types.resolveVar(kind_var);
+        if (resolved.desc.content != .flex) continue;
+        if (resolved.desc.rank == .generalized) continue;
+        const required_var = try self.freshFromContent(
+            .{ .field_presence = .required },
+            env,
+            self.getRegionAt(kind_var),
+        );
+        _ = try self.unify(kind_var, required_var, env);
     }
 }
 
@@ -53133,6 +53148,16 @@ fn snapshotPreDefaultType(self: *Self, var_: Var, stating_record: ?usize) Alloca
     return try self.snapshots.snapshotVarForErrorWithFlexViews(self.types, &self.type_writer, var_, &views);
 }
 
+/// Snapshot `var_` for a report made once the module's types are settled,
+/// after every default has been committed. No diagnostic names a default
+/// (design.md "Diagnostics About Defaulted Types"), so each class a
+/// defaulting decision chose shows as the program wrote it, as in
+/// `snapshotPreDefaultType`.
+fn snapshotSettledVarForError(self: *Self, var_: Var) Allocator.Error!snapshot_mod.SnapshotContentIdx {
+    try self.linkAllDeferredUses();
+    return self.snapshotPreDefaultType(var_, null);
+}
+
 const PreDefaultGroup = struct {
     name: ?Ident.Idx,
     constraints: std.ArrayListUnmanaged(StaticDispatchConstraint),
@@ -58094,6 +58119,7 @@ fn linkUseCallables(self: *Self, comptime linker: CallableLinker, use_idx: u32) 
         .anonymous_ext_ident = self.cir.idents.open_ext,
         .polarity_var_behavior = .close,
         .constrained_row_tail_copies = &row_tail_copies,
+        .field_kind_copies = &self.instantiated_field_kinds,
     };
     for (self.use_deferred_callables.items[use.deferred_start..][0..use.deferred_len]) |deferred| {
         const copy = try instantiator.instantiateDeferredCallable(deferred);
@@ -59920,6 +59946,46 @@ fn finalCodecRelationInstance(
         .len = @as(u32, @intCast(self.final_codec_instance_copy_pairs.items.len)) - copies_start,
     });
     return relation;
+}
+
+test "a discarded probe drops the field kind copies its instantiations recorded" {
+    const TestEnv = @import("test/TestEnv.zig");
+    var test_env = try TestEnv.initOpen("Kinds", "mk = |v| { a: v }");
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+    const checker = &test_env.checker;
+    const defs = checker.cir.store.sliceDefs(checker.cir.all_defs);
+    try std.testing.expectEqual(@as(usize, 1), defs.len);
+    const mk_var = ModuleEnv.varFrom(defs[0]);
+    var use_env = try Env.init(std.testing.allocator, .outermost);
+    defer use_env.deinit(std.testing.allocator);
+    const recorded = checker.instantiated_field_kinds.items.len;
+
+    // An instantiating probe's mark drops them on rollback.
+    {
+        var probe = checker.beginProbe(.discarded_var_update, null);
+        var lists: InstantiationMark = undefined;
+        checker.markInstantiations(&lists, null);
+        var instantiator = checker.baseInstantiator(use_env.rank(), .fresh_flex);
+        instantiator.var_map.clearRetainingCapacity();
+        _ = try instantiator.instantiateVar(mk_var);
+        try std.testing.expectEqual(recorded + 1, checker.instantiated_field_kinds.items.len);
+        lists.rollback();
+        checker.probeDiscard(&probe);
+        try std.testing.expectEqual(recorded, checker.instantiated_field_kinds.items.len);
+    }
+
+    // A plain probe drops them too: the unifier's deferred-callable links
+    // instantiate inside one.
+    {
+        var probe = checker.beginProbe(.discarded_var_update, null);
+        var instantiator = checker.baseInstantiator(use_env.rank(), .fresh_flex);
+        instantiator.var_map.clearRetainingCapacity();
+        _ = try instantiator.instantiateVar(mk_var);
+        try std.testing.expectEqual(recorded + 1, checker.instantiated_field_kinds.items.len);
+        checker.probeDiscard(&probe);
+        try std.testing.expectEqual(recorded, checker.instantiated_field_kinds.items.len);
+    }
 }
 
 test "issue 12873: private codec copies register nested owners and preserve shared owners" {
@@ -62750,15 +62816,12 @@ fn redispatchOpenRowValueRelations(self: *Self, env: *Env, entry: DeferredConstr
     while (constraints.next()) |constraint| {
         const at_value = constraint.onItsValue();
         var redirected = entry;
-        redirected.var_ = self.openRowValueReceiver(constraint) orelse {
-            // An erroneous signature was reported where it failed; a
-            // placeholder waits until its use links it.
-            if (self.types.resolveThroughAliases(constraint.fn_var).desc.content == .err) continue;
-            var waiting = entry;
-            waiting.constraints = try self.types.appendStaticDispatchConstraints(&.{constraint});
-            try self.scratch_deferred_static_dispatch_constraints.append(waiting);
-            continue;
-        };
+        // An erroneous signature was reported where it failed. Any other
+        // callable is linked (`linkEntryUses`), so one that is not a function
+        // is what the `where` clause wrote, and is decided against the value
+        // as the same requirement on any type variable is.
+        if (self.types.resolveThroughAliases(constraint.fn_var).desc.content == .err) continue;
+        redirected.var_ = constraint.openRowValue().?;
         if (self.open_row_failure_exprs.get(at_value.fn_var)) |failure_expr| redirected.failure_expr = failure_expr;
         redirected.constraints = try self.types.appendStaticDispatchConstraints(&.{at_value});
         redirected.region = self.queuedReceiverRegion(redirected.var_);
