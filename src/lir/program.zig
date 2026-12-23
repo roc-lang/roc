@@ -55,7 +55,7 @@ pub const StaticDataExport = struct {
 /// An immutable datum a function value captures, named by its position among
 /// the records of the lowering that emitted it. Reading a stored function
 /// value finds the record of a captured datum by the datum's address
-/// (design.md "Cached Function-Value Evaluation").
+/// (design.md "Function Metadata Of Module Units").
 pub const CaptureRecord = union(enum) {
     none,
     /// A type table, whose record holds the inputs it was filled from.
