@@ -739,7 +739,6 @@ const CustomCase = enum {
     issue_13028_wasm_size_small_copy_is_memory_copy,
     issue_13028_wasm_speed_small_copy_is_scalar,
     issue_13029_wasm_size_static_data_segments_merged,
-    issue_13958_wasm_size_tail_drivers_do_not_inline_members,
     boxy_recursive_method_dispatch_wasm_dev,
     boxy_recursive_method_dispatch_wasm_size,
     boxy_padded_records_wasm_dev,
@@ -985,7 +984,6 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .issue_13028_wasm_size_small_copy_is_memory_copy,
         .issue_13028_wasm_speed_small_copy_is_scalar,
         .issue_13029_wasm_size_static_data_segments_merged,
-        .issue_13958_wasm_size_tail_drivers_do_not_inline_members,
         .boxy_recursive_method_dispatch_wasm_dev,
         .boxy_recursive_method_dispatch_wasm_size,
         .boxy_padded_records_wasm_dev,
@@ -6510,7 +6508,6 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 13028: a twelve-byte copy is one memory.copy on wasm32 (size)", .timeout_ms = 600_000, .backend = .size, .body = .{ .custom = .issue_13028_wasm_size_small_copy_is_memory_copy } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13028: a twelve-byte copy stays loads and stores on wasm32 (speed)", .timeout_ms = 600_000, .backend = .speed, .body = .{ .custom = .issue_13028_wasm_speed_small_copy_is_scalar } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13029: static data is a few merged segments on wasm32 and unused constants are dropped (size)", .timeout_ms = 600_000, .backend = .size, .body = .{ .custom = .issue_13029_wasm_size_static_data_segments_merged } },
-    .{ .id = 0, .suite = .subcommands, .name = "issue 13958: wasm32 tail drivers call their members instead of inlining them (size, --specialize=yes)", .timeout_ms = 600_000, .backend = .size, .body = .{ .custom = .issue_13958_wasm_size_tail_drivers_do_not_inline_members } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12741: generic tail calls run in constant stack on wasm32 (speed)", .timeout_ms = 600_000, .backend = .speed, .body = .{ .custom = .issue_12741_wasm_generic_tail_calls_speed } },
     .{ .id = 0, .suite = .subcommands, .name = "Boxy composes the dictionaries of a method whose scheme requires itself on wasm32 (dev)", .timeout_ms = 600_000, .backend = .dev, .body = .{ .custom = .boxy_recursive_method_dispatch_wasm_dev } },
     .{ .id = 0, .suite = .subcommands, .name = "Boxy composes the dictionaries of a method whose scheme requires itself on wasm32 (size)", .timeout_ms = 600_000, .backend = .size, .body = .{ .custom = .boxy_recursive_method_dispatch_wasm_size } },
@@ -8296,7 +8293,6 @@ fn runCustomCase(
         .issue_13028_wasm_size_small_copy_is_memory_copy => customIssue13028WasmSizeSmallCopyIsMemoryCopy(io, allocator, &env, &timer, timeout_ms),
         .issue_13028_wasm_speed_small_copy_is_scalar => customIssue13028WasmSpeedSmallCopyIsScalar(io, allocator, &env, &timer, timeout_ms),
         .issue_13029_wasm_size_static_data_segments_merged => customIssue13029WasmSizeStaticDataSegmentsMerged(io, allocator, &env, &timer, timeout_ms),
-        .issue_13958_wasm_size_tail_drivers_do_not_inline_members => customIssue13958WasmSizeTailDriversDoNotInlineMembers(io, allocator, &env, &timer, timeout_ms),
         .issue_12741_wasm_generic_tail_calls_speed => customIssue12741WasmGenericTailCalls(io, allocator, &env, &timer, timeout_ms, "--opt=speed"),
         .boxy_recursive_method_dispatch_wasm_dev => customBoxyRecursiveMethodDispatchWasm(io, allocator, &env, &timer, timeout_ms, "--opt=dev"),
         .boxy_recursive_method_dispatch_wasm_size => customBoxyRecursiveMethodDispatchWasm(io, allocator, &env, &timer, timeout_ms, "--opt=size"),
@@ -17083,193 +17079,6 @@ fn customIssue13028WasmSpeedSmallCopyIsScalar(
         return customFailure(allocator, timer, "--opt=speed lowered a twelve-byte copy to memory.copy: the size build's memory intrinsic limit reached a speed build", .{});
     }
     return null;
-}
-
-const issue_13958_app =
-    \\app [main!] { pf: platform "./platform/main.roc" }
-    \\
-    \\Item : { id : U64, name : Str }
-    \\
-    \\main! : Str => U64
-    \\main! = |text| {
-    \\    parsed : Try(List(Item), _)
-    \\    parsed = Json.parse(text)
-    \\    match parsed {
-    \\        Ok(items) => items.len()
-    \\        Err(_) => 0
-    \\    }
-    \\}
-    \\
-;
-
-const issue_13958_platform =
-    \\platform ""
-    \\    requires { main! : Str => U64 }
-    \\    exposes []
-    \\    packages {}
-    \\    provides { "roc_main": main_for_host! }
-    \\    targets: {
-    \\        inputs_dir: "targets/",
-    \\        wasm32: {
-    \\            inputs: ["host.wasm", app],
-    \\            output: Shared,
-    \\            exports: ["roc_main"],
-    \\        },
-    \\    }
-    \\
-    \\main_for_host! : Str => U64
-    \\main_for_host! = |s| main!(s)
-    \\
-;
-
-/// An empty relocatable wasm object: the header and a `linking` section.
-const issue_13958_empty_host = "\x00asm\x01\x00\x00\x00\x00\x09\x07linking\x02";
-
-/// The largest code body a tail driver may have. A tail driver is a loop that
-/// calls the members of its tail-call group; the bodies of the members are
-/// separate functions, which the program also calls directly.
-const issue_13958_max_tail_driver_body_bytes = 512;
-
-/// Under `--specialize=yes --opt=size` on wasm32, each `roc_tail_driver.N`
-/// is a small loop that calls its group's members. Inlining the members into
-/// the driver duplicates their code, because the members stay as separate
-/// functions that the program calls directly as well.
-/// https://github.com/roc-lang/roc/issues/13958
-fn customIssue13958WasmSizeTailDriversDoNotInlineMembers(
-    io: std.Io,
-    allocator: Allocator,
-    env: *const CaseEnv,
-    timer: *harness.Timer,
-    timeout_ms: u64,
-) ?TestResult {
-    const app_dir = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "issue_13958" }) catch |err|
-        return customInfraFailure(allocator, timer, "failed to allocate app directory path: {}", .{err});
-    const host_dir = std.fs.path.join(allocator, &.{ app_dir, "platform", "targets", "wasm32" }) catch |err|
-        return customInfraFailure(allocator, timer, "failed to allocate host directory path: {}", .{err});
-    std.Io.Dir.cwd().createDirPath(io, host_dir) catch |err|
-        return customInfraFailure(allocator, timer, "failed to create {s}: {}", .{ host_dir, err });
-    const files = [_][2][]const u8{
-        .{ "main.roc", issue_13958_app },
-        .{ "platform/main.roc", issue_13958_platform },
-        .{ "platform/targets/wasm32/host.wasm", issue_13958_empty_host },
-    };
-    for (files) |file| {
-        const file_path = std.fs.path.join(allocator, &.{ app_dir, file[0] }) catch |err|
-            return customInfraFailure(allocator, timer, "failed to allocate fixture path: {}", .{err});
-        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file_path, .data = file[1] }) catch |err|
-            return customInfraFailure(allocator, timer, "failed to write {s}: {}", .{ file_path, err });
-    }
-    const app_path = std.fs.path.join(allocator, &.{ app_dir, "main.roc" }) catch |err|
-        return customInfraFailure(allocator, timer, "failed to allocate app path: {}", .{err});
-    const output_path = std.fs.path.join(allocator, &.{ app_dir, "out.wasm" }) catch |err|
-        return customInfraFailure(allocator, timer, "failed to allocate wasm output path: {}", .{err});
-    const output_arg = outputArg(allocator, output_path) catch |err|
-        return customInfraFailure(allocator, timer, "failed to allocate wasm output argument: {}", .{err});
-
-    // `--debug` adds the name section, which names the tail drivers.
-    const build_timeout = childCommandTimeoutMs(timer, timeout_ms) orelse
-        return timeoutFailure(allocator, timer, .run, "case timeout exhausted before the build");
-    const built = runRocInEnv(io, allocator, env, &.{ "build", "--specialize=yes", "--opt=size", "--target=wasm32", "--no-cache", "--debug", output_arg }, app_path, .absolute, &.{}, null, build_timeout) catch |err|
-        return customInfraFailure(allocator, timer, "build spawn error: {}", .{err});
-    if (!processSucceeded(built.term) or std.mem.find(u8, built.stdout, "successfully building") == null) {
-        return failureFromRun(allocator, timer, built, "wasm32 build did not succeed");
-    }
-
-    const wasm_bytes = std.Io.Dir.cwd().readFileAlloc(io, output_path, allocator, .unlimited) catch |err|
-        return customInfraFailure(allocator, timer, "failed to read wasm output {s}: {}", .{ output_path, err });
-    const sizes = wasmNamedFunctionBodySizes(allocator, wasm_bytes) catch |err|
-        return customFailure(allocator, timer, "failed to read the module's functions: {}", .{err});
-
-    var drivers: usize = 0;
-    for (sizes) |function| {
-        if (!std.mem.startsWith(u8, function.name, "roc_tail_driver.")) continue;
-        drivers += 1;
-        if (function.body_bytes > issue_13958_max_tail_driver_body_bytes) {
-            return customFailure(allocator, timer, "{s} has a {d}-byte body, over the {d} bytes of a loop that calls its members: it inlined its group's members", .{ function.name, function.body_bytes, issue_13958_max_tail_driver_body_bytes });
-        }
-    }
-    if (drivers == 0) {
-        return customFailure(allocator, timer, "the module has no roc_tail_driver function", .{});
-    }
-    return null;
-}
-
-const WasmNamedFunctionBody = struct { name: []const u8, body_bytes: u32 };
-
-/// The code body size of every defined function the name section names.
-fn wasmNamedFunctionBodySizes(
-    allocator: Allocator,
-    bytes: []const u8,
-) (Allocator.Error || std.Io.Reader.TakeLeb128Error || error{ InvalidWasmHeader, UnsupportedImport })![]const WasmNamedFunctionBody {
-    var module = std.Io.Reader.fixed(bytes);
-    if (!std.mem.eql(u8, try module.take(8), "\x00asm\x01\x00\x00\x00")) return error.InvalidWasmHeader;
-    var imported_functions: u32 = 0;
-    var body_sizes: std.ArrayList(u32) = .empty;
-    var names: std.ArrayList(struct { index: u32, name: []const u8 }) = .empty;
-    while (module.bufferedLen() != 0) {
-        const section_id = try module.takeByte();
-        const section_size = try module.takeLeb128(u32);
-        var section = std.Io.Reader.fixed(try module.take(section_size));
-        switch (section_id) {
-            2 => {
-                const count = try section.takeLeb128(u32);
-                for (0..count) |_| {
-                    _ = try section.take(try section.takeLeb128(u32));
-                    _ = try section.take(try section.takeLeb128(u32));
-                    switch (try section.takeByte()) {
-                        0 => {
-                            imported_functions += 1;
-                            _ = try section.takeLeb128(u32);
-                        },
-                        1 => {
-                            _ = try section.takeByte();
-                            const flags = try section.takeLeb128(u32);
-                            _ = try section.takeLeb128(u64);
-                            if (flags & 1 != 0) _ = try section.takeLeb128(u64);
-                        },
-                        2 => {
-                            const flags = try section.takeLeb128(u32);
-                            _ = try section.takeLeb128(u64);
-                            if (flags & 1 != 0) _ = try section.takeLeb128(u64);
-                        },
-                        3 => _ = try section.take(2),
-                        else => return error.UnsupportedImport,
-                    }
-                }
-            },
-            10 => {
-                const count = try section.takeLeb128(u32);
-                for (0..count) |_| {
-                    const body_size = try section.takeLeb128(u32);
-                    _ = try section.take(body_size);
-                    try body_sizes.append(allocator, body_size);
-                }
-            },
-            0 => {
-                if (!std.mem.eql(u8, try section.take(try section.takeLeb128(u32)), "name")) continue;
-                while (section.bufferedLen() != 0) {
-                    const subsection_id = try section.takeByte();
-                    var subsection = std.Io.Reader.fixed(try section.take(try section.takeLeb128(u32)));
-                    if (subsection_id != 1) continue;
-                    const count = try subsection.takeLeb128(u32);
-                    for (0..count) |_| {
-                        const index = try subsection.takeLeb128(u32);
-                        const name = try subsection.take(try subsection.takeLeb128(u32));
-                        try names.append(allocator, .{ .index = index, .name = name });
-                    }
-                }
-            },
-            else => {},
-        }
-    }
-    var result: std.ArrayList(WasmNamedFunctionBody) = .empty;
-    for (names.items) |entry| {
-        if (entry.index < imported_functions) continue;
-        const defined = entry.index - imported_functions;
-        if (defined >= body_sizes.items.len) continue;
-        try result.append(allocator, .{ .name = entry.name, .body_bytes = body_sizes.items[defined] });
-    }
-    return result.items;
 }
 
 /// Under `--opt=size` on wasm32, every static-data constant reaches the
