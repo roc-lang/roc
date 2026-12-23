@@ -2107,9 +2107,9 @@ checker recovery. The recovery rules:
   side's instantiation edges (Literal Arguments): the valueless-binding root's
   wrapper holds them at that root's closed instance, so a polymorphic constant
   the right-hand side reads is a root there, never forwarded to the binding
-  wrapper's scheme, which no caller instantiates.
-  A value whose annotation is erroneous is unannotated
-  here, because the annotation declares no type: its right-hand side is the
+  wrapper's scheme, which no caller instantiates. A value whose annotation is
+  erroneous is unannotated here, because the annotation declares no type: its
+  right-hand side is the
   runtime error and every use is erroneous at the use, so it binds nothing
   the same way, and no instance of it is ever evaluated at the annotation's
   erroneous type. Any other annotated value keeps its annotated type, is
