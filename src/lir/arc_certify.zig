@@ -7298,21 +7298,9 @@ const Certifier = struct {
                 if ((restitutable_mask & bit) == 0) continue;
                 // A borrowed position is rejected as a restitution below.
                 if (callee_sig.paramMode(position) != .owned) continue;
-                if (!self.isRc(GuardedList.at(arg_locals, position))) {
-                    receipts_buffer[position].unitless = true;
-                    continue;
-                }
-                for (0..position) |earlier| {
-                    const earlier_bit = arc_sig.paramBit(earlier).?;
-                    if ((restitutable_mask & earlier_bit) == 0) continue;
-                    if (receipts_buffer[earlier].unitless) continue;
-                    if (arg_values_buffer[position] == arg_values_buffer[earlier]) {
-                        return self.fail(
-                            "outcome restitution positions {d} and {d} named the same ownership place",
-                            .{ earlier, position },
-                        );
-                    }
-                }
+                // Two positions may name one value: each spent one of its
+                // units, and each receipt hands exactly that unit back.
+                if (!self.isRc(GuardedList.at(arg_locals, position))) receipts_buffer[position].unitless = true;
             }
         }
 
