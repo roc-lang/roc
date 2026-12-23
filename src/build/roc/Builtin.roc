@@ -3402,7 +3402,11 @@ Builtin :: [].{
 		prepended = |rest, item|
 			Iter.{
 				len_if_known: match rest.len_if_known {
-					Ok(n) => Ok(n + 1)
+					Ok(n) => if n == 18446744073709551615 {
+						Err(Unknown)
+					} else {
+						Ok(n + 1)
+					}
 					Err(Unknown) => Err(Unknown)
 				},
 				step: {
@@ -3532,6 +3536,62 @@ Builtin :: [].{
 					}
 			}
 
+		## Run the given function on each item of an iterator, and return an
+		## iterator that yields every item of each iterator it returns, in order.
+		##
+		## Only the outer iterator and one inner iterator are held at a time, so
+		## the cost of an item does not grow with the number of inner iterators.
+		## In a chain of [Iter.concat], each item goes through many of the
+		## chain's `concat`s instead.
+		##
+		## You may know a similar function named `flat_map` or `concat_map` in other languages.
+		## ```roc
+		## expect [1.U64, 2, 3].iter().join_map(|n| (0..<n).iter()).collect() == [0, 0, 1, 0, 1, 2]
+		##
+		## expect ["ab", "", "c"].iter().join_map(|s| s.to_utf8().iter()).collect() == [97, 98, 99]
+		## ```
+		join_map : Iter(a), (a -> Iter(b)) -> Iter(b)
+		join_map = |iterator, transform| {
+			# `current` is the inner iterator being drained, or `NoInner` before
+			# the first item and after an inner iterator finishes. Advancing to
+			# the next inner iterator yields `Skip`, so every step does constant
+			# work even when many inner iterators in a row are empty.
+			make = |outer, current|
+				Iter.{
+					len_if_known: match outer.len_if_known {
+						Ok(outer_len) =>
+							if outer_len == 0 {
+								match current {
+									Ok(inner) => inner.len_if_known
+									Err(NoInner) => Ok(0)
+								}
+							} else {
+								Err(Unknown)
+							}
+						Err(Unknown) => Err(Unknown)
+					},
+					step: {
+						||
+							match current {
+								Ok(inner) =>
+									match Iter.next(inner) {
+										One({ item, rest }) => One({ item, rest: make(outer, Ok(rest)) })
+										Skip({ rest }) => Skip({ rest: make(outer, Ok(rest)) })
+										Done => Skip({ rest: make(outer, Err(NoInner)) })
+									}
+								Err(NoInner) =>
+									match Iter.next(outer) {
+										Done => Done
+										Skip({ rest }) => Skip({ rest: make(rest, Err(NoInner)) })
+										One({ item, rest }) => Skip({ rest: make(rest, Ok(transform(item))) })
+									}
+							}
+					},
+				}
+
+			make(iterator, Err(NoInner))
+		}
+
 		## Returns an iterator that pairs each item with its position among the
 		## items this iterator yields. The first yielded item gets index `0`, and
 		## the index only advances for items that are actually yielded.
@@ -3587,7 +3647,7 @@ Builtin :: [].{
 		## values instead.
 		## ```roc
 		## expect [1.I64, 2, 3, 4].iter()
-		## 	   .keep_oks(|n| if n.is_even() Ok(n) else Err(n))
+		## 	   .keep_oks(|n| if (n.is_even()) Ok(n) else Err(n))
 		## 	   .collect() == [2, 4]
 		## ```
 		keep_oks : Iter(before), (before -> Try(after, _err)) -> Iter(after)
@@ -3615,7 +3675,7 @@ Builtin :: [].{
 		## values instead.
 		## ```roc
 		## expect [1.I64, 2, 3, 4].iter()
-		## 	   .keep_errs(|n| if n.is_even() Ok(n) else Err(n))
+		## 	   .keep_errs(|n| if (n.is_even()) Ok(n) else Err(n))
 		## 	   .collect() == [1, 3]
 		## ```
 		keep_errs : Iter(before), (before -> Try(_ok, after)) -> Iter(after)
@@ -5133,7 +5193,7 @@ Builtin :: [].{
 		## the values it wrapped in `Ok`. Items the function maps to `Err` are
 		## dropped. Use [List.keep_errs] to keep the `Err` values instead.
 		## ```roc
-		## expect [1.I64, 2, 3, 4].keep_oks(|n| if n.is_even() { Ok(n) } else { Err({}) }) == [2, 4]
+		## expect [1.I64, 2, 3, 4].keep_oks(|n| if (n.is_even()) Ok(n) else Err({})) == [2, 4]
 		## ```
 		keep_oks : List(before), (before -> Try(after, _err)) -> List(after)
 		keep_oks = |list, transform| {
@@ -5190,7 +5250,7 @@ Builtin :: [].{
 		## the values it wrapped in `Err`. Items the function maps to `Ok` are
 		## dropped. Use [List.keep_oks] to keep the `Ok` values instead.
 		## ```roc
-		## expect [1.I64, 2, 3, 4].keep_errs(|n| if n.is_even() { Ok(n) } else { Err(n) }) == [1, 3]
+		## expect [1.I64, 2, 3, 4].keep_errs(|n| if (n.is_even()) Ok(n) else Err(n)) == [1, 3]
 		## ```
 		keep_errs : List(before), (before -> Try(_ok, after)) -> List(after)
 		keep_errs = |list, transform| {
@@ -5297,7 +5357,7 @@ Builtin :: [].{
 		## `Err` and returns it, so the result is either all the transformed values
 		## or the first failure.
 		## ```roc
-		## expect [1.I64, 2, 3].map_try(|n| if n < 3 { Ok(n) } else { Err(TooBig) }) == Err(TooBig)
+		## expect [1.I64, 2, 3].map_try(|n| if (n < 3) Ok(n) else Err(TooBig)) == Err(TooBig)
 		## ```
 		map_try : List(a), (a -> Try(b, err)) -> Try(List(b), err)
 		map_try = |list, transform| {
@@ -5446,7 +5506,7 @@ Builtin :: [].{
 		## Like [List.fold], but the step function can fail. Threads `state` through
 		## the list, and if a step returns `Err`, stops and returns it.
 		## ```roc
-		## expect [1.I64, 2, 3].fold_try(0, |sum, n| if n < 3 { Ok(sum + n) } else { Err(Stop) }) == Err(Stop)
+		## expect [1.I64, 2, 3].fold_try(0, |sum, n| if (n < 3) Ok(sum + n) else Err(Stop)) == Err(Stop)
 		## ```
 		fold_try : List(item), state, (state, item -> Try(state, err)) -> Try(state, err)
 		fold_try = |list, initial, step| {
@@ -7279,7 +7339,7 @@ Builtin :: [].{
 		## ```roc
 		## alter = |possible_value| match possible_value {
 		## 	Err(Missing) => Ok(Bool.False)
-		## 	Ok(value) => if value Err(Missing) else Ok(Bool.True)
+		## 	Ok(value) => if (value) Err(Missing) else Ok(Bool.True)
 		## }
 		##
 		## expect Dict.is_eq(

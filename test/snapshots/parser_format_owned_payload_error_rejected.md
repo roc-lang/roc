@@ -333,7 +333,7 @@ expect {
 			(e-block
 				(s-let
 					(p-assign (ident "result"))
-					(e-call (constraint-fn-var 497)
+					(e-call (constraint-fn-var 458)
 						(e-lookup-external
 							(builtin))
 						(e-lookup-local
@@ -411,7 +411,7 @@ expect {
 															(p-assign (ident "#interp_0"))
 															(e-lookup-local
 																(p-assign (ident "message"))))
-														(e-interpolation (constraint-fn-var 520) (dispatcher-var 84)
+														(e-interpolation (constraint-fn-var 470) (dispatcher-var 84)
 															(first
 																(e-literal (string "caught ")))
 															(parts
@@ -516,7 +516,7 @@ expect {
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 553)
+												(e-call (constraint-fn-var 494)
 													(e-lookup-local
 														(p-assign (ident "parse")))
 													(e-string
@@ -574,15 +574,15 @@ expect {
 }")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 589)
+								(e-call (constraint-fn-var 521)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 592)
+								(e-call (constraint-fn-var 524)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))
-								(e-call (constraint-fn-var 596)
+								(e-call (constraint-fn-var 528)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_2")))))))))))
