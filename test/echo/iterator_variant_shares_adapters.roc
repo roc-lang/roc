@@ -3,7 +3,7 @@
 Color : [Red, Green, Blue]
 
 lookup : U8 -> Color
-lookup = |byte| if byte > 100 Red else if byte > 50 Green else Blue
+lookup = |byte| if (byte > 100) Red else if (byte > 50) Green else Blue
 
 items : List(U8), (U8 -> value), (value, value -> Bool) -> Iter({ value : value })
 items = |bytes, look, same| {
@@ -14,7 +14,7 @@ items = |bytes, look, same| {
 			match List.get(bytes, state.at) {
 				Ok(byte) => {
 					value = look(byte)
-					if same(value, value) Ok(({ value: value }, { at: state.at + 1 })) else Err(NoMore)
+					if (same(value, value)) Ok(({ value: value }, { at: state.at + 1 })) else Err(NoMore)
 				}
 				Err(_) => Err(NoMore)
 			}
