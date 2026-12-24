@@ -2172,39 +2172,43 @@ test "issue 11100 flat JSON record parser peak allocation is linear in field cou
 }
 
 test "issue 10979 flat JSON record parser ARC growth is linear in field count" {
+    // The parser takes one field name per field as a parameter. ARC can borrow
+    // only the first `arc_sig.tracked_param_count` parameters, so a field past
+    // them costs more reference counting than one before them. Every size here
+    // has more parameters than that, so each added field costs the same.
     const allocator = std.testing.allocator;
-    const four = try structuralJsonLirStats(allocator, 4, "Str", .parse);
-    const eight = try structuralJsonLirStats(allocator, 8, "Str", .parse);
     const sixteen = try structuralJsonLirStats(allocator, 16, "Str", .parse);
+    const thirty_two = try structuralJsonLirStats(allocator, 32, "Str", .parse);
+    const sixty_four = try structuralJsonLirStats(allocator, 64, "Str", .parse);
 
-    const narrow_per_field = (eight.reference_counting - four.reference_counting) / 4;
-    const wide_per_field = (sixteen.reference_counting - eight.reference_counting) / 8;
-    const narrow_statements_per_field = (eight.statements - four.statements) / 4;
-    const wide_statements_per_field = (sixteen.statements - eight.statements) / 8;
+    const narrow_per_field = (thirty_two.reference_counting - sixteen.reference_counting) / 16;
+    const wide_per_field = (sixty_four.reference_counting - thirty_two.reference_counting) / 32;
+    const narrow_statements_per_field = (thirty_two.statements - sixteen.statements) / 16;
+    const wide_statements_per_field = (sixty_four.statements - thirty_two.statements) / 32;
     if (wide_per_field * 2 > narrow_per_field * 3 or
         wide_statements_per_field * 2 > narrow_statements_per_field * 3)
     {
         std.debug.print(
-            "flat JSON parser per-field ARC cost grew from {d} statements per field in the 4->8 window " ++
-                "to {d} in the 8->16 window; total LIR grew from {d} to {d} statements per field " ++
+            "flat JSON parser per-field ARC cost grew from {d} statements per field in the 16->32 window " ++
+                "to {d} in the 32->64 window; total LIR grew from {d} to {d} statements per field " ++
                 "(RC statements {d}/{d}/{d}, decrefs {d}/{d}/{d}, conditional {d}/{d}/{d}, total statements {d}/{d}/{d})\n",
             .{
                 narrow_per_field,
                 wide_per_field,
                 narrow_statements_per_field,
                 wide_statements_per_field,
-                four.reference_counting,
-                eight.reference_counting,
                 sixteen.reference_counting,
-                four.decrefs,
-                eight.decrefs,
+                thirty_two.reference_counting,
+                sixty_four.reference_counting,
                 sixteen.decrefs,
-                four.conditional_decrefs,
-                eight.conditional_decrefs,
+                thirty_two.decrefs,
+                sixty_four.decrefs,
                 sixteen.conditional_decrefs,
-                four.statements,
-                eight.statements,
+                thirty_two.conditional_decrefs,
+                sixty_four.conditional_decrefs,
                 sixteen.statements,
+                thirty_two.statements,
+                sixty_four.statements,
             },
         );
     }
