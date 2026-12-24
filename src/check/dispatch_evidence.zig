@@ -706,25 +706,6 @@ fn openRowValueRoot(store: *const types_mod.Store, constraint: StaticDispatchCon
     return store.resolveVar(constraint.openRowValue() orelse return null).var_;
 }
 
-/// Whether checking rejected `value`, the record or tag union a requirement a
-/// row variable holds is about: the row's extension chain then ends in the
-/// rejected part's `.err` instead of in that variable.
-fn openRowValueRejected(store: *const types_mod.Store, value: Var) bool {
-    var current = value;
-    while (true) {
-        switch (store.resolveVar(current).desc.content) {
-            .alias => |alias| current = store.getAliasBackingVar(alias),
-            .structure => |flat_type| switch (flat_type) {
-                .record => |record| current = record.ext,
-                .tag_union => |tag_union| current = tag_union.ext,
-                .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => return false,
-            },
-            .flex, .rigid, .field_presence => return false,
-            .err => return true,
-        }
-    }
-}
-
 fn emitConstraints(
     gpa: Allocator,
     store: *const types_mod.Store,
@@ -739,11 +720,6 @@ fn emitConstraints(
     scratch.emitted_methods.clearRetainingCapacity();
     const first_param = out.items.len;
     for (store.sliceStaticDispatchConstraints(constraints)) |constraint| {
-        // Nothing dispatches on a rejected value, so a requirement about one
-        // is not a parameter.
-        if (constraint.openRowValue()) |value| {
-            if (openRowValueRejected(store, value)) continue;
-        }
         // A row variable's requirements are one per method and per record or
         // tag union ending in it (design.md "Methods On Open Rows"); any other
         // variable's are one per method.

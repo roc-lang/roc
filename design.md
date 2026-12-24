@@ -17083,10 +17083,7 @@ value it is called on.
 A requirement on `ρ` therefore never depends on which of those records the
 body called the method on. It is a requirement about the record wherever `ρ`
 occurs in the type, including where `ρ` is a type of its own (`f : T(r) ->
-Str` with `T(v) : { a : U64, ..v }`, or `f : r, { a : U64, ..r } -> Str`). When
-checking rejects one of those record types (its row repeats a label with
-conflicting types), nothing dispatches on it, so the requirement about it
-publishes no evidence parameter; the requirements about the others stand.
+Str` with `T(v) : { a : U64, ..v }`, or `f : r, { a : U64, ..r } -> Str`).
 
 A requirement is decided once, when the receiver's type is known, never
 twice and never field by field at the call site of the method:
