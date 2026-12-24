@@ -9963,7 +9963,10 @@ favor of the escape's report.
 Once every body is checked, `finalizeLocalTypeContexts` makes each candidate
 enclosing a recorded reference to a type with a context contextual from the
 shallowest of its variables, and records the binding that owns each context
-variable of a nominal declaration (`local_type_context_owners`).
+variable of a nominal declaration (`local_type_context_owners`). A candidate
+whose type holds such a type that nothing in it names, because another
+method's call decided its parameter types, is contextual from the same depth
+(`markCandidatesHoldingLocalTypes`).
 
 Checked output reads the arguments as they are. A nominal use of such a
 declaration lists, after its own arguments, its context arguments, and its

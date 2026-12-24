@@ -5689,6 +5689,7 @@ fn finalizePromotedLocalProcedures(self: *Self) Allocator.Error!void {
     try self.appendLocalProcedureDispatchRefs(&dispatch_refs);
 
     try self.finalizeLocalTypeContexts();
+    try self.markCandidatesHoldingLocalTypes();
     var shared_variables: SharedVariableSearch = .{ .checker = self };
     defer shared_variables.deinit();
     try self.markCandidatesSharingVariables(&shared_variables, dispatch_refs.items);
@@ -5809,6 +5810,51 @@ fn finalizeLocalTypeContexts(self: *Self) Allocator.Error!void {
             if (self.local_procedure_candidates.getPtr(pattern)) |candidate| candidate.contextual = true;
         }
     }
+}
+
+/// Make each candidate whose type holds a body-local type with a context
+/// contextual, from the shallowest of the context's variables. Such a type
+/// can be in a candidate's type though nothing in the candidate names it: a
+/// call of an unannotated method that is not checked yet decides the method's
+/// parameter types.
+fn markCandidatesHoldingLocalTypes(self: *Self) Allocator.Error!void {
+    if (self.local_type_contexts.count() == 0) return;
+    const gpa = self.gpa;
+    const self_module = self.cir.selfModuleIdentity();
+    var stack: std.ArrayList(Var) = .empty;
+    defer stack.deinit(gpa);
+    var visited: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer visited.deinit(gpa);
+    var candidates = self.local_procedure_candidates.iterator();
+    while (candidates.next()) |entry| {
+        if (entry.value_ptr.contextual) continue;
+        const pattern = entry.key_ptr.*;
+        const depth = self.local_pattern_candidate_depths.get(pattern) orelse 0;
+        stack.clearRetainingCapacity();
+        visited.clearRetainingCapacity();
+        try stack.append(gpa, ModuleEnv.varFrom(pattern));
+        while (stack.pop()) |pending| {
+            const resolved = self.types.resolveVar(pending);
+            if ((try visited.getOrPut(gpa, resolved.var_)).found_existing) continue;
+            if (localNominalDecl(self_module, resolved.desc.content)) |decl| {
+                if ((self.local_type_contexts.get(decl) orelse no_context_depth) <= depth) {
+                    entry.value_ptr.contextual = true;
+                    break;
+                }
+            }
+            try self.appendRequirementCallables(resolved.desc.content, &stack);
+            try self.appendTypeChildren(resolved.desc.content, &stack);
+        }
+    }
+}
+
+/// The declaration of the nominal type `content` applies, when this module
+/// declares it.
+fn localNominalDecl(self_module: base.ModuleIdentity.Idx, content: types_mod.Content) ?CIR.Statement.Idx {
+    if (content != .structure or content.structure != .nominal_type) return null;
+    const nominal = content.structure.nominal_type;
+    if (nominal.origin_module != self_module) return null;
+    return @fromBackingInt(nominal.sourceDeclOptional() orelse return null);
 }
 
 /// Make each candidate that holds a type variable its own type does not reach
@@ -6035,13 +6081,10 @@ const SharedVariableSearch = struct {
             const resolved = checker.types.resolveVar(pending);
             if (!try search.firstVisit(resolved.var_)) continue;
             try checker.appendTypeChildren(resolved.desc.content, &search.stack);
-            if (resolved.desc.content != .structure or resolved.desc.content.structure != .nominal_type) continue;
-            const nominal = resolved.desc.content.structure.nominal_type;
-            if (nominal.origin_module != self_module) continue;
-            const decl: CIR.Statement.Idx = @fromBackingInt(nominal.sourceDeclOptional() orelse continue);
+            const decl = localNominalDecl(self_module, resolved.desc.content) orelse continue;
             if (try checker.isModuleTypeDecl(decl)) continue;
             if ((try seen.getOrPut(gpa, decl)).found_existing) continue;
-            if (checker.types.lookupNominalDecl(nominal)) |decl_idx| {
+            if (checker.types.lookupNominalDecl(resolved.desc.content.structure.nominal_type)) |decl_idx| {
                 try search.stack.append(gpa, checker.types.getNominalDecl(decl_idx).backing);
             }
             for (checker.cir.method_defs.entries.items()) |entry| {
@@ -7976,7 +8019,7 @@ fn combineHoistPromotionDependencies(
 fn hoistPromotionConjunctionHolds(self: *const Self, conjunction: HoistPromotionDependencyId, part: HoistPromotionDependencyId) bool {
     return switch (self.hoist_promotion_dependencies.items[@backingInt(conjunction)].proof) {
         .both => |both| both.left == part or both.right == part,
-        .procedure, .dispatch => false,
+        .procedure, .dispatch, .shared_use => false,
     };
 }
 
