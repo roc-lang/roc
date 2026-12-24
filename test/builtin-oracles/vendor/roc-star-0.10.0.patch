@@ -111,16 +111,14 @@
 -					missing: MalformedInput,
 -				},
 -			)
--		}
--
++			read = read_count(name.rest)?
++			Ok({ tag: name.value, container: read.value, rest: read.rest })
+ 		}
+
 -		## Write a dictionary marker and count, then encode each key and value.
 -		encode_dict : List(U8), U64, (List(U8), (List(U8), (List(U8) -> Try(List(U8), err)), (List(U8) -> Try(List(U8), err)) -> Try(List(U8), err)) -> Try(List(U8), err)) -> Try(List(U8), err)
 -		encode_dict = |state, count, write_entries|
 -			write_entries(write_count(state.append(24), count), |current, write_key, write_value| write_value(write_key(current)?))
-+			read = read_count(name.rest)?
-+			Ok({ tag: name.value, container: read.value, rest: read.rest })
-+		}
-+
 +		## Require the count to match the derived shape before each payload.
 +		parse_tag_payload : Format, U64, State, U64, U64 -> Try(State, [MalformedInput, BudgetExceeded])
 +		parse_tag_payload = |_, written, state, _, count| if (written == count) Ok(state) else Err(MalformedInput)
@@ -151,6 +149,17 @@
 
  		## Read a counted dictionary header and charge the container budget.
  		parse_dict_start : Format, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [MalformedInput, BudgetExceeded])
+@@ -449,10 +485,6 @@
+ 		## Encode a payload-free dictionary key tag with its name and zero count.
+ 		encode_key_tag : Format, List(U8), Str -> Try(List(U8), [])
+ 		encode_key_tag = |_, state, name| Ok(write_count(write_string(state.append(23), name), 0))
+-
+-		## Decode a dictionary key tag with the ordinary tag-union codec.
+-		parse_key_tag_union : Format, _, State -> Try({ value : a, rest : State }, [MalformedInput, BudgetExceeded])
+-		parse_key_tag_union = |encoding, spec, state| Format.parse_tag_union(encoding, spec, state)
+ 	}
+
+ 	## A type accepted by the platform's binary encoder.
 --- a/SymbolicShape.roc
 +++ b/SymbolicShape.roc
 @@ -22,21 +22,53 @@
