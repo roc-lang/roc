@@ -1010,8 +1010,6 @@ pub const OmittedField = struct { module: ModuleIndex, expr: ExprId, name: types
 /// A checked expression by its module in this lowering.
 pub const ExprKey = struct { module: ModuleIndex, expr: ExprId };
 
-/// A pattern binder by its module in this lowering.
-
 /// A procedure template by its module in this lowering.
 pub const TemplateKey = struct { module: ModuleIndex, template: checked_names.CheckedProcedureTemplateId };
 

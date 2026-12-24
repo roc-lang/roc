@@ -2543,8 +2543,9 @@ pub const LocalAssociatedOrder = struct {
 /// other whatever order they are written in, and a block evaluates its
 /// statements in sequence. Functions, and names for them or for bindings
 /// outside the given statements, evaluate nothing and come first: any other
-/// statement may dispatch to one as a method without naming it. Otherwise statements keep their
-/// source order except that a value another one names moves ahead of it.
+/// statement may dispatch to one as a method without naming it. Otherwise
+/// statements keep their source order except that a value another one names
+/// moves ahead of it.
 ///
 /// Functions may name each other in a cycle, and then keep their source
 /// order. A value may not: it cannot be built before a value it is built from,
