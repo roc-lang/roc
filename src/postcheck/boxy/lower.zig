@@ -4333,8 +4333,11 @@ pub const Program = struct {
         return view.view.method_registry.lookup(.{ .owner = view_owner, .method = method });
     }
 
-    /// The worker of an adapter function value (see `WorkerKey.adapter`).
-    pub fn adapterWorker(self: *Program, outer: WorkerId, from: TypeId, to: TypeId) Allocator.Error!WorkerId {
+    /// The worker of an adapter function value (see `WorkerKey.adapter`) the
+    /// worker `outer_creator` builds. A reuse variant's adapters are its
+    /// original's (`reuseOriginal`), as its lambdas are.
+    pub fn adapterWorker(self: *Program, outer_creator: WorkerId, from: TypeId, to: TypeId) Allocator.Error!WorkerId {
+        const outer = self.reuseOriginal(outer_creator);
         const key: WorkerKey = .{ .adapter = .{ .outer = outer, .from = from, .to = to } };
         if (self.worker_ids.get(key)) |existing| return existing;
 
