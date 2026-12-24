@@ -400,6 +400,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_12999_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13000_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13653_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14076_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13703_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13759_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13007_test.zig"));
