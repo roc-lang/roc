@@ -30194,7 +30194,11 @@ generates constraints per statement:
   whole record is loaded the same way as a closed one, into a `frame`
   dynamic local whose product shape names its leading words and its
   captures, so the worker's reads of its captures are field reads of an
-  owned record, which ARC turns into takes when the record dies there. Its
+  owned record, which ARC turns into takes when the record dies there. The
+  function value of a local procedure built from those captures is built once,
+  after those reads (`EntryPart.after_frame`), where every later statement can
+  read it; its descriptors are defined before the frame region, which they
+  size. The record's
   dynamic layout may hold refcounted data, so ARC selects the take for it
   as for a refcounted closed layout, and the runtime's
   `roc_desc_capture_load` retains it through its descriptor, which does

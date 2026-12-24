@@ -745,11 +745,10 @@ pub const Builder = struct {
     /// appends from here on is the body's one chunk (`finishProc`).
     body_mark: LirStore.BodyMark,
     frame_locals: std.ArrayList(LocalId) = .empty,
-    /// Statements reading a dynamic capture record (`emitCaptureRead`),
-    /// which the entry chain runs once the dynamic frame region is placed.
-    after_frame: std.ArrayList(LIR.CFStmt) = .empty,
-    /// Whether capture reads go to `after_frame`.
-    captures_after_frame: bool = false,
+    /// The part of the entry chain that runs once the dynamic frame region is
+    /// placed (`EntryPart.after_frame`), for a worker with a dynamic capture
+    /// record (`dynamicCaptures`): its first statement, and its end.
+    after_frame: ?struct { start: CFStmtId, hole: CFStmtId } = null,
     binders: collections.DenseMapUnmanaged(BinderId, LocalId) = .empty,
     /// Where this worker's scope inputs are (`Tables.InputLayout`), once its
     /// table is taken (`beginTable`): the descriptors of its scope's
@@ -826,11 +825,11 @@ pub const Builder = struct {
     /// descriptor each table word holds (`demandDescriptor`), by word.
     table_demand: std.AutoArrayHashMapUnmanaged(u32, StaticDescs.OpSet) = .empty,
     /// The locals the entry chain defines, which every statement of the
-    /// body can read.
-    entry_locals: collections.DenseMapUnmanaged(LocalId, void) = .empty,
-    /// Whether straight-line statements currently go to the entry chain
+    /// body can read, and the part of the chain that defines each.
+    entry_locals: collections.DenseMapUnmanaged(LocalId, EntryPart) = .empty,
+    /// The part of the entry chain straight-line statements currently go to
     /// (`emitIntoEntry`), whose end is then the current hole.
-    emitting_entry: bool = false,
+    emitting_entry: ?EntryPart = null,
     /// The compile-time root whose entry wrapper this body is: its own
     /// hoisted expression computes its value here rather than reading it.
     own_root: ?checked.ComptimeRootId = null,
@@ -929,11 +928,26 @@ pub const Builder = struct {
 
     pub const ReuseKind = lower.ReuseKind;
 
+    /// The entry chain's two parts, in the order they run. Each can read what
+    /// the parts up to it define.
+    pub const EntryPart = enum {
+        /// Before the dynamic frame region is placed. It defines the
+        /// descriptors that size the region.
+        before_frame,
+        /// After it: reading a dynamic capture record, which the region
+        /// holds, and building values from its captures.
+        after_frame,
+
+        fn canRead(self: EntryPart, defined: EntryPart) bool {
+            return @backingInt(defined) <= @backingInt(self);
+        }
+    };
+
     /// The reuse argument for a packing emitted in the body, consumed:
     /// later packings start fresh. A step slot is consumed only by the
     /// packing of a result's closure (`slot_packing`), whatever its capture.
     pub fn takeReuse(self: *Builder, kind: enum { dynamic, static }) ?LocalId {
-        if (!self.reuse_available or self.emitting_entry) return null;
+        if (!self.reuse_available or self.emitting_entry != null) return null;
         switch (self.reuse_kind) {
             .none => return null,
             .dynamic => if (kind != .dynamic) return null,
@@ -992,7 +1006,7 @@ pub const Builder = struct {
     /// recorded as one way this body fills it, with the callee's table at
     /// `inputs`.
     pub fn handOnReuse(self: *Builder, hand_on: bool, callee: *WorkerId, ret: TypeId, inputs: []const Word) Allocator.Error!?LocalId {
-        if (!hand_on or !self.reuse_available or self.emitting_entry or self.reuse_kind == .none) return null;
+        if (!hand_on or !self.reuse_available or self.emitting_entry != null or self.reuse_kind == .none) return null;
         if (try self.program.converter().erasedResultSlots(ret) != .single) return null;
         if (self.reuse_kind == .slot) {
             const variant = try self.program.slotVariant(callee.*) orelse return null;
@@ -1015,7 +1029,7 @@ pub const Builder = struct {
     /// when its table reads this worker's inputs, which leave the slot's
     /// size unknown until run time.
     fn handOnStepSlot(self: *Builder, callee: *WorkerId, ret: TypeId, inputs: []const Word) Allocator.Error!?LocalId {
-        if (self.emitting_entry) return null;
+        if (self.emitting_entry != null) return null;
         if (try self.program.converter().erasedResultSlots(ret) != .single) return null;
         // A call of this worker at its own inputs reads the table this
         // worker holds, which is known only at run time.
@@ -1112,7 +1126,6 @@ pub const Builder = struct {
 
     pub fn deinit(self: *Builder) void {
         self.frame_locals.deinit(self.allocator);
-        self.after_frame.deinit(self.allocator);
         self.binders.deinit(self.allocator);
         self.alias_scopes.deinit(self.allocator);
         self.recursive_slots.deinit(self.allocator);
@@ -1579,9 +1592,10 @@ pub const Builder = struct {
         self.branch_count += 1;
     }
 
+    /// Emit a statement into the entry chain, before the dynamic frame region.
     pub fn emitEntry(self: *Builder, stmt: LIR.CFStmt) Allocator.Error!void {
-        if (definedLocal(stmt)) |target| try self.entry_locals.put(self.allocator, target, {});
-        if (self.emitting_entry) return try self.emitLinear(stmt);
+        if (definedLocal(stmt)) |target| try self.entry_locals.put(self.allocator, target, .before_frame);
+        if (self.emitting_entry == .before_frame) return try self.emitLinear(stmt);
         const next = try self.newHole();
         var linked = stmt;
         setNext(&linked, next);
@@ -1602,24 +1616,35 @@ pub const Builder = struct {
     }
 
     /// Run `emit` (a function of `self` emitting straight-line statements)
-    /// with its statements going to the entry chain, and record the locals
-    /// they define as entry locals.
-    pub fn emitIntoEntry(self: *Builder, comptime emit: anytype, args: anytype) Allocator.Error!LocalId {
-        if (self.emitting_entry) {
-            const nested = try @call(.auto, emit, .{self} ++ args);
-            try self.entry_locals.put(self.allocator, nested, {});
-            return nested;
+    /// with its statements going to `part` of the entry chain, and record the
+    /// local it returns as an entry local.
+    pub fn emitIntoEntry(self: *Builder, part: EntryPart, comptime emit: anytype, args: anytype) Allocator.Error!LocalId {
+        const saved_part = self.emitting_entry;
+        if (saved_part) |current| {
+            if (!current.canRead(part)) invariant("an entry-chain statement needs a value defined after it");
+            if (current == part) {
+                const nested = try @call(.auto, emit, .{self} ++ args);
+                try self.entry_locals.put(self.allocator, nested, part);
+                return nested;
+            }
         }
         const saved_hole = self.hole;
         const saved_last = self.last_stmt;
-        self.hole = self.entry_hole;
-        self.emitting_entry = true;
+        self.hole = switch (part) {
+            .before_frame => self.entry_hole,
+            .after_frame => self.after_frame.?.hole,
+        };
+        self.emitting_entry = part;
         const result = try @call(.auto, emit, .{self} ++ args);
-        self.emitting_entry = false;
-        self.entry_hole = self.hole orelse invariant("an entry-chain emission diverged");
+        self.emitting_entry = saved_part;
+        const end = self.hole orelse invariant("an entry-chain emission diverged");
+        switch (part) {
+            .before_frame => self.entry_hole = end,
+            .after_frame => self.after_frame.?.hole = end,
+        }
         self.hole = saved_hole;
         self.last_stmt = saved_last;
-        try self.entry_locals.put(self.allocator, result, {});
+        try self.entry_locals.put(self.allocator, result, part);
         return result;
     }
 
@@ -2719,9 +2744,10 @@ pub const Builder = struct {
         const has_dynamic_frame = self.hasDynamicFrame();
         // Entry chain, then the dynamic frame region, then the body.
         if (has_dynamic_frame) {
-            try self.emitEntry(.{ .dyn = .{ .target = null, .data = try self.store.addStmtRow(LIR.DynOp, .frame_alloc), .next = undefined } });
-        } else if (self.after_frame.items.len != 0) invariant("a dynamic capture record has no frame region");
-        for (self.after_frame.items) |stmt| try self.emitEntry(stmt);
+            const next = if (self.after_frame) |after| after.start else try self.newHole();
+            try self.fill(self.entry_hole, .{ .dyn = .{ .target = null, .data = try self.store.addStmtRow(LIR.DynOp, .frame_alloc), .next = next } }, .scaffold);
+            self.entry_hole = if (self.after_frame) |after| after.hole else next;
+        } else if (self.after_frame != null) invariant("a dynamic capture record has no frame region");
         if (carried) {
             for (args, proc_args, changed) |param, proc_arg, is_changed| {
                 if (!is_changed) continue;
@@ -3228,7 +3254,8 @@ pub const Builder = struct {
         // reads move them out.
         const record_product = try self.productShapeFields(leading, worker.capture_types, &.{}, &.{});
         const record = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = record_desc, .storage = .frame }, .product = record_product });
-        self.captures_after_frame = true;
+        const after_frame = try self.newHole();
+        self.after_frame = .{ .start = after_frame, .hole = after_frame };
         try self.emitCaptureRead(try self.captureLoadStmt(record, capture_ptr));
         for (worker.capture_types, 0..) |ty, index| {
             const local = try self.localOf(ty, .frame);
@@ -3292,9 +3319,13 @@ pub const Builder = struct {
     /// chain, or, for a dynamic capture record (`dynamicCaptures`), after
     /// the dynamic frame region that holds the record is placed.
     fn emitCaptureRead(self: *Builder, stmt: LIR.CFStmt) Allocator.Error!void {
-        if (!self.captures_after_frame) return self.emitEntry(stmt);
-        if (definedLocal(stmt)) |target| try self.entry_locals.put(self.allocator, target, {});
-        try self.after_frame.append(self.allocator, stmt);
+        const after = if (self.after_frame) |*after| after else return self.emitEntry(stmt);
+        if (definedLocal(stmt)) |target| try self.entry_locals.put(self.allocator, target, .after_frame);
+        const next = try self.newHole();
+        var linked = stmt;
+        setNext(&linked, next);
+        try self.fill(after.hole, linked, .scaffold);
+        after.hole = next;
     }
 
     /// Begin an erased-ABI worker whose captures are `field_layouts`: entry
@@ -7124,9 +7155,12 @@ pub const Builder = struct {
             .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
         });
         if (declaration == null) {
-            // The entry chain reads only values the entry chain defines.
+            // The entry chain reads only values it has defined by then.
             if (self.binders.get(local.binder)) |value| {
-                if (!self.emitting_entry or self.entry_locals.contains(value)) return value;
+                const reader = self.emitting_entry orelse return value;
+                if (self.entry_locals.get(value)) |defined| {
+                    if (reader.canRead(defined)) return value;
+                }
             }
         }
         if (local.is_alias) invariant("an alias is used only after its declaration binds it");
@@ -7134,23 +7168,26 @@ pub const Builder = struct {
         if (self.program.worker(closure.callee).direct) invariant("a function value was built of a local procedure only direct calls reach");
         // A procedure whose calls pass its table captures none.
         const inputs = closure.inputs;
-        // A value built from entry locals only is built once, in the entry
-        // chain, for every reference; one reading a value the body computes
-        // is built where it is referenced.
-        const at_entry = for (closure.values) |value| {
-            if (!self.entry_locals.contains(value)) break false;
-        } else true;
+        // A value built from entry locals only is built once, in the first
+        // part of the entry chain that can read them all, for every
+        // reference; one reading a value the body computes is built where it
+        // is referenced.
+        var after_frame = false;
+        const entry_part: ?EntryPart = for (closure.values) |value| {
+            const defined = self.entry_locals.get(value) orelse break null;
+            if (defined == .after_frame) after_frame = true;
+        } else if (after_frame) .after_frame else .before_frame;
         const all_closed = try self.allClosed(closure.capture_types);
-        if (!at_entry) {
+        const part = entry_part orelse {
             return if (all_closed)
                 try self.packClosure(closure.callee, closure.values, closure.capture_types, inputs)
             else
                 try self.packDynamicClosure(closure.callee, closure.values, closure.capture_types, inputs);
-        }
+        };
         const value = if (all_closed)
-            try self.emitIntoEntry(packClosure, .{ closure.callee, closure.values, closure.capture_types, inputs })
+            try self.emitIntoEntry(part, packClosure, .{ closure.callee, closure.values, closure.capture_types, inputs })
         else
-            try self.emitIntoEntry(packDynamicClosure, .{ closure.callee, closure.values, closure.capture_types, inputs });
+            try self.emitIntoEntry(part, packDynamicClosure, .{ closure.callee, closure.values, closure.capture_types, inputs });
         if (declaration == null) try self.binders.put(self.allocator, local.binder, value);
         return value;
     }

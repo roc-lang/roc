@@ -140,7 +140,7 @@ test "local associated values: an expect reads a later value" {
 }
 
 test "local associated values: a value's own function calls that value again" {
-    try harness.expectAppSucceedsUnderEveryStrategy(
+    try harness.expectRecursiveValueAppSucceedsUnderEveryStrategy(
         \\offset = |m| {
         \\    Counter := [Counter(U64)].{
         \\        a = { f: |n| if n == 0 { m } else { (Counter.a.f)(n - 1) } }
