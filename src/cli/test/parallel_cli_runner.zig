@@ -656,6 +656,7 @@ const CustomCase = enum {
     issue_13443_type_checking_rss_window,
     list_builtin_inlined,
     issue_13209_try_exit_loop_state_in_registers,
+    issue_14319_built_list_growth,
     default_platform_linux_disassembly,
     default_platform_build_x64glibc,
     default_platform_build_arm64glibc,
@@ -1044,6 +1045,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .issue_13443_type_checking_rss_window,
         .list_builtin_inlined,
         .issue_13209_try_exit_loop_state_in_registers,
+        .issue_14319_built_list_growth,
         .native_build_thread_count_reproducible,
         .issue_12798_cache_determinism,
         .native_build_excerpt_round_trip,
@@ -1957,6 +1959,26 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "issue 14132: Str.inspect of a deeply nested recursive value does not overflow the stack (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/issue_14132_deep_recursive_derived_ops.roc", .app_args = &.{ "inspect", "1000000" }, .stdout_exact = "correct\n", .not_contains = &.{.{ .stream = .stderr, .text = "overflowed its stack memory" }} } } },
     .{ .id = 0, .suite = .echo, .name = "issue 14132: Str.inspect of a deeply nested recursive value does not overflow the stack (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/issue_14132_deep_recursive_derived_ops.roc", .app_args = &.{ "inspect", "1000000" }, .stdout_exact = "correct\n", .not_contains = &.{.{ .stream = .stderr, .text = "overflowed its stack memory" }} } } },
     .{ .id = 0, .suite = .echo, .name = "issue 14132: Str.inspect of a deeply nested recursive value does not overflow the stack (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/issue_14132_deep_recursive_derived_ops.roc", .app_args = &.{ "inspect", "1000000" }, .stdout_exact = "correct\n", .not_contains = &.{.{ .stream = .stderr, .text = "overflowed its stack memory" }} } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14132: Json.parse of deeply nested generic values does not overflow the stack (interpreter, --specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/issue_14132_deep_recursive_generic.roc", .app_args = &.{ "parse", "60000" }, .stdout_exact = "depth 60000 60000\n", .not_contains = &.{.{ .stream = .stderr, .text = "overflowed its stack memory" }} } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14132: Json.parse of deeply nested generic values does not overflow the stack (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_14132_deep_recursive_generic.roc", .app_args = &.{ "parse", "1000000" }, .stdout_exact = "depth 1000000 1000000\n", .not_contains = &.{.{ .stream = .stderr, .text = "overflowed its stack memory" }} } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14132: Json.parse of deeply nested generic values does not overflow the stack (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_14132_deep_recursive_generic.roc", .app_args = &.{ "parse", "1000000" }, .stdout_exact = "depth 1000000 1000000\n", .not_contains = &.{.{ .stream = .stderr, .text = "overflowed its stack memory" }} } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14132: Json.parse of deeply nested generic values does not overflow the stack (speed, --specialize=no)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed", "--specialize=no" }, .roc_file = "test/echo/issue_14132_deep_recursive_generic.roc", .app_args = &.{ "parse", "1000000" }, .stdout_exact = "depth 1000000 1000000\n", .not_contains = &.{.{ .stream = .stderr, .text = "overflowed its stack memory" }} } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14132: Json.to_str of deeply nested generic values does not overflow the stack (interpreter, --specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/issue_14132_deep_recursive_generic.roc", .app_args = &.{ "encode", "60000" }, .stdout_exact = "correct\n", .not_contains = &.{.{ .stream = .stderr, .text = "overflowed its stack memory" }} } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14132: Json.to_str of deeply nested generic values does not overflow the stack (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_14132_deep_recursive_generic.roc", .app_args = &.{ "encode", "1000000" }, .stdout_exact = "correct\n", .not_contains = &.{.{ .stream = .stderr, .text = "overflowed its stack memory" }} } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14132: Json.to_str of deeply nested generic values does not overflow the stack (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_14132_deep_recursive_generic.roc", .app_args = &.{ "encode", "1000000" }, .stdout_exact = "correct\n", .not_contains = &.{.{ .stream = .stderr, .text = "overflowed its stack memory" }} } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14132: Json.to_str of deeply nested generic values does not overflow the stack (speed, --specialize=no)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed", "--specialize=no" }, .roc_file = "test/echo/issue_14132_deep_recursive_generic.roc", .app_args = &.{ "encode", "1000000" }, .stdout_exact = "correct\n", .not_contains = &.{.{ .stream = .stderr, .text = "overflowed its stack memory" }} } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14132: derived is_eq of deeply nested generic values does not overflow the stack (interpreter, --specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/issue_14132_deep_recursive_generic.roc", .app_args = &.{ "is_eq", "60000" }, .stdout_exact = "True True False\n", .not_contains = &.{.{ .stream = .stderr, .text = "overflowed its stack memory" }} } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14132: derived is_eq of deeply nested generic values does not overflow the stack (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_14132_deep_recursive_generic.roc", .app_args = &.{ "is_eq", "1000000" }, .stdout_exact = "True True False\n", .not_contains = &.{.{ .stream = .stderr, .text = "overflowed its stack memory" }} } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14132: derived is_eq of deeply nested generic values does not overflow the stack (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_14132_deep_recursive_generic.roc", .app_args = &.{ "is_eq", "1000000" }, .stdout_exact = "True True False\n", .not_contains = &.{.{ .stream = .stderr, .text = "overflowed its stack memory" }} } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14132: derived is_eq of deeply nested generic values does not overflow the stack (speed, --specialize=no)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed", "--specialize=no" }, .roc_file = "test/echo/issue_14132_deep_recursive_generic.roc", .app_args = &.{ "is_eq", "1000000" }, .stdout_exact = "True True False\n", .not_contains = &.{.{ .stream = .stderr, .text = "overflowed its stack memory" }} } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14132: derived to_hash of deeply nested generic values does not overflow the stack (interpreter, --specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/issue_14132_deep_recursive_generic.roc", .app_args = &.{ "to_hash", "60000" }, .stdout_exact = "sets of 1 1\n", .not_contains = &.{.{ .stream = .stderr, .text = "overflowed its stack memory" }} } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14132: derived to_hash of deeply nested generic values does not overflow the stack (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_14132_deep_recursive_generic.roc", .app_args = &.{ "to_hash", "1000000" }, .stdout_exact = "sets of 1 1\n", .not_contains = &.{.{ .stream = .stderr, .text = "overflowed its stack memory" }} } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14132: derived to_hash of deeply nested generic values does not overflow the stack (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_14132_deep_recursive_generic.roc", .app_args = &.{ "to_hash", "1000000" }, .stdout_exact = "sets of 1 1\n", .not_contains = &.{.{ .stream = .stderr, .text = "overflowed its stack memory" }} } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14132: derived to_hash of deeply nested generic values does not overflow the stack (speed, --specialize=no)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed", "--specialize=no" }, .roc_file = "test/echo/issue_14132_deep_recursive_generic.roc", .app_args = &.{ "to_hash", "1000000" }, .stdout_exact = "sets of 1 1\n", .not_contains = &.{.{ .stream = .stderr, .text = "overflowed its stack memory" }} } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14132: Str.inspect of deeply nested generic values does not overflow the stack (interpreter, --specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/issue_14132_deep_recursive_generic.roc", .app_args = &.{ "inspect", "60000" }, .stdout_exact = "correct\n", .not_contains = &.{.{ .stream = .stderr, .text = "overflowed its stack memory" }} } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14132: Str.inspect of deeply nested generic values does not overflow the stack (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_14132_deep_recursive_generic.roc", .app_args = &.{ "inspect", "1000000" }, .stdout_exact = "correct\n", .not_contains = &.{.{ .stream = .stderr, .text = "overflowed its stack memory" }} } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14132: Str.inspect of deeply nested generic values does not overflow the stack (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_14132_deep_recursive_generic.roc", .app_args = &.{ "inspect", "1000000" }, .stdout_exact = "correct\n", .not_contains = &.{.{ .stream = .stderr, .text = "overflowed its stack memory" }} } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14132: Str.inspect of deeply nested generic values does not overflow the stack (speed, --specialize=no)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed", "--specialize=no" }, .roc_file = "test/echo/issue_14132_deep_recursive_generic.roc", .app_args = &.{ "inspect", "1000000" }, .stdout_exact = "correct\n", .not_contains = &.{.{ .stream = .stderr, .text = "overflowed its stack memory" }} } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13120: 128-bit division by constants and Dec multiplication by literals give the general results (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/issue_13120_constant_division.roc", .stdout_exact = "i128 div 8560023612464098840356332485011982093\ni128 rem -47563564989796574423723\ni128 mod -2467113629631771880881254\nu128 div 306601077135995524505870214127947545914\nu128 rem 100545767844800574170399395428677235505\ndec -46929946535769473459149627193122369783\n" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13120: 128-bit division by constants and Dec multiplication by literals give the general results (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/issue_13120_constant_division.roc", .stdout_exact = "i128 div 8560023612464098840356332485011982093\ni128 rem -47563564989796574423723\ni128 mod -2467113629631771880881254\nu128 div 306601077135995524505870214127947545914\nu128 rem 100545767844800574170399395428677235505\ndec -46929946535769473459149627193122369783\n" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13120: 128-bit division by constants and Dec multiplication by literals give the general results (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/issue_13120_constant_division.roc", .stdout_exact = "i128 div 8560023612464098840356332485011982093\ni128 rem -47563564989796574423723\ni128 mod -2467113629631771880881254\nu128 div 306601077135995524505870214127947545914\nu128 rem 100545767844800574170399395428677235505\ndec -46929946535769473459149627193122369783\n" } } },
@@ -5080,6 +5102,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 12798: specialized output is identical without caching and with cold or warm caches", .timeout_ms = 600_000, .body = .{ .custom = .issue_12798_cache_determinism } },
     .{ .id = 0, .suite = .subcommands, .name = "wasm32v1 builds lower vector code to WebAssembly 1.0 at every optimization level", .timeout_ms = 900_000, .backend = .size, .body = .{ .custom = .wasm32v1_vector_lowering } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13579: wasm32 builds compile a lane mask compared against a run-time value", .timeout_ms = 600_000, .backend = .size, .body = .{ .custom = .wasm32_mask_compare_nonconstant } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14319: a built program grows a list and a string far past the size of its stack", .timeout_ms = 600_000, .body = .{ .custom = .issue_14319_built_list_growth } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build native dev output assembled from its own procedure excerpts is identical", .timeout_ms = 600_000, .body = .{ .custom = .native_build_excerpt_round_trip } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11673: imported callable identity survives cold warm and sibling builds", .timeout_ms = 600_000, .body = .{ .custom = .issue_11673_callable_cache } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12595/12616: lambda solving preserves test observations across cache states and workers", .backend = .dev, .body = .{ .custom = .issue_12595_lambda_solved } },
@@ -8395,6 +8418,7 @@ fn runCustomCase(
         .native_build_thread_count_reproducible => customNativeBuildThreadCountReproducible(io, allocator, &env, &timer, timeout_ms),
         .wasm32v1_vector_lowering => customWasm32v1VectorLowering(io, allocator, &env, &timer, timeout_ms),
         .wasm32_mask_compare_nonconstant => customWasm32MaskCompareNonconstant(io, allocator, &env, &timer, timeout_ms),
+        .issue_14319_built_list_growth => customBuiltListGrowth(io, allocator, &env, &timer, timeout_ms),
         .native_build_excerpt_round_trip => customNativeBuildExcerptRoundTrip(io, allocator, &env, &timer, timeout_ms),
         .issue_11673_callable_cache => customIssue11673CallableCache(io, allocator, &env, &timer, timeout_ms),
         .issue_12595_lambda_solved => customIssue12595LambdaSolved(io, allocator, &env, &timer, timeout_ms),
@@ -12918,6 +12942,39 @@ fn wasmOutstandingAllocations(wasm: *const GlueRuntimeWasmInterface) (bytebox.Ex
 /// in code bytes, relocations, or unwind records (`CodeExcerpt.verifyRoundTrip`
 /// in `src/backend/dev/CodeExcerpt.zig`). A build that panics fails the
 /// "successfully building" check.
+/// The copy that moves a grown allocation uses constant stack in a built
+/// executable, whose `memcpy` comes from the objects it links.
+fn customBuiltListGrowth(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    for ([_][]const u8{ "dev", "size", "speed" }) |opt| {
+        const output_path = std.fmt.allocPrint(allocator, "{s}/built_list_growth_{s}", .{ env.dirs.work_dir, opt }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
+        const opt_arg = std.fmt.allocPrint(allocator, "--opt={s}", .{opt}) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate opt arg: {}", .{err});
+        const out_arg = outputArg(allocator, output_path) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
+        if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+            .args = &.{ "build", opt_arg, "--no-cache", out_arg },
+            .roc_file = "test/echo/issue_14319_large_list_growth.roc",
+            .contains = &.{.{ .stream = .stdout, .text = "successfully building" }},
+        })) |failure| return failure;
+
+        const executable_path = runnableOutputPath(io, allocator, output_path) catch |err|
+            return customInfraFailure(allocator, timer, "failed to find built executable: {}", .{err});
+        if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{ executable_path, "32000000" }, env.dirs.work_dir, .{
+            .args = &.{},
+            .stdout_exact = "32000000 4080000000 64000000\n",
+            .stderr_exact = "",
+        })) |failure| return failure;
+    }
+    return null;
+}
+
 fn customNativeBuildExcerptRoundTrip(
     io: std.Io,
     allocator: Allocator,
