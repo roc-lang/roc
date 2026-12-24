@@ -555,6 +555,12 @@ pub const ConstFn = struct {
     /// function's type nor its captures, such as the format of an encoder a
     /// generic method returned.
     owner_fn_ty: ?ConstTypeId = null,
+    /// Set for a function of a recursive callable set, or of a set one holds:
+    /// the first function stored from the same member of the same set of the
+    /// same root, which may be this one. Those functions had one type and one
+    /// body where they were evaluated, and restore as one function (design.md
+    /// "Stored Functions Of Recursive Callable Sets").
+    shared_member: ?ConstFnId = null,
     captures: []const ConstCapture = &.{},
     evidence: ConstFnEvidenceVector = .{},
     evidence_frames: []const ConstFnEvidenceFrame = &.{},
@@ -804,6 +810,7 @@ const StoredFn = struct {
     source_fn_ty: checked_ids.CheckedTypeId,
     source_fn_key: names.TypeDigest,
     owner_fn_ty: collections.OptionalId(ConstTypeId) = .none,
+    shared_member: collections.OptionalId(ConstFnId) = .none,
     captures: ConstRange = .{},
     evidence: ConstRange = .{},
     evidence_targets: ConstRange = .{},
@@ -813,7 +820,7 @@ const StoredFn = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(StoredFn) == 132);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(StoredFn) == 136);
     if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(StoredValue) == 24);
 }
 
@@ -1761,6 +1768,11 @@ pub const ConstStore = struct {
 
     /// Store `fn_value`; its `captures` are copied into the pool. The caller
     /// retains ownership of the input `captures` slice and frees it.
+    /// The id the next stored function takes.
+    pub fn nextFnId(self: *const ConstStore) ConstFnId {
+        return @fromBackingInt(@intCast(self.fns.items().len));
+    }
+
     pub fn appendFn(self: *ConstStore, fn_value: ConstFn) Allocator.Error!ConstFnId {
         try validateEvidenceFrames(self.allocator, fn_value);
         const id: ConstFnId = @fromBackingInt(std.math.cast(u32, self.fns.items().len) orelse return error.OutOfMemory);
@@ -1785,6 +1797,7 @@ pub const ConstStore = struct {
             .source_fn_ty = fn_value.source_fn_ty,
             .source_fn_key = fn_value.source_fn_key,
             .owner_fn_ty = .of(fn_value.owner_fn_ty),
+            .shared_member = .of(fn_value.shared_member),
             .captures = captures_range,
             .evidence = evidence_range,
             .evidence_targets = evidence_targets,
@@ -2009,6 +2022,7 @@ pub const ConstStore = struct {
             .source_fn_ty = stored.source_fn_ty,
             .source_fn_key = stored.source_fn_key,
             .owner_fn_ty = stored.owner_fn_ty.get(),
+            .shared_member = stored.shared_member.get(),
             .captures = self.capture_pool.items()[stored.captures.start .. stored.captures.start + stored.captures.len],
             .evidence = .{
                 .nodes = self.evidence_pool.items()[stored.evidence.start .. stored.evidence.start + stored.evidence.len],

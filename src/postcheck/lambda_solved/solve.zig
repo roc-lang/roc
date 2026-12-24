@@ -605,6 +605,9 @@ const Solver = struct {
     generalizing: bool = false,
     /// The binding group being solved and the function whose body is.
     current_group: ?u32 = null,
+    /// The instantiation that references to shared members (`isSharedMember`)
+    /// are solved at, by the referring group and the referenced one.
+    shared_insts: std.AutoHashMapUnmanaged(u64, Type.InstId) = .empty,
     current_fn: Lifted.FnId = undefined,
     /// Per lifted function: whether it is a monomorphic root (a root, a
     /// literal root, a layout request's function, or hosted), whose group
@@ -775,6 +778,7 @@ const Solver = struct {
 
     fn deinit(self: *Solver) void {
         self.mono_root_fns.deinit(self.allocator);
+        self.shared_insts.deinit(self.allocator);
         self.chain_scratch.deinit(self.allocator);
         self.delayed_reads.deinit(self.allocator);
         self.opened_groups.deinit(self.allocator);
@@ -1098,7 +1102,10 @@ const Solver = struct {
         const group = self.program.poly.fn_groups.items[@backingInt(fn_id)];
         const scheme = self.program.poly.schemes.items[group];
         if (!scheme.isGeneric() or self.current_group == group) return ty;
-        const inst = try self.instantiation(expr_id, group);
+        const inst = if (self.isSharedMember(fn_id))
+            try self.sharedInstantiation(expr_id, group)
+        else
+            try self.instantiation(expr_id, group);
         return try self.imageUnder(ty, inst);
     }
 
@@ -1111,6 +1118,34 @@ const Solver = struct {
         errdefer _ = poly.expr_insts.remove(expr_id);
         const inst = try self.instantiate(group);
         entry.value_ptr.* = inst;
+        return inst;
+    }
+
+    /// Whether `fn_id` is the one function restored for a member of a stored
+    /// callable set.
+    fn isSharedMember(self: *const Solver, fn_id: Lifted.FnId) bool {
+        const source = self.lifted.fnIdentity(fn_id).source orelse return false;
+        return switch (source.fn_def) {
+            .nested => |nested| nested.shared_member,
+            .local_template, .imported_template, .local_hosted, .imported_hosted, .checked_generated, .parser_runtime, .encoder_for_runtime => false,
+        };
+    }
+
+    /// The instantiation of the generalized `group` at the reference
+    /// `expr_id`, which names a shared member of it: the one every such
+    /// reference in the referring group is solved at.
+    fn sharedInstantiation(self: *Solver, expr_id: Lifted.ExprId, group: u32) Allocator.Error!Type.InstId {
+        const poly = &self.program.poly;
+        if (poly.expr_insts.get(expr_id)) |inst| return inst;
+        const home = self.current_group orelse poly.fn_groups.items[@backingInt(self.current_fn)];
+        const shared = try self.shared_insts.getOrPut(self.allocator, Ast.Polymorphism.pairKey(home, group));
+        if (shared.found_existing) {
+            try poly.expr_insts.put(self.allocator, expr_id, shared.value_ptr.*);
+            return shared.value_ptr.*;
+        }
+        errdefer _ = self.shared_insts.remove(Ast.Polymorphism.pairKey(home, group));
+        const inst = try self.instantiation(expr_id, group);
+        shared.value_ptr.* = inst;
         return inst;
     }
 

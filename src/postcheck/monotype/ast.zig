@@ -285,6 +285,11 @@ pub const NestedFn = struct {
     /// function identity and a direct call's checked binder to derive stable
     /// local-procedure specialization identities.
     local_proc_context_digest: ?names.TypeDigest = null,
+    /// Whether this is the one function restored for a member of a stored
+    /// callable set (`ConstStore.ConstFn.shared_member`). References to it
+    /// from one binding group are at one type (design.md "Stored Functions Of
+    /// Recursive Callable Sets").
+    shared_member: bool = false,
 };
 
 /// Stable identity of the explicit dispatch evidence captured by one

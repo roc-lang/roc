@@ -95,6 +95,15 @@ const TagBase = struct {
     layout_idx: layout.Idx,
 };
 
+/// A callable set of the program being stored.
+const CallableSet = union(enum) {
+    finite: LirProgram.FnSetId,
+    erased: LirProgram.ErasedFnsId,
+};
+
+/// One member of a callable set, by its position in the set.
+const SetMember = struct { set: CallableSet, index: u32 };
+
 /// Stores interpreted compile-time roots into a checked ConstStore.
 pub const Writer = struct {
     allocator: Allocator,
@@ -134,6 +143,11 @@ pub const Writer = struct {
     /// The function representation each plan can hold, if any
     /// (`planFunctions`).
     plan_functions: collections.DenseMap(LirProgram.ConstPlanId, ?base.SpecializationStrategy),
+    /// The callable sets of the root being stored whose functions restore as
+    /// one function per member (`findSharedSets`).
+    shared_sets: std.AutoHashMapUnmanaged(CallableSet, void) = .empty,
+    /// The first function stored for the root from each member of those sets.
+    shared_members: std.AutoHashMapUnmanaged(SetMember, checked.ConstFnId) = .empty,
     /// Scratch for the parts `valueHoldsFunction` has still to look at.
     function_scan: std.ArrayList(ValueRequest) = .empty,
 
@@ -207,6 +221,93 @@ pub const Writer = struct {
         return null;
     }
 
+    /// Records in `shared_sets` the callable sets of `root`'s value whose
+    /// functions restore as one function per member: each set a member of
+    /// which can hold a function of the set itself, and every set such a set
+    /// reaches. The type of such a set is recursive, and it includes the
+    /// types of everything it reaches.
+    fn findSharedSets(self: *Writer, root: LirProgram.ConstPlanId) Allocator.Error!void {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+
+        // The plans `root` reaches, numbered in the order they are reached,
+        // and the plans each one's parts have.
+        var numbers = collections.DenseMap(LirProgram.ConstPlanId, u32).init(scratch);
+        var plans = std.ArrayList(LirProgram.ConstPlanId).empty;
+        var starts = std.ArrayList(u32).empty;
+        var parts = std.ArrayList(LirProgram.ConstPlanId).empty;
+        try numbers.put(root, 0);
+        try plans.append(scratch, root);
+        var next: usize = 0;
+        while (next < plans.items.len) : (next += 1) {
+            const start = parts.items.len;
+            try starts.append(scratch, @intCast(start));
+            switch (self.constPlan(plans.items[next]).*) {
+                .pending, .layout_only, .zst, .scalar, .str, .boxy_fn => {},
+                .list, .box => |child| try parts.append(scratch, child),
+                .tuple, .record => |children| try parts.appendSlice(scratch, children),
+                .tag_union => |variants| for (variants) |variant| try parts.appendSlice(scratch, variant.payloads),
+                .named => |named| try parts.append(scratch, named.backing),
+                .fn_value => |set| for (self.program.fn_sets.items[@backingInt(set)].variants) |*variant| {
+                    try appendHeldPlans(scratch, &parts, variant.captures);
+                },
+                .erased_fn => |set| for (self.program.erased_fns.items[@backingInt(set)].entries) |*entry| {
+                    try appendHeldPlans(scratch, &parts, entry.captures);
+                },
+            }
+            for (parts.items[start..]) |part| {
+                const entry = try numbers.getOrPut(part);
+                if (entry.found_existing) continue;
+                entry.value_ptr.* = @intCast(plans.items.len);
+                try plans.append(scratch, part);
+            }
+        }
+        try starts.append(scratch, @intCast(parts.items.len));
+
+        const successors = try scratch.alloc(u32, parts.items.len);
+        for (successors, parts.items) |*successor, part| successor.* = numbers.get(part).?;
+        const predecessors = try collections.csr.transpose(scratch, starts.items, successors);
+        const components = try collections.scc.compute(scratch, starts.items, successors, predecessors.starts, predecessors.targets);
+
+        // Components are in topological order, so one is marked before any it
+        // reaches is visited.
+        const shared = try scratch.alloc(bool, components.count());
+        @memset(shared, false);
+        for (0..components.count()) |component| {
+            const members = components.membersOf(component);
+            for (members) |plan| {
+                if (shared[component]) break;
+                if (self.planCallableSet(plans.items[plan]) == null) continue;
+                shared[component] = members.len > 1 or
+                    std.mem.indexOfScalar(u32, successors[starts.items[plan]..starts.items[plan + 1]], plan) != null;
+            }
+            if (!shared[component]) continue;
+            for (members) |plan| {
+                if (self.planCallableSet(plans.items[plan])) |set| try self.shared_sets.put(self.allocator, set, {});
+                for (successors[starts.items[plan]..starts.items[plan + 1]]) |successor| shared[components.component_of[successor]] = true;
+            }
+        }
+    }
+
+    fn planCallableSet(self: *const Writer, plan: LirProgram.ConstPlanId) ?CallableSet {
+        return switch (self.constPlan(plan).*) {
+            .fn_value => |set| .{ .finite = set },
+            .erased_fn => |set| .{ .erased = set },
+            .pending, .layout_only, .zst, .scalar, .str, .list, .box, .tuple, .record, .tag_union, .named, .boxy_fn => null,
+        };
+    }
+
+    /// The plans of what a function with capture slots `slots` holds. A
+    /// root's recursive binding is no part of the function: a restored one
+    /// reads the root instead.
+    fn appendHeldPlans(allocator: Allocator, plans: *std.ArrayList(LirProgram.ConstPlanId), slots: []const LirProgram.CaptureSlot) Allocator.Error!void {
+        for (slots) |slot| switch (slot.kind) {
+            .lexical => try plans.append(allocator, slot.plan),
+            .recursive_binding => {},
+        };
+    }
+
     fn pushBoxyFn(self: *Writer, node: checked.ConstNodeId, value: Value) Error!void {
         const functions = self.boxy_functions orelse writerInvariant("a function value reached a program that stores none");
         const data_ptr = self.readErasedCallablePointer(value);
@@ -236,6 +337,8 @@ pub const Writer = struct {
         self.checked_text.deinit(self.allocator);
         self.checked_components.deinit(self.allocator);
         self.stored_values.deinit();
+        self.shared_sets.deinit(self.allocator);
+        self.shared_members.deinit(self.allocator);
         self.type_translation.deinit();
         if (self.layout_digests) |*digests| digests.deinit();
     }
@@ -249,6 +352,9 @@ pub const Writer = struct {
         // evaluated root. The interpreter drops each root after storage, so
         // later roots may reuse those addresses for unrelated values.
         self.stored_values.clearRetainingCapacity();
+        self.shared_sets.clearRetainingCapacity();
+        self.shared_members.clearRetainingCapacity();
+        if (try self.planFunctions(root.plan) == .lss) try self.findSharedSets(root.plan);
 
         const plan = self.constPlan(root.plan).*;
         return switch (root.request.kind) {
@@ -408,7 +514,7 @@ pub const Writer = struct {
         tag: struct { node: checked.ConstNodeId, name: []const u8 },
         /// A function value; `node` is null for a callable root, whose
         /// function id is the store's result.
-        fn_value: struct { node: ?checked.ConstNodeId, template: *const LirProgram.FnTemplate },
+        fn_value: struct { node: ?checked.ConstNodeId, template: *const LirProgram.FnTemplate, member: SetMember },
         /// A `.boxy` function value; `recipe` is the writer's to free.
         boxy_fn: struct { node: checked.ConstNodeId, recipe: []const u8 },
     };
@@ -795,7 +901,11 @@ pub const Writer = struct {
         const variant = self.selectFnVariant(set, tag_base.layout_idx, tag_base.value);
         const requests_start = self.store_requests.items.len;
         try self.appendCaptureRequests(&self.store_requests, variant.captures, variant.payload_layout, tag_base.value);
-        try self.pushStoreFrame(.{ .fn_value = .{ .node = node, .template = &variant.template } }, requests_start, variant.captures);
+        try self.pushStoreFrame(.{ .fn_value = .{
+            .node = node,
+            .template = &variant.template,
+            .member = .{ .set = .{ .finite = set_id }, .index = variant.variant_index },
+        } }, requests_start, variant.captures);
     }
 
     fn pushErasedFn(
@@ -808,11 +918,17 @@ pub const Writer = struct {
         const requests_start = self.store_requests.items.len;
         try self.appendCaptureRequests(&self.store_requests, entry.entry.captures, entry.entry.capture_layout, .{ .ptr = entry.capture_ptr });
         const template = if (entry.entry.template) |*template| template else writerInvariant("erased callable entry has no ConstStore template");
-        try self.pushStoreFrame(.{ .fn_value = .{ .node = node, .template = template } }, requests_start, entry.entry.captures);
+        try self.pushStoreFrame(.{ .fn_value = .{
+            .node = node,
+            .template = template,
+            .member = .{ .set = .{ .erased = set_id }, .index = entry.index },
+        } }, requests_start, entry.entry.captures);
     }
 
     const ResolvedErasedEntry = struct {
         entry: *const LirProgram.ErasedFn,
+        /// The entry's position in its set.
+        index: u32,
         capture_ptr: [*]u8,
     };
 
@@ -820,9 +936,9 @@ pub const Writer = struct {
         const set = self.program.erased_fns.items[@backingInt(set_id)];
         const data_ptr = self.readErasedCallablePointer(value);
         const resolved = try self.erased_callable_resolver.resolve(self.erased_callable_resolver.context, data_ptr);
-        for (set.entries) |*entry| {
+        for (set.entries, 0..) |*entry, index| {
             if (entry.entry != resolved.proc) continue;
-            return .{ .entry = entry, .capture_ptr = resolved.capture_ptr };
+            return .{ .entry = entry, .index = @intCast(index), .capture_ptr = resolved.capture_ptr };
         }
         writerInvariant("erased callable result did not match an explicit erased function entry");
     }
@@ -860,11 +976,17 @@ pub const Writer = struct {
                     capture.* = .{ .id = slot.id, .kind = slot.kind, .ty = ty, .value = node };
                 }
                 const template = fn_value.template;
+                const shared_member: ?checked.ConstFnId = if (self.shared_sets.contains(fn_value.member.set)) shared: {
+                    const first = try self.shared_members.getOrPut(self.allocator, fn_value.member);
+                    if (!first.found_existing) first.value_ptr.* = self.store.nextFnId();
+                    break :shared first.value_ptr.*;
+                } else null;
                 const fn_id = try self.store.appendFn(.{
                     .fn_def = template.fn_def,
                     .source_fn_ty = template.source_fn_ty,
                     .source_fn_key = template.source_fn_key,
                     .owner_fn_ty = if (template.owner_fn_ty.get()) |owner_fn_ty| try self.storeType(owner_fn_ty) else null,
+                    .shared_member = shared_member,
                     .captures = captures,
                     .evidence = template.evidence,
                     .evidence_frames = template.evidence_frames,

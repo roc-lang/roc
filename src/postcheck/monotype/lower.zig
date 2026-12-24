@@ -17813,42 +17813,26 @@ const Builder = struct {
         };
     }
 
-    fn constFnTemplateToMono(
-        self: *Builder,
-        fn_value: anytype,
-        mono_fn_ty: Type.TypeId,
-    ) Allocator.Error!Ast.FnTemplate {
-        return .{
-            .fn_def = try self.constFnDefToMono(fn_value.fn_def),
-            .source_fn_ty = fn_value.source_fn_ty,
-            .source_fn_key = fn_value.source_fn_key,
-            .mono_fn_ty = mono_fn_ty,
-        };
-    }
-
-    fn restoredConstFnTemplateToMono(
+    /// The function a stored function with captures restores as: one for each
+    /// stored function, and one for all the stored functions of a shared
+    /// member (`ConstStore.ConstFn.shared_member`).
+    fn restoredConstFnDefToMono(
         self: *Builder,
         store_view: ModuleView,
         fn_id: checked.ConstFnId,
         fn_value: check.ConstStore.ConstFn,
-        mono_fn_ty: Type.TypeId,
-    ) Allocator.Error!Ast.FnTemplate {
-        var template = try self.constFnTemplateToMono(fn_value, mono_fn_ty);
-        if (fn_value.captures.len == 0) return template;
-
-        switch (template.fn_def) {
-            .nested => |nested| {
-                template.fn_def = .{ .nested = .{
-                    .owner = nested.owner,
-                    .site = nested.site,
-                    .default_root = nested.default_root,
-                    .context_fn_key = restoredConstFnContextKey(store_view.key, fn_id, fn_value.source_fn_key),
-                    .local_proc_context_digest = nested.local_proc_context_digest,
-                } };
-            },
+    ) Allocator.Error!Ast.FnDef {
+        return switch (try self.constFnDefToMono(fn_value.fn_def)) {
+            .nested => |nested| .{ .nested = .{
+                .owner = nested.owner,
+                .site = nested.site,
+                .default_root = nested.default_root,
+                .context_fn_key = restoredConstFnContextKey(store_view.key, fn_value.shared_member orelse fn_id, fn_value.source_fn_key),
+                .local_proc_context_digest = nested.local_proc_context_digest,
+                .shared_member = fn_value.shared_member != null,
+            } },
             .local_template, .imported_template, .local_hosted, .imported_hosted, .checked_generated, .parser_runtime, .encoder_for_runtime => Common.invariant("capturing stored function had no nested function identity"),
-        }
-        return template;
+        };
     }
 
     fn constFnDefToMono(self: *Builder, fn_def: anytype) Allocator.Error!Ast.FnDef {
@@ -54124,8 +54108,11 @@ const BodyContext = struct {
             fn_id,
             fn_value,
             switch (request) {
-                .sealed => |ty| (try self.builder.restoredConstFnTemplateToMono(store_view, fn_id, fn_value, ty)).fn_def,
-                .node => try self.builder.constFnDefToMono(fn_value.fn_def),
+                .sealed => try self.builder.restoredConstFnDefToMono(store_view, fn_id, fn_value),
+                .node => if (fn_value.shared_member != null)
+                    try self.builder.restoredConstFnDefToMono(store_view, fn_id, fn_value)
+                else
+                    try self.builder.constFnDefToMono(fn_value.fn_def),
             },
             request,
             static_data_const_locator,
