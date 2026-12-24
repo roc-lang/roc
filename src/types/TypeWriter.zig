@@ -845,7 +845,9 @@ fn writeContentHead(
             return false;
         },
         .structure => |flat_type| {
-            const should_wrap_in_parens = ((context == .FunctionArgument or context == .FunctionReturn) and (flat_type == .fn_effectful or flat_type == .fn_pure or flat_type == .fn_unbound));
+            // A function type in a tuple needs its own parens as well:
+            // `(a, b -> c)` is the type of a function with two arguments.
+            const should_wrap_in_parens = ((context == .FunctionArgument or context == .FunctionReturn or context == .TupleFieldContent) and (flat_type == .fn_effectful or flat_type == .fn_pure or flat_type == .fn_unbound));
             if (should_wrap_in_parens) {
                 try writer.writeAll("(");
             }
@@ -2085,7 +2087,8 @@ test "TypeWriter renders every shape the walk descends through" {
     const tag_union = try env.types.freshFromContent(.{ .structure = .{ .tag_union = .{ .tags = tags, .ext = empty_tag_union } } });
     try env.expectRender(tag_union, "[A, Z({}, [])]");
 
-    // Functions wrap in parens exactly in argument and return position.
+    // Functions wrap in parens exactly in argument, return and tuple item
+    // position.
     const inner_fn = try env.types.freshFromContent(try env.types.mkFuncPure(&.{empty_record}, empty_tag_union));
     try env.expectRender(inner_fn, "{} -> []");
     try env.expectRender(
@@ -2096,7 +2099,15 @@ test "TypeWriter renders every shape the walk descends through" {
         try env.types.freshFromContent(try env.types.mkFuncEffectful(&.{}, empty_record)),
         "() => {}",
     );
-    try env.expectRender(try env.tuple(&.{inner_fn}), "({} -> [])");
+    try env.expectRender(try env.tuple(&.{ inner_fn, empty_record }), "(({} -> []), {})");
+    try env.expectRender(try env.tuple(&.{ empty_record, inner_fn }), "({}, ({} -> []))");
+    try env.expectRender(
+        try env.types.freshFromContent(.{ .structure = .{ .tag_union = .{
+            .tags = try env.types.appendTags(&.{.{ .name = tag_z, .args = try env.types.appendVars(&.{ empty_record, inner_fn }) }}),
+            .ext = empty_tag_union,
+        } } }),
+        "[Z({}, {} -> [])]",
+    );
 
     // Aliases and nominals render their name plus their arguments.
     const alias_name = try env.ident("Al");

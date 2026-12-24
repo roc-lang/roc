@@ -320,6 +320,17 @@ pub const Descriptor = struct {
             return self.bits.unpack(self.kind);
         }
 
+        /// Whether the class is a record or tag union tail no use has
+        /// committed: `uncommitted_record_tail` on a flex and
+        /// `uncommitted_tag_tail` on an empty tag union.
+        pub fn uncommittedTail(self: Word) bool {
+            return switch (self.kind) {
+                .flex => self.flags().uncommitted_record_tail,
+                .empty_tag_union => self.flags().uncommitted_tag_tail,
+                .alias, .field_presence, .err, .rigid, .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .tag_union => false,
+            };
+        }
+
         /// Replace the class's flags, keeping a flex's literal and the
         /// unlisted-tags tail mark.
         pub fn setFlags(self: *Word, flags_: DescriptorFlags) void {
