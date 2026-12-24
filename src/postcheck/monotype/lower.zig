@@ -5145,6 +5145,36 @@ fn BoxPool(comptime T: type) type {
     };
 }
 
+/// Frame stacks kept with their capacity for the next run that needs one. Any
+/// number may be out at once; taking one reserves the room it returns to, so
+/// giving it back neither allocates nor fails.
+fn StackPool(comptime Frame: type) type {
+    return struct {
+        const Self = @This();
+        spare: std.ArrayList(std.ArrayList(Frame)) = .empty,
+        /// Stacks taken and not yet given back.
+        outstanding: usize = 0,
+
+        fn take(self: *Self, allocator: Allocator) Allocator.Error!std.ArrayList(Frame) {
+            try self.spare.ensureUnusedCapacity(allocator, self.outstanding + 1);
+            self.outstanding += 1;
+            return self.spare.pop() orelse .empty;
+        }
+
+        fn give(self: *Self, stack: *std.ArrayList(Frame)) void {
+            self.outstanding -= 1;
+            stack.clearRetainingCapacity();
+            self.spare.appendAssumeCapacity(stack.*);
+            stack.* = .empty;
+        }
+
+        fn deinit(self: *Self, allocator: Allocator) void {
+            for (self.spare.items) |*stack| stack.deinit(allocator);
+            self.spare.deinit(allocator);
+        }
+    };
+}
+
 /// A list a computation takes for its run and gives back afterwards. A nested
 /// run of the same computation finds the slot empty and starts its own list.
 fn ScratchSlot(comptime T: type) type {
@@ -5178,8 +5208,8 @@ fn ScratchSlot(comptime T: type) type {
 /// See `Builder.task_storage`. Every body context of a builder allocates with
 /// the builder's allocator, so any context may release what another took.
 const TaskStorage = struct {
-    inst_frames: std.ArrayList(std.ArrayList(BodyContext.InstFrame)) = .empty,
-    evidence_frames: std.ArrayList(std.ArrayList(BodyContext.EvidenceFrame)) = .empty,
+    inst_frames: StackPool(BodyContext.InstFrame) = .{},
+    evidence_frames: StackPool(BodyContext.EvidenceFrame) = .{},
     contexts: BoxPool(BodyContext) = .{},
     blocks: BoxPool(BodyContext.BlockTask) = .{},
     nested_fns: BoxPool(BodyContext.NestedFnTask) = .{},
@@ -5215,15 +5245,7 @@ const TaskStorage = struct {
     }
 
     fn deinit(self: *TaskStorage, allocator: Allocator) void {
-        for (self.inst_frames.items) |*frames| frames.deinit(allocator);
-        self.inst_frames.deinit(allocator);
-        for (self.evidence_frames.items) |*frames| frames.deinit(allocator);
-        self.evidence_frames.deinit(allocator);
-        inline for (info.field_names, info.field_types) |name, FieldType| {
-            if (FieldType != @TypeOf(self.inst_frames) and FieldType != @TypeOf(self.evidence_frames)) {
-                @field(self, name).deinit(allocator);
-            }
-        }
+        inline for (info.field_names) |name| @field(self, name).deinit(allocator);
     }
 };
 
@@ -6759,7 +6781,7 @@ const Builder = struct {
     /// capacity for the next run. Each run takes its own stack, so a nested
     /// run never moves the frame an outer step is still working on, and a
     /// body's lowering does not grow a stack from empty per nested run.
-    lower_frame_pool: std.ArrayList(std.ArrayList(BodyContext.LowerFrame)) = .empty,
+    lower_frame_pool: StackPool(BodyContext.LowerFrame) = .{},
     /// Declaration-backing scope maps of finished nominal backings, emptied
     /// with their capacity kept for the next backing. Scope maps are never
     /// forked.
@@ -7311,7 +7333,6 @@ const Builder = struct {
     fn deinit(self: *Builder) void {
         self.resolution_profile.report();
         deinitSpecJobLanes(self.allocator, self.spec_job_lanes);
-        for (self.lower_frame_pool.items) |*frames| frames.deinit(self.allocator);
         self.lower_frame_pool.deinit(self.allocator);
         for (self.decl_scope_pool.items) |scope| {
             scope.deinit();
@@ -20655,6 +20676,9 @@ const BodyDraftStore = struct {
     impossibility_proofs: std.ArrayList(RuntimeImpossibilityProof),
     impossibility_proof_ids: std.ArrayList(RuntimeImpossibilityProofId),
     expr_impossibility_proofs: ImpossibilityProofColumn,
+    /// What `exprEvaluationIsUnobservable` settled for a constructor it
+    /// looked inside.
+    unobservable_exprs: collections.DenseMap(DraftExprId, bool),
     pat_impossibility_proofs: ImpossibilityProofColumn,
     stmt_impossibility_proofs: ImpossibilityProofColumn,
     nested_specs: std.ArrayList(DraftNestedSpec),
@@ -20854,6 +20878,7 @@ const BodyDraftStore = struct {
             .impossibility_proofs = .empty,
             .impossibility_proof_ids = .empty,
             .expr_impossibility_proofs = .{},
+            .unobservable_exprs = collections.DenseMap(DraftExprId, bool).init(allocator),
             .pat_impossibility_proofs = .{},
             .stmt_impossibility_proofs = .{},
             .nested_specs = .empty,
@@ -21050,6 +21075,7 @@ const BodyDraftStore = struct {
         self.stmt_impossibility_proofs.deinit(self.allocator);
         self.pat_impossibility_proofs.deinit(self.allocator);
         self.expr_impossibility_proofs.deinit(self.allocator);
+        self.unobservable_exprs.deinit();
         self.impossibility_proof_ids.deinit(self.allocator);
         self.impossibility_proofs.deinit(self.allocator);
         if (self.program_type_relocation) |*relocation| relocation.deinit();
@@ -21973,6 +21999,7 @@ const BodyDraftStore = struct {
         self.impossibility_proofs.clearRetainingCapacity();
         self.impossibility_proof_ids.clearRetainingCapacity();
         self.expr_impossibility_proofs.clearRetainingCapacity();
+        self.unobservable_exprs.clearRetainingCapacity();
         self.pat_impossibility_proofs.clearRetainingCapacity();
         self.stmt_impossibility_proofs.clearRetainingCapacity();
 
@@ -24283,6 +24310,9 @@ const InstantiatingNodeMap = struct {
     building_inline: [inline_building_cap]BuildingEntry = undefined,
     building_len: u32 = 0,
     building_overflow: std.ArrayListUnmanaged(BuildingEntry) = .empty,
+    /// Each overflow entry's position by key. A type nested deep in another
+    /// keeps every level building at once, so the overflow is not scanned.
+    overflow_index: collections.DenseMapUnmanaged(checked.CheckedTypeId, u32) = .empty,
 
     fn init(allocator: Allocator) InstantiatingNodeMap {
         return .{
@@ -24292,6 +24322,7 @@ const InstantiatingNodeMap = struct {
 
     fn deinit(self: *InstantiatingNodeMap) void {
         self.building_overflow.deinit(self.completed.allocator);
+        self.overflow_index.deinit(self.completed.allocator);
         self.completed.deinit();
     }
 
@@ -24304,6 +24335,7 @@ const InstantiatingNodeMap = struct {
     fn clearRetainingCapacity(self: *InstantiatingNodeMap) void {
         self.building_len = 0;
         self.building_overflow.clearRetainingCapacity();
+        self.overflow_index.clearRetainingCapacity();
         self.completed.clearRetainingCapacity();
     }
 
@@ -24322,19 +24354,20 @@ const InstantiatingNodeMap = struct {
         return self.building_inline[0..self.building_len];
     }
 
-    inline fn buildingSliceMut(self: *InstantiatingNodeMap) []BuildingEntry {
-        if (self.usingOverflow()) return self.building_overflow.items;
-        return self.building_inline[0..self.building_len];
+    /// The position of `key`'s building entry in `buildingSlice`.
+    fn buildingPosition(self: *const InstantiatingNodeMap, key: checked.CheckedTypeId) ?usize {
+        if (self.usingOverflow()) return if (self.overflow_index.get(key)) |position| position else null;
+        var i: usize = self.building_len;
+        while (i > 0) {
+            i -= 1;
+            if (self.building_inline[i].key == key) return i;
+        }
+        return null;
     }
 
     fn get(self: *const InstantiatingNodeMap, key: checked.CheckedTypeId) ?InstantiatingNode {
         if (self.building_len != 0) {
-            const slice = self.buildingSlice();
-            var i = slice.len;
-            while (i > 0) {
-                i -= 1;
-                if (slice[i].key == key) return .{ .building = slice[i].value };
-            }
+            if (self.buildingPosition(key)) |position| return .{ .building = self.buildingSlice()[position].value };
         }
         return .{ .node = self.completed.get(key) orelse return null };
     }
@@ -24344,27 +24377,29 @@ const InstantiatingNodeMap = struct {
     }
 
     fn putBuilding(self: *InstantiatingNodeMap, key: checked.CheckedTypeId, reserved: ?NodeId) Allocator.Error!void {
-        const slice = self.buildingSliceMut();
-        var i = slice.len;
-        while (i > 0) {
-            i -= 1;
-            if (slice[i].key == key) {
-                slice[i].value = reserved;
-                return;
+        const allocator = self.completed.allocator;
+        if (self.buildingPosition(key)) |position| {
+            if (self.usingOverflow()) {
+                self.building_overflow.items[position].value = reserved;
+            } else {
+                self.building_inline[position].value = reserved;
             }
-        }
-        if (self.usingOverflow()) {
-            try self.building_overflow.append(self.completed.allocator, .{ .key = key, .value = reserved });
-            self.building_len += 1;
             return;
         }
-        if (self.building_len < inline_building_cap) {
+        if (!self.usingOverflow() and self.building_len < inline_building_cap) {
             self.building_inline[self.building_len] = .{ .key = key, .value = reserved };
             self.building_len += 1;
             return;
         }
-        try self.building_overflow.ensureTotalCapacity(self.completed.allocator, inline_building_cap + 1);
-        self.building_overflow.appendSliceAssumeCapacity(self.building_inline[0..inline_building_cap]);
+        try self.building_overflow.ensureUnusedCapacity(allocator, inline_building_cap + 1);
+        if (!self.usingOverflow()) {
+            for (self.building_inline[0..inline_building_cap], 0..) |entry, position| {
+                try self.overflow_index.put(allocator, entry.key, @intCast(position));
+            }
+        }
+        const position: usize = if (self.usingOverflow()) self.building_overflow.items.len else inline_building_cap;
+        try self.overflow_index.put(allocator, key, @intCast(position));
+        if (!self.usingOverflow()) self.building_overflow.appendSliceAssumeCapacity(self.building_inline[0..inline_building_cap]);
         self.building_overflow.appendAssumeCapacity(.{ .key = key, .value = reserved });
         self.building_len += 1;
     }
@@ -24372,17 +24407,14 @@ const InstantiatingNodeMap = struct {
     fn removeBuilding(self: *InstantiatingNodeMap, key: checked.CheckedTypeId) bool {
         if (self.building_len == 0) return false;
         if (self.usingOverflow()) {
-            const items = self.building_overflow.items;
-            var i = items.len;
-            while (i > 0) {
-                i -= 1;
-                if (items[i].key == key) {
-                    _ = self.building_overflow.swapRemove(i);
-                    self.building_len -= 1;
-                    return true;
-                }
+            const removed = self.overflow_index.fetchRemove(key) orelse return false;
+            _ = self.building_overflow.swapRemove(removed.value);
+            if (removed.value < self.building_overflow.items.len) {
+                const moved = self.building_overflow.items[removed.value].key;
+                self.overflow_index.getPtr(moved).?.* = removed.value;
             }
-            return false;
+            self.building_len -= 1;
+            return true;
         }
         var i: usize = self.building_len;
         while (i > 0) {
@@ -24414,7 +24446,7 @@ const InstantiatingNodeMap = struct {
     /// Record a completed node that was never registered as `.building`.
     fn putCompletedOnly(self: *InstantiatingNodeMap, key: checked.CheckedTypeId, node: NodeId) Allocator.Error!void {
         if (std.debug.runtime_safety) {
-            for (self.buildingSlice()) |entry| std.debug.assert(entry.key != key);
+            std.debug.assert(self.buildingPosition(key) == null);
         }
         try self.completed.putPermanent(key, node);
     }
@@ -24998,6 +25030,14 @@ const BodyContext = struct {
         return optionalFieldSlotForType(self.typeStore(), self.nameStore(), slot_ty);
     }
 
+    /// The shape a parser reads at a cursor: an optional field's slot and the
+    /// value it holds are at one checked cursor, so a walk that visits each
+    /// cursor once visits it at the held value.
+    fn parsedShapeAtCursor(self: *const BodyContext, shape_ty: Type.TypeId) Type.TypeId {
+        const slot = self.optionalFieldSlot(shape_ty) orelse return shape_ty;
+        return slot.payload_ty;
+    }
+
     fn recordField(self: *const BodyContext, ty: Type.TypeId, name: names.RecordFieldNameId) Type.Field {
         return sortedRecordField(recordFields(self.typeStore(), ty), self.nameStore(), name);
     }
@@ -25331,6 +25371,7 @@ const BodyContext = struct {
                 cursor = stepCursorNominalBody(cursor);
             }
         }
+        if (kind == .parser) shape_ty = self.parsedShapeAtCursor(shape_ty);
         const cursor_key = try cursor.key(self.allocator);
         if (inputs.seen_cursors.contains(cursor_key)) return;
         try inputs.seen_cursors.put(cursor_key, {});
@@ -25360,12 +25401,6 @@ const BodyContext = struct {
                     return try pending.append(self.allocator, .{
                         .ty = info.ok_ty,
                         .cursor = tryStepCursorTryOk(cursor) orelse cursor,
-                    });
-                }
-                if (self.optionalFieldSlot(shape_ty)) |slot| {
-                    return try pending.append(self.allocator, .{
-                        .ty = slot.payload_ty,
-                        .cursor = cursor,
                     });
                 }
                 if (self.scalarCodecMethodName(shape_ty, "parse_") != null) return;
@@ -30929,14 +30964,12 @@ const BodyContext = struct {
     }
 
     fn runInst(self: *BodyContext, root: InstTask) Allocator.Error!InstResult {
-        // Reserve the slot this run's stack returns to before taking one.
-        const spare = &self.builder.task_storage.inst_frames;
-        try spare.ensureUnusedCapacity(self.allocator, 1);
-        var frames: std.ArrayList(InstFrame) = spare.pop() orelse .empty;
-        defer {
-            frames.clearRetainingCapacity();
-            spare.appendAssumeCapacity(frames);
-        }
+        const stacks = &self.builder.task_storage.inst_frames;
+        var frames = stacks.take(self.allocator) catch |err| {
+            self.destroyInstTaskBox(root);
+            return err;
+        };
+        defer stacks.give(&frames);
         errdefer {
             // Scopes nest, so the innermost frame releases first.
             var index = frames.items.len;
@@ -31801,9 +31834,12 @@ const BodyContext = struct {
         args: []const NodeId,
     ) Allocator.Error!void {
         if (!moduleBytesEqual(view.key.bytes, self.view.key.bytes)) {
+            // `task.outer` tells cleanup to release the inner context, so it is
+            // set only once there is one.
+            const inner = try TypeInstantiationContext.initPooled(self.builder, self.builder.allocateInstantiationScope(), view.key.bytes);
             task.outer = .{ .view = self.view, .instantiation = self.instantiation };
             self.view = view;
-            self.instantiation = try TypeInstantiationContext.initPooled(self.builder, self.builder.allocateInstantiationScope(), view.key.bytes);
+            self.instantiation = inner;
         }
 
         const formal_args = declaration.formalArgs(self.view.types);
@@ -34000,128 +34036,100 @@ const BodyContext = struct {
         }
     }
 
-    fn producedValueHasExplicitRepresentationEvidence(
+    /// Whether a produced value can stand where its checked node is: every
+    /// part of it has the checked part's own type, completes it, or carries
+    /// representation evidence the checked part lacks. Each pair of parts is
+    /// compared once, however often the two types share it.
+    fn producedValueFitsCheckedNode(
         self: *BodyContext,
         checked_node: NodeId,
         produced_node: NodeId,
     ) Allocator.Error!bool {
-        var evidence = ProducedValueEvidence{
-            .ctx = self,
-            .visiting = std.AutoHashMap(ProducedValuePair, void).init(self.allocator),
-        };
-        defer evidence.visiting.deinit();
-        return try ProducedValueEvidence.Eval.run(self.allocator, &evidence, .{ .request = checked_node, .produced = produced_node });
-    }
-
-    /// Whether a produced value carries representation evidence its checked
-    /// node lacks: every differing child of a matching container must carry
-    /// it, and at least one must differ. Evaluated on explicit stacks; a pair
-    /// already on the current path carries none.
-    const ProducedValueEvidence = struct {
-        ctx: *BodyContext,
-        visiting: std.AutoHashMap(ProducedValuePair, void),
-
-        const Eval = collections.AnyAll.Evaluation(ProducedValuePair, ProducedValueEvidence);
-
-        pub fn enter(self: *ProducedValueEvidence, items: Eval.Items, pair: ProducedValuePair) Allocator.Error!Eval.Expansion {
-            const graph = self.ctx.graph;
+        const graph = self.graph;
+        var seen = std.AutoHashMap(ProducedValuePair, void).init(self.allocator);
+        defer seen.deinit();
+        var pending = std.ArrayListUnmanaged(ProducedValuePair).empty;
+        defer pending.deinit(self.allocator);
+        try pending.append(self.allocator, .{ .request = checked_node, .produced = produced_node });
+        while (pending.pop()) |pair| {
             const checked_root = graph.rootNode(pair.request);
             const produced_root = graph.rootNode(pair.produced);
-            if (checked_root == produced_root) return .{ .value = false };
-            if (try graph.containsGeneratedPrivate(checked_root)) return .{ .value = true };
-            if (try graph.containsGeneratedPrivate(produced_root)) return .{ .value = true };
-            if (try self.ctx.resultCompletesRequest(checked_root, produced_root)) return .{ .value = true };
+            if (checked_root == produced_root) continue;
+            if ((try seen.getOrPut(.{ .request = checked_root, .produced = produced_root })).found_existing) continue;
+            if (try graph.containsGeneratedPrivate(checked_root)) continue;
+            if (try graph.containsGeneratedPrivate(produced_root)) continue;
+            if (try self.resultCompletesRequest(checked_root, produced_root)) continue;
 
-            const root_pair = ProducedValuePair{ .request = checked_root, .produced = produced_root };
-            if (self.visiting.contains(root_pair)) return .{ .value = false };
-
-            var children: usize = 0;
             const checked_content = (try graph.content(checked_root));
             const produced_content = (try graph.content(produced_root));
             switch (checked_content) {
                 .named => |checked_named| switch (produced_content) {
                     .named => |produced_named| {
-                        if (!sameNamedValueDefinition(checked_named, produced_named)) return .{ .value = false };
-                        const checked_backing = checked_named.backing.get() orelse return .{ .value = false };
-                        const produced_backing = produced_named.backing.get() orelse return .{ .value = false };
-                        try items.add(.{ .request = checked_backing.node, .produced = produced_backing.node });
-                        children += 1;
+                        if (!sameNamedValueDefinition(checked_named, produced_named)) return false;
+                        const checked_backing = checked_named.backing.get() orelse return false;
+                        const produced_backing = produced_named.backing.get() orelse return false;
+                        try pending.append(self.allocator, .{ .request = checked_backing.node, .produced = produced_backing.node });
                     },
-                    .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .func, .tag_union, .record, .empty_tag_union, .empty_record, .erased, .zst, .hole => return .{ .value = false },
+                    .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .func, .tag_union, .record, .empty_tag_union, .empty_record, .erased, .zst, .hole => return false,
                 },
                 .func => |checked_fn| switch (produced_content) {
-                    .func => |produced_fn| return .{ .value = checked_fn.args.len == produced_fn.args.len },
-                    .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .tag_union, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => return .{ .value = false },
+                    .func => |produced_fn| if (checked_fn.args.len != produced_fn.args.len) return false,
+                    .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .tag_union, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => return false,
                 },
                 .list => |checked_elem| switch (produced_content) {
                     .list => |produced_elem| {
-                        try items.add(.{ .request = checked_elem, .produced = produced_elem });
-                        children += 1;
+                        try pending.append(self.allocator, .{ .request = checked_elem, .produced = produced_elem });
                     },
-                    .redirect, .leaf, .unresolved, .primitive, .box, .tuple, .func, .tag_union, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => return .{ .value = false },
+                    .redirect, .leaf, .unresolved, .primitive, .box, .tuple, .func, .tag_union, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => return false,
                 },
                 .box => |checked_elem| switch (produced_content) {
                     .box => |produced_elem| {
-                        try items.add(.{ .request = checked_elem, .produced = produced_elem });
-                        children += 1;
+                        try pending.append(self.allocator, .{ .request = checked_elem, .produced = produced_elem });
                     },
-                    .redirect, .leaf, .unresolved, .primitive, .list, .tuple, .func, .tag_union, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => return .{ .value = false },
+                    .redirect, .leaf, .unresolved, .primitive, .list, .tuple, .func, .tag_union, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => return false,
                 },
                 .tuple => |checked_items| switch (produced_content) {
                     .tuple => |produced_items| {
-                        if (checked_items.len != produced_items.len) return .{ .value = false };
+                        if (checked_items.len != produced_items.len) return false;
                         for (checked_items, produced_items) |checked_item, produced_item| {
-                            if (graph.sameClass(checked_item, produced_item)) continue;
-                            try items.add(.{ .request = checked_item, .produced = produced_item });
-                            children += 1;
+                            try pending.append(self.allocator, .{ .request = checked_item, .produced = produced_item });
                         }
                     },
-                    .redirect, .leaf, .unresolved, .primitive, .list, .box, .func, .tag_union, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => return .{ .value = false },
+                    .redirect, .leaf, .unresolved, .primitive, .list, .box, .func, .tag_union, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => return false,
                 },
                 .record => |checked_row| switch (produced_content) {
                     .record => |produced_row| {
-                        if (checked_row.fields.len != produced_row.fields.len) return .{ .value = false };
-                        if (!(try self.ctx.rowExtsAreValueCompatible(checked_row.ext, produced_row.ext, .record))) return .{ .value = false };
+                        if (checked_row.fields.len != produced_row.fields.len) return false;
+                        if (!(try self.rowExtsAreValueCompatible(checked_row.ext, produced_row.ext, .record))) return false;
                         for (checked_row.fields, produced_row.fields) |checked_field, produced_field| {
-                            if (checked_field.name != produced_field.name) return .{ .value = false };
-                            if (graph.sameClass(checked_field.ty, produced_field.ty)) continue;
-                            try items.add(.{ .request = checked_field.ty, .produced = produced_field.ty });
-                            children += 1;
+                            if (checked_field.name != produced_field.name) return false;
+                            try pending.append(self.allocator, .{ .request = checked_field.ty, .produced = produced_field.ty });
                         }
                     },
-                    .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .func, .tag_union, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => return .{ .value = false },
+                    .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .func, .tag_union, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => return false,
                 },
                 .tag_union => |checked_row| switch (produced_content) {
                     .tag_union => |produced_row| {
-                        if (checked_row.tags.len != produced_row.tags.len) return .{ .value = false };
-                        if (!(try self.ctx.rowExtsAreValueCompatible(checked_row.ext, produced_row.ext, .tag_union))) return .{ .value = false };
+                        if (checked_row.tags.len != produced_row.tags.len) return false;
+                        if (!(try self.rowExtsAreValueCompatible(checked_row.ext, produced_row.ext, .tag_union))) return false;
                         for (checked_row.tags, produced_row.tags) |checked_tag, produced_tag| {
                             if (checked_tag.name != produced_tag.name or checked_tag.payloads.len != produced_tag.payloads.len) {
-                                return .{ .value = false };
+                                return false;
                             }
                             for (checked_tag.payloads, produced_tag.payloads) |checked_payload, produced_payload| {
-                                if (graph.sameClass(checked_payload, produced_payload)) continue;
-                                try items.add(.{ .request = checked_payload, .produced = produced_payload });
-                                children += 1;
+                                try pending.append(self.allocator, .{ .request = checked_payload, .produced = produced_payload });
                             }
                         }
                     },
-                    .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .func, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => return .{ .value = false },
+                    .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .func, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => return false,
                 },
-                .redirect, .leaf, .unresolved, .primitive, .empty_tag_union, .empty_record, .erased, .zst, .hole => return .{ .value = false },
+                .primitive => |checked_primitive| if (produced_content != .primitive or produced_content.primitive != checked_primitive) return false,
+                .empty_tag_union, .empty_record, .zst => if (std.meta.activeTag(produced_content) != std.meta.activeTag(checked_content)) return false,
+                .redirect, .leaf, .unresolved, .erased, .hole => return false,
             }
-            if (children == 0) return .{ .value = false };
-            try self.visiting.put(root_pair, {});
-            return .{ .group = .all };
         }
-
-        pub fn exit(self: *ProducedValueEvidence, pair: ProducedValuePair, _: ?bool) Allocator.Error!void {
-            _ = self.visiting.remove(.{
-                .request = self.ctx.graph.rootNode(pair.request),
-                .produced = self.ctx.graph.rootNode(pair.produced),
-            });
-        }
-    };
+        return true;
+    }
 
     fn rowExtsAreValueCompatible(self: *BodyContext, checked_ext: NodeId, produced_ext: NodeId, kind: ProducedValueRowKind) Allocator.Error!bool {
         const checked_root = self.graph.rootNode(checked_ext);
@@ -34819,8 +34827,9 @@ const BodyContext = struct {
 
     fn stepHostedEvidence(self: *BodyContext, task: *HostedEvidenceTask) Allocator.Error!LowerStep {
         if (!task.started) {
-            const spare = &self.builder.task_storage.evidence_frames;
-            task.frames = spare.pop() orelse .empty;
+            const stacks = &self.builder.task_storage.evidence_frames;
+            task.frames = try stacks.take(self.allocator);
+            errdefer stacks.give(&task.frames);
             try task.frames.append(self.allocator, .{ .ctx = self, .task = task.root });
             task.started = true;
         }
@@ -35245,17 +35254,13 @@ const BodyContext = struct {
     /// Run an evidence computation to completion on an explicit frame stack,
     /// drafting each nested callable it needs in place.
     fn runEvidence(self: *BodyContext, root: EvidenceTask) Allocator.Error!EvidenceResult {
-        const spare = &self.builder.task_storage.evidence_frames;
-        spare.ensureUnusedCapacity(self.allocator, 1) catch |err| {
+        const stacks = &self.builder.task_storage.evidence_frames;
+        var frames = stacks.take(self.allocator) catch |err| {
             var unstarted: EvidenceFrame = .{ .ctx = self, .task = root };
             self.releaseEvidenceFrame(&unstarted);
             return err;
         };
-        var frames: std.ArrayList(EvidenceFrame) = spare.pop() orelse .empty;
-        defer {
-            frames.clearRetainingCapacity();
-            spare.appendAssumeCapacity(frames);
-        }
+        defer stacks.give(&frames);
         errdefer releaseEvidenceFrames(&frames);
         frames.append(self.allocator, .{ .ctx = self, .task = root }) catch |err| {
             var unstarted: EvidenceFrame = .{ .ctx = self, .task = root };
@@ -39437,11 +39442,12 @@ const BodyContext = struct {
     /// Run a lowering computation to completion on an explicit frame stack.
     fn runLower(self: *BodyContext, root: LowerTask) Allocator.Error!LowerResult {
         const frames_allocator = self.builder.allocator;
-        var frames = self.builder.lower_frame_pool.pop() orelse std.ArrayList(LowerFrame).empty;
-        defer {
-            frames.clearRetainingCapacity();
-            self.builder.lower_frame_pool.append(frames_allocator, frames) catch frames.deinit(frames_allocator);
-        }
+        var frames = self.builder.lower_frame_pool.take(frames_allocator) catch |err| {
+            var unstarted: LowerFrame = .{ .ctx = self, .task = root };
+            self.releaseLowerFrame(&unstarted);
+            return err;
+        };
+        defer self.builder.lower_frame_pool.give(&frames);
         errdefer {
             while (frames.pop()) |frame| {
                 var owned = frame;
@@ -39889,10 +39895,7 @@ const BodyContext = struct {
                     self.releaseEvidenceFrame(&unstarted);
                 }
                 releaseEvidenceFrames(&task.frames);
-                const spare = &self.builder.task_storage.evidence_frames;
-                task.frames.clearRetainingCapacity();
-                spare.append(self.allocator, task.frames) catch task.frames.deinit(self.allocator);
-                task.frames = .empty;
+                if (task.started) self.builder.task_storage.evidence_frames.give(&task.frames);
                 self.destroyLowerTaskBox(task);
             },
             .draft_callables => |task| {
@@ -45322,6 +45325,7 @@ const BodyContext = struct {
                     cursor = stepCursorNominalBody(cursor);
                 }
             }
+            if (kind == .parser) shape_ty = self.parsedShapeAtCursor(shape_ty);
             const cursor_key = try cursor.key(self.allocator);
             if (seen_cursors.contains(cursor_key)) continue;
             try seen_cursors.put(cursor_key, {});
@@ -45340,14 +45344,6 @@ const BodyContext = struct {
                         .kind = .ty,
                         .ty = info.ok_ty,
                         .cursor = tryStepCursorTryOk(cursor) orelse cursor,
-                    });
-                    continue;
-                }
-                if (self.optionalFieldSlot(shape_ty)) |slot| {
-                    try pending.append(self.allocator, .{
-                        .kind = .ty,
-                        .ty = slot.payload_ty,
-                        .cursor = cursor,
                     });
                     continue;
                 }
@@ -51319,9 +51315,11 @@ const BodyContext = struct {
         evidence.entered_by = entry;
         const scope = self.view.templates.dispatch_scopes.items()[@backingInt(scope_id)];
         const saved = try self.allocator.create(SchemeAliasSavedScope);
+        errdefer if (task.saved == null) self.allocator.destroy(saved);
+        const instantiation = try TypeInstantiationContext.initPooled(self.builder, self.builder.allocateInstantiationScope(), self.view.key.bytes);
         saved.* = .{ .instantiation = self.instantiation, .evidence = self.evidence };
         task.saved = saved;
-        self.instantiation = try TypeInstantiationContext.initPooled(self.builder, self.builder.allocateInstantiationScope(), self.view.key.bytes);
+        self.instantiation = instantiation;
         self.evidence = evidence;
         try self.seedSubstitution(evidence.schema.?, edge.subst);
         try relateFunctionRequestInterface(self.graph, try self.instNode(scope.scheme_root), task.expected_node);
@@ -54051,12 +54049,13 @@ const BodyContext = struct {
         if (try self.graph.containsGeneratedPrivate(slot_node)) {
             return .{ .slot = slot_node, .requires_witness = false };
         }
-        // The child now completes the slot or carries explicit representation
-        // evidence the slot lacks; anything else is a compiler bug. Both
-        // queries only confirm that, so they run in debug builds alone.
+        // The child now has the slot's own type in a class of its own (as a
+        // field a record update carries over from its base can), completes the
+        // slot, or carries explicit representation evidence the slot lacks;
+        // anything else is a compiler bug. The query only confirms that, so it
+        // runs in debug builds alone.
         if (@import("builtin").mode == .debug and
-            !(try self.resultCompletesRequest(slot_node, child_node) or
-                try self.producedValueHasExplicitRepresentationEvidence(slot_node, child_node)))
+            !(try self.producedValueFitsCheckedNode(slot_node, child_node)))
         {
             Common.invariant(missing_evidence_message);
         }
@@ -54684,6 +54683,11 @@ const BodyContext = struct {
             self.instantiation = try TypeInstantiationContext.initPooled(self.builder, self.builder.allocateInstantiationScope(), self.view.key.bytes);
             const previous_in_default_expr = self.in_default_expr;
             self.in_default_expr = true;
+            defer {
+                self.in_default_expr = previous_in_default_expr;
+                self.instantiation.deinit();
+                self.instantiation = previous_instantiation;
+            }
             // The default is a closed expression: it binds nothing from the
             // consuming body, so it gets fresh binder state even in its own
             // module.
@@ -54696,9 +54700,6 @@ const BodyContext = struct {
             defer {
                 self.evidence = previous_evidence;
                 self.restoreBinderEnvironment(saved_binders);
-                self.in_default_expr = previous_in_default_expr;
-                self.instantiation.deinit();
-                self.instantiation = previous_instantiation;
             }
             return try self.lowerExprAtTypeCell(ExprSite.read(default_expr), field_cell);
         }
@@ -54710,12 +54711,12 @@ const BodyContext = struct {
         const previous_view = self.view;
         const previous_source_file_id = self.source_file_id;
         const previous_instantiation = self.instantiation;
-        self.view = declaring_view;
-        self.source_file_id = self.builder.sourceFileId(declaring_view);
         // Checked-type lookups validate instantiation-context ownership, so
         // the foreign expression gets its own context, exactly like a
         // foreign nominal backing instantiation.
         self.instantiation = try TypeInstantiationContext.initPooled(self.builder, self.builder.allocateInstantiationScope(), declaring_view.key.bytes);
+        self.view = declaring_view;
+        self.source_file_id = self.builder.sourceFileId(declaring_view);
         defer {
             self.instantiation.deinit();
             self.instantiation = previous_instantiation;
@@ -55846,23 +55847,21 @@ const BodyContext = struct {
     ) Allocator.Error![]RecordFieldBind {
         const source_index_of_slot = try self.allocator.alloc(?usize, lowered.len);
         defer self.allocator.free(source_index_of_slot);
-        var in_source_order = true;
-        var previous: ?usize = null;
         var supplied: usize = 0;
         for (lowered, source_index_of_slot) |field, *source_index| {
-            const index = for (source_names, 0..) |name, position| {
+            source_index.* = for (source_names, 0..) |name, position| {
                 if (name == field.name) break position;
             } else null;
-            if (index != null) supplied += 1;
-            source_index.* = if (index != null and !(try self.exprEvaluationIsUnobservable(field.value))) index else null;
-            const ordered_index = source_index.* orelse continue;
-            if (previous) |prev| {
-                if (ordered_index < prev) in_source_order = false;
-            }
-            previous = ordered_index;
+            if (source_index.* != null) supplied += 1;
         }
         if (supplied != source_names.len) Common.invariant("record constructor did not lay out every supplied field");
-        if (in_source_order) return &.{};
+        // When the whole layout order follows the source, so does every part
+        // of it, whichever values are observable.
+        if (slotsFollowSource(source_index_of_slot)) return &.{};
+        for (lowered, source_index_of_slot) |field, *source_index| {
+            if (source_index.* != null and try self.exprEvaluationIsUnobservable(field.value)) source_index.* = null;
+        }
+        if (slotsFollowSource(source_index_of_slot)) return &.{};
 
         const by_source = try self.allocator.alloc(?RecordFieldBind, source_names.len);
         defer self.allocator.free(by_source);
@@ -55886,15 +55885,40 @@ const BodyContext = struct {
         return binds;
     }
 
+    /// Whether the slots that hold a source index hold them in ascending
+    /// order.
+    fn slotsFollowSource(source_index_of_slot: []const ?usize) bool {
+        var previous: usize = 0;
+        for (source_index_of_slot) |maybe_index| {
+            const index = maybe_index orelse continue;
+            if (index < previous) return false;
+            previous = index;
+        }
+        return true;
+    }
+
     /// Whether evaluating `root` can have no observable effect: it reads
     /// locals and builds values from literals and closures, and so cannot
     /// crash, call, print, or diverge. Moving such
     /// an evaluation before or after any other cannot be observed.
+    ///
+    /// Every record around a constructor asks about it again, so the answer
+    /// for each `root` is kept and nested constructors are looked inside
+    /// once. An answer that rests on a reservation another phase has yet to
+    /// fill is not kept. A kept `true` stays true: nothing it looked at is a
+    /// reservation or carries statements, so an in-place rewrite of one can
+    /// only make it a read of a local. A kept `false` may outlast such a
+    /// rewrite, which keeps an order nothing can observe.
     fn exprEvaluationIsUnobservable(self: *BodyContext, root: DraftExprId) Allocator.Error!bool {
         var work: std.ArrayList(DraftExprId) = .empty;
         defer work.deinit(self.allocator);
         try work.append(self.allocator, root);
         while (work.pop()) |expr_id| {
+            if (self.draft.unobservable_exprs.get(expr_id)) |unobservable| {
+                if (unobservable) continue;
+                try self.draft.unobservable_exprs.put(root, false);
+                return false;
+            }
             switch (self.draft.exprs.items[@backingInt(expr_id)].data) {
                 .local,
                 .unit,
@@ -55917,6 +55941,7 @@ const BodyContext = struct {
                 },
                 .pending_deferred,
                 .@"unreachable",
+                => return false,
                 .def_ref,
                 .static_data_candidate,
                 .comptime_value,
@@ -55951,9 +55976,13 @@ const BodyContext = struct {
                 .expect_err,
                 .expect,
                 .literal_rejected,
-                => return false,
+                => {
+                    try self.draft.unobservable_exprs.put(root, false);
+                    return false;
+                },
             }
         }
+        try self.draft.unobservable_exprs.put(root, true);
         return true;
     }
 
@@ -64159,6 +64188,16 @@ const BodyContext = struct {
                 cursor = stepCursorNominalBody(cursor);
             }
         }
+        // An optional field's slot and the value it holds are at one cursor.
+        // The slot is what may be missing; the value it holds may not.
+        var may_be_missing = allow_missing;
+        if (kind == .parser) {
+            if (self.optionalFieldSlot(ty)) |slot| {
+                if (!allow_missing) return false;
+                ty = slot.payload_ty;
+                may_be_missing = false;
+            }
+        }
         const helpers = self.generated_helpers.?;
         const cursor_key = try cursor.key(self.allocator);
         if (helpers.codec_support_path.contains(cursor_key)) return true;
@@ -64184,13 +64223,8 @@ const BodyContext = struct {
         if (self.scalarCodecMethodName(ty, scalar_prefix) != null) return true;
         if (kind == .parser) {
             if (try self.missingTryInfo(ty, cursor, .peek)) |info| {
-                if (!allow_missing) return false;
+                if (!may_be_missing) return false;
                 try pending.append(self.allocator, .{ .check = .{ .ty = info.ok_ty, .cursor = tryStepCursorTryOk(cursor) orelse cursor } });
-                return true;
-            }
-            if (self.optionalFieldSlot(ty)) |slot| {
-                if (!allow_missing) return false;
-                try pending.append(self.allocator, .{ .check = .{ .ty = slot.payload_ty, .cursor = cursor } });
                 return true;
             }
         }
@@ -78410,6 +78444,26 @@ test "issue 11362: checked instantiation reserves only recursive node identities
     try std.testing.expectEqual(cycle, try ctx.instNode(recursive));
     var entries = ctx.instantiation.node_map.valueIterator();
     while (entries.next()) |entry| try std.testing.expect(entry.* == .node);
+}
+
+test "a stack pool takes back every stack that was out at once" {
+    const allocator = std.testing.allocator;
+    var pool: StackPool(u64) = .{};
+    defer pool.deinit(allocator);
+
+    var stacks: [40]std.ArrayList(u64) = undefined;
+    for ([_]usize{ 1, stacks.len, 7 }) |count| {
+        for (stacks[0..count]) |*stack| {
+            stack.* = try pool.take(allocator);
+            try std.testing.expectEqual(@as(usize, 0), stack.items.len);
+            // Room for this stack and for every other one still out.
+            try std.testing.expect(pool.spare.capacity >= pool.spare.items.len + pool.outstanding);
+            try stack.append(allocator, count);
+        }
+        for (stacks[0..count]) |*stack| pool.give(stack);
+        try std.testing.expectEqual(@as(usize, 0), pool.outstanding);
+    }
+    try std.testing.expectEqual(stacks.len, pool.spare.items.len);
 }
 
 test "issue 11362: allocation failure removes active checked instantiation markers" {
