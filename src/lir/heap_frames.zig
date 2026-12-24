@@ -51,14 +51,19 @@ const LocalId = LIR.LocalId;
 const CFStmt = LIR.CFStmt;
 const CFStmtId = LIR.CFStmtId;
 const ProcId = LIR.LirProcSpecId;
+const CompilerCall = @import("arc.zig").CompilerCall;
 const BitSet = std.bit_set.DynamicBitSetUnmanaged;
 
 /// Rewrite every cycle of compiler-written procedures that follows the
-/// structure of a type. Returns how many cycles were rewritten.
-pub fn run(gpa: Allocator, store: *LirStore, layouts: *layout_mod.Store) Allocator.Error!usize {
+/// structure of a type. `calls` holds every direct call between procedures
+/// program source did not write, grouped by caller in procedure order
+/// (`arc.InsertOptions.compiler_calls_out`). Returns how many cycles were
+/// rewritten.
+pub fn run(gpa: Allocator, store: *LirStore, layouts: *layout_mod.Store, calls: []const CompilerCall) Allocator.Error!usize {
+    if (calls.len == 0) return 0;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
-    const cycles = try findCycles(arena_state.allocator(), store);
+    const cycles = try findCycles(arena_state.allocator(), store, calls);
     for (cycles) |members| {
         var cycle_arena = std.heap.ArenaAllocator.init(gpa);
         defer cycle_arena.deinit();
@@ -69,38 +74,20 @@ pub fn run(gpa: Allocator, store: *LirStore, layouts: *layout_mod.Store) Allocat
 
 /// The procedures of each cycle to rewrite: strongly connected through direct
 /// calls between bodies the compiler or Builtin wrote, one of which may follow
-/// the structure of a type, with a call that must return to its caller.
-fn findCycles(arena: Allocator, store: *const LirStore) Allocator.Error![]const []const ProcId {
+/// the structure of a type.
+fn findCycles(arena: Allocator, store: *const LirStore, calls: []const CompilerCall) Allocator.Error![]const []const ProcId {
     const proc_count = store.procSpecCount();
+    // A call to a procedure another object defines never comes back to a
+    // cycle through a direct call.
+    var edges = try std.ArrayList([2]u32).initCapacity(arena, calls.len);
     var any_structural = false;
-    for (0..proc_count) |index| {
-        if (store.getProcSpecImmediate(procAt(index)).origin.followsStructure()) any_structural = true;
+    for (calls) |call| {
+        const callee = store.getProcSpecImmediate(call.callee);
+        if (callee.arcBody() == null) continue;
+        any_structural = any_structural or callee.origin.followsStructure();
+        edges.appendAssumeCapacity(.{ @backingInt(call.caller), @backingInt(call.callee) });
     }
     if (!any_structural) return &.{};
-
-    var edges = std.ArrayList([2]u32).empty;
-    var visited = try BitSet.initEmpty(arena, store.cfStmtCount());
-    var work = std.ArrayList(CFStmtId).empty;
-    for (0..proc_count) |index| {
-        const spec = store.getProcSpecImmediate(procAt(index));
-        if (spec.origin == .program) continue;
-        const body = spec.arcBody() orelse continue;
-        try work.append(arena, body);
-        while (work.pop()) |stmt_id| {
-            if (visited.isSet(@backingInt(stmt_id))) continue;
-            visited.set(@backingInt(stmt_id));
-            switch (store.getCFStmtImmediate(stmt_id).*) {
-                .assign_call => |call| {
-                    const callee = store.getProcSpecImmediate(call.proc);
-                    if (callee.origin != .program and callee.arcBody() != null) {
-                        try edges.append(arena, .{ @intCast(index), @backingInt(call.proc) });
-                    }
-                },
-                .init_uninitialized, .assign_ref, .assign_literal, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
-            }
-            try body_clone.appendSuccessors(store, &work, stmt_id, arena);
-        }
-    }
 
     // `edges` is grouped by caller, in caller order.
     const starts = try arena.alloc(u32, proc_count + 1);
@@ -1906,6 +1893,19 @@ const Fixture = struct {
         self.store.getProcSpecPtr(proc).body = .some(body);
     }
 
+    /// Rewrite the cycles of the fixture's procedures.
+    fn rewrite(self: *Fixture, arena: Allocator) Allocator.Error!usize {
+        var calls = std.ArrayList(CompilerCall).empty;
+        for (0..self.store.procSpecCount()) |index| {
+            if (self.store.getProcSpecImmediate(procAt(index)).origin == .program) continue;
+            for (try self.callsOf(arena, procAt(index))) |reached| {
+                if (self.store.getProcSpecImmediate(reached.proc).origin == .program) continue;
+                try calls.append(arena, .{ .caller = procAt(index), .callee = reached.proc });
+            }
+        }
+        return run(testing.allocator, &self.store, &self.layouts, calls.items);
+    }
+
     /// Every direct call `proc` can reach.
     fn callsOf(self: *Fixture, arena: Allocator, proc: ProcId) Allocator.Error![]const @FieldType(CFStmt, "assign_call") {
         var calls = std.ArrayList(@FieldType(CFStmt, "assign_call")).empty;
@@ -1947,7 +1947,7 @@ test "a derived procedure that waits for itself keeps its activations on the fra
     f.define(proc, try f.unlessZero(param, try f.call(nested, proc, &.{param}, .ordinary, try f.ret(param))));
     const before = f.store.procSpecCount();
 
-    try testing.expectEqual(@as(usize, 1), try run(testing.allocator, &f.store, &f.layouts));
+    try testing.expectEqual(@as(usize, 1), try f.rewrite(arena.allocator()));
 
     try f.expectConstantStack(arena.allocator(), before);
     // Other code still calls the procedure, which reaches the cycle through
@@ -1976,7 +1976,7 @@ test "mutually recursive derived procedures share one tail group" {
     }
     const before = f.store.procSpecCount();
 
-    try testing.expectEqual(@as(usize, 1), try run(testing.allocator, &f.store, &f.layouts));
+    try testing.expectEqual(@as(usize, 1), try f.rewrite(arena.allocator()));
 
     try f.expectConstantStack(arena.allocator(), before);
     var group: ?LIR.TailGroupId = null;
@@ -1996,13 +1996,15 @@ test "recursion that follows no type's structure, or already runs in constant st
     }) |case| {
         var f = try Fixture.init();
         defer f.deinit();
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
         const param = try f.local(.u64);
         const nested = try f.local(.u64);
         const proc = try f.declare(&.{param}, case.origin);
         const body = try f.unlessZero(param, try f.call(nested, proc, &.{param}, case.frame_call, try f.ret(nested)));
         f.define(proc, body);
         const before = f.store.procSpecCount();
-        _ = try run(testing.allocator, &f.store, &f.layouts);
+        _ = try f.rewrite(arena.allocator());
         try testing.expectEqual(before, f.store.procSpecCount());
         try testing.expectEqual(body, f.store.getProcSpecImmediate(proc).body.get().?);
     }
@@ -2024,7 +2026,7 @@ test "a dynamic argument reaches the procedures of the frame stack as an address
     f.define(proc, try f.unlessZero(count, try f.call(nested, proc, &.{ desc, count, value }, .ordinary, read)));
     const before = f.store.procSpecCount();
 
-    try testing.expectEqual(@as(usize, 1), try run(testing.allocator, &f.store, &f.layouts));
+    try testing.expectEqual(@as(usize, 1), try f.rewrite(arena.allocator()));
 
     try f.expectConstantStack(arena.allocator(), before);
     // The procedure other code calls keeps its dynamic parameter.
@@ -2134,7 +2136,7 @@ test "a join parameter only some jumps give a value crosses a cut" {
     f.define(proc, body);
     const before = f.store.procSpecCount();
 
-    try testing.expectEqual(@as(usize, 1), try run(testing.allocator, &f.store, &f.layouts));
+    try testing.expectEqual(@as(usize, 1), try f.rewrite(arena));
 
     try f.expectConstantStack(arena, before);
     try expectAssignedBeforeRead(&f, arena, proc);

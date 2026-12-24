@@ -32770,8 +32770,10 @@ activations live on the heap.
 (`LirProcSpec.origin`): `derived` for a body the compiler wrote from a type's
 structure, `builtin_calling_methods` for Builtin's Roc code that calls methods
 of its type parameters, `builtin` for the rest of Builtin's Roc code, and
-`program` for everything else. The pass finds the cycles that direct calls form
-among bodies that are not `program`, and rewrites a cycle when one member is
+`program` for everything else. As ARC emits a body that is not `program`, it
+records the body's direct calls of other such bodies
+(`arc.InsertOptions.compiler_calls_out`). The pass finds the cycles those calls
+form, reading no body that is in none, and rewrites a cycle when one member is
 `derived` or `builtin_calling_methods` and some call within the cycle must
 return to its caller. A derived operation reaches Builtin code only as a method
 of a type parameter, so `List.is_eq` follows a type's structure even where the

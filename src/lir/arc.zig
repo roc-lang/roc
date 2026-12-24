@@ -91,7 +91,15 @@ pub const InsertOptions = struct {
     /// outcome-restitution variant (`publishOutcomeVariants`), appended with
     /// the store's allocator.
     published_variants_out: ?*std.ArrayList(PublishedOutcomeVariant) = null,
+    /// Receives the direct calls between procedures program source did not
+    /// write, grouped by caller in procedure order, appended with the store's
+    /// allocator. `heap_frames` reads the compiler's recursion from them.
+    compiler_calls_out: ?*std.ArrayList(CompilerCall) = null,
 };
+
+/// A direct call ARC emitted from one procedure program source did not write
+/// to another.
+pub const CompilerCall = struct { caller: LIR.LirProcSpecId, callee: LIR.LirProcSpecId };
 
 /// An exported worker and the outcome-restitution variant ARC published for
 /// it, which is itself exported (design.md "Outcome-Conditioned Argument
@@ -790,6 +798,7 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
                 .inserter = inserter,
                 .source = &sources[@backingInt(job.source)],
                 .job = job,
+                .origin = spec.origin,
             };
             count += 1;
         }
@@ -828,6 +837,10 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
             store.setProcSpecBodyAndJoinPoints(owner.job.variant, appended.root, appended.relocation.joinPointSpan(prefix, owner.joins));
             store.getProcSpecPtr(owner.job.variant).frame_locals = appended.frame_locals;
             if (owner.inserter.deferred_erased_call) deferred_erased_calls = true;
+            for (owner.callees.items) |callee| {
+                if (store.getProcSpecImmediate(callee).origin == .program) continue;
+                try options.compiler_calls_out.?.append(store.allocator, .{ .caller = owner.job.variant, .callee = callee });
+            }
             if (options.post_check_executor != null) if (options.metrics_out) |metrics| {
                 metrics.emission_tasks_committed += 1;
             };
@@ -1824,6 +1837,8 @@ const EmissionOwner = struct {
     inserter: Inserter,
     source: *SourceCache,
     job: QueuedVariant,
+    /// Who wrote the procedure being emitted.
+    origin: @import("base").ProcOrigin,
     arena: ?collections.SingleThreadArena = null,
     shard: ?LirStore = null,
     /// The shard's rows in the coordinator store, from when they are
@@ -1836,12 +1851,18 @@ const EmissionOwner = struct {
     root: LIR.CFStmtId = undefined,
     frame: LIR.LocalSpan = undefined,
     joins: LIR.JoinPointSpan = undefined,
+    /// The direct callees of the emitted body, allocated by the shard's
+    /// allocator; recorded only for a body program source did not write.
+    callees: std.ArrayList(LIR.LirProcSpecId) = .empty,
     phase: ArcTaskPhase = .planning,
     failed: bool = false,
     completed: bool = false,
 
     fn deinit(self: *EmissionOwner) void {
-        if (self.shard) |*shard| shard.deinit();
+        if (self.shard) |*shard| {
+            self.callees.deinit(shard.allocator);
+            shard.deinit();
+        }
         self.releasePlan();
     }
 
@@ -1939,6 +1960,7 @@ const EmissionOwner = struct {
         const inserter = &self.inserter;
         self.shard = try inserter.store.cloneForBodyShard(allocator);
         const store = &self.shard.?;
+        if (inserter.options.compiler_calls_out != null and self.origin != .program) inserter.emitted_callees = &self.callees;
         inserter.store = store;
         self.root = try inserter.materializeArcPlans();
         self.joins = try inserter.finishFinalJoinPoints();
@@ -2690,6 +2712,9 @@ const Inserter = struct {
     dismantle_temps: *std.ArrayList(LIR.LocalId) = undefined,
     /// Whether the body being emitted defers an erased call.
     deferred_erased_call: bool = false,
+    /// Receives the callee of every direct call emitted, when the calls of
+    /// the body being emitted are recorded (`InsertOptions.compiler_calls_out`).
+    emitted_callees: ?*std.ArrayList(LIR.LirProcSpecId) = null,
     /// Final plan requests and coordinator-resolved targets in the same order.
     variant_requests: std.ArrayList(VariantRequest) = .empty,
     resolved_variants: []const LIR.LirProcSpecId = &.{},
@@ -3338,12 +3363,14 @@ const Inserter = struct {
                     extra.frame_call = step.tail.direct;
                     break :row try self.store.addOptionalStmtRow(LIR.CallExtra, extra);
                 };
+                const callee = if (step.variant_request.get()) |request|
+                    self.resolved_variants[@backingInt(request)]
+                else
+                    assign.proc;
+                if (self.emitted_callees) |callees| try callees.append(self.store.allocator, callee);
                 break :blk try self.store.addCFStmt(.{ .assign_call = .{
                     .target = assign.target,
-                    .proc = if (step.variant_request.get()) |request|
-                        self.resolved_variants[@backingInt(request)]
-                    else
-                        assign.proc,
+                    .proc = callee,
                     .args = assign.args,
                     .extra = extra_row,
                     .next = next,
@@ -22768,6 +22795,74 @@ test "RC interprocedural: tail self-call transfers an SCC-local argument" {
     try f.expectRc(next_text, 2, 0, 0);
     try f.expectRc(local_lender, 0, 2, 0);
     try f.expectRc(value, 0, 1, 0);
+}
+
+test "ARC reports the direct calls between procedures program source did not write" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    const helper_text = try f.local(.str);
+    const helper_result = try f.local(.i64);
+    const text = try f.local(.str);
+    const counter = try f.local(.i64);
+    const next = try f.local(.i64);
+    const result = try f.local(.i64);
+    const helper = try f.addProcPendingBody(&.{helper_text}, .i64);
+    const recursive = try f.addProcPendingBody(&.{ text, counter }, .i64);
+    f.store.getProcSpecPtr(helper).origin = .builtin;
+    f.store.getProcSpecPtr(recursive).origin = .derived;
+    f.store.setProcSpecBody(helper, try f.expectStmt(helper_text, try f.assignI64(helper_result, 0, try f.ret(helper_result))));
+
+    const returned = try f.ret(result);
+    const again = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = recursive,
+        .args = try f.span(&.{ text, next }),
+        .next = returned,
+    } }, .test_fixture);
+    const help = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = next,
+        .proc = helper,
+        .args = try f.span(&.{text}),
+        .next = again,
+    } }, .test_fixture);
+    f.store.setProcSpecBody(recursive, try f.switchStmt(counter, help, try f.assignI64(result, 0, returned), null));
+
+    // A program procedure's own call is not reported.
+    const value = try f.local(.str);
+    const start = try f.local(.i64);
+    const answer = try f.local(.i64);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = answer,
+        .proc = recursive,
+        .args = try f.span(&.{ value, start }),
+        .next = try f.ret(answer),
+    } }, .test_fixture);
+    _ = try f.addProc(&.{}, try f.assignFreshStr(value, try f.assignI64(start, 2, call)), .i64);
+
+    var calls = std.ArrayList(CompilerCall).empty;
+    defer calls.deinit(testing.allocator);
+    _ = try insert(&f.store, &f.layouts, .{ .compiler_calls_out = &calls });
+
+    var expected = std.ArrayList(CompilerCall).empty;
+    defer expected.deinit(testing.allocator);
+    for (0..f.store.procSpecCount()) |index| {
+        const caller: LIR.LirProcSpecId = @fromBackingInt(@as(u32, @intCast(index)));
+        if (f.store.getProcSpecImmediate(caller).origin != .derived) continue;
+        for ([_]LIR.LocalId{ next, result }) |target| {
+            try expected.append(testing.allocator, .{ .caller = caller, .callee = (try f.directCallTo(caller, target)).proc });
+        }
+    }
+    const lessThan = struct {
+        fn lessThan(_: void, a: CompilerCall, b: CompilerCall) bool {
+            return if (a.caller == b.caller) @backingInt(a.callee) < @backingInt(b.callee) else @backingInt(a.caller) < @backingInt(b.caller);
+        }
+    }.lessThan;
+    // Calls are grouped by caller; within a caller their order is free.
+    for (calls.items[1..], calls.items[0 .. calls.items.len - 1]) |after, before| try testing.expect(@backingInt(before.caller) <= @backingInt(after.caller));
+    std.mem.sort(CompilerCall, calls.items, {}, lessThan);
+    std.mem.sort(CompilerCall, expected.items, {}, lessThan);
+    try testing.expectEqualSlices(CompilerCall, expected.items, calls.items);
 }
 
 test "RC interprocedural: mutual tail calls preserve an SCC-entry borrow" {

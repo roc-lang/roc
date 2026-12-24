@@ -2497,6 +2497,8 @@ fn finishLoweredOutput(
     const store_allocator = lowered.lir_result.store.allocator;
     var published_variants = std.ArrayList(Arc.PublishedOutcomeVariant).empty;
     defer published_variants.deinit(store_allocator);
+    var compiler_calls = std.ArrayList(Arc.CompilerCall).empty;
+    defer compiler_calls.deinit(store_allocator);
     const arc_result = try Arc.insert(&lowered.lir_result.store, &lowered.lir_result.layouts, .{
         .roots = arc_roots.items,
         .specialize = target.specialize_arc_modes,
@@ -2507,6 +2509,7 @@ fn finishLoweredOutput(
         .metrics_out = arc_metrics,
         .timing = if (arc_detail) |*detail| detail else null,
         .published_variants_out = &published_variants,
+        .compiler_calls_out = &compiler_calls,
     });
     // The only procedures ARC exports are the outcome-restitution variants
     // it publishes (design.md "Outcome-Conditioned Argument Restitution").
@@ -2536,7 +2539,7 @@ fn finishLoweredOutput(
     {
         var heap_frames_scope = PassStepScope.begin(target.timing, .heap_frames);
         defer heap_frames_scope.end();
-        if (try HeapFrames.run(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts) != 0) {
+        if (try HeapFrames.run(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts, compiler_calls.items) != 0) {
             PassDump.program(&lowered.lir_result, "after_heap_frames");
         }
     }
