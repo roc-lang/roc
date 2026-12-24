@@ -6114,7 +6114,7 @@ pub const Builder = struct {
                 if (self.bodies().index().destructuredAliasDecl(binding.binder)) |decl| return try self.lowerDestructuredAliasUse(expr_id, binding.binder, decl);
                 return try self.pushValue(self.binders.get(binding.binder) orelse invariant("a local lookup named a binder this body never bound"));
             },
-            .top_level_const, .imported_const => |use| return try self.restoreConstUse(expr_id, use, try self.constReadType(expr_id)),
+            .top_level_const, .imported_const => |use| return try self.restoreConstUse(expr_id, use, try self.constReadType(expr_id), .use),
             // A local binding compile-time evaluation hoisted is read as the
             // constant it stored; the root computing that constant reads
             // the binding its own body bound.
@@ -6122,7 +6122,7 @@ pub const Builder = struct {
                 if (self.own_root) |own| if (self.hoistedRootOfConstRef(selected.const_use.const_ref) == own) {
                     return try self.pushValue(self.binders.get(selected.local.binder) orelse invariant("a hoisted root's own binding was read before its body bound it"));
                 };
-                return try self.restoreConstUse(expr_id, selected.const_use, try self.constReadType(expr_id));
+                return try self.restoreConstUse(expr_id, selected.const_use, try self.constReadType(expr_id), .use);
             },
             .local_proc => |local| {
                 if (local.is_alias) {
@@ -6133,7 +6133,7 @@ pub const Builder = struct {
             },
             .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc => |use| return try self.procedureValue(expr_id, use, null, at orelse try self.exprType(expr_id)),
             .platform_required_proc => |required| return try self.procedureValue(expr_id, required.procedure, required, at orelse try self.exprType(expr_id)),
-            .platform_required_const => |required| return try self.restoreConstUse(expr_id, required.const_use, try self.constReadType(expr_id)),
+            .platform_required_const => |required| return try self.restoreConstUse(expr_id, required.const_use, try self.constReadType(expr_id), .requirement),
             .platform_required_checked_error => return try self.crashValue("runtime error", at orelse try self.exprType(expr_id)),
             .platform_required_declaration => invariant("a platform requirement reached lowering unpaired with its app binding"),
         }
@@ -7550,7 +7550,13 @@ pub const Builder = struct {
         };
     }
 
-    pub fn restoreConstUse(self: *Builder, expr_id: ExprId, use: checked.ConstUseTemplate, ty: TypeId) Allocator.Error!void {
+    /// How a constant read reaches its binding: an ordinary use, whose
+    /// checked edge names its literal arguments, or a platform's read of the
+    /// app binding that satisfies a requirement, which checking pairs after
+    /// the platform's use and so records no edge for.
+    pub const ConstRead = enum { use, requirement };
+
+    pub fn restoreConstUse(self: *Builder, expr_id: ExprId, use: checked.ConstUseTemplate, ty: TypeId, read: ConstRead) Allocator.Error!void {
         const owner = self.program.moduleByKey(use.const_ref.artifact);
         self.program.assertConstReadable(owner, use.const_ref);
         const template = owner.view.const_templates.get(use.const_ref);
@@ -7573,7 +7579,13 @@ pub const Builder = struct {
                 if (rootOfConstRef(owner, use.const_ref)) |root| if (try self.program.readsRootSlot(owner.index, root)) return try self.pendingValueRead(owner.index, root, ty);
                 const read_ty = try self.exprType(expr_id);
                 const fn_ty = try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = read_ty, .effectful = false } });
-                const instance = try self.callInstanceAt(wrapper, self.siteSubstitution(expr_id), self.view.view.static_dispatch_plans.siteEvidence(expr_id) orelse &.{}, fn_ty, .{ .use = expr_id });
+                const instance = switch (read) {
+                    .use => try self.callInstanceAt(wrapper, self.siteSubstitution(expr_id), self.view.view.static_dispatch_plans.siteEvidence(expr_id) orelse &.{}, fn_ty, .{ .use = expr_id }),
+                    // The entry wrapper's literal arguments derive from the
+                    // requirement's instantiation, as a required procedure's
+                    // do (`requiredInstanceAt`).
+                    .requirement => try self.requiredConstInstanceAt(wrapper, self.siteSubstitution(expr_id), fn_ty),
+                };
                 defer self.allocator.free(instance.hidden);
                 try self.finishCall(wrapper, instance.hidden, instance.bound, &.{}, instance.ret, read_ty);
             },
@@ -8181,6 +8193,17 @@ pub const Builder = struct {
         const owner = self.program.moduleByKey(span.checked_module);
         const evidence = owner.view.static_dispatch_plans.evidence_refs.items()[span.span.start..][0..span.span.len];
         return try self.callInstanceFrom(callee, bound, evidence, owner, edge);
+    }
+
+    /// The call instance of the entry wrapper `callee` of the app constant
+    /// that satisfies a platform requirement, read at `call_fn`. A constant
+    /// carries no root evidence, and its literal arguments derive from its
+    /// instantiation.
+    fn requiredConstInstanceAt(self: *Builder, callee: WorkerId, subst: []const checked.CheckedTypeId, call_fn: TypeId) Allocator.Error!CallInstance {
+        const owned = try self.boundTypesAt(callee, subst, call_fn);
+        defer self.allocator.free(owned);
+        const bound = try self.program.arena.allocator().dupe(TypeId, owned);
+        return try self.callInstanceFrom(callee, bound, &.{}, null, .literal);
     }
 
     /// `callInstanceBound` with evidence read from `evidence_owner`'s table
