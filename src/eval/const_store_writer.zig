@@ -101,6 +101,9 @@ const CallableSet = union(enum) {
     erased: LirProgram.ErasedFnsId,
 };
 
+/// A callable set in the values of one root plan.
+const SharedSet = struct { root: LirProgram.ConstPlanId, set: CallableSet };
+
 /// One member of a callable set, by its position in the set.
 const SetMember = struct { set: CallableSet, index: u32 };
 
@@ -143,9 +146,13 @@ pub const Writer = struct {
     /// The function representation each plan can hold, if any
     /// (`planFunctions`).
     plan_functions: collections.DenseMap(LirProgram.ConstPlanId, ?base.SpecializationStrategy),
-    /// The callable sets of the root being stored whose functions restore as
-    /// one function per member (`findSharedSets`).
-    shared_sets: std.AutoHashMapUnmanaged(CallableSet, void) = .empty,
+    /// The plan of the root being stored.
+    root_plan: ?LirProgram.ConstPlanId = null,
+    /// The root plans `shared_sets` covers.
+    shared_set_plans: collections.DenseMap(LirProgram.ConstPlanId, void),
+    /// By root plan: the callable sets whose functions restore as one
+    /// function per member (`findSharedSets`).
+    shared_sets: std.AutoHashMapUnmanaged(SharedSet, void) = .empty,
     /// The first function stored for the root from each member of those sets.
     shared_members: std.AutoHashMapUnmanaged(SetMember, checked.ConstFnId) = .empty,
     /// Scratch for the parts `valueHoldsFunction` has still to look at.
@@ -175,6 +182,7 @@ pub const Writer = struct {
             .stored_values = std.AutoHashMap(RuntimeValueAddress, checked.ConstNodeId).init(allocator),
             .erased_callable_resolver = .{},
             .plan_functions = collections.DenseMap(LirProgram.ConstPlanId, ?base.SpecializationStrategy).init(allocator),
+            .shared_set_plans = collections.DenseMap(LirProgram.ConstPlanId, void).init(allocator),
         };
     }
 
@@ -280,14 +288,21 @@ pub const Writer = struct {
                 if (shared[component]) break;
                 if (self.planCallableSet(plans.items[plan]) == null) continue;
                 shared[component] = members.len > 1 or
-                    std.mem.indexOfScalar(u32, successors[starts.items[plan]..starts.items[plan + 1]], plan) != null;
+                    std.mem.findScalar(u32, successors[starts.items[plan]..starts.items[plan + 1]], plan) != null;
             }
             if (!shared[component]) continue;
             for (members) |plan| {
-                if (self.planCallableSet(plans.items[plan])) |set| try self.shared_sets.put(self.allocator, set, {});
+                if (self.planCallableSet(plans.items[plan])) |set| try self.shared_sets.put(self.allocator, .{ .root = root, .set = set }, {});
                 for (successors[starts.items[plan]..starts.items[plan + 1]]) |successor| shared[components.component_of[successor]] = true;
             }
         }
+    }
+
+    /// Whether the root being stored's functions of `set` restore as one
+    /// function per member.
+    fn holdsSharedSet(self: *const Writer, set: CallableSet) bool {
+        const root = self.root_plan orelse return false;
+        return self.shared_sets.contains(.{ .root = root, .set = set });
     }
 
     fn planCallableSet(self: *const Writer, plan: LirProgram.ConstPlanId) ?CallableSet {
@@ -337,6 +352,7 @@ pub const Writer = struct {
         self.checked_text.deinit(self.allocator);
         self.checked_components.deinit(self.allocator);
         self.stored_values.deinit();
+        self.shared_set_plans.deinit();
         self.shared_sets.deinit(self.allocator);
         self.shared_members.deinit(self.allocator);
         self.type_translation.deinit();
@@ -352,9 +368,12 @@ pub const Writer = struct {
         // evaluated root. The interpreter drops each root after storage, so
         // later roots may reuse those addresses for unrelated values.
         self.stored_values.clearRetainingCapacity();
-        self.shared_sets.clearRetainingCapacity();
+        self.root_plan = root.plan;
         self.shared_members.clearRetainingCapacity();
-        if (try self.planFunctions(root.plan) == .lss) try self.findSharedSets(root.plan);
+        if (try self.planFunctions(root.plan) == .lss and !self.shared_set_plans.contains(root.plan)) {
+            try self.findSharedSets(root.plan);
+            try self.shared_set_plans.put(root.plan, {});
+        }
 
         const plan = self.constPlan(root.plan).*;
         return switch (root.request.kind) {
@@ -976,7 +995,7 @@ pub const Writer = struct {
                     capture.* = .{ .id = slot.id, .kind = slot.kind, .ty = ty, .value = node };
                 }
                 const template = fn_value.template;
-                const shared_member: ?checked.ConstFnId = if (self.shared_sets.contains(fn_value.member.set)) shared: {
+                const shared_member: ?checked.ConstFnId = if (self.holdsSharedSet(fn_value.member.set)) shared: {
                     const first = try self.shared_members.getOrPut(self.allocator, fn_value.member);
                     if (!first.found_existing) first.value_ptr.* = self.store.nextFnId();
                     break :shared first.value_ptr.*;
