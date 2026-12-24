@@ -1431,12 +1431,6 @@ pub fn hashPieceContent(program: *Program, hasher: *base.TypeDigestHasher, index
             hasher.update(&try program.typeContent(@fromBackingInt(piece.a)));
             hasher.update(&try program.typeContent(@fromBackingInt(piece.b)));
         },
-        .type_and_name => {
-            hasher.update(&try program.typeContent(@fromBackingInt(piece.a)));
-            const text = program.store.nameText(@fromBackingInt(piece.b));
-            hasher.update(std.mem.asBytes(&@as(u64, text.len)));
-            hasher.update(text);
-        },
         .type_and_word => {
             hasher.update(&try program.typeContent(@fromBackingInt(piece.a)));
             hasher.update(std.mem.asBytes(&piece.b));
