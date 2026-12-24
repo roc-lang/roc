@@ -206,9 +206,9 @@ pub const DescriptorFlags = packed struct(u16) {
     /// preserve it), and so does a frozen replay copy, which stands for a
     /// fresh instance (design.md "Concrete dispatch replay").
     pub fn copied(self: DescriptorFlags) DescriptorFlags {
-        // A rigid an annotation wrote as both a record's and a tag union's
-        // `..` is rejected, the tag row blamed (`validateSettledValueRows`),
-        // so its copies are record rows.
+        // A rigid that is both a record's and a tag union's `..` is reported
+        // (`Check.requireAnnotatedRowExtKind`, `validateSettledValueRows`),
+        // and its copies are record rows.
         return .{
             .nominal_backing_structure = self.nominal_backing_structure,
             .host_fixed_row = self.host_fixed_row,
@@ -306,6 +306,17 @@ pub const Descriptor = struct {
         /// The class's flags.
         pub fn flags(self: Word) DescriptorFlags {
             return self.bits.unpack(self.kind);
+        }
+
+        /// Whether the class is a record or tag union tail no use has
+        /// committed: `uncommitted_record_tail` on a flex and
+        /// `uncommitted_tag_tail` on an empty tag union.
+        pub fn uncommittedTail(self: Word) bool {
+            return switch (self.kind) {
+                .flex => self.flags().uncommitted_record_tail,
+                .empty_tag_union => self.flags().uncommitted_tag_tail,
+                .alias, .field_presence, .err, .rigid, .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .tag_union => false,
+            };
         }
 
         /// Replace the class's flags, keeping a flex's literal and the
