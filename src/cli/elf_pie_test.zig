@@ -118,7 +118,14 @@ test "ELF PIE prelink and patch relocate host app and provided pointers at start
             try std.testing.expectEqual(kind.positionIndependent(), host.hasWindowSections());
             var output = try fast.OutputFile.create(a, dest);
             defer output.discard();
-            try output.writeStart(host.host());
+            try tmp.dir.writeFile(io, .{ .sub_path = "host.record", .data = record });
+            const record_file = try tmp.dir.openFile(io, "host.record", .{});
+            defer record_file.close(io);
+            try output.copyHost(a, .{
+                .handle = record_file.handle,
+                .path = try std.fs.path.join(a, &.{ dir, "host.record" }),
+                .offset = host_prelink.host_offset,
+            }, host.host());
             var timing: patch.Timing = .{};
             var outcome: patch.Outcome = .{};
             try patch.link(std.testing.allocator, a, io, .{

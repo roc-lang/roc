@@ -237,6 +237,8 @@ pub const BuildEnv = struct {
     /// The lowering of the module objects a `.boxy` compile-time evaluation
     /// links against.
     boxy_object_lowering: ?@import("coordinator.zig").BoxyObjectLowering = null,
+    /// `Coordinator.platform_checked_observer`.
+    platform_checked_observer: ?@import("coordinator.zig").PlatformCheckedObserver = null,
     /// Leave `finishCheckedProgram` to the caller of `compileDiscovered`, so
     /// it can declare a test plan from prepared artifacts first, or time and
     /// sample finishing the checked program as a phase of its own.
@@ -1037,6 +1039,7 @@ pub const BuildEnv = struct {
         coord.runtime_lowering = self.runtime_lowering;
         coord.debug_observer = self.debug_observer;
         coord.compile_time_program_observer = self.compile_time_program_observer;
+        coord.platform_checked_observer = self.platform_checked_observer;
         coord.setDetailedLoweringTiming(self.detailed_lowering_timing);
         coord.boxy_object_lowering = self.boxy_object_lowering;
         if (self.detailed_monotype_diagnostics) {
@@ -1044,6 +1047,12 @@ pub const BuildEnv = struct {
             coord.detailed_publication_timing = true;
         }
         self.coordinator = coord;
+    }
+
+    /// Show `observer` the platform's root module as soon as it is checked.
+    pub fn observePlatformChecked(self: *BuildEnv, observer: @import("coordinator.zig").PlatformCheckedObserver) void {
+        if (self.coordinator) |coordinator| coordinator.platform_checked_observer = observer;
+        self.platform_checked_observer = observer;
     }
 
     pub fn setRuntimeLowering(self: *BuildEnv, config: RuntimeLoweringConfig) void {
@@ -2607,21 +2616,15 @@ pub const BuildEnv = struct {
         }
     }
 
-    fn remapSyntheticRootReport(self: *BuildEnv, report: *Report) Allocator.Error!void {
-        if (self.synthetic_root_original_path == null or self.synthetic_root_original_source == null) return;
-
+    /// Point `report` at the synthetic root's original source, whose lines
+    /// start at `original_line_starts`.
+    fn remapSyntheticRootReport(self: *BuildEnv, report: *Report, original_line_starts: []const u32) Allocator.Error!void {
         if (report.file) |file| {
             if (self.syntheticRootDisplayPath(file)) |original_path| try report.setFile(original_path);
         }
 
-        var original_line_starts = try base.RegionInfo.findLineStarts(self.gpa, self.synthetic_root_original_source.?);
-        defer original_line_starts.deinit(self.gpa);
         for (report.document.elements.items) |*element| {
-            try self.remapSyntheticRootDocumentElement(
-                &report.document,
-                element,
-                original_line_starts.items(),
-            );
+            try self.remapSyntheticRootDocumentElement(&report.document, element, original_line_starts);
         }
     }
 
@@ -2636,6 +2639,14 @@ pub const BuildEnv = struct {
 
         var noted_pkgs = std.StringHashMapUnmanaged(void){};
         defer noted_pkgs.deinit(self.gpa);
+
+        // The lines of a synthetic root's original source, which every report
+        // is remapped to.
+        var original_line_starts = if (self.synthetic_root_original_path != null and drained.len != 0)
+            if (self.synthetic_root_original_source) |source| try base.RegionInfo.findLineStarts(self.gpa, source) else null
+        else
+            null;
+        defer if (original_line_starts) |*line_starts| line_starts.deinit(self.gpa);
 
         var out = try self.gpa.alloc(DrainedModuleReports, drained.len);
         var i: usize = 0;
@@ -2665,8 +2676,8 @@ pub const BuildEnv = struct {
                 }
             }
 
-            for (drained[i].reports) |*report| {
-                try self.remapSyntheticRootReport(report);
+            if (original_line_starts) |line_starts| {
+                for (drained[i].reports) |*report| try self.remapSyntheticRootReport(report, line_starts.items());
             }
 
             out[i] = .{
