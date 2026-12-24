@@ -44702,7 +44702,8 @@ fn classifyOperatorMethodSignature(
     else signature: {
         // Read the declaration's type where it is declared first, so only a
         // qualifying method is copied into this module here.
-        if (!varIsClosedNominalFunction(ModuleTypes.imported(method_lookup.env).store(), ModuleTypes.imported(method_lookup.env).varOf(method_lookup.binding.type_node_idx), 2)) {
+        const method_types = ModuleTypes.imported(method_lookup.env);
+        if (!varIsClosedNominalFunction(method_types.store(), method_types.varOf(method_lookup.binding.type_node_idx), 2)) {
             return .open;
         }
         break :signature try self.importedMethodScheme(method_lookup);
@@ -44826,7 +44827,8 @@ fn closedMethodCall(
     }
     // Read the declaration's type where it is declared first, so only a
     // qualifying method is copied into this module here.
-    if (!varIsClosedNominalFunction(ModuleTypes.imported(method_lookup.env).store(), ModuleTypes.imported(method_lookup.env).varOf(method_lookup.binding.type_node_idx), arg_count + 1)) {
+    const method_types = ModuleTypes.imported(method_lookup.env);
+    if (!varIsClosedNominalFunction(method_types.store(), method_types.varOf(method_lookup.binding.type_node_idx), arg_count + 1)) {
         return null;
     }
 
