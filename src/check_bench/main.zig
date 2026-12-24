@@ -242,7 +242,7 @@ fn ms(ns: u64) f64 {
     return @as(f64, @floatFromInt(ns)) / 1_000_000.0;
 }
 
-const MainError = error{MissingValue} || LoadError || RunError || builtin_static.StaticViewError || std.Io.File.Writer.Error;
+const MainError = error{MissingValue} || LoadError || RunError || Allocator.Error || std.Io.File.Writer.Error;
 
 /// Benchmark each SPEC given on the command line and print its timings.
 pub fn main(init: std.process.Init) MainError!void {

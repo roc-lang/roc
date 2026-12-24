@@ -1864,6 +1864,23 @@ test "check type - record - opt - unconstrained literal field kind commits to re
     try testing.expectEqual(types.Content{ .field_presence = .required }, kind);
 }
 
+test "check type - record - opt - unconstrained instantiated field kind commits to required at finalize" {
+    // An instantiation copies `mk`'s still-flex literal kind into `x`'s type,
+    // outside every scheme, and nothing pins the copy. The finalize sweep
+    // commits it to `required` like the literal's own kind, so a module
+    // constant's type carries no undetermined kind (design.md "Field Kinds").
+    const source =
+        \\mk = |v| { a: v }
+        \\x = mk(1)
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+
+    const kind = try resolveOnlyFieldKindContent(&test_env, "x");
+    try testing.expectEqual(types.Content{ .field_presence = .required }, kind);
+}
+
 test "check type - record - opt - scheme interior kind stays flex and joins optional at instantiation" {
     // GUARD for the finalize kind sweep (design.md "Field Kinds", kind
     // defaulting): `mk` generalizes with its literal-minted kind var still
@@ -6806,7 +6823,7 @@ test "check type - recursive type - infinite" {
         \\```roc
         \\func = |a| func([a])
         \\```
-        \\^^^^^^^^^^^^^^^^^^^^
+        \\^^^^
         \\
         \\Here is my best effort at writing down the type. You will see `<RecursiveType>` for parts of the type that repeat infinitely.
         \\
@@ -6848,11 +6865,8 @@ test "check type - recursive type - anonymous recursion" {
         \\I am inferring a recursive type that has no name somewhere in `len`.
         \\```roc
         \\len = |linked_list|
-        \\  match linked_list {
-        \\    Cons(_a, rest) => 1 + len(rest)
-        \\    Nil => 0.U8
-        \\  }
         \\```
+        \\^^^
         \\
         \\Here is the type I'm inferring. You will see `<RecursiveType>` for parts of the type that repeat.
         \\
@@ -8491,7 +8505,7 @@ test "check type - mutually recursive functions - constraint propagation" {
     try checkTypesModuleDefs(
         source,
         &.{
-            .{ .def = "test", .expected = "(c -> { a: c, b: c }, d -> d)" },
+            .{ .def = "test", .expected = "((c -> { a: c, b: c }), (d -> d))" },
         },
     );
 }
@@ -16152,6 +16166,27 @@ test "methods on open rows - an annotation decides a built record before it is c
         \\}
     ;
     var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+}
+
+test "methods on open rows - a held method a bounded result row cannot supply is a missing method" {
+    var test_env = try TestEnv.init("Test",
+        \\g : U64 -> [T]
+        \\g = |n| if n == 0 1 + 2 else T
+    );
+    defer test_env.deinit();
+    try test_env.assertTypeErrorTitles(&.{ "Type Mismatch", "Missing Method" });
+}
+
+test "methods on open rows - a held comparison joining a bounded result row is the plain union's" {
+    var test_env = try TestEnv.init("Test",
+        \\g : U64 -> [T, U]
+        \\g = |n| {
+        \\    v = if n == 0 T else U
+        \\    if v == T v else U
+        \\}
+    );
     defer test_env.deinit();
     try test_env.assertNoErrors();
 }

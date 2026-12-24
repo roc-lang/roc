@@ -77,6 +77,9 @@ pub const StaticDescs = struct {
     restricted_scopes: std.AutoHashMapUnmanaged(struct { scope: ScopeId, ty: TypeId }, ScopeId) = .empty,
     /// Each argument-record descriptor, by its words and element types.
     args_descs: std.StringHashMapUnmanaged(Reserved) = .empty,
+    /// The byte size of the record each argument-record descriptor
+    /// describes, by its node.
+    args_desc_sizes: std.AutoHashMapUnmanaged(ExportIndex, u32) = .empty,
     /// Each type table, by its worker and inputs.
     tables: std.StringHashMapUnmanaged(Reserved) = .empty,
     /// The tables reserved, in reservation order; those from `next_unfilled`
@@ -208,6 +211,7 @@ pub const StaticDescs = struct {
         freeKeys(self.allocator, &self.scope_ids);
         self.restricted_scopes.deinit(self.allocator);
         freeKeys(self.allocator, &self.args_descs);
+        self.args_desc_sizes.deinit(self.allocator);
         freeKeys(self.allocator, &self.tables);
         for (self.unfilled_tables.items) |unfilled| self.allocator.free(unfilled.inputs);
         self.unfilled_tables.deinit(self.allocator);
@@ -500,7 +504,14 @@ pub const StaticDescs = struct {
         const owned_key = try self.allocator.dupe(u8, key.items);
         errdefer self.allocator.free(owned_key);
         try self.args_descs.put(self.allocator, owned_key, reserved);
+        try self.args_desc_sizes.put(self.allocator, reserved.node, self.layouts.layouts.layoutSize(committed_layout));
         return reserved;
+    }
+
+    /// The byte size of the record the argument-record descriptor at `node`
+    /// describes.
+    pub fn argsDescSize(self: *const StaticDescs, node: ExportIndex) u32 {
+        return self.args_desc_sizes.get(node) orelse types.invariant("a step slot's capture descriptor is no argument-record descriptor");
     }
 
     /// The type table of `worker` at the inputs `inputs`, reserved on first
@@ -921,7 +932,7 @@ pub const StaticDescs = struct {
         for (tree, 0..) |node, position| {
             switch (node.kind) {
                 .target => |target| {
-                    entries[position] = if (position == 0 and root_entry != null) root_entry.? else try program_.methodEntryWorker(target.target);
+                    entries[position] = if (position == 0 and root_entry != null) root_entry.? else try program_.targetEntry(target);
                     const entry = program_.worker(entries[position]).*;
                     modules[position] = entry.module;
                     for (target.children) |child| modules[child] = entry.module;
@@ -951,11 +962,7 @@ pub const StaticDescs = struct {
                     },
                     .derived => types.invariant("a closed requirement tree names a derived codec or map, which checking records with its plan at the dispatch it serves"),
                     .scope_variable => types.invariant("a closed requirement tree names a scope variable"),
-                    .callable_eval => |entry| {
-                        self.extra_nodes += 1;
-                        nodes[position] = try self.staticCallableOf(owner, 16 + self.extra_nodes, program_.worker(entry).proc, &.{});
-                    },
-                    .target => types.invariant("a dictionary's target requirement is not a resolved node"),
+                    .target, .callable_eval => types.invariant("a dictionary's target requirement is not a resolved node"),
                 },
                 .back_edge => |head| nodes[position] = nodes[head],
             }
@@ -974,9 +981,7 @@ pub const StaticDescs = struct {
                 .back_edge => |head| tree[head].kind.target,
                 .resolved => continue,
             };
-            const target_worker = program_.worker(target.target).*;
-            const own_fn = try program_.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
-            const own_ty = try program_.substitute(self.allocator, own_fn, target.instance.bound);
+            const own_ty = try program_.substitute(self.allocator, try program_.targetFormal(target), target.instance.bound);
             switch (try program_.storageDifference(own_ty, requirement.callable)) {
                 .none => {},
                 .function => {

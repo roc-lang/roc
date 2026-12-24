@@ -100,7 +100,6 @@ pub fn compute(allocator: Allocator, store: *const LirStore, literals: Literals)
         .other_written = try std.DynamicBitSetUnmanaged.initEmpty(allocator, count),
     };
     defer pass.deinit(allocator);
-    for (0..store.cfStmtCount()) |index| try pass.writers(allocator, @fromBackingInt(@intCast(@as(u32, @intCast(index)))));
     // Every caller writes a procedure's parameters, with whatever it passes:
     // its arguments, an erased callable's hidden reuse and capture inputs,
     // and the address of a dynamic result's storage. No statement stands for
@@ -114,13 +113,14 @@ pub fn compute(allocator: Allocator, store: *const LirStore, literals: Literals)
             if (hidden.get()) |local| pass.markOther(local);
         }
     }
+    for (0..store.cfStmtCount()) |index| try pass.writers(allocator, @fromBackingInt(@intCast(@as(u32, @intCast(index)))));
 
     var copies = try CopyTargets.init(allocator, count, pass.copies.items);
     defer copies.deinit(allocator);
     var work: std.ArrayList(u32) = .empty;
     defer work.deinit(allocator);
 
-    // A local with no write at all holds no value a statement supplies.
+    // A local with no write at all has no image data written to it.
     var ruled_out = try pass.static_written.clone(allocator);
     defer ruled_out.deinit(allocator);
     ruled_out.setUnion(pass.copy_written);
@@ -536,6 +536,34 @@ test "a procedure parameter a loop rewrites with a static literal does not hold 
         try std.testing.expect(!immortal.contains(fixture.carried));
         try std.testing.expect(!immortal.contains(fixture.alias));
     }
+}
+
+test "a procedure argument that a loop also writes a static literal to does not hold image data" {
+    var store = LirStore.init(std.testing.allocator);
+    defer store.deinit();
+    const static = try store.addLocal(.{ .layout_idx = .str });
+    const arg = try store.addLocal(.{ .layout_idx = .str });
+    var joins = Body.JoinParamIndex.init(std.testing.allocator);
+    defer joins.deinit();
+    const id = joins.freshJoinPoint();
+    var back = try store.addCFStmt(.{ .jump = .{ .target = id } }, .test_fixture);
+    back = try store.addCFStmt(.{ .set_local = .{ .target = arg, .value = static, .mode = .initialize_join_param, .next = back } }, .test_fixture);
+    // Only the literal's kind decides immortality, so its slot is never read.
+    back = try store.addCFStmt(.{ .assign_literal = .{ .target = static, .value = .{ .static_data = .{ .id = undefined } }, .next = back } }, .test_fixture);
+    const enter = try store.addCFStmt(.{ .jump = .{ .target = id } }, .test_fixture);
+    const args = try store.addLocalSpan(&.{arg});
+    const body = try store.addCFStmt(.{ .join = .{ .id = id, .params = args, .body = back, .remainder = enter } }, .test_fixture);
+    _ = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(0),
+        .args = args,
+        .body = .some(body),
+        .ret_layout = .str,
+    }, .none);
+    var immortal = try compute(std.testing.allocator, &store, .static_data);
+    defer immortal.deinit(std.testing.allocator);
+    try std.testing.expect(immortal.contains(static));
+    try std.testing.expect(!immortal.contains(arg));
 }
 
 test "copy targets are grouped by source" {

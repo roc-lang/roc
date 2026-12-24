@@ -355,18 +355,6 @@ pub fn roc_builtins_str_equal(a_bytes: ?[*]u8, a_len: usize, a_cap: usize, b_byt
     return strEqual(a, b);
 }
 
-/// Wrapper: strEqualStaticSmall(RocStr, u64, u64, u64, u64) -> bool
-pub fn roc_builtins_str_equal_static_small(a_bytes: ?[*]u8, a_len: usize, a_cap: usize, static_len: u64, word0: u64, word1: u64, word2: u64) callconv(.c) bool {
-    const a = RocStr{ .bytes = a_bytes, .length = a_len, .capacity_or_alloc_ptr = a_cap };
-    return str.strEqualStaticSmall(a, static_len, word0, word1, word2);
-}
-
-/// Wrapper: strStaticSmallWordEq(RocStr, u64, u64, u64) -> bool
-pub fn roc_builtins_str_static_small_word_eq(a_bytes: ?[*]u8, a_len: usize, a_cap: usize, offset: u64, active_len: u64, word: u64) callconv(.c) bool {
-    const a = RocStr{ .bytes = a_bytes, .length = a_len, .capacity_or_alloc_ptr = a_cap };
-    return str.strStaticSmallWordEq(a, offset, active_len, word);
-}
-
 /// Wrapper: strStaticSmallWordCaselessEq(RocStr, u64, u64, u64) -> bool
 pub fn roc_builtins_str_static_small_word_caseless_eq(a_bytes: ?[*]u8, a_len: usize, a_cap: usize, offset: u64, active_len: u64, word: u64) callconv(.c) bool {
     const a = RocStr{ .bytes = a_bytes, .length = a_len, .capacity_or_alloc_ptr = a_cap };
@@ -1447,6 +1435,13 @@ pub fn roc_builtins_erased_callable_decref(payload_ptr: ?[*]u8) callconv(.c) voi
 /// stay atomic (atomic is always sound).
 pub fn roc_builtins_erased_callable_decref_single_thread(payload_ptr: ?[*]u8) callconv(.c) void {
     erased_callable.decrefWithAtomicity(payload_ptr, .single_thread, in_process_host.ops());
+}
+
+/// Make the frame storage at `data_ptr` an empty loop step slot with room
+/// for `capacity` capture bytes, hot-reload header included (design.md
+/// "Loop Step Slots").
+pub fn roc_builtins_erased_callable_slot_init(data_ptr: [*]u8, capacity: usize) callconv(.c) void {
+    erased_callable.initSlot(data_ptr, capacity);
 }
 
 /// Repack a consumed boxed erased callable allocation for a same-layout
