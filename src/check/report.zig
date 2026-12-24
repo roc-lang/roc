@@ -4552,7 +4552,7 @@ pub const ReportBuilder = struct {
             try self.appendUnusedArgumentNames(&arguments, wrapping.arity);
             const parenthesized = elided or wrapping.parenthesize;
             try example.print(self.gpa, "{s} = |{s}| {s}{s}{s}({s})", .{
-                owned_ident,
+                self.source[wrapping.name.start.offset..wrapping.name.end.offset],
                 arguments.items,
                 if (parenthesized) "(" else "",
                 if (elided) "..." else definition,

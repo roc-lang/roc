@@ -6944,6 +6944,7 @@ fn reportSelfReferences(self: *Self) Allocator.Error!void {
             try self.collectLexicalScope(definition.expr, &scope);
             called = self.scopeCalls(&scope, reference.expr);
             if (!definition.performs_effects and !self.scopeReturnsFromOutside(&scope)) wrapping = .{
+                .name = self.cir.store.getPatternRegion(reference.pattern),
                 .definition = self.cir.store.getExprRegion(definition.expr),
                 .arity = arity,
                 .parenthesize = !self.isCallOfName(definition.expr),

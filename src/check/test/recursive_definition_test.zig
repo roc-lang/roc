@@ -149,6 +149,14 @@ test "invalid recursion: the tip repeats the definition around the function's ow
     }, &.{});
 }
 
+test "invalid recursion: the tip names an associated item as its definition does" {
+    try expectReport(
+        \\Local := [A].{
+        \\        count = same(|n| if n == 0.U64 0.U64 else Local.count(n - 1))
+        \\    }
+    , "Invalid Recursion", &.{"\ncount = |arg| same(|n| if n == 0.U64 0.U64 else Local.count(n - 1))(arg)"}, &.{});
+}
+
 test "invalid recursion: the tip stands in for a definition of several lines" {
     try expectReport(
         \\lines = both(

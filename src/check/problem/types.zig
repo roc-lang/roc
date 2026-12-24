@@ -720,6 +720,8 @@ pub const InvalidRecursion = struct {
     wrapping: ?Wrapping,
 
     pub const Wrapping = struct {
+        /// The name as the definition writes it.
+        name: base.Region,
         /// The definition's right-hand side.
         definition: base.Region,
         arity: u32,

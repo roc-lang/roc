@@ -9888,9 +9888,10 @@ The rule goes by how the definition is written, not by what it evaluates to:
   `step = if a { |n| step(n) } else { |n| n }` is rejected.
 
 A plain lambda is exempt because its reference to itself names a procedure: the
-closure does not hold itself. Top-level definitions and associated items are
-exempt because a function refers to them by name and never captures them, so
-`top = same(|n| ... top(n - 1) ...)` is allowed. "Function Values In Strict
+closure does not hold itself. Top-level definitions, and associated items of
+top-level types, are exempt because a function refers to them by name and never
+captures them, so `top = same(|n| ... top(n - 1) ...)` is allowed. An associated
+item of a type declared inside a function body is block-local. "Function Values In Strict
 Demand" says which of those are circular value definitions.
 
 Canonicalization applies the rule where it resolves the name: a lambda suspends
