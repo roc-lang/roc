@@ -3402,7 +3402,11 @@ Builtin :: [].{
 		prepended = |rest, item|
 			Iter.{
 				len_if_known: match rest.len_if_known {
-					Ok(n) => Ok(n + 1)
+					Ok(n) => if n == 18446744073709551615 {
+						Err(Unknown)
+					} else {
+						Ok(n + 1)
+					}
 					Err(Unknown) => Err(Unknown)
 				},
 				step: {
@@ -3643,7 +3647,7 @@ Builtin :: [].{
 		## values instead.
 		## ```roc
 		## expect [1.I64, 2, 3, 4].iter()
-		## 	   .keep_oks(|n| if n.is_even() Ok(n) else Err(n))
+		## 	   .keep_oks(|n| if (n.is_even()) Ok(n) else Err(n))
 		## 	   .collect() == [2, 4]
 		## ```
 		keep_oks : Iter(before), (before -> Try(after, _err)) -> Iter(after)
@@ -3671,7 +3675,7 @@ Builtin :: [].{
 		## values instead.
 		## ```roc
 		## expect [1.I64, 2, 3, 4].iter()
-		## 	   .keep_errs(|n| if n.is_even() Ok(n) else Err(n))
+		## 	   .keep_errs(|n| if (n.is_even()) Ok(n) else Err(n))
 		## 	   .collect() == [1, 3]
 		## ```
 		keep_errs : Iter(before), (before -> Try(_ok, after)) -> Iter(after)
@@ -5189,7 +5193,7 @@ Builtin :: [].{
 		## the values it wrapped in `Ok`. Items the function maps to `Err` are
 		## dropped. Use [List.keep_errs] to keep the `Err` values instead.
 		## ```roc
-		## expect [1.I64, 2, 3, 4].keep_oks(|n| if n.is_even() { Ok(n) } else { Err({}) }) == [2, 4]
+		## expect [1.I64, 2, 3, 4].keep_oks(|n| if (n.is_even()) Ok(n) else Err({})) == [2, 4]
 		## ```
 		keep_oks : List(before), (before -> Try(after, _err)) -> List(after)
 		keep_oks = |list, transform| {
@@ -5246,7 +5250,7 @@ Builtin :: [].{
 		## the values it wrapped in `Err`. Items the function maps to `Ok` are
 		## dropped. Use [List.keep_oks] to keep the `Ok` values instead.
 		## ```roc
-		## expect [1.I64, 2, 3, 4].keep_errs(|n| if n.is_even() { Ok(n) } else { Err(n) }) == [1, 3]
+		## expect [1.I64, 2, 3, 4].keep_errs(|n| if (n.is_even()) Ok(n) else Err(n)) == [1, 3]
 		## ```
 		keep_errs : List(before), (before -> Try(_ok, after)) -> List(after)
 		keep_errs = |list, transform| {
@@ -5317,12 +5321,43 @@ Builtin :: [].{
 					},
 			)
 
+		## Count how many times each distinct item occurs in a list. Returns a
+		## [Dict] from each item to its count (its frequency in the list).
+		##
+		## The entries are in the order each item first appears in the list. When
+		## several items are equal, the first of them becomes the key.
+		##
+		## To count only the items for which a function returns `Bool.True`,
+		## use [List.count_if].
+		## ```roc
+		## expect ["a", "b", "a", "c", "a"].tally() == Dict.from_list([("a", 3), ("b", 1), ("c", 1)])
+		## expect [3, 1, 3, 2].tally().to_list() == [(3, 2), (1, 1), (2, 1)]
+		## ```
+		tally : List(a) -> Dict(a, U64)
+			where [a.is_eq : a, a -> Bool, a.to_hash : a, Hasher -> Hasher]
+		tally = |list|
+			List.fold(
+				list,
+				Dict.empty(),
+				|counts, item| match counts {
+					HashMap(data) => match dict_find(data, item) {
+						Found(found) => {
+							# Keep the first key, like Set.insert, rather than Dict.update's latest one.
+							(key, _) = list_get_unsafe(data.entries, found.entry_index)
+							entries = list_set_unsafe(data.entries, found.entry_index, (key, found.value + 1))
+							HashMap({ entries, buckets: data.buckets, max_entries_before_grow: data.max_entries_before_grow, shifts: data.shifts })
+						}
+						Missing(missing) => HashMap(dict_insert_absent_data(data, missing, item, 1))
+					}
+				},
+			)
+
 		## Like [List.map], but the transform can fail. Runs a `Try`-returning
 		## function on each item and collects the `Ok` values. Stops at the first
 		## `Err` and returns it, so the result is either all the transformed values
 		## or the first failure.
 		## ```roc
-		## expect [1.I64, 2, 3].map_try(|n| if n < 3 { Ok(n) } else { Err(TooBig) }) == Err(TooBig)
+		## expect [1.I64, 2, 3].map_try(|n| if (n < 3) Ok(n) else Err(TooBig)) == Err(TooBig)
 		## ```
 		map_try : List(a), (a -> Try(b, err)) -> Try(List(b), err)
 		map_try = |list, transform| {
@@ -5471,7 +5506,7 @@ Builtin :: [].{
 		## Like [List.fold], but the step function can fail. Threads `state` through
 		## the list, and if a step returns `Err`, stops and returns it.
 		## ```roc
-		## expect [1.I64, 2, 3].fold_try(0, |sum, n| if n < 3 { Ok(sum + n) } else { Err(Stop) }) == Err(Stop)
+		## expect [1.I64, 2, 3].fold_try(0, |sum, n| if (n < 3) Ok(sum + n) else Err(Stop)) == Err(Stop)
 		## ```
 		fold_try : List(item), state, (state, item -> Try(state, err)) -> Try(state, err)
 		fold_try = |list, initial, step| {
@@ -7304,7 +7339,7 @@ Builtin :: [].{
 		## ```roc
 		## alter = |possible_value| match possible_value {
 		## 	Err(Missing) => Ok(Bool.False)
-		## 	Ok(value) => if value Err(Missing) else Ok(Bool.True)
+		## 	Ok(value) => if (value) Err(Missing) else Ok(Bool.True)
 		## }
 		##
 		## expect Dict.is_eq(

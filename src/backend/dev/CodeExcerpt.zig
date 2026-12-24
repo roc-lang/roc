@@ -25,6 +25,7 @@ const std = @import("std");
 const collections = @import("collections");
 const base = @import("base");
 const Sha256 = base.Sha256;
+const recursive_digest = base.recursive_digest;
 const lir = @import("lir");
 const layout = @import("layout");
 const RelocationMod = @import("Relocation.zig");
@@ -768,12 +769,12 @@ pub const ExtractError = Allocator.Error || error{
 /// helpers. Two programs that hold the same constant must name it the same
 /// way in their packs, and two programs that give one program-local name to
 /// different constants must not, so every carried item with a
-/// `program_local_name` is named by the digest of its own rendering: bytes,
+/// `program_local_name` is named by a digest of its content: bytes,
 /// alignment, symbol offset, and relocations, with program-local targets by
-/// digest and every other target by its name. A constant can point back at
-/// itself through a cycle; the walk writes a back-reference by relative
-/// stack depth, as the procedure identity renderer does, and remembers every
-/// node whose rendering refers to nothing above its own frame.
+/// digest and every other target by its name. Constants can point at one
+/// another in a cycle, as the descriptors of recursive types do; the shared
+/// reduction (`base.recursive_digest`) digests each cycle once, whichever
+/// graph a program drew for it.
 pub const ContentNames = struct {
     allocator: Allocator,
     arena: collections.SingleThreadArena,
@@ -781,16 +782,8 @@ pub const ContentNames = struct {
     items: std.StringHashMapUnmanaged(DataItem) = .empty,
     /// Content name of each program-local item.
     names: std.StringHashMapUnmanaged([]const u8) = .empty,
-    digests: std.StringHashMapUnmanaged([32]u8) = .empty,
-    active: std.StringHashMapUnmanaged(u32) = .empty,
-    depth: u32 = 0,
 
-    const domain = "roc.static.data.v2";
-
-    /// The `Rendered.low` of a rendering that referred back to no active
-    /// stack depth: deeper than every depth, so `@min` with it keeps the
-    /// other operand and it is never below a depth.
-    const no_back_reference: u32 = std.math.maxInt(u32);
+    const domain = "roc.static.data.v3";
 
     pub fn init(allocator: Allocator, set: *const Set) Allocator.Error!ContentNames {
         var self = ContentNames{ .allocator = allocator, .arena = collections.SingleThreadArena.init(allocator) };
@@ -798,8 +791,7 @@ pub const ContentNames = struct {
         var collector = DataCollector{ .allocator = allocator };
         defer collector.deinit();
         for (set.excerpts) |excerpt| try collector.add(excerpt);
-        for (collector.items.items) |item| try self.items.put(allocator, item.name, item);
-        for (collector.items.items) |item| try self.nameItem(item);
+        try self.nameItems(collector.items.items);
         return self;
     }
 
@@ -808,8 +800,7 @@ pub const ContentNames = struct {
     pub fn initItems(allocator: Allocator, items: []const DataItem) Allocator.Error!ContentNames {
         var self = ContentNames{ .allocator = allocator, .arena = collections.SingleThreadArena.init(allocator) };
         errdefer self.deinit();
-        for (items) |item| try self.items.put(allocator, item.name, item);
-        for (items) |item| try self.nameItem(item);
+        try self.nameItems(items);
         return self;
     }
 
@@ -851,24 +842,91 @@ pub const ContentNames = struct {
                 .pool_image = data_export.pool_image,
             };
         }
-        for (items) |item| try self.items.put(allocator, item.name, item);
-        for (items) |item| try self.nameItem(item);
+        try self.nameItems(items);
         return self;
     }
 
-    /// Give `item` its content name, when its program named it for itself.
-    fn nameItem(self: *ContentNames, item: DataItem) Allocator.Error!void {
-        if (!item.program_local_name or self.names.contains(item.name)) return;
+    /// Index `items`, and give each one its program named for itself its
+    /// content name.
+    fn nameItems(self: *ContentNames, items: []const DataItem) Allocator.Error!void {
+        const allocator = self.allocator;
+        try self.items.ensureTotalCapacity(allocator, @intCast(items.len));
+        for (items) |item| self.items.putAssumeCapacity(item.name, item);
+
+        var graph = recursive_digest.Graph.init(allocator);
+        defer graph.deinit();
+        // The items to name, by graph node, and the node of each by its name.
+        var locals = std.ArrayList(DataItem).empty;
+        defer locals.deinit(allocator);
+        var nodes = std.StringHashMapUnmanaged(u32).empty;
+        defer nodes.deinit(allocator);
+        for (items) |item| {
+            if (!item.program_local_name) continue;
+            const entry = try nodes.getOrPut(allocator, item.name);
+            if (entry.found_existing) continue;
+            entry.value_ptr.* = try graph.addNode();
+            try locals.append(allocator, item);
+        }
+        for (locals.items, 0..) |item, node| try self.describeItem(&graph, &nodes, @intCast(node), item);
+
+        var settled = recursive_digest.Settled.init(allocator, domain);
+        defer settled.deinit();
+        try graph.resolve(&settled, null);
+        try self.names.ensureTotalCapacity(allocator, @intCast(locals.items.len));
+        for (locals.items, 0..) |item, node| {
+            const digest = graph.digest(@intCast(node));
+            const content_name = try std.fmt.allocPrint(self.arena.allocator(), content_data_prefix ++ "{s}", .{&std.fmt.bytesToHex(digest[0..16].*, .lower)});
+            self.names.putAssumeCapacityNoClobber(item.name, content_name);
+        }
+    }
+
+    /// Describe `item` to the reduction: its bytes, placement and relocations
+    /// as content, with each program-local target a child.
+    fn describeItem(self: *ContentNames, graph: *recursive_digest.Graph, nodes: *const std.StringHashMapUnmanaged(u32), node: u32, item: DataItem) Allocator.Error!void {
+        graph.beginNode(node);
         var hasher = Sha256.init(.{});
-        _ = try self.write(&hasher, item);
-        const digest = self.digests.get(item.name) orelse unreachable; // a top-level write has no enclosing active item, so it records the item's digest
-        const content_name = try std.fmt.allocPrint(self.arena.allocator(), content_data_prefix ++ "{s}", .{&std.fmt.bytesToHex(digest[0..16].*, .lower)});
-        try self.names.put(self.allocator, item.name, content_name);
+        writeWord(&hasher, @intCast(item.bytes.len));
+        hasher.update(item.bytes);
+        writeWord(&hasher, item.alignment);
+        writeWord(&hasher, item.symbol_offset);
+        // Relocations are described in offset order; ones already in that
+        // order are read in place.
+        const in_order = std.sort.isSorted(DataRelocation, item.relocations, {}, relocationOffsetBefore);
+        const relocations = if (in_order) item.relocations else blk: {
+            const sorted = try self.allocator.dupe(DataRelocation, item.relocations);
+            std.mem.sort(DataRelocation, sorted, {}, relocationOffsetBefore);
+            break :blk sorted;
+        };
+        defer if (!in_order) self.allocator.free(relocations);
+        writeWord(&hasher, @intCast(relocations.len));
+        // A list of copies of one value names it once per item, so a
+        // relocation naming the same symbol, the same way, as the one before
+        // it takes that one's target.
+        var previous: ?struct { name: []const u8, code: bool, target: ?u32 } = null;
+        for (relocations) |relocation| {
+            writeWord(&hasher, relocation.offset);
+            writeWide(&hasher, @bitCast(relocation.addend));
+            hasher.update(&.{ @intFromBool(relocation.function), @intFromBool(relocation.external) });
+            const code = relocation.function or relocation.external;
+            const repeated = if (previous) |last| last.code == code and std.mem.eql(u8, last.name, relocation.name) else false;
+            if (!repeated) previous = .{
+                .name = relocation.name,
+                .code = code,
+                .target = if (code) null else nodes.get(relocation.name),
+            };
+            if (previous.?.target) |target| {
+                hasher.update("data");
+                try graph.putChild(.{ .node = target });
+            } else {
+                hasher.update("named");
+                writeWord(&hasher, @intCast(relocation.name.len));
+                hasher.update(relocation.name);
+            }
+        }
+        graph.endNode(node, hasher.finalResult());
     }
 
     pub fn deinit(self: *ContentNames) void {
-        self.active.deinit(self.allocator);
-        self.digests.deinit(self.allocator);
         self.names.deinit(self.allocator);
         self.items.deinit(self.allocator);
         self.arena.deinit();
@@ -882,106 +940,6 @@ pub const ContentNames = struct {
     /// Whether the pack names `name` by content instead.
     pub fn renames(self: *const ContentNames, name: []const u8) bool {
         return self.names.contains(name);
-    }
-
-    /// Writes the digest of `item`'s rendering and returns the shallowest
-    /// stack depth that rendering referred back to, or `no_back_reference`.
-    fn write(self: *ContentNames, hasher: *Sha256, item: DataItem) Allocator.Error!u32 {
-        const rendered = try self.render(item);
-        writeNaming(hasher, rendered.naming);
-        return rendered.low;
-    }
-
-    /// How a rendering names a program-local constant: by the stack depth it
-    /// is active at, or by its digest.
-    const Naming = union(enum) {
-        cycle: u32,
-        data: [32]u8,
-    };
-
-    const Rendered = struct {
-        naming: Naming,
-        /// The shallowest stack depth the rendering referred back to, or
-        /// `no_back_reference`.
-        low: u32,
-    };
-
-    fn writeNaming(hasher: *Sha256, naming: Naming) void {
-        switch (naming) {
-            .cycle => |distance| {
-                hasher.update("cycle");
-                writeWord(hasher, distance);
-            },
-            .data => |digest| {
-                hasher.update("data");
-                hasher.update(&digest);
-            },
-        }
-    }
-
-    /// How `item` is named where a rendering refers to it.
-    fn render(self: *ContentNames, item: DataItem) Allocator.Error!Rendered {
-        if (self.active.get(item.name)) |depth| return .{ .naming = .{ .cycle = self.depth - depth }, .low = depth };
-        if (self.digests.get(item.name)) |digest| return .{ .naming = .{ .data = digest }, .low = no_back_reference };
-        const depth = self.depth;
-        try self.active.putNoClobber(self.allocator, item.name, depth);
-        self.depth += 1;
-        defer {
-            _ = self.active.remove(item.name);
-            self.depth -= 1;
-        }
-
-        var sub = Sha256.init(.{});
-        sub.update(domain);
-        writeWord(&sub, @intCast(item.bytes.len));
-        sub.update(item.bytes);
-        writeWord(&sub, item.alignment);
-        writeWord(&sub, item.symbol_offset);
-        var low: u32 = no_back_reference;
-        // Relocations are rendered in offset order; ones already in that
-        // order are read in place.
-        const in_order = std.sort.isSorted(DataRelocation, item.relocations, {}, relocationOffsetBefore);
-        const relocations = if (in_order) item.relocations else blk: {
-            const sorted = try self.allocator.dupe(DataRelocation, item.relocations);
-            std.mem.sort(DataRelocation, sorted, {}, relocationOffsetBefore);
-            break :blk sorted;
-        };
-        defer if (!in_order) self.allocator.free(relocations);
-        writeWord(&sub, @intCast(relocations.len));
-        // A relocation naming the same symbol, the same way, as the one before
-        // it renders the same reference: rendering a target leaves the active
-        // stack as it found it, and one already rendered renders again as it
-        // did. A list of copies of one value names it once per item.
-        var previous: ?struct { name: []const u8, code: bool, target: ?Rendered } = null;
-        for (relocations) |relocation| {
-            writeWord(&sub, relocation.offset);
-            writeWide(&sub, @bitCast(relocation.addend));
-            sub.update(&.{ @intFromBool(relocation.function), @intFromBool(relocation.external) });
-            const code = relocation.function or relocation.external;
-            const repeated = if (previous) |last| last.code == code and std.mem.eql(u8, last.name, relocation.name) else false;
-            if (!repeated) {
-                const target = if (code) null else self.items.get(relocation.name);
-                previous = .{
-                    .name = relocation.name,
-                    .code = code,
-                    .target = if (target != null and target.?.program_local_name) try self.render(target.?) else null,
-                };
-            }
-            if (previous.?.target) |rendered| {
-                writeNaming(&sub, rendered.naming);
-                low = @min(low, rendered.low);
-            } else {
-                sub.update("named");
-                writeWord(&sub, @intCast(relocation.name.len));
-                sub.update(relocation.name);
-            }
-        }
-        const digest = sub.finalResult();
-        if (low >= depth) {
-            try self.digests.put(self.allocator, item.name, digest);
-            return .{ .naming = .{ .data = digest }, .low = no_back_reference };
-        }
-        return .{ .naming = .{ .data = digest }, .low = low };
     }
 
     fn relocationOffsetBefore(_: void, a: DataRelocation, b: DataRelocation) bool {
@@ -3177,6 +3135,60 @@ test "constants are named by content across programs, through cycles, and never 
     // The leaf's program-local name is the same in both programs, and its
     // content name is not.
     try testing.expect(!std.mem.eql(u8, one_leaf, names_three.of("roc__d0_2")));
+}
+
+test "a cycle names its constants the same however many copies of it a program holds" {
+    const testing = std.testing;
+    const blank = &@as([8]u8, @splat('\x00'));
+
+    // One program ties the cycle between two constants. Another holds a third
+    // that leads into the cycle and is a copy of one of its members.
+    const tied = [_]DataItem{
+        testItem("roc__d0", "a" ++ blank, &.{testReloc(1, "roc__d1", 0)}, true),
+        testItem("roc__d1", "b" ++ blank, &.{testReloc(1, "roc__d0", 0)}, true),
+    };
+    const rolled_out = [_]DataItem{
+        testItem("roc__d2", "a" ++ blank, &.{testReloc(1, "roc__d1", 0)}, true),
+        testItem("roc__d1", "b" ++ blank, &.{testReloc(1, "roc__d0", 0)}, true),
+        testItem("roc__d0", "a" ++ blank, &.{testReloc(1, "roc__d1", 0)}, true),
+    };
+    var tied_names = try ContentNames.initItems(testing.allocator, &tied);
+    defer tied_names.deinit();
+    var rolled_out_names = try ContentNames.initItems(testing.allocator, &rolled_out);
+    defer rolled_out_names.deinit();
+
+    try testing.expect(!std.mem.eql(u8, tied_names.of("roc__d0"), tied_names.of("roc__d1")));
+    try testing.expectEqualStrings(tied_names.of("roc__d0"), rolled_out_names.of("roc__d0"));
+    try testing.expectEqualStrings(tied_names.of("roc__d0"), rolled_out_names.of("roc__d2"));
+    try testing.expectEqualStrings(tied_names.of("roc__d1"), rolled_out_names.of("roc__d1"));
+}
+
+test "naming constants that all point at one another visits each a fixed number of times" {
+    const testing = std.testing;
+    // Unfolding this cycle from any one constant doubles at every step, so
+    // naming finishes only if each constant is described once.
+    const count = 64;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const items = try a.alloc(DataItem, count);
+    const names = try a.alloc([]const u8, count);
+    for (names, 0..) |*name, index| name.* = try std.fmt.allocPrint(a, "roc__d{d}", .{index});
+    for (items, 0..) |*item, index| {
+        const bytes = try a.alloc(u8, 17);
+        @memset(bytes, 0);
+        bytes[16] = @intCast(index);
+        const relocations = try a.alloc(DataRelocation, 2);
+        relocations[0] = testReloc(0, names[(index + 1) % count], 0);
+        relocations[1] = testReloc(8, names[(index + 2) % count], 0);
+        item.* = testItem(names[index], bytes, relocations, true);
+    }
+    var content = try ContentNames.initItems(testing.allocator, items);
+    defer content.deinit();
+    var content_names = std.StringHashMap(void).init(testing.allocator);
+    defer content_names.deinit();
+    for (names) |name| try content_names.put(content.of(name), {});
+    try testing.expectEqual(@as(usize, count), content_names.count());
 }
 
 test "combined sets keep the program-local constants of each set apart" {
