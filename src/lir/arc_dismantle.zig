@@ -596,8 +596,8 @@ const BorrowChildEdge = struct { local: u32, next: OptionalU32 };
 
 /// A tag union whose stored units may be taken through one payload view. Any
 /// occurrence of the root other than its definition, a discriminant read, a
-/// borrowed pure alias, the view itself, or an operand-position whole use
-/// disqualifies it.
+/// payload read holding no refcounted data, a borrowed pure alias, the view
+/// itself, or an operand-position whole use disqualifies it.
 const UnionRoot = struct {
     /// The latest definition, present once `def_count` is nonzero.
     def_stmt: collections.OptionalId(LIR.CFStmtId) = .none,
@@ -2299,6 +2299,54 @@ const OperandSite = struct {
     bit: u64,
 };
 
+/// A field read committed as an alias of an earlier read of the same slots
+/// whose take holds the field's unit.
+const RereadAlias = struct {
+    target: LIR.LocalId,
+    representative: LIR.LocalId,
+};
+
+/// Whether a read of a container can be solved as an alias of another read
+/// of the same slots, or, as `representative`, stand for one: a plain read of
+/// the container itself that binds a single stored unit. A representative
+/// binds its target once, so its rereads name one value. A reread rewrites
+/// only its own definition, so its target may have others, provided it holds
+/// a unit of its own: a borrowed binding's lenders are the solve's, which
+/// the rewrite can retarget only for a binding defined once that no merged
+/// borrow, whose anchors stay the solved ones, reads through. Adopting a
+/// borrowed reread moves it into its representative's liveness group and
+/// re-resolves the group it leaves through single lender chains, so its
+/// liveness group must hold no borrow anchored on several lenders
+/// (`multi_anchor_groups`, indexed by leader). Struct and
+/// tag-union reads are views or projections, which canonicalize through
+/// their own representatives.
+fn rereadCandidate(
+    store: *const LirStore,
+    layouts: *const layout_mod.Store,
+    solution: *const arc_solve.Solution,
+    multi_anchor_groups: *const std.bit_set.DynamicBitSetUnmanaged,
+    read: Read,
+    bit: u64,
+    view_demanded: bool,
+    representative: bool,
+) bool {
+    if (bit == 0 or read.view or read.through != .none or view_demanded) return false;
+    const target_index = @backingInt(read.target);
+    const bound_once = !solution.multiple_definitions.isSet(target_index) and !solution.isJoinParam(read.target);
+    if (representative) {
+        // Only a read solved owned can take its field.
+        if (!bound_once or solution.isBorrowed(read.target)) return false;
+    } else if (solution.isBorrowed(read.target)) {
+        if (!bound_once or solution.isMergeLender(read.target)) return false;
+        const leader = @backingInt(solution.leaderOf(read.target));
+        if (leader < multi_anchor_groups.capacity() and multi_anchor_groups.isSet(leader)) return false;
+    }
+    return switch (layouts.getLayout(store.getLocal(read.target).layout_idx).tag) {
+        .scalar, .box, .box_of_zst, .list, .list_of_zst, .erased_callable => true,
+        .struct_, .closure, .zst, .tag_union, .ptr, .hole, .dynamic => false,
+    };
+}
+
 const FieldRestitution = struct {
     call_arg: CallArg,
     projection: LIR.CFStmtId,
@@ -2626,6 +2674,49 @@ const JoinBodies = struct {
     }
 };
 
+/// A statement's place in its component's dominator tree: it dominates the
+/// statements whose `enter` lies in `[enter, leave)`.
+const DominatorInterval = struct {
+    component: u32,
+    enter: u32,
+    leave: u32,
+};
+
+/// A read that may be solved as an alias of an earlier read of the same
+/// slots, with its place in the dominator tree.
+const RereadSite = struct {
+    read_index: u32,
+    interval: DominatorInterval,
+};
+
+/// Orders rereadable reads into groups that may name one value (the same
+/// slots of the same container, bound to the same layout, in one dominator
+/// tree), each in dominator-tree preorder.
+const RereadOrder = struct {
+    store: *const LirStore,
+    reads: []const Read,
+
+    fn sameGroup(self: RereadOrder, a: RereadSite, b: RereadSite) bool {
+        const left = self.reads[a.read_index];
+        const right = self.reads[b.read_index];
+        return left.slots.first == right.slots.first and left.slots.count == right.slots.count and
+            self.store.getLocal(left.target).layout_idx == self.store.getLocal(right.target).layout_idx and
+            a.interval.component == b.interval.component;
+    }
+
+    fn lessThan(self: RereadOrder, a: RereadSite, b: RereadSite) bool {
+        const left = self.reads[a.read_index];
+        const right = self.reads[b.read_index];
+        if (left.slots.first != right.slots.first) return left.slots.first < right.slots.first;
+        if (left.slots.count != right.slots.count) return left.slots.count < right.slots.count;
+        const left_layout = @backingInt(self.store.getLocal(left.target).layout_idx);
+        const right_layout = @backingInt(self.store.getLocal(right.target).layout_idx);
+        if (left_layout != right_layout) return left_layout < right_layout;
+        if (a.interval.component != b.interval.component) return a.interval.component < b.interval.component;
+        return a.interval.enter < b.interval.enter;
+    }
+};
+
 /// Statement dominance from a synthetic entry for every procedure body, solved
 /// separately for each component of procedures that reach a common statement,
 /// on its first query. The graph is the control-flow graph: a join's body is
@@ -2645,8 +2736,8 @@ const ComponentDominance = struct {
     /// First procedure (in procedure order) reaching each statement.
     stmt_first_proc: []const OptionalU32,
     /// Index of each statement within its solved component's graph. Only
-    /// components a projection query reaches are solved, so few statements
-    /// get one.
+    /// components a projection query or a container read twice for one field
+    /// reaches are solved, so few statements get one.
     dense: SparseIndexColumn = .{},
     /// Procedures grouped by component root, built with the first solve.
     component_offsets: []u32 = &.{},
@@ -2693,6 +2784,22 @@ const ComponentDominance = struct {
             slot.value_ptr.* = try self.solve(gpa, component);
         }
         return slot.value_ptr.dominatesNode(self.denseOf(dominator), self.denseOf(target));
+    }
+
+    /// The statement's component and its interval in that component's
+    /// dominator tree, absent when no procedure body reaches it. A statement
+    /// dominates exactly the statements of its component whose entry lies
+    /// in its interval.
+    fn interval(self: *ComponentDominance, gpa: Allocator, stmt: LIR.CFStmtId) Error!?DominatorInterval {
+        const component = self.root(self.stmt_first_proc[@backingInt(stmt)].get().?);
+        const slot = try self.solved.getOrPut(gpa, component);
+        if (!slot.found_existing) {
+            errdefer _ = self.solved.remove(component);
+            slot.value_ptr.* = try self.solve(gpa, component);
+        }
+        const node = self.denseOf(stmt);
+        const enter = slot.value_ptr.enter[node].get() orelse return null;
+        return .{ .component = component, .enter = enter, .leave = slot.value_ptr.leave.get(node) };
     }
 
     /// Whether a path from `from` to `to` runs through one of `writes`
@@ -2979,6 +3086,15 @@ fn classifyStatement(
                     try analysis.noteDef(stmt.target, current);
                 },
                 .tag_payload, .tag_payload_struct => {
+                    // A payload holding no refcounted data is read from the
+                    // union's inline bytes, which outlive every take, so it
+                    // observes none of a union root's slots: the `Err`
+                    // payload `?` reads on its error edge leaves the `Ok`
+                    // record's fields free to leave the dying result.
+                    if (!analysis.rc_local[@backingInt(stmt.target)] and analysis.unionRootOf(stmt.op.source) != null) {
+                        try analysis.noteDef(stmt.target, current);
+                        return;
+                    }
                     const target_index = @backingInt(stmt.target);
                     const representative_index = analysis.projected_container[target_index].get() orelse target_index;
                     if (representative_index != target_index) {
@@ -4495,10 +4611,10 @@ fn representativeHoldsTake(
     return false;
 }
 
-/// The place link a reference read has once projection aliases are
-/// materialized: a projection whose representative holds a committed take
-/// links as an alias of that representative, and every other read keeps its
-/// own link.
+/// The place link a reference read has once projection aliases and rereads
+/// are materialized: a projection whose representative holds a committed
+/// take, and a committed reread, link as aliases of their representatives,
+/// and every other read keeps its own link.
 fn materializedPlaceLink(
     store: *const LirStore,
     layouts: *const layout_mod.Store,
@@ -4508,9 +4624,13 @@ fn materializedPlaceLink(
     path_takes: *const PathTakes,
     projected_container: []const OptionalU32,
     projected_stmt: []const OptionalU32,
+    reread_aliases: *const std.AutoArrayHashMapUnmanaged(u32, RereadAlias),
     read: PlaceRead,
 ) ?PlaceLink {
     const assign = store.getCFStmtImmediate(@fromBackingInt(read.stmt)).assign_ref;
+    if (reread_aliases.get(read.stmt)) |alias| {
+        return placeLinkOf(store, layouts, solution, read.stmt, .{ .target = assign.target, .op = LIR.RefOp.local(alias.representative) });
+    }
     const target_index = @backingInt(assign.target);
     const representative = projected_container[target_index].get() orelse return read.link;
     if (representative == target_index or projected_stmt[target_index].get() != read.stmt) return read.link;
@@ -5059,6 +5179,36 @@ pub fn compute(
     defer declined_takes.deinit(gpa);
     var held_views = std.AutoHashMapUnmanaged(u32, void).empty;
     defer held_views.deinit(gpa);
+    // Per read of the container being solved: the earlier read of the same
+    // slots it is solved as an alias of, if any (see `rereadCandidate`), and
+    // the reads that turned out not to hold the take their rereads assumed.
+    var reread_rep = std.ArrayList(OptionalU32).empty;
+    defer reread_rep.deinit(gpa);
+    var is_reread_rep = std.ArrayList(bool).empty;
+    defer is_reread_rep.deinit(gpa);
+    // The container's rereadable reads ordered by slots, layout and dominator
+    // tree preorder, so one stack walk finds every read's representative.
+    var reread_sites = std.ArrayList(RereadSite).empty;
+    defer reread_sites.deinit(gpa);
+    var reread_stack = std.ArrayList(RereadSite).empty;
+    defer reread_stack.deinit(gpa);
+    var declined_reps = std.AutoHashMapUnmanaged(u32, void).empty;
+    defer declined_reps.deinit(gpa);
+    // Committed rereads, keyed by the reread's statement, materialized as
+    // aliases of their representatives once every component is solved.
+    var reread_aliases = std.AutoArrayHashMapUnmanaged(u32, RereadAlias).empty;
+    defer reread_aliases.deinit(gpa);
+    // The leaders of liveness groups holding a borrow anchored on several
+    // lenders, which no borrowed reread may leave (see `rereadCandidate`).
+    var multi_anchor_groups: std.bit_set.DynamicBitSetUnmanaged = .{};
+    defer multi_anchor_groups.deinit(gpa);
+    if (solution.extra_anchors.count() != 0) {
+        multi_anchor_groups = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(gpa, store.localCount());
+        var anchored = solution.extra_anchors.keyIterator();
+        while (anchored.next()) |local_index| {
+            multi_anchor_groups.set(@backingInt(solution.leaderOf(@fromBackingInt(local_index.*))));
+        }
+    }
 
     // A projected container's commit marks the reads on its access path, and
     // a deferred read is settled by the candidate its source resolves to: the
@@ -5278,6 +5428,7 @@ pub fn compute(
         container: LIR.LocalId,
         owned_only_container: LIR.LocalId,
         path_take: LIR.LocalId,
+        reread_alias: u32,
         benefit_slots: struct { key: u32, previous: ?[]const SlotRange },
     };
     var undo = std.ArrayList(UndoEntry).empty;
@@ -5401,6 +5552,7 @@ pub fn compute(
                             _ = param_benefit_slots.remove(entry.key);
                         },
                         .path_take => |local| path_takes.unmark(local),
+                        .reread_alias => |stmt| _ = reread_aliases.swapRemove(stmt),
                     }
                 }
                 undo.clearRetainingCapacity();
@@ -5621,6 +5773,40 @@ pub fn compute(
                     try view_demand.append(gpa, demanded);
                 }
                 declined_takes.clearRetainingCapacity();
+                declined_reps.clearRetainingCapacity();
+                reread_sites.clearRetainingCapacity();
+                const order: RereadOrder = .{ .store = store, .reads = candidate.reads.items };
+                if (!entry.view and union_root == null) {
+                    for (candidate.reads.items, read_masks.items, view_demand.items, 0..) |read, bit, demanded, read_index| {
+                        if (!rereadCandidate(store, layouts, solution, &multi_anchor_groups, read, bit, demanded, false)) continue;
+                        try reread_sites.append(gpa, .{ .read_index = @intCast(read_index), .interval = .{ .component = 0, .enter = 0, .leave = 0 } });
+                    }
+                    std.sort.pdq(RereadSite, reread_sites.items, order, RereadOrder.lessThan);
+                    // Only a group of two or more reads, one of which can stand
+                    // for the others, can hold a reread; only its reads need
+                    // their places in the dominator tree.
+                    var kept: usize = 0;
+                    var group_start: usize = 0;
+                    while (group_start < reread_sites.items.len) {
+                        var group_end = group_start + 1;
+                        while (group_end < reread_sites.items.len and order.sameGroup(reread_sites.items[group_start], reread_sites.items[group_end])) group_end += 1;
+                        var has_representative = false;
+                        for (reread_sites.items[group_start..group_end]) |site| {
+                            const index = site.read_index;
+                            has_representative = has_representative or rereadCandidate(store, layouts, solution, &multi_anchor_groups, candidate.reads.items[index], read_masks.items[index], view_demand.items[index], true);
+                        }
+                        if (group_end - group_start >= 2 and has_representative) {
+                            for (reread_sites.items[group_start..group_end]) |site| {
+                                const interval = (try dominance.interval(gpa, candidate.reads.items[site.read_index].stmt)) orelse continue;
+                                reread_sites.items[kept] = .{ .read_index = site.read_index, .interval = interval };
+                                kept += 1;
+                            }
+                        }
+                        group_start = group_end;
+                    }
+                    reread_sites.shrinkRetainingCapacity(kept);
+                    std.sort.pdq(RereadSite, reread_sites.items, order, RereadOrder.lessThan);
+                }
                 // An owned call position or owned same-value binding that
                 // receives the container whole while it is read again
                 // afterwards leaves the container holding a unit of every
@@ -5650,6 +5836,50 @@ pub fn compute(
                 var ret_must: u64 = ~@as(u64, 0);
                 var saw_ret = false;
                 const taken_mask: u64 = attempt: while (true) {
+                    // A plain refcounted field read that an earlier read of
+                    // the same slots dominates, with no write of the
+                    // container between them, reads the value that earlier
+                    // read bound. While that earlier read is a take, its
+                    // binding holds the field's only unit, so the later read
+                    // is solved as its alias: it observes the binding, not
+                    // the container. A representative whose take the solve
+                    // rejects is declined, and its rereads are solved again
+                    // as reads of the container.
+                    reread_rep.clearRetainingCapacity();
+                    try reread_rep.appendNTimes(gpa, .none, candidate.reads.items.len);
+                    if (reread_sites.items.len != 0) {
+                        rebind_memo.reset();
+                        const root_writes = writes.group(candidate_index);
+                        reread_stack.clearRetainingCapacity();
+                        // In preorder, the reads still on the stack are
+                        // exactly the earlier reads of the group dominating
+                        // this one, outermost first.
+                        for (reread_sites.items, 0..) |site, site_index| {
+                            if (site_index == 0 or !order.sameGroup(reread_sites.items[site_index - 1], site)) {
+                                reread_stack.clearRetainingCapacity();
+                            }
+                            while (reread_stack.items.len != 0) {
+                                const top = reread_stack.items[reread_stack.items.len - 1].interval;
+                                if (top.enter <= site.interval.enter and site.interval.enter < top.leave) break;
+                                _ = reread_stack.pop();
+                            }
+                            const read = candidate.reads.items[site.read_index];
+                            for (reread_stack.items) |outer| {
+                                if (declined_reps.contains(outer.read_index)) continue;
+                                const other = candidate.reads.items[outer.read_index];
+                                if (!rereadCandidate(store, layouts, solution, &multi_anchor_groups, other, read_masks.items[outer.read_index], view_demand.items[outer.read_index], true)) continue;
+                                if (try dominance.rebindOnPath(gpa, &rebind_memo, other.stmt, read.stmt, root_writes, &dense_writes)) continue;
+                                reread_rep.items[site.read_index] = .some(outer.read_index);
+                                break;
+                            }
+                            try reread_stack.append(gpa, site);
+                        }
+                    }
+                    is_reread_rep.clearRetainingCapacity();
+                    try is_reread_rep.appendNTimes(gpa, false, candidate.reads.items.len);
+                    for (reread_rep.items) |reread| {
+                        if (reread.get()) |index| is_reread_rep.items[index] = true;
+                    }
                     // A view whose value reaches a consuming operand is solved as the
                     // take of its whole range, and while it is, it holds its slots:
                     // reads through it are its own, solved once it is committed. A
@@ -5672,6 +5902,8 @@ pub fn compute(
                             if (shell_bit != 0) try read_kinds.put(read.stmt, .{ .bit = shell_bit, .consuming = false });
                             continue;
                         }
+                        // A reread observes its representative's binding.
+                        if (reread_rep.items[read_index] != .none) continue;
                         const target_index = @backingInt(read.target);
                         // A borrowed binding holds no unit of its own, so its read
                         // consumes nothing unless it defines a held view.
@@ -5694,6 +5926,10 @@ pub fn compute(
                         // continuation. This is a total syntactic/metadata boundary:
                         // unsupported continuations simply keep the ordinary schedule.
                         if (!consuming or operand_read_counts[@backingInt(read.target)] != 1) continue;
+                        // A representative's rereads read its binding, so a
+                        // checked call must hand a unit it restores back to
+                        // that binding, not to this container's field.
+                        if (is_reread_rep.items[read_index]) continue;
                         const call_stmt_index = direct_call_stmt_by_arg[@backingInt(read.target)].get() orelse continue;
                         const position = direct_call_position_by_arg.get(@backingInt(read.target));
                         const call_stmt_id: LIR.CFStmtId = @fromBackingInt(call_stmt_index);
@@ -5778,8 +6014,12 @@ pub fn compute(
                     // declined.
                     var forced_poison: u64 = 0;
                     operand_sites.clearRetainingCapacity();
-                    for (candidate.reads.items, read_masks.items, view_demand.items) |read, bit, demanded| {
+                    for (candidate.reads.items, read_masks.items, view_demand.items, reread_rep.items) |read, bit, demanded, reread| {
                         if (bit == 0) continue;
+                        // A reread and everything borrowed from it read the
+                        // binding of its representative, which holds the
+                        // field's unit.
+                        if (reread != .none) continue;
                         if (readsThroughHeldView(&analysis, &held_views, read.through, reads_stop)) continue;
                         const target_index = @backingInt(read.target);
                         if (!solution.isBorrowed(read.target)) continue;
@@ -6090,6 +6330,18 @@ pub fn compute(
                         try declined_takes.put(gpa, @backingInt(read.target), {});
                         declined_any = true;
                     }
+                    // A representative that is no take leaves the field in the
+                    // container, where its rereads must read it.
+                    for (reread_rep.items) |reread| {
+                        const index = reread.get() orelse continue;
+                        if (declined_reps.contains(index)) continue;
+                        const read = candidate.reads.items[index];
+                        const bit = read_masks.items[index];
+                        const kind = read_kinds.get(read.stmt) orelse dismantleInvariant("ARC dismantle lost a reread representative's read");
+                        if (kind.consuming and (solved_mask & bit) == bit) continue;
+                        try declined_reps.put(gpa, index, {});
+                        declined_any = true;
+                    }
                     if (!declined_any) break :attempt solved_mask;
                 };
                 // A whole move into a callee position whose owned emission
@@ -6224,6 +6476,15 @@ pub fn compute(
                         try undo.append(gpa, .{ .operand_take = key });
                     }
                 }
+                for (candidate.reads.items, reread_rep.items) |read, reread| {
+                    const index = reread.get() orelse continue;
+                    const representative = candidate.reads.items[index];
+                    if (!(read_kinds.get(representative.stmt) orelse dismantleInvariant("ARC dismantle committed a reread of an unsolved read")).consuming) {
+                        dismantleInvariant("ARC dismantle committed a reread whose representative is no take");
+                    }
+                    try reread_aliases.putNoClobber(gpa, @backingInt(read.stmt), .{ .target = read.target, .representative = representative.target });
+                    try undo.append(gpa, .{ .reread_alias = @backingInt(read.stmt) });
+                }
                 // A view whose definition took its slots is a container of its
                 // own, solved next.
                 for (candidate.reads.items, read_masks.items) |read, bit| {
@@ -6339,12 +6600,12 @@ pub fn compute(
             // manufacturing a second one. Discover the component's places to
             // a fixpoint over complete projections and transparent aliases.
             // A projection that materializes as an alias of its committed
-            // representative links as that alias.
+            // representative, and a committed reread, link as those aliases.
             place_edges.clearRetainingCapacity();
             component_place_keys.clearRetainingCapacity();
             for (scc_place_reads) |read_index| {
                 const read = all_place_reads.items[read_index];
-                const link = materializedPlaceLink(store, layouts, &analysis, solution, &result, &path_takes, projected_container, projected_stmt, read) orelse continue;
+                const link = materializedPlaceLink(store, layouts, &analysis, solution, &result, &path_takes, projected_container, projected_stmt, &reread_aliases, read) orelse continue;
                 try place_edges.add(gpa, link.source, .{
                     .source = link.source,
                     .target = link.target,
@@ -6646,6 +6907,19 @@ pub fn compute(
         if (stmt.* != .assign_ref) dismantleInvariant("projected alias definition stopped being a reference read");
         stmt.assign_ref.op = .local(representative_local);
         try result.projection_aliases.put(@fromBackingInt(@intCast(@as(u32, @intCast(local_index)))), representative_local);
+    }
+    // A committed reread reads the value its representative's take holds.
+    for (reread_aliases.keys(), reread_aliases.values()) |stmt_index, alias| {
+        const stmt = store.getCFStmtPtr(@fromBackingInt(stmt_index));
+        if (stmt.* != .assign_ref or stmt.assign_ref.target != alias.target or stmt.assign_ref.op.kind != .field) {
+            dismantleInvariant("reread alias definition stopped being a field read");
+        }
+        stmt.assign_ref.op = .local(alias.representative);
+        // A borrowed reread, which is bound once, borrows through its
+        // representative from now on.
+        if (solution.isBorrowed(alias.target)) {
+            try result.projection_aliases.put(alias.target, alias.representative);
+        }
     }
     // Publish the views of committed containers. A tag union's container is
     // keyed by the union, whose payload view numbers the slots. A struct view

@@ -59,7 +59,7 @@ pub const LinuxOutputFile = struct {
     attempt: u32 = 0,
     /// Whether the file already has `temp` as its name.
     named: bool,
-    /// How far from the start `copyHost` and `writeStart` have written.
+    /// How far from the start `copyHost` has written.
     written: u64 = 0,
     /// Whether `map` gave out a buffer instead of a mapping of the file,
     /// which `finish` writes back.
@@ -121,11 +121,6 @@ pub const LinuxOutputFile = struct {
             remaining -= rc;
         }
         self.written = @max(self.written, bytes.len);
-    }
-
-    /// Write `bytes` at the start of the output.
-    pub fn writeStart(self: *LinuxOutputFile, bytes: []const u8) Error!void {
-        return self.writeAt(bytes, 0);
     }
 
     fn writeAt(self: *LinuxOutputFile, bytes: []const u8, at: usize) Error!void {
@@ -311,11 +306,6 @@ pub const PosixOutputFile = struct {
         return self.writeAt(bytes, 0);
     }
 
-    /// Write `bytes` at the start of the output.
-    pub fn writeStart(self: *PosixOutputFile, bytes: []const u8) Error!void {
-        return self.writeAt(bytes, 0);
-    }
-
     fn writeAt(self: *PosixOutputFile, bytes: []const u8, at: usize) Error!void {
         var written: usize = 0;
         while (written < bytes.len) {
@@ -466,7 +456,7 @@ pub const WindowsOutputFile = struct {
     dest_w: [:0]const u16,
     /// The temporary name the file has before the rename.
     temp_w: [:0]const u16,
-    /// How far from the start `copyHost` and `writeStart` have written.
+    /// How far from the start `copyHost` has written.
     written: u64 = 0,
 
     pub const Error = OutputError;
@@ -509,11 +499,6 @@ pub const WindowsOutputFile = struct {
 
     /// Begin the output as `bytes`, the host's bytes of `source`.
     pub fn copyHost(self: *WindowsOutputFile, _: Allocator, _: HostSource, bytes: []const u8) Error!void {
-        return self.writeAt(bytes, 0);
-    }
-
-    /// Write `bytes` at the start of the output.
-    pub fn writeStart(self: *WindowsOutputFile, bytes: []const u8) Error!void {
         return self.writeAt(bytes, 0);
     }
 
@@ -640,8 +625,12 @@ test "an output never touches a file that already has its temporary name" {
     const planted = std.fs.path.basename(try tempName(arena, dest, pid, 0));
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = planted, .data = "not yours" });
 
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "host", .data = "output" });
+    const host = try tmp.dir.openFile(std.testing.io, "host", .{});
+    defer host.close(std.testing.io);
+
     var output = try OutputFile.create(arena, dest);
-    try output.writeStart("output");
+    try output.copyHost(arena, .{ .handle = host.handle, .path = try std.fs.path.join(arena, &.{ dir, "host" }), .offset = 0 }, "output");
     try output.publish(arena);
 
     const kept = try tmp.dir.readFileAlloc(std.testing.io, planted, arena, .limited(64));
