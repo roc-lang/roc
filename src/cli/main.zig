@@ -13859,10 +13859,9 @@ fn collectTestRootRequests(
     if (selection.runsPure()) {
         var next_unit_root: u32 = 0;
         for (artifact.root_requests.requests.items()) |root| {
-            if (root.kind != .test_expect) continue;
+            if (!compile.boxy_unit.isTestRoot(root)) continue;
             const unit_root = next_unit_root;
             next_unit_root += 1;
-            if (root.requires_pairing) continue;
             if (!selected.contains(module, testRootRegion(module.semantic.env, root.source))) continue;
             try roots.append(allocator, root);
             try unit_root_indices.append(allocator, unit_root);

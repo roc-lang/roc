@@ -955,10 +955,16 @@ pub fn testRootRequests(gpa: Allocator, artifact: *const Artifact) Allocator.Err
     var roots = std.ArrayList(check.CheckedArtifact.RootRequest).empty;
     errdefer roots.deinit(gpa);
     for (artifact.root_requests.requests.items()) |root| {
-        if (root.kind != .test_expect or root.requires_pairing) continue;
+        if (!isTestRoot(root)) continue;
         try roots.append(gpa, root);
     }
     return try roots.toOwnedSlice(gpa);
+}
+
+/// Whether `root` is one of its module's test roots (`testRootRequests`), whose
+/// positions number the module's test wrappers.
+pub fn isTestRoot(root: check.CheckedArtifact.RootRequest) bool {
+    return root.kind == .test_expect and !root.requires_pairing;
 }
 
 /// The test-plan metadata of a test unit's roots: each root's slot is its
