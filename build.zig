@@ -6372,13 +6372,11 @@ fn addEvalWasmRuntimeModules(
 
     const compiler_rt_obj = b.addObject(.{
         .name = b.fmt("compiler_rt_{s}_eval", .{name}),
-        .root_module = b.createModule(.{
-            .root_source_file = std.Build.LazyPath.zig_lib.path(b, "compiler_rt.zig"),
+        .root_module = compilerRtModule(b, .{
             .target = target,
             .optimize = optimize,
             .strip = program_object_strip,
             .omit_frame_pointer = program_object_omit_frame_pointer,
-            .pic = true,
         }),
     });
     compiler_rt_obj.bundle_compiler_rt = false;
@@ -6669,22 +6667,42 @@ fn addUtf8KernelBitcode(b: *std.Build, comptime kernel_name: []const u8, query: 
     return bitcodeWithoutObject(obj);
 }
 
+const CompilerRtOptions = struct {
+    target: ResolvedTarget,
+    optimize: OptimizeMode,
+    strip: bool,
+    omit_frame_pointer: ?bool = null,
+    single_threaded: ?bool = null,
+};
+
+/// The toolchain's compiler-rt, as every object and bitcode file that carries
+/// it into a program builds it. As in Zig's own compiler-rt build, builtin
+/// recognition is off: with it on, LLVM turns the loop in `memcpy` into a call
+/// to `memcpy`, which overflows the stack on large copies.
+fn compilerRtModule(b: *std.Build, options: CompilerRtOptions) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = std.Build.LazyPath.zig_lib.path(b, "compiler_rt.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+        .strip = options.strip,
+        .omit_frame_pointer = options.omit_frame_pointer,
+        .single_threaded = options.single_threaded,
+        .pic = true,
+        .no_builtin = true,
+    });
+}
+
 /// LLVM bitcode for src/builtins/llvm_private_runtime.zig compiled for
 /// `runtime_target` at the lowest CPU level that target names, so one runtime
 /// serves every CPU level of the target.
 fn addLlvmPrivateRuntimeBitcode(b: *std.Build, runtime_target: roc_target.RocTarget) std.Build.LazyPath {
     const lowest_cpu_target = runtime_target.baselineCpuTarget() orelse runtime_target;
     const resolved = b.resolveTargetQuery(lowest_cpu_target.llvmTargetQuery());
-    const compiler_rt_module = b.createModule(.{
-        .root_source_file = std.Build.LazyPath.zig_lib.path(b, "compiler_rt.zig"),
+    const compiler_rt_module = compilerRtModule(b, .{
         .target = resolved,
         .optimize = .fast,
         .strip = true,
-        .pic = true,
         .single_threaded = true,
-        // As in Zig's own compiler-rt build. Without it, LLVM turns the loop in
-        // `memcpy` into a call to `memcpy`, which overflows the stack on large copies.
-        .no_builtin = true,
     });
     const obj = b.addObject(.{
         .name = b.fmt("roc_llvm_private_runtime_{s}", .{@tagName(runtime_target)}),
@@ -7481,13 +7499,11 @@ fn addMainExe(
         const cross_wasm32_compiler_rt_obj: ?*Step.Compile = if (cross_is_wasm) blk: {
             const compiler_rt_obj = b.addObject(.{
                 .name = b.fmt("compiler_rt_{s}", .{cross_target.name}),
-                .root_module = b.createModule(.{
-                    .root_source_file = std.Build.LazyPath.zig_lib.path(b, "compiler_rt.zig"),
+                .root_module = compilerRtModule(b, .{
                     .target = cross_resolved_target,
                     .optimize = optimize,
                     .strip = program_object_strip,
                     .omit_frame_pointer = program_object_omit_frame_pointer,
-                    .pic = true,
                 }),
             });
             compiler_rt_obj.bundle_compiler_rt = false;
@@ -7653,13 +7669,11 @@ fn addMainExe(
             if (default_platform_os == .linux or default_platform_os == .freebsd or default_platform_os == .netbsd or default_platform_os == .openbsd) {
                 const default_platform_compiler_rt_obj = b.addObject(.{
                     .name = b.fmt("roc_default_compiler_rt_{s}", .{cross_target.name}),
-                    .root_module = b.createModule(.{
-                        .root_source_file = std.Build.LazyPath.zig_lib.path(b, "compiler_rt.zig"),
+                    .root_module = compilerRtModule(b, .{
                         .target = cross_resolved_target,
                         .optimize = .fast,
                         .strip = true,
                         .omit_frame_pointer = false,
-                        .pic = true,
                     }),
                 });
                 default_platform_compiler_rt_obj.bundle_compiler_rt = false;
