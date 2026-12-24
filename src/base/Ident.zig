@@ -369,6 +369,7 @@ pub const Store = struct {
         self.verifyIdx(b);
         if (self.text_rank) |cache| {
             if (cache.leading(self.rankLimit())) |ranks| {
+                // An identifier added after the ranks were prepared has none.
                 if (@max(a.idx, b.idx) < ranks.len) return ranks[a.idx] < ranks[b.idx];
             }
         }
@@ -377,10 +378,15 @@ pub const Store = struct {
 
     /// The text order of the identifiers below the returned length, which is at
     /// least half of them: `a` sorts before `b` when `ranks[a.idx]` is less
-    /// than `ranks[b.idx]`. Ranks are prepared again only once the store has
-    /// doubled since, so a store that grows between requests is ranked in time
-    /// proportional to its size. Views without owned scratch borrow the
-    /// caller's cache; serialized bytes are never mutated.
+    /// than `ranks[b.idx]`. An identifier at or past that length was added
+    /// after the ranks were prepared and must be compared by text. Adding it
+    /// left the earlier ranks usable, because it cannot change which of two
+    /// earlier identifiers comes first (see `TextRankCache.leading`).
+    ///
+    /// Ranks are prepared again only once the store has doubled since, so a
+    /// store that grows between requests is ranked in time proportional to its
+    /// size. Views without owned scratch borrow the caller's cache; serialized
+    /// bytes are never mutated.
     pub fn leadingTextRanks(self: *const Store, scratch: *TextRankCache) Allocator.Error![]const u32 {
         const Context = struct {
             store: *const Store,

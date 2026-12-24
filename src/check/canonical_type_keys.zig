@@ -841,6 +841,9 @@ const SourceAdapter = struct {
             }
         };
         const ranks = try self.idents.leadingTextRanks(&self.rank_scratch);
+        // A label added after the ranks were prepared has no rank, and a rank
+        // cannot be compared with a text, so one such label means the whole
+        // row is sorted by text.
         const ranked = for (items) |item| {
             if (item.name.idx >= ranks.len) break false;
         } else true;

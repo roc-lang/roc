@@ -43,9 +43,24 @@ pub fn current(self: *const Self, limit: usize) ?[]const u32 {
 }
 
 /// Borrow the prepared ranks when they cover at least half of the current
-/// index domain. Adding a name changes the order of no two earlier names, so
-/// the ranks of any prepared generation order every pair of indices they
-/// cover. A caller whose name is past the end compares its text instead.
+/// index domain, even if names were added after they were prepared.
+///
+/// A rank is a name's alphabetical position among the names that existed when
+/// the ranks were prepared. A later name can sort before some of them, so a
+/// rank may not be the name's position among all the current names. Ranks are
+/// only ever compared with one another, though, and a later name never changes
+/// which of two earlier names comes first. For example, with `age` ranked 0
+/// and `name` ranked 1, adding `city` moves `name` to position 2, but 0 < 1
+/// still says correctly that `age` comes before `name`.
+///
+/// A name added after the ranks were prepared has no rank: its index is past
+/// the end of the returned slice. To order it against any other name, the
+/// caller must compare their texts.
+///
+/// Comparing texts is slower than comparing ranks, so this returns null once
+/// the prepared ranks cover less than half of the names, and the caller
+/// prepares them again. Preparing only when the store has doubled keeps the
+/// total cost proportional to the store's final size.
 ///
 /// While the store is not inserted into, every caller given ranks by one
 /// limit is given the same ranks, so preparing a generation never frees ranks
