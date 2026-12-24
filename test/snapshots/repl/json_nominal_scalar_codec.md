@@ -52,7 +52,7 @@ The `encode_f64` method on `JsonEncoding` has an incompatible type.
 ```roc
 main = Json.to_str(Latitude.(51.5))
 ```
-       ^^^^^^^^^^^
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 The method `encode_f64` has the type:
 
