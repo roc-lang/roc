@@ -37,7 +37,7 @@ test "issue 14024: derived to_hash missing on a nested nominal names the nested 
     }
 }
 
-fn expectContains(rendered: []const u8, expected: []const u8) !void {
+fn expectContains(rendered: []const u8, expected: []const u8) error{TestUnexpectedResult}!void {
     if (std.mem.find(u8, rendered, expected) == null) {
         std.debug.print("expected the report to contain:\n{s}\nbut it was:\n{s}\n", .{ expected, rendered });
         return error.TestUnexpectedResult;
