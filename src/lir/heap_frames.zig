@@ -1829,6 +1829,195 @@ fn cutSegments(arena: Allocator, nodes: []const Node, pred: Adjacency, order: Or
     return is_head;
 }
 
+// Tests
+
+const testing = std.testing;
+
+const Fixture = struct {
+    store: LirStore,
+    layouts: layout_mod.Store,
+    next_identity: u8 = 1,
+
+    fn init() Allocator.Error!Fixture {
+        return .{ .store = LirStore.init(testing.allocator), .layouts = try layout_mod.Store.init(testing.allocator, .u64) };
+    }
+
+    fn deinit(self: *Fixture) void {
+        self.store.deinit();
+        self.layouts.deinit();
+    }
+
+    fn local(self: *Fixture, layout_idx: layout_mod.Idx) Allocator.Error!LocalId {
+        return self.store.addLocal(.{ .layout_idx = layout_idx });
+    }
+
+    fn stmt(self: *Fixture, contents: CFStmt) Allocator.Error!CFStmtId {
+        return self.store.addCFStmt(contents, .test_fixture);
+    }
+
+    fn ret(self: *Fixture, value: LocalId) Allocator.Error!CFStmtId {
+        return self.stmt(.{ .ret = .{ .value = value } });
+    }
+
+    fn call(self: *Fixture, target: LocalId, callee: ProcId, args: []const LocalId, frame_call: LIR.FrameCall, next: CFStmtId) Allocator.Error!CFStmtId {
+        return self.stmt(.{ .assign_call = .{
+            .target = target,
+            .proc = callee,
+            .args = try self.store.addLocalSpan(args),
+            .extra = try self.store.addOptionalStmtRow(LIR.CallExtra, .{ .frame_call = frame_call }),
+            .next = next,
+        } });
+    }
+
+    /// `if (param == 0) param else nested`.
+    fn unlessZero(self: *Fixture, param: LocalId, nested: CFStmtId) Allocator.Error!CFStmtId {
+        return self.stmt(.{ .switch_stmt = .{
+            .cond = param,
+            .branches = try self.store.addCFSwitchBranches(&.{.{ .value = 0, .body = try self.ret(param) }}),
+            .default_branch = nested,
+        } });
+    }
+
+    /// A procedure without a body, so that bodies can call one another.
+    fn declare(self: *Fixture, params: []const LocalId, origin: @FieldType(LIR.LirProcSpec, "origin")) Allocator.Error!ProcId {
+        const identity = LIR.ProcIdentity.forTest(self.next_identity);
+        self.next_identity += 1;
+        return self.store.addProcSpec(.{
+            .name = self.store.freshSyntheticSymbol(),
+            .identity = identity,
+            .args = try self.store.addLocalSpan(params),
+            .ret_layout = .u64,
+            .origin = origin,
+        }, .none);
+    }
+
+    fn define(self: *Fixture, proc: ProcId, body: CFStmtId) void {
+        self.store.getProcSpecPtr(proc).body = .some(body);
+    }
+
+    /// Every direct call `proc` can reach.
+    fn callsOf(self: *Fixture, arena: Allocator, proc: ProcId) Allocator.Error![]const @FieldType(CFStmt, "assign_call") {
+        var calls = std.ArrayList(@FieldType(CFStmt, "assign_call")).empty;
+        var walk = try body_clone.ReachableStmts.initWithAllocator(&self.store, self.store.getProcSpecImmediate(proc).body.get().?, arena);
+        while (try walk.next()) |stmt_id| {
+            const reached = self.store.getCFStmt(stmt_id);
+            if (reached == .assign_call) try calls.append(arena, reached.assign_call);
+        }
+        return calls.items;
+    }
+
+    /// The procedures added after `before` wait only on the frame stack: a
+    /// call among those of the cycle's tail group replaces its caller's
+    /// frame, and each of them takes only closed values.
+    fn expectConstantStack(self: *Fixture, arena: Allocator, before: usize) (Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!void {
+        for (before..self.store.procSpecCount()) |index| {
+            const spec = self.store.getProcSpec(procAt(index));
+            const params = self.store.getLocalSpan(spec.args);
+            for (0..params.len) |position| try testing.expect(self.store.localDyn(GuardedList.at(params, position)) == null);
+            try testing.expect(spec.dyn_result == .none);
+            if (spec.tail_group == .none) continue;
+            for (try self.callsOf(arena, procAt(index))) |reached| {
+                if (self.store.getProcSpecImmediate(reached.proc).tail_group == .none) continue;
+                try testing.expectEqual(LIR.FrameCall.forward, self.store.stmtRowOrDefault(reached.extra).frame_call);
+            }
+        }
+    }
+};
+
+test "a derived procedure that waits for itself keeps its activations on the frame stack" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const param = try f.local(.u64);
+    const nested = try f.local(.u64);
+    const proc = try f.declare(&.{param}, .derived);
+    // The parameter is needed after the call.
+    f.define(proc, try f.unlessZero(param, try f.call(nested, proc, &.{param}, .ordinary, try f.ret(param))));
+    const before = f.store.procSpecCount();
+
+    try testing.expectEqual(@as(usize, 1), try run(testing.allocator, &f.store, &f.layouts));
+
+    try f.expectConstantStack(arena.allocator(), before);
+    // Other code still calls the procedure, which reaches the cycle through
+    // one call of a procedure outside the tail group.
+    const calls = try f.callsOf(arena.allocator(), proc);
+    try testing.expectEqual(@as(usize, 1), calls.len);
+    try testing.expect(@backingInt(calls[0].proc) >= before);
+    try testing.expect(f.store.getProcSpecImmediate(calls[0].proc).tail_group == .none);
+    try testing.expectEqual(layout_mod.Idx.u64, f.store.getProcSpecImmediate(proc).ret_layout);
+}
+
+test "mutually recursive derived procedures share one tail group" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var params: [2]LocalId = undefined;
+    var procs: [2]ProcId = undefined;
+    for (&params, &procs) |*param, *proc| {
+        param.* = try f.local(.u64);
+        proc.* = try f.declare(&.{param.*}, .derived);
+    }
+    for (params, procs, 0..) |param, proc, index| {
+        const nested = try f.local(.u64);
+        f.define(proc, try f.unlessZero(param, try f.call(nested, procs[1 - index], &.{param}, .ordinary, try f.ret(param))));
+    }
+    const before = f.store.procSpecCount();
+
+    try testing.expectEqual(@as(usize, 1), try run(testing.allocator, &f.store, &f.layouts));
+
+    try f.expectConstantStack(arena.allocator(), before);
+    var group: ?LIR.TailGroupId = null;
+    for (before..f.store.procSpecCount()) |index| {
+        const own = f.store.getProcSpecImmediate(procAt(index)).tail_group.get() orelse continue;
+        try testing.expectEqual(group orelse own, own);
+        group = own;
+    }
+    try testing.expect(group != null);
+}
+
+test "recursion the program wrote, or that already runs in constant stack, is left as it is" {
+    for ([_]bool{ false, true }) |replaces_frame| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        const param = try f.local(.u64);
+        const nested = try f.local(.u64);
+        const proc = try f.declare(&.{param}, if (replaces_frame) .derived else .program);
+        const frame_call: LIR.FrameCall = if (replaces_frame) .forward else .ordinary;
+        const body = try f.unlessZero(param, try f.call(nested, proc, &.{param}, frame_call, try f.ret(nested)));
+        f.define(proc, body);
+        const before = f.store.procSpecCount();
+        _ = try run(testing.allocator, &f.store, &f.layouts);
+        try testing.expectEqual(before, f.store.procSpecCount());
+        try testing.expectEqual(body, f.store.getProcSpecImmediate(proc).body.get().?);
+    }
+}
+
+test "a dynamic argument reaches the procedures of the frame stack as an address" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const desc = try f.local(.opaque_ptr);
+    const count = try f.local(.u64);
+    const value = try f.store.addLocal(.{ .layout_idx = try f.layouts.dynamicLayout(), .dyn = .{ .desc = desc, .storage = .param } });
+    const nested = try f.local(.u64);
+    const address = try f.local(.opaque_ptr);
+    const proc = try f.declare(&.{ desc, count, value }, .derived);
+    // The dynamic value is read again after the call.
+    const read = try f.store.addDynStmt(address, .{ .address = .{ .value = value } }, try f.ret(count), .test_fixture);
+    f.define(proc, try f.unlessZero(count, try f.call(nested, proc, &.{ desc, count, value }, .ordinary, read)));
+    const before = f.store.procSpecCount();
+
+    try testing.expectEqual(@as(usize, 1), try run(testing.allocator, &f.store, &f.layouts));
+
+    try f.expectConstantStack(arena.allocator(), before);
+    // The procedure other code calls keeps its dynamic parameter.
+    const params = f.store.getLocalSpan(f.store.getProcSpecImmediate(proc).args);
+    try testing.expect(f.store.localDyn(GuardedList.at(params, 2)) != null);
+}
+
 test {
     std.testing.refAllDecls(@This());
 }
