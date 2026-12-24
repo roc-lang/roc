@@ -2318,6 +2318,36 @@ const BoxyObjects = struct {
     }
 };
 
+/// The modules a build diagrams every top-level `expect` of (design.md "Expect
+/// Failure Diagrams"). Every other module diagrams its `expect!`s.
+pub const ExpectDiagramDemand = union(enum) {
+    effectful,
+    every,
+    /// These modules, which the caller keeps for the build. The build starts
+    /// from them: it compiles them and what they import, and no module that
+    /// only imports them.
+    modules: *const Modules,
+
+    /// Modules by path.
+    pub const Modules = std.StringArrayHashMapUnmanaged(Module);
+
+    /// A module an earlier build of the same root compiled.
+    pub const Module = struct {
+        /// The package it belongs to, as the build names it.
+        package: []const u8,
+        /// Its name in that package.
+        name: []const u8,
+    };
+
+    fn ofModule(self: ExpectDiagramDemand, path: []const u8) ModuleEnv.ExpectDiagrams {
+        return switch (self) {
+            .effectful => .effectful,
+            .every => .every,
+            .modules => |modules| if (modules.contains(path)) .every else .effectful,
+        };
+    }
+};
+
 /// What a build does once the platform's root module is checked. The module
 /// is lent for the call, which the coordinator's thread makes.
 pub const PlatformCheckedObserver = struct {
@@ -2484,6 +2514,8 @@ pub const Coordinator = struct {
     enable_hosted_transform: bool,
     /// Whether to retain exact source byte states for watch-mode refreshes.
     track_watch_inputs: bool,
+    /// The modules this build diagrams every top-level `expect` of.
+    expect_diagram_demand: ExpectDiagramDemand = .effectful,
     /// Set by an embedder that abandons builds whose result it no longer
     /// needs (the LSP, when a newer edit arrives). The coordinator reads it
     /// between units of work and returns `error.Canceled` once it is set.
@@ -3825,6 +3857,7 @@ pub const Coordinator = struct {
                 .module_role = mod.module_role,
                 .depth = mod.depth,
                 .validation = mod.validation,
+                .expect_diagrams = self.expect_diagram_demand.ofModule(mod.path),
                 .is_entry_module = self.isEntryModule(pkg, module_id),
                 .discovered = discovered,
             },
@@ -5418,6 +5451,7 @@ pub const Coordinator = struct {
         module_name: []const u8,
         module_role: ModuleEnv.ModuleRole,
         validation: can.Can.Validation,
+        expect_diagrams: ModuleEnv.ExpectDiagrams,
         is_entry_module: bool,
     ) [32]u8 {
         return cache_key_mod.canonicalizedModuleCacheKey(.{
@@ -5426,6 +5460,7 @@ pub const Coordinator = struct {
             .is_entry_module = is_entry_module,
             .module_role = module_role,
             .validation = validation,
+            .expect_diagrams = expect_diagrams,
             .compiler_version = self.compiler_version,
             .entry_version_hash = canonicalized_module_entry_version_hash,
         }).bytes;
@@ -7654,6 +7689,7 @@ pub const Coordinator = struct {
                     base.invariant("compile.coordinator.enqueueCanonicalizeTask missing cached AST for {s}", .{mod.name}),
                 .depth = mod.depth,
                 .validation = mod.validation,
+                .expect_diagrams = self.expect_diagram_demand.ofModule(mod.path),
                 // The parse task keyed its cache probe on this flag, so it is
                 // the flag canonicalization consumes; recomputing it here
                 // could disagree with the key the entry is stored under.
@@ -8084,6 +8120,7 @@ pub const Coordinator = struct {
             // and the module's role.
             if (!std.mem.eql(u8, &serialized.source_digest, &source_read.digest.bytes)) coordinatorInvariant("a canonicalized cache entry records another source digest than its key hashed", .{});
             if (serialized.module_role != task.module_role) coordinatorInvariant("a canonicalized cache entry records another module role than its key hashed", .{});
+            if (serialized.expect_diagrams != task.expect_diagrams) coordinatorInvariant("a canonicalized cache entry diagrams other expects than its key hashed", .{});
         }
 
         const env = try module_alloc.create(ModuleEnv);
@@ -8220,7 +8257,8 @@ pub const Coordinator = struct {
         const src = source_read.source;
 
         // The stable key names this module's source, basename, entry-module
-        // flag, role, validation mode and compiler compatibility. A declared
+        // flag, role, validation mode, diagrammed expects and compiler
+        // compatibility. A declared
         // source version pin carries its separate human-version validation
         // stamp in the entry. A hit checks that stamp, then skips parsing and
         // canonicalization entirely.
@@ -8229,6 +8267,7 @@ pub const Coordinator = struct {
             task.module_name,
             task.module_role,
             task.validation,
+            task.expect_diagrams,
             task.is_entry_module,
         );
         const cached_load = self.tryLoadCanonicalizedModule(task, task_allocs, canonicalized_key, source_read) catch |err| {
@@ -8475,6 +8514,7 @@ pub const Coordinator = struct {
             self.builtin_modules.builtin_module.env,
             self.builtin_modules.builtin_indices,
             task.validation,
+            task.expect_diagrams,
             task.is_entry_module,
             self.source_pin_version,
         );
@@ -13072,6 +13112,7 @@ test "Coordinator task queue" {
             .depth = 0,
             .module_role = .user,
             .validation = .checking,
+            .expect_diagrams = .effectful,
             .is_entry_module = false,
         },
     });
@@ -13121,6 +13162,7 @@ test "Coordinator isComplete logic" {
             .depth = 0,
             .module_role = .user,
             .validation = .checking,
+            .expect_diagrams = .effectful,
             .is_entry_module = false,
         },
     });
@@ -13169,6 +13211,7 @@ test "Coordinator isComplete with multi_threaded max_threads=0 (inline execution
             .depth = 0,
             .module_role = .user,
             .validation = .checking,
+            .expect_diagrams = .effectful,
             .is_entry_module = false,
         },
     });
@@ -13213,6 +13256,7 @@ test "Coordinator shutdown does not drain buffered tasks" {
                 .depth = 0,
                 .module_role = .user,
                 .validation = .checking,
+                .expect_diagrams = .effectful,
                 .is_entry_module = false,
             },
         });
@@ -13268,6 +13312,7 @@ test "Coordinator shutdown stops spawned workers promptly" {
                 .depth = 0,
                 .module_role = .user,
                 .validation = .checking,
+                .expect_diagrams = .effectful,
                 .is_entry_module = false,
             },
         });
@@ -15713,6 +15758,7 @@ test "Boxy object record reservation OOM releases the transferred unit" {
             .rc_borrowed_params = 0,
             .rc_ret_lenders = 0,
             .rc_read_only_params = 0,
+            .rc_checked_params = 0,
             .rc_ret_unique_fields = 0,
             .rc_ret_borrowed = false,
             .rc_ret_unique = false,
