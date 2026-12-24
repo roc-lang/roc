@@ -17233,6 +17233,12 @@ definition and its other uses are unaffected, and the use's own result type
 stays intact. Only a rejection with no instantiating use poisons the
 interpolation itself and marks its dispatcher erroneous. Pinned by
 test/snapshots/static_dispatch/generic_interpolation_use_rejects_part.md.
+The interpolation's own constraint, recognized by the constraint function
+variable stamped on it, fails at the interpolation whichever queued entry
+carries it: in `x = "${"${1}"}"` matched against `""`, the `match` grounds
+the inner interpolation's target, but the inner interpolation is what is
+retired, so no checked body holds a rejected `Str` interpolation (pinned by
+src/compile/test/issue_13775_test.zig).
 
 The parts of a generalized interpolation with two or more parts share one item
 type, so a use can give them types that conflict with each other before the
