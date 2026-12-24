@@ -62480,6 +62480,13 @@ fn relateInterpolationPartsToItem(
 
 const EqHashDerivation = enum { equality, hash };
 
+/// One selected derived `is_eq` or `to_hash`. A hash carries the instance of
+/// the Builtin `Hasher` that its own signature and every component's share.
+const EqHashRelation = union(EqHashDerivation) {
+    equality,
+    hash: Var,
+};
+
 /// Whether a structural type's shape can support `is_eq` or `to_hash` at all:
 /// this classifies only the leaves that can never qualify (functions, and
 /// nominals that declare neither derivation). Generic components and nominal
@@ -63036,7 +63043,7 @@ fn nominalSupportsStructuralDerive(self: *Self, nominal_type: types_mod.NominalT
 fn deriveStructuralEqHashComponentObligations(
     self: *Self,
     dispatcher_var: Var,
-    derivation: EqHashDerivation,
+    relation: EqHashRelation,
     parent_constraint: StaticDispatchConstraint,
     env: *Env,
     owner: DeferredDispatchObligationOwner,
@@ -63053,13 +63060,13 @@ fn deriveStructuralEqHashComponentObligations(
     defer self.active_scheme_root = saved_scheme_root;
     var visited = self.reach_marks.acquire();
     defer self.reach_marks.release(&visited);
-    try self.varDeriveComponentObligations(dispatcher_var, derivation, &visited, env, parent_constraint, false, owner);
+    try self.varDeriveComponentObligations(dispatcher_var, relation, &visited, env, parent_constraint, false, owner);
 }
 
 fn varDeriveComponentObligations(
     self: *Self,
     root: Var,
-    derivation: EqHashDerivation,
+    relation: EqHashRelation,
     visited: *collections.EpochBitSet(Var, .unlisted),
     env: *Env,
     parent_constraint: StaticDispatchConstraint,
@@ -63092,7 +63099,7 @@ fn varDeriveComponentObligations(
                     // A record or tag union whose row ends in a row variable
                     // is answered as a whole by the value each call supplies
                     // (design.md "Methods On Open Rows").
-                    if (!admit_rigids) _ = try self.mkDerivedComponentConstraint(resolved.var_, derivation, parent_constraint, env, owner, .value);
+                    if (!admit_rigids) _ = try self.mkDerivedComponentConstraint(resolved.var_, relation, parent_constraint, env, owner, .value);
                 } else {
                     // Compared as the plain type: its uncommitted tail commits.
                     try self.commitComparedRowTail(resolved.var_, env);
@@ -63135,12 +63142,12 @@ fn varDeriveComponentObligations(
                     }
                 },
                 .nominal_type => |nominal| blk: {
-                    const method_lookup = self.nominalEqHashMethod(nominal, derivation) orelse break :blk;
+                    const method_lookup = self.nominalEqHashMethod(nominal, relation) orelse break :blk;
                     if (!staticDispatchBindingIsDerivedMarker(method_lookup)) {
                         if (admit_rigids) break :blk;
                         // The nominal's own method is the component comparison:
                         // dispatch it exactly like a direct comparison would.
-                        _ = try self.mkDerivedComponentConstraint(resolved.var_, derivation, parent_constraint, env, owner, .value);
+                        _ = try self.mkDerivedComponentConstraint(resolved.var_, relation, parent_constraint, env, owner, .value);
                         break :blk;
                     }
                     if (self.nominalIsBuiltinDecl(nominal, .box)) break :blk;
@@ -63159,7 +63166,7 @@ fn varDeriveComponentObligations(
             },
             .flex, .rigid => {
                 if (!admit_rigids) {
-                    _ = try self.mkDerivedComponentConstraint(resolved.var_, derivation, parent_constraint, env, owner, .value);
+                    _ = try self.mkDerivedComponentConstraint(resolved.var_, relation, parent_constraint, env, owner, .value);
                 }
             },
             .alias => |alias| try pending.append(self.gpa, .{ .var_ = self.types.getAliasBackingVar(alias), .admit_rigids = admit_rigids }),
@@ -63185,22 +63192,22 @@ fn varDeriveComponentObligations(
 fn mkDerivedComponentConstraint(
     self: *Self,
     component_var: Var,
-    derivation: EqHashDerivation,
+    relation: EqHashRelation,
     parent_constraint: StaticDispatchConstraint,
     env: *Env,
     owner: DeferredDispatchObligationOwner,
     position: AmbiguityCandidate.Position,
 ) Allocator.Error!Var {
-    const method_name = switch (derivation) {
+    const method_name = switch (relation) {
         .equality => self.cir.idents.is_eq,
         .hash => self.cir.idents.to_hash,
     };
     const region = self.getRegionAt(parent_constraint.fn_var);
-    const arg1_var = switch (derivation) {
+    const arg1_var = switch (relation) {
         .equality => component_var,
-        .hash => try self.freshHasher(env, region),
+        .hash => |hasher_var| hasher_var,
     };
-    const ret_var = switch (derivation) {
+    const ret_var = switch (relation) {
         .equality => try self.freshBool(env, region),
         // `to_hash` threads its Hasher argument straight through to the return.
         .hash => arg1_var,
@@ -64372,8 +64379,12 @@ fn satisfyDerivedEqHashForShape(
         .shape => |var_| var_,
         .nominal_shape, .flat => deferred.var_,
     };
-    try self.deriveStructuralEqHashComponentObligations(components_var, derivation, constraint, env, .{ .recorded = deferred.owner_group_index });
-    try self.satisfyDerivedStructuralConstraint(derivation, deferred.var_, constraint, constraint.fn_var, env, region, failure_expr);
+    const relation: EqHashRelation = switch (derivation) {
+        .equality => .equality,
+        .hash => .{ .hash = try self.freshHasher(env, region) },
+    };
+    try self.deriveStructuralEqHashComponentObligations(components_var, relation, constraint, env, .{ .recorded = deferred.owner_group_index });
+    try self.satisfyDerivedStructuralConstraint(relation, deferred.var_, constraint, constraint.fn_var, env, region, failure_expr);
 }
 
 /// A nominal or var-shaped receiver relates the codec's expected shape and
@@ -67408,7 +67419,7 @@ fn satisfyDerivedMapConstraint(
 /// structurally instead of dispatching to a method.
 fn satisfyDerivedStructuralConstraint(
     self: *Self,
-    comptime derivation: EqHashDerivation,
+    relation: EqHashRelation,
     dispatcher_var: Var,
     constraint: StaticDispatchConstraint,
     constraint_fn_var: Var,
@@ -67424,20 +67435,17 @@ fn satisfyDerivedStructuralConstraint(
 
     const args = self.types.sliceVars(resolved_func.args);
     if (args.len != 2) {
-        const expected_content = switch (derivation) {
+        const expected_content = switch (relation) {
             .equality => blk: {
                 const bool_var = try self.freshBool(env, region);
                 break :blk try self.types.mkFuncUnbound(&.{ dispatcher_var, dispatcher_var }, bool_var);
             },
-            .hash => blk: {
-                const hasher_var = try self.freshHasher(env, region);
-                break :blk try self.types.mkFuncUnbound(&.{ dispatcher_var, hasher_var }, hasher_var);
-            },
+            .hash => |hasher_var| try self.types.mkFuncUnbound(&.{ dispatcher_var, hasher_var }, hasher_var),
         };
         const expected_fn_var = try self.freshFromContent(expected_content, env, region);
 
         _ = try self.unifyInContext(expected_fn_var, constraint_fn_var, env, .{ .fn_call_arity = .{
-            .fn_name = switch (derivation) {
+            .fn_name = switch (relation) {
                 .equality => self.cir.idents.is_eq,
                 .hash => self.cir.idents.to_hash,
             },
@@ -67455,21 +67463,23 @@ fn satisfyDerivedStructuralConstraint(
     const arg1 = args[1];
     const ret = resolved_func.ret;
     const arg0_related = try self.relateDerivedDispatchOperand(dispatcher_var, constraint, env, failure_expr, dispatcher_var, arg0, true);
-    const rest_related = switch (derivation) {
+    const rest_related = switch (relation) {
         .equality => blk: {
             const arg1_related = try self.relateDerivedDispatchOperand(dispatcher_var, constraint, env, failure_expr, dispatcher_var, arg1, arg0_related);
             const ret_related = try self.relateDerivedDispatchOperand(dispatcher_var, constraint, env, failure_expr, try self.freshBool(env, region), ret, arg0_related and arg1_related);
             break :blk arg1_related and ret_related;
         },
-        .hash => blk: {
-            const hasher_var = try self.freshHasher(env, region);
+        .hash => |hasher_var| blk: {
             const arg1_related = try self.relateDerivedDispatchOperand(dispatcher_var, constraint, env, failure_expr, hasher_var, arg1, arg0_related);
             const ret_related = try self.relateDerivedDispatchOperand(dispatcher_var, constraint, env, failure_expr, hasher_var, ret, arg0_related and arg1_related);
             break :blk arg1_related and ret_related;
         },
     };
     if (!(arg0_related and rest_related)) return;
-    if (!self.rewriteDerivedMethodCallAsStructural(derivation, constraint)) {
+    const rewritten = switch (relation) {
+        inline else => |_, derivation| self.rewriteDerivedMethodCallAsStructural(derivation, constraint),
+    };
+    if (!rewritten) {
         try self.markStaticDispatchRejected(constraint);
     }
 }
