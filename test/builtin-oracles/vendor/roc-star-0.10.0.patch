@@ -1,0 +1,224 @@
+--- a/Binary.roc
++++ b/Binary.roc
+@@ -195,10 +195,17 @@
+ 			Ok({ value: Dec.from_attos(U128.to_i128_wrap(read.value)), rest: read.rest })
+ 		}
+
+-		## Write a list marker and count, then encode each item.
+-		encode_list : List(U8), U64, (List(U8), (List(U8), (List(U8) -> Try(List(U8), err)) -> Try(List(U8), err)) -> Try(List(U8), err)) -> Try(List(U8), err)
+-		encode_list = |state, count, write_items|
+-			write_items(write_count(state.append(20), count), |current, write_value| write_value(current))
++		## Write a list marker and count.
++		encode_list_start : List(U8), U64 -> Try({ container : {}, rest : List(U8) }, err)
++		encode_list_start = |state, count| Ok({ container: {}, rest: write_count(state.append(20), count) })
++
++		## Pass the output to the next list item; no separator is encoded.
++		encode_list_item : {}, List(U8) -> Try({ container : {}, rest : List(U8) }, err)
++		encode_list_item = |container, state| Ok({ container, rest: state })
++
++		## Return the output after the list items.
++		encode_list_end : {}, List(U8) -> Try(List(U8), err)
++		encode_list_end = |_, state| Ok(state)
+
+ 		## Read a counted list header and charge the container budget.
+ 		parse_list_start : Format, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [MalformedInput, BudgetExceeded])
+@@ -215,10 +222,17 @@
+ 		parse_list_after_item : Format, State -> Try([Continue(State), Done(State)], [MalformedInput, BudgetExceeded])
+ 		parse_list_after_item = |_, _| Err(MalformedInput)
+
+-		## Write a record marker and count, then encode each field name and value.
+-		encode_record : List(U8), U64, (List(U8), (List(U8), Str, (List(U8) -> Try(List(U8), err)) -> Try(List(U8), err)) -> Try(List(U8), err)) -> Try(List(U8), err)
+-		encode_record = |state, count, write_fields|
+-			write_fields(write_count(state.append(21), count), |current, name, write_value| write_value(write_string(current, name)))
++		## Write a record marker and count.
++		encode_record_start : List(U8), U64 -> Try({ container : {}, rest : List(U8) }, err)
++		encode_record_start = |state, count| Ok({ container: {}, rest: write_count(state.append(21), count) })
++
++		## Write a field name before its value.
++		encode_record_field : {}, List(U8), Str -> Try({ container : {}, rest : List(U8) }, err)
++		encode_record_field = |container, state, name| Ok({ container, rest: write_string(state, name) })
++
++		## Return the output after the record fields.
++		encode_record_end : {}, List(U8) -> Try(List(U8), err)
++		encode_record_end = |_, state| Ok(state)
+
+ 		## Read a counted record header and charge the container budget.
+ 		parse_record_start : Format, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [MalformedInput, BudgetExceeded])
+@@ -242,10 +256,17 @@
+ 		skip_record_field : Format, State -> Try(State, [MalformedInput, BudgetExceeded])
+ 		skip_record_field = |_, state| skip_value(state)
+
+-		## Write a tuple marker and count, then encode its ordered elements.
+-		encode_tuple : List(U8), U64, (List(U8), (List(U8), (List(U8) -> Try(List(U8), err)) -> Try(List(U8), err)) -> Try(List(U8), err)) -> Try(List(U8), err)
+-		encode_tuple = |state, count, write_items|
+-			write_items(write_count(state.append(22), count), |current, write_value| write_value(current))
++		## Write a tuple marker and count.
++		encode_tuple_start : List(U8), U64 -> Try({ container : {}, rest : List(U8) }, err)
++		encode_tuple_start = |state, count| Ok({ container: {}, rest: write_count(state.append(22), count) })
++
++		## Pass the output to the next tuple element; no separator is encoded.
++		encode_tuple_item : {}, List(U8) -> Try({ container : {}, rest : List(U8) }, err)
++		encode_tuple_item = |container, state| Ok({ container, rest: state })
++
++		## Return the output after the tuple elements.
++		encode_tuple_end : {}, List(U8) -> Try(List(U8), err)
++		encode_tuple_end = |_, state| Ok(state)
+
+ 		## Read a tuple header and require its count to match the derived shape.
+ 		parse_tuple_start : Format, State, U64 -> Try(State, [MalformedInput, BudgetExceeded])
+@@ -262,38 +283,53 @@
+ 		parse_tuple_end : Format, State, U64 -> Try(State, [MalformedInput, BudgetExceeded])
+ 		parse_tuple_end = |_, state, _| Ok(state)
+
+-		## Write a tag name and payload count, then encode its payloads.
+-		encode_tag : List(U8), Str, U64, (List(U8), (List(U8), (List(U8) -> Try(List(U8), err)) -> Try(List(U8), err)) -> Try(List(U8), err)) -> Try(List(U8), err)
+-		encode_tag = |state, name, count, write_payloads|
+-			write_payloads(write_count(write_string(state.append(23), name), count), |current, write_value| write_value(current))
+-
+-		# Infer the spec from parse so this codec also type-checks with the
+-		# compiler that compares the 0.5.0 public API.
+-		## Match a binary tag name and decode its payloads through the derived spec.
+-		parse_tag_union : Format, _, State -> Try({ value : a, rest : State }, [MalformedInput, BudgetExceeded])
+-		parse_tag_union = |encoding, spec, state| {
++		## Write a tag name and payload count.
++		encode_tag_start : List(U8), Str, U64 -> Try({ container : {}, rest : List(U8) }, err)
++		encode_tag_start = |state, name, count| Ok({ container: {}, rest: write_count(write_string(state.append(23), name), count) })
++
++		## Pass the output to the next payload; no separator is encoded.
++		encode_tag_payload : {}, List(U8) -> Try({ container : {}, rest : List(U8) }, err)
++		encode_tag_payload = |container, state| Ok({ container, rest: state })
++
++		## Return the output after the payloads.
++		encode_tag_end : {}, List(U8) -> Try(List(U8), err)
++		encode_tag_end = |_, state| Ok(state)
++
++		## Read a tag name and its payload count, charging the container budget.
++		parse_tag_start : Format, State -> Try({ tag : Str, container : U64, rest : State }, [MalformedInput, BudgetExceeded])
++		parse_tag_start = |_, state| {
+ 			name = read_string(take_node(state, 23)?)?
+-			Encoding.ParseTagUnionSpec.parse(
+-				spec,
+-				{
+-					tag: name.value,
+-					encoding,
+-					state: name.rest,
+-					start_payloads: |current, count| {
+-						read = read_count(current)?
+-						if (read.value == count) Ok(read.rest) else Err(MalformedInput)
+-					},
+-					next_payload: |current, _, _| Ok(current),
+-					finish_payloads: |current, _| Ok(current),
+-					missing: MalformedInput,
+-				},
+-			)
+-		}
+-
+-		## Write a dictionary marker and count, then encode each key and value.
+-		encode_dict : List(U8), U64, (List(U8), (List(U8), (List(U8) -> Try(List(U8), err)), (List(U8) -> Try(List(U8), err)) -> Try(List(U8), err)) -> Try(List(U8), err)) -> Try(List(U8), err)
+-		encode_dict = |state, count, write_entries|
+-			write_entries(write_count(state.append(24), count), |current, write_key, write_value| write_value(write_key(current)?))
++			read = read_count(name.rest)?
++			Ok({ tag: name.value, container: read.value, rest: read.rest })
++		}
++
++		## Require the count to match the derived shape before each payload.
++		parse_tag_payload : Format, U64, State, U64, U64 -> Try(State, [MalformedInput, BudgetExceeded])
++		parse_tag_payload = |_, written, state, _, count| if (written == count) Ok(state) else Err(MalformedInput)
++
++		## Require the count to match the derived shape after the last payload.
++		parse_tag_end : Format, U64, State, U64 -> Try(State, [MalformedInput, BudgetExceeded])
++		parse_tag_end = |_, written, state, count| if (written == count) Ok(state) else Err(MalformedInput)
++
++		## Reject a tag name the derived shape does not have.
++		unknown_tag : Format, U64, State, Str -> [MalformedInput, BudgetExceeded]
++		unknown_tag = |_, _, _, _| MalformedInput
++
++		## Write a dictionary marker and count.
++		encode_dict_start : List(U8), U64 -> Try({ container : {}, rest : List(U8) }, err)
++		encode_dict_start = |state, count| Ok({ container: {}, rest: write_count(state.append(24), count) })
++
++		## Pass the output to the next key; no separator is encoded.
++		encode_dict_entry : {}, List(U8) -> Try({ container : {}, rest : List(U8) }, err)
++		encode_dict_entry = |container, state| Ok({ container, rest: state })
++
++		## Pass the output from a key to its value; no separator is encoded.
++		encode_dict_after_key : {}, List(U8) -> Try({ container : {}, rest : List(U8) }, err)
++		encode_dict_after_key = |container, state| Ok({ container, rest: state })
++
++		## Return the output after the dictionary entries.
++		encode_dict_end : {}, List(U8) -> Try(List(U8), err)
++		encode_dict_end = |_, state| Ok(state)
+
+ 		## Read a counted dictionary header and charge the container budget.
+ 		parse_dict_start : Format, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [MalformedInput, BudgetExceeded])
+--- a/SymbolicShape.roc
++++ b/SymbolicShape.roc
+@@ -22,21 +22,53 @@
+ 		encode_null : List(Token) -> Try(List(Token), [])
+ 		encode_null = |state| Ok(state.append(Token.(Record(0))))
+
+-		## Encode a fixed-length list and its elements into the symbolic token stream.
+-		encode_list : List(Token), U64, (List(Token), (List(Token), (List(Token) -> Try(List(Token), err)) -> Try(List(Token), err)) -> Try(List(Token), err)) -> Try(List(Token), err)
+-		encode_list = |state, count, items| items(state.append(Token.(Items(count))), |current, write| write(current))
+-
+-		## Encode a tuple and its elements into the symbolic token stream.
+-		encode_tuple : List(Token), U64, (List(Token), (List(Token), (List(Token) -> Try(List(Token), err)) -> Try(List(Token), err)) -> Try(List(Token), err)) -> Try(List(Token), err)
+-		encode_tuple = |state, count, items| items(state.append(Token.(Tuple(count))), |current, write| write(current))
+-
+-		## Encode a record and its named fields into the symbolic token stream.
+-		encode_record : List(Token), U64, (List(Token), (List(Token), Str, (List(Token) -> Try(List(Token), err)) -> Try(List(Token), err)) -> Try(List(Token), err)) -> Try(List(Token), err)
+-		encode_record = |state, count, fields| fields(state.append(Token.(Record(count))), |current, name, write| write(current.append(Token.(Field(name)))))
+-
+-		## Encode a tag union constructor and its payloads into the symbolic token stream.
+-		encode_tag : List(Token), Str, U64, (List(Token), (List(Token), (List(Token) -> Try(List(Token), err)) -> Try(List(Token), err)) -> Try(List(Token), err)) -> Try(List(Token), err)
+-		encode_tag = |state, name, count, payloads| payloads(state.append(Token.(Tag(name, count))), |current, write| write(current))
++		## Write a fixed-length list header into the symbolic token stream.
++		encode_list_start : List(Token), U64 -> Try({ container : {}, rest : List(Token) }, err)
++		encode_list_start = |state, count| Ok({ container: {}, rest: state.append(Token.(Items(count))) })
++
++		## Pass the token stream to the next list element.
++		encode_list_item : {}, List(Token) -> Try({ container : {}, rest : List(Token) }, err)
++		encode_list_item = |container, state| Ok({ container, rest: state })
++
++		## Return the token stream after the list.
++		encode_list_end : {}, List(Token) -> Try(List(Token), err)
++		encode_list_end = |_, state| Ok(state)
++
++		## Write a tuple header into the symbolic token stream.
++		encode_tuple_start : List(Token), U64 -> Try({ container : {}, rest : List(Token) }, err)
++		encode_tuple_start = |state, count| Ok({ container: {}, rest: state.append(Token.(Tuple(count))) })
++
++		## Pass the token stream to the next tuple element.
++		encode_tuple_item : {}, List(Token) -> Try({ container : {}, rest : List(Token) }, err)
++		encode_tuple_item = |container, state| Ok({ container, rest: state })
++
++		## Return the token stream after the tuple.
++		encode_tuple_end : {}, List(Token) -> Try(List(Token), err)
++		encode_tuple_end = |_, state| Ok(state)
++
++		## Write a record header into the symbolic token stream.
++		encode_record_start : List(Token), U64 -> Try({ container : {}, rest : List(Token) }, err)
++		encode_record_start = |state, count| Ok({ container: {}, rest: state.append(Token.(Record(count))) })
++
++		## Write a field name before its value.
++		encode_record_field : {}, List(Token), Str -> Try({ container : {}, rest : List(Token) }, err)
++		encode_record_field = |container, state, name| Ok({ container, rest: state.append(Token.(Field(name))) })
++
++		## Return the token stream after the record.
++		encode_record_end : {}, List(Token) -> Try(List(Token), err)
++		encode_record_end = |_, state| Ok(state)
++
++		## Write a tag constructor into the symbolic token stream.
++		encode_tag_start : List(Token), Str, U64 -> Try({ container : {}, rest : List(Token) }, err)
++		encode_tag_start = |state, name, count| Ok({ container: {}, rest: state.append(Token.(Tag(name, count))) })
++
++		## Pass the token stream to the next payload.
++		encode_tag_payload : {}, List(Token) -> Try({ container : {}, rest : List(Token) }, err)
++		encode_tag_payload = |container, state| Ok({ container, rest: state })
++
++		## Return the token stream after the payloads.
++		encode_tag_end : {}, List(Token) -> Try(List(Token), err)
++		encode_tag_end = |_, state| Ok(state)
+ 	}
+
+ 	## Constructors and field order can change, numeric transformations cannot.

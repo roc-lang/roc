@@ -46,7 +46,7 @@ TraceFormat := [Default].{
 	})
 
 	encode_list_start : EState, U64 -> Try({ container : {}, rest : EState }, [Bad(Str)])
-	encode_list_start = |state, count| Ok({ container: {}, rest: { tokens: List.append(state.tokens, "L[${U64.to_str(count)}]"), log: List.append(state.log, "enc_list"), } })
+	encode_list_start = |state, count| Ok({ container: {}, rest: { tokens: List.append(state.tokens, "L[${U64.to_str(count)}]"), log: List.append(state.log, "enc_list") } })
 
 	encode_list_item : {}, EState -> Try({ container : {}, rest : EState }, [Bad(Str)])
 	encode_list_item = |_, state| Ok({ container: {}, rest: state })
@@ -55,7 +55,7 @@ TraceFormat := [Default].{
 	encode_list_end = |_, state| Ok({ tokens: List.append(state.tokens, "]L"), log: state.log })
 
 	encode_tuple_start : EState, U64 -> Try({ container : {}, rest : EState }, [Bad(Str)])
-	encode_tuple_start = |state, count| Ok({ container: {}, rest: { tokens: List.append(state.tokens, "T(${U64.to_str(count)})"), log: List.append(state.log, "enc_tuple"), } })
+	encode_tuple_start = |state, count| Ok({ container: {}, rest: { tokens: List.append(state.tokens, "T(${U64.to_str(count)})"), log: List.append(state.log, "enc_tuple") } })
 
 	encode_tuple_item : {}, EState -> Try({ container : {}, rest : EState }, [Bad(Str)])
 	encode_tuple_item = |_, state| Ok({ container: {}, rest: state })
@@ -64,16 +64,16 @@ TraceFormat := [Default].{
 	encode_tuple_end = |_, state| Ok({ tokens: List.append(state.tokens, ")T"), log: state.log })
 
 	encode_record_start : EState, U64 -> Try({ container : {}, rest : EState }, [Bad(Str)])
-	encode_record_start = |state, count| Ok({ container: {}, rest: { tokens: List.append(state.tokens, "R{${U64.to_str(count)}}"), log: List.append(state.log, "enc_record"), } })
+	encode_record_start = |state, count| Ok({ container: {}, rest: { tokens: List.append(state.tokens, "R{${U64.to_str(count)}}"), log: List.append(state.log, "enc_record") } })
 
 	encode_record_field : {}, EState, Str -> Try({ container : {}, rest : EState }, [Bad(Str)])
-	encode_record_field = |_, state, name| Ok({ container: {}, rest: { tokens: List.append(state.tokens, "F:${name}"), log: state.log, } })
+	encode_record_field = |_, state, name| Ok({ container: {}, rest: { tokens: List.append(state.tokens, "F:${name}"), log: state.log } })
 
 	encode_record_end : {}, EState -> Try(EState, [Bad(Str)])
 	encode_record_end = |_, state| Ok({ tokens: List.append(state.tokens, "}R"), log: state.log })
 
 	encode_tag_start : EState, Str, U64 -> Try({ container : {}, rest : EState }, [Bad(Str)])
-	encode_tag_start = |state, tag, count| Ok({ container: {}, rest: { tokens: List.append(state.tokens, "G:${tag}:${U64.to_str(count)}"), log: List.append(state.log, "enc_tag:${tag}"), } })
+	encode_tag_start = |state, tag, count| Ok({ container: {}, rest: { tokens: List.append(state.tokens, "G:${tag}:${U64.to_str(count)}"), log: List.append(state.log, "enc_tag:${tag}") } })
 
 	encode_tag_payload : {}, EState -> Try({ container : {}, rest : EState }, [Bad(Str)])
 	encode_tag_payload = |_, state| Ok({ container: {}, rest: state })
@@ -82,10 +82,10 @@ TraceFormat := [Default].{
 	encode_tag_end = |_, state| Ok({ tokens: List.append(state.tokens, ":G"), log: state.log })
 
 	encode_dict_start : EState, U64 -> Try({ container : {}, rest : EState }, [Bad(Str)])
-	encode_dict_start = |state, count| Ok({ container: {}, rest: { tokens: List.append(state.tokens, "D{${U64.to_str(count)}}"), log: List.append(state.log, "enc_dict"), } })
+	encode_dict_start = |state, count| Ok({ container: {}, rest: { tokens: List.append(state.tokens, "D{${U64.to_str(count)}}"), log: List.append(state.log, "enc_dict") } })
 
 	encode_dict_entry : {}, EState -> Try({ container : {}, rest : EState }, [Bad(Str)])
-	encode_dict_entry = |_, state| Ok({ container: {}, rest: write_key(state)? })
+	encode_dict_entry = |_, state| Ok({ container: {}, rest: state })
 
 	encode_dict_after_key : {}, EState -> Try({ container : {}, rest : EState }, [Bad(Str)])
 	encode_dict_after_key = |_, state| Ok({ container: {}, rest: state })
@@ -337,7 +337,7 @@ TraceFormat := [Default].{
 	parse_tag_end : TraceFormat, {}, PState, U64 -> Try(PState, [Bad(Str)])
 	parse_tag_end = |_, _, state, _| {
 		end_tok = take_token(state)?
-		if end_tok.tok == ":G" Ok(end_tok.rest) else Err(Bad("expected tag end"))
+		if (end_tok.tok == ":G") Ok(end_tok.rest) else Err(Bad("expected tag end"))
 	}
 
 	unknown_tag : TraceFormat, {}, PState, Str -> [Bad(Str)]
@@ -345,6 +345,7 @@ TraceFormat := [Default].{
 }
 
 EState : { tokens : List(Str), log : List(Str) }
+
 PState : { tokens : List(Str), pos : U64, log : List(Str) }
 
 empty_estate : EState
@@ -784,10 +785,10 @@ expect {
 			parsed : Try({ value : SeqNode, log : List(Str) }, [Bad(Str)])
 			parsed = trace_parse(enc.tokens)
 			enc.log == ["enc_tag:Step", "enc_tag:Done", "enc_dict", "enc_key_str", "enc_u8"] and
-			match parsed {
-				Ok(res) => res.value == s and res.log == ["par_tag:Step", "par_tag:Done", "par_dict", "par_key_str", "par_u8"]
-				Err(_) => False
-			}
+				match parsed {
+					Ok(res) => res.value == s and res.log == ["par_tag:Step", "par_tag:Done", "par_dict", "par_key_str", "par_u8"]
+					Err(_) => False
+				}
 		}
 		Err(_) => False
 	}
@@ -802,10 +803,10 @@ expect {
 			parsed : Try({ value : Tree(Str), log : List(Str) }, [Bad(Str)])
 			parsed = trace_parse(enc.tokens)
 			enc.log == ["enc_tag:Branch", "enc_list", "enc_tag:Leaf", "enc_str", "enc_dict", "enc_key_str", "enc_tag:Leaf", "enc_str"] and
-			match parsed {
-				Ok(res) => res.value == t and res.log == ["par_tag:Branch", "par_list", "par_tag:Leaf", "par_str", "par_dict", "par_key_str", "par_tag:Leaf", "par_str"]
-				Err(_) => False
-			}
+				match parsed {
+					Ok(res) => res.value == t and res.log == ["par_tag:Branch", "par_list", "par_tag:Leaf", "par_str", "par_dict", "par_key_str", "par_tag:Leaf", "par_str"]
+					Err(_) => False
+				}
 		}
 		Err(_) => False
 	}
@@ -832,10 +833,10 @@ expect {
 			parsed : Try({ value : Tree(Str), log : List(Str) }, [Bad(Str)])
 			parsed = par_tree(enc.tokens)
 			enc.log == ["enc_tag:Branch", "enc_list", "enc_tag:Leaf", "enc_str", "enc_dict", "enc_key_start", "enc_str", "enc_tag:Leaf", "enc_str"] and
-			match parsed {
-				Ok(res) => res.value == t and res.log == ["par_tag:Branch", "par_list", "par_tag:Leaf", "par_str", "par_dict", "par_key_start", "par_str", "par_tag:Leaf", "par_str"]
-				Err(_) => False
-			}
+				match parsed {
+					Ok(res) => res.value == t and res.log == ["par_tag:Branch", "par_list", "par_tag:Leaf", "par_str", "par_dict", "par_key_start", "par_str", "par_tag:Leaf", "par_str"]
+					Err(_) => False
+				}
 		}
 		Err(_) => False
 	}
@@ -850,10 +851,10 @@ expect {
 			parsed : Try({ value : Tree(U8), log : List(Str) }, [Bad(Str)])
 			parsed = trace_parse(enc.tokens)
 			enc.log == ["enc_tag:Branch", "enc_list", "enc_tag:Leaf", "enc_u8", "enc_dict", "enc_key_u8", "enc_tag:Leaf", "enc_u8"] and
-			match parsed {
-				Ok(res) => res.value == t and res.log == ["par_tag:Branch", "par_list", "par_tag:Leaf", "par_u8", "par_dict", "par_key_u8", "par_tag:Leaf", "par_u8"]
-				Err(_) => False
-			}
+				match parsed {
+					Ok(res) => res.value == t and res.log == ["par_tag:Branch", "par_list", "par_tag:Leaf", "par_u8", "par_dict", "par_key_u8", "par_tag:Leaf", "par_u8"]
+					Err(_) => False
+				}
 		}
 		Err(_) => False
 	}
@@ -899,10 +900,10 @@ expect {
 			parsed : Try({ value : Expr(Str), log : List(Str) }, [Bad(Str)])
 			parsed = trace_parse(enc.tokens)
 			enc.log == ["enc_tag:Call", "enc_tag:Scope", "enc_dict", "enc_key_str", "enc_tag:Lit", "enc_str"] and
-			match parsed {
-				Ok(res) => res.value == e and res.log == ["par_tag:Call", "par_tag:Scope", "par_dict", "par_key_str", "par_tag:Lit", "par_str"]
-				Err(_) => False
-			}
+				match parsed {
+					Ok(res) => res.value == e and res.log == ["par_tag:Call", "par_tag:Scope", "par_dict", "par_key_str", "par_tag:Lit", "par_str"]
+					Err(_) => False
+				}
 		}
 		Err(_) => False
 	}
@@ -917,10 +918,10 @@ expect {
 			parsed : Try({ value : Expr(Str), log : List(Str) }, [Bad(Str)])
 			parsed = par_expr(enc.tokens)
 			enc.log == ["enc_tag:Call", "enc_tag:Scope", "enc_dict", "enc_key_start", "enc_str", "enc_tag:Lit", "enc_str"] and
-			match parsed {
-				Ok(res) => res.value == e and res.log == ["par_tag:Call", "par_tag:Scope", "par_dict", "par_key_start", "par_str", "par_tag:Lit", "par_str"]
-				Err(_) => False
-			}
+				match parsed {
+					Ok(res) => res.value == e and res.log == ["par_tag:Call", "par_tag:Scope", "par_dict", "par_key_start", "par_str", "par_tag:Lit", "par_str"]
+					Err(_) => False
+				}
 		}
 		Err(_) => False
 	}
@@ -935,10 +936,10 @@ expect {
 			parsed : Try({ value : Expr(U8), log : List(Str) }, [Bad(Str)])
 			parsed = trace_parse(enc.tokens)
 			enc.log == ["enc_tag:Call", "enc_tag:Scope", "enc_dict", "enc_key_u8", "enc_tag:Call", "enc_tag:End", "enc_u8"] and
-			match parsed {
-				Ok(res) => res.value == e and res.log == ["par_tag:Call", "par_tag:Scope", "par_dict", "par_key_u8", "par_tag:Call", "par_tag:End", "par_u8"]
-				Err(_) => False
-			}
+				match parsed {
+					Ok(res) => res.value == e and res.log == ["par_tag:Call", "par_tag:Scope", "par_dict", "par_key_u8", "par_tag:Call", "par_tag:End", "par_u8"]
+					Err(_) => False
+				}
 		}
 		Err(_) => False
 	}
