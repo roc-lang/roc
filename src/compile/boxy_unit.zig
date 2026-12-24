@@ -950,12 +950,14 @@ fn build(unit: Unit, module_name: []const u8) BuildError!Built {
 }
 
 /// A module's top-level expects, in source order: the roots a test unit
-/// exports wrappers for, and the roots `roc test` plans for the module.
+/// exports wrappers for, and the roots `roc test` plans for the module. An
+/// expect that reads a value a platform requires is neither: it has no app to
+/// read the value from and is reported without running.
 pub fn testRootRequests(gpa: Allocator, artifact: *const Artifact) Allocator.Error![]check.CheckedArtifact.RootRequest {
     var roots = std.ArrayList(check.CheckedArtifact.RootRequest).empty;
     errdefer roots.deinit(gpa);
     for (artifact.root_requests.requests.items()) |root| {
-        if (root.kind != .test_expect) continue;
+        if (root.kind != .test_expect or root.requires_pairing) continue;
         try roots.append(gpa, root);
     }
     return try roots.toOwnedSlice(gpa);
