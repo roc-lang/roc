@@ -19,7 +19,7 @@ const helpers =
     \\
 ;
 
-/// Expect a function body holding only `definition` to have one problem, whose
+/// Expect a function body holding only `definition` to have one error, whose
 /// report has this title and contains each of `expected` and none of
 /// `unexpected`.
 fn expectReport(definition: []const u8, title: []const u8, expected: []const []const u8, unexpected: []const []const u8) TestEnv.TestEnvError!void {
@@ -33,7 +33,7 @@ fn expectSourceReport(source: []const u8, title: []const u8, expected: []const [
     var test_env = try TestEnv.initHosted("Test", source);
     defer test_env.deinit();
 
-    const message = try test_env.allocOneTypeProblemMsg(title);
+    const message = try test_env.allocOneTypeErrorMsg(title);
     defer test_env.gpa.free(message);
     errdefer std.debug.print("reported:\n{s}\n", .{message});
     for (expected) |text| try std.testing.expect(std.mem.find(u8, message, text) != null);

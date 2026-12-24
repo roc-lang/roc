@@ -1064,6 +1064,32 @@ pub fn allocOneTypeProblemMsg(self: *TestEnv, expected_title: []const u8) TestEn
     return report_buf.toOwnedSlice();
 }
 
+/// Render the sole type error, checking its title. Warnings may accompany it.
+/// The caller owns the text.
+pub fn allocOneTypeErrorMsg(self: *TestEnv, expected_title: []const u8) TestEnvError![]u8 {
+    try self.assertNoParseProblems();
+
+    var report_builder = try self.initReportBuilder();
+    defer report_builder.deinit();
+
+    var rendered: ?[]u8 = null;
+    errdefer if (rendered) |text| self.gpa.free(text);
+    for (self.checker.problems.problems.items) |problem| {
+        var report = try report_builder.build(problem);
+        defer report.deinit();
+        if (report.severity == .warning) continue;
+
+        try testing.expectEqualStrings(expected_title, report.title);
+        try testing.expect(rendered == null);
+        var report_buf = try std.array_list.Managed(u8).initCapacity(self.gpa, 256);
+        defer report_buf.deinit();
+        try renderReportToMarkdownBuffer(&report_buf, &report);
+        rendered = try report_buf.toOwnedSlice();
+    }
+    try testing.expect(rendered != null);
+    return rendered.?;
+}
+
 /// Assert that there was a single type error when checking the input. Assert
 /// that the title of the type error matches the expected title.
 pub fn assertOneTypeErrorMsg(self: *TestEnv, expected: []const u8) TestEnvError!void {
