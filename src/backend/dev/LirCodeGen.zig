@@ -5227,15 +5227,15 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const record_layout = self.valueLayout(GuardedList.at(args, 0));
                     const reg = try self.emitPointerPlus(GuardedList.at(args, 0), self.recordSizeOf(record_layout) - builtins.frame_stack.resume_bytes);
                     const point = try self.allocTempGeneral();
-                    try self.emitLoadImm(.w64, point, ll.immediate);
-                    try self.emitStore(.w64, reg, 0, point);
+                    try self.emitLoadImm(widths.wide64_width, point, ll.immediate);
+                    try self.emitStore(widths.wide64_width, reg, 0, point);
                     self.freeGenerals(.{ reg, point });
                     return .{ .immediate_i64 = 0 };
                 },
                 .frame_resume => {
                     const reg = try self.emitPointerPlus(GuardedList.at(args, 0), 0);
                     try self.emitLoad(widths.word_width, reg, reg, 0);
-                    try self.emitLoad(.w64, reg, reg, -@as(i32, builtins.frame_stack.resume_bytes));
+                    try self.emitLoad(widths.wide64_width, reg, reg, -@as(i32, builtins.frame_stack.resume_bytes));
                     return .{ .general_reg = reg };
                 },
                 .crash => {
