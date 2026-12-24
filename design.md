@@ -9310,6 +9310,22 @@ published expression owner or a live-binder extraction will run. This prevents a
 non-concrete or otherwise rejected prospective owner from losing the validation,
 while a kept owner prevents the right-hand side from evaluating twice.
 
+A validation-only root does not survive pruning when its right-hand side
+needs evidence an enclosing function supplies: its type reaches a quantified
+variable with a static dispatch constraint (a `where` clause, or a numeral's
+conversion requirement) that the scheme of an enclosing binding quantifies,
+which is when that binding's type reaches the variable too. Checking records
+those bindings with the candidate: the definitions of the top-level group
+being checked and the local function bindings around the destructure, the
+only bindings that generalize. Each instance of such a function supplies its
+own evidence and can give the right-hand side a different value, so one
+evaluation with no evidence of its own validates none of them, and the
+destructure is decided like any runtime destructure. A constrained variable
+no enclosing scheme reaches is fixed by no instance and needs no evidence
+from one, and a quantified variable with no constraint (an open error row,
+an item type nothing constrains) changes no evaluation, so neither keeps a
+root out.
+
 A surviving validation-only root evaluates the right-hand side and matches the
 complete source pattern, but its successful result is discarded rather than
 archived as a unit constant. A failure is discarded only once it is reported.
