@@ -2873,8 +2873,16 @@ any other image data.
   instead of rebuilding the list at runtime.
 
 A listed expression in a function called from many places is one static
-datum per program, read at every call. Equal listed expressions in one
-program each have their own initializer and datum.
+datum per program and concrete representation, read at every call. Lowering
+shares a candidate's datum between two demands exactly when they have the same
+layout and their lowered types are equivalent as representations, callable
+members and nominal backings included (`Lowerer.lirStaticDataFor`). A recursive
+type can be laid out differently at a nested occurrence than at its root, so
+the type alone is not enough. A shared layout is not enough either: two
+lambda sets of the same size lay out alike yet number different members, so an
+expression holding closures that is read under two lambda set instances has a
+datum for each. Equal listed expressions in one program each have their own
+initializer and datum.
 
 A shared post-check program represents a selected root read as an explicit
 `comptime_value` expression. Its identity is the checked module id, compile-time
@@ -22815,8 +22823,11 @@ immutable input capture graph, with value captures as nodes of the constant
 store. Scoped override callables and dictionaries retain their exact capture
 edges, including cycles. Restoration reserves the graph's recipe nodes before
 connecting them, then emits the completed callable, values, and tables as
-immutable data. It neither resolves overrides in the receiving body's scope
-nor re-infers dictionary requirements from stored types.
+immutable data. A function several others capture is one runtime allocation, and
+the store holds it as one node that each of them names, so a value's nodes grow
+with the functions it holds rather than with the paths to them. Restoration
+neither resolves overrides in the receiving body's scope nor re-infers
+dictionary requirements from stored types.
 
 The recipe begins with the table of the modules it names, by checked key, each
 once, which the constant store reads to name a stored function in an identity
