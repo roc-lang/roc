@@ -4181,10 +4181,11 @@ fn appendDefSources(solver: *const Solver, index: u32, sources: *std.ArrayList(u
 ///   that is itself one of these. Dismantle analysis may give that call an
 ///   owned variant that takes the read or forwards the unit to one that
 ///   does, and that variant takes the unit the merged borrow can hold. This
-///   demands the merged borrow only where it takes over a unit nothing needs
-///   any more (`OperandPlaces.takesUnit`): the callee may consume its
-///   parameter on some paths and only a part of it, so a merged borrow that
-///   had to retain its operand would pay more than the callee's own retain;
+///   demands the merged borrow only where it outlives the other reads of its
+///   operand (`OperandPlaces.takesUnit`): the callee may consume its
+///   parameter on some paths and only a part of it, so owning a value whose
+///   operand is needed afterwards anyway would pay more than the callee's own
+///   retain;
 /// - an argument of it, or of a borrowed binding that borrows through it, at
 ///   a borrowed position of a worker another module may call that dismantle
 ///   analysis may still commit owned (`openWorkerParams`): that convention is
@@ -4317,13 +4318,16 @@ fn demandConsumedMergedBorrows(
     }
 }
 
-/// Asks whether a merged borrow, once demanded, takes over a unit that its
-/// operand holds and nothing needs afterwards. The operand names a place: a
-/// binding, and the fields and payloads read out of it to reach the operand.
-/// When nothing reads that place after the merged borrow is built, the unit
-/// moves into it, out of the container when the operand is a part of one.
-/// When something does, the place keeps its unit and the merged borrow would
-/// retain another. Reads of the container's other parts need neither.
+/// Asks whether a merged borrow should take a unit from its operand once a
+/// callee may consume it. The operand names a place: a binding, and the
+/// fields and payloads read out of it to reach the operand. When some use of
+/// the merged borrow is the last read of that place, the place's unit is free
+/// there: owned, the merged borrow hands it to the callee, and a container
+/// that the same call or an earlier read uses last can be handed over too,
+/// where a borrow would keep the container live and shared past its own last
+/// read. When the place is read after every use, it keeps its unit
+/// throughout, and owning would only add a retain. Reads of the container's
+/// other parts need neither.
 const OperandPlaces = struct {
     solver: *const Solver,
     merged_borrows: *const std.bit_set.DynamicBitSetUnmanaged,
@@ -4338,6 +4342,8 @@ const OperandPlaces = struct {
     read_root: OptionalU32 = .none,
     read_path: std.ArrayList(LIR.RefOp) = .empty,
     reads: std.ArrayList(u32) = .empty,
+    /// The statements that read the merged borrow a query asks about.
+    uses: std.ArrayList(u32) = .empty,
     members: std.ArrayList(Member) = .empty,
 
     /// A merged borrow to ask about and the procedure defining it.
@@ -4363,6 +4369,7 @@ const OperandPlaces = struct {
         self.path.deinit(allocator);
         self.read_path.deinit(allocator);
         self.reads.deinit(allocator);
+        self.uses.deinit(allocator);
         self.members.deinit(allocator);
     }
 
@@ -4371,7 +4378,7 @@ const OperandPlaces = struct {
         return .{ .local = local, .proc = if (defs.len == 0) 0 else self.solver.merged_defs.items[defs[0]].proc };
     }
 
-    /// Whether demanding `local` moves a unit into it at some definition. A
+    /// Whether `local` should take a unit at some definition. A
     /// join parameter that takes a unit on one path and would retain on
     /// another is worth owning: its consumer can then take the unit on the
     /// first path, and pays one retain either way on the second.
@@ -4383,28 +4390,56 @@ const OperandPlaces = struct {
             // a fresh value or its own read.
             if (defs.len < solver.join_def_offsets[local + 1] - solver.join_def_offsets[local]) return true;
         }
+        if (defs.len == 0) return true;
+        try self.collectUses(local, solver.merged_defs.items[defs[0]].proc);
         var retains = false;
         for (defs) |index| {
             const def = solver.merged_defs.items[index];
             const source = solver.domain.indexOf(def.flow.source) orelse continue;
             if (solver.defs[source] == .immortal) continue;
-            if (try self.movesUnit(def)) return true;
+            if (try self.outlivesOperand(def)) return true;
             retains = true;
         }
         return !retains;
     }
 
-    /// Whether the unit of `built`'s operand can move into it. An operand
-    /// that is itself an undemanded aggregate holds no unit of its own, so
-    /// the question passes to the operand of that aggregate.
-    fn movesUnit(self: *OperandPlaces, built: LenderBorrow) SolveError!bool {
+    /// Whether some use of the merged borrow that `built` defines is the last
+    /// read of its operand's place. An operand that is itself an undemanded
+    /// aggregate holds no unit of its own, so the question passes to the
+    /// operand of that aggregate.
+    fn outlivesOperand(self: *OperandPlaces, built: LenderBorrow) SolveError!bool {
         const solver = self.solver;
         var def = built;
         while (true) {
             const root = try self.resolve(solver.domain.indexOf(def.flow.source) orelse return true);
-            if (try self.readAfter(def, root)) return false;
+            if (try self.readAfterEveryUse(root)) return false;
             if (!self.merged_borrows.isSet(root) or solver.join_param.isSet(root) or solver.demand[root]) return true;
             def = solver.merged_defs.items[self.merged_defs.row(root)[0]];
+        }
+    }
+
+    /// Collects the statements that read `local`, defined in `proc`, or an
+    /// undemanded borrow of it.
+    fn collectUses(self: *OperandPlaces, local: u32, proc: u32) SolveError!void {
+        const solver = self.solver;
+        const allocator = solver.allocator;
+        if (self.order == null or self.order_proc != proc) {
+            if (self.order) |*order| order.deinit();
+            self.order = null;
+            self.read_root = .none;
+            self.order = try UseOrder.initFromStore(allocator, solver.store, @as(LIR.LirProcSpecId, @fromBackingInt(proc)));
+            self.order_proc = proc;
+        }
+        self.uses.clearRetainingCapacity();
+        self.members.clearRetainingCapacity();
+        try self.members.append(allocator, .{ .local = local, .depth = 0 });
+        while (self.members.pop()) |member| {
+            const value: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(member.local)));
+            for (self.order.?.topology.reads_of.row(value)) |read| {
+                try self.uses.append(allocator, read);
+                const result = self.borrowBuiltBy(read, member.local) orelse continue;
+                try self.members.append(allocator, .{ .local = result, .depth = 0 });
+            }
         }
     }
 
@@ -4458,27 +4493,22 @@ const OperandPlaces = struct {
         return if (a.kind == .tag_payload and b.kind == .tag_payload) .disjoint else .partial;
     }
 
-    /// Whether the place at `path` of `root` is read after `def`.
-    fn readAfter(self: *OperandPlaces, def: LenderBorrow, root: u32) SolveError!bool {
+    /// Whether the place at `path` of `root` is read after each of `uses`.
+    fn readAfterEveryUse(self: *OperandPlaces, root: u32) SolveError!bool {
         const solver = self.solver;
-        const allocator = solver.allocator;
-        if (self.order == null or self.order_proc != def.proc) {
-            if (self.order) |*order| order.deinit();
-            self.order = null;
-            self.read_root = .none;
-            self.order = try UseOrder.initFromStore(allocator, solver.store, @as(LIR.LirProcSpecId, @fromBackingInt(def.proc)));
-            self.order_proc = def.proc;
-        }
         const local: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(root)));
         if (self.read_root != OptionalU32.some(root) or !std.mem.eql(LIR.RefOp, self.read_path.items, self.path.items)) {
             self.read_root = .none;
             try self.collectReads(root);
             try self.order.?.markAmong(local, self.reads.items);
             self.read_path.clearRetainingCapacity();
-            try self.read_path.appendSlice(allocator, self.path.items);
+            try self.read_path.appendSlice(solver.allocator, self.path.items);
             self.read_root = .some(root);
         }
-        return self.order.?.after(@backingInt(def.stmt), local);
+        for (self.uses.items) |use| {
+            if (!self.order.?.after(use, local)) return false;
+        }
+        return true;
     }
 
     /// Collects the statements that need the unit of the place at `path` of
@@ -4516,15 +4546,23 @@ const OperandPlaces = struct {
                     }
                 }
                 try self.reads.append(allocator, read);
-                const target = switch (stmt) {
-                    .assign_call => |assign| assign.target,
-                    .assign_low_level => |assign| assign.target,
-                    else => continue,
-                };
-                const result = solver.domain.indexOf(target) orelse continue;
-                if (self.borrowsFrom(result, member.local)) try self.members.append(allocator, .{ .local = result, .depth = place });
+                const result = self.borrowBuiltBy(read, member.local) orelse continue;
+                try self.members.append(allocator, .{ .local = result, .depth = place });
             }
         }
+    }
+
+    /// The undemanded borrow of `lender`, other than a merged one, that the
+    /// statement `read` defines, when it defines one.
+    fn borrowBuiltBy(self: *const OperandPlaces, read: u32, lender: u32) ?u32 {
+        const target = switch (self.solver.store.getCFStmtImmediate(@fromBackingInt(@intCast(read))).*) {
+            .assign_ref => |assign| assign.target,
+            .assign_call => |assign| assign.target,
+            .assign_low_level => |assign| assign.target,
+            else => return null,
+        };
+        const local = self.solver.domain.indexOf(target) orelse return null;
+        return if (self.borrowsFrom(local, lender)) local else null;
     }
 
     /// Whether `local` is an undemanded borrow of `lender` other than a

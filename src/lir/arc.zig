@@ -9702,7 +9702,7 @@ fn expectForwardedWrapperOwnsItsOperand(depth: usize, nested: bool) (Allocator.E
     try testing.expectEqual(@as(usize, 0), f.countRc(argument, .incref) + f.countRc(wrapped, .incref) + f.countRc(items, .incref) + f.countRc(fresh, .incref));
 }
 
-test "RC forwarded wrapper owns a part of its container only when that part is not read again" {
+test "RC forwarded wrapper borrows a part of its container only when that part is read after the wrapper" {
     const Beside = enum {
         nothing,
         other_part_after,
@@ -9710,6 +9710,8 @@ test "RC forwarded wrapper owns a part of its container only when that part is n
         whole_container_after,
         earlier_read_of_same_part_after,
         earlier_read_of_other_part_after,
+        same_part_before_call,
+        container_in_same_call,
     };
     for (std.enums.values(Beside)) |beside| {
         for ([_]bool{ false, true }) |nested| {
@@ -9737,10 +9739,13 @@ test "RC forwarded wrapper owns a part of its container only when that part is n
                 LIR.LowLevel.RcEffect.runtimeUniqueness(1),
                 try f.ret(changed),
             )), f.list_i64);
-            // forward(wrapped): forwarded = take(wrapped); ret forwarded
+            // forward(wrapped): forwarded = take(wrapped); ret forwarded, with
+            // an unread second parameter when the call passes the container
             const param = try f.local(wrapped_layout);
             const forwarded = try f.local(f.list_i64);
-            const forward = try f.addProc(&.{param}, try f.store.addCFStmt(.{ .assign_call = .{
+            const unread = try f.local(if (nested) outer_layout else pair_layout);
+            const with_container = beside == .container_in_same_call;
+            const forward = try f.addProc(if (with_container) &.{ param, unread } else &.{param}, try f.store.addCFStmt(.{ .assign_call = .{
                 .proc = take,
                 .target = forwarded,
                 .args = try f.span(&.{param}),
@@ -9758,26 +9763,29 @@ test "RC forwarded wrapper owns a part of its container only when that part is n
             const result = try f.local(f.list_i64);
             const len = try f.local(.i64);
             const read_later = switch (beside) {
-                .nothing, .whole_container_after => container,
+                .nothing, .whole_container_after, .container_in_same_call => container,
+                .same_part_before_call => part,
                 .other_part_after, .same_part_after, .earlier_read_of_same_part_after, .earlier_read_of_other_part_after => other,
             };
             const ret = try f.ret(result);
-            var after = if (beside == .nothing) ret else try f.assignLowLevel(len, &.{read_later}, LIR.LowLevel.RcEffect.none(), ret);
+            var after = if (beside == .nothing or with_container or beside == .same_part_before_call) ret else try f.assignLowLevel(len, &.{read_later}, LIR.LowLevel.RcEffect.none(), ret);
             switch (beside) {
                 .other_part_after => after = try f.assignRefField(other, pair, 1, after),
                 .same_part_after => after = try f.assignRefField(other, pair, 0, after),
-                .nothing, .whole_container_after, .earlier_read_of_same_part_after, .earlier_read_of_other_part_after => {},
+                else => {},
             }
-            var body = try f.assignRefField(part, pair, 0, try f.assignI64(count, 0, try f.assignStruct(wrapped, &.{ part, count }, try f.store.addCFStmt(.{ .assign_call = .{
+            var call = try f.store.addCFStmt(.{ .assign_call = .{
                 .proc = forward,
                 .target = result,
-                .args = try f.span(&.{wrapped}),
+                .args = try f.span(if (with_container) &.{ wrapped, container } else &.{wrapped}),
                 .next = after,
-            } }, .test_fixture))));
+            } }, .test_fixture);
+            if (beside == .same_part_before_call) call = try f.assignLowLevel(len, &.{read_later}, LIR.LowLevel.RcEffect.none(), call);
+            var body = try f.assignRefField(part, pair, 0, try f.assignI64(count, 0, try f.assignStruct(wrapped, &.{ part, count }, call)));
             switch (beside) {
                 .earlier_read_of_same_part_after => body = try f.assignRefField(other, pair, 0, body),
                 .earlier_read_of_other_part_after => body = try f.assignRefField(other, pair, 1, body),
-                .nothing, .other_part_after, .same_part_after, .whole_container_after => {},
+                else => {},
             }
             if (nested) body = try f.assignRefField(pair, container, 0, body);
             _ = try f.addProc(&.{container}, body, f.list_i64);
@@ -9787,11 +9795,12 @@ test "RC forwarded wrapper owns a part of its container only when that part is n
             var solution = try arc_solve.solve(testing.allocator, &f.store, &f.layouts, rc, &.{}, true);
             defer solution.deinit();
 
-            // Where the part's unit has no later use it moves into the
-            // wrapper, so `take` can mutate the list in place. Where it has
-            // one, the wrapper borrows and only `take` retains the list.
+            // Where the call is the part's last read, the wrapper owns the
+            // list, so `take` can mutate it in place and nothing keeps the
+            // container from being handed over. Where the part is read after
+            // the call, the wrapper borrows and only `take` retains the list.
             const borrows = switch (beside) {
-                .nothing, .other_part_after, .earlier_read_of_other_part_after => false,
+                .nothing, .other_part_after, .earlier_read_of_other_part_after, .same_part_before_call, .container_in_same_call => false,
                 .same_part_after, .whole_container_after, .earlier_read_of_same_part_after => true,
             };
             try testing.expectEqual(borrows, solution.isBorrowed(wrapped));
