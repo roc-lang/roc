@@ -364,6 +364,8 @@ pub const Store = struct {
                     .generalization_nesting_too_deep,
                     .derived_parser_error_row,
                     .derived_codec_open_record,
+                    .row_kind_type_argument,
+                    .row_kind_conflict,
                     .associated_item_not_found,
                     .redundant_open_tag_union,
                     => unreachable, // the checker queues only non-exhaustive match and destructure problems as pending exhaustiveness diagnostics

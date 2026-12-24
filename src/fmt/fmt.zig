@@ -5834,7 +5834,7 @@ const Formatter = struct {
         const expr_tag = std.meta.activeTag(expr);
         const owns_collection = expr_tag == .list or expr_tag == .tuple or expr_tag == .record or
             expr_tag == .record_builder or expr_tag == .apply or expr_tag == .method_call or
-            expr_tag == .nominal_apply or expr_tag == .lambda;
+            expr_tag == .nominal_apply or expr_tag == .nominal_record or expr_tag == .lambda;
         // A comment always ends its line, and the parentheses the formatter
         // writes around a grouped expression reparse as a tuple that its
         // interior comments expand, so they expand it here as well.
@@ -6936,6 +6936,32 @@ test "defaulted record field preserves a comment after the default marker" {
         \\    a : U8 ?? # why
         \\        10,
         \\}
+    , false);
+    defer std.testing.allocator.free(result);
+
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, result, "# why"));
+}
+
+test "issue 14339: a line break in a nominal record default's empty braces does not expand its field" {
+    const result = try moduleFmtsStable(std.testing.allocator,
+        \\Right := {
+        \\    left :
+        \\        Left ?? Left.{
+        \\        },
+        \\}
+    , false);
+    defer std.testing.allocator.free(result);
+
+    try std.testing.expectEqualStrings(
+        "Right := {\n\tleft : Left ?? Left.{},\n}\n",
+        result,
+    );
+}
+
+test "a comment in a nominal record default's empty braces is kept" {
+    const result = try moduleFmtsStable(std.testing.allocator,
+        \\Right := { left : Left ?? Left.{ # why
+        \\} }
     , false);
     defer std.testing.allocator.free(result);
 
