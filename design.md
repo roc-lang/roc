@@ -9694,7 +9694,32 @@ local type through the type is a lookup of the method's binding, and a
 dispatch is a reference to the local procedure it selects: once targets
 settle, each lineage selecting one adds that reference for the candidates
 enclosing the lineage's outermost dispatch site, recorded when the site's
-constraint was created. The captures canonicalization lists are not that proof:
+constraint was created.
+
+A local function can also depend on an enclosing function by sharing its type
+variables, though neither a name nor an annotation in it says so. A use of a
+binding whose type is still being inferred shares the binding's variables
+rather than taking an instance of its scheme, whether the use names the binding
+or dispatches to it: an unannotated function around the use or in its recursive
+group, one whose annotation has holes, or an unannotated method of a body-local
+type whose statement is not checked yet (Associated Values Of Body-Local
+Types). Checking records each such use with the candidates enclosing it
+(`noteSharedTypeUse`, `DispatchTargetInstantiation.shared_type`). When the type
+it shares ends up holding a quantified variable, a function enclosing those
+candidates quantifies it, so each of them is contextual, and so is the binding
+itself when the use is outside it (`markCandidatesSharingVariables`). In
+
+```roc
+f = |x, k| {
+    g = |y| f(y, 0)
+    if k == 0 { [x] } else { g(x) }
+}
+```
+
+`g` calls `f` at `f`'s own types, so it holds the variables `f` quantifies and
+the requirements on them, and stays a local procedure of `f`.
+
+The captures canonicalization lists are not the proof of promotion:
 they omit local functions and globally resolvable patterns, and a value named
 through an alias. A declaration is a local function by the parser's declaration
 form: its body is a lambda, with grouping parentheses transparent, so `f = (|x|
@@ -9896,12 +9921,11 @@ favor of the escape's report.
 
 Once every body is checked, `finalizeLocalTypeContexts` makes each candidate
 enclosing a recorded reference to a type with a context contextual from the
-shallowest of its variables. A function's settled type can hold such a type
-that nothing in the function names, when another method's use decided its
-parameter types (Associated Values Of Body-Local Types), so it also makes each
-candidate whose own type holds one contextual
-(`markCandidatesHoldingLocalTypes`). It then records the binding that owns
-each context variable of a nominal declaration (`local_type_context_owners`).
+shallowest of its variables, and records the binding that owns each context
+variable of a nominal declaration (`local_type_context_owners`). A function
+whose type holds such a type that nothing in it names, because another
+method's use decided its parameter types, shares that type's context variables
+and is contextual for that reason (`markCandidatesSharingVariables`).
 
 Checked output reads the arguments as they are. A nominal use of such a
 declaration lists, after its own arguments, its context arguments, and its
@@ -24537,7 +24561,11 @@ an unresolved callee body would otherwise own are present in the checked interfa
 program and have already participated in the request's relation closure.
 Lexically context-dependent local procedures still lower in their owning graph
 because that lexical context is an explicit input rather than a context-free
-specialization key. A nested function whose body reads a recursive-binding
+specialization key. Such a procedure is lowered with the bindings in scope at
+its declaration, wherever it is used: a use may be nested in an instance of the
+same procedure at other types, as when annotated local functions or methods
+call each other in a cycle, and that instance's own bindings are not in scope.
+A nested function whose body reads a recursive-binding
 local reserved by an enclosing expansion (a callable-eval binding, an active
 constant binding, or an active ConstStore node binding) is lexically dependent
 in exactly this way, as is every function between that read and the

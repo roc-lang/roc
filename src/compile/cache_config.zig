@@ -464,7 +464,8 @@ pub const Constants = struct {
     /// gives a plain tag row it becomes, and a rank is 13 bits.
     /// 222: each module records which of its top-level expects record their
     /// intermediate values.
-    pub const CACHE_VERSION = 222;
+    /// 223: a pattern records the `var` it is a local function's snapshot of.
+    pub const CACHE_VERSION = 223;
 };
 
 /// Configuration for the Roc cache system.
