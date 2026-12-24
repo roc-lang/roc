@@ -160,6 +160,12 @@ const AssociatedBlockState = struct {
     alias_sinks: []const AssociatedAliasSink,
     owns_alias_sinks: bool,
     block_context: ?BlockStatementContext,
+    /// For a type declared in a block, and every type nested in it, the
+    /// canonical scope that binds the block-local type's name. Each nested
+    /// type's full path (`Local.Nested`) is bound there too, so the block
+    /// refers to it as `Local.Nested` just as a module refers to its own
+    /// nested types.
+    local_owner_scope: ?usize,
     owner_is_redeclaration: bool,
 };
 
@@ -2672,6 +2678,22 @@ const AliasCycleContext = struct {
     }
 };
 
+/// The statement an earlier binding of `qualified_name` gives the type
+/// declaration being registered in the current scope: a placeholder a forward
+/// reference prepared in any scope, or a real declaration bound in the current
+/// scope. A real declaration bound only in an enclosing scope is shadowed by
+/// this one, not redeclared: a block-local `U` that shadows an outer `U` owns
+/// its own `U.B`.
+fn typeDeclAwaitingOrRedeclaredHere(
+    self: *Self,
+    qualified_name: Ident.Idx,
+) std.mem.Allocator.Error!?Statement.Idx {
+    const location = (try self.scopeLookupTypeBinding(qualified_name)) orelse return null;
+    const stmt_idx = typeBindingStatement(location.binding.*) orelse return null;
+    if (location.scope_index == self.scopes.items.len - 1) return stmt_idx;
+    return if (self.typeStatementAwaitingRealDecl(stmt_idx)) stmt_idx else null;
+}
+
 fn placeholderTypeDeclStatement(
     type_decl: std.meta.fieldInfo(AST.Statement, .type_decl).type,
     header_idx: CIR.TypeHeader.Idx,
@@ -2803,7 +2825,7 @@ fn registerTypeDecl(
         is_redeclaration = true;
         try self.pushTypeRedeclaredDiagnostic(existing_stmt_idx, region, qualified_name_idx);
         break :blk try self.env.addStatement(placeholderTypeDeclStatement(type_decl, final_header_idx), region);
-    } else if (try self.scopeLookupTypeDecl(qualified_name_idx)) |existing_stmt_idx| blk: {
+    } else if (try self.typeDeclAwaitingOrRedeclaredHere(qualified_name_idx)) |existing_stmt_idx| blk: {
         // Type was already introduced - check if it's a placeholder or a real declaration
         const existing_stmt = self.env.store.getStatement(existing_stmt_idx);
         const awaiting_real_decl = if (existing_stmt == .s_alias_decl)
@@ -2831,8 +2853,11 @@ fn registerTypeDecl(
         // Type was not introduced yet - create a placeholder statement
         const stmt_idx = try self.env.addStatement(placeholderTypeDeclStatement(type_decl, final_header_idx), region);
 
-        // Introduce the type name into scope early to support recursive references
-        try self.introduceType(qualified_name_idx, stmt_idx, region);
+        // Introduce the type name into scope early to support recursive
+        // references. A nested type's qualified name shadows an outer one
+        // only when its owner shadows an outer type of the same name, and
+        // the owner's own binding already reports that.
+        try self.introduceTypeReportingShadowing(qualified_name_idx, stmt_idx, region, parent_name == null);
 
         break :blk stmt_idx;
     };
@@ -3762,6 +3787,7 @@ fn processAssociatedBlock(
         .alias_sinks = alias_sinks,
         .owns_alias_sinks = false,
         .block_context = block_context,
+        .local_owner_scope = null,
         .owner_is_redeclaration = owner_is_redeclaration,
     });
     try labels.append(self.env.gpa, .enter);
@@ -5131,8 +5157,10 @@ fn canonicalizeAssociatedItems(
                 const nested_type_decl_idx = nested_registration.stmt_idx;
 
                 // A type nested in a block-local type is itself a local type
-                // declaration, listed in `all_statements` like its owner.
-                if (block_context != null and !nested_registration.is_redeclaration) {
+                // declaration, listed in `all_statements` like its owner. A
+                // redeclaration is listed too: it is checked like any other
+                // declaration, and its own members name it.
+                if (block_context != null) {
                     try self.scratch_local_type_decls.append(self.env.gpa, nested_type_decl_idx);
                 }
 
@@ -5140,6 +5168,14 @@ fn canonicalizeAssociatedItems(
                     self.env.getIdent(parent_name),
                     self.env.getIdent(nested_type_ident),
                 );
+
+                if (work.local_owner_scope) |owner_scope| {
+                    if (!nested_registration.is_redeclaration) {
+                        // A block-local type's qualified name is its source
+                        // path (`Local.Nested`), so bind it where `Local` is.
+                        try self.introduceAssociatedTypeAliasInScope(owner_scope, nested_qualified_idx, nested_type_decl_idx);
+                    }
+                }
 
                 // The relative parent for the inner block IS this type's path,
                 // so nested items inside the block get prefixes like
@@ -5183,6 +5219,7 @@ fn canonicalizeAssociatedItems(
                         .alias_sinks = alias_sinks_copy,
                         .owns_alias_sinks = true,
                         .block_context = block_context,
+                        .local_owner_scope = work.local_owner_scope,
                         .owner_is_redeclaration = owner_is_redeclaration or nested_registration.is_redeclaration,
                     } };
                 }
@@ -12314,6 +12351,7 @@ fn canonicalizeBlockTypeDeclStatement(
                 .alias_sinks = &.{},
                 .owns_alias_sinks = false,
                 .block_context = block_context,
+                .local_owner_scope = self.scopes.items.len - 1,
                 .owner_is_redeclaration = false,
             },
         };
@@ -22584,6 +22622,16 @@ pub fn introduceType(
     type_decl_stmt: Statement.Idx,
     region: Region,
 ) std.mem.Allocator.Error!void {
+    try self.introduceTypeReportingShadowing(name_ident, type_decl_stmt, region, true);
+}
+
+fn introduceTypeReportingShadowing(
+    self: *Self,
+    name_ident: Ident.Idx,
+    type_decl_stmt: Statement.Idx,
+    region: Region,
+    report_parent_shadowing: bool,
+) std.mem.Allocator.Error!void {
     const stmt_kind = self.env.store.statementKind(type_decl_stmt);
     const input: Scope.TypeBindingInput = switch (stmt_kind) {
         .s_alias_decl => .{ .local_alias = type_decl_stmt },
@@ -22617,7 +22665,7 @@ pub fn introduceType(
         name_ident,
         input,
     );
-    try self.handleTypeBindingDecision(name_ident, region, decision, true);
+    try self.handleTypeBindingDecision(name_ident, region, decision, report_parent_shadowing);
 }
 
 /// Look up a type declaration already present in canonical scopes.
