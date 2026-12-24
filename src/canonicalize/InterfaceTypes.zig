@@ -196,3 +196,37 @@ pub const Serialized = extern struct {
         };
     }
 };
+
+fn testPackedInterface(gpa: Allocator) Allocator.Error!void {
+    var interface = try Self.init(gpa);
+    defer interface.deinit(gpa);
+    const name = try interface.idents.insert(gpa, Ident.for_text("published"));
+    const hash: base.ModuleIdentity.Hash = @splat(7);
+    try interface.identity_displays.ensureUnusedCapacity(gpa, 1);
+    interface.self_identity = .some(@fromBackingInt(try interface.identities.insert(gpa, &hash)));
+    _ = interface.identity_displays.appendAssumeCapacity(name);
+    const empty_record = try interface.types.freshFromContent(.{ .structure = .empty_record });
+    const elems = try interface.types.appendVars(&.{ empty_record, empty_record });
+    const tuple = try interface.types.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = elems } } });
+    _ = try interface.roots.append(gpa, .{ .node = 3, .type_var = @backingInt(empty_record) });
+    _ = try interface.roots.append(gpa, .{ .node = 9, .type_var = @backingInt(tuple) });
+    _ = try interface.requirement_identities.append(gpa, tuple);
+    _ = try interface.requirement_identity_ranges.append(gpa, .{ .start = 0, .len = 1 });
+
+    try interface.types.canonicalizeAndSeal(&interface.idents, 0, &interface);
+    try interface.pack(gpa);
+
+    const read = interface.types.resolveVar(interface.varOf(9)).desc.content.structure.tuple;
+    const read_elems = interface.types.sliceVars(read.elems);
+    std.debug.assert(read_elems.len == 2);
+    for (read_elems) |elem| std.debug.assert(interface.types.resolveVar(elem).desc.content.structure == .empty_record);
+    std.debug.assert(interface.types.resolveVar(interface.varOf(3)).desc.content.structure == .empty_record);
+    std.debug.assert(interface.types.resolveVar(interface.requirementIdentities(0)[0]).var_ == interface.types.resolveVar(interface.varOf(9)).var_);
+    std.debug.assert(interface.codecRequirementsOf(9).len == 0);
+    std.debug.assert(std.mem.eql(u8, interface.idents.getText(interface.identity_displays.items()[0]), "published"));
+    std.debug.assert(base.ModuleIdentity.eql(interface.identityHash(interface.self_identity.get().?), &hash));
+}
+
+test "a packed interface reads back what was published, and releases everything when allocation fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, testPackedInterface, .{});
+}

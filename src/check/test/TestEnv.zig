@@ -79,6 +79,46 @@ pub fn initWithImportOpen(module_name: []const u8, source: []const u8, other_mod
     return initWithImportLeaving(module_name, source, other_module_name, other_test_env, .open);
 }
 
+/// Solver stores taken out of their modules, each replaced by an empty one, so
+/// a read of one fails instead of finding types.
+const HiddenStores = struct {
+    gpa: std.mem.Allocator,
+    envs: []const *const ModuleEnv,
+    stores: []types.Store,
+
+    fn hide(gpa: std.mem.Allocator, envs: []const *const ModuleEnv) Allocator.Error!HiddenStores {
+        const stores = try gpa.alloc(types.Store, envs.len);
+        errdefer gpa.free(stores);
+        var made: usize = 0;
+        errdefer for (stores[0..made]) |*store| store.deinit();
+        for (stores) |*store| {
+            store.* = try types.Store.initCapacity(gpa, 0, 0);
+            made += 1;
+        }
+        const hidden = HiddenStores{ .gpa = gpa, .envs = envs, .stores = stores };
+        hidden.swap();
+        return hidden;
+    }
+
+    fn restore(self: *HiddenStores) void {
+        self.swap();
+        for (self.stores) |*store| store.deinit();
+        self.gpa.free(self.stores);
+    }
+
+    /// Exchange each module's store with the one held for it. A module listed
+    /// twice is exchanged once.
+    fn swap(self: *const HiddenStores) void {
+        for (self.envs, 0..) |env, index| {
+            const listed_before = for (self.envs[0..index]) |earlier| {
+                if (earlier == env) break true;
+            } else false;
+            if (env.module_role == .builtin or listed_before) continue;
+            std.mem.swap(types.Store, &@constCast(env).types, &self.stores[index]);
+        }
+    }
+};
+
 fn initWithImportLeaving(
     module_name: []const u8,
     source: []const u8,
@@ -232,8 +272,15 @@ fn initWithImportLeaving(
     checker.fixupTypeWriter();
     errdefer checker.deinit();
 
-    try runChecker(&checker, store_after_check);
-    _ = try checker.problems.flushAllPendingStaticExhaustiveness();
+    {
+        // Checking reads an imported module's types only through its published
+        // interface, so every module reached here is checked against with its
+        // own solver store out of reach.
+        var hidden = try HiddenStores.hide(gpa, transitive_envs);
+        defer hidden.restore();
+        try runChecker(&checker, store_after_check);
+        _ = try checker.problems.flushAllPendingStaticExhaustiveness();
+    }
 
     var type_writer = try module_env.initTypeWriter();
     errdefer type_writer.deinit();

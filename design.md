@@ -5870,8 +5870,9 @@ retired with its explicit subtree invalidation state.
 
 The compile coordinator records phase progress separately from user diagnostics.
 A source module that reaches checking has no user-error `Failure` outcome. It
-must produce its complete `ModuleEnv`, final content identity, and sealed
-solver store, which importers read. Checking seals its solver store when it
+must produce its complete `ModuleEnv`, final content identity, published
+checking interface, which importers' checking reads, and sealed solver store,
+which every later stage reads. Checking seals its solver store when it
 finishes, and the sealed store stays alive until every consumer of the module
 is done ("The Live Checked Module"). Every module provides its complete
 parametric checked interface and selected roots. Platform/app composition
@@ -6561,6 +6562,23 @@ combine existing fingerprints rather than rehashing dependency source graphs.
 They are native-code identity inputs, not a second serialized inference result
 or a payload-integrity checksum. Changing this independent native-code reuse
 contract requires its own correctness and performance evaluation.
+
+The interface also carries the types themselves. Publishing copies every type
+the fingerprint covers into one self-contained store (`can.InterfaceTypes`) with
+the identifiers and module identities those types name, a table from each
+published source node to its variable, the codec relations of published schemes,
+and each platform requirement's identity variables in canonical slot order. The
+copy is canonicalized and sealed like a module's own store, so a row is read in
+one piece, and is packed into one block that holds exactly its entries. It lives
+in the module's environment, is persisted with it, and is rebound with it when a
+restored environment's owners or source nodes have moved.
+
+Checking a module reads the types of the modules it imports only from their
+interfaces (`ModuleTypes.imported`), never from their solver stores. Asking an
+interface for a node its producer did not publish is a compiler bug, not a
+reason to read the producer's store. Builtin publishes no interface: it is
+complete before any module that imports it is checked, so importers read its
+sealed store.
 
 Stored-constant eligibility of a foreign callable is a producer result. Checking
 scans the own body of each module-global definition and of each method
@@ -8314,7 +8332,7 @@ sealed. It consists of exactly these parts:
 - The solver type store (`types.Store`). Checking seals it when it finishes
   (`seal()`), and every write funnel of the store asserts that the store is
   unsealed in debug builds. The sealed store stays alive, unchanged, until
-  every consumer of the module is done: importers' checking, lowering under
+  every consumer of the module is done: lowering under
   either strategy, compile-time evaluation, glue, bump and the LSP. Nothing
   releases or replaces a module's solver store while a build runs.
 - The checker's recorded outputs, kept in `ModuleEnv` side lists and in the
@@ -8461,8 +8479,8 @@ module is complete. It reads the module through the same readers every later
 stage uses and writes only the evaluation output. Lowering for compile-time
 evaluation is ordinary post-check lowering of the sealed module; it has no
 separate view of in-progress checked data, and nothing it does is visible to
-importers' checking, which reads only the sealed store and the checker's
-recorded outputs.
+importers' checking, which reads only the module's published checking
+interface, its CIR and the checker's recorded outputs.
 
 The checked module stores checked-stage constant values in `ConstStore` and
 checked procedure templates for promoted callables. It does not store
