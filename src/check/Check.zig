@@ -6111,7 +6111,7 @@ const SharedVariableSearch = struct {
             // A dispatch inside `owner` has a candidate around it.
             if (checker.dispatchSiteCandidates(instantiation.constraint_fn_var)) |site| {
                 const frames = checker.candidate_frame_patterns.items[site.start..][0..site.len];
-                if (std.mem.indexOfScalar(CIR.Pattern.Idx, frames, owner) != null) continue;
+                if (std.mem.findScalar(CIR.Pattern.Idx, frames, owner) != null) continue;
             }
             try reached.put(checker.gpa, method, {});
         }
@@ -8114,7 +8114,10 @@ fn enclosingCandidates(self: *Self) Allocator.Error!CandidateFrames {
     const stack = self.local_procedure_candidate_stack.items;
     const recorded = self.candidate_frame_patterns.items;
     // Sites in one body follow each other, so most repeat the last range.
-    if (!std.mem.endsWith(CIR.Pattern.Idx, recorded, stack)) try self.candidate_frame_patterns.appendSlice(self.gpa, stack);
+    const repeats = recorded.len >= stack.len and for (recorded[recorded.len - stack.len ..], stack) |known, candidate| {
+        if (known != candidate) break false;
+    } else true;
+    if (!repeats) try self.candidate_frame_patterns.appendSlice(self.gpa, stack);
     return .{ .start = @intCast(self.candidate_frame_patterns.items.len - stack.len), .len = @intCast(stack.len) };
 }
 

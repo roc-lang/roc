@@ -131,5 +131,5 @@ test "a local function reading a var that has no value yet is an error at the re
     try testing.expectEqual(@as(usize, 1), diagnostics.len);
     const read = diagnostics[0].read_uninitialized_var;
     try testing.expectEqualStrings("$x", source[read.region.start.offset..read.region.end.offset]);
-    try testing.expect(read.region.start.offset > std.mem.indexOf(u8, source, "||").?);
+    try testing.expect(read.region.start.offset > std.mem.find(u8, source, "||").?);
 }

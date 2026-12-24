@@ -31,7 +31,6 @@ const ConstSchema = const_schema.ConstSchema;
 const Allocator = std.mem.Allocator;
 const checked = check.CheckedModule;
 const ExprId = check.CheckedBodies.ExprId;
-const BinderId = check.CheckedBodies.BinderId;
 const PatternId = check.CheckedBodies.PatternId;
 const checked_names = check.CheckedNames;
 const static_dispatch = check.StaticDispatchRegistry;

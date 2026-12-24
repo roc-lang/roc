@@ -9760,40 +9760,39 @@ enclosing local function selects. The variable is then one that no use of the
 method determines, as it is in a top-level function of a recursive group whose
 own type does not reach a variable the group shares.
 
-The captures canonicalization lists are not the proof of promotion:
-they omit local functions and globally resolvable patterns, and a value named
-through an alias. A declaration is a local function by the parser's declaration
-form: its body is a lambda, with grouping parentheses transparent, so `f = (|x|
-x)` is one. This is the same classification the checked local-procedure role
-makes from the declaration's canonical lambda or closure. A promoted local
-procedure outputs a `promoted_proc` checked statement in place of its binding,
-its own procedure template (`ProcBaseKind.promoted_local`), and its pattern's
-scheme; references resolve to `promoted_top_level_proc`, so it specializes
-exactly like a top-level procedure. Hoisting treats a lookup of it as known, so
-a top-level-equivalent call through a local helper is selected as a hoisted
-root. Lexically context-dependent local procedures are unchanged. In a module that
+The captures canonicalization lists are not the proof of promotion: they omit
+local functions and globally resolvable patterns, and a value named through an
+alias. A declaration is a local function by the parser's declaration form: its
+body is a lambda, with grouping parentheses transparent, so `f = (|x| x)` is
+one. This is the same classification the checked local-procedure role makes
+from the declaration's canonical lambda or closure. A promoted local procedure
+outputs a `promoted_proc` checked statement in place of its binding, its own
+procedure template (`ProcBaseKind.promoted_local`), and its pattern's scheme;
+references resolve to `promoted_top_level_proc`, so it specializes exactly like
+a top-level procedure. Hoisting treats a lookup of it as known, so a
+top-level-equivalent call through a local helper is selected as a hoisted root.
+Lexically context-dependent local procedures are unchanged. In a module that
 declares a method in a function body, a local binding that is only a name for
 another binding (Methods Never Capture) joins the same fixpoint: it qualifies
 when its annotation is not contextual and what it names is a top-level or
 imported binding, or a binding that qualifies. So a function that refers to a
 function through a local name is promoted exactly when it would be if it named
 the function itself. The name itself is never promoted, since it has no
-procedure: each use of it lowers what it names. A method
-declared by a type in a function body is such a local binding: the method
-registry resolves its dispatch target to the promoted template when checking
-promoted it, and to the local procedure otherwise. A dispatch whose selected
-target is an unpromoted local procedure, or derives a dispatch that selects
-one, needs that procedure's declaration context, so post-solve root pruning
-never keeps a root containing one. The same holds for a structural comparison
-or hash whose component dispatch selects one, and for a lookup whose
-instantiated scheme requirement resolves to one. A use that shares type
-variables with what it reaches needs its enclosing function's context in the
-same way when that function quantifies one of them with a requirement: the call
-`f([], Bool.False)` in the body of an unannotated `f` whose first parameter is
-compared runs at the element type and with the evidence `f` was called with,
-so no root contains it. A method's local procedure is
-the binding's own lambda or closure, or the local function its chain of local
-bindings reaches, as the method registry resolves it.
+procedure: each use of it lowers what it names. A method declared by a type in
+a function body is such a local binding: the method registry resolves its
+dispatch target to the promoted template when checking promoted it, and to the
+local procedure otherwise. A dispatch whose selected target is an unpromoted
+local procedure, or derives a dispatch that selects one, needs that procedure's
+declaration context, so post-solve root pruning never keeps a root containing
+one. The same holds for a structural comparison or hash whose component
+dispatch selects one, and for a lookup whose instantiated scheme requirement
+resolves to one. A use that shares type variables with what it reaches needs
+its enclosing function's context in the same way when that function quantifies
+one of them with a requirement: the call `f([], Bool.False)` in the body of an
+unannotated `f` whose first parameter is compared runs at the item type and
+with the evidence `f` was called with, so no root contains it. A method's local
+procedure is the binding's own lambda or closure, or the local function its
+chain of local bindings reaches, as the method registry resolves it.
 
 Conditional diagnostics treat a dispatch as a reference to everything it
 selects. Only a module that declares a method in a function body can select a

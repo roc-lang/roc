@@ -173,6 +173,10 @@ NO CHANGE
 					(e-lookup-local
 						(p-assign (ident "items"))))
 				(s-let
+					(p-assign (ident "$list"))
+					(e-lookup-local
+						(p-var-assign (ident "$list"))))
+				(s-let
 					(p-assign (ident "add"))
 					(e-lambda
 						(args
@@ -191,7 +195,7 @@ NO CHANGE
 									(e-typed-int (value "1") (type "U64")))))
 						(s-reassign (form "var-update-statement")
 							(p-var-assign (ident "$inner"))
-							(e-dispatch-call (method "append") (constraint-fn-var 258)
+							(e-dispatch-call (method "append") (constraint-fn-var 261)
 								(receiver
 									(e-lookup-local
 										(p-var-assign (ident "$inner"))))
