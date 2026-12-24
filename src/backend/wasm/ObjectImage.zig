@@ -637,4 +637,22 @@ test "a relocatable object converts to an image of its functions, exports and si
     }
 }
 
+// Regression for https://github.com/roc-lang/roc/issues/14713: a platform's
+// host object may define no symbols. Its `linking` section then holds only the
+// format version, and it converts to an image that contributes nothing.
+test "a relocatable object whose linking section lists no symbols converts to an empty image" {
+    const allocator = std.testing.allocator;
+    const object = "\x00asm\x01\x00\x00\x00" ++ // magic and version
+        "\x00\x09" ++ // custom section of 9 bytes
+        "\x07linking" ++ // section name
+        "\x02"; // linking metadata version, with no subsections
+
+    var unsupported: ?Unsupported = null;
+    const image = try convert(allocator, object, .{ .stack_checks = false, .retain = true }, &unsupported);
+    defer allocator.free(image);
+    const view = try WasmUnitImage.View.init(image);
+    try std.testing.expectEqual(@as(usize, 0), view.functions().len);
+    try std.testing.expectEqual(@as(usize, 0), view.imports().len);
+}
+
 const ImportKindTag = WasmUnitImage.ImportKind;
