@@ -13189,10 +13189,10 @@ const Builder = struct {
             .local_template, .imported_template => |template| template,
         };
         const view = self.moduleForDigest(names.procTemplateModuleDigest(template));
-        const checked = view.templates.get(template.template);
-        if (checked.target == .intrinsic) return .derived;
+        const body = view.templates.get(template.template);
+        if (body.target == .intrinsic) return .derived;
         if (view.module_env.module_role != .builtin) return .program;
-        return if (checked.evidence_params.len == 0) .builtin else .builtin_calling_methods;
+        return if (body.evidence_params.len == 0) .builtin else .builtin_calling_methods;
     }
 
     /// Stamp every function of the root app module with its template's site
