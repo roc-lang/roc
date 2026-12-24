@@ -447,7 +447,7 @@ scratch_deferred_static_dispatch_constraints: base.Scratch(DeferredConstraintChe
 /// later definitions are checked, so validating them earlier would publish a
 /// derivation for a shape that is no longer the call's final type.
 final_codec_dispatch_constraints: std.ArrayListUnmanaged(FinalCodecDispatchConstraint) = .empty,
-final_codec_dispatch_constraint_fns: collections.DenseMapUnmanaged(Var, CodecConstraintPhase) = .empty,
+final_codec_dispatch_constraint_fns: collections.DenseMapUnmanaged(Var, ParkedCodecConstraint) = .empty,
 /// Generic generated-codec relations captured by their owning type scheme.
 /// Their definition-side worklist entries must retire without being treated as
 /// settled: each scheme instantiation copies and validates the exact relation.
@@ -4701,11 +4701,23 @@ const ScratchStaticDispatchConstraint = struct {
 const FinalCodecDispatchConstraint = struct {
     dispatcher_var: Var,
     constraint: StaticDispatchConstraint,
+    /// The failure expression the relation resolves under
+    /// (`constraintFailureExpr`), resolved where the relation was parked: a
+    /// private instance's callable names no dispatch site of its own.
     failure_expr: StaticDispatchConstraint.Provenance.OptExprIdx,
+    /// The checker relation the problems its validation records belong to.
+    relation_owner: problem.RelationOwner,
     owner: DeferredDispatchObligationOwner,
 };
 
 const CodecConstraintPhase = enum { final, boundary };
+
+/// A generated codec relation parked for validation: which phase validates
+/// it, and its record in `Check.final_codec_dispatch_constraints`.
+const ParkedCodecConstraint = struct {
+    phase: CodecConstraintPhase,
+    index: u32,
+};
 
 /// A range of `Check.final_codec_instance_copy_pairs`.
 const CodecInstanceCopies = struct {
@@ -17402,17 +17414,17 @@ fn ensureBuiltinNominalDeclEntries(self: *Self) Allocator.Error!void {
     self.var_map.clearRetainingCapacity();
     const first_new_var: usize = @intCast(self.types.len());
 
-    inline for (CIR.builtin_type_specs) |spec| {
-        try copy_import.ensureNominalDeclForStatement(
-            &builtin_env.types,
-            self.types,
-            @backingInt(@field(indices, spec.type_field)),
-            &self.var_map,
-            builtin_env,
-            self.cir,
-            self.gpa,
-        );
-    }
+    var statements: [CIR.builtin_type_specs.len]u32 = undefined;
+    inline for (CIR.builtin_type_specs, &statements) |spec, *statement| statement.* = @backingInt(@field(indices, spec.type_field));
+    try copy_import.ensureNominalDeclsForStatements(
+        &builtin_env.types,
+        self.types,
+        &statements,
+        &self.var_map,
+        builtin_env,
+        self.cir,
+        self.gpa,
+    );
 
     try self.postProcessCopiedVars(first_new_var, Region.zero());
 }
@@ -52546,7 +52558,7 @@ fn activateSchemeDeferredCodecConstraints(
             // scheme's quantified variables is a template too: validating it
             // in place would rewrite variables its uses already copied.
             if (!requirement.pristine_codec_is_scheme_only and
-                self.final_codec_dispatch_constraint_fns.get(requirement.constraint.fn_var) == .final and
+                self.parkedCodecPhase(requirement.constraint.fn_var) == .final and
                 try self.typeHasGeneralizedVar(requirement.constraint.fn_var))
             {
                 requirement.pristine_codec_is_scheme_only = true;
@@ -52846,7 +52858,7 @@ fn captureSchemeDispatchRequirements(
             // needs an explicit entry is decided here and never reconstructed
             // at a later enclosing boundary.
             const receiver = self.types.resolveVar(candidate.receiver_var);
-            const codec_phase = self.final_codec_dispatch_constraint_fns.get(candidate.constraint.fn_var);
+            const codec_phase = self.parkedCodecPhase(candidate.constraint.fn_var);
             if (codec_phase == .boundary) continue;
             const final_codec = codec_phase == .final;
             const unresolved_codec = !final_codec and
@@ -52874,15 +52886,18 @@ fn captureSchemeDispatchRequirements(
                     )) {
                         // The definition's own relation produces its
                         // constraints here, before its variables generalize.
+                        const parked_codec = self.final_codec_dispatch_constraint_fns.getPtr(candidate.constraint.fn_var).?;
+                        const parked = self.final_codec_dispatch_constraints.items[parked_codec.index];
                         try ready.append(self.gpa, .{
                             .dispatcher_var = codec_receiver,
                             .constraint = if (candidate.constraint.receiver == .open_row_value) candidate.constraint.onItsValue() else candidate.constraint,
-                            .failure_expr = if (candidate.failure_expr.get()) |expr| .some(@backingInt(expr)) else .none,
+                            .failure_expr = parked.failure_expr,
+                            .relation_owner = parked.relation_owner,
                             .owner = .{ .recorded = self.currentGroupIndex() },
                         });
                         // The exact relation has transferred to this boundary;
                         // duplicate candidates cannot schedule it again.
-                        self.final_codec_dispatch_constraint_fns.getPtr(candidate.constraint.fn_var).?.* = .boundary;
+                        parked_codec.phase = .boundary;
                         // A use can still refine an input that escapes through
                         // the interface, so such a relation also belongs to the
                         // scheme, for each use to validate at its own types.
@@ -53095,7 +53110,7 @@ fn settleBoundaryLocalDerivedCodecRecords(
         while (next_candidate.get()) |candidate_idx| {
             const candidate = self.scheme_requirement_candidates.items[candidate_idx];
             next_candidate = candidate.next_of_owner;
-            if (self.final_codec_dispatch_constraint_fns.get(candidate.constraint.fn_var) != .final) continue;
+            if (self.parkedCodecPhase(candidate.constraint.fn_var) != .final) continue;
             shape_kinds.clearRetainingCapacity();
             try self.collectDerivedCodecOpenRecordParts(schemeCandidateCodecReceiver(candidate), null, &shape_kinds);
             if (shape_kinds.items.len == 0) continue;
@@ -53413,14 +53428,7 @@ fn quiesceSchemeRequirementsAtBoundary(
             self.constraining_boundary_codecs = true;
             defer self.constraining_boundary_codecs = previous;
             while (boundary_codecs.pop()) |codec| {
-                const region = self.getRegionAt(codec.dispatcher_var);
-                const failure_expr: ?CIR.Expr.Idx = if (codec.failure_expr == .none) null else @fromBackingInt(@intCast(@backingInt(codec.failure_expr)));
-                if (codec.constraint.fn_name.eql(self.cir.idents.parser_for)) {
-                    try self.satisfyImplicitParserConstraint(codec.dispatcher_var, codec.constraint, codec.constraint.fn_var, env, region, failure_expr);
-                } else {
-                    std.debug.assert(codec.constraint.fn_name.eql(self.cir.idents.encoder_for));
-                    try self.satisfyImplicitEncoderForConstraint(codec.dispatcher_var, codec.constraint, codec.constraint.fn_var, env, region, failure_expr);
-                }
+                try self.validateBoundaryCodec(codec, env);
                 _ = self.final_codec_dispatch_constraint_fns.remove(codec.constraint.fn_var);
                 try self.settled_static_dispatch_constraint_fns.put(self.gpa, codec.constraint.fn_var, {});
                 try self.retireResolvedTypeSchemeRequirements();
@@ -53435,6 +53443,44 @@ fn quiesceSchemeRequirementsAtBoundary(
         if (boundary_codecs.items.len == 0) break;
     }
     self.assertSchemeRequirementBoundaryDecided(roots, env);
+}
+
+/// Validate a derived codec relation this boundary settles. It resolves under
+/// the expression that owns it, exactly as the deferred drain resolves a
+/// relation it takes from the queue (`enterDeferredEntryConstraint`), never
+/// under the definition whose boundary this is.
+fn validateBoundaryCodec(self: *Self, codec: FinalCodecDispatchConstraint, env: *Env) std.mem.Allocator.Error!void {
+    const instantiation_source_before = self.instantiation_source_expr;
+    const instantiation_is_immediate_callee_before = self.instantiation_is_immediate_callee;
+    const discarded_binding_rhs_before = self.discarded_binding_rhs_expr;
+    self.instantiation_is_immediate_callee = false;
+    self.discarded_binding_rhs_expr = null;
+    defer {
+        self.instantiation_is_immediate_callee = instantiation_is_immediate_callee_before;
+        self.instantiation_source_expr = instantiation_source_before;
+        self.discarded_binding_rhs_expr = discarded_binding_rhs_before;
+    }
+    const boundary_relation = try self.enterRelation(codec.relation_owner);
+    const region = self.queuedReceiverRegion(codec.dispatcher_var);
+    var ownership: DeferredEntryOwnership = .{
+        .entry = .{
+            .var_ = codec.dispatcher_var,
+            .constraints = .empty(),
+            .failure_expr = codec.failure_expr,
+            .relation_owner = codec.relation_owner,
+            .region = region,
+        },
+        .children_start = env.deferred_static_dispatch_constraints.items().len,
+    };
+    const failure_expr = try self.enterDeferredEntryConstraint(env, &ownership, codec.constraint);
+    if (codec.constraint.fn_name.eql(self.cir.idents.parser_for)) {
+        try self.satisfyImplicitParserConstraint(codec.dispatcher_var, codec.constraint, codec.constraint.fn_var, env, region, failure_expr);
+    } else {
+        std.debug.assert(codec.constraint.fn_name.eql(self.cir.idents.encoder_for));
+        try self.satisfyImplicitEncoderForConstraint(codec.dispatcher_var, codec.constraint, codec.constraint.fn_var, env, region, failure_expr);
+    }
+    self.passOnDeferredEntryFailureExpr(env, &ownership);
+    try self.leaveRelation(boundary_relation);
 }
 
 /// A copied explicit requirement stays out of the hot deferred queue while its
@@ -56148,10 +56194,10 @@ fn importedOwnerContextSubstitutions(
 
     self.var_map.clearRetainingCapacity();
     const first_new_var: usize = @intCast(self.types.len());
-    try copy_import.ensureNominalDeclForStatement(
+    try copy_import.ensureNominalDeclsForStatements(
         &source_env.types,
         self.types,
-        owner_statement,
+        &.{owner_statement},
         &self.var_map,
         source_env,
         self.cir,
@@ -60699,7 +60745,7 @@ fn deferredRelationsAlreadySettled(self: *Self, deferred: DeferredConstraintChec
         // "Methods On Open Rows").
         if (constraint.receiver == .open_row_value) return false;
         const failure_expr = self.settled_static_dispatch_failure_exprs.get(constraint.fn_var) orelse return false;
-        if (failure_expr != self.settledRelationFailureExpr(deferred, constraint)) return false;
+        if (failure_expr != self.recordedFailureExpr(deferred, constraint)) return false;
         const generated_codec = constraint.fn_name.eql(self.cir.idents.parser_for) or
             constraint.fn_name.eql(self.cir.idents.encoder_for);
         if (concrete_receiver and !generated_codec and
@@ -60708,9 +60754,10 @@ fn deferredRelationsAlreadySettled(self: *Self, deferred: DeferredConstraintChec
     return true;
 }
 
-/// The failure expression a settled relation resolved under
-/// (`constraintFailureExpr`), which settling it records.
-fn settledRelationFailureExpr(
+/// The failure expression `constraint` resolves under
+/// (`constraintFailureExpr`), as a relation that outlives its queued entry
+/// records it.
+fn recordedFailureExpr(
     self: *const Self,
     deferred: DeferredConstraintCheck,
     constraint: StaticDispatchConstraint,
@@ -60738,7 +60785,7 @@ fn recordSettledDeferredDispatchRelation(
         try self.settled_static_dispatch_constraint_fns.put(self.gpa, constraint.fn_var, {});
         try self.waiting_trigger_log.append(self.gpa, WaitingTrigger.fnVar(constraint.fn_var));
         const failure_expr = try self.settled_static_dispatch_failure_exprs.getOrPut(self.gpa, constraint.fn_var);
-        if (!failure_expr.found_existing) failure_expr.value_ptr.* = self.settledRelationFailureExpr(deferred, constraint);
+        if (!failure_expr.found_existing) failure_expr.value_ptr.* = self.recordedFailureExpr(deferred, constraint);
     }
     // A later child can inspect this scheme before the queue finishes.
     // Retire only the exact relations this validation step just consumed.
@@ -60764,16 +60811,24 @@ fn deferGeneratedCodecConstraintToFinalization(
 
     const entry = try self.final_codec_dispatch_constraint_fns.getOrPut(self.gpa, constraint.fn_var);
     if (entry.found_existing) return true;
-    entry.value_ptr.* = .final;
+    entry.value_ptr.* = .{ .phase = .final, .index = @intCast(self.final_codec_dispatch_constraints.items.len) };
     errdefer _ = self.final_codec_dispatch_constraint_fns.remove(constraint.fn_var);
 
     try self.final_codec_dispatch_constraints.append(self.gpa, .{
         .dispatcher_var = deferred.var_,
         .constraint = constraint,
-        .failure_expr = deferred.failure_expr,
+        .failure_expr = self.recordedFailureExpr(deferred, constraint),
+        .relation_owner = self.relation_owner,
         .owner = .{ .recorded = deferred.owner_group_index },
     });
     return true;
+}
+
+/// The phase that validates the parked codec relation with callable `fn_var`,
+/// or null when no such relation is parked.
+fn parkedCodecPhase(self: *const Self, fn_var: Var) ?CodecConstraintPhase {
+    const parked = self.final_codec_dispatch_constraint_fns.get(fn_var) orelse return null;
+    return parked.phase;
 }
 
 /// A private instance of a parked relation whose scheme quantifies some of
@@ -60912,6 +60967,7 @@ test "issue 12873: private codec copies register nested owners and preserve shar
         .dispatcher_var = receiver,
         .constraint = .{ .fn_name = checker.cir.idents.encoder_for, .fn_var = outer, .origin = .{ .where_clause = .{} } },
         .failure_expr = .none,
+        .relation_owner = .none,
         .owner = .current_group,
     }, &use_env);
     const copied = checker.types.sliceStaticDispatchConstraints(checker.types.resolveVar(copy.dispatcher_var).desc.content.flex.constraints);
@@ -60951,6 +61007,7 @@ fn checkFinalGeneratedCodecConstraints(self: *Self, env: *Env) Allocator.Error!v
             .var_ = relation.dispatcher_var,
             .constraints = range,
             .failure_expr = relation.failure_expr,
+            .relation_owner = relation.relation_owner,
         }, relation.owner);
     }
     self.final_codec_dispatch_constraints.clearRetainingCapacity();
@@ -67427,7 +67484,7 @@ fn relateDerivedParserShape(
     const err_var = try self.fresh(env, region);
     const parse_result_var = try self.freshParseResultTryVar(dispatcher_var, state_var, err_var, env, region);
     const parser_var = try self.freshFromContent(try self.types.mkFuncPure(&.{state_var}, parse_result_var), env, region);
-    if (!try self.relateDerivedCodecSignature(parser_var, runtime_fn_var, dispatcher_var, constraint, env, failure_expr, failure_expr)) return null;
+    if (!try self.relateDerivedCodecSignature(parser_var, runtime_fn_var, dispatcher_var, constraint, env, failure_expr)) return null;
     return .{ .runtime_fn = runtime_fn_var, .encoding_var = encoding_var, .state_var = state_var, .err_var = err_var };
 }
 /// An implicit parser relation whose derived parser is validated as one
@@ -67624,13 +67681,13 @@ fn relateDerivedEncoderShape(
 ) Allocator.Error!?DerivedCodecShape {
     const resolved_constraint = self.types.resolveThroughAliases(constraint.fn_var);
     const resolved_func = resolved_constraint.desc.content.unwrapFunc() orelse {
-        try self.reportConstraintError(dispatcher_var, constraint, .not_nominal, env, owner_expr);
+        try self.reportConstraintErrorAt(dispatcher_var, constraint, .not_nominal, env, owner_expr, owner_expr);
         return null;
     };
 
     const args = self.types.sliceVars(resolved_func.args);
     if (args.len != 1) {
-        try self.reportConstraintError(dispatcher_var, constraint, .not_nominal, env, owner_expr);
+        try self.reportConstraintErrorAt(dispatcher_var, constraint, .not_nominal, env, owner_expr, owner_expr);
         return null;
     }
 
@@ -67641,7 +67698,7 @@ fn relateDerivedEncoderShape(
     const err_var = try self.fresh(env, region);
     const encode_result_var = try self.freshFromContent(try self.mkTryContent(state_var, err_var), env, region);
     const encoder_var = try self.freshFromContent(try self.types.mkFuncPure(&.{ dispatcher_var, state_var }, encode_result_var), env, region);
-    if (!try self.relateDerivedCodecSignature(encoder_var, runtime_fn_var, dispatcher_var, constraint, env, null, owner_expr)) return null;
+    if (!try self.relateDerivedCodecSignature(encoder_var, runtime_fn_var, dispatcher_var, constraint, env, owner_expr)) return null;
     return .{ .runtime_fn = runtime_fn_var, .encoding_var = encoding_var, .state_var = state_var, .err_var = err_var };
 }
 
@@ -67657,20 +67714,19 @@ fn relateDerivedCodecSignature(
     dispatcher_var: Var,
     constraint: StaticDispatchConstraint,
     env: *Env,
-    explicit_error_expr: ?CIR.Expr.Idx,
-    owner_expr: ?CIR.Expr.Idx,
+    failure_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!bool {
     switch (try self.runUnify(derived_runtime_fn, required_runtime_fn, env, &.{ .on_mismatch = .write_no_report })) {
         .unified => return true,
         // An erroneous type was already reported; only the dispatch is left
         // to retire.
         .suppressed_by_error => {
-            try self.poisonConstraintFailure(dispatcher_var, constraint, env, explicit_error_expr);
+            try self.poisonConstraintFailure(dispatcher_var, constraint, env, failure_expr);
             try self.markStaticDispatchRejected(constraint);
             return false;
         },
         .mismatch => {
-            try self.reportConstraintErrorAt(dispatcher_var, constraint, .not_nominal, env, explicit_error_expr, owner_expr);
+            try self.reportConstraintErrorAt(dispatcher_var, constraint, .not_nominal, env, failure_expr, failure_expr);
             return false;
         },
         .problem => unreachable, // a `.write_no_report` relation records no problem of its own
@@ -67722,7 +67778,7 @@ fn satisfyImplicitEncoderForConstraint(
     self.active_codec_derivation_frame = frame;
     const validation = validation: {
         defer self.active_codec_derivation_frame = frame_before;
-        break :validation try self.validateDerivedEncodeVar(validation_var, encoding_var, state_var, err_var, constraint, env, region, &walk);
+        break :validation try self.validateDerivedEncodeVar(validation_var, encoding_var, state_var, err_var, constraint, env, region, owner_expr, &walk);
     };
     try self.finishCodecDerivationFrame(frame, validation == .ok);
     if (validation == .ok) try self.recordCodecRowGrowth(err_var, err_tags_before.items);
@@ -67744,10 +67800,10 @@ fn satisfyImplicitEncoderForConstraint(
             // Keep the checked value shape intact. The failed encoder_for
             // obligation belongs to the dispatch expression and is represented
             // there as an explicit runtime error.
-            try self.poisonConstraintFailure(dispatcher_var, constraint, env, null);
+            try self.poisonConstraintFailure(dispatcher_var, constraint, env, owner_expr);
             try self.markStaticDispatchRejected(constraint);
         },
-        .unsupported => try self.reportConstraintError(dispatcher_var, constraint, .not_nominal, env, owner_expr),
+        .unsupported => try self.reportConstraintErrorAt(dispatcher_var, constraint, .not_nominal, env, owner_expr, owner_expr),
         .undetermined => unreachable, // only a parser's walk answers a backing variable with `.undetermined`
     }
 }
@@ -68946,17 +69002,9 @@ fn instantiateGeneratedFormatMethodTarget(
     return evidence_var;
 }
 
-fn reportDerivedParseMissingMethod(
-    self: *Self,
-    dispatcher_var: Var,
-    method_name: Ident.Idx,
-    constraint: StaticDispatchConstraint,
-    env: *Env,
-) Allocator.Error!DerivedParseValidation {
-    return self.reportDerivedParseMissingMethodAt(dispatcher_var, method_name, constraint, env, null);
-}
-
-fn reportDerivedParseMissingMethodAt(
+/// Report a method a derived codec needs that the type does not have, at the
+/// expression that owns the codec relation.
+fn reportDerivedCodecMissingMethod(
     self: *Self,
     dispatcher_var: Var,
     method_name: Ident.Idx,
@@ -69035,7 +69083,7 @@ fn beginParseFormatMethod(
     const deferred_start = env.deferred_static_dispatch_constraints.items().len;
     const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
         .method => |method| method,
-        .missing => return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) },
+        .missing => return .{ .done = try self.reportDerivedCodecMissingMethod(encoding_var, method_name, constraint, env, failure_expr) },
         .erroneous => return .{ .done = .reported_error },
     };
     // Settle the format's declared error before relating it to the contract,
@@ -69078,6 +69126,7 @@ fn beginParseFormatMethod(
     const result = try self.unifyInContext(method.var_, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(encoding_var),
+            .source_region = self.constraintOwnerRegion(failure_expr),
             .dispatcher_name = method.dispatcher_name,
             .method_name = method_name,
         },
@@ -69108,11 +69157,12 @@ fn validateEncodeFormatMethod(
     constraint: StaticDispatchConstraint,
     env: *Env,
     region: Region,
+    failure_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!DerivedParseValidation {
     const method_name = try self.encodeFormatMethodName(spec_decl);
     const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
         .method => |method| method,
-        .missing => return try self.reportDerivedParseMissingMethod(encoding_var, method_name, constraint, env),
+        .missing => return try self.reportDerivedCodecMissingMethod(encoding_var, method_name, constraint, env, failure_expr),
         .erroneous => return .reported_error,
     };
     const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, err_var), env, region);
@@ -69156,6 +69206,7 @@ fn validateEncodeFormatMethod(
     const result = try self.unifyInContext(method.var_, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(encoding_var),
+            .source_region = self.constraintOwnerRegion(failure_expr),
             .dispatcher_name = method.dispatcher_name,
             .method_name = method_name,
         },
@@ -69178,7 +69229,7 @@ fn validateEncodeKeyStartMethod(
     const method_name = try self.protocolMethodName("encode_key_start");
     const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
         .method => |method| method,
-        .missing => return try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, inputs.constraint, env, inputs.failure_expr),
+        .missing => return try self.reportDerivedCodecMissingMethod(encoding_var, method_name, inputs.constraint, env, inputs.failure_expr),
         .erroneous => return .reported_error,
     };
     const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, inputs.err_var), env, region);
@@ -69186,6 +69237,7 @@ fn validateEncodeKeyStartMethod(
     const result = try self.unifyInContext(method.var_, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(encoding_var),
+            .source_region = self.constraintOwnerRegion(inputs.failure_expr),
             .dispatcher_name = method.dispatcher_name,
             .method_name = method_name,
         },
@@ -69228,7 +69280,7 @@ fn beginParseDictProtocolMethod(
     const deferred_start = env.deferred_static_dispatch_constraints.items().len;
     const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
         .method => |method| method,
-        .missing => return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) },
+        .missing => return .{ .done = try self.reportDerivedCodecMissingMethod(encoding_var, method_name, constraint, env, failure_expr) },
         .erroneous => return .{ .done = .reported_error },
     };
     const parent_result = self.tryArgsFromVar(expected_ret).?;
@@ -69238,6 +69290,7 @@ fn beginParseDictProtocolMethod(
     const result = try self.unifyInContext(method.var_, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(encoding_var),
+            .source_region = self.constraintOwnerRegion(failure_expr),
             .dispatcher_name = method.dispatcher_name,
             .method_name = method_name,
         },
@@ -69276,7 +69329,7 @@ fn beginParseKeyMethod(
     const deferred_start = env.deferred_static_dispatch_constraints.items().len;
     const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
         .method => |method| method,
-        .missing => return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) },
+        .missing => return .{ .done = try self.reportDerivedCodecMissingMethod(encoding_var, method_name, constraint, env, failure_expr) },
         .erroneous => return .{ .done = .reported_error },
     };
     const child_err_var = try self.fresh(env, region);
@@ -69285,6 +69338,7 @@ fn beginParseKeyMethod(
     const result = try self.unifyInContext(method.var_, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(encoding_var),
+            .source_region = self.constraintOwnerRegion(failure_expr),
             .dispatcher_name = method.dispatcher_name,
             .method_name = method_name,
         },
@@ -69314,12 +69368,13 @@ fn validateEncodeKeyMethod(
     constraint: StaticDispatchConstraint,
     env: *Env,
     region: Region,
+    failure_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!DerivedParseValidation {
     const method_text = try self.dictKeyMethodText(key_var, "encode") orelse return .ok;
     const method_name = try @constCast(self.cir).insertIdent(base.Ident.for_text(method_text));
     const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
         .method => |method| method,
-        .missing => return try self.reportDerivedParseMissingMethod(encoding_var, method_name, constraint, env),
+        .missing => return try self.reportDerivedCodecMissingMethod(encoding_var, method_name, constraint, env, failure_expr),
         .erroneous => return .reported_error,
     };
     const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, err_var), env, region);
@@ -69327,6 +69382,7 @@ fn validateEncodeKeyMethod(
     const result = try self.unifyInContext(method.var_, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(encoding_var),
+            .source_region = self.constraintOwnerRegion(failure_expr),
             .dispatcher_name = method.dispatcher_name,
             .method_name = method_name,
         },
@@ -69468,7 +69524,7 @@ fn beginParseErrorMethod(
     const deferred_start = env.deferred_static_dispatch_constraints.items().len;
     const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
         .method => |method| method,
-        .missing => return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, inputs.constraint, env, inputs.failure_expr) },
+        .missing => return .{ .done = try self.reportDerivedCodecMissingMethod(encoding_var, method_name, inputs.constraint, env, inputs.failure_expr) },
         .erroneous => return .{ .done = .reported_error },
     };
     const argument_var = switch (kind) {
@@ -69480,6 +69536,7 @@ fn beginParseErrorMethod(
     const result = try self.unifyInContext(method.var_, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(encoding_var),
+            .source_region = self.constraintOwnerRegion(inputs.failure_expr),
             .dispatcher_name = method.dispatcher_name,
             .method_name = method_name,
         },
@@ -69514,7 +69571,7 @@ fn beginSkipRecordFieldMethod(self: *Self, inputs: DerivedCodecInputs) Allocator
     const deferred_start = env.deferred_static_dispatch_constraints.items().len;
     const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
         .method => |method| method,
-        .missing => return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) },
+        .missing => return .{ .done = try self.reportDerivedCodecMissingMethod(encoding_var, method_name, constraint, env, failure_expr) },
         .erroneous => return .{ .done = .reported_error },
     };
     const child_err_var = try self.fresh(env, region);
@@ -69523,6 +69580,7 @@ fn beginSkipRecordFieldMethod(self: *Self, inputs: DerivedCodecInputs) Allocator
     const result = try self.unifyInContext(method.var_, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(encoding_var),
+            .source_region = self.constraintOwnerRegion(failure_expr),
             .dispatcher_name = method.dispatcher_name,
             .method_name = method_name,
         },
@@ -69556,7 +69614,7 @@ fn validateRenameFieldMethod(
     if (self.hasReusableGeneratedCodecCall(method_name, walk)) return .ok;
     const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
         .method => |method| method,
-        .missing => return try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr),
+        .missing => return try self.reportDerivedCodecMissingMethod(encoding_var, method_name, constraint, env, failure_expr),
         .erroneous => return .reported_error,
     };
     const str_var = try self.freshStr(env, region);
@@ -69564,6 +69622,7 @@ fn validateRenameFieldMethod(
     const result = try self.unifyInContext(method.var_, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(encoding_var),
+            .source_region = self.constraintOwnerRegion(failure_expr),
             .dispatcher_name = method.dispatcher_name,
             .method_name = method_name,
         },
@@ -70567,7 +70626,7 @@ fn stepDerivedParseNominal(
         .start => {},
         .checked_payload => return shape(frame.then_var),
         .set_from_list => {
-            if (derivedCodecFailed(try self.validateGeneratedNominalMethodCall(nominal_var, nominal, "from_list", &.{frame.vars.items[0]}, nominal_var, .none, constraint, env, region))) |result| return .{ .done = result };
+            if (derivedCodecFailed(try self.validateGeneratedNominalMethodCall(nominal_var, nominal, "from_list", &.{frame.vars.items[0]}, nominal_var, .none, env, region))) |result| return .{ .done = result };
             return shape(frame.then_var);
         },
         .dict_keys => {
@@ -70599,7 +70658,7 @@ fn stepDerivedParseNominal(
         },
         .dict_construction => {
             const args = self.nominalDictKeyValueVars(nominal).?;
-            if (derivedCodecFailed(try self.validateDictConstructionMethods(nominal_var, nominal, args.key, args.value, frame.nominal.dict_key_route, constraint, env, region))) |result| return .{ .done = result };
+            if (derivedCodecFailed(try self.validateDictConstructionMethods(nominal_var, nominal, args.key, args.value, frame.nominal.dict_key_route, env, region))) |result| return .{ .done = result };
             return shape(args.value);
         },
         .dict_key_start => {
@@ -70611,7 +70670,7 @@ fn stepDerivedParseNominal(
         },
         .dict_key => {
             if (derivedCodecFailed(input)) |failed| return .{ .done = failed };
-            if (derivedCodecFailed(try self.validateDictConstructionMethods(nominal_var, nominal, frame.vars.items[0], frame.nominal.dict_value, frame.nominal.dict_key_route, constraint, env, region))) |result| return .{ .done = result };
+            if (derivedCodecFailed(try self.validateDictConstructionMethods(nominal_var, nominal, frame.vars.items[0], frame.nominal.dict_value, frame.nominal.dict_key_route, env, region))) |result| return .{ .done = result };
             return shape(frame.nominal.dict_value);
         },
         .backing => {
@@ -70709,7 +70768,7 @@ fn stepDerivedParseNominal(
         self.cir,
         self.cir.idents.parser_for,
     ) orelse {
-        return .{ .done = try self.reportDerivedParseMissingMethodAt(nominal_var, self.cir.idents.parser_for, constraint, env, failure_expr) };
+        return .{ .done = try self.reportDerivedCodecMissingMethod(nominal_var, self.cir.idents.parser_for, constraint, env, failure_expr) };
     };
 
     // A nested nominal whose `parser_for` is the compiler-generated structural
@@ -70735,6 +70794,7 @@ fn stepDerivedParseNominal(
     const result = try self.unifyInContext(method_var, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(nominal_var),
+            .source_region = self.constraintOwnerRegion(failure_expr),
             .dispatcher_name = nominal.ident.ident_idx,
             .method_name = constraint.fn_name,
         },
@@ -70796,7 +70856,7 @@ fn validateDerivedCodecVariable(
     switch (try self.runUnify(use_callable, expected_fn, env, &.{ .on_mismatch = .write_no_report })) {
         .unified => {},
         .suppressed_by_error => return .reported_error,
-        .mismatch => return try self.reportDerivedParseMissingMethodAt(var_, method, constraint, env, failure_expr),
+        .mismatch => return try self.reportDerivedCodecMissingMethod(var_, method, constraint, env, failure_expr),
         .problem => unreachable, // a `.write_no_report` relation records no problem of its own
     }
     // A private instance of a parked relation validates a copy of the
@@ -70950,7 +71010,6 @@ fn validateSetToListMethod(
     set_var: Var,
     set_nominal: types_mod.NominalType,
     list_var: Var,
-    constraint: StaticDispatchConstraint,
     env: *Env,
     region: Region,
 ) Allocator.Error!DerivedParseValidation {
@@ -70961,7 +71020,6 @@ fn validateSetToListMethod(
         &.{set_var},
         list_var,
         .none,
-        constraint,
         env,
         region,
     );
@@ -71002,7 +71060,6 @@ fn validateDictToListMethod(
     key_var: Var,
     value_var: Var,
     dict_key_route: ModuleEnv.GeneratedCodecCall.DictKeyRoute,
-    constraint: StaticDispatchConstraint,
     env: *Env,
     region: Region,
 ) Allocator.Error!DerivedParseValidation {
@@ -71018,7 +71075,6 @@ fn validateDictToListMethod(
         &.{dict_var},
         entries_var,
         dict_key_route,
-        constraint,
         env,
         region,
     );
@@ -71031,7 +71087,6 @@ fn validateDictConstructionMethods(
     key_var: Var,
     value_var: Var,
     dict_key_route: ModuleEnv.GeneratedCodecCall.DictKeyRoute,
-    constraint: StaticDispatchConstraint,
     env: *Env,
     region: Region,
 ) Allocator.Error!DerivedParseValidation {
@@ -71043,7 +71098,6 @@ fn validateDictConstructionMethods(
         &.{u64_var},
         dict_var,
         dict_key_route,
-        constraint,
         env,
         region,
     ))) |result| return result;
@@ -71054,7 +71108,6 @@ fn validateDictConstructionMethods(
         &.{ dict_var, key_var, value_var },
         dict_var,
         dict_key_route,
-        constraint,
         env,
         region,
     );
@@ -71068,7 +71121,6 @@ fn validateGeneratedNominalMethodCall(
     arg_vars: []const Var,
     ret_var: Var,
     dict_key_route: ModuleEnv.GeneratedCodecCall.DictKeyRoute,
-    constraint: StaticDispatchConstraint,
     env: *Env,
     region: Region,
 ) Allocator.Error!DerivedParseValidation {
@@ -71084,7 +71136,7 @@ fn validateGeneratedNominalMethodCall(
         nominal.sourceDeclOptional(),
         self.cir,
         method_name,
-    ) orelse return try self.reportDerivedParseMissingMethod(dispatcher_var, method_name, constraint, env);
+    ) orelse unreachable; // the builtin Dict and Set declare every method their derived codecs call
     const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(arg_vars, ret_var), env, region);
     const method_var = try self.instantiateGeneratedCodecMethodTarget(method_lookup, dispatcher_var, expected_fn, env, region);
     // An error in the method's own type was reported where it is declared.
@@ -71124,6 +71176,7 @@ fn validateDerivedEncodeVar(
     constraint: StaticDispatchConstraint,
     env: *Env,
     region: Region,
+    failure_expr: ?CIR.Expr.Idx,
     walk: *DerivedCodecWalk,
 ) Allocator.Error!DerivedParseValidation {
     const inputs: DerivedCodecInputs = .{
@@ -71134,7 +71187,7 @@ fn validateDerivedEncodeVar(
         .env = env,
         .region = region,
         .walk = walk,
-        .failure_expr = null,
+        .failure_expr = failure_expr,
     };
     const Frame = DerivedCodecFrame(DerivedEncodeTask);
     var frames = std.ArrayListUnmanaged(Frame).empty;
@@ -71202,7 +71255,7 @@ fn stepDerivedEncode(
                         try walk.visited.put(resolved.var_, {});
                         break :blk .{ .tail = .{ .tuple = .{ .var_ = resolved.var_, .tuple = tuple } } };
                     },
-                    .empty_record => .{ .done = try self.validateDerivedEncodeRecordMethods(resolved.var_, encoding_var, state_var, err_var, constraint, env, region, false, walk) },
+                    .empty_record => .{ .done = try self.validateDerivedEncodeRecordMethods(resolved.var_, encoding_var, state_var, err_var, constraint, env, region, inputs.failure_expr, false, walk) },
                     .empty_tag_union => .{ .done = .unsupported },
                     .fn_pure, .fn_effectful, .fn_unbound => .{ .done = .unsupported },
                 },
@@ -71224,7 +71277,7 @@ fn stepDerivedEncode(
                             const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, err_var), env, region);
                             const expected_runtime_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ var_, state_var }, expected_ret), env, region);
                             const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{encoding_var}, expected_runtime_fn), env, region);
-                            break :blk try self.validateDerivedCodecVariable(var_, self.cir.idents.encoder_for, expected_fn, constraint, env, null);
+                            break :blk try self.validateDerivedCodecVariable(var_, self.cir.idents.encoder_for, expected_fn, constraint, env, inputs.failure_expr);
                         }
                         break :blk if (walk.nominal_backing_depth > 0) .ok else .unsupported;
                     },
@@ -71240,7 +71293,7 @@ fn stepDerivedEncode(
                 if (derivedCodecFailed(try self.collectDerivedRecordFields(record_var, &field_presences))) |result| return .{ .done = result };
 
                 const has_fields = field_presences.items.len > 0;
-                if (derivedCodecFailed(try self.validateDerivedEncodeRecordMethods(record_var, encoding_var, state_var, err_var, constraint, env, region, has_fields, walk))) |result| return .{ .done = result };
+                if (derivedCodecFailed(try self.validateDerivedEncodeRecordMethods(record_var, encoding_var, state_var, err_var, constraint, env, region, inputs.failure_expr, has_fields, walk))) |result| return .{ .done = result };
 
                 const vars_top = try self.dupeRecordFieldTypeVars(field_presences.items);
                 frame.scratch_top = vars_top;
@@ -71257,7 +71310,7 @@ fn stepDerivedEncode(
         .tuple => |task| {
             if (frame.stage == .start) {
                 frame.stage = .components;
-                if (derivedCodecFailed(try self.validateEncodeFormatMethod(encoding_var, state_var, task.var_, .tuple, err_var, constraint, env, region))) |result| return .{ .done = result };
+                if (derivedCodecFailed(try self.validateEncodeFormatMethod(encoding_var, state_var, task.var_, .tuple, err_var, constraint, env, region, inputs.failure_expr))) |result| return .{ .done = result };
                 try frame.vars.appendSlice(self.gpa, self.types.sliceVars(task.tuple.elems));
             }
             if (derivedCodecFailed(input)) |failed| return .{ .done = failed };
@@ -71277,7 +71330,7 @@ fn stepDerivedEncode(
             }
             if (derivedCodecFailed(input)) |failed| return .{ .done = failed };
             if (self.nextDerivedCodecPayload(frame)) |payload| return .{ .child = .{ .var_ = payload } };
-            if (derivedCodecFailed(try self.validateEncodeFormatMethod(encoding_var, state_var, task.var_, .tag, err_var, constraint, env, region))) |result| return .{ .done = result };
+            if (derivedCodecFailed(try self.validateEncodeFormatMethod(encoding_var, state_var, task.var_, .tag, err_var, constraint, env, region, inputs.failure_expr))) |result| return .{ .done = result };
             return .{ .tail = .{ .tag_ext = task.tag_union.ext } };
         },
         .tag_ext => |ext_var| {
@@ -71340,7 +71393,7 @@ fn stepDerivedEncodeNominal(
         .start => {},
         .dict_key => {
             if (derivedCodecFailed(input)) |failed| return .{ .done = failed };
-            if (derivedCodecFailed(try self.validateDictToListMethod(nominal_var, nominal, frame.vars.items[0], frame.nominal.dict_value, frame.nominal.dict_key_route, constraint, env, region))) |result| return .{ .done = result };
+            if (derivedCodecFailed(try self.validateDictToListMethod(nominal_var, nominal, frame.vars.items[0], frame.nominal.dict_value, frame.nominal.dict_key_route, env, region))) |result| return .{ .done = result };
             return component(frame.nominal.dict_value);
         },
         .backing => {
@@ -71367,16 +71420,16 @@ fn stepDerivedEncodeNominal(
     }
 
     if (self.nominalIsBuiltinBoolType(nominal)) {
-        return .{ .done = try self.validateEncodeFormatMethod(encoding_var, state_var, nominal_var, .bool, err_var, constraint, env, region) };
+        return .{ .done = try self.validateEncodeFormatMethod(encoding_var, state_var, nominal_var, .bool, err_var, constraint, env, region, inputs.failure_expr) };
     }
     if (self.nominalIsBuiltinStrType(nominal)) {
-        return .{ .done = try self.validateEncodeFormatMethod(encoding_var, state_var, nominal_var, .str, err_var, constraint, env, region) };
+        return .{ .done = try self.validateEncodeFormatMethod(encoding_var, state_var, nominal_var, .str, err_var, constraint, env, region, inputs.failure_expr) };
     }
     if (self.builtinNumKindFromNominalType(nominal)) |num_kind| {
-        return .{ .done = try self.validateEncodeFormatMethod(encoding_var, state_var, nominal_var, specDeclForNumKind(BuiltinEncodeSpecDecl, num_kind), err_var, constraint, env, region) };
+        return .{ .done = try self.validateEncodeFormatMethod(encoding_var, state_var, nominal_var, specDeclForNumKind(BuiltinEncodeSpecDecl, num_kind), err_var, constraint, env, region, inputs.failure_expr) };
     }
     if (self.nominalBuiltinPayloadVar(nominal, .list)) |payload_var| {
-        if (derivedCodecFailed(try self.validateEncodeFormatMethod(encoding_var, state_var, nominal_var, .list, err_var, constraint, env, region))) |result| return .{ .done = result };
+        if (derivedCodecFailed(try self.validateEncodeFormatMethod(encoding_var, state_var, nominal_var, .list, err_var, constraint, env, region, inputs.failure_expr))) |result| return .{ .done = result };
         return component(payload_var);
     }
     if (self.nominalBuiltinPayloadVar(nominal, .box)) |payload_var| {
@@ -71384,21 +71437,21 @@ fn stepDerivedEncodeNominal(
     }
     if (self.nominalBuiltinPayloadVar(nominal, .set)) |payload_var| {
         const list_var = try self.freshFromContent(try self.mkListContent(payload_var), env, region);
-        if (derivedCodecFailed(try self.validateEncodeFormatMethod(encoding_var, state_var, nominal_var, .list, err_var, constraint, env, region))) |result| return .{ .done = result };
-        if (derivedCodecFailed(try self.validateSetToListMethod(nominal_var, nominal, list_var, constraint, env, region))) |result| return .{ .done = result };
+        if (derivedCodecFailed(try self.validateEncodeFormatMethod(encoding_var, state_var, nominal_var, .list, err_var, constraint, env, region, inputs.failure_expr))) |result| return .{ .done = result };
+        if (derivedCodecFailed(try self.validateSetToListMethod(nominal_var, nominal, list_var, env, region))) |result| return .{ .done = result };
         return component(payload_var);
     }
     if (self.nominalDictKeyValueVars(nominal)) |args| {
         const dict_calls_start = self.scratch_generated_codec_calls.items.len;
-        if (derivedCodecFailed(try self.validateEncodeFormatMethod(encoding_var, state_var, nominal_var, .dict, err_var, constraint, env, region))) |result| return .{ .done = result };
+        if (derivedCodecFailed(try self.validateEncodeFormatMethod(encoding_var, state_var, nominal_var, .dict, err_var, constraint, env, region, inputs.failure_expr))) |result| return .{ .done = result };
         const closed_unit_tag_key = try self.closeDerivedCodecUnitTagDictKeyRow(args.key, env, region);
         const route = try self.dictKeyRouteForDictKeyVar(args.key, closed_unit_tag_key);
         self.setDictKeyRouteForSubject(dict_calls_start, nominal_var, route);
         if (closed_unit_tag_key or try self.varSupportsStringRenderedDictKey(args.key)) {
-            if (derivedCodecFailed(try self.validateEncodeKeyMethod(args.key, encoding_var, state_var, err_var, constraint, env, region))) |result| return .{ .done = result };
+            if (derivedCodecFailed(try self.validateEncodeKeyMethod(args.key, encoding_var, state_var, err_var, constraint, env, region, inputs.failure_expr))) |result| return .{ .done = result };
             if (try self.varIsClosedUnitTagUnion(args.key)) {
                 const str_var = try self.freshStr(env, region);
-                if (derivedCodecFailed(try self.validateEncodeKeyMethod(str_var, encoding_var, state_var, err_var, constraint, env, region))) |result| return .{ .done = result };
+                if (derivedCodecFailed(try self.validateEncodeKeyMethod(str_var, encoding_var, state_var, err_var, constraint, env, region, inputs.failure_expr))) |result| return .{ .done = result };
             }
         } else {
             // Mirrors the parse side: `encode_key_start` is what admits a key
@@ -71410,11 +71463,11 @@ fn stepDerivedEncodeNominal(
             frame.stage = .dict_key;
             return .{ .child = .{ .var_ = args.key } };
         }
-        if (derivedCodecFailed(try self.validateDictToListMethod(nominal_var, nominal, args.key, args.value, route, constraint, env, region))) |result| return .{ .done = result };
+        if (derivedCodecFailed(try self.validateDictToListMethod(nominal_var, nominal, args.key, args.value, route, env, region))) |result| return .{ .done = result };
         return component(args.value);
     }
     if (try self.nullTryInfoFromNominal(nominal)) |info| {
-        if (derivedCodecFailed(try self.validateEncodeFormatMethod(encoding_var, state_var, state_var, .null, err_var, constraint, env, region))) |result| return .{ .done = result };
+        if (derivedCodecFailed(try self.validateEncodeFormatMethod(encoding_var, state_var, state_var, .null, err_var, constraint, env, region, inputs.failure_expr))) |result| return .{ .done = result };
         return component(info.ok_var);
     }
     if ((try self.missingTryInfoFromNominal(nominal)) != null) return .{ .done = .unsupported };
@@ -71431,7 +71484,7 @@ fn stepDerivedEncodeNominal(
         self.cir,
         self.cir.idents.encoder_for,
     ) orelse {
-        return .{ .done = try self.reportDerivedParseMissingMethod(nominal_var, self.cir.idents.encoder_for, constraint, env) };
+        return .{ .done = try self.reportDerivedCodecMissingMethod(nominal_var, self.cir.idents.encoder_for, constraint, env, inputs.failure_expr) };
     };
 
     const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, err_var), env, region);
@@ -71443,6 +71496,7 @@ fn stepDerivedEncodeNominal(
     const result = try self.unifyInContext(method_var, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(nominal_var),
+            .source_region = self.constraintOwnerRegion(inputs.failure_expr),
             .dispatcher_name = nominal.ident.ident_idx,
             .method_name = constraint.fn_name,
         },
@@ -71501,12 +71555,13 @@ fn validateDerivedEncodeRecordMethods(
     constraint: StaticDispatchConstraint,
     env: *Env,
     region: Region,
+    failure_expr: ?CIR.Expr.Idx,
     has_fields: bool,
     walk: *const DerivedCodecWalk,
 ) Allocator.Error!DerivedParseValidation {
-    if (derivedCodecFailed(try self.validateEncodeFormatMethod(encoding_var, state_var, record_var, .record, err_var, constraint, env, region))) |result| return result;
+    if (derivedCodecFailed(try self.validateEncodeFormatMethod(encoding_var, state_var, record_var, .record, err_var, constraint, env, region, failure_expr))) |result| return result;
     if (has_fields) {
-        if (derivedCodecFailed(try self.validateRenameFieldMethod(encoding_var, constraint, env, region, null, walk))) |result| return result;
+        if (derivedCodecFailed(try self.validateRenameFieldMethod(encoding_var, constraint, env, region, failure_expr, walk))) |result| return result;
     }
     return .ok;
 }
@@ -72478,7 +72533,7 @@ fn literalTypeComesFromReportedExpr(self: *Self, dispatcher_var: Var, constraint
 }
 
 /// The source region of a failed obligation's owning expression, where the
-/// violation is reported. Computed only once a failure is being reported.
+/// violation is reported.
 fn constraintOwnerRegion(self: *Self, owner_expr: ?CIR.Expr.Idx) ?Region {
     const expr_idx = owner_expr orelse return null;
     return self.cir.store.getExprRegion(expr_idx);
