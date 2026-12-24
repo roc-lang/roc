@@ -1872,7 +1872,28 @@ const unique_seamless_slice_in_place_ops_stdout =
     "wide wide 0 padded out to stay on the heap | wide 6 padded out to stay on the heap\n" ++
     "upd upd string 2 padded out to stay on the heap [edited] | upd string 2 padded out to stay on the heap 200\n";
 
+const issue_13911_shared_closure_list_two_extensions_stdout =
+    "first at 1: [True, False, False]\n" ++
+    "first at 2: [False, True, False]\n" ++
+    "first at 7: [False, False, True]\n" ++
+    "second at 1: [True, False, False]\n" ++
+    "second at 2: [False, True, False]\n" ++
+    "second at 6: [False, False, True]\n";
+
+const issue_13911_shared_closures_in_nominal_stdout =
+    "first at 1: [True, False, False]\n" ++
+    "first at 7: [False, False, True]\n" ++
+    "second at 1: [True, False, False]\n" ++
+    "second at 6: [False, False, True]\n";
+
 const echo_cases = [_]CliCase{
+    .{ .id = 0, .suite = .echo, .name = "issue 13911: closures in a nominal's backing extended in two places call their own bodies (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_13911_shared_closures_in_nominal.roc", .stdout_exact = issue_13911_shared_closures_in_nominal_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13911: closures in a nominal's backing extended in two places call their own bodies (size, --specialize=yes)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size", "--specialize=yes" }, .roc_file = "test/echo/issue_13911_shared_closures_in_nominal.roc", .stdout_exact = issue_13911_shared_closures_in_nominal_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13911: closures in a nominal's backing extended in two places call their own bodies (speed, --specialize=yes)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed", "--specialize=yes" }, .roc_file = "test/echo/issue_13911_shared_closures_in_nominal.roc", .stdout_exact = issue_13911_shared_closures_in_nominal_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13911: a top-level closure list extended in two places calls each closure's own body (interpreter, --specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=yes" }, .roc_file = "test/echo/issue_13911_shared_closure_list_two_extensions.roc", .stdout_exact = issue_13911_shared_closure_list_two_extensions_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13911: a top-level closure list extended in two places calls each closure's own body (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_13911_shared_closure_list_two_extensions.roc", .stdout_exact = issue_13911_shared_closure_list_two_extensions_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13911: a top-level closure list extended in two places calls each closure's own body (size, --specialize=yes)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size", "--specialize=yes" }, .roc_file = "test/echo/issue_13911_shared_closure_list_two_extensions.roc", .stdout_exact = issue_13911_shared_closure_list_two_extensions_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13911: a top-level closure list extended in two places calls each closure's own body (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/issue_13911_shared_closure_list_two_extensions.roc", .stdout_exact = issue_13911_shared_closure_list_two_extensions_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "List.keep_if over a seamless slice proven unique releases each item once (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/keep_if_over_unique_seamless_slice.roc", .stdout_exact = keep_if_over_unique_seamless_slice_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "List.keep_if over a seamless slice proven unique releases each item once (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/keep_if_over_unique_seamless_slice.roc", .stdout_exact = keep_if_over_unique_seamless_slice_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "List.keep_if over a seamless slice proven unique releases each item once (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/keep_if_over_unique_seamless_slice.roc", .stdout_exact = keep_if_over_unique_seamless_slice_stdout } } },
