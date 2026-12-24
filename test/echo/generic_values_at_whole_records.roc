@@ -64,14 +64,14 @@ captured = |a, b| {
 }
 
 flip : U64, { w : U16, ..r }, { w : U16, ..r } -> Str
-flip = |n, a, b| if n == 0 "" else "${value(a)}${literal(b)};${flop(n - 1, b, a)}"
+flip = |n, a, b| if (n == 0) "" else "${value(a)}${literal(b)};${flop(n - 1, b, a)}"
 
 flop : U64, { w : U16, ..r }, { w : U16, ..r } -> Str
-flop = |n, a, b| if n == 0 "" else "${literal(a)}${value(b)};${flip(n - 1, b, a)}"
+flop = |n, a, b| if (n == 0) "" else "${literal(a)}${value(b)};${flip(n - 1, b, a)}"
 
 main! = |args| {
 	pad : Pad(U64)
-	pad = { x: 1, w: if args.len() == 0 2 else 3 }
+	pad = { x: 1, w: if (args.len() == 0) 2 else 3 }
 	small : Pad(U8)
 	small = { x: 1, w: 4 }
 	plain = { x: 1.U8, w: 5.U16 }

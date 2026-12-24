@@ -20,14 +20,14 @@ in_tag = |a, b| "${Str.inspect(a)} ${Str.inspect(b)}"
 
 # The body makes these one type, so they are one row node.
 pick : { w : U16, ..r }, { w : U16, ..r } -> { w : U16, ..r }
-pick = |a, b| if a.w == 2 b else a
+pick = |a, b| if (a.w == 2) b else a
 
 captured : { w : U16, ..r }, { w : U16, ..r } -> ({} -> Str)
 captured = |a, b| |{}| "${Str.inspect(a)}${Str.inspect(b)}"
 
 main! = |args| {
 	pad : Pad
-	pad = { x: 1, w: if args.len() == 0 2 else 3 }
+	pad = { x: 1, w: if (args.len() == 0) 2 else 3 }
 	plain = { x: 1.U8, w: 5.U16 }
 
 	local : { w : U16, ..r }, { w : U16, ..r } -> Str

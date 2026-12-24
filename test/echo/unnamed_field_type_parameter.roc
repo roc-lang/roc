@@ -4,16 +4,19 @@ Ph(p) := { x : U8, _ : p, w : U16 }.{
 	skip : Ph(p) -> Str
 	skip = |_| "<ph>"
 }
+
 Wrap(p) := { ph : Ph(p), n : U8 }.{
 	skip : Wrap(p) -> Str
 	skip = |_| "<wrap>"
 }
+
 Many(p) := { x : U8, _ : List(p), w : U16 }.{
 	skip : Many(p) -> Str
 	skip = |_| "<many>"
 }
+
 main! = |args| {
-	w = if args.len() == 0 2.U16 else 3
+	w = if (args.len() == 0) 2.U16 else 3
 	a : Ph(U8)
 	a = { x: 1, w }
 	b : Ph(U64)

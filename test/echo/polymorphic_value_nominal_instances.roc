@@ -12,21 +12,33 @@ Color := [Red, Blue].{
 	to_inspect = |_| "<color>"
 }
 
+# An opaque type without a `to_inspect` hides its fields.
+Sealed :: { x : U8, w : U16 }.{
+	make : U16 -> Sealed
+	make = |w| { x: 1, w }
+}
+
 Outer := { pad : Pad(U8), tail : U64 }
 
 read = { f: |p| p.w }
 
 show = { f: |p| "${p.w.to_str()} ${Str.inspect(p)}" }
 
-
 both = { f: |p| (p, p.w) }
 
-tag = { f: |c| match c {
-	Red => "red ${Str.inspect(c)}"
-	_ => "other ${Str.inspect(c)}"
-} }
+tag = {
+	f: |c| match c {
+		Red => "red ${Str.inspect(c)}"
+		_ => "other ${Str.inspect(c)}"
+	},
+}
 
 deep = { f: |o| (o.pad.w, Str.inspect(o.pad)) }
+
+# A function made by a call.
+labeled = |prefix| |p| "${prefix}${p.w.to_str()}${Str.inspect(p)}"
+
+named = labeled("n")
 
 { first, second } = { first: |p| "${p.w.to_str()}${Str.inspect(p)}", second: 1.U8 }
 
@@ -47,10 +59,10 @@ small = { x: 1, w: 2 }
 main! = |args| {
 	n = args.len()
 	big : Pad(U64)
-	big = { x: 3, w: if n == 0 4 else 5 }
+	big = { x: 3, w: if (n == 0) 4 else 5 }
 	plain = { w: 7.U16, z: "z" }
 	red : Color
-	red = if n == 0 Red else Blue
+	red = if (n == 0) Red else Blue
 	outer : Outer
 	outer = { pad: small, tail: n }
 
@@ -62,5 +74,6 @@ main! = |args| {
 	echo!("${(tag.f)(red)} ${(tag.f)(Green)}\n")
 	echo!("${Str.inspect((deep.f)(outer))}\n")
 	echo!("${first(small)} ${first(big)} ${first({ w: 5.U16, z: second })}\n")
+	echo!("${named(small)} ${named(big)} ${named(plain)} ${named(Sealed.make(3))}\n")
 	Ok({})
 }

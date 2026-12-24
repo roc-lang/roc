@@ -46,7 +46,7 @@ main! = |args| {
 
 	# Results closed at a use, or lifted into a nominal there.
 	pick = |k| {
-		c = if k == n Red else Blue
+		c = if (k == n) Red else Blue
 		(c, Str.inspect(c))
 	}
 	mk = |x| {
@@ -68,8 +68,8 @@ main! = |args| {
 	echo!("${Str.inspect(eq(a, { x: 3, w: 2 }))} ${Str.inspect(eq({ x: 1.U8, z: 1.U8 }, { x: 1, z: 2 }))}\n")
 
 	# Recursion, and a rest pattern.
-	loop = |p, k| if k == n Str.inspect(p) else loop(p, k - 1)
-	walk = |p, k, acc| if k == n (p.w, p, acc) else walk(p, k - 1, acc + p.w)
+	loop = |p, k| if (k == n) Str.inspect(p) else loop(p, k - 1)
+	walk = |p, k, acc| if (k == n) (p.w, p, acc) else walk(p, k - 1, acc + p.w)
 	split = |p| {
 		{ w, ..rest } = p
 		(w, Str.inspect(rest), Str.inspect(p))

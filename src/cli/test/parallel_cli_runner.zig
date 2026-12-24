@@ -430,6 +430,7 @@ const polymorphic_value_nominal_instances_stdout =
     \\red <color> other Green
     \\(2, "<pad 2>")
     \\2<pad 2> 4<pad 4> 5{ w: 5, z: 1 }
+    \\n2<pad 2> n4<pad 4> n7{ w: 7, z: "z" } n3<opaque>
     \\
 ;
 
