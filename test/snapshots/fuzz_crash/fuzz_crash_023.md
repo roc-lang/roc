@@ -1199,17 +1199,6 @@ DECLARATION HAS NO VALUE - fuzz_crash_023.md:201:1:201:25
 			(line-break)
 			(reflow "These can never match! Either the pattern or expression has a problem.")))
 	(report
-		(severity warning)
-		(title "Declaration Has No Value")
-		(region (start 178 47) (end 178 71))
-		(headline
-			(reflow "This declaration has a type annotation but no implementation."))
-		(document
-			(source-region (file "fuzz_crash_023.md") (start 178 47) (end 178 71) (annotation error) (line-text "\trecord = { foo: 123, bar: \"Hello\", ;az: tag, qux: Ok(world), punned }"))
-			(line-break)
-			(line-break)
-			(reflow "Add a value body here, or put hosted functions in a platform type mod so they are published through the host boundary.")))
-	(report
 		(severity runtime_error)
 		(title "Too Few Args")
 		(region (start 155 2) (end 157 3))
@@ -2299,11 +2288,6 @@ expect {
 				(p-assign (ident "b")))
 			(e-runtime-error (tag "erroneous_value_expr"))))
 	(d-let
-		(p-assign (ident "qux"))
-		(e-runtime-error (tag "erroneous_value_expr"))
-		(annotation
-			(ty-malformed)))
-	(d-let
 		(p-assign (ident "main!"))
 		(e-runtime-error (tag "erroneous_value_expr"))
 		(annotation
@@ -2456,7 +2440,6 @@ expect {
 		(patt (type "Bool -> d where [d.from_numeral : Numeral -> Try(d, [InvalidNumeral(Str)])]"))
 		(patt (type "U64 -> U64"))
 		(patt (type "[Blue, Green, Red, ..d], _arg -> e where [d.is_eq : d, d -> Bool, e.from_numeral : Numeral -> Try(e, [InvalidNumeral(Str)])]"))
-		(patt (type "Error"))
 		(patt (type "List(Error) -> Try({}, _d)"))
 		(patt (type "{}"))
 		(patt (type "Error")))
@@ -2503,7 +2486,6 @@ expect {
 		(expr (type "Bool -> d where [d.from_numeral : Numeral -> Try(d, [InvalidNumeral(Str)])]"))
 		(expr (type "U64 -> U64"))
 		(expr (type "[Blue, Green, Red, ..d], _arg -> e where [d.is_eq : d, d -> Bool, e.from_numeral : Numeral -> Try(e, [InvalidNumeral(Str)])]"))
-		(expr (type "Error"))
 		(expr (type "List(Error) -> Try({}, _d)"))
 		(expr (type "{}"))
 		(expr (type "Error"))))
