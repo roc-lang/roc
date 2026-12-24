@@ -220,6 +220,7 @@ pub const Tag = enum {
     diag_ident_not_in_scope,
     diag_read_uninitialized_var,
     diag_self_referential_definition,
+    diag_reference_cycle,
     diag_circular_value_definition,
     diag_local_reference_before_definition,
     diag_mutually_recursive_local_definitions,

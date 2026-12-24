@@ -465,6 +465,7 @@ const copied_diagnostic_shapes = [_]DiagnosticShape{
     .{ .cir = "ident_not_in_scope", .tag = .diag_ident_not_in_scope, .payload = "diag_two_idents", .names = &.{ "ident", "suggestion" } },
     .{ .cir = "read_uninitialized_var", .tag = .diag_read_uninitialized_var, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "self_referential_definition", .tag = .diag_self_referential_definition, .payload = "diag_single_ident", .names = &.{"ident"} },
+    .{ .cir = "reference_cycle", .tag = .diag_reference_cycle, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "circular_value_definition", .tag = .diag_circular_value_definition, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "local_reference_before_definition", .tag = .diag_local_reference_before_definition, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "erroneous_value_use", .tag = .diag_erroneous_value_use, .payload = "diag_single_ident", .names = &.{"ident"} },
@@ -1040,6 +1041,7 @@ const DiagnosticNodeTag = enum {
     diag_ident_not_in_scope,
     diag_read_uninitialized_var,
     diag_self_referential_definition,
+    diag_reference_cycle,
     diag_circular_value_definition,
     diag_local_reference_before_definition,
     diag_mutually_recursive_local_definitions,
@@ -1630,7 +1632,7 @@ pub fn deinit(store: *NodeStore) void {
 /// when adding/removing variants from ModuleEnv unions. Update these when modifying the unions.
 ///
 /// Count of the diagnostic nodes in the ModuleEnv
-pub const MODULEENV_DIAGNOSTIC_NODE_COUNT = 101;
+pub const MODULEENV_DIAGNOSTIC_NODE_COUNT = 102;
 /// Count of the expression nodes in the ModuleEnv
 pub const MODULEENV_EXPR_NODE_COUNT = 59;
 /// Count of the statement nodes in the ModuleEnv
@@ -5925,6 +5927,7 @@ pub fn addDiagnosticUnregistered(store: *NodeStore, reason: CIR.Diagnostic) Allo
         .ident_not_in_scope,
         .read_uninitialized_var,
         .self_referential_definition,
+        .reference_cycle,
         .circular_value_definition,
         .local_reference_before_definition,
         .mutually_recursive_local_definitions,
@@ -6121,6 +6124,7 @@ pub fn getDiagnostic(store: *const NodeStore, diagnostic: CIR.Diagnostic.Idx) CI
         .diag_ident_not_in_scope,
         .diag_read_uninitialized_var,
         .diag_self_referential_definition,
+        .diag_reference_cycle,
         .diag_circular_value_definition,
         .diag_local_reference_before_definition,
         .diag_mutually_recursive_local_definitions,

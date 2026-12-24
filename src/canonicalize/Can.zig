@@ -6949,6 +6949,34 @@ fn endDefiningBoundVars(self: *Self, saved: ?DataSpan) void {
     self.defining_bound_vars = saved;
 }
 
+/// Suspend the eager initialization context for a lambda body. The lambda runs
+/// only once called, so its body may mention names whose definitions are still
+/// in progress; `isEnclosingUnfinishedLocal` finds those that would make the
+/// value being defined hold a reference to itself.
+fn suspendDefiningBoundVars(self: *Self) Allocator.Error!?DataSpan {
+    const saved = self.defining_bound_vars;
+    if (saved) |span| {
+        // A singleton context has no index entry until something needs one.
+        if (span.len == 1) {
+            const bound = self.scratch_defining_bound_vars.sliceFromSpan(span)[0];
+            try self.defining_bound_positions.put(self.env.gpa, bound, span.start);
+        }
+    }
+    self.defining_bound_vars = null;
+    return saved;
+}
+
+/// Whether `pattern_idx` is a block-local value whose own initializer contains
+/// the lambda being canonicalized. The lambda would capture the value while the
+/// value holds the lambda, which is a reference cycle. A module-level value is
+/// not captured, so a function inside it may refer to it.
+fn isEnclosingUnfinishedLocal(self: *Self, pattern_idx: Pattern.Idx) bool {
+    const suspended_end = if (self.defining_bound_vars) |span| span.start else self.scratch_defining_bound_vars.top();
+    if (suspended_end == 0) return false;
+    const position = self.defining_bound_positions.get(pattern_idx) orelse return false;
+    return position < suspended_end and !self.isGloballyResolvablePattern(pattern_idx);
+}
+
 /// Whether the binding is unfinished in this eager initialization context.
 fn isDefiningBoundVar(self: *Self, pattern_idx: Pattern.Idx) bool {
     const span = self.defining_bound_vars orelse return false;
@@ -9286,10 +9314,17 @@ fn canonicalizedRuntimeErrorExpr(self: *Self, diagnostic: Diagnostic) std.mem.Al
 
 fn canonicalizedLocalLookup(
     self: *Self,
+    ident: Ident.Idx,
     pattern_idx: Pattern.Idx,
     region: Region,
 ) std.mem.Allocator.Error!CanonicalizedExpr {
     try self.used_patterns.put(pattern_idx, {});
+    if (self.isEnclosingUnfinishedLocal(pattern_idx)) {
+        return try self.canonicalizedMalformedExpr(Diagnostic{ .reference_cycle = .{
+            .ident = ident,
+            .region = region,
+        } });
+    }
 
     const expr_idx = try self.env.addExpr(CIR.Expr{ .e_lookup_local = .{
         .pattern_idx = pattern_idx,
@@ -9517,7 +9552,7 @@ fn canonicalizeQualifiedIdentExpr(
                     .region = region,
                 } }) };
             }
-            return .{ .expr = try self.canonicalizedLocalLookup(found_pattern_idx, region) };
+            return .{ .expr = try self.canonicalizedLocalLookup(qualified_ident, found_pattern_idx, region) };
         },
         .not_found => {},
     }
@@ -9756,7 +9791,7 @@ fn canonicalizeTypeAssociatedLookup(
 
     switch (self.scopeLookup(.ident, type_qualified_idx)) {
         .found => |found_pattern_idx| {
-            return try self.canonicalizedLocalLookup(found_pattern_idx, region);
+            return try self.canonicalizedLocalLookup(type_qualified_idx, found_pattern_idx, region);
         },
         .not_found => {
             return try self.canonicalizedMalformedExpr(Diagnostic{ .nested_value_not_found = .{
@@ -9968,7 +10003,7 @@ fn canonicalizeUnqualifiedIdentExpr(
                 }
             }
 
-            return try self.canonicalizedLocalLookup(found_pattern_idx, region);
+            return try self.canonicalizedLocalLookup(ident, found_pattern_idx, region);
         },
         .not_found => return try self.canonicalizeUnboundUnqualifiedIdentExpr(ident, region),
     }
@@ -10138,7 +10173,7 @@ fn canonicalizeUnboundUnqualifiedIdentExpr(
     };
 
     try self.markGloballyResolvablePattern(ref_pattern_idx);
-    return try self.canonicalizedLocalLookup(ref_pattern_idx, region);
+    return try self.canonicalizedLocalLookup(ident, ref_pattern_idx, region);
 }
 
 fn resolveTryNominalTarget(self: *Self) std.mem.Allocator.Error!TryNominalTarget {
@@ -13458,8 +13493,7 @@ fn runExprKernel(
                     const saved_loop_depth = self.loop_depth;
                     self.loop_depth = 0;
 
-                    const saved_defining_bound_vars = self.defining_bound_vars;
-                    self.defining_bound_vars = null;
+                    const saved_defining_bound_vars = try self.suspendDefiningBoundVars();
 
                     try stacks.push(.finish_lambda, frame_allocator, .{
                         .region = region,

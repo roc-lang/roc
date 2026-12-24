@@ -2434,6 +2434,32 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
 
             break :blk report;
         },
+        .reference_cycle => |data| blk: {
+            const region_info = self.calcRegionInfo(data.region);
+            const ident_name = self.getIdent(data.ident);
+
+            var report = try Report.init(allocator, "Reference Cycle", "", .runtime_error, .source);
+            const owned_ident = try report.addOwnedString(ident_name);
+            const example = try std.fmt.allocPrint(allocator, "{s} = |arg| ...", .{ident_name});
+            defer allocator.free(example);
+            const owned_example = try report.addOwnedString(example);
+            try report.headline.addReflowingText("The value ");
+            try report.headline.addUnqualifiedSymbol(owned_ident);
+            try report.headline.addReflowingText(" is referenced by a function inside its own definition.");
+            try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
+            try report.document.addLineBreak();
+            try report.document.addReflowingText("If this were allowed, ");
+            try report.document.addUnqualifiedSymbol(owned_ident);
+            try report.document.addReflowingText(" could hold a reference to itself, and Roc values can't form reference cycles. A local definition can only refer to itself if it is a function, like this:");
+            try report.document.addLineBreaks(2);
+            try report.document.addCodeBlock(owned_example);
+            try report.document.addLineBreaks(2);
+            try report.document.addReflowingText("If you want a recursive function, define it on its own first, and then use it in ");
+            try report.document.addUnqualifiedSymbol(owned_ident);
+            try report.document.addReflowingText(".");
+
+            break :blk report;
+        },
         .circular_value_definition => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
             const ident_name = self.getIdent(data.ident);

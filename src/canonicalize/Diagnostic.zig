@@ -115,6 +115,13 @@ pub const Diagnostic = union(enum) {
         ident: Ident.Idx,
         region: Region,
     },
+    /// A function inside a block-local value refers to that value, so the value
+    /// would hold a reference to itself.
+    /// For example: `t = { call: |{}| t }` or `count = same(|n| count(n - 1))`.
+    reference_cycle: struct {
+        ident: Ident.Idx,
+        region: Region,
+    },
     /// A top-level non-function value participates in a recursive SCC.
     /// Only function values may be recursive.
     circular_value_definition: struct {
@@ -583,6 +590,7 @@ pub const Diagnostic = union(enum) {
             .ident_not_in_scope => |d| d.region,
             .read_uninitialized_var => |d| d.region,
             .self_referential_definition => |d| d.region,
+            .reference_cycle => |d| d.region,
             .circular_value_definition => |d| d.region,
             .local_reference_before_definition => |d| d.region,
             .mutually_recursive_local_definitions => |d| d.region,
