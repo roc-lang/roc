@@ -252,34 +252,35 @@ test "unfinished binding contexts restore after lambdas without rejecting old va
     _ = try env.canonicalizeExpr();
     const diagnostics = try env.getDiagnostics();
     defer testing.allocator.free(diagnostics);
-    var self_references: usize = 0;
-    var cycles: usize = 0;
+    var count: usize = 0;
     for (diagnostics) |diagnostic| {
-        if (diagnostic == .self_referential_definition) self_references += 1;
-        if (diagnostic == .reference_cycle) cycles += 1;
+        if (diagnostic == .self_referential_definition) count += 1;
     }
-    try testing.expectEqual(@as(usize, 1), self_references);
-    try testing.expectEqual(@as(usize, 1), cycles);
+    try testing.expectEqual(@as(usize, 1), count);
+    try testing.expectEqual(@as(usize, 1), rejectedReferenceCycles(&env));
 }
 
-/// The number of names `source` reports as reference cycles. Every diagnostic
-/// must be one, and canonicalizing must leave no definition in progress.
+/// The number of references `source` rejects as reference cycles, which
+/// checking reports. Canonicalizing must report nothing itself and leave no
+/// definition in progress.
 fn referenceCycleCount(source: []const u8) ScopingTestError!usize {
     var env = try TestEnv.init(source);
     defer env.deinit();
     _ = try env.canonicalizeExpr();
     const diagnostics = try env.getDiagnostics();
     defer testing.allocator.free(diagnostics);
-    var count: usize = 0;
-    for (diagnostics) |diagnostic| {
-        if (diagnostic == .reference_cycle) {
-            count += 1;
-        } else {
-            std.debug.print("Unexpected {s} in:\n{s}\n", .{ @tagName(diagnostic), source });
-        }
-    }
-    try testing.expectEqual(diagnostics.len, count);
+    for (diagnostics) |diagnostic| std.debug.print("Unexpected {s} in:\n{s}\n", .{ @tagName(diagnostic), source });
+    try testing.expectEqual(@as(usize, 0), diagnostics.len);
     try testing.expectEqual(@as(u32, 0), env.can.defining_bound_positions.count());
+    return rejectedReferenceCycles(&env);
+}
+
+fn rejectedReferenceCycles(env: *const TestEnv) usize {
+    const nodes = &env.module_env.store.nodes;
+    var count: usize = 0;
+    for (0..nodes.len()) |raw| {
+        if (nodes.get(@fromBackingInt(@intCast(raw))).tag == .diag_reference_cycle) count += 1;
+    }
     return count;
 }
 

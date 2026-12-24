@@ -126,6 +126,8 @@ const DerivedCodecOpenRecord = problem_mod.DerivedCodecOpenRecord;
 const EffectfulDefaultValue = problem_mod.EffectfulDefaultValue;
 const RecursiveDefaultValue = problem_mod.RecursiveDefaultValue;
 const CircularValueDefinition = problem_mod.CircularValueDefinition;
+const InvalidRecursion = problem_mod.InvalidRecursion;
+const ReferenceCycle = problem_mod.ReferenceCycle;
 const LiteralDefaulted = problem_mod.LiteralDefaulted;
 
 // Generic errors
@@ -1195,6 +1197,8 @@ pub const ReportBuilder = struct {
             .default_constrains_type_parameter => |data| return self.buildDefaultConstrainsTypeParameterReport(data),
             .recursive_default_value => |data| return self.buildRecursiveDefaultValueReport(data),
             .circular_value_definition => |data| return self.buildCircularValueDefinitionReport(data),
+            .invalid_recursion => |data| return self.buildInvalidRecursionReport(data),
+            .reference_cycle => |data| return self.buildReferenceCycleReport(data),
             .literal_defaulted => |data| return self.buildLiteralDefaultedReport(data),
             .non_exhaustive_match => |data| return self.buildNonExhaustiveMatchReport(data),
             .non_exhaustive_destructure => |data| return self.buildNonExhaustiveDestructureReport(data),
@@ -4405,6 +4409,104 @@ pub const ReportBuilder = struct {
         try report.document.addReflowingText("Only functions can be recursive. Non-function top-level values must be fully computable without depending on themselves through other values.");
         try report.document.addLineBreaks(2);
         try self.addSourceHighlightRegion(&report, data.region);
+
+        return report;
+    }
+
+    fn buildInvalidRecursionReport(self: *Self, data: InvalidRecursion) Allocator.Error!Report {
+        var report = try Report.init(self.gpa, "Invalid Recursion", "", .runtime_error, .source);
+        errdefer report.deinit();
+
+        const owned_ident = try report.addOwnedString(self.can_ir.getIdent(data.ident));
+        try report.headline.addReflowingText("The function ");
+        try report.headline.addUnqualifiedSymbol(owned_ident);
+        try report.headline.addReflowingText(if (data.called) " calls itself" else " refers to itself");
+        try report.headline.addReflowingText(", but it is not defined using a plain lambda.");
+
+        try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
+        try report.document.addLineBreak();
+        try report.document.addReflowingText("Recursive functions must always be defined as plain lambdas.");
+
+        if (data.wrapping != .unavailable) {
+            const definition = self.source[data.definition.start.offset..data.definition.end.offset];
+            // A definition of several lines is named rather than repeated.
+            const elided = std.mem.findScalar(u8, definition, '\n') != null;
+
+            var example: std.ArrayList(u8) = .empty;
+            defer example.deinit(self.gpa);
+            var arguments: std.ArrayList(u8) = .empty;
+            defer arguments.deinit(self.gpa);
+            try self.appendUnusedArgumentNames(&arguments, data.arity);
+            const parenthesized = elided or data.wrapping == .parenthesized;
+            try example.print(self.gpa, "{s} = |{s}| {s}{s}{s}({s})", .{
+                owned_ident,
+                arguments.items,
+                if (parenthesized) "(" else "",
+                if (elided) "..." else definition,
+                if (parenthesized) ")" else "",
+                arguments.items,
+            });
+
+            try report.document.addLineBreaks(2);
+            try report.document.addAnnotated("Tip:", .underline);
+            try report.document.addReflowingText(switch (data.arity) {
+                0 => " Wrap the definition in a lambda that calls it, like this:",
+                1 => " Wrap the definition in a lambda that passes its argument on, like this:",
+                else => " Wrap the definition in a lambda that passes its arguments on, like this:",
+            });
+            try report.document.addLineBreaks(2);
+            try report.document.addCodeBlock(try report.addOwnedString(example.items));
+            try report.document.addLineBreaks(2);
+            if (elided) {
+                try report.document.addReflowingText("Here, ");
+                try report.document.addInlineCode("...");
+                try report.document.addReflowingText(" stands for the current definition. ");
+            }
+            try report.document.addReflowingText("Note that the code inside the new lambda will run again every time ");
+            try report.document.addUnqualifiedSymbol(owned_ident);
+            try report.document.addReflowingText(" is called.");
+        }
+
+        return report;
+    }
+
+    /// Appends `count` comma-separated argument names the module uses nowhere.
+    fn appendUnusedArgumentNames(self: *const Self, out: *std.ArrayList(u8), count: u32) Allocator.Error!void {
+        var name_buf: [16]u8 = undefined;
+        var appended: u32 = 0;
+        // Several arguments are numbered from 1; a lone one needs no number.
+        var number: u32 = if (count == 1) 0 else 1;
+        while (appended < count) : (number += 1) {
+            const name = if (number == 0) "arg" else std.fmt.bufPrint(&name_buf, "arg{d}", .{number}) catch unreachable; // `arg` and a u32 fit in 16 bytes
+            if (self.can_ir.common.findIdent(name) != null) continue;
+            if (appended != 0) try out.appendSlice(self.gpa, ", ");
+            try out.appendSlice(self.gpa, name);
+            appended += 1;
+        }
+    }
+
+    fn buildReferenceCycleReport(self: *Self, data: ReferenceCycle) Allocator.Error!Report {
+        var report = try Report.init(self.gpa, "Reference Cycle", "", .runtime_error, .source);
+        errdefer report.deinit();
+
+        const owned_ident = try report.addOwnedString(self.can_ir.getIdent(data.ident));
+        try report.headline.addReflowingText("The value ");
+        try report.headline.addUnqualifiedSymbol(owned_ident);
+        try report.headline.addReflowingText(" is referenced by a function inside its own definition.");
+
+        try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
+        try report.document.addLineBreak();
+        try report.document.addReflowingText("If this were allowed, ");
+        try report.document.addUnqualifiedSymbol(owned_ident);
+        try report.document.addReflowingText(" could hold a reference to itself, and Roc values can't form reference cycles. A local definition can only refer to itself if it is a function, like this:");
+        try report.document.addLineBreaks(2);
+        const example = try std.fmt.allocPrint(self.gpa, "{s} = |arg| ...", .{owned_ident});
+        defer self.gpa.free(example);
+        try report.document.addCodeBlock(try report.addOwnedString(example));
+        try report.document.addLineBreaks(2);
+        try report.document.addReflowingText("If you want a recursive function, define it on its own first, and then use it in ");
+        try report.document.addUnqualifiedSymbol(owned_ident);
+        try report.document.addReflowingText(".");
 
         return report;
     }

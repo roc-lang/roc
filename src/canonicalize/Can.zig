@@ -9320,8 +9320,9 @@ fn canonicalizedLocalLookup(
 ) std.mem.Allocator.Error!CanonicalizedExpr {
     try self.used_patterns.put(pattern_idx, {});
     if (self.isEnclosingUnfinishedLocal(pattern_idx)) {
-        return try self.canonicalizedMalformedExpr(Diagnostic{ .reference_cycle = .{
+        return try self.canonicalizedRuntimeErrorExpr(Diagnostic{ .reference_cycle = .{
             .ident = ident,
+            .pattern = pattern_idx,
             .region = region,
         } });
     }

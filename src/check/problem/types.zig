@@ -146,6 +146,8 @@ pub const Problem = union(enum) {
     default_constrains_type_parameter: DefaultConstrainsTypeParameter,
     recursive_default_value: RecursiveDefaultValue,
     circular_value_definition: CircularValueDefinition,
+    invalid_recursion: InvalidRecursion,
+    reference_cycle: ReferenceCycle,
     literal_defaulted: LiteralDefaulted,
     non_exhaustive_match: NonExhaustiveMatch,
     non_exhaustive_destructure: NonExhaustiveDestructure,
@@ -698,6 +700,40 @@ pub const RecursiveDefaultValue = struct {
 /// after type-directed dispatch targets have resolved.
 pub const CircularValueDefinition = struct {
     ident: Ident.Idx,
+    region: base.Region,
+};
+
+/// A local definition whose value is a function refers to itself from a
+/// function inside it, but is not itself a lambda.
+pub const InvalidRecursion = struct {
+    ident: Ident.Idx,
+    /// The first reference to `ident` inside its definition.
+    region: base.Region,
+    /// Whether that reference is called.
+    called: bool,
+    /// The definition's right-hand side.
+    definition: base.Region,
+    arity: u32,
+    wrapping: Wrapping,
+
+    /// How a lambda around the definition can pass its arguments on to it.
+    pub const Wrapping = enum {
+        /// The definition can be called as written.
+        direct,
+        /// The definition has to be parenthesized to be called.
+        parenthesized,
+        /// Evaluating the definition performs effects or returns from the
+        /// enclosing function, so moving it into a lambda changes what the
+        /// program does.
+        unavailable,
+    };
+};
+
+/// A function inside a local value's definition refers to that value, which
+/// is not a function.
+pub const ReferenceCycle = struct {
+    ident: Ident.Idx,
+    /// The first reference to `ident` inside its definition.
     region: base.Region,
 };
 

@@ -596,6 +596,10 @@ local_value_processing_ptrns: collections.DenseMapUnmanaged(CIR.Pattern.Idx, voi
 /// (`rejectSettledInfiniteTypes`).
 local_binding_roots: std.ArrayListUnmanaged(LocalBindingRoot) = .empty,
 
+/// Every reference canonicalization rejected as a reference cycle, in check
+/// order. Reported once types settle (`reportSelfReferences`).
+self_references: std.ArrayListUnmanaged(SelfReference) = .empty,
+
 /// Every capture slot declaration of a diagrammed `expect`
 /// (`ModuleEnv.expectSlotDeclUnit`), in solve order. A slot binds no
 /// source name, so it is no binding root: a cycle in a captured value's type
@@ -2105,6 +2109,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .local_processing_ptrns = .lexical,
     .local_value_processing_ptrns = .lexical,
     .local_binding_roots = .settled,
+    .self_references = .settled,
     .expect_slot_decls = .settled,
     .expect_value_captures = .settled,
     .enclosing_func_name = .lexical,
@@ -3688,6 +3693,19 @@ const LocalBindingRoot = struct {
         statement: CIR.Statement.Idx,
         expr: CIR.Expr.Idx,
     },
+};
+
+/// A reference to a local value from a function inside the value's own
+/// definition (`CIR.Diagnostic.reference_cycle`).
+const SelfReference = struct {
+    /// The rejected reference.
+    expr: CIR.Expr.Idx,
+    ident: Ident.Idx,
+    /// The value's binder.
+    pattern: CIR.Pattern.Idx,
+    /// The definition, when it binds `pattern` alone. Null for a name that is
+    /// one part of a destructured definition.
+    definition: ?struct { expr: CIR.Expr.Idx, performs_effects: bool } = null,
 };
 
 const LocalDefProcessed = struct {
@@ -6848,6 +6866,83 @@ fn rejectCapturingMethods(self: *Self) Allocator.Error!void {
         try self.markErroneousValueExpr(method.expr);
         try self.markErroneousValuePattern(pattern);
     }
+}
+
+/// Report each local value a function inside its own definition refers to,
+/// once per name, at the first reference. A function defined that way is
+/// invalid recursion, which a plain lambda fixes; any other value would hold a
+/// reference to itself.
+fn reportSelfReferences(self: *Self) Allocator.Error!void {
+    if (self.self_references.items.len == 0) return;
+    const SourceOrder = struct {
+        fn lessThan(store: *const CIR.NodeStore, a: SelfReference, b: SelfReference) bool {
+            return store.getExprRegion(a.expr).start.offset < store.getExprRegion(b.expr).start.offset;
+        }
+    };
+    std.mem.sort(SelfReference, self.self_references.items, &self.cir.store, SourceOrder.lessThan);
+
+    var reported: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty;
+    defer reported.deinit(self.gpa);
+    var scope: LexicalScope = .{};
+    defer scope.deinit(self.gpa);
+    for (self.self_references.items) |reference| {
+        if ((try reported.getOrPut(self.gpa, reference.pattern)).found_existing) continue;
+        const region = self.cir.store.getExprRegion(reference.expr);
+        if (reference.definition) |definition| {
+            if (self.callableArity(ModuleEnv.varFrom(reference.pattern))) |arity| {
+                try self.collectLexicalScope(definition.expr, &scope);
+                _ = try self.problems.appendProblem(.{ .invalid_recursion = .{
+                    .ident = reference.ident,
+                    .region = region,
+                    .called = self.scopeCalls(&scope, reference.expr),
+                    .definition = self.cir.store.getExprRegion(definition.expr),
+                    .arity = arity,
+                    .wrapping = if (definition.performs_effects or self.scopeReturnsFromOutside(&scope))
+                        .unavailable
+                    else if (self.isCallOfName(definition.expr))
+                        .direct
+                    else
+                        .parenthesized,
+                } });
+                continue;
+            }
+        }
+        _ = try self.problems.appendProblem(.{ .reference_cycle = .{ .ident = reference.ident, .region = region } });
+    }
+}
+
+/// Whether an expression in `scope` calls `callee`.
+fn scopeCalls(self: *const Self, scope: *const LexicalScope, callee: CIR.Expr.Idx) bool {
+    for (scope.order.items) |expr| {
+        const call = self.cir.store.exprAs(expr, .e_call) orelse continue;
+        if (call.func == callee) return true;
+    }
+    return false;
+}
+
+/// Whether evaluating `scope` can return from a function around it.
+fn scopeReturnsFromOutside(self: *const Self, scope: *const LexicalScope) bool {
+    const store = &self.cir.store;
+    for (scope.order.items) |expr| {
+        if (store.exprAs(expr, .e_return)) |ret| {
+            if (std.mem.findScalar(CIR.Expr.Idx, scope.order.items, ret.lambda) == null) return true;
+        } else if (store.exprAs(expr, .e_block)) |block| {
+            for (store.sliceStatements(block.stmts)) |stmt_idx| {
+                const ret = store.statementAs(stmt_idx, .s_return) orelse continue;
+                if (std.mem.findScalar(CIR.Expr.Idx, scope.order.items, ret.lambda) == null) return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Whether `expr` is written as a name applied to arguments, `f(x)`.
+fn isCallOfName(self: *const Self, expr: CIR.Expr.Idx) bool {
+    const call = self.cir.store.exprAs(expr, .e_call) orelse return false;
+    return switch (self.cir.store.exprKind(call.func)) {
+        .e_lookup_local, .e_lookup_external => self.cir.store.getExprRegion(call.func).start.offset == self.cir.store.getExprRegion(expr).start.offset,
+        else => false,
+    };
 }
 
 /// The binding a local lookup reads, or null for any other expression.
@@ -17766,6 +17861,7 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
     try self.recheckNominalConstructorBackings(&env);
     try self.rejectEscapingLocalTypes();
     try self.rejectPolymorphicRecursion();
+    try self.reportSelfReferences();
     try self.identifyReplacedTemplates(&env);
     try self.reportPatternOnlyMatchTags();
 
@@ -24445,6 +24541,7 @@ pub fn checkExprRepl(self: *Self, expr_idx: CIR.Expr.Idx) std.mem.Allocator.Erro
     }
     try self.recheckNominalConstructorBackings(&env);
     try self.rejectPolymorphicRecursion();
+    try self.reportSelfReferences();
     try self.identifyReplacedTemplates(&env);
     try self.reportPatternOnlyMatchTags();
 
@@ -36815,7 +36912,13 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                 try self.markErroneous(expr_var);
             }
         },
-        .e_runtime_error => {
+        .e_runtime_error => |runtime_error| {
+            const diagnostic = self.cir.store.getDiagnostic(runtime_error.diagnostic);
+            if (diagnostic == .reference_cycle) try self.self_references.append(self.gpa, .{
+                .expr = expr_idx,
+                .ident = diagnostic.reference_cycle.ident,
+                .pattern = diagnostic.reference_cycle.pattern,
+            });
             try self.markErroneous(expr_var);
         },
         .e_deferred_import_ref => base.invariant("check invariant violated: deferred import reference reached checking", .{}),
@@ -37974,6 +38077,9 @@ const DeclStatementCheck = struct {
     saved_func_name: ?Ident.Idx = null,
     func_name_saved: bool = false,
     expectation: Expected = undefined,
+    /// Where `self_references` ended before this declaration's value was
+    /// checked.
+    self_references_start: usize = 0,
     saved_active_scheme_root: ?Var = null,
     /// The enclosing bound while this declaration's annotation bounds its body.
     saved_bounding_annotation: ?CIR.Annotation.Idx = null,
@@ -38137,6 +38243,7 @@ fn startStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *S
                 .decl_is_fn = decl_is_fn,
                 .decl_predeclared = decl_predeclared,
                 .decl_fn_frame = decl_is_fn and !decl_predeclared,
+                .self_references_start = self.self_references.items.len,
             } };
             const decl = &statement.kind.decl;
 
@@ -38525,6 +38632,10 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
                 _ = self.predeclared_local_annotations.remove(decl_stmt.pattern);
             } else {
                 try self.setLocalValueBindersProcessing(decl_stmt.pattern, false);
+                for (self.self_references.items[decl.self_references_start..]) |*reference| {
+                    if (reference.pattern != decl_stmt.pattern) continue;
+                    reference.definition = .{ .expr = decl_stmt.expr, .performs_effects = child_does_fx.isEffectful() };
+                }
             }
 
             // This statement is a binding root, which reports an infinite

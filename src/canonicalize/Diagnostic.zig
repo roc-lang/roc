@@ -8,6 +8,7 @@ const Region = base.Region;
 const Ident = base.Ident;
 const StringLiteral = base.StringLiteral;
 const Report = reporting.Report;
+const Pattern = @import("Pattern.zig").Pattern;
 
 const Allocator = std.mem.Allocator;
 
@@ -118,8 +119,11 @@ pub const Diagnostic = union(enum) {
     /// A function inside a block-local value refers to that value, so the value
     /// would hold a reference to itself.
     /// For example: `t = { call: |{}| t }` or `count = same(|n| count(n - 1))`.
+    /// Checking reports it, once it knows whether the value is a function.
     reference_cycle: struct {
         ident: Ident.Idx,
+        /// The value's binder.
+        pattern: Pattern.Idx,
         region: Region,
     },
     /// A top-level non-function value participates in a recursive SCC.

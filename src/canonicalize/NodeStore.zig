@@ -465,7 +465,7 @@ const copied_diagnostic_shapes = [_]DiagnosticShape{
     .{ .cir = "ident_not_in_scope", .tag = .diag_ident_not_in_scope, .payload = "diag_two_idents", .names = &.{ "ident", "suggestion" } },
     .{ .cir = "read_uninitialized_var", .tag = .diag_read_uninitialized_var, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "self_referential_definition", .tag = .diag_self_referential_definition, .payload = "diag_single_ident", .names = &.{"ident"} },
-    .{ .cir = "reference_cycle", .tag = .diag_reference_cycle, .payload = "diag_single_ident", .names = &.{"ident"} },
+    .{ .cir = "reference_cycle", .tag = .diag_reference_cycle, .payload = "diag_two_idents", .names = &.{ "ident", "pattern" } },
     .{ .cir = "circular_value_definition", .tag = .diag_circular_value_definition, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "local_reference_before_definition", .tag = .diag_local_reference_before_definition, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "erroneous_value_use", .tag = .diag_erroneous_value_use, .payload = "diag_single_ident", .names = &.{"ident"} },
