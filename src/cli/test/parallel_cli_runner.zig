@@ -424,11 +424,28 @@ const padded_record_function_values_stdout =
 const polymorphic_value_nominal_instances_stdout =
     \\2 4 7
     \\2 <pad 2> 4 <pad 4> 7 { w: 7, z: "z" }
-    \\1pad2 3pad4
+    \\2 <pad 2> 6 { w: 6, x: 1 } 6 { w: 6, x: 1 } 2 <pad 2>
+    \\2 <pad 2> 4 <pad 4>
     \\((<pad 2>, 2), 2) ((<pad 4>, 4), 4) (({ w: 7, z: "z" }, 7), 7)
     \\red <color> other Green
     \\(2, "<pad 2>")
     \\2<pad 2> 4<pad 4> 5{ w: 5, z: 1 }
+    \\
+;
+
+const repeated_open_rows_stdout =
+    \\2<pad 2> 5{ w: 5, x: 1 } | 5{ w: 5, x: 1 } 2<pad 2>
+    \\2<pad 2> 5{ w: 5, x: 1 } | 5{ w: 5, x: 1 } 2<pad 2>
+    \\[<pad 2>] { w: 5, x: 1 } | [{ w: 5, x: 1 }] <pad 2>
+    \\Wrap(<pad 2>) Wrap({ w: 5, x: 1 }) | Wrap({ w: 5, x: 1 }) Wrap(<pad 2>)
+    \\<pad 2>{ w: 5, x: 1 } | { w: 5, x: 1 }<pad 2>
+    \\5<pad 2> { w: 5, x: 1 } | 2{ w: 5, x: 1 } <pad 2>
+    \\<pad 2> { w: 5, x: 1 }
+    \\
+;
+
+const unnamed_field_type_parameter_stdout =
+    \\<ph> <ph> <wrap> <many>
     \\
 ;
 
@@ -2156,6 +2173,22 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "echo platform: a polymorphic value's instance keeps the nominal type of its use (dev, --specialize=yes)", .backend = .dev, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/polymorphic_value_nominal_instances.roc", .stdout_exact = polymorphic_value_nominal_instances_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a polymorphic value's instance keeps the nominal type of its use (size, --specialize=yes)", .backend = .size, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/polymorphic_value_nominal_instances.roc", .stdout_exact = polymorphic_value_nominal_instances_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a polymorphic value's instance keeps the nominal type of its use (speed, --specialize=yes)", .backend = .speed, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/polymorphic_value_nominal_instances.roc", .stdout_exact = polymorphic_value_nominal_instances_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: records of one signature with the same open row keep whole types of their own (interpreter, --specialize=no)", .backend = .interpreter, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/repeated_open_rows.roc", .stdout_exact = repeated_open_rows_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: records of one signature with the same open row keep whole types of their own (dev, --specialize=no)", .backend = .dev, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/repeated_open_rows.roc", .stdout_exact = repeated_open_rows_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: records of one signature with the same open row keep whole types of their own (size, --specialize=no)", .backend = .size, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/repeated_open_rows.roc", .stdout_exact = repeated_open_rows_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: records of one signature with the same open row keep whole types of their own (speed, --specialize=no)", .backend = .speed, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/repeated_open_rows.roc", .stdout_exact = repeated_open_rows_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: records of one signature with the same open row keep whole types of their own (interpreter, --specialize=yes)", .backend = .interpreter, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/repeated_open_rows.roc", .stdout_exact = repeated_open_rows_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: records of one signature with the same open row keep whole types of their own (dev, --specialize=yes)", .backend = .dev, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/repeated_open_rows.roc", .stdout_exact = repeated_open_rows_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: records of one signature with the same open row keep whole types of their own (size, --specialize=yes)", .backend = .size, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/repeated_open_rows.roc", .stdout_exact = repeated_open_rows_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: records of one signature with the same open row keep whole types of their own (speed, --specialize=yes)", .backend = .speed, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/repeated_open_rows.roc", .stdout_exact = repeated_open_rows_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a type parameter only an unnamed field mentions keeps its layout (interpreter, --specialize=no)", .backend = .interpreter, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/unnamed_field_type_parameter.roc", .stdout_exact = unnamed_field_type_parameter_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a type parameter only an unnamed field mentions keeps its layout (dev, --specialize=no)", .backend = .dev, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/unnamed_field_type_parameter.roc", .stdout_exact = unnamed_field_type_parameter_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a type parameter only an unnamed field mentions keeps its layout (size, --specialize=no)", .backend = .size, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/unnamed_field_type_parameter.roc", .stdout_exact = unnamed_field_type_parameter_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a type parameter only an unnamed field mentions keeps its layout (speed, --specialize=no)", .backend = .speed, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/unnamed_field_type_parameter.roc", .stdout_exact = unnamed_field_type_parameter_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a type parameter only an unnamed field mentions keeps its layout (interpreter, --specialize=yes)", .backend = .interpreter, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/unnamed_field_type_parameter.roc", .stdout_exact = unnamed_field_type_parameter_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a type parameter only an unnamed field mentions keeps its layout (dev, --specialize=yes)", .backend = .dev, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/unnamed_field_type_parameter.roc", .stdout_exact = unnamed_field_type_parameter_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a type parameter only an unnamed field mentions keeps its layout (size, --specialize=yes)", .backend = .size, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/unnamed_field_type_parameter.roc", .stdout_exact = unnamed_field_type_parameter_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a type parameter only an unnamed field mentions keeps its layout (speed, --specialize=yes)", .backend = .speed, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/unnamed_field_type_parameter.roc", .stdout_exact = unnamed_field_type_parameter_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a padded nominal keeps its declared order (interpreter, --specialize=yes)", .backend = .interpreter, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/boxy_padded_records/main.roc", .stdout_exact = boxy_padded_records_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a padded nominal keeps its declared order (size, --specialize=yes)", .backend = .size, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/boxy_padded_records/main.roc", .stdout_exact = boxy_padded_records_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a padded nominal keeps its declared order (speed, --specialize=yes)", .backend = .speed, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/boxy_padded_records/main.roc", .stdout_exact = boxy_padded_records_stdout } } },

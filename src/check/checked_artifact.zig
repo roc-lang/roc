@@ -29492,7 +29492,11 @@ const TypeVarMentionFlags = packed struct(u8) {
     /// the field-name tables of `FieldNames`, `FieldName`, and
     /// `ParseTagUnionSpec`.
     decides_representation: bool = false,
-    _padding: u4 = 0,
+    /// A path passes through a nominal's unnamed field, whose type decides the
+    /// nominal's layout and which holds no value, not even a `List` or `Box`
+    /// header.
+    unnamed_field: bool = false,
+    _padding: u3 = 0,
 
     fn merge(left: TypeVarMentionFlags, right: TypeVarMentionFlags) TypeVarMentionFlags {
         return @bitCast(@as(u8, @bitCast(left)) | @as(u8, @bitCast(right)));
@@ -29506,6 +29510,7 @@ const TypeVarMentionFlags = packed struct(u8) {
             .under_function = self.under_function or formal.under_function,
             .outside_container = self.outside_container and formal.outside_container,
             .decides_representation = self.decides_representation or formal.decides_representation,
+            .unnamed_field = self.unnamed_field or formal.unnamed_field,
         };
     }
 };
@@ -29602,7 +29607,9 @@ const TypeVarMentions = struct {
                     };
                     for (nominal.args) |arg| try sink.push(arg, arg_flags);
                 }
-                for (nominal.padding_field_types) |padding| try sink.push(padding, step.flags);
+                var padding_flags = step.flags;
+                padding_flags.unnamed_field = true;
+                for (nominal.padding_field_types) |padding| try sink.push(padding, padding_flags);
             },
             .function => |function| {
                 var inner = step.flags;
@@ -29827,7 +29834,7 @@ const NominalFormalReach = struct {
     fn walkStored(self: *NominalFormalReach, declaration: CheckedNominalDeclaration) Allocator.Error!void {
         try self.walk(declaration.backing, .{ .outside_container = true });
         if (self.stored_slots) return;
-        for (declaration.paddingFieldTypes(self.checked_types)) |padding| try self.walk(padding, .{ .outside_container = true });
+        for (declaration.paddingFieldTypes(self.checked_types)) |padding| try self.walk(padding, .{ .outside_container = true, .unnamed_field = true });
     }
 
     fn join(self: *NominalFormalReach, index: u32) Allocator.Error!void {
@@ -31034,7 +31041,8 @@ const TemplateDemandPass = struct {
         // extension's substitution is a row rather than a type of its own.
         // Function types carry program-specific lambda sets. A variable that
         // a parameter holds by value, rather than as a list or box element,
-        // sizes the parameter itself.
+        // sizes the parameter itself, and one an unnamed field's type mentions
+        // has no list or box header there for a hole to stand behind.
         const root_fn = self.rootFunction(template.checked_fn_root) orelse return self.raiseEverything();
         const root_flags = try self.allocator.alloc(?TypeVarMentionFlags, self.current_vars.len);
         defer self.allocator.free(root_flags);
@@ -31048,7 +31056,7 @@ const TemplateDemandPass = struct {
             };
             if (flags.row_extension or flags.under_function or flags.decides_representation) {
                 demand.* = .full;
-            } else if (flags.outside_container) {
+            } else if (flags.outside_container or flags.unnamed_field) {
                 demand.* = maxSchemeVarDemand(demand.*, .layout);
             }
         }

@@ -25225,7 +25225,9 @@ formal: an argument the backing extends a row with is a row extension, one the
 backing holds only as a `List` item or `Box` payload (or not at all) is held in
 a container, and one under a function or a representation-deciding builtin is
 an exact mention. An unnamed field's type decides the declaration's layout as a
-named field's does, so it is read with the backing. Each declaration's reach of its formals is computed once per
+named field's does, so it is read with the backing; the field holds no value,
+not even a list or box header, so a variable its type mentions anywhere demands
+its layout. Each declaration's reach of its formals is computed once per
 module, the first time a type names it, as the least fixed point over the
 declarations whose backings name one another. Builtin nominals keep their
 fixed argument rules, which state the same things about their backings: an
