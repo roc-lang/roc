@@ -582,6 +582,7 @@ const ProcUnionFind = struct {
         const target = dyn_stmt.target orelse return;
         switch (store.stmtRow(dyn_stmt.data)) {
             .frame_alloc,
+            .erased_slot,
             .table_entry,
             .tag_discriminant,
             .slot_alloc,
