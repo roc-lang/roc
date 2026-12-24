@@ -1657,7 +1657,27 @@ pub const DynOp = union(enum) {
     /// the callable is built in its storage with the frame marker as its
     /// reference count, and its capture record stays with `capture`, which
     /// releases it where the callable dies. Such a closure has no `reuse`.
-    closure: struct { proc: LirProcSpecId, capture: LocalId, reuse: ?LocalId = null, reuse_unique: bool = false, frame: ?LocalId = null },
+    ///
+    /// With `heap_if_refcounted`, the placement is decided at run time from
+    /// the capture record's descriptor: the callable is built in `frame`
+    /// when the record holds no reference-counted data, and as a fresh
+    /// allocation otherwise, which takes over the record's references. Every
+    /// retain, release and transfer ARC placed for the callable stays, so a
+    /// heap callable is handled exactly as one built without `frame`; on a
+    /// frame callable they find the frame marker and do nothing. Such a
+    /// closure has no `reuse`.
+    closure: struct { proc: LirProcSpecId, capture: LocalId, reuse: ?LocalId = null, reuse_unique: bool = false, frame: ?LocalId = null, heap_if_refcounted: bool = false },
+    /// A `for` loop's step slot (design.md "Loop Step Slots"): the target, an
+    /// owned `erased_callable` local, is an empty erased callable in storage
+    /// of the statement's own, which the backend reserves in the frame with
+    /// room for `capacity` capture bytes (the hot-reload header included),
+    /// laid out as a frame callable's. Its refcount word is
+    /// `utils.REFCOUNT_SLOT_UNIQUE` and the word before it holds the
+    /// capacity. The loop hands the slot to the call producing its iterator
+    /// as that call's reuse allocation; a packing that does not fit it
+    /// allocates on the heap and releases it. Releasing a slot's last
+    /// reference drops its capture and frees nothing.
+    erased_slot: struct { capacity: u32 },
     /// A `view` dynamic target over the bytes at `address` (an `opaque_ptr`
     /// local), which the target's descriptor describes; it borrows from
     /// whatever owns those bytes: `owner`, the local holding an ownership
@@ -2031,7 +2051,8 @@ pub const ProcShapes = packed struct(u32) {
     /// An erased call, whose reuse source is resolved once every rewrite
     /// before ARC has run.
     erased_call: bool = false,
-    /// A function value packing, which may be built in its frame.
+    /// A function value packing, which may be built in its frame, or a loop
+    /// step slot, which is.
     erased_pack: bool = false,
     /// A 128-bit division, remainder or modulo, or a Dec multiplication,
     /// whose operand may be a literal (`LirStore.isLiteralOperandCandidate`).

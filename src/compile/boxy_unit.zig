@@ -190,6 +190,7 @@ pub const Built = struct {
             gpa.free(record.rc_ret_conditions);
             gpa.free(record.rc_outcomes);
             gpa.free(record.table_needs);
+            gpa.free(record.slot_fills);
         }
         gpa.free(self.exports);
         for (self.hosted_symbols) |symbol| gpa.free(symbol);
@@ -383,6 +384,7 @@ fn recordInterfaces(interfaces: *ExportInterfaces, entry: object_cache.Entry) Al
         .nonescaping_fn_params = record.nonescaping_fn_params,
         .capture_reuse_fn_params = record.capture_reuse_fn_params,
         .table_needs = record.table_needs,
+        .slot_fills = record.slot_fills,
         .template = record.template,
         .visible = record.visible,
         .procedure = record.procedure,
@@ -427,6 +429,7 @@ fn exportRecord(interfaces: *ExportInterfaces, identity: lir.LIR.ProcIdentity) o
         .nonescaping_fn_params = interface.nonescaping_fn_params,
         .capture_reuse_fn_params = interface.capture_reuse_fn_params,
         .table_needs = interface.table_needs,
+        .slot_fills = interface.slot_fills,
         .template = interface.template,
         .visible = interface.visible,
         .procedure = interface.procedure,
@@ -945,12 +948,14 @@ fn build(unit: Unit, module_name: []const u8) BuildError!Built {
 }
 
 /// A module's top-level expects, in source order: the roots a test unit
-/// exports wrappers for, and the roots `roc test` plans for the module.
+/// exports wrappers for, and the roots `roc test` plans for the module. An
+/// expect that reads a value a platform requires is neither: it has no app to
+/// read the value from and is reported without running.
 pub fn testRootRequests(gpa: Allocator, artifact: *const Artifact) Allocator.Error![]check.CheckedArtifact.RootRequest {
     var roots = std.ArrayList(check.CheckedArtifact.RootRequest).empty;
     errdefer roots.deinit(gpa);
     for (artifact.root_requests.requests.items()) |root| {
-        if (root.kind != .test_expect) continue;
+        if (root.kind != .test_expect or root.requires_pairing) continue;
         try roots.append(gpa, root);
     }
     return try roots.toOwnedSlice(gpa);
@@ -1054,6 +1059,7 @@ fn dupeRecords(gpa: Allocator, records: []const object_cache.ExportRecord) Alloc
         gpa.free(copy.rc_ret_conditions);
         gpa.free(copy.rc_outcomes);
         gpa.free(copy.table_needs);
+        gpa.free(copy.slot_fills);
     };
     for (records, copies) |record, *copy| {
         copy.rc_ret_conditions = try gpa.dupe(u32, record.rc_ret_conditions);
@@ -1061,6 +1067,8 @@ fn dupeRecords(gpa: Allocator, records: []const object_cache.ExportRecord) Alloc
         copy.rc_outcomes = try gpa.dupe(u32, record.rc_outcomes);
         errdefer gpa.free(copy.rc_outcomes);
         copy.table_needs = try gpa.dupe(u8, record.table_needs);
+        errdefer gpa.free(copy.table_needs);
+        copy.slot_fills = try gpa.dupe(u32, record.slot_fills);
         duped += 1;
     }
     return copies;

@@ -1,9 +1,0 @@
-roc-package-deps 8
-kind package
-expanded_bytes 128
-content_bytes 64
-root_source_hash aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-deps 1
-dep 0 - 0 12 2:pf 10:./main.roc
-exposes 1
-exposed 4:Main 8:main.roc -

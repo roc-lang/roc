@@ -1066,6 +1066,8 @@ fn materializedComptimeFloatBitsMatch(
         import_views[index] = check.CheckedArtifact.importedView(artifact);
     }
 
+    const runtime_requests = try resources.checked_artifact.root_requests.runtimeRequests().toOwnedSlice(allocator);
+    defer allocator.free(runtime_requests);
     var lowered = try lir.CheckedPipeline.lowerCheckedModulesToLir(
         allocator,
         .{
@@ -1073,7 +1075,7 @@ fn materializedComptimeFloatBitsMatch(
             .imports = import_views,
         },
         .{
-            .requests = resources.checked_artifact.root_requests.runtime_requests.items(),
+            .requests = runtime_requests,
             .static_data_requests = &.{static_request},
             .include_internal_static_data = true,
         },
@@ -1713,6 +1715,9 @@ fn canDiagnosticIsError(diag: anytype) bool {
         .default_not_allowed_on_local_type_decl,
         .record_default_reference_cycle,
         .var_across_function_boundary,
+        .var_update_call_target_immutable,
+        .var_update_call_target_field,
+        .var_update_call_target_not_binding,
         .var_in_binder_pattern,
         .type_redeclared,
         .file_import_not_found,
