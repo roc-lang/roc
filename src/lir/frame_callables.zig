@@ -419,6 +419,9 @@ pub fn classifyUse(store: *const LirStore, stmt_id: CFStmtId, local: LocalId) Us
             else
                 capturedUse(store, s.target orelse frameInvariant("a record with no target"), r.fields, local),
             .frame_alloc,
+            .frame_region,
+            .place,
+            .address,
             .erased_slot,
             .table_entry,
             .copy,
@@ -1112,6 +1115,11 @@ const ProcFacts = struct {
     /// Statements defining each function-valued or capture-record local.
     defs: LocalStmts = .{},
     packs: []const CFStmtId = &.{},
+    /// Whether the procedure places a dynamic frame region, where a frame
+    /// closure's storage goes. A later segment of an activation on a frame
+    /// stack (design.md "Heap Frames") uses the region its first segment
+    /// placed, so its closures are heap callables.
+    places_region: bool = false,
 
     fn defsOf(self: *const ProcFacts, local: LocalId) []const CFStmtId {
         return self.defs.of(local);
@@ -1162,8 +1170,16 @@ fn collectProcFacts(
     try scratch.walk(allocator, store, body);
     scratch.extra.clearRetainingCapacity();
     scratch.work.clearRetainingCapacity();
+    var places_region = false;
     for (scratch.stmts.items) |stmt_id| {
-        const packing = Packing.of(store, stmt_id) orelse continue;
+        const packing = Packing.of(store, stmt_id) orelse {
+            const stmt = store.getCFStmtImmediate(stmt_id);
+            if (stmt.* == .dyn) {
+                const op = store.stmtRow(stmt.dyn.data);
+                places_region = places_region or op == .frame_alloc or op == .frame_region;
+            }
+            continue;
+        };
         try scratch.work.append(allocator, stmt_id);
         if (packing.capture) |capture| try scratch.extra.put(allocator, capture, {});
     }
@@ -1189,6 +1205,7 @@ fn collectProcFacts(
         .uses = .{ .reads = try LocalStmts.build(arena, scratch.reads.items, true) },
         .defs = try LocalStmts.build(arena, scratch.defs.items, false),
         .packs = packs,
+        .places_region = places_region,
     };
 }
 
@@ -1706,6 +1723,7 @@ pub fn markFrames(allocator: Allocator, store: *LirStore, layouts: *const layout
         var graph_built = false;
         var sites = std.ArrayList(FrameSite).empty;
         for (facts.packs) |pack| {
+            if (!facts.places_region and (Packing.of(store, pack) orelse frameInvariant("a collected packing that is not a packing")).dynamic) continue;
             if (!(try solver.usesQualify(pack))) continue;
             if (!graph_built) {
                 try graph.build(allocator, store, body, scratch.stmts.items);

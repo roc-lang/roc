@@ -350,6 +350,10 @@ pub const Interpreter = struct {
     pub const erased_callable_context_capture_offset: usize =
         std.mem.alignForward(usize, @sizeOf(ErasedCallableInterpreterContext), erased_callable_context_alignment);
 
+    comptime {
+        std.debug.assert(erased_callable_context_capture_offset <= builtins.erased_callable.interpreter_capture_prefix_size);
+    }
+
     allocator: Allocator,
     store: *const LirStore,
     layout_store: *const layout_mod.Store,
@@ -2386,7 +2390,10 @@ pub const Interpreter = struct {
         while (try walk.next()) |stmt_id| {
             switch (self.store.getCFStmt(stmt_id)) {
                 .assign_packed_erased_fn => |assign| if (self.store.stmtRow(assign.data).frame) try packs.append(self.allocator, stmt_id),
-                .dyn => |dyn| if (self.store.stmtRow(dyn.data) == .erased_slot) try packs.append(self.allocator, stmt_id),
+                .dyn => |dyn| switch (self.store.stmtRow(dyn.data)) {
+                    .erased_slot => |slot| if (slot.storage == null) try packs.append(self.allocator, stmt_id),
+                    .frame_alloc, .frame_region, .place, .address, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
+                },
                 .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
             }
         }
@@ -6624,8 +6631,8 @@ pub const Interpreter = struct {
             .ptr_field => try self.evalPtrField(args[0], ll.arg_layouts[0], ll.immediate, ll.ret_layout),
             .frame_stack_enter => blk: {
                 const storage = try self.frame_stack.alloc(frame_stack.storageSize(@sizeOf(usize)), .fromByteUnits(frame_stack.record_alignment));
-                frame_stack.FrameStack.enter(@alignCast(storage.ptr));
-                break :blk try self.pointerValue(ll.ret_layout, storage.ptr);
+                frame_stack.FrameStack.enter(@alignCast(storage));
+                break :blk try self.pointerValue(ll.ret_layout, storage);
             },
             .frame_stack_leave => blk: {
                 self.frameStackArg(args[0]).leave(&self.roc_ops);
@@ -6637,7 +6644,7 @@ pub const Interpreter = struct {
                 break :blk try self.pointerValue(ll.ret_layout, top - self.recordSizeOf(ll.ret_layout));
             },
             .frame_pop => blk: {
-                self.frameStackArg(args[0]).pop(self.recordSizeOf(ll.arg_layouts[1]), &self.roc_ops);
+                self.frameStackArg(args[0]).pop(@ptrFromInt(self.readPointerInt(args[1])), &self.roc_ops);
                 break :blk Value.zst;
             },
             .frame_set_resume => blk: {
@@ -8739,7 +8746,9 @@ pub const Interpreter = struct {
 
     /// Place every `frame`-storage dynamic local of the running procedure in
     /// one region of the frame stack, released when the activation ends.
-    fn dynFrameAlloc(self: *LirInterpreter, frame: *Frame) Error!void {
+    /// Place the procedure's dynamic frame region on the frame stack
+    /// `frames`, or in the activation's own storage, and return its start.
+    fn dynFrameAlloc(self: *LirInterpreter, frame: *Frame, frames: ?*frame_stack.FrameStack) Error![*]u8 {
         var size: usize = 0;
         var alignment: u32 = 1;
         for (frame.dyn_frame_slots) |slot| {
@@ -8754,7 +8763,10 @@ pub const Interpreter = struct {
             size = std.mem.alignForward(usize, size, desc.alignment) + desc.size;
             alignment = @max(alignment, desc.alignment);
         }
-        const region = try self.frame_stack.alloc(@max(size, 1), .fromByteUnits(alignment));
+        const region: [*]u8 = if (frames) |stack| blk: {
+            std.debug.assert(alignment <= frame_stack.record_alignment);
+            break :blk stack.push(std.mem.alignForward(usize, size, frame_stack.record_alignment), &self.roc_ops);
+        } else try self.frame_stack.alloc(@max(size, 1), .fromByteUnits(alignment));
         var offset: usize = 0;
         for (frame.dyn_frame_slots) |slot| {
             const local = GuardedList.at(frame.locals, slot);
@@ -8774,6 +8786,7 @@ pub const Interpreter = struct {
             bindDynAddress(frame, local, region + offset);
             offset += desc.size;
         }
+        return region;
     }
 
     fn requireDynTarget(self: *LirInterpreter, target: ?LocalId, op: LIR.DynOp) Error!LocalId {
@@ -8878,12 +8891,24 @@ pub const Interpreter = struct {
     }
 
     fn execDyn(self: *LirInterpreter, frame: *Frame, stmt_id: CFStmtId, target_or_null: ?LocalId, op: LIR.DynOp) Error!void {
-        if (op == .frame_alloc) return self.dynFrameAlloc(frame);
+        if (op == .frame_alloc) {
+            _ = try self.dynFrameAlloc(frame, null);
+            return;
+        }
         const target = try self.requireDynTarget(target_or_null, op);
         switch (op) {
             .frame_alloc => unreachable, // handled above
+            .frame_region => |r| {
+                const region = try self.dynFrameAlloc(frame, @ptrFromInt(try self.localWord(frame, r.frames)));
+                try self.setWordTarget(frame, stmt_id, target, @intFromPtr(region));
+            },
+            .place => |p| bindDynAddress(frame, target, @ptrFromInt(try self.localWord(frame, p.address))),
+            .address => |a| try self.setWordTarget(frame, stmt_id, target, @intFromPtr(try self.dynAddress(frame, a.value))),
             .erased_slot => |slot| {
-                const data = frameCallableData(frame, stmt_id);
+                const data: [*]u8 = if (slot.storage) |storage|
+                    @ptrFromInt(try self.localWord(frame, storage) + frame_callable_prefix)
+                else
+                    frameCallableData(frame, stmt_id);
                 builtins.erased_callable.initSlot(data, erased_callable_context_capture_offset + slot.capacity);
                 try self.setWordTarget(frame, stmt_id, target, @intFromPtr(data));
             },

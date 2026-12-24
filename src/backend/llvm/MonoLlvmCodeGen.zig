@@ -4541,7 +4541,7 @@ pub const MonoLlvmCodeGen = struct {
                     // A dictionary's entry is called through the address
                     // its composition takes.
                     .dyn => |dyn_stmt| switch (self.store.stmtRow(dyn_stmt.data)) {
-                        .frame_alloc, .erased_slot, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
+                        .frame_alloc, .frame_region, .place, .address, .erased_slot, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
                     },
                     .init_uninitialized, .assign_ref, .assign_call_erased, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
                 }
@@ -6702,9 +6702,9 @@ pub const MonoLlvmCodeGen = struct {
                 const size: i64 = frame_stack.recordSize(self.recordSlotBytes(target));
                 try self.storePointer(self.slot(target).ptr, try self.offsetPtrValue(top, try self.intValue(self.ptrSizedIntType(), -size)));
             },
-            .frame_pop => try self.callBuiltinVoid(.frame_stack_pop, &.{ try self.ptrType(), self.ptrSizedIntType() }, &.{
+            .frame_pop => try self.callBuiltinVoid(.frame_stack_pop, &.{ try self.ptrType(), try self.ptrType() }, &.{
                 try self.loadPointer(self.slot(GuardedList.at(arg_locals, 0)).ptr),
-                try self.intValue(self.ptrSizedIntType(), frame_stack.recordSize(self.recordSlotBytes(GuardedList.at(arg_locals, 1)))),
+                try self.loadPointer(self.slot(GuardedList.at(arg_locals, 1)).ptr),
             }),
             .frame_set_resume => {
                 const record_local = GuardedList.at(arg_locals, 0);
@@ -13535,9 +13535,13 @@ pub const MonoLlvmCodeGen = struct {
     /// memory the procedure reads at each use; computing them here would hold
     /// one per local in a register across the body, which LLVM's register
     /// allocator handles quadratically in a large generic body.
-    fn emitDynFrameAlloc(self: *MonoLlvmCodeGen) Error!void {
+    ///
+    /// With `frames`, the region is pushed on that frame stack instead of
+    /// allocated in this function's frame. Returns the region's start, or
+    /// null when nothing was allocated for a procedure with no frame locals.
+    fn emitDynFrameAlloc(self: *MonoLlvmCodeGen, frames: ?LocalId) Error!?LlvmBuilder.Value {
         const wip = self.wip orelse return error.CompilationFailed;
-        if (self.frame_runs.items.len == 0) return;
+        if (frames == null and self.frame_runs.items.len == 0) return null;
         const ptr_ty = try self.ptrType();
         const usize_ty = self.ptrSizedIntType();
         const word = self.targetWordSize();
@@ -13558,7 +13562,11 @@ pub const MonoLlvmCodeGen = struct {
             const header_end = wip.bin(.add, offset_value.*, try self.intValue(usize_ty, builtins.erased_callable.captureOffset(word)), "") catch return error.OutOfMemory;
             total = wip.bin(.add, header_end, record_size, "") catch return error.OutOfMemory;
         }
-        const region = wip.alloca(.normal, .i8, total, LlvmBuilder.Alignment.fromByteUnits(collections.max_roc_alignment.toByteUnits()), .default, "dyn_region") catch return error.OutOfMemory;
+        const region = if (frames) |frames_local| blk: {
+            const round = frame_stack.record_alignment;
+            const size = wip.bin(.@"and", wip.bin(.add, total, try self.intValue(usize_ty, round - 1), "") catch return error.OutOfMemory, try self.intValue(usize_ty, -@as(i64, round)), "") catch return error.OutOfMemory;
+            break :blk try self.callBuiltin(.frame_stack_push, ptr_ty, &.{ ptr_ty, usize_ty }, &.{ try self.wordValue(frames_local), size });
+        } else wip.alloca(.normal, .i8, total, LlvmBuilder.Alignment.fromByteUnits(collections.max_roc_alignment.toByteUnits()), .default, "dyn_region") catch return error.OutOfMemory;
         for (self.frame_callable_locals.items, callable_offsets) |local, offset_value| {
             const address = wip.gep(.inbounds, .i8, region, &.{offset_value}, "") catch return error.OutOfMemory;
             try self.storePointer(self.slot(local).ptr, address);
@@ -13573,6 +13581,7 @@ pub const MonoLlvmCodeGen = struct {
                 try self.offsetPtr(self.frame_slots, run.start * word),
             });
         }
+        return region;
     }
 
     const DynArrayKind = enum {
@@ -13619,17 +13628,23 @@ pub const MonoLlvmCodeGen = struct {
 
     fn emitDyn(self: *MonoLlvmCodeGen, target_or_null: ?LocalId, op: lir.LIR.DynOp) Error!void {
         try lir.DynOps.Operands.of(op).each(self.store, self, materializeDynOperand);
-        if (op == .frame_alloc) return self.emitDynFrameAlloc();
+        if (op == .frame_alloc) {
+            _ = try self.emitDynFrameAlloc(null);
+            return;
+        }
         const target = target_or_null orelse llvmInvariantFmt("dyn {s} has no target", .{@tagName(op)});
         const builder, const wip = try self.builderAndWip();
         const ptr_ty = try self.ptrType();
         switch (op) {
             .frame_alloc => unreachable, // handled above
+            .frame_region => |region| try self.bindWord(target, (try self.emitDynFrameAlloc(region.frames)).?),
+            .place => |place| try self.storePointer(self.slot(target).ptr, try self.wordValue(place.address)),
+            .address => |address| try self.bindWord(target, try self.dynAddress(address.value)),
             .erased_slot => |step_slot| {
                 // The 16-byte prefix ending in the refcount word, then the
                 // payload. Generated code reserves no hot-reload header.
                 const prefix: u32 = builtins.erased_callable.payload_alignment;
-                const storage = try self.allocEntryBlockSlot(
+                const storage = if (step_slot.storage) |address| try self.wordValue(address) else try self.allocEntryBlockSlot(
                     .i8,
                     @intCast(prefix + builtins.erased_callable.payloadSizeFor(self.targetWordSize(), step_slot.capacity)),
                     LlvmBuilder.Alignment.fromByteUnits(builtins.erased_callable.payload_alignment),

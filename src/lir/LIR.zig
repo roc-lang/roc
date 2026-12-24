@@ -1537,6 +1537,18 @@ pub const DynOp = union(enum) {
     /// locals, after every operation its descriptors depend on and before any
     /// use of those locals. Has no target.
     frame_alloc,
+    /// `frame_alloc` with the region at the top of the frame stack `frames`
+    /// (an `opaque_ptr` local) instead of in the native frame, for a
+    /// procedure whose activation outlives its native frame (design.md "Heap
+    /// Frames"). The target, an `opaque_ptr` local, is the region's start,
+    /// which a `frame_pop` releases it by.
+    frame_region: struct { frames: LocalId },
+    /// Set the address of the target, a dynamic local of any storage, to
+    /// `address` (an `opaque_ptr` local). The bytes there become the local's:
+    /// statements read and write them as they do any local of its storage.
+    place: struct { address: LocalId },
+    /// The address of dynamic local `value`'s bytes (target `opaque_ptr`).
+    address: struct { value: LocalId },
 
     // -- Type tables --
 
@@ -1680,7 +1692,11 @@ pub const DynOp = union(enum) {
     /// as that call's reuse allocation; a packing that does not fit it
     /// allocates on the heap and releases it. Releasing a slot's last
     /// reference drops its capture and frees nothing.
-    erased_slot: struct { capacity: u32 },
+    ///
+    /// With `storage` (an `opaque_ptr` local), the storage is the
+    /// `builtins.erased_callable.slotStorageSize` bytes there, and the
+    /// backend reserves none.
+    erased_slot: struct { capacity: u32, storage: ?LocalId = null },
     /// A `view` dynamic target over the bytes at `address` (an `opaque_ptr`
     /// local), which the target's descriptor describes; it borrows from
     /// whatever owns those bytes: `owner`, the local holding an ownership

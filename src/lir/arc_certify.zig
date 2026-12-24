@@ -6598,6 +6598,9 @@ const Certifier = struct {
                             }
                         },
                         .frame_alloc,
+                        .frame_region,
+                        .place,
+                        .address,
                         .erased_slot,
                         .table_entry,
                         .copy,

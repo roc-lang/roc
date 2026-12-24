@@ -2592,7 +2592,7 @@ pub fn roc_builtins_frame_stack_push(frames: *frame_stack.FrameStack, size: usiz
     return frames.push(size, in_process_host.ops());
 }
 
-/// Pop the last record, which has `size` bytes.
-pub fn roc_builtins_frame_stack_pop(frames: *frame_stack.FrameStack, size: usize) callconv(.c) void {
-    frames.pop(size, in_process_host.ops());
+/// Pop the last record, which starts at `record`.
+pub fn roc_builtins_frame_stack_pop(frames: *frame_stack.FrameStack, record: [*]align(frame_stack.record_alignment) u8) callconv(.c) void {
+    frames.pop(record, in_process_host.ops());
 }

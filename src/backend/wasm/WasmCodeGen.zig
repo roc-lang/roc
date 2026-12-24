@@ -3659,6 +3659,9 @@ const WasmPlanExtra = struct {
                 .field_addr => |field| try self.pinned_backing.put(field.base, {}),
                 .tag_payload_addr => |payload| try self.pinned_backing.put(payload.base, {}),
                 .frame_alloc,
+                .frame_region,
+                .place,
+                .address,
                 .erased_slot,
                 .table_entry,
                 .copy,
@@ -9947,13 +9950,15 @@ fn emitTailCarry(self: *Self, args: anytype, params: anytype, moved: []u32) Allo
 /// Reserve the procedure's dynamic frame region below its fixed frame and
 /// set the address of every `frame` dynamic local. The region's size is the
 /// sum of the locals' aligned descriptor sizes; the epilogue's restore of the
-/// stack pointer from the frame pointer releases it.
-fn generateDynFrameAlloc(self: *Self) Allocator.Error!void {
+/// stack pointer from the frame pointer releases it. With `frames`, the region
+/// is pushed on that frame stack instead, whose holder pops it. Returns the
+/// wasm local holding the region's start.
+fn generateDynFrameAlloc(self: *Self, frames: ?ProcLocalId) Allocator.Error!u32 {
     const proc_id = self.current_proc_id orelse wasmInvariantFmt("WASM/codegen invariant violated: frame_alloc outside a procedure", .{});
     const locals = self.store.getLocalSpan(self.store.getProcSpecImmediate(proc_id).frame_locals);
     // The epilogue restores the stack pointer only for a procedure with a
     // frame, so the region's procedure has one.
-    _ = try self.allocStackMemory(0, 1);
+    if (frames == null) _ = try self.allocStackMemory(0, 1);
     const total = try self.emitI32ConstToNewLocal(0);
     const alignment = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
     for (0..locals.len) |i| {
@@ -10001,19 +10006,24 @@ fn generateDynFrameAlloc(self: *Self) Allocator.Error!void {
         try self.emitOps(.{Op.i32_add});
         try self.emitLocalSet(total);
     }
-    // stack_pointer -= alignForward(total, 16)
-    try self.emitStackPointerGlobal(Op.global_get);
+    // stack_pointer -= alignForward(total, 16), or a push of as many bytes.
+    if (frames) |frames_local| try self.emitProcLocal(frames_local) else try self.emitStackPointerGlobal(Op.global_get);
     try self.emitLocalGet(total);
     try self.emitI32Const(15);
     try self.emitOps(.{Op.i32_add});
     try self.emitI32Const(-16);
-    try self.emitOps(.{ Op.i32_and, Op.i32_sub });
-    self.currentCode().append(self.allocator, Op.local_tee) catch return error.OutOfMemory;
-    WasmModule.leb128WriteU32(self.allocator, self.currentCode(), total) catch return error.OutOfMemory;
-    try self.emitStackPointerGlobal(Op.global_set);
-    // The region's size is only known at runtime, so the stack bounds are
-    // checked again below it.
-    if (self.stack_checks) |symbols| try self.appendStackCheck(self.currentBody(), symbols);
+    try self.emitOps(.{Op.i32_and});
+    if (frames != null) {
+        try self.emitBuiltinCall(.frame_stack_push);
+        try self.emitLocalSet(total);
+    } else {
+        try self.emitOps(.{Op.i32_sub});
+        try self.emitLocalTee(total);
+        try self.emitStackPointerGlobal(Op.global_set);
+        // The region's size is only known at runtime, so the stack bounds are
+        // checked again below it.
+        if (self.stack_checks) |symbols| try self.appendStackCheck(self.currentBody(), symbols);
+    }
 
     // Each local's offset becomes its address in the region.
     for (0..locals.len) |i| {
@@ -10026,6 +10036,7 @@ fn generateDynFrameAlloc(self: *Self) Allocator.Error!void {
         try self.emitOps(.{Op.i32_add});
         try self.emitBindingSet(binding);
     }
+    return total;
 }
 
 /// Push the table index of a procedure, the function pointer of its code.
@@ -10047,23 +10058,44 @@ fn emitDynIndex(self: *Self, index: LIR.DynIndex) Allocator.Error!void {
 }
 
 fn generateDyn(self: *Self, target_or_null: ?ProcLocalId, op: LIR.DynOp) Allocator.Error!void {
-    if (op == .frame_alloc) return self.generateDynFrameAlloc();
+    if (op == .frame_alloc) {
+        _ = try self.generateDynFrameAlloc(null);
+        return;
+    }
     const dst = target_or_null orelse wasmInvariantFmt("WASM/codegen invariant violated: dyn {s} has no target", .{@tagName(op)});
     switch (op) {
         .frame_alloc => unreachable, // handled above
+        .frame_region => |region| {
+            try self.emitLocalGet(try self.generateDynFrameAlloc(region.frames));
+            try self.bindReturnedScalar(dst, .i32);
+        },
+        .place => |place| {
+            try self.emitProcLocal(place.address);
+            try self.emitBindingSet(try self.procLocalBinding(dst));
+        },
+        .address => |address| {
+            try self.emitBytesAddress(address.value);
+            try self.bindReturnedScalar(dst, .i32);
+        },
         .erased_slot => |slot| {
             // Frame memory of this statement's own, 16-byte aligned: the
             // capacity word, the refcount word, then the payload. Nothing
             // calls an empty slot, so its entry is the null table index.
             const prefix: u32 = builtins.erased_callable.payload_alignment;
-            const offset = try self.allocPersistentStackMemory(prefix + @as(u32, @intCast(builtins.erased_callable.payloadSizeFor(wasm_word_size, slot.capacity))), builtins.erased_callable.payload_alignment);
-            try self.emitFpOffset(offset);
+            const storage = if (slot.storage) |address|
+                try self.emitProcLocalToNewLocal(address, .i32)
+            else
+                try self.emitFpOffsetToNewLocal(try self.allocPersistentStackMemory(prefix + @as(u32, @intCast(builtins.erased_callable.payloadSizeFor(wasm_word_size, slot.capacity))), builtins.erased_callable.payload_alignment));
+            try self.emitLocalGet(storage);
             try self.emitI32Const(@intCast(slot.capacity));
             try self.emitStoreOpSized(.i32, 4, 0);
-            try self.emitFpOffset(offset + prefix - wasm_word_size);
+            try self.emitLocalGet(storage);
             try self.emitI32Const(@intCast(builtins.utils.targetRefcountSlotUnique(wasm_word_size)));
-            try self.emitStoreOpSized(.i32, 4, 0);
-            const payload_ptr = try self.emitFpOffsetToNewLocal(offset + prefix);
+            try self.emitStoreOpSized(.i32, 4, prefix - wasm_word_size);
+            try self.emitLocalGet(storage);
+            try self.emitI32Const(@intCast(prefix));
+            try self.emitOps(.{Op.i32_add});
+            const payload_ptr = try self.emitSetNewLocal(.i32);
             for ([_]u32{ 0, wasm_erased_callable_on_drop_offset, 8 }) |field| {
                 try self.emitLocalGet(payload_ptr);
                 try self.emitI32Const(0);
@@ -13525,7 +13557,7 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
         },
         .frame_pop => {
             try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitI32Const(@intCast(try self.recordSizeOf(self.procLocalLayoutIdx(GuardedList.at(args, 1)))));
+            try self.emitProcLocal(GuardedList.at(args, 1));
             try self.emitBuiltinCall(.frame_stack_pop);
             try self.emitI32Const(0);
         },

@@ -702,8 +702,8 @@ pub const LowLevel = enum(u16) {
     frame_push,
     /// (opaque_ptr) -> Ptr(R): the last record, which is an R.
     frame_top,
-    /// (opaque_ptr, Ptr(R)) -> {}: pop the last record, which is the second
-    /// argument.
+    /// (opaque_ptr, address) -> {}: pop the last record or region, which
+    /// starts at the second argument.
     frame_pop,
     /// (Ptr(R)) -> {}: record that the record's procedure resumes at point
     /// `LowLevelExtra.immediate`.

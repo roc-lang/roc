@@ -97,9 +97,9 @@ pub const FrameStack = extern struct {
         return record;
     }
 
-    /// Pop the last record, which has `size` bytes.
-    pub inline fn pop(self: *FrameStack, size: usize, roc_ops: *RocOps) void {
-        self.top = @ptrFromInt(@intFromPtr(self.top) - size);
+    /// Pop the last record, which starts at `record`.
+    pub inline fn pop(self: *FrameStack, record: [*]align(record_alignment) u8, roc_ops: *RocOps) void {
+        self.top = record;
         // An entered stack holds the entry's own record, so only a heap
         // chunk's records can all be popped before `leave`.
         if (self.top == self.base) self.leaveChunk(roc_ops);
@@ -182,7 +182,7 @@ test "a shallow frame stack allocates nothing" {
     const entry = frames.push(size, env.getOps());
     const inner = frames.push(size, env.getOps());
     try std.testing.expectEqual(@intFromPtr(entry) + size, @intFromPtr(inner));
-    frames.pop(size, env.getOps());
+    frames.pop(inner, env.getOps());
     try std.testing.expectEqual(@intFromPtr(inner), @intFromPtr(frames.top));
     frames.leave(env.getOps());
     try std.testing.expectEqual(@as(usize, 0), env.total_allocations);
@@ -203,7 +203,7 @@ test "a deep frame stack keeps every record in place and frees every chunk" {
         }
     }.sizeAt;
     const depth = 50_000;
-    const addresses = try std.testing.allocator.alloc(*usize, depth);
+    const addresses = try std.testing.allocator.alloc(*align(record_alignment) usize, depth);
     defer std.testing.allocator.free(addresses);
     for (addresses, 0..) |*address, level| {
         const record = frames.push(sizeAt(level), ops);
@@ -216,10 +216,29 @@ test "a deep frame stack keeps every record in place and frees every chunk" {
         level -= 1;
         try std.testing.expectEqual(@intFromPtr(addresses[level]) + sizeAt(level), @intFromPtr(frames.top));
         try std.testing.expectEqual(level, addresses[level].*);
-        frames.pop(sizeAt(level), ops);
+        frames.pop(@ptrCast(addresses[level]), ops);
     }
     frames.leave(ops);
     try std.testing.expect(env.total_allocations < 20);
+}
+
+test "an empty region at the end of a full chunk pops to where it was pushed" {
+    var env = @import("utils.zig").TestEnv.init(std.testing.allocator);
+    defer env.deinit();
+    const ops = env.getOps();
+    var stack: TestStack = .{};
+    const frames = stack.enter();
+    const bottom = frames.push(inline_bytes, ops);
+    const region = frames.push(0, ops);
+    try std.testing.expectEqual(@intFromPtr(bottom) + inline_bytes, @intFromPtr(region));
+    // The record above the region starts a heap chunk.
+    const record = frames.push(recordSize(8), ops);
+    try std.testing.expect(frames.chunk != null);
+    frames.pop(record, ops);
+    frames.pop(region, ops);
+    try std.testing.expectEqual(@intFromPtr(region), @intFromPtr(frames.top));
+    try std.testing.expectEqual(@as(?*Chunk, null), frames.chunk);
+    frames.leave(ops);
 }
 
 test "a frame stack crossing a chunk boundary repeatedly allocates once" {
@@ -231,8 +250,7 @@ test "a frame stack crossing a chunk boundary repeatedly allocates once" {
     const size = recordSize(inline_bytes - 2 * record_alignment);
     _ = frames.push(size, ops);
     for (0..1000) |_| {
-        _ = frames.push(size, ops);
-        frames.pop(size, ops);
+        frames.pop(frames.push(size, ops), ops);
     }
     frames.leave(ops);
     try std.testing.expectEqual(@as(usize, 1), env.total_allocations);

@@ -23,9 +23,20 @@
 //! The pass runs after ARC and moves values as bytes: a record's slot holds
 //! exactly what the local held, so every reference count, borrow and transfer
 //! ARC placed means the same thing on both sides of a cut.
+//!
+//! A dynamic local's bytes do not move at all. An activation on a frame stack
+//! has its dynamic frame region there too, below its record, so each such
+//! local has one address for the whole activation and a record saves that
+//! address. The procedures this pass adds take the address of a dynamic
+//! argument, and of the storage a dynamic result goes to, as ordinary
+//! pointers. Anything else whose address outlives a segment is a slot of the
+//! record: a closed value a dynamic parameter receives, a closed target a
+//! dynamic result is written to, the bytes a view points into, a
+//! `ptr_alloca` cell and a loop's step slot.
 
 const std = @import("std");
 const base = @import("base");
+const builtins = @import("builtins");
 const collections = @import("collections");
 const layout_mod = @import("layout");
 const core = @import("lir_core");
@@ -168,6 +179,19 @@ const Head = struct {
     /// The resume point a cut writes; none for a merge point, which is only
     /// entered by the activation's own segments.
     resume_point: collections.OptionalU32,
+    /// For a cut, the record's slot for each argument that is a closed value
+    /// a dynamic parameter receives, and for a closed target a dynamic result
+    /// is written to.
+    arg_slots: []const SlotRef = &.{},
+    result_slot: SlotRef = .none,
+};
+
+/// Where a value of the activation's record is.
+const SlotRef = union(enum) {
+    none,
+    /// The value has no bytes.
+    zero_sized,
+    slot: u32,
 };
 
 /// One procedure of the cycle, cut into segments.
@@ -193,14 +217,31 @@ const Body = struct {
     live_in: BitSet,
     assigned: BitSet,
     mentioned: BitSet,
-    /// The record's slot of each shared local that some later segment needs.
+    /// The record's slot of each shared local that some later segment needs:
+    /// of its value, or of a dynamic local's address.
     slot_of: []const collections.OptionalU32,
+    /// The dynamic locals the procedure's `frame_alloc` places.
+    region_locals: []const LocalId,
+    /// The local holding the start of the region those take on the frame
+    /// stack, and its slot, for a procedure that is cut.
+    region: ?Region = null,
+    /// The procedure's dynamic result local, and the parameter that brings
+    /// its address to an activation on the frame stack.
+    result: ?Result = null,
+    /// The record's slot of each statement whose storage outlives its
+    /// segment.
+    pins: collections.DenseMapUnmanaged(CFStmtId, SlotRef),
+    /// Whether the first segment has such a statement, and so needs its
+    /// record from the start.
+    pins_first: bool = false,
     /// `Ptr` to the record, and to each slot.
     record_ptr: layout_mod.Idx,
     slot_ptrs: []const layout_mod.Idx,
     frame_group: u32 = undefined, // set once every member's returns are known
 
     const JoinInfo = struct { stmt: CFStmtId, body: CFStmtId, order: u32 };
+    const Region = struct { start: LocalId, slot: u32 };
+    const Result = struct { local: LocalId, address: LocalId };
 
     fn liveIn(self: *const Body, segment: usize, shared: usize) bool {
         return self.live_in.isSet(segment * self.shared.len + shared);
@@ -285,12 +326,14 @@ const Cycle = struct {
 
         const groups = try arena.alloc(collections.OptionalU32, members.len);
         @memset(groups, .none);
-        var group_results = std.ArrayList(layout_mod.Idx).empty;
+        // The layout of the result each group hands to whoever waits, or null
+        // when a dynamic result was written where it belongs.
+        var group_results = std.ArrayList(?layout_mod.Idx).empty;
         for (self.bodies, 0..) |*body, index| {
             const group = &groups[returns.find(@intCast(index))];
             if (group.* == .none) {
                 group.* = .some(@intCast(group_results.items.len));
-                try group_results.append(arena, store.getProcSpecImmediate(body.source).ret_layout);
+                try group_results.append(arena, if (body.result == null) store.getProcSpecImmediate(body.source).ret_layout else null);
             }
             body.frame_group = group.get().?;
         }
@@ -346,7 +389,7 @@ const Cycle = struct {
             .identity = identity,
             .code_key = if (spec.code_key) |code_key| (LIR.ProcIdentity{ .bytes = code_key }).derived("heap-frames-code", &identity.bytes).bytes else null,
             .args = .empty(),
-            .ret_layout = if (role == .start) spec.ret_layout else .zst,
+            .ret_layout = if (role == .start and spec.dyn_result == .none) spec.ret_layout else .zst,
             .emission_unit = spec.emission_unit,
             .tail_group = if (role == .start) .none else .some(self.group),
             .shapes = spec.shapes.merged(.{ .switch_stmt = true, .struct_build = true }),
@@ -377,9 +420,24 @@ const Cycle = struct {
             .assigned = .{},
             .mentioned = .{},
             .slot_of = &.{},
+            .region_locals = &.{},
+            .pins = .empty,
             .record_ptr = undefined, // set below, once the slots are known
             .slot_ptrs = &.{},
         };
+        if (spec.dyn_result.get()) |result| {
+            body.result = .{ .local = result, .address = try store.addLocal(.{ .layout_idx = .opaque_ptr }) };
+        }
+        {
+            var region_locals = std.ArrayList(LocalId).empty;
+            const frame_locals = store.getLocalSpan(spec.frame_locals);
+            for (0..frame_locals.len) |index| {
+                const local = GuardedList.at(frame_locals, index);
+                const dyn = store.localDyn(local) orelse continue;
+                if (dyn.storage == .frame or dyn.storage == .frame_callable) try region_locals.append(arena, local);
+            }
+            body.region_locals = region_locals.items;
+        }
 
         // Nodes in discovery order; a join is found before any jump to it,
         // which it encloses, so jumps resolve as they are found.
@@ -405,11 +463,14 @@ const Cycle = struct {
                     var node: Node = .{ .stmt = node_stmt };
                     switch (store.getCFStmtImmediate(node_stmt).*) {
                         .assign_call => |call| if (self.body_of.get(call.proc)) |callee| {
-                            if (store.stmtRowOrDefault(call.extra).frame_call == .ordinary) {
-                                node.cut = .some(cut_count);
-                                cut_count += 1;
-                            } else {
-                                returns.unite(member_index, callee);
+                            switch (store.stmtRowOrDefault(call.extra).frame_call) {
+                                // The bytes of a relocated argument are in
+                                // the caller's region, so the caller waits.
+                                .ordinary, .transfer, .relocate => {
+                                    node.cut = .some(cut_count);
+                                    cut_count += 1;
+                                },
+                                .forward => returns.unite(member_index, callee),
                             }
                         },
                         .join => |join| try body.joins.put(join.id, .{ .stmt = node_stmt, .body = join.body, .order = undefined }), // set below from the reverse postorder
@@ -462,7 +523,6 @@ const Cycle = struct {
     /// Find what each segment needs from the segments before it.
     fn solveLocals(self: *Cycle, body: *Body, succ: Adjacency, pred: Adjacency, order: Order, args: LIR.LocalSpan) Allocator.Error!void {
         const arena = self.arena;
-        const store = self.store;
         const segment_count = body.heads.len + 1;
 
         // A local only one segment mentions never leaves it.
@@ -473,7 +533,7 @@ const Cycle = struct {
             shared: *collections.DenseMap(LocalId, void),
             segment: u32,
 
-            fn note(ctx: *@This(), local: LocalId) Allocator.Error!void {
+            fn read(ctx: *@This(), local: LocalId) Allocator.Error!void {
                 const entry = try ctx.first.getOrPut(local);
                 if (!entry.found_existing) {
                     entry.value_ptr.* = ctx.segment;
@@ -481,19 +541,13 @@ const Cycle = struct {
                     try ctx.shared.put(local, {});
                 }
             }
+
+            const write = read;
+            const update = read;
         };
-        var sharing: Sharing = .{ .first = &first_segment, .shared = &shared_set, .segment = 0 };
-        const params = store.getLocalSpan(args);
-        for (0..params.len) |index| try sharing.note(GuardedList.at(params, index));
-        for (body.nodes, 0..) |node, index| {
-            sharing.segment = body.segment_of[index];
-            if (index != 0) {
-                const stmt = store.getCFStmt(node.stmt);
-                // A cut's arguments belong to the segments that reach it.
-                if (node.cut == .none) try body_clone.tryForEachStmtRead(store, stmt, &sharing, Sharing.note);
-                try body_clone.tryForEachStmtDef(store, stmt, &sharing, Sharing.note);
-            }
-            try self.forEachEdgeRead(body, @intCast(index), &sharing, Sharing.note);
+        for (body.nodes, 0..) |_, index| {
+            var sharing: Sharing = .{ .first = &first_segment, .shared = &shared_set, .segment = body.segment_of[index] };
+            try self.forEachUse(body, @intCast(index), args, &sharing);
         }
         const shared = try arena.alloc(LocalId, shared_set.count());
         var keys = shared_set.constKeyIterator();
@@ -547,7 +601,7 @@ const Cycle = struct {
                 ctx.killed.set(ctx.run + at);
             }
 
-            fn update(ctx: *@This(), local: LocalId) void {
+            fn update(ctx: *@This(), local: LocalId) Allocator.Error!void {
                 const at = ctx.index.get(local) orelse return;
                 ctx.assigned.set(ctx.segment + at);
             }
@@ -564,20 +618,7 @@ const Cycle = struct {
             };
             var node = first;
             while (true) {
-                if (node == 0) {
-                    for (0..params.len) |index| try facts.write(GuardedList.at(store.getLocalSpan(args), index));
-                } else {
-                    const stmt = store.getCFStmt(body.nodes[node].stmt);
-                    if (body.nodes[node].cut == .none) {
-                        try body_clone.tryForEachStmtRead(store, stmt, &facts, Facts.read);
-                        // A write through a local reads and changes it.
-                        if (body_clone.definedTarget(stmt) == null) {
-                            if (body_clone.writtenLocal(stmt)) |local| facts.update(local);
-                        }
-                    }
-                    try body_clone.tryForEachStmtDef(store, stmt, &facts, Facts.write);
-                }
-                try self.forEachEdgeRead(body, node, &facts, Facts.read);
+                try self.forEachUse(body, node, args, &facts);
                 const next = succ.of(node);
                 if (next.len != 1 or starts_run[next[0]]) break;
                 node = next[0];
@@ -611,74 +652,275 @@ const Cycle = struct {
         }
     }
 
-    /// Call `note` for every local read where control leaves `node` for the
-    /// end of the procedure or for a cut: the operands of a statement that
-    /// ends the procedure, and a cut's arguments.
-    fn forEachEdgeRead(self: *Cycle, body: *const Body, node: u32, ctx: anytype, comptime note: fn (@TypeOf(ctx), LocalId) Allocator.Error!void) Allocator.Error!void {
+    /// Tell `uses` what node `index` reads and writes, reads first, then what
+    /// is read where control leaves it.
+    ///
+    /// The value of a dynamic local here is the address of its bytes. It is
+    /// written once: by the statement that places the region, on entry for a
+    /// parameter or the result, or by the statement defining a view. A
+    /// statement that writes the local's bytes reads its address.
+    fn forEachUse(self: *Cycle, body: *const Body, index: u32, args: LIR.LocalSpan, uses: anytype) Allocator.Error!void {
+        const store = self.store;
+        const Visit = struct {
+            store: *const LirStore,
+            uses: @TypeOf(uses),
+
+            fn read(ctx: *@This(), local: LocalId) Allocator.Error!void {
+                try ctx.uses.read(local);
+                try readDescription(ctx.store, local, ctx.uses);
+            }
+
+            fn write(ctx: *@This(), local: LocalId) Allocator.Error!void {
+                const dyn = ctx.store.localDyn(local) orelse return ctx.uses.write(local);
+                if (dyn.storage != .view) return ctx.read(local);
+                try readDescription(ctx.store, local, ctx.uses);
+                try ctx.uses.write(local);
+            }
+        };
+        var visit: Visit = .{ .store = store, .uses = uses };
+        const node = body.nodes[index];
+        if (index == 0) {
+            const params = store.getLocalSpan(args);
+            for (0..params.len) |position| try uses.write(GuardedList.at(params, position));
+            if (body.result) |result| try uses.write(result.local);
+        } else if (node.cut != .none) {
+            // A cut's arguments belong to the segments that reach it.
+            const call = store.getCFStmtImmediate(node.stmt).assign_call;
+            if (store.localDyn(call.target) == null) {
+                try uses.write(call.target);
+            } else if (store.getProcSpecImmediate(call.proc).dyn_result == .none) {
+                try visit.read(call.target);
+            }
+        } else if (self.placesRegion(node.stmt)) {
+            for (body.region_locals) |local| try readDescription(store, local, uses);
+            for (body.region_locals) |local| try uses.write(local);
+        } else {
+            const stmt = store.getCFStmt(node.stmt);
+            try body_clone.tryForEachStmtRead(store, stmt, &visit, Visit.read);
+            // A write through a local reads and changes it.
+            if (body_clone.definedTarget(stmt) == null) {
+                if (body_clone.writtenLocal(stmt)) |local| try uses.update(local);
+            }
+            try body_clone.tryForEachStmtDef(store, stmt, &visit, Visit.write);
+        }
+
+        // The operands of a statement that ends the procedure, and a cut's
+        // arguments, are read by the segments that lead there.
         var targets = std.ArrayList(CFStmtId).empty;
         defer targets.deinit(self.arena);
-        if (node == 0) {
-            try targets.append(self.arena, body.nodes[0].stmt);
+        if (index == 0) {
+            try targets.append(self.arena, node.stmt);
         } else {
-            try body_clone.appendSuccessorsInOrder(self.store, &targets, body.nodes[node].stmt, self.arena, .{ .switch_edges = .arms_only, .join_body = false });
+            try body_clone.appendSuccessorsInOrder(store, &targets, node.stmt, self.arena, .{ .switch_edges = .arms_only, .join_body = false });
         }
-        for (targets.items) |target| switch (body.resolve(self.store, target)) {
-            .terminal => |stmt| try body_clone.tryForEachStmtRead(self.store, self.store.getCFStmt(stmt), ctx, note),
+        for (targets.items) |target| switch (body.resolve(store, target)) {
+            .terminal => |stmt_id| {
+                const stmt = store.getCFStmt(stmt_id);
+                try body_clone.tryForEachStmtRead(store, stmt, &visit, Visit.read);
+                if (stmt == .ret) if (body.result) |result| try visit.read(result.local);
+            },
             .node => |next| if (body.nodes[next].cut != .none) {
-                try body_clone.tryForEachStmtRead(self.store, self.store.getCFStmt(body.nodes[next].stmt), ctx, note);
+                const stmt = store.getCFStmt(body.nodes[next].stmt);
+                try body_clone.tryForEachStmtRead(store, stmt, &visit, Visit.read);
+                const call = stmt.assign_call;
+                if (store.localDyn(call.target) != null and store.getProcSpecImmediate(call.proc).dyn_result != .none) try visit.read(call.target);
             },
         };
     }
 
-    /// Give every local a later segment needs a slot of the record.
+    /// Whether `stmt` is the `frame_alloc` of a procedure.
+    fn placesRegion(self: *const Cycle, stmt_id: CFStmtId) bool {
+        const stmt = self.store.getCFStmtImmediate(stmt_id);
+        return stmt.* == .dyn and self.store.stmtRow(stmt.dyn.data) == .frame_alloc;
+    }
+
+    /// The record of an activation, as its slots are added.
+    const RecordLayout = struct {
+        cycle: *Cycle,
+        fields: std.ArrayList(layout_mod.StructField) = .empty,
+        slot_ptrs: std.ArrayList(layout_mod.Idx) = .empty,
+
+        fn add(self: *RecordLayout, value: layout_mod.Idx) Allocator.Error!u32 {
+            const index: u32 = @intCast(self.fields.items.len);
+            try self.fields.append(self.cycle.arena, .{ .index = @intCast(index), .layout = value });
+            try self.slot_ptrs.append(self.cycle.arena, try self.cycle.layouts.insertPtr(value));
+            return index;
+        }
+
+        fn addValue(self: *RecordLayout, value: layout_mod.Idx) Allocator.Error!SlotRef {
+            return if (value == .zst) .zero_sized else .{ .slot = try self.add(value) };
+        }
+    };
+
+    /// Give every local a later segment needs, and everything else that
+    /// outlives a segment, a slot of the record.
     fn layOutRecord(self: *Cycle, body: *Body) Allocator.Error!void {
+        const store = self.store;
         const slot_of = try self.arena.alloc(collections.OptionalU32, body.shared.len);
-        var fields = std.ArrayList(layout_mod.StructField).empty;
-        var slot_ptrs = std.ArrayList(layout_mod.Idx).empty;
+        var record: RecordLayout = .{ .cycle = self };
         for (body.shared, slot_of, 0..) |local, *slot, index| {
             slot.* = .none;
             const needed = for (1..body.heads.len + 1) |segment| {
                 if (body.liveIn(segment, index)) break true;
             } else false;
             if (!needed) continue;
-            const value = self.store.getLocal(local);
-            if (value.dyn != null) invariant("heap frames reached a dynamic value that outlives a segment", .{});
-            if (value.layout_idx == .zst) continue;
-            slot.* = .some(@intCast(fields.items.len));
-            try fields.append(self.arena, .{ .index = @intCast(fields.items.len), .layout = value.layout_idx });
-            try slot_ptrs.append(self.arena, try self.layouts.insertPtr(value.layout_idx));
+            const value = store.getLocal(local);
+            const saved = if (value.dyn != null) .opaque_ptr else value.layout_idx;
+            if (saved == .zst) continue;
+            slot.* = .some(try record.add(saved));
         }
         body.slot_of = slot_of;
-        body.slot_ptrs = slot_ptrs.items;
-        body.record_ptr = try self.layouts.insertPtr(try self.layouts.putStructFields(fields.items));
+        if (body.heads.len != 0) {
+            if (body.region_locals.len != 0) {
+                body.region = .{ .start = try store.addLocal(.{ .layout_idx = .opaque_ptr }), .slot = try record.add(.opaque_ptr) };
+            }
+            try self.addPins(body, &record);
+            for (body.heads) |*head| {
+                if (body.nodes[head.node].cut == .none) continue;
+                const call = store.getCFStmtImmediate(body.nodes[head.node].stmt).assign_call;
+                const callee = store.getProcSpecImmediate(call.proc).*;
+                const args = try self.localsOf(call.args);
+                const arg_slots = try self.arena.alloc(SlotRef, args.len);
+                for (arg_slots, args, try self.localsOf(callee.args)) |*slot, arg, param| {
+                    slot.* = if (store.localDyn(param) != null and store.localDyn(arg) == null)
+                        try record.addValue(store.localLayout(arg))
+                    else
+                        .none;
+                }
+                head.arg_slots = arg_slots;
+                if (callee.dyn_result != .none and store.localDyn(call.target) == null) {
+                    head.result_slot = try record.addValue(store.localLayout(call.target));
+                }
+            }
+        }
+        body.slot_ptrs = record.slot_ptrs.items;
+        body.record_ptr = try self.layouts.insertPtr(try self.layouts.putStructFields(record.fields.items));
+    }
+
+    /// Give each statement whose storage outlives its segment a slot. A
+    /// `ptr_alloca` cell's address and a step slot can reach any later
+    /// segment inside other values, so every one counts.
+    fn addPins(self: *Cycle, body: *Body, record: *RecordLayout) Allocator.Error!void {
+        const arena = self.arena;
+        const store = self.store;
+        const word_size = self.layouts.targetUsize().size();
+
+        const ViewDef = struct { node: u32, base: LocalId, next: collections.OptionalU32 };
+        var views = std.ArrayList(ViewDef).empty;
+        var views_of = collections.DenseMap(LocalId, u32).init(arena);
+        for (body.nodes[1..], 1..) |node, index| {
+            if (node.cut != .none) continue;
+            const stmt = store.getCFStmt(node.stmt);
+            switch (stmt) {
+                .assign_low_level => |assign| if (assign.op == .ptr_alloca) {
+                    try self.pin(body, @intCast(index), try record.addValue(self.pointee(store.localLayout(assign.target))));
+                },
+                .dyn, .assign_ref => {
+                    const target, const base_local = if (stmt == .assign_ref)
+                        .{ stmt.assign_ref.target, stmt.assign_ref.op.source }
+                    else switch (store.stmtRow(stmt.dyn.data)) {
+                        .field_addr => |field| .{ stmt.dyn.target.?, field.base },
+                        .tag_payload_addr => |payload| .{ stmt.dyn.target.?, payload.base },
+                        .erased_slot => |slot| {
+                            try self.pin(body, @intCast(index), .{ .slot = try record.add(try self.stepSlotLayout(word_size, slot.capacity)) });
+                            continue;
+                        },
+                        // The other views are of heap storage.
+                        .frame_alloc, .frame_region, .place, .address, .table_entry, .copy, .list_item_addr, .box_payload_addr, .tag_discriminant, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => continue,
+                    };
+                    const dyn = store.localDyn(target) orelse continue;
+                    if (dyn.storage != .view) continue;
+                    const entry = try views_of.getOrPut(target);
+                    try views.append(arena, .{ .node = @intCast(index), .base = base_local, .next = if (entry.found_existing) .some(entry.value_ptr.*) else .none });
+                    entry.value_ptr.* = @intCast(views.items.len - 1);
+                },
+                .init_uninitialized, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
+            }
+        }
+        if (views.items.len == 0) return;
+
+        // A view whose address outlives its segment, and each view it was
+        // read through, back to a closed value.
+        var work = std.ArrayList(LocalId).empty;
+        try work.appendSlice(arena, body.shared);
+        for (body.heads) |head| {
+            if (body.nodes[head.node].cut == .none) continue;
+            try work.appendSlice(arena, try self.localsOf(store.getCFStmtImmediate(body.nodes[head.node].stmt).assign_call.args));
+        }
+        while (work.pop()) |local| {
+            // Each view's definitions are followed once.
+            const first = views_of.get(local) orelse continue;
+            _ = views_of.remove(local);
+            var next: collections.OptionalU32 = .some(first);
+            while (next.get()) |position| {
+                const view = views.items[position];
+                next = view.next;
+                if (store.localDyn(view.base) != null) {
+                    try work.append(arena, view.base);
+                    continue;
+                }
+                if (store.getCFStmtImmediate(body.nodes[view.node].stmt).* != .dyn) invariant("heap frames reached a view of a closed value that no descriptor describes", .{});
+                try self.pin(body, view.node, try record.addValue(store.localLayout(view.base)));
+            }
+        }
+    }
+
+    fn pin(self: *Cycle, body: *Body, node: u32, slot: SlotRef) Allocator.Error!void {
+        try body.pins.put(self.arena, body.nodes[node].stmt, slot);
+        if (body.segment_of[node] == 0) body.pins_first = true;
+    }
+
+    /// Storage for a loop step slot, aligned as a payload is.
+    fn stepSlotLayout(self: *Cycle, word_size: u32, capacity: u32) Allocator.Error!layout_mod.Idx {
+        const unit = builtins.erased_callable.payload_alignment;
+        const count = std.math.divCeil(u32, builtins.erased_callable.slotStorageSize(word_size, capacity), unit) catch unreachable; // the unit is a nonzero constant
+        const fields = try self.arena.alloc(layout_mod.StructField, count);
+        for (fields, 0..) |*field, index| field.* = .{ .index = @intCast(index), .layout = .u128 };
+        return self.layouts.putStructFields(fields);
+    }
+
+    fn localsOf(self: *const Cycle, span: LIR.LocalSpan) Allocator.Error![]const LocalId {
+        const stored = self.store.getLocalSpan(span);
+        const locals = try self.arena.alloc(LocalId, stored.len);
+        for (locals, 0..) |*local, index| local.* = GuardedList.at(stored, index);
+        return locals;
+    }
+
+    fn pointee(self: *const Cycle, ptr: layout_mod.Idx) layout_mod.Idx {
+        return self.layouts.getLayout(ptr).getIdx();
     }
 
     // -- Construction --
 
-    /// Hand `value`, a member's result, to the waiting activation: the record
-    /// on top of the frame stack.
-    fn buildResume(self: *Cycle, proc: ProcId, points: []const ProcId, result: layout_mod.Idx) Allocator.Error!void {
+    /// Return to the waiting activation, the record on top of the frame
+    /// stack, with the callee's result: a value of layout `result`, or
+    /// nothing when a dynamic result was written where it belongs.
+    fn buildResume(self: *Cycle, proc: ProcId, points: []const ProcId, result: ?layout_mod.Idx) Allocator.Error!void {
         const store = self.store;
         const origin = scaffoldOrigin(store, proc);
-        const value = try store.addLocal(.{ .layout_idx = result });
         const point = try store.addLocal(.{ .layout_idx = .u64 });
+        const value: ?LocalId = if (result) |result_layout| try store.addLocal(.{ .layout_idx = result_layout }) else null;
+        const both: [2]LocalId = .{ value orelse self.frames, self.frames };
+        const args: []const LocalId = if (value == null) both[1..] else &both;
 
         const branches = try self.arena.alloc(LIR.CFSwitchBranch, points.len);
         for (points, branches, 1..) |segment, *branch, number| branch.* = .{
             .value = number,
-            .body = try self.replaceFrame(segment, &.{ value, self.frames }, origin),
+            .body = try self.replaceFrame(segment, args, origin),
         };
-        // The bottom record holds the address the whole walk's result goes
-        // to.
-        const cell_ptr = try self.layouts.insertPtr(result);
         const bottom = try store.addLocal(.{ .layout_idx = try self.layouts.insertPtr(try self.bottomRecord(result)) });
-        const cell_slot = try store.addLocal(.{ .layout_idx = try self.layouts.insertPtr(cell_ptr) });
-        const cell = try store.addLocal(.{ .layout_idx = cell_ptr });
         var chain: Chain = .{ .cycle = self, .origin = origin };
         try chain.lowLevel(bottom, .frame_top, &.{self.frames}, 0);
-        try chain.lowLevel(cell_slot, .ptr_field, &.{bottom}, 0);
-        try chain.lowLevel(cell, .ptr_load, &.{cell_slot}, 0);
-        try chain.lowLevel(self.unit, .ptr_store, &.{ cell, value }, 0);
+        if (value) |returned| {
+            // The bottom record holds the address the whole walk's result
+            // goes to.
+            const cell_ptr = try self.layouts.insertPtr(result.?);
+            const cell_slot = try store.addLocal(.{ .layout_idx = try self.layouts.insertPtr(cell_ptr) });
+            const cell = try store.addLocal(.{ .layout_idx = cell_ptr });
+            try chain.lowLevel(cell_slot, .ptr_field, &.{bottom}, 0);
+            try chain.lowLevel(cell, .ptr_load, &.{cell_slot}, 0);
+            try chain.lowLevel(self.unit, .ptr_store, &.{ cell, returned }, 0);
+        }
         try chain.lowLevel(self.unit, .frame_pop, &.{ self.frames, bottom }, 0);
         const done = try chain.finish(try self.returnUnit(origin));
 
@@ -689,11 +931,12 @@ const Cycle = struct {
             .branches = try store.addCFSwitchBranches(branches),
             .default_branch = done,
         } }, origin));
-        try self.setBody(proc, &.{ value, self.frames }, first, &.{});
+        try self.setBody(proc, args, first, &.{}, &.{});
     }
 
-    fn bottomRecord(self: *Cycle, result: layout_mod.Idx) Allocator.Error!layout_mod.Idx {
-        return self.layouts.putStructFields(&.{.{ .index = 0, .layout = try self.layouts.insertPtr(result) }});
+    fn bottomRecord(self: *Cycle, result: ?layout_mod.Idx) Allocator.Error!layout_mod.Idx {
+        const value = result orelse return self.layouts.putStructFields(&.{});
+        return self.layouts.putStructFields(&.{.{ .index = 0, .layout = try self.layouts.insertPtr(value) }});
     }
 
     /// `callee(args)` in place of the running procedure's frame.
@@ -729,21 +972,34 @@ const Cycle = struct {
     }
 
     /// Give `proc` its arguments and body, and the locals and joins the body
-    /// mentions.
-    fn setBody(self: *Cycle, proc: ProcId, args: []const LocalId, first: CFStmtId, joins: []const LIR.JoinPoint) Allocator.Error!void {
+    /// mentions, `region_locals` among them: the locals a region the body
+    /// allocates has room for.
+    fn setBody(self: *Cycle, proc: ProcId, args: []const LocalId, first: CFStmtId, joins: []const LIR.JoinPoint, region_locals: []const LocalId) Allocator.Error!void {
         const store = self.store;
         const Collect = struct {
             locals: std.ArrayList(LocalId) = .empty,
             seen: collections.DenseMap(LocalId, void),
             arena: Allocator,
+            store: *const LirStore,
 
             fn note(ctx: *@This(), local: LocalId) Allocator.Error!void {
-                if ((try ctx.seen.getOrPut(local)).found_existing) return;
+                if (try ctx.add(local)) try readDescription(ctx.store, local, ctx);
+            }
+
+            /// What describes a dynamic local is a closed local.
+            fn read(ctx: *@This(), local: LocalId) Allocator.Error!void {
+                _ = try ctx.add(local);
+            }
+
+            fn add(ctx: *@This(), local: LocalId) Allocator.Error!bool {
+                if ((try ctx.seen.getOrPut(local)).found_existing) return false;
                 try ctx.locals.append(ctx.arena, local);
+                return true;
             }
         };
-        var collect: Collect = .{ .seen = .init(self.arena), .arena = self.arena };
+        var collect: Collect = .{ .seen = .init(self.arena), .arena = self.arena, .store = store };
         for (args) |arg| try collect.note(arg);
+        for (region_locals) |local| try collect.note(local);
         var walk = try body_clone.ReachableStmts.initWithAllocator(store, first, self.arena);
         while (try walk.next()) |stmt_id| {
             const stmt = store.getCFStmt(stmt_id);
@@ -761,6 +1017,17 @@ const Cycle = struct {
         spec.body = .some(first);
     }
 };
+
+/// Read what a statement reads through dynamic `local` besides its bytes: its
+/// descriptor, and an open row's record's field positions.
+fn readDescription(store: *const LirStore, local: LocalId, uses: anytype) Allocator.Error!void {
+    const dyn = store.localDyn(local) orelse return;
+    try uses.read(dyn.desc);
+    const product = store.getLocal(local).product;
+    if (product == .none) return;
+    const positions = store.getLocalSpan(store.stmtRow(product).positions);
+    for (0..positions.len) |index| try uses.read(GuardedList.at(positions, index));
+}
 
 const Mode = enum {
     /// Runs on the frame stack, in place of whoever called it.
@@ -795,6 +1062,23 @@ const Chain = struct {
         });
     }
 
+    fn dyn(self: *Chain, target: ?LocalId, op: LIR.DynOp) Allocator.Error!void {
+        try self.append(.{
+            .dyn = .{
+                .target = target,
+                .data = try self.cycle.store.addStmtRow(LIR.DynOp, op),
+                .next = undefined, // `finish` links the chain
+            },
+        });
+    }
+
+    /// `address` as an `opaque_ptr`.
+    fn opaquePtr(self: *Chain, address: LocalId) Allocator.Error!LocalId {
+        const result = try self.cycle.store.addLocal(.{ .layout_idx = .opaque_ptr });
+        try self.lowLevel(result, .ptr_cast, &.{address}, 0);
+        return result;
+    }
+
     fn finish(self: *Chain, last: CFStmtId) Allocator.Error!CFStmtId {
         var next = last;
         while (self.stmts.pop()) |stmt| {
@@ -812,16 +1096,22 @@ const SegmentBuilder = struct {
     body: *Body,
     segment: u32,
     mode: Mode,
-    /// The activation's record, in every segment but the first.
+    /// The activation's record.
     record: LocalId,
     /// The copy of each statement already reached. A statement's copy exists
     /// before its contents do, so cycles close.
     stmts: collections.DenseMap(CFStmtId, CFStmtId),
     work: std.ArrayList(CFStmtId) = .empty,
     joins: std.ArrayList(LIR.JoinPoint) = .empty,
+    /// The parameter holding the address of each dynamic local, while
+    /// building the procedure a native first segment leaves through.
+    given: ?*const collections.DenseMap(LocalId, LocalId) = null,
 
+    /// Whether the activation's record is on the frame stack throughout the
+    /// segment. The first segment pushes it where it leaves, unless something
+    /// in it needs a slot.
     fn hasRecord(self: *const SegmentBuilder) bool {
-        return self.segment != 0;
+        return self.mode == .machine and (self.segment != 0 or self.body.pins_first);
     }
 
     fn build(self: *SegmentBuilder) Allocator.Error!void {
@@ -832,18 +1122,63 @@ const SegmentBuilder = struct {
         const origin = scaffoldOrigin(store, body.source);
 
         var args = std.ArrayList(LocalId).empty;
+        // What the segment does before its own statements.
+        var chain: Chain = .{ .cycle = self.cycle, .origin = origin };
         var first: CFStmtId = undefined; // set by both arms below
         if (self.segment == 0) {
-            const params = store.getLocalSpan(spec.args);
-            for (0..params.len) |index| try args.append(arena, GuardedList.at(params, index));
+            for (try self.cycle.localsOf(spec.args)) |param| {
+                if (self.mode == .native or store.localDyn(param) == null) {
+                    try args.append(arena, param);
+                } else {
+                    const address = try store.addLocal(.{ .layout_idx = .opaque_ptr });
+                    try args.append(arena, address);
+                    try chain.dyn(param, .{ .place = .{ .address = address } });
+                }
+            }
+            if (self.mode == .machine) if (body.result) |result| {
+                try args.append(arena, result.address);
+                try chain.dyn(result.local, .{ .place = .{ .address = result.address } });
+            };
+            for (body.shared, 0..) |local, index| {
+                if (!body.liveIn(0, index)) continue;
+                if (store.localDyn(local) != null) invariant("heap frames reached a dynamic local used before it has an address", .{});
+                // A local with no value on some path to a cut that saves it.
+                try chain.append(.{ .init_uninitialized = .{ .target = local, .next = undefined } }); // `finish` links the chain
+            }
+            // A region goes below the record, so the statement placing the
+            // region pushes the record.
+            if (self.hasRecord() and body.region == null) try chain.lowLevel(self.record, .frame_push, &.{self.cycle.frames}, 0);
             first = try self.edge(body.nodes[0].stmt);
         } else {
             const head = body.heads[self.segment - 1];
             const node = body.nodes[head.node];
+            try chain.lowLevel(self.record, .frame_top, &.{self.cycle.frames}, 0);
+            for (body.shared, 0..) |local, index| {
+                if (!body.liveIn(self.segment, index) or !body.mentions(self.segment, index)) continue;
+                if (store.localDyn(local) != null) {
+                    const address = try store.addLocal(.{ .layout_idx = .opaque_ptr });
+                    try self.loadSlot(&chain, address, body.slot_of[index].get());
+                    try chain.dyn(local, .{ .place = .{ .address = address } });
+                } else {
+                    try self.loadSlot(&chain, local, body.slot_of[index].get());
+                }
+            }
             if (node.cut != .none) {
                 const call = store.getCFStmtImmediate(node.stmt).assign_call;
-                try args.append(arena, call.target);
                 first = try self.edge(call.next);
+                if (store.getProcSpecImmediate(call.proc).dyn_result != .none) {
+                    switch (head.result_slot) {
+                        .none => {},
+                        .zero_sized => try self.loadSlot(&chain, call.target, null),
+                        .slot => |slot| try self.loadSlot(&chain, call.target, slot),
+                    }
+                } else if (store.localDyn(call.target) != null) {
+                    const value = try store.addLocal(.{ .layout_idx = store.getProcSpecImmediate(call.proc).ret_layout });
+                    try args.append(arena, value);
+                    first = try store.addCFStmt(.{ .set_local = .{ .target = call.target, .value = value, .mode = .replace_existing, .next = first } }, origin);
+                } else {
+                    try args.append(arena, call.target);
+                }
             } else {
                 first = try self.startAt(node.stmt);
             }
@@ -852,22 +1187,6 @@ const SegmentBuilder = struct {
         try self.drain();
         first = try self.declareOuterJoins(first, origin);
         try self.drain();
-
-        var chain: Chain = .{ .cycle = self.cycle, .origin = origin };
-        if (self.hasRecord()) {
-            try chain.lowLevel(self.record, .frame_top, &.{self.cycle.frames}, 0);
-            for (body.shared, 0..) |local, index| {
-                if (!body.liveIn(self.segment, index) or !body.mentions(self.segment, index)) continue;
-                try self.loadSlot(&chain, local, body.slot_of[index].get());
-            }
-        } else {
-            // A local with no value on some path to a cut that saves it.
-            const live_base = self.segment * body.shared.len;
-            for (body.shared, 0..) |local, index| {
-                if (!body.live_in.isSet(live_base + index)) continue;
-                try chain.append(.{ .init_uninitialized = .{ .target = local, .next = undefined } }); // `finish` links the chain
-            }
-        }
         first = try chain.finish(first);
 
         const proc = if (self.mode == .native)
@@ -876,7 +1195,7 @@ const SegmentBuilder = struct {
             body.entry
         else
             body.heads[self.segment - 1].proc;
-        try self.cycle.setBody(proc, args.items, first, self.joins.items);
+        try self.cycle.setBody(proc, args.items, first, self.joins.items, if (self.segment == 0) body.region_locals else &.{});
     }
 
     fn loadSlot(self: *SegmentBuilder, chain: *Chain, local: LocalId, slot: ?u32) Allocator.Error!void {
@@ -897,6 +1216,33 @@ const SegmentBuilder = struct {
         return address;
     }
 
+    /// The address of `slot` of the record as an `opaque_ptr`. A value with
+    /// no bytes is anywhere.
+    fn slotStorage(self: *SegmentBuilder, chain: *Chain, slot: SlotRef) Allocator.Error!LocalId {
+        return chain.opaquePtr(switch (slot) {
+            .none => invariant("heap frames reached storage its record has no slot for", .{}),
+            .zero_sized => self.record,
+            .slot => |index| try self.slotAddress(chain, self.record, index),
+        });
+    }
+
+    /// Store closed `value` in `slot` and return the slot's address.
+    fn storeInSlot(self: *SegmentBuilder, chain: *Chain, slot: SlotRef, value: LocalId) Allocator.Error!LocalId {
+        switch (slot) {
+            .none, .zero_sized => {},
+            .slot => |index| try chain.lowLevel(self.cycle.unit, .ptr_store, &.{ try self.slotAddress(chain, self.record, index), value }, 0),
+        }
+        return self.slotStorage(chain, slot);
+    }
+
+    /// The address of dynamic local `local`'s bytes.
+    fn addressOf(self: *SegmentBuilder, chain: *Chain, local: LocalId) Allocator.Error!LocalId {
+        if (self.given) |given| return given.get(local).?;
+        const address = try self.cycle.store.addLocal(.{ .layout_idx = .opaque_ptr });
+        try chain.dyn(address, .{ .address = .{ .value = local } });
+        return address;
+    }
+
     /// Whether `join`, whose statement is in this procedure, is declared by
     /// the copy of this segment: the segment its body lies in declares it.
     fn declares(self: *const SegmentBuilder, body_stmt: CFStmtId) bool {
@@ -913,7 +1259,7 @@ const SegmentBuilder = struct {
         var outer = std.ArrayList(Body.JoinInfo).empty;
         var joins = body.joins.constIterator();
         while (joins.next()) |entry| {
-            const info = entry.value;
+            const info = entry.value_ptr.*;
             if (body.segment_of[body.index_of.get(info.stmt).?] == self.segment) continue;
             if (self.declares(info.body)) try outer.append(self.cycle.arena, info);
         }
@@ -1016,8 +1362,14 @@ const SegmentBuilder = struct {
                 if (self.mode == .native) return stmt;
                 const origin = store.stmtOrigin(source);
                 const resume_proc = self.cycle.resumes[body.frame_group];
-                const finish = try self.cycle.replaceFrame(resume_proc, &.{ ret.value, self.cycle.frames }, origin);
-                return self.takeStmt(try self.popRecord(finish, origin));
+                const result = body.result orelse {
+                    const finish = try self.cycle.replaceFrame(resume_proc, &.{ ret.value, self.cycle.frames }, origin);
+                    return self.takeStmt(try self.popActivation(finish, origin));
+                };
+                var chain: Chain = .{ .cycle = self.cycle, .origin = origin };
+                if (ret.value != result.local) try chain.dyn(result.local, .{ .copy = .{ .src = ret.value, .desc = store.localDyn(result.local).?.desc } });
+                const finish = try self.cycle.replaceFrame(resume_proc, &.{self.cycle.frames}, origin);
+                return self.takeStmt(try chain.finish(try self.popActivation(finish, origin)));
             },
             .crash, .expect_err, .runtime_error, .comptime_exhaustiveness_failed => return stmt,
             .jump => unreachable, // edges resolve jumps
@@ -1070,13 +1422,19 @@ const SegmentBuilder = struct {
                 var extra = store.stmtRowOrDefault(call.extra);
                 if (extra.frame_call != .ordinary) {
                     if (self.cycle.body_of.get(call.proc)) |callee| {
-                        const args = store.getLocalSpan(call.args);
-                        const passed = try arena.alloc(LocalId, args.len + 1);
-                        for (passed[0..args.len], 0..) |*arg, index| arg.* = GuardedList.at(args, index);
-                        passed[args.len] = self.cycle.frames;
+                        // Every dynamic argument is one of this
+                        // procedure's parameters, whose bytes outlive the
+                        // activation (`LIR.FrameCall.forward`).
                         const origin = store.stmtOrigin(source);
-                        const replace = try self.cycle.replaceFrame(self.cycle.bodies[callee].entry, passed, origin);
-                        return self.takeStmt(try self.popRecord(replace, origin));
+                        var chain: Chain = .{ .cycle = self.cycle, .origin = origin };
+                        var passed = std.ArrayList(LocalId).empty;
+                        for (try self.cycle.localsOf(call.args)) |arg| {
+                            try passed.append(arena, if (store.localDyn(arg) == null) arg else try self.addressOf(&chain, arg));
+                        }
+                        if (body.result) |result| try passed.append(arena, try self.addressOf(&chain, result.local));
+                        try passed.append(arena, self.cycle.frames);
+                        const replace = try self.cycle.replaceFrame(self.cycle.bodies[callee].entry, passed.items, origin);
+                        return self.takeStmt(try chain.finish(try self.popActivation(replace, origin)));
                     }
                     // The callee returns to this segment, which hands its
                     // result to the waiting activation.
@@ -1094,20 +1452,25 @@ const SegmentBuilder = struct {
                 // so it makes the call itself, then drops the reference the
                 // pending call would have owned.
                 data.deferred = false;
-                if (!data.reuse_closure) call.next = try store.addCFStmt(.{ .decref = .{
-                    .value = data.closure,
-                    .rc = try store.addRcHelperRef(LIR.RcHelper.fromConcrete(.{ .op = .decref, .layout_idx = store.localLayout(data.closure) })),
-                    .next = call.next,
-                } }, store.stmtOrigin(source));
+                if (!data.reuse_closure) call.next = try self.releaseClosure(data.closure, call.next, store.stmtOrigin(source));
                 call.data = try store.addStmtRow(LIR.ErasedCallData, data);
                 return stmt;
             },
             .assign_low_level => |*s| {
-                if (s.op == .ptr_alloca and self.addressOutlivesSegment(s.target)) invariant("heap frames reached a native frame cell that outlives a segment", .{});
                 s.next = try self.edge(s.next);
-                return stmt;
+                if (self.mode == .native) return stmt;
+                const pinned = body.pins.get(source) orelse return stmt;
+                var chain: Chain = .{ .cycle = self.cycle, .origin = store.stmtOrigin(source) };
+                switch (pinned) {
+                    .slot => |slot| try chain.lowLevel(s.target, .ptr_field, &.{self.record}, slot),
+                    .none, .zero_sized => try chain.lowLevel(s.target, .ptr_cast, &.{self.record}, 0),
+                }
+                return self.takeStmt(try chain.finish(s.next));
             },
-            .dyn => invariant("heap frames reached a dynamic operation", .{}),
+            .dyn => |*s| {
+                s.next = try self.edge(s.next);
+                return if (self.mode == .native) stmt else self.machineDyn(source, stmt);
+            },
             inline .init_uninitialized, .assign_ref, .assign_literal, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .incref, .decref, .decref_if_initialized, .free => |*s| {
                 s.next = try self.edge(s.next);
                 return stmt;
@@ -1115,13 +1478,59 @@ const SegmentBuilder = struct {
         }
     }
 
-    fn addressOutlivesSegment(self: *const SegmentBuilder, local: LocalId) bool {
-        const index = std.sort.binarySearch(LocalId, self.body.shared, local, struct {
-            fn order(wanted: LocalId, item: LocalId) std.math.Order {
-                return std.math.order(@backingInt(wanted), @backingInt(item));
-            }
-        }.order) orelse return false;
-        return self.body.slot_of[index] != .none;
+    /// Dynamic operation `source`, copied as `stmt`, for an activation on the
+    /// frame stack.
+    fn machineDyn(self: *SegmentBuilder, source: CFStmtId, stmt: CFStmt) Allocator.Error!CFStmt {
+        const store = self.cycle.store;
+        const origin = store.stmtOrigin(source);
+        var op = store.stmtRow(stmt.dyn.data);
+        var target = stmt.dyn.target;
+        var next = stmt.dyn.next;
+        var chain: Chain = .{ .cycle = self.cycle, .origin = origin };
+        switch (op) {
+            .frame_alloc => {
+                // An activation that is never cut keeps its region in its
+                // native frame.
+                const region = self.body.region orelse return stmt;
+                if (self.segment != 0) invariant("heap frames reached a dynamic frame region allocated after a cut", .{});
+                target = region.start;
+                op = .{ .frame_region = .{ .frames = self.cycle.frames } };
+                if (self.hasRecord()) {
+                    var push: Chain = .{ .cycle = self.cycle, .origin = origin };
+                    try push.lowLevel(self.record, .frame_push, &.{self.cycle.frames}, 0);
+                    next = try push.finish(next);
+                }
+            },
+            .erased_slot => |*slot| slot.storage = try self.slotStorage(&chain, self.body.pins.get(source) orelse return stmt),
+            inline .field_addr, .tag_payload_addr => |*component| {
+                const pinned = self.body.pins.get(source) orelse return stmt;
+                // The view is of a copy of the closed value it reads.
+                const copy = try store.addLocal(.{
+                    .layout_idx = store.localLayout(target.?),
+                    .dyn = .{ .desc = component.desc, .storage = .view },
+                });
+                try chain.dyn(copy, .{ .place = .{ .address = try self.storeInSlot(&chain, pinned, component.base) } });
+                component.base = copy;
+            },
+            // As for `assign_call_erased`.
+            .call_erased => |*call| {
+                if (!call.deferred) return stmt;
+                call.deferred = false;
+                if (!call.reuse_closure) next = try self.releaseClosure(call.closure, next, origin);
+            },
+            .frame_region, .place, .address, .table_entry, .copy, .list_item_addr, .box_payload_addr, .tag_discriminant, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .closure, .view, .adapt => return stmt,
+        }
+        try chain.dyn(target, op);
+        return self.takeStmt(try chain.finish(next));
+    }
+
+    fn releaseClosure(self: *SegmentBuilder, closure: LocalId, next: CFStmtId, origin: LIR.StmtOrigin) Allocator.Error!CFStmtId {
+        const store = self.cycle.store;
+        return store.addCFStmt(.{ .decref = .{
+            .value = closure,
+            .rc = try store.addRcHelperRef(LIR.RcHelper.fromConcrete(.{ .op = .decref, .layout_idx = store.localLayout(closure) })),
+            .next = next,
+        } }, origin);
     }
 
     /// The point `continuation`, where a switch's arms meet, if they still
@@ -1137,11 +1546,13 @@ const SegmentBuilder = struct {
         return self.cycle.store.getCFStmt(stmt);
     }
 
-    /// Pop the activation's record, if it has one, then do `next`.
-    fn popRecord(self: *SegmentBuilder, next: CFStmtId, origin: LIR.StmtOrigin) Allocator.Error!CFStmtId {
-        if (!self.hasRecord()) return next;
-        var chain: Chain = .{ .cycle = self.cycle, .origin = origin };
-        try chain.lowLevel(self.cycle.unit, .frame_pop, &.{ self.cycle.frames, self.record }, 0);
+    /// Pop what the activation has on the frame stack, then do `next`.
+    fn popActivation(self: *SegmentBuilder, next: CFStmtId, origin: LIR.StmtOrigin) Allocator.Error!CFStmtId {
+        const cycle = self.cycle;
+        var chain: Chain = .{ .cycle = cycle, .origin = origin };
+        if (self.body.region) |region| if (self.segment != 0) try self.loadSlot(&chain, region.start, region.slot);
+        if (self.hasRecord()) try chain.lowLevel(cycle.unit, .frame_pop, &.{ cycle.frames, self.record }, 0);
+        if (self.body.region) |region| try chain.lowLevel(cycle.unit, .frame_pop, &.{ cycle.frames, region.start }, 0);
         return chain.finish(next);
     }
 
@@ -1160,64 +1571,115 @@ const SegmentBuilder = struct {
 
         var chain: Chain = .{ .cycle = cycle, .origin = origin };
         try self.saveActivation(&chain, head, saved.items);
-        const callee, const args = try self.calleeOf(head);
+        const callee, const args = try self.calleeOf(&chain, head);
         return self.takeStmt(try chain.finish(try cycle.replaceFrame(callee, args, origin)));
     }
 
     fn saveActivation(self: *SegmentBuilder, chain: *Chain, head: Head, saved: []const u32) Allocator.Error!void {
-        if (!self.hasRecord()) try chain.lowLevel(self.record, .frame_push, &.{self.cycle.frames}, 0);
+        const cycle = self.cycle;
+        if (!self.hasRecord()) try chain.lowLevel(self.record, .frame_push, &.{cycle.frames}, 0);
         for (saved) |shared| {
             const slot = self.body.slot_of[shared].get() orelse continue;
+            const local = self.body.shared[shared];
+            const value = if (cycle.store.localDyn(local) == null) local else try self.addressOf(chain, local);
             const address = try self.slotAddress(chain, self.record, slot);
-            try chain.lowLevel(self.cycle.unit, .ptr_store, &.{ address, self.body.shared[shared] }, 0);
+            try chain.lowLevel(cycle.unit, .ptr_store, &.{ address, value }, 0);
         }
-        if (head.resume_point.get()) |point| try chain.lowLevel(self.cycle.unit, .frame_set_resume, &.{self.record}, point);
+        // The first segment placed the region.
+        if (self.segment == 0) if (self.body.region) |region| {
+            const address = try self.slotAddress(chain, self.record, region.slot);
+            try chain.lowLevel(cycle.unit, .ptr_store, &.{ address, region.start }, 0);
+        };
+        if (head.resume_point.get()) |point| try chain.lowLevel(cycle.unit, .frame_set_resume, &.{self.record}, point);
     }
 
-    /// What runs when a segment is left for `head`, and its arguments.
-    fn calleeOf(self: *SegmentBuilder, head: Head) Allocator.Error!struct { ProcId, []const LocalId } {
+    /// What runs when a segment is left for `head`, and its arguments. The
+    /// record is on the frame stack.
+    fn calleeOf(self: *SegmentBuilder, chain: *Chain, head: Head) Allocator.Error!struct { ProcId, []const LocalId } {
         const cycle = self.cycle;
-        if (head.resume_point == .none) return .{ head.proc, try cycle.arena.dupe(LocalId, &.{cycle.frames}) };
-        const call = cycle.store.getCFStmtImmediate(self.body.nodes[head.node].stmt).assign_call;
-        const args = cycle.store.getLocalSpan(call.args);
-        const passed = try cycle.arena.alloc(LocalId, args.len + 1);
-        for (passed[0..args.len], 0..) |*arg, position| arg.* = GuardedList.at(args, position);
-        passed[args.len] = cycle.frames;
-        return .{ cycle.bodies[cycle.body_of.get(call.proc).?].entry, passed };
+        const store = cycle.store;
+        var passed = std.ArrayList(LocalId).empty;
+        if (head.resume_point == .none) {
+            try passed.append(cycle.arena, cycle.frames);
+            return .{ head.proc, passed.items };
+        }
+        const call = store.getCFStmtImmediate(self.body.nodes[head.node].stmt).assign_call;
+        for (head.arg_slots, try cycle.localsOf(call.args)) |slot, arg| {
+            try passed.append(cycle.arena, if (slot != .none)
+                try self.storeInSlot(chain, slot, arg)
+            else if (store.localDyn(arg) != null)
+                try self.addressOf(chain, arg)
+            else
+                arg);
+        }
+        const callee = &cycle.bodies[cycle.body_of.get(call.proc).?];
+        if (callee.result != null) try passed.append(cycle.arena, if (head.result_slot == .none)
+            try self.addressOf(chain, call.target)
+        else
+            try self.slotStorage(chain, head.result_slot));
+        try passed.append(cycle.arena, cycle.frames);
+        return .{ callee.entry, passed.items };
     }
 
     /// Leave the native first segment: call a procedure that owns a frame
     /// stack for the rest of the walk and returns the procedure's result.
     /// One native frame holds the stack's storage however many cuts the
-    /// segment reaches.
+    /// segment reaches. This segment's own frame waits below it, so its
+    /// dynamic locals keep their storage.
     fn enterCycle(self: *SegmentBuilder, index: u32, saved: []const u32, origin: LIR.StmtOrigin) Allocator.Error!CFStmtId {
         const cycle = self.cycle;
         const store = cycle.store;
         const body = self.body;
         const head = body.heads[index];
-        const result = store.getProcSpecImmediate(body.source).ret_layout;
 
-        const callee, const args = try self.calleeOf(head);
-        var params = std.ArrayList(LocalId).empty;
-        for (saved) |shared| try params.append(cycle.arena, body.shared[shared]);
-        for (args[0 .. args.len - 1]) |arg| try params.append(cycle.arena, arg);
-        std.mem.sort(LocalId, params.items, {}, body_clone.localIdLessThan);
-        params.shrinkRetainingCapacity(body_clone.uniqueSortedLocals(params.items));
+        // The closed values the rest of the walk needs, and the dynamic
+        // locals whose addresses it needs.
+        var needed = std.ArrayList(LocalId).empty;
+        for (saved) |shared| try needed.append(cycle.arena, body.shared[shared]);
+        if (head.resume_point != .none) {
+            const call = store.getCFStmtImmediate(body.nodes[head.node].stmt).assign_call;
+            try needed.appendSlice(cycle.arena, try cycle.localsOf(call.args));
+            if (store.localDyn(call.target) != null and store.getProcSpecImmediate(call.proc).dyn_result != .none) try needed.append(cycle.arena, call.target);
+        }
+        std.mem.sort(LocalId, needed.items, {}, body_clone.localIdLessThan);
+        needed.shrinkRetainingCapacity(body_clone.uniqueSortedLocals(needed.items));
+
+        var before: Chain = .{ .cycle = cycle, .origin = origin };
+        var given = collections.DenseMap(LocalId, LocalId).init(cycle.arena);
+        const params = try cycle.arena.alloc(LocalId, needed.items.len);
+        for (needed.items, params) |local, *param| {
+            if (store.localDyn(local) == null) {
+                param.* = local;
+                continue;
+            }
+            param.* = try self.addressOf(&before, local);
+            try given.put(local, param.*);
+        }
 
         const start = try cycle.addProc(body.source, .start, index);
-        const cell_ptr = try cycle.layouts.insertPtr(result);
-        const cell = try store.addLocal(.{ .layout_idx = cell_ptr });
+        const result: ?layout_mod.Idx = if (body.result == null) store.getProcSpecImmediate(body.source).ret_layout else null;
         const bottom = try store.addLocal(.{ .layout_idx = try cycle.layouts.insertPtr(try cycle.bottomRecord(result)) });
-        const cell_slot = try store.addLocal(.{ .layout_idx = try cycle.layouts.insertPtr(cell_ptr) });
-        const value = try store.addLocal(.{ .layout_idx = result });
         var chain: Chain = .{ .cycle = cycle, .origin = origin };
-        try chain.lowLevel(cell, .ptr_alloca, &.{}, 0);
+        var cell: LocalId = undefined; // set below for a closed result, the only one read from it
+        if (result) |result_layout| {
+            cell = try store.addLocal(.{ .layout_idx = try cycle.layouts.insertPtr(result_layout) });
+            try chain.lowLevel(cell, .ptr_alloca, &.{}, 0);
+        }
         try chain.lowLevel(cycle.frames, .frame_stack_enter, &.{}, 0);
         try chain.lowLevel(bottom, .frame_push, &.{cycle.frames}, 0);
-        try chain.lowLevel(cell_slot, .ptr_field, &.{bottom}, 0);
-        try chain.lowLevel(cycle.unit, .ptr_store, &.{ cell_slot, cell }, 0);
+        if (result != null) {
+            const cell_slot = try store.addLocal(.{ .layout_idx = try cycle.layouts.insertPtr(store.localLayout(cell)) });
+            try chain.lowLevel(cell_slot, .ptr_field, &.{bottom}, 0);
+            try chain.lowLevel(cycle.unit, .ptr_store, &.{ cell_slot, cell }, 0);
+        }
         try chain.lowLevel(cycle.unit, .frame_set_resume, &.{bottom}, 0);
+        // The activation's dynamic locals are in the native frame, so its
+        // region here is empty.
+        if (body.region) |region| try chain.dyn(region.start, .{ .frame_region = .{ .frames = cycle.frames } });
+        self.given = &given;
         try self.saveActivation(&chain, head, saved);
+        const callee, const args = try self.calleeOf(&chain, head);
+        self.given = null;
         try chain.append(.{
             .assign_call = .{
                 .target = cycle.unit,
@@ -1227,17 +1689,22 @@ const SegmentBuilder = struct {
             },
         });
         try chain.lowLevel(cycle.unit, .frame_stack_leave, &.{cycle.frames}, 0);
-        try chain.lowLevel(value, .ptr_load, &.{cell}, 0);
-        const first = try chain.finish(try store.addCFStmt(.{ .ret = .{ .value = value } }, origin));
-        try cycle.setBody(start, params.items, first, &.{});
+        const last = if (result) |result_layout| blk: {
+            const value = try store.addLocal(.{ .layout_idx = result_layout });
+            try chain.lowLevel(value, .ptr_load, &.{cell}, 0);
+            break :blk try store.addCFStmt(.{ .ret = .{ .value = value } }, origin);
+        } else try cycle.returnUnit(origin);
+        try cycle.setBody(start, params, try chain.finish(last), &.{}, &.{});
 
-        const returned = try store.addLocal(.{ .layout_idx = result });
-        return store.addCFStmt(.{ .assign_call = .{
+        // A dynamic result is already where the native frame's caller wants
+        // it.
+        const returned = if (result) |result_layout| try store.addLocal(.{ .layout_idx = result_layout }) else cycle.unit;
+        return before.finish(try store.addCFStmt(.{ .assign_call = .{
             .target = returned,
             .proc = start,
-            .args = try store.addLocalSpan(params.items),
-            .next = try store.addCFStmt(.{ .ret = .{ .value = returned } }, origin),
-        } }, origin);
+            .args = try store.addLocalSpan(params),
+            .next = try store.addCFStmt(.{ .ret = .{ .value = if (body.result) |own| own.local else returned } }, origin),
+        } }, origin));
     }
 };
 

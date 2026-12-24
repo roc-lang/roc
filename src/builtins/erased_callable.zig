@@ -114,7 +114,20 @@ pub fn payloadSizeFor(word_size: u32, capture_size: usize) usize {
 /// keeps the same alignment guarantees as `capturePtr`.
 pub const hot_reload_capture_prefix_size: u32 = @intCast(std.mem.alignForward(usize, @sizeOf(HotReloadCaptureHeader), capture_alignment));
 
+/// Bytes the interpreter keeps before the ordinary Roc capture of a callable
+/// it builds.
+pub const interpreter_capture_prefix_size: u32 = 2 * capture_alignment;
+
+/// The storage of a loop step slot with room for `capacity` capture bytes
+/// (`initSlot`), on any backend for a target with `word_size`-byte pointers:
+/// its data pointer is `payload_alignment` bytes in. The storage is aligned
+/// like a payload.
+pub fn slotStorageSize(word_size: u32, capacity: u32) u32 {
+    return payload_alignment + captureOffset(word_size) + interpreter_capture_prefix_size + capacity;
+}
+
 comptime {
+    std.debug.assert(interpreter_capture_prefix_size % capture_alignment == 0);
     std.debug.assert(capture_offset % capture_alignment == 0);
     std.debug.assert(payload_alignment == 16);
     std.debug.assert(hot_reload_capture_prefix_size % capture_alignment == 0);

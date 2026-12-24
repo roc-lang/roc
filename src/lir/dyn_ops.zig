@@ -13,7 +13,9 @@ const DynOp = LIR.DynOp;
 /// How an operation treats the ownership of its target and value operands
 /// (see `LIR.DynOp`).
 pub const Ownership = union(enum) {
-    /// No reference-counted value is read or produced: `frame_alloc`.
+    /// No reference-counted value is read or produced: `frame_alloc` and the
+    /// operations on the storage of dynamic locals (`frame_region`, `place`,
+    /// `address`).
     none,
     /// The target borrows from `source` (a component address or a load of a
     /// component's bytes).
@@ -34,7 +36,7 @@ pub const Ownership = union(enum) {
 /// How `op` treats the ownership of its operands and target.
 pub fn ownership(op: DynOp) Ownership {
     return switch (op) {
-        .frame_alloc => .none,
+        .frame_alloc, .frame_region, .place, .address => .none,
         // An empty slot reads nothing and is a fresh owned unit.
         .erased_slot => .borrow_operands,
         // A table's words are static data, which the target holds as a
@@ -83,7 +85,11 @@ pub const Operands = struct {
     pub fn of(op: DynOp) Operands {
         var result: Operands = .{};
         switch (op) {
-            .frame_alloc, .erased_slot => {},
+            .frame_alloc => {},
+            .frame_region => |region| result.single(region.frames),
+            .place => |place| result.single(place.address),
+            .address => |address| result.single(address.value),
+            .erased_slot => |slot| if (slot.storage) |storage| result.single(storage),
             .table_entry => |entry| result.single(entry.table),
             .copy => |copy| {
                 result.single(copy.src);
@@ -214,7 +220,7 @@ pub fn constructedValues(store: *const LirStore, allocator: std.mem.Allocator, o
             try out.append(allocator, closure.capture);
             if (closure.reuse) |reuse| try out.append(allocator, reuse);
         },
-        .frame_alloc, .erased_slot, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .eq, .hash, .inspect, .call_erased, .view, .adapt => unreachable, // only construct operations consume value operands
+        .frame_alloc, .frame_region, .place, .address, .erased_slot, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .eq, .hash, .inspect, .call_erased, .view, .adapt => unreachable, // only construct operations consume value operands
     }
 }
 
@@ -259,7 +265,11 @@ pub fn remapOperands(store: *LirStore, op: DynOp, context: anytype, comptime map
         }
     };
     return switch (op) {
-        .frame_alloc, .erased_slot => op,
+        .frame_alloc => op,
+        .frame_region => |region| .{ .frame_region = .{ .frames = try Remap.one(context, region.frames) } },
+        .place => |place| .{ .place = .{ .address = try Remap.one(context, place.address) } },
+        .address => |address| .{ .address = .{ .value = try Remap.one(context, address.value) } },
+        .erased_slot => |slot| .{ .erased_slot = .{ .capacity = slot.capacity, .storage = try Remap.opt(context, slot.storage) } },
         .table_entry => |entry| .{ .table_entry = .{ .table = try Remap.one(context, entry.table), .index = entry.index } },
         .copy => |copy| .{ .copy = .{ .src = try Remap.one(context, copy.src), .desc = try Remap.one(context, copy.desc) } },
         .field_addr => |field| .{ .field_addr = .{ .base = try Remap.one(context, field.base), .desc = try Remap.one(context, field.desc), .field_index = try Remap.dynIndex(context, field.field_index) } },

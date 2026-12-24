@@ -5209,10 +5209,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 },
                 .frame_pop => {
                     const frames = try self.ensureOnStack(try self.emitValueLocal(GuardedList.at(args, 0)), target_ptr_size);
+                    const record = try self.ensureOnStack(try self.emitValueLocal(GuardedList.at(args, 1)), target_ptr_size);
                     var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
                     defer builder.deinit();
                     try builder.addMemArg(frame_ptr, frames);
-                    try builder.addImmArg(self.recordSizeOf(self.valueLayout(GuardedList.at(args, 1))));
+                    try builder.addMemArg(frame_ptr, record);
                     try self.callBuiltin(&builder, .frame_stack_pop);
                     return .{ .immediate_i64 = 0 };
                 },
@@ -8881,13 +8882,13 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .dyn => |s| switch (self.store.stmtRow(s.data)) {
                         // The 16-byte prefix ending in the refcount word, then
                         // the payload with room for the slot's capacity.
-                        .erased_slot => |slot| {
+                        .erased_slot => |slot| if (slot.storage == null) {
                             const size: u32 = @intCast(builtins.erased_callable.payload_alignment + builtins.erased_callable.payloadSize(slot.capacity));
                             const target = s.target orelse
                                 unreachable; // a slot statement always has a target
                             try self.stack_alloca_slots.put(target, self.codegen.allocStackSlot(size));
                         },
-                        .frame_alloc, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
+                        .frame_alloc, .frame_region, .place, .address, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
                     },
                     .assign_ref,
                     .assign_literal,
@@ -19226,10 +19227,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// and set the address of every `frame` dynamic local. The region's
         /// size is the sum of the locals' aligned descriptor sizes; it is
         /// released with the frame, whose teardown restores the stack pointer
-        /// from the frame pointer.
-        fn generateDynFrameAlloc(self: *Self) Allocator.Error!void {
+        /// from the frame pointer. With `frames`, the region is pushed on that
+        /// frame stack instead, whose holder pops it. Returns the slot holding
+        /// a pushed region's start.
+        fn generateDynFrameAlloc(self: *Self, frames: ?LocalId) Allocator.Error!?i32 {
             const locals = self.store.getLocalSpan(self.current_proc_frame_locals);
-            const total, const desc_reg, const field = try self.allocTempGenerals(3);
+            var total, var desc_reg, var field = try self.allocTempGenerals(3);
             try self.emitLoadImm(widths.word_width, total, 0);
             for (0..locals.len) |i| {
                 const local = GuardedList.at(locals, i);
@@ -19267,24 +19270,45 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitLoadImm(widths.word_width, field, -@as(i64, call_stack_alignment));
             try self.codegen.emitAnd(widths.word_width, total, total, field);
 
-            // Lower the stack pointer by `total`, touching each page it crosses.
-            const page: i32 = @intCast(lir.LIR.stack_probe_page_size);
-            const loop = try self.loopHead();
-            try self.emitCmpImm(widths.word_width, total, page);
-            const tail = try self.emitCondJump(condCode(.below));
-            try self.emitSubStackPtr(@intCast(page));
-            try self.emitLoad(widths.word_width, field, stack_ptr, 0);
-            try self.emitLoadImm(widths.word_width, field, page);
-            try self.codegen.emitSub(widths.word_width, total, total, field);
-            const back = try self.emitJump();
-            try self.codegen.patchJump(back, loop);
-            try self.codegen.patchJump(tail, self.codegen.currentOffset());
-            switch (isa) {
-                .aarch64 => try self.codegen.emit.subRegRegReg(.w64, stack_ptr, stack_ptr, total),
-                .x86_64 => try self.codegen.emit.subRegReg(.w64, stack_ptr, total),
+            var pushed: ?i32 = null;
+            if (frames) |frames_local| {
+                const slot = self.codegen.allocStackSlot(8);
+                try self.emitStore(widths.word_width, frame_ptr, slot, total);
+                self.freeGenerals(.{ field, desc_reg, total });
+                const frames_slot = try self.ensureOnStack(try self.emitValueLocal(frames_local), target_ptr_size);
+                {
+                    var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                    defer builder.deinit();
+                    try builder.addMemArg(frame_ptr, frames_slot);
+                    try builder.addMemArg(frame_ptr, slot);
+                    try self.callBuiltin(&builder, .frame_stack_push);
+                }
+                try self.emitStore(widths.word_width, frame_ptr, slot, ret_reg_0);
+                total, desc_reg, field = try self.allocTempGenerals(3);
+                try self.emitLoad(widths.word_width, total, frame_ptr, slot);
+                pushed = slot;
+            } else {
+                // Lower the stack pointer by `total`, touching each page it
+                // crosses.
+                const page: i32 = @intCast(lir.LIR.stack_probe_page_size);
+                const loop = try self.loopHead();
+                try self.emitCmpImm(widths.word_width, total, page);
+                const tail = try self.emitCondJump(condCode(.below));
+                try self.emitSubStackPtr(@intCast(page));
+                try self.emitLoad(widths.word_width, field, stack_ptr, 0);
+                try self.emitLoadImm(widths.word_width, field, page);
+                try self.codegen.emitSub(widths.word_width, total, total, field);
+                const back = try self.emitJump();
+                try self.codegen.patchJump(back, loop);
+                try self.codegen.patchJump(tail, self.codegen.currentOffset());
+                switch (isa) {
+                    .aarch64 => try self.codegen.emit.subRegRegReg(.w64, stack_ptr, stack_ptr, total),
+                    .x86_64 => try self.codegen.emit.subRegReg(.w64, stack_ptr, total),
+                }
+                try self.emitLoad(widths.word_width, field, stack_ptr, 0);
+                try self.codegen.emit.movRegReg(widths.word_width, total, stack_ptr);
+                self.proc_has_dyn_region = true;
             }
-            try self.emitLoad(widths.word_width, field, stack_ptr, 0);
-            try self.codegen.emit.movRegReg(widths.word_width, total, stack_ptr);
 
             // Each local's offset becomes its address in the region.
             for (0..locals.len) |i| {
@@ -19296,7 +19320,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 try self.emitStore(widths.word_width, frame_ptr, try self.localSlot(local), field);
             }
             self.freeGenerals(.{ field, desc_reg, total });
-            self.proc_has_dyn_region = true;
+            return pushed;
+        }
+
+        /// Bind a closed target to the address in stack slot `slot`.
+        fn bindAddressSlot(self: *Self, dst_local: LocalId, slot: i32) Allocator.Error!void {
+            try self.bindAssignedLocal(dst_local, self.stackLocationForLayout(self.localLayout(dst_local), slot));
         }
 
         /// Store the address of a procedure's code in `slot`.
@@ -19318,24 +19347,49 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn generateDyn(self: *Self, target_or_null: ?LocalId, op: LIR.DynOp) Allocator.Error!void {
             try self.spillAllVectorLocals();
-            if (op == .frame_alloc) return self.generateDynFrameAlloc();
+            if (op == .frame_alloc) {
+                _ = try self.generateDynFrameAlloc(null);
+                return;
+            }
             const dst_local = target_or_null orelse base.invariant("LIR/codegen invariant violated: dyn {s} has no dst_local", .{@tagName(op)});
             var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
             defer builder.deinit();
             switch (op) {
                 .frame_alloc => unreachable, // handled above
-                .erased_slot => |slot| {
-                    const storage = self.stack_alloca_slots.get(dst_local) orelse unreachable; // the proc prescan reserves a slot for every step slot's target
-                    const data_offset = storage + @as(i32, builtins.erased_callable.payload_alignment);
-                    try builder.addLeaArg(frame_ptr, data_offset);
-                    try builder.addImmArg(@intCast(slot.capacity));
-                    try self.callBuiltin(&builder, .erased_callable_slot_init);
+                .frame_region => |region| try self.bindAddressSlot(dst_local, (try self.generateDynFrameAlloc(region.frames)).?),
+                .place => |place| {
+                    const address = try self.ensureOnStack(try self.emitValueLocal(place.address), target_ptr_size);
                     const reg = try self.allocTempGeneral();
-                    try self.emitAddPtrImmAny(reg, frame_ptr, data_offset);
+                    try self.emitLoad(widths.word_width, reg, frame_ptr, address);
+                    try self.emitStore(widths.word_width, frame_ptr, try self.localSlot(dst_local), reg);
+                    self.codegen.freeGeneral(reg);
+                },
+                .address => |address| {
                     const out = self.codegen.allocStackSlot(8);
+                    const reg = try self.allocTempGeneral();
+                    try self.emitBytesAddress(address.value, reg);
                     try self.emitStore(widths.word_width, frame_ptr, out, reg);
                     self.codegen.freeGeneral(reg);
-                    try self.bindAssignedLocal(dst_local, self.stackLocationForLayout(self.localLayout(dst_local), out));
+                    try self.bindAddressSlot(dst_local, out);
+                },
+                .erased_slot => |slot| {
+                    const prefix: i32 = builtins.erased_callable.payload_alignment;
+                    const out = self.codegen.allocStackSlot(8);
+                    const reg = try self.allocTempGeneral();
+                    if (slot.storage) |storage| {
+                        const address = try self.ensureOnStack(try self.emitValueLocal(storage), target_ptr_size);
+                        try self.emitLoad(widths.word_width, reg, frame_ptr, address);
+                        try self.emitAddImm(widths.word_width, reg, reg, prefix);
+                    } else {
+                        const storage = self.stack_alloca_slots.get(dst_local) orelse unreachable; // the proc prescan reserves a slot for every step slot's target
+                        try self.emitAddPtrImmAny(reg, frame_ptr, storage + prefix);
+                    }
+                    try self.emitStore(widths.word_width, frame_ptr, out, reg);
+                    self.codegen.freeGeneral(reg);
+                    try builder.addMemArg(frame_ptr, out);
+                    try builder.addImmArg(@intCast(slot.capacity));
+                    try self.callBuiltin(&builder, .erased_callable_slot_init);
+                    try self.bindAddressSlot(dst_local, out);
                 },
                 .table_entry => |entry| {
                     const reg = try self.allocTempGeneral();
