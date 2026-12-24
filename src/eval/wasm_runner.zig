@@ -51,6 +51,21 @@ fn writeIntLittle(comptime T: type, buffer: []u8, offset: usize, value: T) void 
     }
 }
 
+/// The `len` bytes of linear memory at `ptr`. Generated code only hands the
+/// host addresses inside its linear memory, so the range is computed in 64
+/// bits and a range past the end is a compiler invariant violation.
+fn guestBytes(mem_slice: []u8, ptr: u32, len: u32) []u8 {
+    if (@as(u64, ptr) + len > mem_slice.len) {
+        base.invariant("wasm runner invariant violated: generated code referenced linear memory [{d}, {d}+{d}) beyond its length {d}", .{ ptr, ptr, len, mem_slice.len });
+    }
+    return mem_slice[ptr..][0..len];
+}
+
+/// A wasm32 address or length passed through an `i32` parameter.
+fn guestU32(val: bytebox.Val) u32 {
+    return @bitCast(val.I32);
+}
+
 /// Pointer width in bytes for the wasm32 target this runner drives.
 const wasm_word_size = 4;
 
@@ -176,7 +191,7 @@ pub fn runWasmOutcomeWithStats(
     const returned = try instance.invokeMain(&run_state) orelse return crashedWasmResult(&run_state);
 
     const str_ptr: u32 = @bitCast(returned.I32);
-    const str_data = try readWasmStr(instance.memoryAll(), str_ptr);
+    const str_data = readWasmStr(instance.memoryAll(), str_ptr);
     const output = try allocator.dupe(u8, str_data);
     errdefer allocator.free(output);
     return .{
@@ -232,45 +247,25 @@ pub fn runWasmRaw(
             std.mem.writeInt(u64, bytes[0..8], @bitCast(returned.I64), .little);
             return bytes;
         },
-        .memory => |size| {
-            const ptr: u32 = @bitCast(returned.I32);
-            const mem_slice = instance.memoryAll();
-            if (@as(u64, ptr) + size > mem_slice.len) return error.WasmExecFailed;
-            return allocator.dupe(u8, mem_slice[ptr..][0..size]);
-        },
-        .str => return allocator.dupe(u8, try readWasmStr(instance.memoryAll(), @bitCast(returned.I32))),
+        .memory => |size| return allocator.dupe(u8, guestBytes(instance.memoryAll(), @bitCast(returned.I32), size)),
+        .str => return allocator.dupe(u8, readWasmStr(instance.memoryAll(), @bitCast(returned.I32))),
     }
 }
 
 /// The bytes of the wasm32 `RocStr` at `str_ptr` in `mem_slice`.
-pub fn readWasmStr(mem_slice: []const u8, str_ptr: u32) WasmOutcomeError![]const u8 {
-    if (str_ptr + wasm_roc_str_size > mem_slice.len) {
-        if (std.debug.runtime_safety) {
-            debugPrint("wasm invalid str ptr: ptr={d} mem_len={d}\n", .{ str_ptr, mem_slice.len });
-        }
-        return error.WasmExecFailed;
-    }
-
-    const byte11 = mem_slice[str_ptr + wasm_small_str_max_len];
-    if (byte11 & builtins.str.RocStr.small_str_flag != 0) {
-        const sso_len: u32 = builtins.str.RocStr.smallStrLenFromFlagByte(byte11);
+pub fn readWasmStr(mem_slice: []u8, str_ptr: u32) []const u8 {
+    const header = guestBytes(mem_slice, str_ptr, wasm_roc_str_size);
+    const flag_byte = header[wasm_small_str_max_len];
+    if (flag_byte & builtins.str.RocStr.small_str_flag != 0) {
+        const sso_len: u32 = builtins.str.RocStr.smallStrLenFromFlagByte(flag_byte);
         if (sso_len > wasm_small_str_max_len) {
-            if (std.debug.runtime_safety) {
-                debugPrint("wasm invalid sso len: ptr={d} len={d}\n", .{ str_ptr, sso_len });
-            }
-            return error.WasmExecFailed;
+            base.invariant("wasm runner invariant violated: small RocStr at {d} has length {d}", .{ str_ptr, sso_len });
         }
-        return mem_slice[str_ptr..][0..sso_len];
+        return header[0..sso_len];
     }
-    const data_ptr: u32 = @bitCast(mem_slice[str_ptr..][0..4].*);
-    const data_len: u32 = @bitCast(mem_slice[str_ptr + 8 ..][0..4].*);
-    if (data_ptr + data_len > mem_slice.len) {
-        if (std.debug.runtime_safety) {
-            debugPrint("wasm invalid str heap slice: str_ptr={d} data_ptr={d} data_len={d} mem_len={d}\n", .{ str_ptr, data_ptr, data_len, mem_slice.len });
-        }
-        return error.WasmExecFailed;
-    }
-    return mem_slice[data_ptr..][0..data_len];
+    const data_ptr = readIntLittle(u32, header, 0);
+    const data_len = readIntLittle(u32, header, 2 * wasm_word_size);
+    return guestBytes(mem_slice, data_ptr, data_len);
 }
 
 /// An instantiated module and the host import package it was given.
@@ -434,84 +429,69 @@ fn hostRocDealloc(_: ?*anyopaque, _: *bytebox.ModuleInstance, _: [*]const bytebo
 
 fn hostRocRealloc(ctx: ?*anyopaque, module: *bytebox.ModuleInstance, params: [*]const bytebox.Val, results: [*]bytebox.Val) error{}!void {
     const state: *WasmRunState = @ptrCast(@alignCast(ctx));
-    var buffer = module.store.getMemory(0).buffer();
-    const old_data_ptr: u32 = @bitCast(params[0].I32);
-    const new_length: u32 = @bitCast(params[1].I32);
-    const alignment: u32 = @bitCast(params[2].I32);
-    const old_length: usize = if (old_data_ptr >= 8 and old_data_ptr <= buffer.len)
-        readIntLittle(u32, buffer, old_data_ptr - 8)
-    else
-        0;
-    const data_ptr = allocWasmData(state, module, alignment, new_length);
-    buffer = module.store.getMemory(0).buffer();
-    const copy_len = @min(old_length, new_length);
-    if (copy_len > 0 and old_data_ptr + copy_len <= buffer.len and data_ptr + copy_len <= buffer.len) {
-        @memcpy(buffer[data_ptr..][0..copy_len], buffer[old_data_ptr..][0..copy_len]);
+    const old_data_ptr = guestU32(params[0]);
+    const new_length = guestU32(params[1]);
+    const alignment = guestU32(params[2]);
+    // Every block `allocWasmData` returns is preceded by its length and
+    // refcount words, so the old length sits 8 bytes before its data.
+    if (old_data_ptr < 8) {
+        base.invariant("wasm runner invariant violated: roc_realloc of {d}, which no roc_alloc returned", .{old_data_ptr});
     }
+    const old_length = readIntLittle(u32, guestBytes(module.memoryAll(), old_data_ptr - 8, 4), 0);
+    const data_ptr = allocWasmData(state, module, alignment, new_length);
+    const buffer = module.memoryAll();
+    const copy_len = @min(old_length, new_length);
+    @memcpy(guestBytes(buffer, data_ptr, copy_len), guestBytes(buffer, old_data_ptr, copy_len));
     results[0] = .{ .I32 = @bitCast(data_ptr) };
+}
+
+/// The message a `roc_dbg`, `roc_expect_failed` or `roc_crashed` call passed.
+fn hostMessage(module: *bytebox.ModuleInstance, params: [*]const bytebox.Val) []const u8 {
+    return guestBytes(module.memoryAll(), guestU32(params[0]), guestU32(params[1]));
 }
 
 fn hostRocDbg(ctx: ?*anyopaque, module: *bytebox.ModuleInstance, params: [*]const bytebox.Val, _: [*]bytebox.Val) error{}!void {
     const state: *WasmRunState = @ptrCast(@alignCast(ctx));
-    const buffer = module.store.getMemory(0).buffer();
-    const msg_ptr: u32 = @bitCast(params[0].I32);
-    const msg_len: u32 = @bitCast(params[1].I32);
-    if (msg_ptr + msg_len > buffer.len) return;
-    state.recordEvent(.dbg, buffer[msg_ptr..][0..msg_len]);
+    state.recordEvent(.dbg, hostMessage(module, params));
 }
 
 fn hostRocExpectFailed(ctx: ?*anyopaque, module: *bytebox.ModuleInstance, params: [*]const bytebox.Val, _: [*]bytebox.Val) error{}!void {
     const state: *WasmRunState = @ptrCast(@alignCast(ctx));
-    const buffer = module.store.getMemory(0).buffer();
-    const msg_ptr: u32 = @bitCast(params[0].I32);
-    const msg_len: u32 = @bitCast(params[1].I32);
-    if (msg_ptr + msg_len > buffer.len) return;
-    state.recordEvent(.expect_failed, buffer[msg_ptr..][0..msg_len]);
+    state.recordEvent(.expect_failed, hostMessage(module, params));
 }
 
 fn hostRocCrashed(ctx: ?*anyopaque, module: *bytebox.ModuleInstance, params: [*]const bytebox.Val, _: [*]bytebox.Val) error{}!void {
     const state: *WasmRunState = @ptrCast(@alignCast(ctx));
-    const buffer = module.store.getMemory(0).buffer();
-    const msg_ptr: u32 = @bitCast(params[0].I32);
-    const msg_len: u32 = @bitCast(params[1].I32);
-    if (msg_ptr + msg_len > buffer.len) return;
-    state.recordCrash(buffer[msg_ptr..][0..msg_len]);
+    state.recordCrash(hostMessage(module, params));
 }
 
 // --- Compiler-rt intrinsics ---
 
 /// __multi3: 128-bit signed multiply. result_ptr = a * b (truncating to 128 bits).
 fn hostMulti3(_: ?*anyopaque, module: *bytebox.ModuleInstance, params: [*]const bytebox.Val, _: [*]bytebox.Val) error{}!void {
-    const buffer = module.store.getMemory(0).buffer();
-    const result_ptr: usize = @intCast(params[0].I32);
+    const result_bytes = guestBytes(module.memoryAll(), guestU32(params[0]), 16);
     const a_lo: u64 = @bitCast(params[1].I64);
     const a_hi: u64 = @bitCast(params[2].I64);
     const b_lo: u64 = @bitCast(params[3].I64);
     const b_hi: u64 = @bitCast(params[4].I64);
     const a: i128 = @bitCast(@as(u128, a_hi) << 64 | @as(u128, a_lo));
     const b: i128 = @bitCast(@as(u128, b_hi) << 64 | @as(u128, b_lo));
-    const result = i128h.mul_i128(a, b);
-    const result_u128: u128 = @bitCast(result);
-    writeIntLittle(u64, buffer, result_ptr, @truncate(result_u128));
-    writeIntLittle(u64, buffer, result_ptr + 8, @truncate(result_u128 >> 64));
+    writeIntLittle(i128, result_bytes, 0, i128h.mul_i128(a, b));
 }
 
 /// __muloti4: 128-bit signed multiply with overflow detection.
 fn hostMuloti4(_: ?*anyopaque, module: *bytebox.ModuleInstance, params: [*]const bytebox.Val, _: [*]bytebox.Val) error{}!void {
-    const buffer = module.store.getMemory(0).buffer();
-    const result_ptr: usize = @intCast(params[0].I32);
+    const buffer = module.memoryAll();
+    const result_bytes = guestBytes(buffer, guestU32(params[0]), 16);
+    const overflow_bytes = guestBytes(buffer, guestU32(params[5]), 4);
     const a_lo: u64 = @bitCast(params[1].I64);
     const a_hi: u64 = @bitCast(params[2].I64);
     const b_lo: u64 = @bitCast(params[3].I64);
     const b_hi: u64 = @bitCast(params[4].I64);
-    const overflow_ptr: usize = @intCast(params[5].I32);
     const a: i128 = @bitCast(@as(u128, a_hi) << 64 | @as(u128, a_lo));
     const b: i128 = @bitCast(@as(u128, b_hi) << 64 | @as(u128, b_lo));
     var overflow_c: c_int = 0;
     const result = i128h.mulWithOverflow_i128(a, b, &overflow_c);
-    const overflow: i32 = @intCast(overflow_c);
-    const result_u128: u128 = @bitCast(result);
-    writeIntLittle(u64, buffer, result_ptr, @truncate(result_u128));
-    writeIntLittle(u64, buffer, result_ptr + 8, @truncate(result_u128 >> 64));
-    writeIntLittle(i32, buffer, overflow_ptr, overflow);
+    writeIntLittle(i128, result_bytes, 0, result);
+    writeIntLittle(i32, overflow_bytes, 0, @intCast(overflow_c));
 }
