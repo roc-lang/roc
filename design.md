@@ -32730,13 +32730,17 @@ activations live on the heap.
 
 **Which procedures.** Every procedure states where its body came from
 (`LirProcSpec.origin`): `derived` for a body the compiler wrote from a type's
-structure, `builtin` for Builtin's Roc code, and `program` for everything else.
-The pass finds the cycles that direct calls form among bodies that are not
-`program`, and rewrites a cycle when one member follows a type's structure (a
-`derived` body, or a Builtin body a structural equality or hash was substituted
-into, which its `ProcShapes.structural_op` records) and some call within the
-cycle must return to its caller. A cycle of frame-replacing calls already runs
-in constant stack. A recursion the program wrote keeps its native frames:
+structure, `builtin_calling_methods` for Builtin's Roc code that calls methods
+of its type parameters, `builtin` for the rest of Builtin's Roc code, and
+`program` for everything else. The pass finds the cycles that direct calls form
+among bodies that are not `program`, and rewrites a cycle when one member is
+`derived` or `builtin_calling_methods` and some call within the cycle must
+return to its caller. A derived operation reaches Builtin code only as a method
+of a type parameter, so `List.is_eq` follows a type's structure even where the
+item's derived equality is lowered into its body and leaves no `derived` member.
+Builtin recursion of its own, such as sorting's, calls no such method; its depth
+does not follow a value, and it keeps its native frames. A cycle of
+frame-replacing calls already runs in constant stack. A recursion the program wrote keeps its native frames:
 following the value is then the program's own code, and Roc's recursion uses
 the stack. So does a cycle through a program's custom method.
 

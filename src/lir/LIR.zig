@@ -2079,11 +2079,7 @@ pub const ProcShapes = packed struct(u32) {
     /// A 128-bit integer or Dec literal, which such an operation may take as
     /// an operand.
     wide_literal: bool = false,
-    /// A derived equality or hash is lowered into the body. Read after ARC to
-    /// find Builtin code that follows the structure of a type (design.md
-    /// "Heap Frames").
-    structural_op: bool = false,
-    reserved: u11 = 0,
+    reserved: u12 = 0,
 
     pub fn merged(self: ProcShapes, other: ProcShapes) ProcShapes {
         return @bitCast(@as(u32, @bitCast(self)) | @as(u32, @bitCast(other)));

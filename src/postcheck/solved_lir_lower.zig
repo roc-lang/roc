@@ -7665,7 +7665,6 @@ const Lowerer = struct {
             .field_access => |field| try self.fieldAccessStep(where, target, field.receiver, field.segments, next),
             .tuple_access => |access| try self.tupleAccessStep(where, target, access.tuple, access.elem_index, next),
             .structural_eq => |eq| blk: {
-                self.result.store.shapes.structural_op = true;
                 const lhs_ty = try self.lowerExprTy(eq.lhs);
                 const lhs_local = try self.addTemp(lhs_ty);
                 const rhs_local = try self.addTemp(try self.lowerExprTy(eq.rhs));
@@ -7673,7 +7672,6 @@ const Lowerer = struct {
                 break :blk .{ .tail = try self.pairChain(where, rhs_local, eq.rhs, lhs_local, eq.lhs, current) };
             },
             .structural_hash => |h| blk: {
-                self.result.store.shapes.structural_op = true;
                 const value_ty = try self.lowerExprTy(h.value);
                 const value_local = try self.addTemp(value_ty);
                 const hasher_local = try self.addTemp(try self.lowerExprTy(h.hasher));

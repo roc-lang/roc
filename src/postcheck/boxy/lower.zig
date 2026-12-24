@@ -1813,9 +1813,10 @@ pub const Program = struct {
         }, base.SourceLoc.none);
     }
 
-    /// Who wrote the procedures module `module_index` declares.
-    fn moduleOrigin(self: *const Program, module_index: ModuleIndex) base.ProcOrigin {
-        return if (self.module(module_index).view.module_env.module_role == .builtin) .builtin else .program;
+    /// Who wrote the body of `template`, which module `module_index` declares.
+    fn templateOrigin(self: *const Program, module_index: ModuleIndex, template: checked.CheckedProcedureTemplate) base.ProcOrigin {
+        if (self.module(module_index).view.module_env.module_role != .builtin) return .program;
+        return if (template.evidence_params.len == 0) .builtin else .builtin_calling_methods;
     }
 
     /// The immediate types whose descriptors compose `ty`'s. This is the
@@ -2172,7 +2173,7 @@ pub const Program = struct {
             .emission_unit = LIR.EmissionUnit.module(@backingInt(module_index)),
             .args = .empty(),
             .ret_layout = .zst,
-            .origin = self.moduleOrigin(module_index),
+            .origin = self.templateOrigin(module_index, template),
         }, self.templateLoc(module_index, template));
         try self.workers.append(self.allocator, .{
             .key = key,
@@ -2243,7 +2244,7 @@ pub const Program = struct {
             .emission_unit = LIR.EmissionUnit.module(@backingInt(module_index)),
             .args = .empty(),
             .ret_layout = .zst,
-            .origin = self.moduleOrigin(module_index),
+            .origin = self.templateOrigin(module_index, template),
         }, self.templateLoc(module_index, template));
         var int_worker = generic;
         int_worker.key = key;

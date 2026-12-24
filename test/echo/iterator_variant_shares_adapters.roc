@@ -26,6 +26,7 @@ colors : List(U8) -> Iter({ value : Color })
 colors = |bytes| items(bytes, lookup, |left, right| left == right)
 
 main! = |_| {
-	echo!(Str.inspect(Iter.fold(colors([1, 60, 120]), [], |list, item| list.append(item.value))))
+	found = Iter.fold(colors([1, 60, 120]), [], |list, item| list.append(item.value))
+	echo!("${Str.inspect(found)}\n")
 	Ok({})
 }

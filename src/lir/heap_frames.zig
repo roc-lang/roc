@@ -68,15 +68,15 @@ pub fn run(gpa: Allocator, store: *LirStore, layouts: *layout_mod.Store) Allocat
 }
 
 /// The procedures of each cycle to rewrite: strongly connected through direct
-/// calls between bodies the compiler or Builtin wrote, one of which follows
+/// calls between bodies the compiler or Builtin wrote, one of which may follow
 /// the structure of a type, with a call that must return to its caller.
 fn findCycles(arena: Allocator, store: *const LirStore) Allocator.Error![]const []const ProcId {
     const proc_count = store.procSpecCount();
-    var any_derived = false;
+    var any_structural = false;
     for (0..proc_count) |index| {
-        if (followsStructure(store.getProcSpecImmediate(procAt(index)))) any_derived = true;
+        if (store.getProcSpecImmediate(procAt(index)).origin.followsStructure()) any_structural = true;
     }
-    if (!any_derived) return &.{};
+    if (!any_structural) return &.{};
 
     var edges = std.ArrayList([2]u32).empty;
     var visited = try BitSet.initEmpty(arena, store.cfStmtCount());
@@ -117,9 +117,9 @@ fn findCycles(arena: Allocator, store: *const LirStore) Allocator.Error![]const 
     var cycles = std.ArrayList([]const ProcId).empty;
     for (0..components.count()) |component| {
         const nodes = components.membersOf(component);
-        var derived = false;
-        for (nodes) |node| derived = derived or followsStructure(store.getProcSpecImmediate(procAt(node)));
-        if (!derived) continue;
+        var structural = false;
+        for (nodes) |node| structural = structural or store.getProcSpecImmediate(procAt(node)).origin.followsStructure();
+        if (!structural) continue;
         if (nodes.len == 1 and std.mem.findScalar(u32, targets[starts[nodes[0]]..starts[nodes[0] + 1]], nodes[0]) == null) continue;
         const members = try arena.alloc(ProcId, nodes.len);
         for (members, nodes) |*member, node| member.* = procAt(node);
@@ -133,16 +133,6 @@ fn findCycles(arena: Allocator, store: *const LirStore) Allocator.Error![]const 
         try cycles.append(arena, members);
     }
     return cycles.items;
-}
-
-/// Whether the procedure's body follows the structure of a type: a derived
-/// operation, or Builtin code one was substituted into.
-fn followsStructure(spec: *const LIR.LirProcSpec) bool {
-    return switch (spec.origin) {
-        .program => false,
-        .builtin => spec.shapes.structural_op,
-        .derived => true,
-    };
 }
 
 /// Origin of a statement that stands for no statement of `proc`'s source.
@@ -1985,15 +1975,18 @@ test "mutually recursive derived procedures share one tail group" {
     try testing.expect(group != null);
 }
 
-test "recursion the program wrote, or that already runs in constant stack, is left as it is" {
-    for ([_]bool{ false, true }) |replaces_frame| {
+test "recursion that follows no type's structure, or already runs in constant stack, is left as it is" {
+    for ([_]struct { origin: base.ProcOrigin, frame_call: LIR.FrameCall }{
+        .{ .origin = .program, .frame_call = .ordinary },
+        .{ .origin = .builtin, .frame_call = .ordinary },
+        .{ .origin = .derived, .frame_call = .forward },
+    }) |case| {
         var f = try Fixture.init();
         defer f.deinit();
         const param = try f.local(.u64);
         const nested = try f.local(.u64);
-        const proc = try f.declare(&.{param}, if (replaces_frame) .derived else .program);
-        const frame_call: LIR.FrameCall = if (replaces_frame) .forward else .ordinary;
-        const body = try f.unlessZero(param, try f.call(nested, proc, &.{param}, frame_call, try f.ret(nested)));
+        const proc = try f.declare(&.{param}, case.origin);
+        const body = try f.unlessZero(param, try f.call(nested, proc, &.{param}, case.frame_call, try f.ret(nested)));
         f.define(proc, body);
         const before = f.store.procSpecCount();
         _ = try run(testing.allocator, &f.store, &f.layouts);
