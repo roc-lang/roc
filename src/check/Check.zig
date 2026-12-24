@@ -1248,9 +1248,9 @@ local_pattern_candidate_depths: collections.DenseMapUnmanaged(CIR.Pattern.Idx, u
 /// promoted candidate itself.
 local_procedure_outer_refs: std.ArrayListUnmanaged(LocalProcedureOuterRef) = .empty,
 /// Lookups that share the type variables of a binding still being inferred.
-/// A dispatch that does records it on its own edge
-/// (`DispatchTargetInstantiation.shared_type`).
 shared_type_uses: std.ArrayListUnmanaged(SharedTypeUse) = .empty,
+/// Dispatches that share the type variables of a method still being inferred.
+shared_dispatch_uses: std.ArrayListUnmanaged(SharedDispatchUse) = .empty,
 /// Local function bindings promoted to procedures after solving, in
 /// declaration order. Publication consumes this slice.
 promoted_local_procedures: std.ArrayListUnmanaged(hoist_roots.PromotedLocalProcedure) = .empty,
@@ -2286,6 +2286,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .local_pattern_candidate_depths = .keyed,
     .local_procedure_outer_refs = .settled,
     .shared_type_uses = .settled,
+    .shared_dispatch_uses = .settled,
     .promoted_local_procedures = .keyed,
     .promoted_local_procedure_patterns = .keyed,
     .contextual_dispatch_fn_vars = .keyed,
@@ -3056,10 +3057,6 @@ const DispatchTargetInstantiation = struct {
     method_var: Var,
     /// The scheme `method_var` is an instance of, when it is one.
     scheme_var: collections.OptionalId(Var) = .none,
-    /// The type of a target of this module that was still being inferred, or
-    /// its predeclared scheme when uses share the annotation's holes. The edge
-    /// shares its variables rather than taking an instance of its scheme.
-    shared_type: collections.OptionalId(Var) = .none,
     /// The edge's own nested requirements: the `dispatch_derivations` its
     /// target instantiation recorded.
     derivations_start: u32 = 0,
@@ -4024,6 +4021,14 @@ const SharedTypeUse = struct {
     shared: Var,
     /// The candidates whose right-hand sides enclose the lookup.
     candidates: CandidateFrames,
+};
+
+/// A dispatch that selected a method of this module whose type was still being
+/// inferred, sharing it as a lookup would (`SharedTypeUse`).
+const SharedDispatchUse = struct {
+    binding: CIR.Pattern.Idx,
+    shared: Var,
+    constraint_fn_var: Var,
 };
 
 /// A binding whose annotation introduced `rigid`, a context variable of the
@@ -5794,11 +5799,9 @@ fn markCandidatesSharingVariables(self: *Self) Allocator.Error!void {
     for (self.shared_type_uses.items) |use| {
         try self.markCandidatesOfSharedUse(use.candidates, use.binding, use.shared, &search);
     }
-    for (self.dispatch_target_instantiations.items) |instantiation| {
-        const shared = instantiation.shared_type.get() orelse continue;
-        const binding = self.cir.store.getDef(instantiation.target_binding.def_idx).pattern;
-        const candidates = self.dispatchSiteCandidates(instantiation.constraint_fn_var) orelse CandidateFrames{ .start = 0, .len = 0 };
-        try self.markCandidatesOfSharedUse(candidates, binding, shared, &search);
+    for (self.shared_dispatch_uses.items) |use| {
+        const candidates = self.dispatchSiteCandidates(use.constraint_fn_var) orelse CandidateFrames{ .start = 0, .len = 0 };
+        try self.markCandidatesOfSharedUse(candidates, use.binding, use.shared, &search);
     }
 }
 
@@ -48405,6 +48408,7 @@ const InstantiationMark = struct {
     scheme_uses_len: usize,
     scheme_use_pairs_len: usize,
     waiting_predeclared_uses_len: usize,
+    shared_dispatch_uses_len: usize,
     generated_codec_derivations_len: usize,
     generated_codec_calls_len: usize,
     generated_codec_renamings_len: usize,
@@ -48482,6 +48486,7 @@ const InstantiationMark = struct {
         // `dispatch_target_instantiations` below, so its waiting record goes
         // too. Its fresh-var range stays allocated until the next reclaim.
         self.check.waiting_predeclared_uses.shrinkRetainingCapacity(self.waiting_predeclared_uses_len);
+        self.check.shared_dispatch_uses.shrinkRetainingCapacity(self.shared_dispatch_uses_len);
         self.check.cir.generated_codec_derivations.shrinkRetainingCapacity(self.generated_codec_derivations_len);
         self.check.cir.generated_codec_calls.shrinkRetainingCapacity(self.generated_codec_calls_len);
         self.check.cir.generated_codec_renamings.shrinkRetainingCapacity(self.generated_codec_renamings_len);
@@ -48568,6 +48573,7 @@ fn markInstantiations(self: *Self, mark: *InstantiationMark, env: ?*Env) void {
     const scheme_uses_len = self.cir.scheme_uses.items().len;
     const scheme_use_pairs_len = self.cir.scheme_use_pairs.items().len;
     const waiting_predeclared_uses_len = self.waiting_predeclared_uses.items.len;
+    const shared_dispatch_uses_len = self.shared_dispatch_uses.items.len;
     const generated_codec_derivations_len = self.cir.generated_codec_derivations.items().len;
     const generated_codec_calls_len = self.cir.generated_codec_calls.items().len;
     const generated_codec_renamings_len = self.cir.generated_codec_renamings.items().len;
@@ -48613,6 +48619,7 @@ fn markInstantiations(self: *Self, mark: *InstantiationMark, env: ?*Env) void {
         .scheme_uses_len = scheme_uses_len,
         .scheme_use_pairs_len = scheme_use_pairs_len,
         .waiting_predeclared_uses_len = waiting_predeclared_uses_len,
+        .shared_dispatch_uses_len = shared_dispatch_uses_len,
         .generated_codec_derivations_len = generated_codec_derivations_len,
         .generated_codec_calls_len = generated_codec_calls_len,
         .generated_codec_renamings_len = generated_codec_renamings_len,
@@ -48670,7 +48677,7 @@ const Probe = struct {
 /// Every other checker list's length when a probe began, which a discarded
 /// probe leaves unchanged. Debug builds only.
 const ProbeSideLists = if (std.debug.runtime_safety) [probe_side_list_count]usize else void;
-const probe_side_list_count = 37;
+const probe_side_list_count = 38;
 
 fn probeSideLists(self: *Self) ProbeSideLists {
     if (!std.debug.runtime_safety) return {};
@@ -48690,6 +48697,7 @@ fn probeSideLists(self: *Self) ProbeSideLists {
         self.cir.scheme_uses.items().len,
         self.cir.scheme_use_pairs.items().len,
         self.waiting_predeclared_uses.items.len,
+        self.shared_dispatch_uses.items.len,
         self.cir.generated_codec_derivations.items().len,
         self.cir.generated_codec_calls.items().len,
         self.cir.generated_codec_renamings.items().len,
@@ -58628,12 +58636,20 @@ fn instantiateDispatchTargetMethodVar(
         .method_name = constraint.fn_name,
         .method_var = method_var,
         .scheme_var = .of(method_scheme_var),
-        .shared_type = .of(if (method_lookup.is_this_module) self.methodSharedType(method_lookup.binding, predeclared_scheme_for_method) else null),
         .derivations_start = derivations_start,
         .derivations_end = derivations_end,
         .intro_expr = .of(constraintIntroExpr(constraint)),
     });
     self.dispatch_target_instantiation_by_fn_var.putAssumeCapacityNoClobber(constraint.fn_var, raw_index);
+    if (method_lookup.is_this_module) {
+        if (self.methodSharedType(method_lookup.binding, predeclared_scheme_for_method)) |shared| {
+            try self.shared_dispatch_uses.append(self.gpa, .{
+                .binding = self.cir.store.getDef(method_lookup.binding.def_idx).pattern,
+                .shared = shared,
+                .constraint_fn_var = constraint.fn_var,
+            });
+        }
+    }
     // Only a settled root edge can make its binding replayable.
     if (parent_constraint_fn_var == null and
         constraint.origin.literalKind() == null and

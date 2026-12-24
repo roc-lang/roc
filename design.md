@@ -9704,8 +9704,8 @@ or dispatches to it: an unannotated function around the use or in its recursive
 group, one whose annotation has holes, or an unannotated method of a body-local
 type whose statement is not checked yet (Associated Values Of Body-Local
 Types). Checking records each such use with the candidates enclosing it
-(`noteSharedTypeUse`, `DispatchTargetInstantiation.shared_type`). When the type
-it shares ends up holding a quantified variable, a function enclosing those
+(`Check.shared_type_uses`, `Check.shared_dispatch_uses`). When the type it
+shares ends up holding a quantified variable, a function enclosing those
 candidates quantifies it, so each of them is contextual, and so is the binding
 itself when the use is outside it (`markCandidatesSharingVariables`). In
 
