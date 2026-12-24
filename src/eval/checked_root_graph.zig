@@ -376,7 +376,7 @@ pub const Walker = struct {
         const callee = self.edgeCallee(module, argument.edge);
         const own_frame = if (callee) |key| key.module == wrapper.module and key.template == wrapper.template else false;
         if (own_frame) switch (argument.edge) {
-            .use, .node => {
+            .use, .pattern_base, .node => {
                 for (self.modules[module].checked_procedure_templates.literalEdgeArgs(argument.edge)) |arg| switch (arg) {
                     .root => |id| try self.readRoot(module, id),
                     .forwarded, .unbound => {},
@@ -469,7 +469,8 @@ pub const Walker = struct {
                 },
                 .local_proc, .structural => null,
             },
-            .use => |expr| blk: {
+            .use, .pattern_base => blk: {
+                const expr = edge.useExpr(artifact.compile_time_roots);
                 const ref_id = artifact.resolved_value_refs.lookupIdByExpr(expr) orelse break :blk null;
                 break :blk switch (artifact.resolved_value_refs.ref(ref_id)) {
                     .top_level_const, .imported_const => |const_use| self.constWrapper(const_use),
@@ -650,7 +651,8 @@ pub const Walker = struct {
                 .callable_binding => |binding| try self.readCallableBinding(binding),
                 .local_proc, .structural => {},
             },
-            .use => |expr| {
+            .use, .pattern_base => {
+                const expr = edge.useExpr(artifact.compile_time_roots);
                 const ref_id = artifact.resolved_value_refs.lookupIdByExpr(expr) orelse return;
                 try self.walkRef(artifact.resolved_value_refs.ref(ref_id));
             },

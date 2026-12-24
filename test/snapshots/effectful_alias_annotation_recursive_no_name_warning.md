@@ -91,7 +91,7 @@ main! = |_| {
 (can-ir
 	(d-let
 		(p-assign (ident "echo!"))
-		(e-hosted-lambda (symbol "echo!")
+		(e-hosted-lambda (symbol "roc_default_echo_line")
 			(args
 				(p-assign (ident "_echo_arg"))))
 		(annotation
@@ -103,14 +103,14 @@ main! = |_| {
 		(e-lambda
 			(args
 				(p-assign (ident "n")))
-			(e-dispatch-call (method "plus") (constraint-fn-var 268)
+			(e-dispatch-call (method "plus") (constraint-fn-var 251)
 				(receiver
 					(e-num (value "1")))
 				(args
-					(e-call (constraint-fn-var 270)
+					(e-call (constraint-fn-var 253)
 						(e-lookup-local
 							(p-assign (ident "recurse")))
-						(e-dispatch-call (method "plus") (constraint-fn-var 268)
+						(e-dispatch-call (method "plus") (constraint-fn-var 251)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "n"))))
@@ -126,7 +126,7 @@ main! = |_| {
 			(e-block
 				(s-let
 					(p-underscore)
-					(e-call (constraint-fn-var 274)
+					(e-call (constraint-fn-var 257)
 						(e-lookup-local
 							(p-assign (ident "recurse")))
 						(e-num (value "0"))))

@@ -171,17 +171,14 @@ pub fn repack(
     roc_ops: *RocOps,
 ) [*]u8 {
     const data_ptr = if (reuse) |old_ptr| blk: {
-        if (update_mode == .InPlace or utils.isUnique(old_ptr, roc_ops)) {
+        if (repacksInPlace(old_ptr, capture_size, update_mode)) {
             const old_payload = payloadPtr(old_ptr);
             if (old_payload.on_drop) |old_on_drop| {
                 old_on_drop(capturePtr(old_ptr), roc_ops);
             }
             break :blk old_ptr;
         }
-
-        const fresh = allocate(callable_fn_ptr, on_drop, capture_size, roc_ops);
-        decref(old_ptr, roc_ops);
-        break :blk fresh;
+        break :blk repackFresh(old_ptr, callable_fn_ptr, on_drop, capture_size, roc_ops);
     } else allocate(callable_fn_ptr, on_drop, capture_size, roc_ops);
 
     payloadPtr(data_ptr).* = .{
@@ -198,6 +195,25 @@ pub fn repack(
     return data_ptr;
 }
 
+/// Whether `repack` writes a capture of `capture_size` bytes into `old_ptr`
+/// itself: a loop step slot holding one reference whose capacity fits it, or
+/// a heap callable the caller proved unique or that holds one reference.
+inline fn repacksInPlace(old_ptr: [*]u8, capture_size: usize, update_mode: utils.UpdateMode) bool {
+    const refcount = utils.loadRefcountForUniqueness(refcountPtr(old_ptr));
+    if (utils.rcSlot(refcount)) return refcount == utils.REFCOUNT_SLOT_UNIQUE and capture_size <= slotCapacity(old_ptr);
+    return update_mode == .InPlace or utils.rcUnique(refcount);
+}
+
+/// The fresh allocation `repack` packs into when `old_ptr` is shared or too
+/// small, releasing `old_ptr`'s reference. Kept out of line so the in-place
+/// path of every repack stays small enough to inline.
+noinline fn repackFresh(old_ptr: [*]u8, callable_fn_ptr: CallableFnPtr, on_drop: ?OnDropFn, capture_size: usize, roc_ops: *RocOps) [*]u8 {
+    @branchHint(.cold);
+    const fresh = allocate(callable_fn_ptr, on_drop, capture_size, roc_ops);
+    decref(old_ptr, roc_ops);
+    return fresh;
+}
+
 /// Interpret a boxed-erased-callable data pointer as its payload header.
 pub fn payloadPtr(data_ptr: [*]u8) *Payload {
     return @ptrCast(@alignCast(data_ptr));
@@ -211,9 +227,9 @@ pub fn capturePtr(data_ptr: [*]u8) [*]u8 {
 /// Acquire the capture record for an erased worker, without consuming its
 /// reuse argument. Clearing only the capture drop leaves an ordinary owned
 /// allocation: either a later repack or its final release consumes it.
-pub fn takeCapture(capture: [*]u8, owner: ?[*]u8, retain: rc_callback_abi.RcIncrefFn, hot_reload: bool, ops: *RocOps) [*]u8 {
+pub fn takeCapture(capture: [*]u8, owner: ?[*]u8, retain: rc_callback_abi.RcIncrefFn, hot_reload: bool, _: *RocOps) [*]u8 {
     if (owner) |ptr| {
-        if (utils.isUnique(ptr, ops)) {
+        if (isUnique(ptr)) {
             if (hot_reload) {
                 // The generation reference is independent of Roc's captures.
                 const header = hotReloadCaptureHeader(capturePtr(ptr)).?;
@@ -266,6 +282,96 @@ pub fn retireFrame(data_ptr: [*]u8) void {
     rc_ptr.* = utils.POISON_VALUE;
 }
 
+fn refcountPtr(data_ptr: [*]u8) *isize {
+    return @ptrCast(@alignCast(data_ptr - @sizeOf(usize)));
+}
+
+/// Whether the erased callable `data_ptr` is uniquely owned: a heap
+/// callable whose count is one, or a loop step slot holding one reference
+/// (`utils.REFCOUNT_SLOT_UNIQUE`). A frame callable or static callable is
+/// never unique. A null pointer transfers nothing and is not unique.
+pub fn isUnique(data_ptr: ?[*]u8) bool {
+    const ptr = data_ptr orelse return false;
+    const refcount = utils.loadRefcountForUniqueness(refcountPtr(ptr));
+    return utils.rcUnique(refcount) or refcount == utils.REFCOUNT_SLOT_UNIQUE;
+}
+
+/// Whether the erased callable `data_ptr` is a loop step slot still holding
+/// a reference (design.md "Loop Step Slots"). A slot never leaves the
+/// thread of the loop that owns it, so its word is read without atomicity.
+pub fn isSlot(data_ptr: ?[*]u8) bool {
+    const ptr = data_ptr orelse return false;
+    return utils.rcSlot(refcountPtr(ptr).*);
+}
+
+/// The capture bytes a loop step slot holds room for: the first word of its
+/// 16-byte prefix, before its refcount word.
+pub fn slotCapacity(data_ptr: [*]u8) usize {
+    return @as(*const usize, @ptrCast(@alignCast(data_ptr - payload_alignment))).*;
+}
+
+/// Make the frame storage at `data_ptr` an empty loop step slot with room
+/// for `capacity` capture bytes, hot-reload header included (design.md
+/// "Loop Step Slots"). The storage is laid out as a frame callable's: 16
+/// bytes ending in the refcount word, then the erased-callable header and
+/// the capture. The slot holds one reference, owned by the loop, and nothing
+/// to drop.
+pub fn initSlot(data_ptr: [*]u8, capacity: usize) void {
+    @as(*usize, @ptrCast(@alignCast(data_ptr - payload_alignment))).* = capacity;
+    refcountPtr(data_ptr).* = utils.REFCOUNT_SLOT_UNIQUE;
+    payloadPtr(data_ptr).* = .{
+        .callable_fn_ptr = &emptySlot,
+        .on_drop = null,
+        .on_copy = null,
+        .capture_size = capacity,
+    };
+}
+
+/// The entry of a slot no packing has filled. The producer of a loop's
+/// iterator fills its slot or releases it, so nothing calls this.
+fn emptySlot(ops: *RocOps, _: ?[*]u8, _: ?[*]const u8, _: ?[*]u8, _: ?[*]u8, _: *?*const anyopaque) callconv(.c) void {
+    utils.builtinInvariant(ops, "a call reached an empty loop step slot");
+}
+
+/// A retain of an erased callable whose refcount word is negative: a frame
+/// callable (`REFCOUNT_FRAME`), which counts nothing, or a loop step slot,
+/// which counts its references (design.md "Loop Step Slots"). A heap
+/// callable's word is never negative, so the inlined retain of every heap
+/// callable tests only the word's sign. A slot is retained and released a few
+/// times per loop rather than per step, so this stays out of line. In a debug
+/// build a freed callable's word is `POISON_VALUE`, also negative, which the
+/// heap path reports.
+noinline fn increfFrameOrSlot(ptr: [*]u8, amount: isize, roc_ops: *RocOps) void {
+    @branchHint(.cold);
+    const rc = refcountPtr(ptr);
+    if (rc.* == utils.REFCOUNT_FRAME) return;
+    if (!utils.rcSlot(rc.*)) return utils.increfDataPtr(ptr, amount, .atomic, roc_ops);
+    rc.* += amount;
+    if (std.debug.runtime_safety and !utils.rcSlot(rc.*)) utils.builtinInvariant(roc_ops, "a loop step slot holds too many references");
+}
+
+/// A release of an erased callable whose refcount word is negative, as
+/// `increfFrameOrSlot` retains one.
+noinline fn decrefFrameOrSlot(ptr: [*]u8, atomicity: utils.RcAtomicity, roc_ops: *RocOps) void {
+    @branchHint(.cold);
+    const rc = refcountPtr(ptr);
+    if (rc.* == utils.REFCOUNT_FRAME) return;
+    if (!utils.rcSlot(rc.*)) {
+        _ = utils.releaseDataPtr(ptr, atomicity, roc_ops);
+        return;
+    }
+    if (rc.* == utils.REFCOUNT_SLOT_UNIQUE) return releaseSlot(ptr, roc_ops);
+    rc.* -= 1;
+}
+
+/// The last release of a slot: drop its capture and leave the word at
+/// `REFCOUNT_FRAME`, which every later retain, release and free ignores. The
+/// storage belongs to the loop's frame and is never freed.
+fn releaseSlot(ptr: [*]u8, roc_ops: *RocOps) void {
+    refcountPtr(ptr).* = utils.REFCOUNT_FRAME;
+    if (payloadPtr(ptr).on_drop) |on_drop| on_drop(capturePtr(ptr), roc_ops);
+}
+
 /// Increment the outer boxed-erased-callable allocation refcount.
 pub fn incref(data_ptr: ?[*]u8, amount: isize, roc_ops: *RocOps) callconv(.c) void {
     increfWithAtomicity(data_ptr, amount, .atomic, roc_ops);
@@ -273,8 +379,9 @@ pub fn incref(data_ptr: ?[*]u8, amount: isize, roc_ops: *RocOps) callconv(.c) vo
 
 /// Increment the outer refcount using the given count-update atomicity.
 pub fn increfWithAtomicity(data_ptr: ?[*]u8, amount: isize, atomicity: utils.RcAtomicity, roc_ops: *RocOps) void {
-    if (isFrame(data_ptr, atomicity)) return;
-    utils.increfDataPtr(data_ptr, amount, atomicity, roc_ops);
+    const ptr = data_ptr orelse return;
+    if (utils.loadRefcount(refcountPtr(ptr), atomicity) < 0) return increfFrameOrSlot(ptr, amount, roc_ops);
+    utils.increfDataPtr(ptr, amount, atomicity, roc_ops);
 }
 
 /// Decrement the outer refcount, running `on_drop` if this was the final ref.
@@ -285,8 +392,9 @@ pub fn decref(data_ptr: ?[*]u8, roc_ops: *RocOps) callconv(.c) void {
 /// Decrement the outer refcount using the given count-update atomicity,
 /// running `on_drop` if this was the final ref.
 pub fn decrefWithAtomicity(data_ptr: ?[*]u8, atomicity: utils.RcAtomicity, roc_ops: *RocOps) void {
-    if (isFrame(data_ptr, atomicity)) return;
-    if (utils.releaseDataPtr(data_ptr, atomicity, roc_ops)) free(data_ptr, roc_ops);
+    const ptr = data_ptr orelse return;
+    if (utils.loadRefcount(refcountPtr(ptr), atomicity) < 0) return decrefFrameOrSlot(ptr, atomicity, roc_ops);
+    if (utils.releaseDataPtr(ptr, atomicity, roc_ops)) freeHeap(ptr, roc_ops);
 }
 
 /// Run final-drop logic and free the boxed-erased-callable allocation.
@@ -294,13 +402,18 @@ pub fn free(data_ptr: ?[*]u8, roc_ops: *RocOps) callconv(.c) void {
     // A heap callable's caller owns its only reference, so no other thread
     // updates the count.
     if (isFrame(data_ptr, .single_thread)) return;
-    if (data_ptr) |ptr| {
-        const payload = payloadPtr(ptr);
-        if (payload.on_drop) |on_drop| {
-            on_drop(capturePtr(ptr), roc_ops);
-        }
+    if (isSlot(data_ptr)) return releaseSlot(data_ptr.?, roc_ops);
+    if (data_ptr) |ptr| freeHeap(ptr, roc_ops);
+}
+
+/// Run `on_drop` and free the heap callable `ptr`, whose caller holds its
+/// only reference.
+fn freeHeap(ptr: [*]u8, roc_ops: *RocOps) void {
+    const payload = payloadPtr(ptr);
+    if (payload.on_drop) |on_drop| {
+        on_drop(capturePtr(ptr), roc_ops);
     }
-    utils.freeDataPtrC(data_ptr, payload_alignment, allocation_has_refcounted_children, roc_ops);
+    utils.freeDataPtrC(ptr, payload_alignment, allocation_has_refcounted_children, roc_ops);
 }
 
 test "a frame callable's retains, releases and frees do nothing" {
@@ -411,6 +524,75 @@ test "erased callable repack copies shared allocation and preserves old capture"
 
     free(result, ops);
     try std.testing.expectEqual(@as(usize, 1), RepackTestState.new_drop_count);
+    try std.testing.expectEqual(@as(usize, 0), test_env.getAllocationCount());
+}
+
+test "a loop step slot is repacked in place while it holds one reference and the capture fits" {
+    RepackTestState.reset();
+    var test_env = utils.TestEnv.init(std.testing.allocator);
+    defer test_env.deinit();
+    const ops = test_env.getOps();
+    var storage: [payload_alignment + 64]u8 align(payload_alignment) = undefined;
+    const slot: [*]u8 = @as([*]u8, &storage) + payload_alignment;
+    initSlot(slot, 8);
+    try std.testing.expect(isSlot(slot));
+    try std.testing.expect(isUnique(slot));
+    try std.testing.expect(!isFrame(slot, .atomic));
+
+    var first = [_]u8{ 1, 2, 3, 4 };
+    const filled = repack(slot, &RepackTestState.callable, &RepackTestState.oldDrop, &first, first.len, .Immutable, ops);
+    try std.testing.expectEqual(@intFromPtr(slot), @intFromPtr(filled));
+    try std.testing.expectEqual(@as(usize, 0), test_env.getAllocationCount());
+
+    // Retaining and releasing a slot counts its references.
+    incref(filled, 1, ops);
+    try std.testing.expect(!isUnique(filled));
+    decref(filled, ops);
+    try std.testing.expect(isUnique(filled));
+
+    var second = [_]u8{ 5, 6, 7, 8, 9, 10, 11, 12 };
+    const refilled = repack(filled, &RepackTestState.callable, &RepackTestState.newDrop, &second, second.len, .Immutable, ops);
+    try std.testing.expectEqual(@intFromPtr(slot), @intFromPtr(refilled));
+    try std.testing.expectEqual(@as(usize, 1), RepackTestState.old_drop_count);
+    try std.testing.expectEqualSlices(u8, &second, capturePtr(refilled)[0..second.len]);
+
+    // The last release drops the capture and frees nothing; the slot is then
+    // inert.
+    decref(refilled, ops);
+    try std.testing.expectEqual(@as(usize, 1), RepackTestState.new_drop_count);
+    try std.testing.expect(isFrame(refilled, .atomic));
+    decref(refilled, ops);
+    free(refilled, ops);
+    try std.testing.expectEqual(@as(usize, 1), RepackTestState.new_drop_count);
+    try std.testing.expectEqual(@as(usize, 0), test_env.getAllocationCount());
+}
+
+test "a loop step slot too small or shared for a capture repacks into a fresh allocation" {
+    RepackTestState.reset();
+    var test_env = utils.TestEnv.init(std.testing.allocator);
+    defer test_env.deinit();
+    const ops = test_env.getOps();
+    var storage: [payload_alignment + 64]u8 align(payload_alignment) = undefined;
+    const slot: [*]u8 = @as([*]u8, &storage) + payload_alignment;
+
+    initSlot(slot, 4);
+    var wide = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const moved = repack(slot, &RepackTestState.callable, &RepackTestState.newDrop, &wide, wide.len, .Immutable, ops);
+    try std.testing.expect(@intFromPtr(slot) != @intFromPtr(moved));
+    try std.testing.expect(isFrame(slot, .atomic));
+    try std.testing.expectEqualSlices(u8, &wide, capturePtr(moved)[0..wide.len]);
+    free(moved, ops);
+
+    initSlot(slot, 8);
+    incref(slot, 1, ops);
+    var narrow = [_]u8{ 9, 10 };
+    const copied = repack(slot, &RepackTestState.callable, &RepackTestState.newDrop, &narrow, narrow.len, .Immutable, ops);
+    try std.testing.expect(@intFromPtr(slot) != @intFromPtr(copied));
+    try std.testing.expect(isUnique(slot));
+    decref(slot, ops);
+    try std.testing.expect(isFrame(slot, .atomic));
+    free(copied, ops);
+    try std.testing.expectEqual(@as(usize, 2), RepackTestState.new_drop_count);
     try std.testing.expectEqual(@as(usize, 0), test_env.getAllocationCount());
 }
 

@@ -125,7 +125,7 @@ match_time = |
 		3.14 | 6.28 => 314
 		(1, 2, 3) => 123
 		(1, 2 | 5, 3) => 123
-		{ foo: 1, bar: 2, ..rest } => 12->add(34)
+		{ foo: 1, bar: 2, ..rest } => 12 |> add(34)
 		{ # After pattern record open
 			foo # After pattern record field name
 				: # Before pattern record field value
@@ -231,7 +231,7 @@ UNUSED VARIABLE - syntax_grab_bag.md:108:23:108:27
 NOT IMPLEMENTED - syntax_grab_bag.md:111:4:111:9
 UNUSED VARIABLE - syntax_grab_bag.md:115:6:115:10
 NOT IMPLEMENTED - syntax_grab_bag.md:120:7:120:12
-NAME NOT IN SCOPE - syntax_grab_bag.md:121:37:121:40
+NAME NOT IN SCOPE - syntax_grab_bag.md:121:39:121:42
 UNUSED VARIABLE - syntax_grab_bag.md:121:21:121:27
 UNUSED VARIABLE - syntax_grab_bag.md:127:4:128:9
 NOT IMPLEMENTED - syntax_grab_bag.md:130:18:130:23
@@ -495,7 +495,7 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 	(report
 		(severity runtime_error)
 		(title "Name Not In Scope")
-		(region (start 121 37) (end 121 40))
+		(region (start 121 39) (end 121 42))
 		(headline
 			(reflow "Nothing is named ")
 			(annotated symbol-unqualified "add")
@@ -504,7 +504,7 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 			(reflow "Is it misspelled, or is there an import missing?")
 			(line-break)
 			(line-break)
-			(source-region (file "syntax_grab_bag.md") (start 121 37) (end 121 40) (annotation error) (line-text "\t\t{ foo: 1, bar: 2, ..rest } => 12->add(34)"))))
+			(source-region (file "syntax_grab_bag.md") (start 121 39) (end 121 42) (annotation error) (line-text "\t\t{ foo: 1, bar: 2, ..rest } => 12 |> add(34)"))))
 	(report
 		(severity warning)
 		(title "Unused Variable")
@@ -518,7 +518,7 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 			(annotated symbol-unqualified "_rest")
 			(reflow ".")
 			(line-break)
-			(source-region (file "syntax_grab_bag.md") (start 121 21) (end 121 27) (annotation error) (line-text "\t\t{ foo: 1, bar: 2, ..rest } => 12->add(34)"))))
+			(source-region (file "syntax_grab_bag.md") (start 121 21) (end 121 27) (annotation error) (line-text "\t\t{ foo: 1, bar: 2, ..rest } => 12 |> add(34)"))))
 	(report
 		(severity warning)
 		(title "Unused Variable")
@@ -1067,7 +1067,7 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 			(reflow "does not match the previous ones."))
 		(document
 			(source-underlines
-				(display (file "syntax_grab_bag.md") (start 84 2) (end 138 3) (annotation dim) (line-text "\tmatch a {\n\t\tBlue | Green | Red => {\n\t\t\tx = 12\n\t\t\tx\n\t\t}\n\t\tBlue # After pattern in alt\n\t\t| # Before pattern in alt\n\t\t\tGreen\n\t\t| Red # After alt pattern\n\t\t\t=> {\n\t\t\t\tx = 12\n\t\t\t\tx\n\t\t\t}\n\t\tlower # After pattern comment\n\t\t\t=> 1\n\t\t\"foo\" => # After arrow comment\n\t\t\t100\n\t\t\"foo\" | \"bar\" => 200\n\t\t[1, 2, 3, .. as rest] # After pattern comment\n\t\t\t=> # After arrow comment\n\t\t\t\t123 # After branch comment\n\n\t\t# Just a random comment\n\n\t\t[1, 2 | 5, 3, .. as rest] => 123\n\t\t[\n\t\t\t1,\n\t\t\t2 | 5,\n\t\t\t3,\n\t\t\t.. # After DoubleDot\n\t\t\t\tas # Before alias\n\t\t\t\t\trest, # After last pattern in list\n\t\t] => 123\n\t\t3.14 => 314\n\t\t3.14 | 6.28 => 314\n\t\t(1, 2, 3) => 123\n\t\t(1, 2 | 5, 3) => 123\n\t\t{ foo: 1, bar: 2, ..rest } => 12->add(34)\n\t\t{ # After pattern record open\n\t\t\tfoo # After pattern record field name\n\t\t\t\t: # Before pattern record field value\n\t\t\t\t\t1, # After pattern record field\n\t\t\tbar: 2,\n\t\t\t.. # After spread operator\n\t\t\t\trest, # After last field\n\t\t} => 12\n\t\t{ foo: 1, bar: 2 | 7 } => 12\n\t\t{\n\t\t\tfoo: 1,\n\t\t\tbar: 2 | 7, # After last record field\n\t\t} => 12\n\t\tOk(123) => 123\n\t\tOk(Some(dude)) => dude\n\t\tTwoArgs(\"hello\", Some(\"world\")) => 1000\n\t}"))
+				(display (file "syntax_grab_bag.md") (start 84 2) (end 138 3) (annotation dim) (line-text "\tmatch a {\n\t\tBlue | Green | Red => {\n\t\t\tx = 12\n\t\t\tx\n\t\t}\n\t\tBlue # After pattern in alt\n\t\t| # Before pattern in alt\n\t\t\tGreen\n\t\t| Red # After alt pattern\n\t\t\t=> {\n\t\t\t\tx = 12\n\t\t\t\tx\n\t\t\t}\n\t\tlower # After pattern comment\n\t\t\t=> 1\n\t\t\"foo\" => # After arrow comment\n\t\t\t100\n\t\t\"foo\" | \"bar\" => 200\n\t\t[1, 2, 3, .. as rest] # After pattern comment\n\t\t\t=> # After arrow comment\n\t\t\t\t123 # After branch comment\n\n\t\t# Just a random comment\n\n\t\t[1, 2 | 5, 3, .. as rest] => 123\n\t\t[\n\t\t\t1,\n\t\t\t2 | 5,\n\t\t\t3,\n\t\t\t.. # After DoubleDot\n\t\t\t\tas # Before alias\n\t\t\t\t\trest, # After last pattern in list\n\t\t] => 123\n\t\t3.14 => 314\n\t\t3.14 | 6.28 => 314\n\t\t(1, 2, 3) => 123\n\t\t(1, 2 | 5, 3) => 123\n\t\t{ foo: 1, bar: 2, ..rest } => 12 |> add(34)\n\t\t{ # After pattern record open\n\t\t\tfoo # After pattern record field name\n\t\t\t\t: # Before pattern record field value\n\t\t\t\t\t1, # After pattern record field\n\t\t\tbar: 2,\n\t\t\t.. # After spread operator\n\t\t\t\trest, # After last field\n\t\t} => 12\n\t\t{ foo: 1, bar: 2 | 7 } => 12\n\t\t{\n\t\t\tfoo: 1,\n\t\t\tbar: 2 | 7, # After last record field\n\t\t} => 12\n\t\tOk(123) => 123\n\t\tOk(Some(dude)) => dude\n\t\tTwoArgs(\"hello\", Some(\"world\")) => 1000\n\t}"))
 				(underline (start 102 3) (end 102 24) (annotation error)))
 			(line-break)
 			(reflow "This")
@@ -1345,7 +1345,7 @@ Float,OpFatArrow,Int,
 Float,OpBar,Float,OpFatArrow,Int,
 OpenRound,Int,Comma,Int,Comma,Int,CloseRound,OpFatArrow,Int,
 OpenRound,Int,Comma,Int,OpBar,Int,Comma,Int,CloseRound,OpFatArrow,Int,
-OpenCurly,LowerIdent,OpColon,Int,Comma,LowerIdent,OpColon,Int,Comma,DoubleDot,LowerIdent,CloseCurly,OpFatArrow,Int,OpArrow,LowerIdent,NoSpaceOpenRound,Int,CloseRound,
+OpenCurly,LowerIdent,OpColon,Int,Comma,LowerIdent,OpColon,Int,Comma,DoubleDot,LowerIdent,CloseCurly,OpFatArrow,Int,OpPizza,LowerIdent,NoSpaceOpenRound,Int,CloseRound,
 OpenCurly,
 LowerIdent,
 OpColon,
@@ -2246,7 +2246,7 @@ expect {
 			(ty-record)))
 	(d-let
 		(p-assign (ident "tuple"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-malformed)))
 	(s-import (mod "pf.Stdout")
@@ -2378,7 +2378,7 @@ expect {
 	blah == 1")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 1685)
+								(e-call (constraint-fn-var 1264)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0")))))))))))
@@ -2472,15 +2472,15 @@ expect {
 }")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 1712)
+								(e-call (constraint-fn-var 1284)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))
-								(e-call (constraint-fn-var 1715)
+								(e-call (constraint-fn-var 1287)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_2"))))
-								(e-call (constraint-fn-var 1719)
+								(e-call (constraint-fn-var 1291)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_3"))))))))))))
