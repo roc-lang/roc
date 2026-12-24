@@ -23826,31 +23826,49 @@ test "a join parameter keeps a payload of static data by retaining it" {
     defer f.deinit();
     const maybe_text = try f.layouts.putTagUnion(&[_]layout_mod.Idx{ try f.layouts.ensureZstLayout(), .str });
     const condition = try f.local(.i64);
+    const choice = try f.local(.i64);
     const text = try f.local(.str);
+    const first = try f.local(maybe_text);
+    const second = try f.local(maybe_text);
     const static = try f.local(maybe_text);
     const payload = try f.local(.str);
     const joined = try f.local(.str);
     const result = try f.local(.i64);
-    const join_id = f.freshJoinPointId();
+    const static_join = f.freshJoinPointId();
+    const text_join = f.freshJoinPointId();
 
     // One edge moves an owned string in; the other's string stays in the
-    // static value it was read from.
-    const jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
-    const from_text = try f.setLocal(joined, text, .initialize_join_param, jump);
-    const from_payload = try f.setLocal(joined, payload, .initialize_join_param, jump);
+    // static value it was read from, which its own join parameter borrows.
+    const jump_text = try f.store.addCFStmt(.{ .jump = .{ .target = text_join } }, .test_fixture);
+    const jump_static = try f.store.addCFStmt(.{ .jump = .{ .target = static_join } }, .test_fixture);
+    const from_text = try f.setLocal(joined, text, .initialize_join_param, jump_text);
+    const from_payload = try f.setLocal(joined, payload, .initialize_join_param, jump_text);
     const read = try f.store.addCFStmt(.{ .assign_ref = .{
         .target = payload,
         .op = .tagPayloadStruct(static, 1, 1),
         .next = from_payload,
     } }, .test_fixture);
-    const load = try f.store.addCFStmt(.{ .assign_literal = .{ .target = static, .value = .{ .static_data = .{ .id = undefined } }, .next = read } }, .test_fixture);
+    var loads: [2]LIR.CFStmtId = undefined;
+    for (&loads, [_]LIR.LocalId{ first, second }) |*load, local| {
+        load.* = try f.store.addCFStmt(.{ .assign_literal = .{
+            .target = local,
+            .value = .{ .static_data = .{ .id = undefined } },
+            .next = try f.setLocal(static, local, .initialize_join_param, jump_static),
+        } }, .test_fixture);
+    }
+    const from_static = try f.store.addCFStmt(.{ .join = .{
+        .id = static_join,
+        .params = try f.span(&.{static}),
+        .body = read,
+        .remainder = try f.switchStmt(choice, loads[0], loads[1], null),
+    } }, .test_fixture);
     const body = try f.store.addCFStmt(.{ .join = .{
-        .id = join_id,
+        .id = text_join,
         .params = try f.span(&.{joined}),
         .body = try f.assignCall(result, &.{joined}, try f.ret(result)),
-        .remainder = try f.switchStmt(condition, from_text, load, null),
+        .remainder = try f.switchStmt(condition, from_text, from_static, null),
     } }, .test_fixture);
-    _ = try f.addProc(&.{ condition, text }, body, .i64);
+    _ = try f.addProc(&.{ condition, choice, text }, body, .i64);
     // `run` certifies what it inserted.
     try f.run();
     try testing.expectEqual(@as(usize, 1), f.countRc(joined, .incref));

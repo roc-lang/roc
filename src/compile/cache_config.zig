@@ -462,7 +462,7 @@ pub const Constants = struct {
     /// (`=` or a var update call), and the var update call diagnostics.
     /// 221: a type store marks the tail a non-exhaustive nominal type's value
     /// gives a plain tag row it becomes, and a rank is 13 bits.
-    pub const CACHE_VERSION = 221;
+    pub const CACHE_VERSION = 222;
 };
 
 /// Configuration for the Roc cache system.
