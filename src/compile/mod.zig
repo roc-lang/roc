@@ -317,6 +317,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_13016_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13342_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13754_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13764_test.zig"));
     std.testing.refAllDecls(@import("test/alias_associated_block_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11301_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11303_test.zig"));
@@ -405,16 +406,20 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_13565_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13611_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13620_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13708_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13752_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13755_test.zig"));
+    std.testing.refAllDecls(@import("test/code_reaching_errors_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13756_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13757_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13758_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13800_test.zig"));
+    std.testing.refAllDecls(@import("test/literal_pattern_equality_rejected_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13839_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13795_test.zig"));
     std.testing.refAllDecls(@import("test/derived_codec_signature_test.zig"));
     std.testing.refAllDecls(@import("test/import_cycle_checked_test.zig"));
+    std.testing.refAllDecls(@import("test/missing_import_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13419_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13429_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13530_test.zig"));
