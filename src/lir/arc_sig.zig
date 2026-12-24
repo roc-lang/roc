@@ -106,27 +106,27 @@ pub const RetConditionSpan = extern struct {
     }
 };
 
-/// The refcounted ownership slots of one borrowed parameter that its
-/// procedure never observes: no read, call, or other use in the body can
-/// reach the stored unit of any of them. Slots are numbered in the
-/// parameter's committed struct layout (`layout.Store.ownershipSlotCount`).
-/// A caller may therefore move those units out of its argument before the
-/// call and still lend the argument at that position.
-pub const UnobservedSlots = struct {
-    position: u8,
+/// The ownership slots one borrowed struct parameter's body may read: bit
+/// `i` names ownership slot `i` of the parameter's layout
+/// (`layout.Store.ownershipSlotBase`). A caller may pass such a position a
+/// container whose stored units in the other slots it has already given
+/// away (design.md "Borrowed Read Slots").
+pub const ParamReadSlots = struct {
+    position: u32,
     slots: u64,
 };
 
-/// Span of one proc's `UnobservedSlots` rows in `SigTable.unobserved`,
-/// sorted by position, one row per borrowed position with at least one
-/// unobserved slot. A proc's span lives beside its signature
-/// (`SigTable.unobserved_spans`), and every ownership variant of a proc
-/// shares its source's span, since the variant's body is the source's.
-pub const UnobservedSpan = extern struct {
+/// Span of `ParamReadSlots` rows in `SigTable.read_slots`, sorted by
+/// position.
+pub const ReadSlotSpan = extern struct {
     start: u32 = 0,
     len: u32 = 0,
 
-    pub const empty: UnobservedSpan = .{};
+    pub const empty: ReadSlotSpan = .{};
+
+    pub fn isEmpty(self: ReadSlotSpan) bool {
+        return self.len == 0;
+    }
 };
 
 /// Solved ownership signature of one proc.
@@ -198,12 +198,13 @@ pub const SigTable = struct {
     sigs: []const RcSig = &.{},
     outcomes: []const Outcome = &.{},
     ret_conditions: []const RetCondition = &.{},
-    /// Flat rows referenced by `unobserved_spans`.
-    unobserved: []const UnobservedSlots = &.{},
-    /// Per proc, the slots of its borrowed parameters it never observes.
-    /// Procs past its end, and positions without a row, observe every
-    /// slot. ABI-pinned procs claim none.
-    unobserved_spans: []const UnobservedSpan = &.{},
+    read_slots: []const ParamReadSlots = &.{},
+    /// Per procedure, its rows in `read_slots`: the borrowed struct
+    /// positions whose body reads only some of their refcounted ownership
+    /// slots. A borrowed position without a row may read every slot, and so
+    /// may every position of a procedure past the end. A procedure's
+    /// ownership variants share its body, and with it its rows.
+    read_slot_spans: []const ReadSlotSpan = &.{},
 
     pub const all_owned: SigTable = .{};
 
@@ -231,21 +232,26 @@ pub const SigTable = struct {
         return self.ret_conditions[start..][0..len];
     }
 
-    /// The slots of borrowed argument `position` that `proc` never
-    /// observes, zero when it may observe every one.
-    pub fn unobservedSlots(self: SigTable, proc: LIR.LirProcSpecId, position: usize) u64 {
-        const idx = @backingInt(proc);
-        if (idx >= self.unobserved_spans.len) return 0;
-        const span = self.unobserved_spans[idx];
+    pub fn readSlotsOf(self: SigTable, proc: LIR.LirProcSpecId) []const ParamReadSlots {
+        const index = @backingInt(proc);
+        if (index >= self.read_slot_spans.len) return &.{};
+        const span = self.read_slot_spans[index];
         const start: usize = @intCast(span.start);
         const len: usize = @intCast(span.len);
-        if (start > self.unobserved.len or len > self.unobserved.len - start) {
-            base.invariant("ARC signature unobserved-slot span exceeded its table", .{});
+        if (start > self.read_slots.len or len > self.read_slots.len - start) {
+            base.invariant("ARC read-slot span exceeded its table", .{});
         }
-        for (self.unobserved[start..][0..len]) |row| {
+        return self.read_slots[start..][0..len];
+    }
+
+    /// The ownership slots borrowed position `position` of `proc` may read,
+    /// or null when it may read every slot.
+    pub fn paramReadSlots(self: SigTable, proc: LIR.LirProcSpecId, position: usize) ?u64 {
+        if (self.get(proc).paramMode(position) != .borrowed) return null;
+        for (self.readSlotsOf(proc)) |row| {
             if (row.position == position) return row.slots;
         }
-        return 0;
+        return null;
     }
 };
 

@@ -26,6 +26,7 @@ const layout_mod = @import("layout");
 const arc_sig = @import("arc_sig.zig");
 const arc_solve = @import("arc_solve.zig");
 const body_clone = @import("body_clone.zig");
+const arc_read_slots = @import("arc_read_slots.zig");
 const TaskExecutor = base.post_check_task_executor;
 
 const LIR = core.LIR;
@@ -801,10 +802,9 @@ const Analysis = struct {
         if (!self.rc_local[local_index]) return false;
         const fields = ProductFields.of(self.store, self.layouts, local) orelse return false;
         if (self.solution.isBorrowed(local) and !self.is_param[local_index] and self.projected_root[local_index] == .none and self.view_root.items[local_index] == .none) return false;
-        // A procedure parameter that a self-tail loop's join also declares,
-        // and that no statement writes, is bound once, by the call: every
-        // iteration reads the one value the call passed, and the field flow
-        // follows the loop's back edge like any other path.
+        // A procedure parameter that a self-tail loop's join also declares is
+        // bound by the call on entry and by each loop-back jump, and the
+        // field flow follows the loop's back edge like any other path.
         if (self.solution.isJoinParam(local) and !self.explicit_init_join[local_index] and !self.is_param[local_index]) return false;
         if (self.solution.maybeUninitializedCondition(local) != null) return false;
 
@@ -2211,13 +2211,17 @@ fn appendBodyFieldDeath(
 }
 
 /// A statement that gives a receiver one unit of every field of the
-/// container being solved: an owned direct-call position, or an owned
-/// same-value binding (at position zero).
+/// container being solved: an owned direct-call position, a borrowed one
+/// whose callee's owned variant takes a field, or an owned same-value
+/// binding (at position zero).
 const WholeMoveSite = struct {
     stmt: LIR.CFStmtId,
     /// The statement after it.
     next: LIR.CFStmtId,
     position: u8,
+    /// The position is borrowed: only the callee's owned variant, which ARC
+    /// demands at this site, receives the container.
+    owned_variant: bool = false,
     /// The container's fields nothing observes after the statement.
     mask: u64 = 0,
 };
@@ -2235,167 +2239,16 @@ fn namesContainer(analysis: *const Analysis, local: LIR.LocalId, view: bool, ope
     };
 }
 
-/// The refcounted ownership slots of a concrete struct local, as a mask, or
-/// null when the local is no struct with at most 64 ownership slots.
-fn structRcSlotMask(
-    gpa: Allocator,
-    store: *const LirStore,
-    layouts: *const layout_mod.Store,
-    local: LIR.LocalId,
-    scratch: *std.ArrayList(layout_mod.Store.RcSlot),
-) Error!?u64 {
-    const layout_idx = store.getLocal(local).layout_idx;
-    if (layouts.getLayout(layout_idx).tag != .struct_) return null;
-    if (layouts.ownershipSlotCount(layout_idx) > 64) return null;
-    scratch.clearRetainingCapacity();
-    try layouts.appendRcSlots(gpa, layout_idx, 0, scratch);
-    var mask: u64 = 0;
-    for (scratch.items) |slot| mask |= @as(u64, 1) << @intCast(slot.slot);
-    return mask;
-}
-
-/// The slots of `range` as a mask; `range` lies within the first 64 slots.
-fn slotRangeMask(range: SlotRange) u64 {
-    if (range.count == 0) return 0;
-    if (range.count >= 64) return ~@as(u64, 0);
-    return ((@as(u64, 1) << @intCast(range.count)) - 1) << @intCast(range.first);
-}
-
-/// What the bodies of borrowed struct parameters observe of their
-/// arguments: for each `(proc, position)` key (`proc * tracked_param_count +
-/// position`) whose parameter lends a concrete struct of at most 64 slots,
-/// its refcounted slots and those some use in the body may reach. A read
-/// observes the slots it reads, a lending call observes what its callee's
-/// position observes, and every other use of the parameter observes all of
-/// them. Positions without an entry observe every slot. A caller may move
-/// out of its argument, before the call, any slot the callee's position
-/// does not observe.
-const ParamObservations = struct {
-    const Entry = struct { full: u64, observed: u64 };
-
-    entries: std.AutoHashMapUnmanaged(u32, Entry) = .empty,
-
-    fn key(proc: u32, position: usize) u32 {
-        return proc * arc_sig.tracked_param_count + @as(u32, @intCast(position));
-    }
-
-    fn deinit(self: *ParamObservations, gpa: Allocator) void {
-        self.entries.deinit(gpa);
-    }
-
-    /// The slots callee position `position` observes of an argument whose
-    /// refcounted slots are `full`.
-    fn ofCallee(self: *const ParamObservations, callee: LIR.LirProcSpecId, position: usize, full: u64) u64 {
-        if (position >= arc_sig.tracked_param_count) return full;
-        const entry = self.entries.get(key(@backingInt(callee), position)) orelse return full;
-        return entry.observed & full;
-    }
-
-    /// The direct call at `stmt` when it lends `container` at every
-    /// position that names it, to a callee whose body is here.
-    fn lendingCall(
-        store: *const LirStore,
-        solution: *const arc_solve.Solution,
-        analysis: *const Analysis,
-        container: LIR.LocalId,
-        stmt: LIR.CFStmtId,
-    ) ?@FieldType(LIR.CFStmt, "assign_call") {
-        const stmt_value = store.getCFStmtImmediate(stmt).*;
-        if (stmt_value != .assign_call) return null;
-        const call = stmt_value.assign_call;
-        if (call.target == container or solution.isPinnedProc(call.proc)) return null;
-        const callee_spec = store.getProcSpecImmediate(call.proc);
-        if (callee_spec.arcBody() == null) return null;
-        const sig = solution.sigOf(call.proc);
-        const args = store.getLocalSpan(call.args);
-        const params = store.getLocalSpan(callee_spec.args);
-        var named = false;
-        for (0..GuardedList.borrowLen(args)) |position| {
-            if (!namesContainer(analysis, container, false, GuardedList.at(args, position))) continue;
-            if (position >= arc_sig.tracked_param_count or sig.paramMode(position) != .borrowed) return null;
-            if (store.getLocal(GuardedList.at(params, position)).layout_idx != store.getLocal(container).layout_idx) return null;
-            named = true;
-        }
-        return if (named) call else null;
-    }
-
-    /// The slots a lending call observes of `container`, whose refcounted
-    /// slots are `full`, or null when the statement is no lending call.
-    fn ofLendingCall(
-        self: *const ParamObservations,
-        store: *const LirStore,
-        solution: *const arc_solve.Solution,
-        analysis: *const Analysis,
-        container: LIR.LocalId,
-        full: u64,
-        stmt: LIR.CFStmtId,
-    ) ?u64 {
-        const call = lendingCall(store, solution, analysis, container, stmt) orelse return null;
-        const args = store.getLocalSpan(call.args);
-        var observed: u64 = 0;
-        for (0..GuardedList.borrowLen(args)) |position| {
-            if (namesContainer(analysis, container, false, GuardedList.at(args, position))) observed |= self.ofCallee(call.proc, position, full);
-        }
-        return observed;
-    }
-
-    /// The slots borrowed parameter `param` of `proc` observes apart from
-    /// what it lends to positions of `component`, whose keys go to `lends`.
-    fn ofParam(
-        self: *const ParamObservations,
-        gpa: Allocator,
-        store: *const LirStore,
-        solution: *const arc_solve.Solution,
-        analysis: *const Analysis,
-        component_of_proc: []const u32,
-        component: usize,
-        proc: LIR.LirProcSpecId,
-        param: LIR.LocalId,
-        full: u64,
-        lends: *std.ArrayList(u32),
-    ) Error!u64 {
-        const index = @backingInt(param);
-        switch (analysis.state[index]) {
-            // Classification visits every operand of every statement, so a
-            // parameter it never classified is never used.
-            .unknown => return 0,
-            .candidate => {},
-            .ineligible, .transparent_alias, .view => return full,
-        }
-        const candidate = analysis.candidates.getPtr(index).?;
-        if (candidate.disqualified or candidate.lent_results.items.len != 0) return full;
-        var observed: u64 = 0;
-        for (candidate.reads.items) |read| observed |= slotRangeMask(read.slots);
-        for (candidate.equivalenced_reads.items) |deferred| observed |= slotRangeMask(deferred.read.slots);
-        for (candidate.whole_uses.items) |stmt| {
-            // A same-component tail call may have to hand the callee an
-            // owned unit of the whole parameter.
-            if (solution.tailCallAt(proc, stmt) != null) return full;
-            const call = lendingCall(store, solution, analysis, param, stmt) orelse return full;
-            if (component_of_proc[@backingInt(call.proc)] != component) {
-                observed |= self.ofLendingCall(store, solution, analysis, param, full, stmt).?;
-                continue;
-            }
-            const args = store.getLocalSpan(call.args);
-            for (0..GuardedList.borrowLen(args)) |position| {
-                if (!namesContainer(analysis, param, false, GuardedList.at(args, position))) continue;
-                const callee_key = key(@backingInt(call.proc), position);
-                if (!self.entries.contains(callee_key)) return full;
-                try lends.append(gpa, callee_key);
-            }
-        }
-        return observed & full;
-    }
-};
-
 /// The whole move `stmt_id` makes of the container `local`, if any: a direct
 /// call that receives it under an owned parameter of the callee's solved
-/// signature, when exactly one argument names the container, or an owned
-/// same-value binding of it.
+/// signature, or under a borrowed one whose owned variant takes a field
+/// (`param_benefits`), when exactly one argument names the container, or an
+/// owned same-value binding of it.
 fn wholeMoveSite(
     store: *const LirStore,
     solution: *const arc_solve.Solution,
     analysis: *const Analysis,
+    param_benefits: []const arc_sig.ParamMask,
     local: LIR.LocalId,
     view: bool,
     stmt_id: LIR.CFStmtId,
@@ -2431,8 +2284,9 @@ fn wholeMoveSite(
         const arg = GuardedList.at(args, position);
         if (!namesContainer(analysis, local, view, arg)) continue;
         if (found != null or position >= arc_sig.tracked_param_count) return null;
-        if (sig.paramMode(position) != .owned) return null;
-        found = .{ .stmt = stmt_id, .next = stmt.next, .position = @intCast(position) };
+        const owned_variant = sig.paramMode(position) != .owned;
+        if (owned_variant and (solution.isPinnedProc(stmt.proc) or (param_benefits[@backingInt(stmt.proc)] & arc_sig.paramBit(position).?) == 0)) return null;
+        found = .{ .stmt = stmt_id, .next = stmt.next, .position = @intCast(position), .owned_variant = owned_variant };
     }
     return found;
 }
@@ -3469,8 +3323,20 @@ const ForwardScratch = struct {
     /// that procedure's parameters; absent before the first query.
     joins: JoinBodies,
     joins_proc: OptionalU32,
+    /// The statements one place-use walk has visited, and one statement's
+    /// place uses.
+    place_seen: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    place_uses: std.ArrayList(LIR.LocalId) = .empty,
+    /// One place-use query's resolved place leaders and overridden tail
+    /// carriers.
+    place_leaders: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    place_carriers: std.ArrayList(LIR.LocalId) = .empty,
 
     fn deinit(self: *ForwardScratch, gpa: Allocator) void {
+        self.place_seen.deinit(gpa);
+        self.place_uses.deinit(gpa);
+        self.place_leaders.deinit(gpa);
+        self.place_carriers.deinit(gpa);
         self.forwards.deinit(gpa);
         self.visited.deinit(gpa);
         self.stack.deinit(gpa);
@@ -3630,6 +3496,409 @@ fn forwardsWholeOnEveryReturn(
             try scratch.stack.append(gpa, next);
         }
     }
+    return true;
+}
+
+/// What one statement does to ownership places, as the place-use query
+/// sees it: the place root it rebinds, and whether it uses every place. The
+/// locals whose places it uses are appended to the query's list.
+pub const StmtPlaceFacts = struct {
+    rebinds: ?LIR.LocalId = null,
+    uses_every_place: bool = false,
+};
+
+/// The locals whose ownership places `stmt_id` uses, for an emission
+/// described by `ctx`: `placeBindingBorrowed(local)` says whether the
+/// emission binds a local borrowed, `placeReadUsesUnit(target)` whether a
+/// projection into `target` uses the stored unit it reads, and
+/// `appendRestitutionBoundaryUses(stmt, uses)` names the parameters a
+/// restitution boundary hands back. Borrowed pure aliases, discriminant
+/// reads, non-RC field reads, and representation-only list field reads only
+/// touch the inline representation and do not use the stored unit; whole-value operands and RC-bearing
+/// projections of any place member do. An owned pure alias of a member
+/// retains through the place at its bind, so that bind is a use even though
+/// the alias itself then carries its own unit. String matches use only their
+/// operands: a borrowed capture view reaches `source`'s place through its
+/// borrow link, and an owned capture retains through `source` at the match.
+/// ARC's ownership-place query and dismantle's last-use test for parameter
+/// benefits share this one definition.
+pub fn stmtPlaceUses(
+    store: *const LirStore,
+    stmt_id: LIR.CFStmtId,
+    ctx: anytype,
+    gpa: Allocator,
+    uses: *std.ArrayList(LIR.LocalId),
+) Allocator.Error!StmtPlaceFacts {
+    const node = store.getCFStmt(stmt_id);
+    switch (node) {
+        .assign_ref => |assign| switch (assign.op.kind) {
+            .local => if (assign.op.source != assign.target and !ctx.placeBindingBorrowed(assign.target)) try uses.append(gpa, assign.op.source),
+            .discriminant => {},
+            inline .field, .tag_payload, .tag_payload_struct => if (ctx.placeReadUsesUnit(assign.target)) try uses.append(gpa, assign.op.source),
+            inline .list_reinterpret, .nominal => if (!ctx.placeBindingBorrowed(assign.target)) try uses.append(gpa, assign.op.source),
+        },
+        inline .assign_call, .assign_low_level => |assign| try appendSpanLocals(store, gpa, uses, assign.args),
+        .assign_call_erased => |assign_stmt| {
+            const assign = store.stmtRow(assign_stmt.data);
+            try uses.append(gpa, assign.closure);
+            if (assign.reuse_source.get()) |reuse_source| try uses.append(gpa, reuse_source);
+            try appendSpanLocals(store, gpa, uses, assign.args);
+        },
+        .assign_packed_erased_fn => |assign_stmt| {
+            const assign = store.stmtRow(assign_stmt.data);
+            if (assign.capture.get()) |capture| try uses.append(gpa, capture);
+            if (assign.reuse.get()) |reuse| try uses.append(gpa, reuse);
+        },
+        .assign_tag => |assign| if (assign.payload) |payload| try uses.append(gpa, payload),
+        .assign_list => |assign| try appendSpanLocals(store, gpa, uses, assign.elems),
+        .assign_struct => |assign| try appendSpanLocals(store, gpa, uses, assign.fields),
+        .store_struct => |assign| {
+            try uses.append(gpa, assign.dest);
+            try appendSpanLocals(store, gpa, uses, assign.fields);
+        },
+        .store_tag => |assign| {
+            try uses.append(gpa, assign.dest);
+            if (assign.payload) |payload| try uses.append(gpa, payload);
+        },
+        // Rebinding the place ends this definition. Uses reached through
+        // the following jump belong to the newly written join value, not
+        // to the value whose projection is being considered here. Every
+        // statement that writes the place ends it the same way, which is
+        // what stops a walk when it follows a loop edge back to the
+        // definition.
+        .set_local => |assign| try uses.append(gpa, assign.value),
+        .debug => |debug_stmt| try uses.append(gpa, debug_stmt.message),
+        .expect => |expect_stmt| try uses.append(gpa, expect_stmt.condition),
+        .incref => |rc| try uses.append(gpa, rc.value),
+        .switch_stmt => |switch_stmt| try uses.append(gpa, switch_stmt.cond),
+        .switch_initialized_payload => |switch_stmt| {
+            try uses.append(gpa, switch_stmt.cond);
+            try uses.append(gpa, switch_stmt.payload);
+        },
+        .ret => |ret_stmt| {
+            try uses.append(gpa, ret_stmt.value);
+            try ctx.appendRestitutionBoundaryUses(stmt_id, uses);
+        },
+        .crash => |crash_stmt| if (crash_stmt.msg.localId()) |message| try uses.append(gpa, message),
+        .expect_err => |expect_err_stmt| try uses.append(gpa, expect_err_stmt.message),
+        .decref, .decref_if_initialized, .free => return .{ .uses_every_place = true },
+        inline .str_match, .str_match_set => |match| try uses.append(gpa, match.source),
+        // Every operand of an opaque dynamic operation uses its place.
+        .dyn => |dyn_stmt| try DynOps.Operands.of(store.stmtRow(dyn_stmt.data)).appendAll(store, gpa, uses),
+        .jump => try ctx.appendRestitutionBoundaryUses(stmt_id, uses),
+        .assign_literal,
+        .init_uninitialized,
+        .join,
+        .runtime_error,
+        .comptime_exhaustiveness_failed,
+        => {},
+    }
+    return .{ .rebinds = body_clone.definedTarget(node) };
+}
+
+fn appendSpanLocals(store: *const LirStore, gpa: Allocator, uses: *std.ArrayList(LIR.LocalId), span: LIR.LocalSpan) Allocator.Error!void {
+    const locals = store.getLocalSpan(span);
+    for (0..GuardedList.borrowLen(locals)) |index| try uses.append(gpa, GuardedList.at(locals, index));
+}
+
+/// Appends the parameters of `proc` that the restitution boundary `stmt`
+/// hands back.
+pub fn appendRestitutionParams(
+    store: *const LirStore,
+    solution: *const arc_solve.Solution,
+    proc: LIR.LirProcSpecId,
+    stmt: LIR.CFStmtId,
+    gpa: Allocator,
+    uses: *std.ArrayList(LIR.LocalId),
+) Allocator.Error!void {
+    const mask = solution.restitutionParamsAt(stmt);
+    if (mask == 0) return;
+    const params = store.getLocalSpan(store.getProcSpecImmediate(proc).args);
+    for (0..GuardedList.borrowLen(params)) |position| {
+        const bit = arc_sig.paramBit(position) orelse break;
+        if ((mask & bit) == 0) continue;
+        try uses.append(gpa, GuardedList.at(params, position));
+    }
+}
+
+/// The emission of a procedure that owns its parameter `root`, as
+/// `stmtPlaceUses` and ARC's ownership plan see it before ARC runs: the
+/// base signature with `root`'s position owned, and the bindings that
+/// emission overrides to owned (`installOwnedBindingOverrides`).
+const ParamEmissionPlaces = struct {
+    store: *const LirStore,
+    solution: *const arc_solve.Solution,
+    result: *const Dismantles,
+    rc_local: []const bool,
+    proc: LIR.LirProcSpecId,
+    root: LIR.LocalId,
+    sig: arc_sig.RcSig,
+    /// The recursive tail carriers whose arguments do not outlive the
+    /// component under `sig`.
+    carriers: []const LIR.LocalId,
+    gpa: Allocator,
+
+    pub fn placeBindingBorrowed(self: *const ParamEmissionPlaces, local: LIR.LocalId) bool {
+        return self.solution.isBorrowed(local) and !self.overridden(local);
+    }
+
+    pub fn placeReadUsesUnit(self: *const ParamEmissionPlaces, target: LIR.LocalId) bool {
+        return self.rc_local[@backingInt(target)] and !self.solution.isRepresentationListField(target);
+    }
+
+    pub fn appendRestitutionBoundaryUses(self: *const ParamEmissionPlaces, stmt: LIR.CFStmtId, uses: *std.ArrayList(LIR.LocalId)) Allocator.Error!void {
+        if (self.sig.outcomes.isEmpty()) return;
+        try appendRestitutionParams(self.store, self.solution, self.proc, stmt, self.gpa, uses);
+    }
+
+    /// Whether the emission binds `local` owned with a unit of its own
+    /// although the solve may have bound it borrowed: a parameter solved
+    /// borrowed at a position the emission owns, a take binding, a
+    /// recursive tail carrier whose argument does not outlive the
+    /// component, and an owned-only take binding whose root is one of these.
+    fn overridden(self: *const ParamEmissionPlaces, local: LIR.LocalId) bool {
+        var cursor = local;
+        var steps: usize = 0;
+        while (true) {
+            if (self.overriddenDirectly(cursor)) return true;
+            if (!self.rc_local[@backingInt(cursor)]) return false;
+            const root = self.result.owned_only_binding_roots.items[@backingInt(cursor)].get() orelse return false;
+            cursor = @fromBackingInt(root);
+            steps += 1;
+            if (steps > self.store.localCount()) dismantleInvariant("ARC dismantle owned-only binding roots contained a cycle");
+        }
+    }
+
+    fn overriddenDirectly(self: *const ParamEmissionPlaces, local: LIR.LocalId) bool {
+        if (self.solution.isBorrowed(local)) {
+            const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(self.proc).args);
+            for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
+                if (GuardedList.at(params, position) == local and self.sig.paramMode(position) == .owned) return true;
+            }
+        }
+        if (self.rc_local[@backingInt(local)] and self.result.take_bindings[@backingInt(local)]) return true;
+        return std.mem.findScalar(LIR.LocalId, self.carriers, local) != null;
+    }
+
+    /// The leader of `local`'s ownership place in the emission, by the rule
+    /// ARC's ownership plan follows: a binding the emission overrides leads
+    /// its own place; any other continues through its solved lender, and
+    /// one without a lender is led by its liveness leader. A projection
+    /// read materialized later as an alias of its representative continues
+    /// through that representative instead, which reaches the same
+    /// overrides on the way to the parameter.
+    fn placeLeader(self: *const ParamEmissionPlaces, leaders: *std.AutoHashMapUnmanaged(u32, u32), local: LIR.LocalId) Allocator.Error!LIR.LocalId {
+        const slot = try leaders.getOrPut(self.gpa, @backingInt(local));
+        if (slot.found_existing) return @fromBackingInt(slot.value_ptr.*);
+        var cursor = local;
+        var steps: usize = 0;
+        const leader = while (true) {
+            if (self.overridden(cursor)) break cursor;
+            cursor = self.solution.borrowSourceOf(cursor) orelse break self.solution.leaderOf(cursor);
+            steps += 1;
+            if (steps > self.store.localCount()) dismantleInvariant("ARC dismantle ownership-place borrow chain contained a cycle");
+        };
+        slot.value_ptr.* = @backingInt(leader);
+        return leader;
+    }
+};
+
+/// Whether an emission of `proc` that owns its parameter `root` (at
+/// `root_position`) would keep
+/// `root`'s ownership place after the call `call_stmt` passes it at
+/// `position`: another operand of the call names the same place, or some
+/// path from the call reaches a use of the place (`stmtPlaceUses`) before
+/// a statement rebinds `root`. This is ARC's own admission test for an owned
+/// variant whose callee takes a field: where it holds, ARC retains the place
+/// and passes the callee a shared unit, so the owned variant gains nothing
+/// from this call.
+fn paramPlaceUsedAfterCall(
+    gpa: Allocator,
+    store: *const LirStore,
+    solution: *const arc_solve.Solution,
+    result: *const Dismantles,
+    rc_local: []const bool,
+    scratch: *ForwardScratch,
+    proc: LIR.LirProcSpecId,
+    root: LIR.LocalId,
+    root_position: usize,
+    call_stmt: LIR.CFStmtId,
+    position: usize,
+) Error!bool {
+    var sig = solution.sigOf(proc);
+    sig.borrowed_params &= ~(arc_sig.paramBit(root_position) orelse dismantleInvariant("ARC dismantle parameter benefit beyond the tracked positions"));
+    scratch.place_carriers.clearRetainingCapacity();
+    for (solution.tailCallsOf(proc)) |*tail_call| {
+        for (0..arc_sig.tracked_param_count) |carried| {
+            const carrier = tail_call.carrier(carried) orelse continue;
+            if (!tail_call.argumentOutlivesScc(carried, sig)) try scratch.place_carriers.append(gpa, carrier);
+        }
+    }
+    scratch.place_leaders.clearRetainingCapacity();
+    const places = ParamEmissionPlaces{
+        .store = store,
+        .solution = solution,
+        .result = result,
+        .rc_local = rc_local,
+        .proc = proc,
+        .root = root,
+        .sig = sig,
+        .carriers = scratch.place_carriers.items,
+        .gpa = gpa,
+    };
+    const leaders = &scratch.place_leaders;
+    const place = try places.placeLeader(leaders, root);
+    const call = store.getCFStmtImmediate(call_stmt).assign_call;
+    const args = store.getLocalSpan(call.args);
+    for (0..GuardedList.borrowLen(args)) |other| {
+        if (other == position) continue;
+        if (try places.placeLeader(leaders, GuardedList.at(args, other)) == place) return true;
+    }
+
+    if (scratch.joins_proc != OptionalU32.some(@backingInt(proc))) {
+        scratch.joins.clear();
+        try scratch.joins.collect(gpa, store, solution.procStatements(proc));
+        scratch.joins_proc = .some(@backingInt(proc));
+    }
+    scratch.place_seen.clearRetainingCapacity();
+    scratch.stack.clearRetainingCapacity();
+    try scratch.stack.append(gpa, call.next);
+    while (scratch.stack.pop()) |cursor| {
+        if ((try scratch.place_seen.getOrPut(gpa, @backingInt(cursor))).found_existing) continue;
+        scratch.place_uses.clearRetainingCapacity();
+        const facts = try stmtPlaceUses(store, cursor, &places, gpa, &scratch.place_uses);
+        if (facts.uses_every_place) return true;
+        for (scratch.place_uses.items) |local| {
+            if (try places.placeLeader(leaders, local) == place) return true;
+        }
+        if (facts.rebinds == root) continue;
+        scratch.successors.clearRetainingCapacity();
+        try appendControlFlowSuccessors(store, &scratch.successors, cursor, &scratch.joins, gpa);
+        try scratch.stack.appendSlice(gpa, scratch.successors.items);
+    }
+    return false;
+}
+
+/// Whether the call of a benefit edge is the last use of the parameter
+/// place it passes, in an emission of `proc_index` owning that parameter,
+/// memoized per call argument.
+fn edgeIsLastUse(
+    memo: *std.AutoHashMapUnmanaged(CallArg, bool),
+    gpa: Allocator,
+    store: *const LirStore,
+    solution: *const arc_solve.Solution,
+    result: *const Dismantles,
+    rc_local: []const bool,
+    scratch: *ForwardScratch,
+    edge: anytype,
+    proc_index: u32,
+) Error!bool {
+    const key = CallArg{ .stmt = edge.call, .position = edge.position };
+    if (memo.get(key)) |last| return last;
+    const used = try paramPlaceUsedAfterCall(gpa, store, solution, result, rc_local, scratch, @fromBackingInt(proc_index), @fromBackingInt(edge.root), edge.source % arc_sig.tracked_param_count, edge.call, edge.position);
+    try memo.put(gpa, key, !used);
+    return !used;
+}
+
+/// The pieces of a whole move's early-released mask whose slots the
+/// receiving callee position takes in its owned emission. A callee of the
+/// component being solved publishes its slots with the component, so only
+/// a final callee's are known. The callee's slots name the container's
+/// only where the two hold their refcounted units at the same slots (a
+/// dynamic product's layout can differ from the concrete one passed to it
+/// and still do so); a parameter of any other ownership structure, such as
+/// one that boxes fields the container stores inline, is fed nothing the
+/// caller can name.
+fn wholeMoveFeedsTakes(
+    gpa: Allocator,
+    store: *const LirStore,
+    layouts: *const layout_mod.Store,
+    benefit_slots: *const std.AutoHashMapUnmanaged(u32, []const SlotRange),
+    component_of_proc: []const u32,
+    component: usize,
+    container: LIR.LocalId,
+    pieces: []const SlotRange,
+    site: WholeMoveSite,
+) Error!u64 {
+    if (site.mask == 0) return 0;
+    const stmt = store.getCFStmtImmediate(site.stmt);
+    if (stmt.* != .assign_call) return 0;
+    const call = stmt.assign_call;
+    if (component_of_proc[@backingInt(call.proc)] == component) return 0;
+    const slots = benefit_slots.get(@intCast(@backingInt(call.proc) * arc_sig.tracked_param_count + site.position)) orelse return 0;
+    const params = store.getLocalSpan(store.getProcSpecImmediate(call.proc).args);
+    const param_fields = ProductFields.of(store, layouts, GuardedList.at(params, site.position)) orelse
+        dismantleInvariant("ARC dismantle whole move passed a container to a parameter that is no product");
+    const container_fields = ProductFields.of(store, layouts, container).?;
+    if (param_fields.slotCount() != container_fields.slotCount()) return 0;
+    var param_rc = std.ArrayList(layout_mod.Store.RcSlot).empty;
+    defer param_rc.deinit(gpa);
+    var container_rc = std.ArrayList(layout_mod.Store.RcSlot).empty;
+    defer container_rc.deinit(gpa);
+    try param_fields.appendRcSlots(gpa, &param_rc);
+    try container_fields.appendRcSlots(gpa, &container_rc);
+    if (param_rc.items.len != container_rc.items.len) return 0;
+    std.sort.pdq(layout_mod.Store.RcSlot, param_rc.items, {}, rcSlotBefore);
+    std.sort.pdq(layout_mod.Store.RcSlot, container_rc.items, {}, rcSlotBefore);
+    for (param_rc.items, container_rc.items) |param_slot, container_slot| {
+        if (param_slot.slot != container_slot.slot) return 0;
+    }
+    var mask: u64 = 0;
+    for (pieces, 0..) |piece, index| {
+        const bit = @as(u64, 1) << @intCast(index);
+        if ((site.mask & bit) == 0) continue;
+        for (slots) |range| {
+            if (range.first < piece.end() and piece.first < range.end()) {
+                mask |= bit;
+                break;
+            }
+        }
+    }
+    return mask;
+}
+
+fn rcSlotBefore(_: void, a: layout_mod.Store.RcSlot, b: layout_mod.Store.RcSlot) bool {
+    return a.slot < b.slot;
+}
+
+/// Adds the sorted disjoint `slots` to the benefit slots of `key`, recording
+/// the previous slots for undo. Returns whether the slots grew.
+fn addBenefitSlots(
+    gpa: Allocator,
+    arena: Allocator,
+    table: *std.AutoHashMapUnmanaged(u32, []const SlotRange),
+    undo: anytype,
+    key: u32,
+    slots: []const SlotRange,
+) Error!bool {
+    if (slots.len == 0) return false;
+    const previous = table.get(key);
+    const existing: []const SlotRange = previous orelse &.{};
+    var merged = std.ArrayList(SlotRange).empty;
+    var left: usize = 0;
+    var right: usize = 0;
+    while (left < existing.len or right < slots.len) {
+        const next = if (right == slots.len or (left < existing.len and existing[left].first <= slots[right].first)) blk: {
+            left += 1;
+            break :blk existing[left - 1];
+        } else blk: {
+            right += 1;
+            break :blk slots[right - 1];
+        };
+        if (merged.items.len != 0 and merged.items[merged.items.len - 1].end() >= next.first) {
+            const last = &merged.items[merged.items.len - 1];
+            last.count = @max(last.end(), next.end()) - last.first;
+        } else {
+            try merged.append(arena, next);
+        }
+    }
+    var covered_before: u64 = 0;
+    for (existing) |range| covered_before += range.count;
+    var covered_after: u64 = 0;
+    for (merged.items) |range| covered_after += range.count;
+    if (covered_after == covered_before) return false;
+    try undo.append(gpa, .{ .benefit_slots = .{ .key = key, .previous = previous } });
+    try table.put(gpa, key, merged.items);
     return true;
 }
 
@@ -4034,6 +4303,97 @@ fn readsThroughHeldView(analysis: *const Analysis, held: *const std.AutoHashMapU
         if (held.contains(view)) return true;
     }
     return false;
+}
+
+/// The slots tracked borrowed parameter `param` reads directly, from its
+/// candidate's occurrences, and a forward for each borrowed call it passes
+/// the parameter to. An occurrence that is neither reads every slot.
+fn summarizeParamReads(
+    gpa: Allocator,
+    analysis: *Analysis,
+    store: *const LirStore,
+    summary: *arc_read_slots.Summary,
+    entry_index: u32,
+    param: LIR.LocalId,
+) Error!void {
+    const entry = &summary.entries.items[entry_index];
+    const index = @backingInt(param);
+    switch (analysis.state[index]) {
+        // Nothing mentions the parameter.
+        .unknown => return,
+        .candidate => {},
+        .ineligible, .transparent_alias, .view => return entry.readsAll(),
+    }
+    const candidate = analysis.candidates.getPtr(index).?;
+    if (candidate.disqualified or candidate.lent_results.items.len != 0) return entry.readsAll();
+    for (candidate.reads.items) |read| entry.mask |= slotRangeMask(read.slots);
+    for (candidate.equivalenced_reads.items) |deferred| entry.mask |= slotRangeMask(deferred.read.slots);
+    for (candidate.whole_uses.items) |stmt| {
+        const node = store.getCFStmtImmediate(stmt);
+        if (node.* != .assign_call) return entry.readsAll();
+        const call = node.assign_call;
+        const args = store.getLocalSpan(call.args);
+        for (0..GuardedList.borrowLen(args)) |position| {
+            const arg = GuardedList.at(args, position);
+            if (analysis.isView(arg) or analysis.resolveRoot(arg) != param) continue;
+            if (!try summary.addForward(gpa, store, entry_index, call.proc, arg, position)) return summary.entries.items[entry_index].readsAll();
+        }
+    }
+}
+
+fn slotRangeMask(range: SlotRange) u64 {
+    if (range.count == 0 or range.first >= 64) return 0;
+    const width = @min(range.count, 64 - range.first);
+    return arc_read_slots.allSlots(width) << @intCast(range.first);
+}
+
+/// The pieces a whole use of container `local` observes: every piece, except
+/// at a direct call passing the container only at borrowed positions whose
+/// callee reads only some of its slots, which observes the pieces holding
+/// those slots (design.md "Borrowed Read Slots"). A frame-replacing call
+/// moves every argument out of the frame it replaces, so it observes every
+/// piece. Bits outside `rc_mask` stay set: a whole use reads the container's
+/// inline representation.
+fn wholeUseObservation(
+    store: *const LirStore,
+    solution: *const arc_solve.Solution,
+    read_summary: *const arc_read_slots.Summary,
+    owned_benefits: []const arc_sig.ParamMask,
+    analysis: *const Analysis,
+    owner: LIR.LirProcSpecId,
+    local: LIR.LocalId,
+    pieces: []const SlotRange,
+    rc_mask: u64,
+    stmt: LIR.CFStmtId,
+) u64 {
+    const every_piece = ~@as(u64, 0);
+    const node = store.getCFStmtImmediate(stmt);
+    if (node.* != .assign_call) return every_piece;
+    const call = node.assign_call;
+    if (solution.tailCallAt(owner, stmt) != null) return every_piece;
+    const local_layout = store.getLocal(local).layout_idx;
+    const args = store.getLocalSpan(call.args);
+    var read_slots: u64 = 0;
+    var passed = false;
+    for (0..GuardedList.borrowLen(args)) |position| {
+        const arg = GuardedList.at(args, position);
+        if (analysis.isView(arg) or analysis.resolveRoot(arg) != local) continue;
+        if (store.getLocal(arg).layout_idx != local_layout) return every_piece;
+        // A callee whose owned variant takes a field of this position is a
+        // mandatory variant for a dying container, which moves it whole.
+        const bit = arc_sig.paramBit(position) orelse return every_piece;
+        if ((owned_benefits[@backingInt(call.proc)] & bit) != 0) return every_piece;
+        read_slots |= read_summary.paramReads(solution, call.proc, position) orelse return every_piece;
+        passed = true;
+    }
+    if (!passed) return every_piece;
+    var observed = ~rc_mask;
+    for (pieces, 0..) |piece, index| {
+        if (piece.first >= 64) continue;
+        const piece_slots = (if (piece.count >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(piece.count)) - 1) << @intCast(piece.first);
+        if (read_slots & piece_slots != 0) observed |= @as(u64, 1) << @intCast(index);
+    }
+    return observed;
 }
 
 /// A reachable statement naming the candidate, which places it in its
@@ -4522,6 +4882,25 @@ pub fn compute(
         candidate.own_read_count = @intCast(candidate.reads.items.len);
     }
 
+    // Classification recorded every occurrence of each borrowed struct
+    // parameter on its candidate, which is all its read slots need (design.md
+    // "Borrowed Read Slots"). Each component's slots are solved once its
+    // signatures are final, before any caller is solved, so a whole use by a
+    // borrowed call observes only what its callee reads.
+    var read_summary = try arc_read_slots.Summary.init(gpa, store, layouts, rc_local, solution);
+    defer read_summary.deinit(gpa);
+    for (0..read_summary.first_entry.len - 1) |proc_index| {
+        const first = read_summary.first_entry[proc_index];
+        const count = read_summary.first_entry[proc_index + 1] - first;
+        if (count == 0) continue;
+        const params = store.getLocalSpan(store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(proc_index))))).args);
+        for (first..first + count) |entry_index| {
+            const param = GuardedList.at(params, read_summary.entries.items[entry_index].position);
+            try summarizeParamReads(gpa, &analysis, store, &read_summary, @intCast(entry_index), param);
+        }
+    }
+    try read_summary.finishForwards(gpa);
+
     // Second phase: verify the surviving candidates' read shapes and spines,
     // and build the output.
     var result = Dismantles{
@@ -4899,9 +5278,19 @@ pub fn compute(
         container: LIR.LocalId,
         owned_only_container: LIR.LocalId,
         path_take: LIR.LocalId,
+        benefit_slots: struct { key: u32, previous: ?[]const SlotRange },
     };
     var undo = std.ArrayList(UndoEntry).empty;
     defer undo.deinit(gpa);
+    var benefit_ranges = std.ArrayList(SlotRange).empty;
+    defer benefit_ranges.deinit(gpa);
+    // By parameter benefit key: the slots of the parameter's layout whose
+    // unit an emission owning the parameter takes, directly or by a whole
+    // move or a last-use forward to a callee that takes it. A caller whose
+    // whole move releases such a slot early leaves the callee the only unit
+    // to take.
+    var param_benefit_slots = std.AutoHashMapUnmanaged(u32, []const SlotRange).empty;
+    defer param_benefit_slots.deinit(gpa);
 
     // `root` is the place's unit-carrying origin, which parameter benefits
     // trace through every link. `owner` is the nearest binding on the
@@ -4930,24 +5319,23 @@ pub fn compute(
     defer place_edges.deinit(gpa);
     var place_work = std.ArrayList(u32).empty;
     defer place_work.deinit(gpa);
-    var benefit_edges: collections.SortedGroups(u32) = .{};
+    // A direct call passing a parameter's place to a callee position:
+    // `source` is the parameter's benefit key, `root` the parameter, and
+    // `whole` whether the argument is the parameter's own value rather than
+    // a projection of it.
+    const BenefitEdge = struct {
+        source: u32,
+        root: u32,
+        call: LIR.CFStmtId,
+        position: u8,
+        whole: bool,
+    };
+    var benefit_edges: collections.SortedGroups(BenefitEdge) = .{};
+    var edge_last_uses = std.AutoHashMapUnmanaged(CallArg, bool).empty;
+    defer edge_last_uses.deinit(gpa);
     defer benefit_edges.deinit(gpa);
     var benefit_work = std.ArrayList(u32).empty;
     defer benefit_work.deinit(gpa);
-    var param_observations: ParamObservations = .{};
-    defer param_observations.deinit(gpa);
-    var observation_slots = std.ArrayList(layout_mod.Store.RcSlot).empty;
-    defer observation_slots.deinit(gpa);
-    var unobserved_rows = std.ArrayList(arc_sig.UnobservedSlots).empty;
-    defer unobserved_rows.deinit(gpa);
-    var observation_keys = std.ArrayList(u32).empty;
-    defer observation_keys.deinit(gpa);
-    var observation_work = std.ArrayList(u32).empty;
-    defer observation_work.deinit(gpa);
-    var lend_targets = std.ArrayList(u32).empty;
-    defer lend_targets.deinit(gpa);
-    var lend_edges: collections.SortedGroups(u32) = .{};
-    defer lend_edges.deinit(gpa);
 
     var component = component_count;
     while (component > 0) {
@@ -5007,6 +5395,11 @@ pub fn compute(
                         .field_death => |point| _ = result.field_deaths.remove(point),
                         .container => |local| _ = result.containers.remove(local),
                         .owned_only_container => |local| _ = result.owned_only_containers.remove(local),
+                        .benefit_slots => |entry| if (entry.previous) |previous| {
+                            (param_benefit_slots.getPtr(entry.key) orelse dismantleInvariant("ARC dismantle lost a parameter's benefit slots")).* = previous;
+                        } else {
+                            _ = param_benefit_slots.remove(entry.key);
+                        },
                         .path_take => |local| path_takes.unmark(local),
                     }
                 }
@@ -5238,7 +5631,7 @@ pub fn compute(
                 whole_move_sites.clearRetainingCapacity();
                 if (union_root == null) {
                     for (candidate.whole_uses.items) |stmt| {
-                        if (wholeMoveSite(store, solution, &analysis, local, entry.view, stmt)) |site| try whole_move_sites.append(gpa, site);
+                        if (wholeMoveSite(store, solution, &analysis, operand_benefits, local, entry.view, stmt)) |site| try whole_move_sites.append(gpa, site);
                     }
                 }
                 // A read of the container's scalar bytes observes no stored
@@ -5254,17 +5647,6 @@ pub fn compute(
                     (materialized_as_alias or analysis.projected_root[@backingInt(local)] == .none) and
                     !solution.isBorrowed(local) and pieces.items.len < 64;
                 const shell_bit: u64 = if ((whole_move_sites.items.len != 0 or death_eligible) and pieces.items.len < 64) @as(u64, 1) << 63 else 0;
-                // The refcounted slots of a concrete struct container whose
-                // whole uses may lend it to a callee that observes only some
-                // of them.
-                const lent_full: ?u64 = if (entry.view or union_root != null or
-                    layouts.getLayout(local_layout_idx).tag != .struct_ or fields.slotCount() > 64)
-                    null
-                else full: {
-                    var full: u64 = 0;
-                    for (rc_slots.items) |slot| full |= @as(u64, 1) << @intCast(slot.slot);
-                    break :full full;
-                };
                 var ret_must: u64 = ~@as(u64, 0);
                 var saw_ret = false;
                 const taken_mask: u64 = attempt: while (true) {
@@ -5344,38 +5726,19 @@ pub fn compute(
                     // A whole use behaves like a borrow of every field at once: no take
                     // may run before it on any path, so the value it moves or observes
                     // is the intact container. A whole use of the union a payload
-                    // view dismantles is a whole use of the view's slots. A direct
-                    // call lending the container to a procedure of an earlier
-                    // component observes only the slots its callee's position
-                    // observes, and the scalar bytes under the shell bit, so a
-                    // field the callee never reads can leave before the call.
+                    // view dismantles is a whole use of the view's slots.
                     const union_whole_uses: []const LIR.CFStmtId = if (union_root) |root_entry| root_entry.whole_uses.items else &.{};
                     for (candidate.whole_uses.items) |stmt| {
-                        const bits: u64 = if (lent_full) |full| lent: {
-                            const stmt_value = store.getCFStmtImmediate(stmt).*;
-                            if (stmt_value != .assign_call) break :lent ~@as(u64, 0);
-                            const call = stmt_value.assign_call;
-                            if (component_of_proc[@backingInt(call.proc)] == component) break :lent ~@as(u64, 0);
-                            // A position whose owned variant takes a field
-                            // receives the container whole.
-                            const args = store.getLocalSpan(call.args);
-                            for (0..@min(GuardedList.borrowLen(args), arc_sig.tracked_param_count)) |position| {
-                                if (!namesContainer(&analysis, local, false, GuardedList.at(args, position))) continue;
-                                if ((operand_benefits[@backingInt(call.proc)] & arc_sig.paramBit(position).?) != 0) break :lent ~@as(u64, 0);
-                            }
-                            const observed = param_observations.ofLendingCall(store, solution, &analysis, local, full, stmt) orelse break :lent ~@as(u64, 0);
-                            var piece_bits: u64 = shell_bit;
-                            for (pieces.items, 0..) |piece, piece_index| {
-                                if ((slotRangeMask(piece) & observed) != 0) piece_bits |= @as(u64, 1) << @intCast(piece_index);
-                            }
-                            break :lent piece_bits;
-                        } else ~@as(u64, 0);
+                        const observed = if (entry.view or union_root != null)
+                            ~@as(u64, 0)
+                        else
+                            wholeUseObservation(store, solution, &read_summary, result.owned_only_param_benefits, &analysis, @fromBackingInt(@intCast(owner)), local, pieces.items, rc_mask, stmt);
                         const slot = try read_kinds.getOrPut(stmt);
                         if (slot.found_existing) {
-                            slot.value_ptr.bit |= bits;
+                            slot.value_ptr.bit |= observed;
                             slot.value_ptr.consuming = false;
                         } else {
-                            slot.value_ptr.* = .{ .bit = bits, .consuming = false };
+                            slot.value_ptr.* = .{ .bit = observed, .consuming = false };
                         }
                     }
                     for (union_whole_uses) |stmt| {
@@ -5729,6 +6092,17 @@ pub fn compute(
                     }
                     if (!declined_any) break :attempt solved_mask;
                 };
+                // A whole move into a callee position whose owned emission
+                // takes a slot the move releases early leaves the callee
+                // that slot's only unit. A borrowed position receives the
+                // container only in its owned variant, which ARC demands at
+                // the site, so a site there that feeds no take is none.
+                var feeding_move_mask: u64 = 0;
+                for (whole_move_sites.items) |*site| {
+                    const feeds = try wholeMoveFeedsTakes(gpa, store, layouts, &param_benefit_slots, component_of_proc, component, local, pieces.items, site.*);
+                    if (site.owned_variant and feeds == 0) site.mask = 0;
+                    feeding_move_mask |= feeds;
+                }
                 var whole_move_mask: u64 = 0;
                 for (whole_move_sites.items) |site| whole_move_mask |= site.mask;
                 if (taken_mask == 0 and whole_move_mask == 0 and death_sites.items.len == 0) continue;
@@ -5751,10 +6125,11 @@ pub fn compute(
                 else
                     solution.isBorrowed(local) and solution.isBorrowed(activation_root) and union_root == null;
                 // A container nothing takes from dismantles for its whole
-                // moves alone only when it holds its unit in every emission:
-                // a borrowed parameter would otherwise gain an owned variant
-                // whose one difference is where a retained unit is released.
-                if (taken_mask == 0 and owned_only) continue;
+                // moves alone only when it holds its unit in every emission
+                // or one of those moves feeds a callee's take: a borrowed
+                // parameter would otherwise gain an owned variant whose one
+                // difference is where a retained unit is released.
+                if (taken_mask == 0 and owned_only and feeding_move_mask == 0) continue;
                 // A parameter whose every stored unit is taken on every
                 // returning path: borrowing it saves no caller any work.
                 if (owned_only and !entry.view and !projected and is_param[candidate_index] and
@@ -5907,6 +6282,17 @@ pub fn compute(
                     const key = CallArg{ .stmt = site.stmt, .position = site.position };
                     try result.whole_move_residuals.put(gpa, key, .{ .root = local, .field_mask = site.mask });
                     try undo.append(gpa, .{ .whole_move_residual = key });
+                }
+                if (is_param[candidate_index] and !entry.view and !projected and union_root == null) {
+                    if (param_info.get(candidate_index)) |info| if (!info.ambiguous) {
+                        const benefit_mask = taken_mask | feeding_move_mask;
+                        benefit_ranges.clearRetainingCapacity();
+                        for (pieces.items, 0..) |piece, index| {
+                            if ((benefit_mask & (@as(u64, 1) << @intCast(index))) != 0) try benefit_ranges.append(gpa, piece);
+                        }
+                        const key: u32 = @intCast(info.proc * arc_sig.tracked_param_count + info.position);
+                        _ = try addBenefitSlots(gpa, result.arena.allocator(), &param_benefit_slots, &undo, key, benefit_ranges.items);
+                    };
                 }
                 for (death_sites.items) |site| {
                     const existing = result.field_deaths.get(site.point) orelse &.{};
@@ -6092,7 +6478,13 @@ pub fn compute(
                         dismantleInvariant("ARC dismantle parameter benefit left its call-graph component");
                     }
                     const target_key: u32 = @intCast(@backingInt(call.proc) * arc_sig.tracked_param_count + position);
-                    try benefit_edges.add(gpa, target_key, @intCast(source_info.proc * arc_sig.tracked_param_count + source_info.position));
+                    try benefit_edges.add(gpa, target_key, .{
+                        .source = @intCast(source_info.proc * arc_sig.tracked_param_count + source_info.position),
+                        .root = root_index,
+                        .call = @fromBackingInt(call_index),
+                        .position = @intCast(position),
+                        .whole = if (place_origin) |origin| !origin.projected else true,
+                    });
                 }
             }
             benefit_edges.finish();
@@ -6116,19 +6508,42 @@ pub fn compute(
                     try benefit_work.append(gpa, @intCast(proc_index * arc_sig.tracked_param_count + position));
                 }
             }
+            // A call passes the benefit on only where it is its argument's
+            // last use: an owned emission whose parameter's place is used
+            // again after the call retains it there, so the callee's owned
+            // variant receives a shared unit and the caller's owned variant
+            // differs only in where it releases the parameter.
+            edge_last_uses.clearRetainingCapacity();
             while (benefit_work.pop()) |target_key| {
                 const edges = benefit_edges.group(target_key);
                 var edge_index = edges.len;
                 while (edge_index > 0) {
                     edge_index -= 1;
-                    const source_key = edges[edge_index].item;
+                    const edge = edges[edge_index].item;
+                    const source_key = edge.source;
                     const source_proc_index = source_key / arc_sig.tracked_param_count;
                     const source_bit = arc_sig.paramBit(source_key % arc_sig.tracked_param_count).?;
-                    if ((result.owned_only_param_benefits[source_proc_index] & source_bit) == 0) {
-                        result.owned_only_param_benefits[source_proc_index] |= source_bit;
-                        try benefit_work.append(gpa, source_key);
+                    if ((result.owned_only_param_benefits[source_proc_index] & source_bit) != 0) continue;
+                    if (!try edgeIsLastUse(&edge_last_uses, gpa, store, solution, &result, rc_local, &forward_scratch, edge, source_proc_index)) continue;
+                    result.owned_only_param_benefits[source_proc_index] |= source_bit;
+                    try benefit_work.append(gpa, source_key);
+                }
+            }
+            // A parameter forwarded whole at its last use takes, in an
+            // owned emission, what its callee position takes.
+            while (true) {
+                var grew = false;
+                var slot_runs = benefit_edges.runs();
+                while (slot_runs.next()) |run| {
+                    const slots = param_benefit_slots.get(run.key) orelse continue;
+                    for (benefit_edges.group(run.key)) |entry| {
+                        const edge = entry.item;
+                        if (!edge.whole) continue;
+                        if (!try edgeIsLastUse(&edge_last_uses, gpa, store, solution, &result, rc_local, &forward_scratch, edge, edge.source / arc_sig.tracked_param_count)) continue;
+                        if (try addBenefitSlots(gpa, result.arena.allocator(), &param_benefit_slots, &undo, edge.source, slots)) grew = true;
                     }
                 }
+                if (!grew) break;
             }
 
             if (!recursive) break;
@@ -6208,68 +6623,9 @@ pub fn compute(
             }
             if (mask != 0) solution.ownParams(proc, mask);
         }
-
-        // With the component's signatures final, solve what each of its
-        // borrowed struct parameters observes, and publish the slots each
-        // never observes. Callers in later components move those slots out
-        // of their arguments before lending them. A parameter lent to a
-        // position of the component observes what that position observes:
-        // the least fixed point, propagated along exactly those lending
-        // edges.
-        observation_keys.clearRetainingCapacity();
-        for (scc_procs) |proc_index| {
-            const proc_id: LIR.LirProcSpecId = @fromBackingInt(proc_index);
-            if (solution.isPinnedProc(proc_id)) continue;
-            const spec = store.getProcSpecImmediate(proc_id);
-            if (spec.arcBody() == null) continue;
-            const sig = solution.sigOf(proc_id);
-            const params = store.getLocalSpan(spec.args);
-            for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
-                if (sig.paramMode(position) != .borrowed) continue;
-                const param = GuardedList.at(params, position);
-                if (!rc_local[@backingInt(param)]) continue;
-                const full = (try structRcSlotMask(gpa, store, layouts, param, &observation_slots)) orelse continue;
-                const observation_key = ParamObservations.key(proc_index, position);
-                try param_observations.entries.put(gpa, observation_key, .{ .full = full, .observed = 0 });
-                try observation_keys.append(gpa, observation_key);
-            }
-        }
-        lend_edges.clearRetainingCapacity();
-        for (observation_keys.items) |observation_key| {
-            const proc_index = observation_key / arc_sig.tracked_param_count;
-            const position = observation_key % arc_sig.tracked_param_count;
-            const proc_id: LIR.LirProcSpecId = @fromBackingInt(proc_index);
-            const param = GuardedList.at(store.getLocalSpan(store.getProcSpecImmediate(proc_id).args), position);
-            const entry = param_observations.entries.getPtr(observation_key).?;
-            lend_targets.clearRetainingCapacity();
-            entry.observed = try param_observations.ofParam(gpa, store, solution, &analysis, component_of_proc, component, proc_id, param, entry.full, &lend_targets);
-            for (lend_targets.items) |target| try lend_edges.add(gpa, target, observation_key);
-        }
-        lend_edges.finish();
-        observation_work.clearRetainingCapacity();
-        try observation_work.appendSlice(gpa, observation_keys.items);
-        while (observation_work.pop()) |callee_key| {
-            const observed = param_observations.entries.get(callee_key).?.observed;
-            for (lend_edges.group(callee_key)) |edge| {
-                const lender = param_observations.entries.getPtr(edge.item).?;
-                const grown = lender.observed | (observed & lender.full);
-                if (grown == lender.observed) continue;
-                lender.observed = grown;
-                try observation_work.append(gpa, edge.item);
-            }
-        }
-        for (scc_procs) |proc_index| {
-            const proc_id: LIR.LirProcSpecId = @fromBackingInt(proc_index);
-            const params = store.getLocalSpan(store.getProcSpecImmediate(proc_id).args);
-            unobserved_rows.clearRetainingCapacity();
-            for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
-                const entry = param_observations.entries.get(ParamObservations.key(proc_index, position)) orelse continue;
-                const unobserved = entry.full & ~entry.observed;
-                if (unobserved != 0) try unobserved_rows.append(gpa, .{ .position = @intCast(position), .slots = unobserved });
-            }
-            if (unobserved_rows.items.len != 0) try solution.setUnobserved(proc_id, unobserved_rows.items);
-        }
+        read_summary.publishComponent(solution, scc_procs);
     }
+    try read_summary.writeRows(gpa, store, layouts, solution);
     // Materialize only equivalences whose representative holds a committed
     // take. Lookup-only projections retain their original LIR and ownership
     // schedule.
