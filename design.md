@@ -15146,7 +15146,12 @@ a parse-only proof boundary, never a checker position policy. Each formal has a
 usedness bit and two side bits: an occurrence at the reference's own polarity,
 and one at its flip. Applications compose these finite equations to their
 least fixed point; recursive nominal declarations do not require depth or
-arity bounds. A formal on both sides is invariant and its argument is
+arity bounds. An analysis solves every declaration its root reaches, and
+files them all: each one's positions are the least solution of equations closed
+over the declarations it references, whichever root reached it. A later
+analysis reads what is filed without walking those bodies again, so solving a
+program's declarations walks each body a constant number of times in whatever
+order they are asked for. A formal on both sides is invariant and its argument is
 generated as written at every depth. This transient analysis adds no
 persisted nominal metadata. Literal rows in nominal declarations remain closed.
 Compiler primitive applications and explicit platform for-clause abstract
@@ -15168,7 +15173,7 @@ meaning. Alias argument storage is not a second backing occurrence; an
 explicitly unused source formal retains its actual solely as source bookkeeping,
 with inherited polarity and no adapter reach. Every reserved rigid in a hidden
 suffix must be reached by this analysis. Nominal actual positions come from the
-same CIR declaration equations, cached only within the checker instance;
+same CIR declaration equations, filed only within the checker instance;
 this never traverses or opens nominal literal backing rows during instantiation.
 An actual substituted for an invariant nominal formal is visited at both
 polarities (`Instantiator.NominalArgumentPosition.both`), so every marker in it
