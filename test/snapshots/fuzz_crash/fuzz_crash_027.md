@@ -259,7 +259,6 @@ NAME NOT BOUND IN EVERY ALTERNATIVE - fuzz_crash_027.md:64:17:64:20
 TYPE MISMATCH - fuzz_crash_027.md:68:3:68:8
 TYPE MISMATCH - fuzz_crash_027.md:68:3:68:8
 TYPE MISMATCH - fuzz_crash_027.md:64:2:64:2
-TYPE MISMATCH - fuzz_crash_027.md:106:3:106:6
 TOO FEW ARGS - fuzz_crash_027.md:111:2:113:3
 # PROBLEMS
 ~~~clojure
@@ -2074,44 +2073,6 @@ TOO FEW ARGS - fuzz_crash_027.md:111:2:113:3
 			(reflow "These can never match! Either the pattern or expression has a problem.")))
 	(report
 		(severity runtime_error)
-		(title "Type Mismatch")
-		(region (start 106 3) (end 106 6))
-		(headline
-			(reflow "This")
-			(reflow " ")
-			(annotated code "return")
-			(reflow " ")
-			(reflow "does not match the function's return type."))
-		(document
-			(source-region (file "fuzz_crash_027.md") (start 106 3) (end 106 6) (annotation error) (line-text "\t\ttag"))
-			(line-break)
-			(reflow "It has the type:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "[Blue]")
-			(annotation-end)
-			(line-break)
-			(line-break)
-			(reflow "But the function's return type is:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "Try({}, _d)")
-			(annotation-end)
-			(line-break)
-			(line-break)
-			(annotated emphasis "Hint:")
-			(reflow " ")
-			(reflow "All")
-			(reflow " ")
-			(annotated code "return")
-			(reflow " ")
-			(reflow "statements and the final expression in a function must have the same type.")))
-	(report
-		(severity runtime_error)
 		(title "Too Few Args")
 		(region (start 111 2) (end 113 3))
 		(headline
@@ -2781,7 +2742,7 @@ EndOfFile,
 	blah == 1")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 755)
+								(e-call (constraint-fn-var 747)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))))))))))
