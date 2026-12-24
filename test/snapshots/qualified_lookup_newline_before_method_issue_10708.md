@@ -89,21 +89,141 @@ expect 5 ==
 		(ty-header (name "Blub"))
 		(ty-tag-union))
 	(s-expect
-		(e-method-eq (negated "false")
-			(lhs
-				(e-num (value "5")))
-			(rhs
-				(e-call (constraint-fn-var 236)
-					(e-lookup-local
-						(p-assign (ident "Blub.go")))))))
+		(e-block
+			(s-var
+				(p-var-assign (ident "#expect_slot_0"))
+				(e-nominal-external
+					(builtin)
+					(e-tag (name "Err")
+						(args
+							(e-empty_record)))))
+			(s-var
+				(p-var-assign (ident "#expect_slot_1"))
+				(e-nominal-external
+					(builtin)
+					(e-tag (name "Err")
+						(args
+							(e-empty_record)))))
+			(e-if
+				(if-branches
+					(if-branch
+						(e-block
+							(s-let
+								(p-assign (ident "#expect_value_1"))
+								(e-method-eq (negated "false")
+									(lhs
+										(e-num (value "5")))
+									(rhs
+										(e-block
+											(s-let
+												(p-assign (ident "#expect_value_0"))
+												(e-call (constraint-fn-var 309)
+													(e-lookup-local
+														(p-assign (ident "Blub.go")))))
+											(s-reassign
+												(p-var-assign (ident "#expect_slot_0"))
+												(e-nominal-external
+													(builtin)
+													(e-tag (name "Ok")
+														(args
+															(e-lookup-local
+																(p-assign (ident "#expect_value_0")))))))
+											(e-lookup-local
+												(p-assign (ident "#expect_value_0")))))))
+							(s-reassign
+								(p-var-assign (ident "#expect_slot_1"))
+								(e-nominal-external
+									(builtin)
+									(e-tag (name "Ok")
+										(args
+											(e-lookup-local
+												(p-assign (ident "#expect_value_1")))))))
+							(e-lookup-local
+								(p-assign (ident "#expect_value_1"))))
+						(e-nominal-external
+							(builtin)
+							(e-tag (name "True")))))
+				(if-else
+					(e-expect-err (snippet "expect 5 == Blub.go()")
+						(e-list
+							(elems
+								(e-call (constraint-fn-var 326)
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
+									(e-lookup-local
+										(p-var-assign (ident "#expect_slot_0"))))
+								(e-call (constraint-fn-var 330)
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
+									(e-lookup-local
+										(p-var-assign (ident "#expect_slot_1")))))))))))
 	(s-expect
-		(e-method-eq (negated "false")
-			(lhs
-				(e-num (value "5")))
-			(rhs
-				(e-call (constraint-fn-var 242)
-					(e-lookup-local
-						(p-assign (ident "Blub.go"))))))))
+		(e-block
+			(s-var
+				(p-var-assign (ident "#expect_slot_2"))
+				(e-nominal-external
+					(builtin)
+					(e-tag (name "Err")
+						(args
+							(e-empty_record)))))
+			(s-var
+				(p-var-assign (ident "#expect_slot_3"))
+				(e-nominal-external
+					(builtin)
+					(e-tag (name "Err")
+						(args
+							(e-empty_record)))))
+			(e-if
+				(if-branches
+					(if-branch
+						(e-block
+							(s-let
+								(p-assign (ident "#expect_value_1"))
+								(e-method-eq (negated "false")
+									(lhs
+										(e-num (value "5")))
+									(rhs
+										(e-block
+											(s-let
+												(p-assign (ident "#expect_value_0"))
+												(e-call (constraint-fn-var 335)
+													(e-lookup-local
+														(p-assign (ident "Blub.go")))))
+											(s-reassign
+												(p-var-assign (ident "#expect_slot_2"))
+												(e-nominal-external
+													(builtin)
+													(e-tag (name "Ok")
+														(args
+															(e-lookup-local
+																(p-assign (ident "#expect_value_0")))))))
+											(e-lookup-local
+												(p-assign (ident "#expect_value_0")))))))
+							(s-reassign
+								(p-var-assign (ident "#expect_slot_3"))
+								(e-nominal-external
+									(builtin)
+									(e-tag (name "Ok")
+										(args
+											(e-lookup-local
+												(p-assign (ident "#expect_value_1")))))))
+							(e-lookup-local
+								(p-assign (ident "#expect_value_1"))))
+						(e-nominal-external
+							(builtin)
+							(e-tag (name "True")))))
+				(if-else
+					(e-expect-err (snippet "expect 5 ==
+	Blub
+		.go()")
+						(e-list
+							(elems
+								(e-call (constraint-fn-var 346)
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
+									(e-lookup-local
+										(p-var-assign (ident "#expect_slot_2"))))
+								(e-call (constraint-fn-var 350)
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
+									(e-lookup-local
+										(p-var-assign (ident "#expect_slot_3"))))))))))))
 ~~~
 # TYPES
 ~~~clojure

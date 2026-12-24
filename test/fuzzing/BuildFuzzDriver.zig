@@ -116,6 +116,7 @@ pub fn run(buf: [*]u8, len: isize, debug: bool, mode: Mode) void {
         .type_errors => "/tmp/roc-fuzz-build-errors",
     };
     const abs_paths = FuzzHarness.writeGeneratedFiles(gpa, fuzz_io, tmp_root, generated_files) catch @panic("failed to write generated build fuzz source");
+    defer FuzzHarness.cleanGeneratedDirs(fuzz_io, tmp_root);
     defer FuzzHarness.freeGeneratedPaths(gpa, abs_paths);
 
     const cwd = std.Io.Dir.cwd().realPathFileAlloc(fuzz_io, ".", gpa) catch @panic("failed to resolve cwd");
@@ -162,7 +163,7 @@ pub fn run(buf: [*]u8, len: isize, debug: bool, mode: Mode) void {
     // As `lowerCheckedSourceToLir` does for every command: the platform
     // entrypoints, taken from the checked program's retained session.
     const root_checked = build_env.executableRootCheckedArtifact();
-    const lir_roots = lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root_checked.root_requests.runtime_requests.items()) catch |err| switch (err) {
+    const lir_roots = lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root_checked.root_requests.runtimeRequests()) catch |err| switch (err) {
         error.OutOfMemory => @panic("OOM while selecting LIR roots"),
     };
     defer gpa.free(lir_roots);

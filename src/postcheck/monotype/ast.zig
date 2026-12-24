@@ -1467,7 +1467,7 @@ pub const StaticDataCandidateValue = union(enum) {
     /// stored as an image. Static data freezes it straight from its stored
     /// node or image, which the candidate's static data request names, so no
     /// expression builds it or any of its parts.
-    stored: StoredStaticList,
+    stored,
 
     /// The compiler-only initializer expression, when one is needed.
     pub fn subexpression(self: StaticDataCandidateValue) ?ExprId {
@@ -1485,11 +1485,6 @@ pub const StaticDataCandidateValue = union(enum) {
             .stored => null,
         };
     }
-};
-
-/// A stored list that static data freezes from its `ConstStore` node.
-pub const StoredStaticList = struct {
-    item_count: u32,
 };
 
 /// Explicit result relation between independently specialized Monotype graphs.

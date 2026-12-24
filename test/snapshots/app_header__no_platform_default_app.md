@@ -66,7 +66,7 @@ main! = |_args| {
 (can-ir
 	(d-let
 		(p-assign (ident "echo!"))
-		(e-hosted-lambda (symbol "echo!")
+		(e-hosted-lambda (symbol "roc_default_echo_line")
 			(args
 				(p-assign (ident "_echo_arg"))))
 		(annotation
@@ -80,7 +80,7 @@ main! = |_args| {
 				(p-assign (ident "_args")))
 			(e-block
 				(s-expr
-					(e-call (constraint-fn-var 243)
+					(e-call (constraint-fn-var 230)
 						(e-lookup-local
 							(p-assign (ident "echo!")))
 						(e-string
