@@ -1239,11 +1239,29 @@ fn hostOnlySkipFor(spec: CliCase, host_only: bool) ?[]const u8 {
         else
             null,
         .custom => |custom| switch (customCaseTargetRequirement(custom)) {
-            .host_only => null,
+            .host_only => interpreterBuildSkip(custom, spec.backend),
             .target => |target| if (target.matchesHostOsAndArch()) null else reason,
             .cross_targets => reason,
         },
         .snapshot_program => null,
+    };
+}
+
+/// The interpreter backend builds only for `roc`'s own target. A host-only
+/// `roc` is a glibc executable on glibc Linux, and the platforms these cases
+/// build with provide only musl hosts there.
+fn interpreterBuildSkip(custom: CustomCase, backend: ?OptMode) ?[]const u8 {
+    if (backend != .interpreter) return null;
+    switch (RocTarget.detectNative()) {
+        .x64glibc, .arm64glibc => {},
+        else => return null,
+    }
+    return switch (custom) {
+        .build_warning,
+        .issue_12859_build_then_test_boxy,
+        .issue_12859_build_then_test_lss,
+        => "the interpreter builds only for glibc here, and this case's platform has no glibc host (-Dhost-only build)",
+        else => null,
     };
 }
 

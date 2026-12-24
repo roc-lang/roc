@@ -3473,7 +3473,9 @@ pub fn build(b: *std.Build) void {
             .name = "parallel_cli_runner",
             .root_module = b.createModule(.{
                 .root_source_file = b.path("src/cli/test/parallel_cli_runner.zig"),
-                .target = target,
+                // The runner finds `roc`'s cache entries by its own compiler
+                // identity, which includes the target, so both share one.
+                .target = roc_exe_target,
                 .optimize = optimize,
                 .imports = &.{
                     .{ .name = "base", .module = roc_modules.base },

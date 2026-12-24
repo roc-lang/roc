@@ -118,7 +118,7 @@ test "issue 13565: a plain record lacking a row requirement's method is reported
         \\
         \\expect U2.make({ id: "a", n: 1 }) == "x"
         \\
-    , "to_text", "{ id: Str, n: Dec }");
+    , "to_text", "{ id: Str, n: a }\n      where [a.from_numeral : Numeral -> Try(a, [InvalidNumeral(Str)])]");
 }
 
 test "issue 13565: a missing row requirement method is reported against the record, not the method's first argument" {
@@ -130,7 +130,7 @@ test "issue 13565: a missing row requirement method is reported against the reco
         \\
         \\expect U1.make({ id: "a", n: 1 }) == "x"
         \\
-    , "to_text", "{ id: Str, n: Dec }");
+    , "to_text", "{ id: Str, n: a }\n      where [a.from_numeral : Numeral -> Try(a, [InvalidNumeral(Str)])]");
 }
 
 test "issue 13565: a body encodes a record whose row requires an encoder" {
