@@ -16858,7 +16858,6 @@ fn runUnitImageTestPlan(
 }
 
 const watch_debounce_ms = 25;
-const watch_file_hash_limit = 256 * 1024 * 1024;
 const watch_inputs_file_limit = 64 * 1024 * 1024;
 const watch_inputs_magic = "roc-watch-inputs-v1";
 const watch_separator = "\n--- roc watch: change detected; rerunning ---\n\n";
@@ -17488,11 +17487,14 @@ fn readWatchInputsFileAfterChild(ctx: *CliCtx, file_path: []const u8, extra_path
     };
 }
 
+/// The state of the file at `path` now. It is compared with the state a
+/// compiler run recorded, so it reads the file as the compiler does: a path
+/// the two classified differently would rerun the command forever.
 fn readWatchFileState(ctx: *CliCtx, path: []const u8) WatchSnapshotError!WatchFileState {
-    const bytes = std.Io.Dir.cwd().readFileAlloc(ctx.io.std_io, path, ctx.gpa, .limited(watch_file_hash_limit)) catch |err| switch (base.read_file_failure.kind(err)) {
-        .file_not_found => return .missing,
-        .out_of_memory => return error.OutOfMemory,
-        .other => return .unreadable,
+    const bytes = ctx.coreCtx().readFile(path, ctx.gpa) catch |err| switch (err) {
+        error.FileNotFound => return .missing,
+        error.OutOfMemory => return error.OutOfMemory,
+        error.AccessDenied, error.StreamTooLong, error.IoError => return .unreadable,
     };
     defer ctx.gpa.free(bytes);
 
@@ -20319,6 +20321,8 @@ const UnitImageGlueGenerator = struct {
         try discoverRunDependencies(ctx, build_env, self.glue_spec, self.glue_spec, &reporter);
         self.units = try lowerRunUnits(ctx, build_env, tables, target, self.glue_spec, &reporter, false);
         const units = &self.units.?;
+        // A spec with errors does not say what files it means to generate.
+        if (units.counts.errors != 0) return error.TypeCheckingFailed;
         const root_artifact = units.root_artifact;
 
         const selected_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(ctx.gpa, root_artifact.root_requests.runtimeRequests());
