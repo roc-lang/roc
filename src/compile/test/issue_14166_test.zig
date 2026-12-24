@@ -130,3 +130,25 @@ test "issue 14166: a declaration with no body in a function body is reported onc
         \\}
     , .{ .allow_user_errors = true, .expected_report_title = "Declaration Has No Value", .expected_report_count = 1 });
 }
+
+test "issue 14166: a use of a declaration with no body and an undeclared type in a function body is reported" {
+    try expectReport(
+        \\main! = |_args| {
+        \\    arg = 1.U8
+        \\    level : Nope -> U8
+        \\    echo!(Str.inspect(level(arg)))
+        \\    Ok({})
+        \\}
+    , "Reference Has No Value");
+}
+
+test "issue 14166: a closure's use of an associated declaration with no body and an undeclared type is reported" {
+    try expectReport(
+        \\main! = |_args| {
+        \\    Flag := [Off, On].{ blah : Nope -> U8 }
+        \\    get = || Flag.blah(1)
+        \\    echo!(Str.inspect(get()))
+        \\    Ok({})
+        \\}
+    , "Reference Has No Value");
+}
