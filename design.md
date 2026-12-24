@@ -11871,7 +11871,8 @@ entry—and emits a call to that reserved helper definition. Structural support
 checks (`codec_support_path`) and precomputed-plan walks likewise key visited
 sets and paths by checked cursor modulo transparent aliases, terminating on
 recursive cycles while keeping distinct cursors at equal sealed shapes
-independent.
+independent. A parser's optional field slot and the value it holds are at one
+checked cursor, so these walks unwrap the slot before they record the cursor.
 
 Backed named applications keep independent main union-find classes so each
 request retains its own representation witness. An explicit checked/request or
