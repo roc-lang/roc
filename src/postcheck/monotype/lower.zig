@@ -52852,50 +52852,66 @@ const BodyContext = struct {
         // root, in this body's module, whatever the request's type is
         // resolved to yet.
         if (edge) |use_edge| if (try self.restoredEdgeConstantInstance(view, constant, request_node, use_edge)) |restored| return restored;
-        // The instance's type is closed but for variables no specialization
-        // input reaches: each is decided (design.md "Decided Variables"), and
-        // the instance is the one at its one instantiation, which checking
-        // sealed the instance root's type at. The live cells, which the
-        // request shares, take that instantiation before the instance is read
-        // at them.
+        const roots = self.builder.literalArgumentRootIndex().instanceRootsOf(.{ .module = view.key.bytes, .node = @backingInt(constant), .kind = .constant_instance });
+        // A read whose type is an instance's own names that instance: the
+        // substitution such a type gives the constant's scheme is the
+        // instance's. Any other read's type lifts the instance's, which the
+        // substitution then gives.
+        if (try self.readConstantInstanceAtNode(roots, request_node, request_node)) |restored| return restored;
         const instance_node = try self.constantInstanceNode(view, wrapper.template, request_node);
-        if (try self.graph.typeIsSpecializationChoiceDefaultable(instance_node)) {
+        if (try self.readConstantInstanceAtNode(roots, instance_node, request_node)) |restored| return restored;
+        // A body specialized at a row its request determines, which can be
+        // wider than the row checking instantiated its template at, reads at
+        // that row an instance checking named at the narrower one. The value
+        // keeps its own row and is widened into the body's, as a read of any
+        // value is (design.md "Closed Result Rows At Template Boundaries").
+        // The body's row takes no value from outside the body and carries no
+        // constraint that closing a row does not discharge, so every instance
+        // whose rows the read's include holds this value.
+        if (try self.bodyRowIsRequestDetermined() and try self.graph.typeIsSpecializationChoiceDefaultable(instance_node)) {
             const ty = try self.graph.specializationChoiceTypeViewForNode(instance_node);
-            if (!try self.graph.typeIsResolved(instance_node)) {
-                try relateRequestComponent(self.graph, instance_node, try self.graph.importMonoIndependent(ty));
-            }
-            const roots = self.builder.literalArgumentRootIndex().instanceRootsOf(.{ .module = view.key.bytes, .node = @backingInt(constant), .kind = .constant_instance });
             for (roots) |candidate| {
                 const root_view = &self.builder.moduleViews()[candidate.view];
                 const root_ty = try self.constantInstanceRootMono(root_view, constantInstanceArgument(root_view, candidate.root));
-                if (root_ty != ty and !try self.typeStore().typeEql(self.nameStore(), root_ty, ty)) continue;
-                if (try self.readConstantInstanceRoot(root_view, candidate.root, request_node)) |restored| return restored;
-                Common.invariant("a polymorphic constant's instance root is not evaluated before a program that reads it");
-            }
-            // A body specialized at a row its request determines, which can
-            // be wider than the row checking instantiated its template at,
-            // reads at that row an instance checking named at the narrower
-            // one. The value keeps its own row and is widened into the
-            // body's, as a read of any value is (design.md "Closed Result
-            // Rows At Template Boundaries"). The body's row takes no value
-            // from outside the body and carries no constraint that closing a
-            // row does not discharge, so every instance whose rows the
-            // read's include holds this value.
-            if (try self.bodyRowIsRequestDetermined()) {
-                for (roots) |candidate| {
-                    const root_view = &self.builder.moduleViews()[candidate.view];
-                    const root_ty = try self.constantInstanceRootMono(root_view, constantInstanceArgument(root_view, candidate.root));
-                    if (!try self.typeStore().typeMatches(self.nameStore(), root_ty, ty, .right_rows_include_left)) continue;
-                    const value = (try self.readConstantInstanceRoot(root_view, candidate.root, try self.graph.importMonoIndependent(root_ty))) orelse
-                        Common.invariant("a polymorphic constant's instance root is not evaluated before a program that reads it");
-                    return try self.addExprWithTypeCell(DraftTypeCell.fromGraphNode(request_node), .{ .row_widen = .{ .value = value } });
-                }
+                if (!try self.typeStore().typeMatches(self.nameStore(), root_ty, ty, .right_rows_include_left)) continue;
+                try self.relateDecidedVariables(instance_node, ty);
+                const value = (try self.readConstantInstanceRoot(root_view, candidate.root, try self.graph.importMonoIndependent(root_ty))) orelse
+                    Common.invariant("a polymorphic constant's instance root is not evaluated before a program that reads it");
+                return try self.addExprWithTypeCell(DraftTypeCell.fromGraphNode(request_node), .{ .row_widen = .{ .value = value } });
             }
         }
         return switch (read) {
             .open_inspect_override => null,
             .named => Common.invariantFmt("a read of polymorphic constant root {d} names no instance (edge {s})", .{ @backingInt(constant), if (edge) |use_edge| @tagName(use_edge) else "none" }),
         };
+    }
+
+    /// The value at `request_node` of the one of a constant's instance roots
+    /// `roots` whose type is `instance_node`'s, or null when none is. That
+    /// type is closed but for variables no specialization input reaches: each
+    /// is decided (design.md "Decided Variables"), and the instance is the one
+    /// at its one instantiation, which checking sealed the instance root's
+    /// type at. The live cells, which the request shares, take that
+    /// instantiation before the instance is read at them.
+    fn readConstantInstanceAtNode(self: *BodyContext, roots: []const LiteralArgumentRootIndex.Candidate, instance_node: NodeId, request_node: NodeId) Allocator.Error!?DraftExprId {
+        if (!try self.graph.typeIsSpecializationChoiceDefaultable(instance_node)) return null;
+        const ty = try self.graph.specializationChoiceTypeViewForNode(instance_node);
+        for (roots) |candidate| {
+            const root_view = &self.builder.moduleViews()[candidate.view];
+            const root_ty = try self.constantInstanceRootMono(root_view, constantInstanceArgument(root_view, candidate.root));
+            if (root_ty != ty and !try self.typeStore().typeEql(self.nameStore(), root_ty, ty)) continue;
+            try self.relateDecidedVariables(instance_node, ty);
+            return (try self.readConstantInstanceRoot(root_view, candidate.root, request_node)) orelse
+                Common.invariant("a polymorphic constant's instance root is not evaluated before a program that reads it");
+        }
+        return null;
+    }
+
+    /// Give each decided variable of `node`'s type its one instantiation,
+    /// which `ty` holds it at (`specializationChoiceTypeViewForNode`).
+    fn relateDecidedVariables(self: *BodyContext, node: NodeId, ty: Type.TypeId) Allocator.Error!void {
+        if (try self.graph.typeIsResolved(node)) return;
+        try relateRequestComponent(self.graph, node, try self.graph.importMonoIndependent(ty));
     }
 
     /// Whether the template whose body this context lowers is specialized at

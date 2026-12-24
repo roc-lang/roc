@@ -8249,7 +8249,9 @@ the read's type gives the constant's scheme (`BodyContext.constantInstanceNode`)
 which is the type checking gave the instance's root. The read's type itself can
 differ from it by a lift (Uncommitted Record Tails): `id = { f: |x| x.n }.f`
 called as a method of `S := { n : U64 }` is an `S -> U64`, and its instance is
-a `{ n : U64 } -> U64`. The variables the instance is forwarded over are the
+a `{ n : U64 } -> U64`. A read whose type is an instance's own names that
+instance without the substitution, which would give the same type. The
+variables the instance is forwarded over are the
 scheme's, which the specialization fixes, and every other variable of the
 instance's type is decided (Decided Variables), which checking sealed the
 instance's root at its one instantiation. The read takes that instantiation
