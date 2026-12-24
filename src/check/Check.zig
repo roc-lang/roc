@@ -17975,6 +17975,7 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
         try self.pruneSelectedHoistedRootsAfterSolving();
         try self.poisonErroneousValueUses();
     }
+    try self.removeRetiredClosureCaptures();
     try self.finalizeComptimeConditions();
 
     try self.verifyPredeclaredSchemeUsesRecorded();
@@ -18351,7 +18352,6 @@ fn finalizeTopLevelDemandDependencies(self: *Self) Allocator.Error!void {
     try self.retireParamsOfRejectedDispatches();
     try self.poisonErroneousValueUses();
     try self.poisonErroneousValueExprs();
-    try self.removeRetiredClosureCaptures();
 }
 
 /// A closure's capture of a binder checking retires every use of is a use of
