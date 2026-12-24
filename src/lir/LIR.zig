@@ -2222,6 +2222,12 @@ pub const LirProcSpec = struct {
     rc_ret_unique: bool = false,
     rc_ret_unique_fields: u64 = 0,
     rc_ret_conditions: U32Span = U32Span.empty(),
+    /// The refcounted ownership slots of borrowed struct parameters that the
+    /// body never reads, which a caller may have given away before the call
+    /// (design.md "Borrowed Read Slots"): for each such position, the
+    /// position, the slot count, then the slots. Positions this procedure's
+    /// `rc_borrowed_params` names owned ignore their group.
+    rc_param_unread_slots: U32Span = U32Span.empty(),
     /// The outcome table of the outcome-restitution variant this procedure's
     /// object publishes (design.md "Outcome-Conditioned Argument
     /// Restitution", emission units), as one discriminant word and one
@@ -2246,7 +2252,7 @@ pub const LirProcSpec = struct {
     capture_reuse_fn_params: u64 = 0,
 
     comptime {
-        std.debug.assert(@sizeOf(LirProcSpec) == 256);
+        std.debug.assert(@sizeOf(LirProcSpec) == 264);
     }
 
     /// The body ARC analyzes and places reference counts in. A static

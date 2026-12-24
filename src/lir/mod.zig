@@ -83,6 +83,8 @@ pub const ErasedOwner = @import("erased_owner.zig");
 /// Field takes from dying aggregates, solved between ARC borrow inference
 /// and RC statement emission.
 pub const ArcDismantle = @import("arc_dismantle.zig");
+/// The ownership slots each borrowed struct parameter's body may read.
+pub const ArcReadSlots = @import("arc_read_slots.zig");
 /// Shared-memory ARC-inserted LIR image for interpreter-shim execution.
 pub const LirImage = @import("lir_image.zig");
 
@@ -209,6 +211,7 @@ test "lir tests" {
     std.testing.refAllDecls(ArcCertify);
     std.testing.refAllDecls(@import("arc_liveness.zig"));
     std.testing.refAllDecls(ArcDismantle);
+    std.testing.refAllDecls(ArcReadSlots);
     std.testing.refAllDecls(OwnedQueryGate);
     std.testing.refAllDecls(LirImage);
     std.testing.refAllDecls(FrameCallables);
