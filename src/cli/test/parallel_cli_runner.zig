@@ -1247,22 +1247,23 @@ fn hostOnlySkipFor(spec: CliCase, host_only: bool) ?[]const u8 {
     };
 }
 
-/// The interpreter backend builds only for `roc`'s own target. A host-only
-/// `roc` is a glibc executable on glibc Linux, and the platforms these cases
-/// build with provide only musl hosts there.
+/// Cases that run `roc build` on a platform with no glibc host.
+const no_glibc_host_build_cases = [_]CustomCase{
+    .build_warning,
+    .issue_12859_build_then_test_boxy,
+    .issue_12859_build_then_test_lss,
+};
+
+/// The interpreter backend builds only for `roc`'s own target, and a
+/// host-only `roc` is a glibc executable on glibc Linux.
 fn interpreterBuildSkip(custom: CustomCase, backend: ?OptMode) ?[]const u8 {
     if (backend != .interpreter) return null;
-    switch (RocTarget.detectNative()) {
-        .x64glibc, .arm64glibc => {},
-        else => return null,
+    const native = RocTarget.detectNative();
+    if (native != .x64glibc and native != .arm64glibc) return null;
+    for (no_glibc_host_build_cases) |case| {
+        if (case == custom) return "the interpreter builds only for glibc here, and this case's platform has no glibc host (-Dhost-only build)";
     }
-    return switch (custom) {
-        .build_warning,
-        .issue_12859_build_then_test_boxy,
-        .issue_12859_build_then_test_lss,
-        => "the interpreter builds only for glibc here, and this case's platform has no glibc host (-Dhost-only build)",
-        else => null,
-    };
+    return null;
 }
 
 fn hostOnlySkip(spec: CliCase) ?[]const u8 {
