@@ -47,7 +47,7 @@ Cell(a) := { expr : Box(Expr), tag : Box(AnyValue.TypeTag(a)) }.{
 		drop! : AnyValue => {}
 		drop! = |host_value| {
 			boxed : Box(a)
-			boxed = AnyValue.take!(host_value)
+			boxed = AnyValue.take!(host_value, tag)
 			_ = boxed
 			{}
 		}
@@ -81,7 +81,7 @@ Cell(a) := { expr : Box(Expr), tag : Box(AnyValue.TypeTag(a)) }.{
 		drop! : AnyValue => {}
 		drop! = |host_value| {
 			boxed : Box(b)
-			boxed = AnyValue.take!(host_value)
+			boxed = AnyValue.take!(host_value, output_tag)
 			_ = boxed
 			{}
 		}

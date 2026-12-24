@@ -236,7 +236,7 @@ NOT IMPLEMENTED - fuzz_crash_027.md:74:7:74:12
 UNUSED VARIABLE - fuzz_crash_027.md:74:23:74:27
 UNUSED VARIABLE - fuzz_crash_027.md:76:1:76:4
 NOT IMPLEMENTED - fuzz_crash_027.md:81:7:81:12
-NAME NOT IN SCOPE - fuzz_crash_027.md:82:37:82:40
+INVALID VAR UPDATE TARGET - fuzz_crash_027.md:82:33:82:35
 UNUSED VARIABLE - fuzz_crash_027.md:82:21:82:27
 NOT IMPLEMENTED - fuzz_crash_027.md:89:18:89:23
 UNUSED VARIABLE - fuzz_crash_027.md:62:2:62:3
@@ -1644,17 +1644,24 @@ TOO FEW ARGS - fuzz_crash_027.md:111:2:113:3
 			(line-break)))
 	(report
 		(severity runtime_error)
-		(title "Name Not In Scope")
-		(region (start 82 37) (end 82 40))
+		(title "Invalid Var Update Target")
+		(region (start 82 33) (end 82 35))
 		(headline
-			(reflow "Nothing is named ")
-			(annotated symbol-unqualified "add")
-			(reflow " in this scope."))
+			(reflow "The left side of ")
+			(annotated code "->")
+			(reflow " must be a ")
+			(annotated keyword "var")
+			(reflow " binding."))
 		(document
-			(reflow "Is it misspelled, or is there an import missing?")
+			(source-region (file "fuzz_crash_027.md") (start 82 33) (end 82 35) (annotation error) (line-text "\t\t{ foo: 1, bar: 2, ..rest } => 12->add(34)"))
 			(line-break)
-			(line-break)
-			(source-region (file "fuzz_crash_027.md") (start 82 37) (end 82 40) (annotation error) (line-text "\t\t{ foo: 1, bar: 2, ..rest } => 12->add(34)"))))
+			(reflow "A var update call, like ")
+			(annotated code "$items->append(item)")
+			(reflow ", calls a method on a ")
+			(annotated keyword "var")
+			(reflow " binding and stores the result back into that binding. To pass a value to a function, use ")
+			(annotated code "|>")
+			(reflow ".")))
 	(report
 		(severity warning)
 		(title "Unused Variable")
@@ -2518,10 +2525,10 @@ EndOfFile,
 								(field (name "bar") (rest false)
 									(p-int (raw "2")))
 								(field (name "rest") (rest true)))
-							(e-arrow-call
-								(e-int (raw "12"))
-								(e-apply
-									(e-ident (raw "add"))
+							(e-var-update-call (method "add")
+								(target
+									(e-int (raw "12")))
+								(args
 									(e-int (raw "34")))))
 						(branch
 							(p-record
@@ -2615,7 +2622,7 @@ EndOfFile,
 (can-ir
 	(d-let
 		(p-assign (ident "line"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-tuple
 				(ty-malformed)
@@ -2774,7 +2781,7 @@ EndOfFile,
 	blah == 1")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 944)
+								(e-call (constraint-fn-var 755)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))))))))))

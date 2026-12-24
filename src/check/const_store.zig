@@ -571,25 +571,7 @@ pub const NamedType = struct {
 pub const FnDef = union(enum) {
     local_template: names.ProcTemplate,
     imported_template: names.ProcTemplate,
-    nested: struct {
-        /// Checked template whose lowering recorded this stored function: the
-        /// site's owning template for a template-owned site, or—when
-        /// `default_root` is set—the template whose body materialized the
-        /// defaulted-field expression (the lexical context the evidence
-        /// frames were recorded against).
-        owner: names.ProcTemplate,
-        site: names.ProcSiteId,
-        /// Set iff `site` is a DEFAULT-ROOT site: a lambda/closure inside a
-        /// defaulted-field expression (design.md "Defaulted Fields"). The
-        /// payload is the declaring module's 32-byte content identity;
-        /// `site` indexes THAT module's `nested_proc_sites` table, and the
-        /// site's owner there is `.default_root` (it belongs to no checked
-        /// procedure template). Null for template-owned sites, where `owner`
-        /// itself names the site's owning template.
-        default_root: ?names.ModuleContentIdentity = null,
-        context_fn_key: names.TypeDigest,
-        local_proc_context_digest: ?names.TypeDigest = null,
-    },
+    nested: NestedFnDef,
     local_hosted: names.ProcTemplate,
     imported_hosted: names.ProcTemplate,
     checked_generated: names.ProcTemplate,
@@ -603,39 +585,42 @@ pub const FnDef = union(enum) {
     },
 };
 
+/// A stored function defined inside another procedure (`FnDef.nested`).
+pub const NestedFnDef = struct {
+    /// Checked template whose lowering recorded this stored function: the
+    /// site's owning template for a template-owned site, or—when
+    /// `default_root` is set—the template whose body materialized the
+    /// defaulted-field expression (the lexical context the evidence
+    /// frames were recorded against).
+    owner: names.ProcTemplate,
+    site: names.ProcSiteId,
+    /// Set iff `site` is a DEFAULT-ROOT site: a lambda/closure inside a
+    /// defaulted-field expression (design.md "Defaulted Fields"). The
+    /// payload is the declaring module's 32-byte content identity;
+    /// `site` indexes THAT module's `nested_proc_sites` table, and the
+    /// site's owner there is `.default_root` (it belongs to no checked
+    /// procedure template). Null for template-owned sites, where `owner`
+    /// itself names the site's owning template.
+    default_root: ?names.ModuleContentIdentity = null,
+    context_fn_key: names.TypeDigest,
+    local_proc_context_digest: ?names.TypeDigest = null,
+};
+
 /// A string's bytes: one content-interned blob holding exactly those bytes,
 /// so equal strings share it and no string is a view into a longer one.
 pub const ConstStr = ConstBlobDataId;
 
-/// A list's items: its child nodes, or none. A list holding no function is
-/// part of an image, so a list stored as nodes holds a function.
-pub const ConstListItems = union(enum) {
-    nodes: []const ConstNodeId,
-    empty,
-
-    /// The number of items.
-    pub fn len(self: ConstListItems) u64 {
-        return switch (self) {
-            .nodes => |items| items.len,
-            .empty => 0,
-        };
-    }
-};
-
-/// A list: its items and the capacity it was evaluated with.
+/// A list: its items and the capacity it was evaluated with. A list
+/// holding no function is part of an image, so a list stored as nodes
+/// holds a function, or is empty.
 pub const ConstList = struct {
-    items: ConstListItems,
+    items: []const ConstNodeId,
     /// How many items the list had room for when its evaluation finished,
     /// never fewer than it holds. Capacity is part of the value: the
     /// descriptor a runtime program reads records it, and the copy that
     /// first gives the program storage of its own keeps it, so a list
     /// built by `List.with_capacity` at compile time still reserves once.
     capacity: u64,
-
-    /// A list holding `items` with no spare capacity.
-    pub fn exact(items: ConstListItems) ConstList {
-        return .{ .items = items, .capacity = items.len() };
-    }
 };
 
 /// Identifier for a stored image (`ConstStore.image`).
@@ -780,10 +765,7 @@ const StoredValue = union(enum) {
     pending,
     image: ConstImageId,
     list: struct {
-        items: union(enum) {
-            nodes: ConstRange,
-            empty,
-        },
+        items: ConstRange,
         capacity: u64,
     },
     box: ConstNodeId,
@@ -792,14 +774,33 @@ const StoredValue = union(enum) {
     crash: ConstStr,
     checked_error: ConstStr,
     tag: struct { tag_name: ConstRange, payloads: ConstRange },
-    nominal: struct { named_type: NamedType, backing: ConstNodeId },
+    /// Index into `ConstStore.nominal_pool`.
+    nominal: u32,
     fn_value: ConstFnId,
     boxy_fn: struct { recipe: ConstStr, captures: ConstRange },
 };
 
+/// A nominal value's payload, held out of line in `ConstStore.nominal_pool`
+/// so the declaring module's digest does not size every stored node.
+const StoredNominal = struct { named_type: NamedType, backing: ConstNodeId };
+
+/// `FnDef` as `ConstStore` keeps it: the large `nested` payload is held out
+/// of line in `ConstStore.nested_fn_def_pool`, by index, so every other
+/// definition takes a few words.
+const StoredFnDef = union(enum) {
+    local_template: names.ProcTemplate,
+    imported_template: names.ProcTemplate,
+    nested: u32,
+    local_hosted: names.ProcTemplate,
+    imported_hosted: names.ProcTemplate,
+    checked_generated: names.ProcTemplate,
+    parser_runtime: @FieldType(FnDef, "parser_runtime"),
+    encoder_for_runtime: @FieldType(FnDef, "encoder_for_runtime"),
+};
+
 /// POD form of `ConstFn`: captures slice → range into `capture_pool`.
 const StoredFn = struct {
-    fn_def: FnDef,
+    fn_def: StoredFnDef,
     source_fn_ty: checked_ids.CheckedTypeId,
     source_fn_key: names.TypeDigest,
     owner_fn_ty: collections.OptionalId(ConstTypeId) = .none,
@@ -812,7 +813,8 @@ const StoredFn = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(StoredFn) == 232);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(StoredFn) == 132);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(StoredValue) == 24);
 }
 
 /// A type node as `ConstTypeStore` keeps it: `ConstType` with its two large
@@ -1453,6 +1455,10 @@ pub const ConstStore = struct {
     allocator: Allocator,
     values: collections.SafeList(StoredValue),
     fns: collections.SafeList(StoredFn),
+    /// Payloads of `.nominal` value nodes.
+    nominal_pool: collections.SafeList(StoredNominal),
+    /// Payloads of `.nested` function definitions.
+    nested_fn_def_pool: collections.SafeList(NestedFnDef),
     /// Flat pool of `ConstNodeId`s for list/tuple/record/tag-payload ranges.
     node_pool: collections.SafeList(ConstNodeId),
     /// Flat pool of tag-name bytes.
@@ -1508,6 +1514,8 @@ pub const ConstStore = struct {
             .allocator = allocator,
             .values = .{},
             .fns = .{},
+            .nominal_pool = .{},
+            .nested_fn_def_pool = .{},
             .node_pool = .{},
             .tag_name_pool = .{},
             .type_store = ConstTypeStore.init(allocator),
@@ -1706,10 +1714,10 @@ pub const ConstStore = struct {
 
     /// Store `value` at `id`. Any slices in `value` are copied into the store's
     /// pools; the caller retains ownership of the input slices and frees them.
-    pub fn fill(self: *ConstStore, id: ConstNodeId, value: ConstValue) void {
+    pub fn fill(self: *ConstStore, id: ConstNodeId, value: ConstValue) Allocator.Error!void {
         const slot = &self.values.items()[@backingInt(id)];
         if (slot.* != .pending) constStoreInvariant("const node filled more than once");
-        slot.* = self.storeValue(value) catch constStoreInvariant("out of memory storing const value");
+        slot.* = try self.storeValue(value);
     }
 
     fn storeValue(self: *ConstStore, value: ConstValue) Allocator.Error!StoredValue {
@@ -1721,16 +1729,17 @@ pub const ConstStore = struct {
             .crash => |s| .{ .crash = s },
             .checked_error => |s| .{ .checked_error = s },
             .box => |n| .{ .box = n },
-            .nominal => |n| .{ .nominal = .{ .named_type = n.named_type, .backing = n.backing } },
+            .nominal => |n| blk: {
+                const index: u32 = std.math.cast(u32, self.nominal_pool.items().len) orelse return error.OutOfMemory;
+                _ = try self.nominal_pool.append(self.allocator, .{ .named_type = n.named_type, .backing = n.backing });
+                break :blk .{ .nominal = index };
+            },
             .fn_value => |f| .{ .fn_value = f },
             .boxy_fn => |function| .{ .boxy_fn = .{ .recipe = function.recipe, .captures = try self.appendNodes(function.captures) } },
             .list => |list| blk: {
-                if (list.capacity < list.items.len()) constStoreInvariant("list capacity is below its length");
+                if (list.capacity < list.items.len) constStoreInvariant("list capacity is below its length");
                 break :blk .{ .list = .{
-                    .items = switch (list.items) {
-                        .nodes => |items| .{ .nodes = try self.appendNodes(items) },
-                        .empty => .empty,
-                    },
+                    .items = try self.appendNodes(list.items),
                     .capacity = list.capacity,
                 } };
             },
@@ -1746,7 +1755,7 @@ pub const ConstStore = struct {
 
     pub fn append(self: *ConstStore, value: ConstValue) Allocator.Error!ConstNodeId {
         const id = try self.reserve();
-        self.fill(id, value);
+        try self.fill(id, value);
         return id;
     }
 
@@ -1763,8 +1772,16 @@ pub const ConstStore = struct {
         for (stored_structurals, fn_value.evidence.structurals) |*stored, structural| stored.* = structural.storedForm();
         const evidence_structurals = try artifact_serialize.appendSpan(ConstRange, ConstFnStructuralEvidence, &self.evidence_structural_pool, self.allocator, stored_structurals);
         const evidence_frames = try artifact_serialize.appendSpan(ConstRange, ConstFnEvidenceFrame, &self.evidence_frame_pool, self.allocator, fn_value.evidence_frames);
+        const fn_def: StoredFnDef = switch (fn_value.fn_def) {
+            .nested => |nested| blk: {
+                const index: u32 = std.math.cast(u32, self.nested_fn_def_pool.items().len) orelse return error.OutOfMemory;
+                _ = try self.nested_fn_def_pool.append(self.allocator, nested);
+                break :blk .{ .nested = index };
+            },
+            inline .local_template, .imported_template, .local_hosted, .imported_hosted, .checked_generated, .parser_runtime, .encoder_for_runtime => |payload, tag| @unionInit(StoredFnDef, @tagName(tag), payload),
+        };
         _ = try self.fns.append(self.allocator, .{
-            .fn_def = fn_value.fn_def,
+            .fn_def = fn_def,
             .source_fn_ty = fn_value.source_fn_ty,
             .source_fn_key = fn_value.source_fn_key,
             .owner_fn_ty = .of(fn_value.owner_fn_ty),
@@ -1778,7 +1795,10 @@ pub const ConstStore = struct {
         return id;
     }
 
+    /// Debug-only check of a compiler invariant; release builds skip it
+    /// along with the scratch allocation it needs.
     fn validateEvidenceFrames(allocator: Allocator, fn_value: ConstFn) Allocator.Error!void {
+        if (builtin.mode != .debug) return;
         if (!try evidenceFramesValid(allocator, fn_value)) {
             constStoreInvariant("stored function evidence frames were not one explicit lexical chain");
         }
@@ -1960,14 +1980,14 @@ pub const ConstStore = struct {
             .crash => |s| .{ .crash = s },
             .checked_error => |s| .{ .checked_error = s },
             .box => |n| .{ .box = n },
-            .nominal => |n| .{ .nominal = .{ .named_type = n.named_type, .backing = n.backing } },
+            .nominal => |index| blk: {
+                const n = self.nominal_pool.items()[index];
+                break :blk .{ .nominal = .{ .named_type = n.named_type, .backing = n.backing } };
+            },
             .fn_value => |f| .{ .fn_value = f },
             .boxy_fn => |function| .{ .boxy_fn = .{ .recipe = function.recipe, .captures = self.nodeSlice(function.captures) } },
             .list => |list| .{ .list = .{
-                .items = switch (list.items) {
-                    .nodes => |r| .{ .nodes = self.nodeSlice(r) },
-                    .empty => .empty,
-                },
+                .items = self.nodeSlice(list.items),
                 .capacity = list.capacity,
             } },
             .tuple => |r| .{ .tuple = self.nodeSlice(r) },
@@ -1982,7 +2002,10 @@ pub const ConstStore = struct {
     pub fn getFn(self: *const ConstStore, id: ConstFnId) ConstFn {
         const stored = self.fns.items()[@backingInt(id)];
         return .{
-            .fn_def = stored.fn_def,
+            .fn_def = switch (stored.fn_def) {
+                .nested => |index| .{ .nested = self.nested_fn_def_pool.items()[index] },
+                inline .local_template, .imported_template, .local_hosted, .imported_hosted, .checked_generated, .parser_runtime, .encoder_for_runtime => |payload, tag| @unionInit(FnDef, @tagName(tag), payload),
+            },
             .source_fn_ty = stored.source_fn_ty,
             .source_fn_key = stored.source_fn_key,
             .owner_fn_ty = stored.owner_fn_ty.get(),
@@ -2011,6 +2034,8 @@ pub const ConstStore = struct {
     pub const Serialized = extern struct {
         values: artifact_serialize.SerializedSlice(StoredValue) = .{},
         fns: artifact_serialize.SerializedSlice(StoredFn) = .{},
+        nominal_pool: artifact_serialize.SerializedSlice(StoredNominal) = .{},
+        nested_fn_def_pool: artifact_serialize.SerializedSlice(NestedFnDef) = .{},
         node_pool: artifact_serialize.SerializedSlice(ConstNodeId) = .{},
         tag_name_pool: artifact_serialize.SerializedSlice(u8) = .{},
         type_store: ConstTypeStore.Serialized = .{},
@@ -2028,9 +2053,9 @@ pub const ConstStore = struct {
         image_files: artifact_serialize.SerializedSlice(base.SourceDigest.Range) = .{},
 
         comptime {
-            // 15 value/function/image side lists + 7 nested type-store lists
+            // 17 value/function/image side lists + 7 nested type-store lists
             // + the blob index's cells.
-            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 23);
+            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 25);
         }
 
         /// Every blob is indexed, so the index holds exactly as many entries
@@ -2087,14 +2112,8 @@ pub const ConstStore = struct {
                 .list => |list| {
                     const right_list = right.list;
                     if (list.capacity != right_list.capacity) return false;
-                    if (std.meta.activeTag(list.items) != std.meta.activeTag(right_list.items)) return false;
-                    switch (list.items) {
-                        .nodes => |items| {
-                            if (items.len != right_list.items.nodes.len) return false;
-                            for (items, right_list.items.nodes) |l, r| try pending.append(scratch, .{ .left = l, .right = r });
-                        },
-                        .empty => {},
-                    }
+                    if (list.items.len != right_list.items.len) return false;
+                    for (list.items, right_list.items) |l, r| try pending.append(scratch, .{ .left = l, .right = r });
                 },
                 inline .tuple, .record => |items, tag| {
                     const right_items = @field(right, @tagName(tag));
@@ -2172,13 +2191,10 @@ pub const ConstStore = struct {
                     hasher.update(&context.moduleDigest(nominal.named_type.module));
                     try pending.append(scratch, nominal.backing);
                 },
-                .list => |list| switch (list.items) {
-                    .nodes => |items| {
-                        hasher.update(std.mem.asBytes(&list.capacity));
-                        hasher.update(std.mem.asBytes(&@as(u32, @intCast(items.len))));
-                        try pending.appendSlice(scratch, items);
-                    },
-                    .empty => hasher.update(std.mem.asBytes(&list.capacity)),
+                .list => |list| {
+                    hasher.update(std.mem.asBytes(&list.capacity));
+                    hasher.update(std.mem.asBytes(&@as(u32, @intCast(list.items.len))));
+                    try pending.appendSlice(scratch, list.items);
                 },
                 inline .tuple, .record => |items| {
                     hasher.update(std.mem.asBytes(&@as(u32, @intCast(items.len))));
@@ -2248,6 +2264,8 @@ pub const ConstStore = struct {
         // list frees nothing.
         self.values.deinit(self.allocator);
         self.fns.deinit(self.allocator);
+        self.nominal_pool.deinit(self.allocator);
+        self.nested_fn_def_pool.deinit(self.allocator);
         self.node_pool.deinit(self.allocator);
         self.tag_name_pool.deinit(self.allocator);
         self.capture_pool.deinit(self.allocator);
@@ -2320,11 +2338,8 @@ pub const ConstStore = struct {
                     .fn_value => |fn_id| try pending.append(self.allocator, .{ .fn_value = .{ .id = fn_id, .delayed_depth = node.delayed_depth } }),
                     .box => |child| try pending.append(self.allocator, .{ .value = .{ .id = child, .delayed_depth = node.delayed_depth } }),
                     .nominal => |nominal| try pending.append(self.allocator, .{ .value = .{ .id = nominal.backing, .delayed_depth = node.delayed_depth } }),
-                    .list => |list| switch (list.items) {
-                        .nodes => |children| for (children) |child| {
-                            try pending.append(self.allocator, .{ .value = .{ .id = child, .delayed_depth = node.delayed_depth } });
-                        },
-                        .empty => {},
+                    .list => |list| for (list.items) |child| {
+                        try pending.append(self.allocator, .{ .value = .{ .id = child, .delayed_depth = node.delayed_depth } });
                     },
                     .boxy_fn => |function| {
                         _ = self.strBytes(function.recipe);
@@ -2435,13 +2450,13 @@ test "ConstStore: build, serialize/relocate, and read back values, fns, strings"
     defer store.deinit();
 
     // Leaves + a list + a tag (exercises node_pool + tag_name_pool).
-    const a = try store.append(.{ .list = .{ .items = .empty, .capacity = 7 } });
-    const b = try store.append(.{ .list = .{ .items = .empty, .capacity = 3 } });
+    const a = try store.append(.{ .list = .{ .items = &.{}, .capacity = 7 } });
+    const b = try store.append(.{ .list = .{ .items = &.{}, .capacity = 3 } });
     // The store copies inputs into its pools and never frees them, so this test
     // owns and frees the slices it hands to `append`/`appendFn`.
     const list_items = try gpa.dupe(ConstNodeId, &.{ a, b });
     defer gpa.free(list_items);
-    const list = try store.append(.{ .list = .{ .items = .{ .nodes = list_items }, .capacity = 8 } });
+    const list = try store.append(.{ .list = .{ .items = list_items, .capacity = 8 } });
     const tag_payloads = try gpa.dupe(ConstNodeId, &.{a});
     defer gpa.free(tag_payloads);
     const tag_name = try gpa.dupe(u8, "Ok");
@@ -2452,7 +2467,7 @@ test "ConstStore: build, serialize/relocate, and read back values, fns, strings"
     try std.testing.expectEqual(sd, try store.addBlobData("hello world"));
     const hello = try store.addBlobData("hello");
     const str = try store.append(.{ .crash = hello });
-    const empty_list = try store.append(.{ .list = .{ .items = .empty, .capacity = 4096 } });
+    const empty_list = try store.append(.{ .list = .{ .items = &.{}, .capacity = 4096 } });
     // A function value with a capture (exercises capture_pool).
     const capture_ty = try store.type_store.append(.{ .primitive = .u64 });
     const private_backing_ty = try store.type_store.append(.{ .record = .{} });
@@ -2549,7 +2564,7 @@ test "ConstStore: build, serialize/relocate, and read back values, fns, strings"
     try std.testing.expectEqual(@as(u64, 7), loaded.get(a).list.capacity);
     try std.testing.expectEqual(@as(u64, 3), loaded.get(b).list.capacity);
     // List range resolves to the same node ids
-    try std.testing.expectEqualSlices(ConstNodeId, &.{ a, b }, loaded.get(list).list.items.nodes);
+    try std.testing.expectEqualSlices(ConstNodeId, &.{ a, b }, loaded.get(list).list.items);
     try std.testing.expectEqual(@as(u64, 8), loaded.get(list).list.capacity);
     // Tag name + payloads
     const loaded_tag = loaded.get(tag).tag;
@@ -2558,7 +2573,7 @@ test "ConstStore: build, serialize/relocate, and read back values, fns, strings"
     // String backing
     try std.testing.expectEqualStrings("hello", loaded.strBytes(loaded.get(str).crash));
     try std.testing.expectEqualStrings("hello world", loaded.blobData(sd));
-    try std.testing.expect(loaded.get(empty_list).list.items == .empty);
+    try std.testing.expectEqual(@as(usize, 0), loaded.get(empty_list).list.items.len);
     try std.testing.expectEqual(@as(u64, 4096), loaded.get(empty_list).list.capacity);
     // Function captures
     const loaded_fn = loaded.getFn(fn_id);
@@ -2806,7 +2821,7 @@ test "ConstStore: exact function capture back-edge survives serialization" {
         .evidence_frames = &evidence_frames,
         .evidence_frame_head = 0,
     });
-    store.fill(fn_node, .{ .fn_value = fn_id });
+    try store.fill(fn_node, .{ .fn_value = fn_id });
     try store.verifyComplete();
 
     var arena = base.SingleThreadArena.init(gpa);
@@ -2874,7 +2889,7 @@ test "ConstStore.appendFn: no leak or double-free under allocation failure" {
         fn run(allocator: Allocator) Allocator.Error!void {
             var store = ConstStore.init(allocator);
             defer store.deinit();
-            const a = try store.append(.{ .list = .{ .items = .empty, .capacity = 7 } });
+            const a = try store.append(.{ .list = .{ .items = &.{}, .capacity = 7 } });
             const capture_ty = try store.type_store.append(.{ .primitive = .u64 });
             const caps = try allocator.dupe(ConstCapture, &.{
                 .{ .id = CaptureId.fromBinder(@fromBackingInt(@intCast(1))), .kind = .lexical, .ty = capture_ty, .value = a },
@@ -2897,6 +2912,22 @@ test "ConstStore.appendFn: no leak or double-free under allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Helper.run, .{});
 }
 
+test "ConstStore.append reports allocation failure while storing a value" {
+    // Storing a tag appends its name and payloads to pools after the node is
+    // reserved; each of those allocations failing must surface as
+    // `error.OutOfMemory`, never as a violated compiler invariant.
+    const Helper = struct {
+        fn run(allocator: Allocator) Allocator.Error!void {
+            var store = ConstStore.init(allocator);
+            defer store.deinit();
+            const items = try store.append(.{ .list = .{ .items = &.{}, .capacity = 0 } });
+            const payload = try store.append(.{ .box = items });
+            _ = try store.append(.{ .tag = .{ .tag_name = "Ok", .payloads = &.{payload} } });
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Helper.run, .{});
+}
+
 /// Whether two byte strings stored in different stores hold the same bytes.
 fn hashBytes(hasher: *base.Sha256, bytes: []const u8) void {
     hasher.update(std.mem.asBytes(&@as(u64, bytes.len)));
@@ -2911,7 +2942,7 @@ test "ConstStore.hashGraph: walks in the caller's scratch, not the store's alloc
     const gpa = std.testing.allocator;
     var store = ConstStore.init(gpa);
     defer store.deinit();
-    const a = try store.append(.{ .list = .{ .items = .empty, .capacity = 7 } });
+    const a = try store.append(.{ .list = .{ .items = &.{}, .capacity = 7 } });
     const b = try store.append(.{ .box = a });
     const payloads = [_]ConstNodeId{ a, b };
     const tag = try store.append(.{ .tag = .{ .tag_name = "Pair", .payloads = &payloads } });

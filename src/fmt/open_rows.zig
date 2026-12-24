@@ -637,7 +637,7 @@ pub const OpenRows = struct {
         if (positions.len != arity) return false;
         const earlier = answer orelse return true;
         for (earlier, positions) |left, right| {
-            if (@as(u8, @bitCast(left)) != @as(u8, @bitCast(right))) return false;
+            if (!left.sameSides(right)) return false;
         }
         return true;
     }
@@ -742,10 +742,10 @@ const PositionAdapter = struct {
     allocator: Allocator,
     children: std.ArrayList(Annotation) = .empty,
 
-    pub fn declaration(_: *PositionAdapter, key: Key) Allocator.Error!?struct { body: Annotation, formal_count: usize } {
+    pub fn declaration(_: *PositionAdapter, key: Key) Allocator.Error!?struct { body: Annotation, formal_count: usize, transparent: bool } {
         const decl = key.owner.ast.store.getStatement(key.statement).type_decl;
         const header = key.owner.ast.store.getTypeHeader(decl.header) catch return null;
-        return .{ .body = decl.anno, .formal_count = key.owner.ast.store.typeAnnoSlice(header.args).len };
+        return .{ .body = decl.anno, .formal_count = key.owner.ast.store.typeAnnoSlice(header.args).len, .transparent = decl.kind == .alias };
     }
 
     fn reference(owner: *OpenRows, head: Annotation) Allocator.Error!PositionAnalysis.Reference {
@@ -770,7 +770,7 @@ const PositionAdapter = struct {
         if (owner.varName(annotation)) |name| if (owner.formalIndex(name, formals)) |index| return .{ .formal = index };
         self.children.clearRetainingCapacity();
         switch (ast.store.getTypeAnno(annotation)) {
-            .parens => |parens| try self.children.append(self.allocator, parens.anno),
+            .parens => |parens| return .{ .group = parens.anno },
             .@"fn" => |func| return .{ .function = .{ .args = ast.store.typeAnnoSlice(func.args), .ret = func.ret } },
             .tag_union => |union_| {
                 for (ast.store.typeAnnoSlice(union_.tags)) |tag| switch (ast.store.getTypeAnno(tag)) {
@@ -786,7 +786,10 @@ const PositionAdapter = struct {
                     const field = ast.store.getAnnoRecordField(field_index) catch return .invalid;
                     try self.children.append(self.allocator, field.ty);
                 }
-                if (record.ext == .named) try self.children.append(self.allocator, record.ext.named.anno);
+                return .{ .record = .{
+                    .fields = self.children.items,
+                    .ext = if (record.ext == .named) record.ext.named.anno else null,
+                } };
             },
             .apply => |application| {
                 const args = ast.store.typeAnnoSlice(application.args);
