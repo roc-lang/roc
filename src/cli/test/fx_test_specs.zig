@@ -79,7 +79,7 @@ pub const join_param_release_test = TestSpec{
 /// places the read at its use, for a number.
 pub const record_field_release_test = TestSpec{
     .roc_file = "test/fx/record_field_release.roc",
-    .io_spec = "1>first 1: released|1>second 1: released|1>captured 1: released|1>tag 50",
+    .io_spec = "1>first 1: released|1>second 1: released|1>captured 1: released|1>tag 50|1>for_loop first 4: released|1>for_loop second 1: released",
     .description = "Regression test: a record's field is released right after its last read, not at the record's last read",
 };
 
@@ -418,6 +418,11 @@ pub const io_spec_tests = [_]TestSpec{
         .roc_file = "test/fx/boxy_procedure_aliases.roc",
         .io_spec = "1>direct|1>passed|1>42|1>computed!",
         .description = "Exact procedure aliases forward across modules while computed callables retain their evaluated values",
+    },
+    .{
+        .roc_file = "test/fx/reexported_closure_constant/app.roc",
+        .io_spec = "1>spec: 3 40 5|1>scaled: 24|1>via_function: 24|1>add_one: 12|1>adder: 13|1>chained spec: 10 110 12|1>chained scaled: 40|1>boxed: boxed 12|1>boxed_f: 13|1>tagged: 30|1>applied: 34|1>app scaled: 40|1>app boxed: boxed 14|1>app tagged: 50|1>app applied: 36",
+        .description = "Regression test: constants re-exporting another module's constants whose stored function values hold lambdas written in those constants' bodies (bare, in a record field, in a tag payload, or a callable-binding method reached through a where-clause dictionary), read by compile-time evaluation through the defining module's object, in a module and in the app",
     },
     .{
         .roc_file = "test/fx/issue_10038_top_level_dict.roc",

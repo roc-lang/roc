@@ -45,6 +45,8 @@ pub const ScalarizeJoins = @import("scalarize_joins.zig");
 pub const TagCaseFusion = @import("tag_case_fusion.zig");
 pub const KnownTagJump = @import("known_tag_jump.zig");
 pub const LoopAppendPromote = @import("loop_append_promote.zig");
+/// Keeps proven `list_owned_unique` answers from reaching whole-allocation ops.
+pub const OwnedQueryGate = @import("owned_query_gate.zig");
 /// Always-safe check elision from proven unsigned value-range facts.
 pub const RangeProve = @import("range_prove.zig");
 pub const BranchExpectation = @import("branch_expectation.zig");
@@ -208,6 +210,7 @@ test "lir tests" {
     std.testing.refAllDecls(ArcCertify);
     std.testing.refAllDecls(@import("arc_liveness.zig"));
     std.testing.refAllDecls(ArcDismantle);
+    std.testing.refAllDecls(OwnedQueryGate);
     std.testing.refAllDecls(LirImage);
     std.testing.refAllDecls(FrameCallables);
 }

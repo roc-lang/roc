@@ -5,7 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const compile = @import("compile");
 const reporting = @import("reporting");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const CoreCtx = @import("ctx").CoreCtx;
 const Allocator = std.mem.Allocator;
 const base = @import("base");
@@ -57,11 +57,7 @@ pub fn queryFailureName(err: SyntaxQueryError) Allocator.Error![]const u8 {
         error.AccessDenied,
         error.AntivirusInterference,
         error.BadPathName,
-        error.BuiltinArtifactVersionMismatch,
         error.Canceled,
-        error.CorruptArtifact,
-        error.CorruptBuiltinArtifact,
-        error.CorruptEmbeddedBuiltins,
         error.DeviceBusy,
         error.FileBusy,
         error.FileNotFound,
@@ -80,7 +76,6 @@ pub fn queryFailureName(err: SyntaxQueryError) Allocator.Error![]const u8 {
         error.PermissionDenied,
         error.PipeBusy,
         error.ProcessFdQuotaExceeded,
-        error.StaleEmbeddedBuiltins,
         error.SymLinkLoop,
         error.SystemFdQuotaExceeded,
         error.SystemResources,
@@ -852,7 +847,7 @@ pub const SyntaxChecker = struct {
             .boxy,
         );
         errdefer env.deinit();
-        env.compiler_version = build_options.compiler_compatibility_id;
+        env.compiler_version = compiler_identity.compatibilityId();
         env.source_pin_version = @import("compiler_version").compiler_version;
         env.setFinalizeExecutableArtifacts(false);
 
@@ -1153,11 +1148,12 @@ pub const SyntaxChecker = struct {
             }
         }
 
-        // Format the type as a string
+        // Format the type, moving a `where` clause too long for one line onto
+        // lines of its own
         var type_writer = try hover_type_env.initTypeWriter();
         defer type_writer.deinit();
 
-        try type_writer.write(hover_type_var, .one_line);
+        try type_writer.write(hover_type_var, .wrap);
         const type_str = type_writer.get();
 
         // Extract documentation for the definition/pattern at this location.
