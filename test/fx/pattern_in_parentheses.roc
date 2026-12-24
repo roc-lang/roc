@@ -18,7 +18,7 @@ main! = || {
 	(start) = 5
 	Stdout.line!("parameter: ${increment(start).to_str()}")
 	Stdout.line!("branch: ${describe(One(1)).to_str()} ${describe(One(7)).to_str()}")
-	var $sum = 0
+	var $sum = 0.U64
 	for (n) in [1, 2, 3] {
 		$sum = $sum + n
 	}
