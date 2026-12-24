@@ -36,7 +36,7 @@ const internal_format_source =
     \\}
 ;
 
-test "issue 13022: record encoder resolves the encode_record methods through an imported alias of the format" {
+test "issue 13022: record encoder resolves the record-writing methods through an imported alias of the format" {
     var internal = try TestEnv.init("Internal", internal_format_source);
     defer internal.deinit();
     try internal.assertNoErrors();

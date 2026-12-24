@@ -432,7 +432,7 @@ p_keyed_twice : List(Str) -> Try({ value : Dict(k, Dict(k, U8)), log : List(Str)
 	]
 p_keyed_twice = |tokens| trace_parse(tokens)
 
-# B: concrete unit-tag key uses encode_key_str; forwarded Enum key uses encode_key_start + encode_tag
+# B: concrete unit-tag key uses encode_key_str; forwarded Enum key uses encode_key_start + encode_tag_start
 expect {
 	e1 : Enum
 	e1 = Ab

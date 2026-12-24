@@ -65710,7 +65710,7 @@ const BodyContext = struct {
     }
 
     /// The key half of a dict's codec, directed by the checker's explicit
-    /// `DictKeyRoute` from `parse_dict_start` or `encode_dict`.
+    /// `DictKeyRoute` from `parse_dict_start` or `encode_dict_start`.
     fn prepareDictKeyCodecCalls(
         self: *BodyContext,
         boundary_expr: DraftExprId,
