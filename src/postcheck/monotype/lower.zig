@@ -25030,6 +25030,14 @@ const BodyContext = struct {
         return optionalFieldSlotForType(self.typeStore(), self.nameStore(), slot_ty);
     }
 
+    /// The shape a parser reads at a cursor: an optional field's slot and the
+    /// value it holds are at one checked cursor, so a walk that visits each
+    /// cursor once visits it at the held value.
+    fn parsedShapeAtCursor(self: *const BodyContext, shape_ty: Type.TypeId) Type.TypeId {
+        const slot = self.optionalFieldSlot(shape_ty) orelse return shape_ty;
+        return slot.payload_ty;
+    }
+
     fn recordField(self: *const BodyContext, ty: Type.TypeId, name: names.RecordFieldNameId) Type.Field {
         return sortedRecordField(recordFields(self.typeStore(), ty), self.nameStore(), name);
     }
@@ -25363,6 +25371,7 @@ const BodyContext = struct {
                 cursor = stepCursorNominalBody(cursor);
             }
         }
+        if (kind == .parser) shape_ty = self.parsedShapeAtCursor(shape_ty);
         const cursor_key = try cursor.key(self.allocator);
         if (inputs.seen_cursors.contains(cursor_key)) return;
         try inputs.seen_cursors.put(cursor_key, {});
@@ -25392,12 +25401,6 @@ const BodyContext = struct {
                     return try pending.append(self.allocator, .{
                         .ty = info.ok_ty,
                         .cursor = tryStepCursorTryOk(cursor) orelse cursor,
-                    });
-                }
-                if (self.optionalFieldSlot(shape_ty)) |slot| {
-                    return try pending.append(self.allocator, .{
-                        .ty = slot.payload_ty,
-                        .cursor = cursor,
                     });
                 }
                 if (self.scalarCodecMethodName(shape_ty, "parse_") != null) return;
@@ -45322,6 +45325,7 @@ const BodyContext = struct {
                     cursor = stepCursorNominalBody(cursor);
                 }
             }
+            if (kind == .parser) shape_ty = self.parsedShapeAtCursor(shape_ty);
             const cursor_key = try cursor.key(self.allocator);
             if (seen_cursors.contains(cursor_key)) continue;
             try seen_cursors.put(cursor_key, {});
@@ -45340,14 +45344,6 @@ const BodyContext = struct {
                         .kind = .ty,
                         .ty = info.ok_ty,
                         .cursor = tryStepCursorTryOk(cursor) orelse cursor,
-                    });
-                    continue;
-                }
-                if (self.optionalFieldSlot(shape_ty)) |slot| {
-                    try pending.append(self.allocator, .{
-                        .kind = .ty,
-                        .ty = slot.payload_ty,
-                        .cursor = cursor,
                     });
                     continue;
                 }
@@ -64210,6 +64206,16 @@ const BodyContext = struct {
                 cursor = stepCursorNominalBody(cursor);
             }
         }
+        // An optional field's slot and the value it holds are at one cursor.
+        // The slot is what may be missing; the value it holds may not.
+        var may_be_missing = allow_missing;
+        if (kind == .parser) {
+            if (self.optionalFieldSlot(ty)) |slot| {
+                if (!allow_missing) return false;
+                ty = slot.payload_ty;
+                may_be_missing = false;
+            }
+        }
         const helpers = self.generated_helpers.?;
         const cursor_key = try cursor.key(self.allocator);
         if (helpers.codec_support_path.contains(cursor_key)) return true;
@@ -64235,13 +64241,8 @@ const BodyContext = struct {
         if (self.scalarCodecMethodName(ty, scalar_prefix) != null) return true;
         if (kind == .parser) {
             if (try self.missingTryInfo(ty, cursor, .peek)) |info| {
-                if (!allow_missing) return false;
+                if (!may_be_missing) return false;
                 try pending.append(self.allocator, .{ .check = .{ .ty = info.ok_ty, .cursor = tryStepCursorTryOk(cursor) orelse cursor } });
-                return true;
-            }
-            if (self.optionalFieldSlot(ty)) |slot| {
-                if (!allow_missing) return false;
-                try pending.append(self.allocator, .{ .check = .{ .ty = slot.payload_ty, .cursor = cursor } });
                 return true;
             }
         }
