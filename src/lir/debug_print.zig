@@ -43,6 +43,7 @@ pub fn writeProc(
     }
     if (proc.tail_group.get()) |group| try writer.print(" tail_group={d}", .{@backingInt(group)});
     if (proc.tail_carry) try writer.writeAll(" tail_carry");
+    if (proc.origin != .program) try writer.print(" origin={s}", .{@tagName(proc.origin)});
     try writer.writeAll("\n");
 
     if (proc.body.get()) |body| {
@@ -182,6 +183,7 @@ const Printer = struct {
                     try self.writeLocals(s.args, writer);
                     try writer.writeAll(")");
                     if (self.store.stmtRowOrDefault(s.extra).unique_args != 0) try writer.print(" unique=0x{x}", .{self.store.stmtRowOrDefault(s.extra).unique_args});
+                    if (s.op == .ptr_field or s.op == .frame_set_resume) try writer.print(" #{d}", .{self.store.stmtRowOrDefault(s.extra).immediate});
                     if (self.store.stmtRowOrDefault(s.extra).simd_concat_count) |count| try writer.print(" concat_count={d}", .{count});
                     try writer.writeAll("\n");
                     current = s.next;

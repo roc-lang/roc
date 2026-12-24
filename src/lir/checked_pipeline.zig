@@ -15,6 +15,7 @@ const Arc = @import("arc.zig");
 const ImmortalLocals = @import("immortal_locals.zig");
 const TailDrive = @import("tail_drive.zig");
 const FrameCallables = @import("frame_callables.zig");
+const HeapFrames = @import("heap_frames.zig");
 const ProcPasses = @import("proc_passes.zig");
 const RangeProve = @import("range_prove.zig");
 const ReturnSlot = @import("return_slot.zig");
@@ -949,6 +950,7 @@ pub const PassStep = enum {
     sink_pure,
     /// Solving which function parameters never outlive their call, and
     /// building the callables passed only to them in their frames.
+    heap_frames,
     frame_callables,
     tail_drive,
     /// Dropping procedures and data nothing references, after ARC.
@@ -2523,6 +2525,19 @@ fn finishLoweredOutput(
     if (arc_detail) |*detail| target.timing.?.addArc(detail);
     arc_timing_scope.end();
     PassDump.program(&lowered.lir_result, "after_arc");
+
+    // Compiler-written recursion that follows a value gets a form whose
+    // waiting activations live on the heap (design.md "Heap Frames"). It
+    // copies ARC's placement unchanged, so it runs once the certifier has
+    // checked that placement, and before the passes that read which calls
+    // replace their frames.
+    {
+        var heap_frames_scope = PassStepScope.begin(target.timing, .heap_frames);
+        defer heap_frames_scope.end();
+        if (try HeapFrames.run(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts) != 0) {
+            PassDump.program(&lowered.lir_result, "after_heap_frames");
+        }
+    }
 
     // Which function parameters never outlive their call, and the callables
     // built in their caller's frame for them (design.md "Frame Callables").

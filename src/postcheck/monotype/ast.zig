@@ -386,6 +386,10 @@ pub const FnTemplate = struct {
     /// names any; seeds procedure identity in place of `evidence_digest`.
     /// Stamped when Monotype finalizes the program.
     evidence_site_digest: ?EvidenceDigest = null,
+    /// Who wrote the function's body. Stamped when Monotype finalizes the
+    /// program; it follows from `fn_def`, so it is no part of the function's
+    /// identity.
+    origin: base.ProcOrigin = .program,
     /// The procedure was lowered only for discovery (design.md "Demand-Driven
     /// Compile-Time Specialization"): a never-run stub, or a body whose
     /// requests may name such stubs. It is part of the procedure's identity,

@@ -14,6 +14,7 @@ const num = @import("num.zig");
 const utils = @import("utils.zig");
 const erased_callable = @import("erased_callable.zig");
 const native_callable = @import("native_callable.zig");
+const frame_stack = @import("frame_stack.zig");
 const rc_callback_abi = @import("rc_callback_abi.zig");
 const dec = @import("dec.zig");
 const hash = @import("hash.zig");
@@ -2574,4 +2575,24 @@ pub noinline fn roc_builtins_native_callable_drive(pending: *native_callable.Pen
 /// The trampoline's pending cell, when the trampoline invoked this callable.
 pub fn roc_builtins_native_callable_caller_cell(out: ?*anyopaque) callconv(.c) ?*native_callable.Pending {
     return native_callable.callerCell(out);
+}
+
+/// Start an empty frame stack in `storage` (`frame_stack.storageSize` bytes).
+pub fn roc_builtins_frame_stack_enter(storage: [*]align(frame_stack.record_alignment) u8) callconv(.c) void {
+    frame_stack.FrameStack.enter(storage);
+}
+
+/// Release a frame stack's heap storage.
+pub fn roc_builtins_frame_stack_leave(frames: *frame_stack.FrameStack) callconv(.c) void {
+    frames.leave(in_process_host.ops());
+}
+
+/// Push a record of `size` bytes (`frame_stack.recordSize`) and return its start.
+pub fn roc_builtins_frame_stack_push(frames: *frame_stack.FrameStack, size: usize) callconv(.c) [*]u8 {
+    return frames.push(size, in_process_host.ops());
+}
+
+/// Pop the last record, which has `size` bytes.
+pub fn roc_builtins_frame_stack_pop(frames: *frame_stack.FrameStack, size: usize) callconv(.c) void {
+    frames.pop(size, in_process_host.ops());
 }

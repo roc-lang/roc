@@ -95,6 +95,7 @@ pub const ImmortalLocals = @import("immortal_locals.zig");
 pub const TailDrive = @import("tail_drive.zig");
 /// Function values built in their caller's frame.
 pub const FrameCallables = @import("frame_callables.zig");
+pub const HeapFrames = @import("heap_frames.zig");
 /// Final immutable failure-image guards and explicit completion.
 pub const ComptimeValueGuards = @import("comptime_value_guards.zig");
 

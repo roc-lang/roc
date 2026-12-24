@@ -1364,6 +1364,7 @@ pub fn run(
         defer finalization_timing_scope.end();
         program.next_symbol = builder.symbols.coordinator.next;
         try builder.stampSingleSourceCalls();
+        builder.stampOrigins();
         try builder.stampSiteIdentities();
         try program.sealRemainingCaptureIdentities();
         try recordComptimeValueReads(allocator, &program);
@@ -13175,6 +13176,28 @@ const Builder = struct {
                 self.program.setFnSource(id, source);
             }
         }
+    }
+
+    /// Record who wrote each function's body (`Ast.FnTemplate.origin`).
+    fn stampOrigins(self: *Builder) void {
+        for (0..self.program.fnCount()) |raw| {
+            const id: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(raw))));
+            var source = self.program.getFn(id).source;
+            source.origin = self.fnOrigin(source.fn_def);
+            self.program.setFnSource(id, source);
+        }
+    }
+
+    fn fnOrigin(self: *Builder, fn_def: Ast.FnDef) base.ProcOrigin {
+        const template = switch (fn_def) {
+            .checked_generated, .parser_runtime, .encoder_for_runtime => return .derived,
+            .local_hosted, .imported_hosted => return .program,
+            .nested => |nested| nested.owner,
+            .local_template, .imported_template => |template| template,
+        };
+        const view = self.moduleForDigest(names.procTemplateModuleDigest(template));
+        if (view.templates.get(template.template).target == .intrinsic) return .derived;
+        return if (view.module_env.module_role == .builtin) .builtin else .program;
     }
 
     /// Stamp every function of the root app module with its template's site

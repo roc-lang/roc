@@ -19,6 +19,8 @@ pub const native_callable = @import("native_callable.zig");
 pub const float_bits = @import("float_bits.zig");
 pub const float_math_f32 = @import("float_math/f32.zig");
 pub const float_math_f64 = @import("float_math/f64.zig");
+/// The heap-backed stack of a cycle of derived procedures.
+pub const frame_stack = @import("frame_stack.zig");
 pub const hash = @import("hash.zig");
 pub const list = @import("list.zig");
 pub const static_pie = @import("static_pie.zig");
@@ -48,6 +50,7 @@ test "builtins tests" {
     std.testing.refAllDecls(@import("float_math/f64.zig"));
     std.testing.refAllDecls(@import("float_math/ieee.zig"));
     std.testing.refAllDecls(@import("float_math/tan.zig"));
+    std.testing.refAllDecls(@import("frame_stack.zig"));
     std.testing.refAllDecls(@import("hash.zig"));
     std.testing.refAllDecls(@import("host_abi.zig"));
     std.testing.refAllDecls(@import("in_process_host.zig"));

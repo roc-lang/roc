@@ -1341,6 +1341,9 @@ pub const LowLevelExtra = struct {
     /// Only `simd_concat_shift_bytes` uses this; null retains the dynamic
     /// operation. Backends consume this fact without inspecting definitions.
     simd_concat_count: ?u5 = null,
+    /// The constant operand of an operation that takes one: the field
+    /// `ptr_field` addresses, or the point `frame_set_resume` records.
+    immediate: u32 = 0,
 };
 
 /// The pattern of a `CFStmt.str_match`, stored out of line.
@@ -2060,7 +2063,11 @@ pub const ProcShapes = packed struct(u32) {
     /// A 128-bit integer or Dec literal, which such an operation may take as
     /// an operand.
     wide_literal: bool = false,
-    reserved: u12 = 0,
+    /// A derived equality or hash is lowered into the body. Read after ARC to
+    /// find Builtin code that follows the structure of a type (design.md
+    /// "Heap Frames").
+    structural_op: bool = false,
+    reserved: u11 = 0,
 
     pub fn merged(self: ProcShapes, other: ProcShapes) ProcShapes {
         return @bitCast(@as(u32, @bitCast(self)) | @as(u32, @bitCast(other)));
@@ -2176,6 +2183,9 @@ pub const LirProcSpec = struct {
     tail_carry: bool = false,
     /// What the body contains, for pass admission.
     shapes: ProcShapes = .{},
+    /// Who wrote this procedure's body. Every procedure built from another's
+    /// body keeps its source's origin.
+    origin: base.ProcOrigin = .program,
     /// Explicit native-stack probing requirement for this proc.
     stack_probe: StackProbe = .default,
     /// Final ARC ownership signature persisted for indirect runtime dispatch.

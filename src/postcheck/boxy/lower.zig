@@ -1813,6 +1813,11 @@ pub const Program = struct {
         }, base.SourceLoc.none);
     }
 
+    /// Who wrote the procedures module `module_index` declares.
+    fn moduleOrigin(self: *const Program, module_index: ModuleIndex) base.ProcOrigin {
+        return if (self.module(module_index).view.module_env.module_role == .builtin) .builtin else .program;
+    }
+
     /// The immediate types whose descriptors compose `ty`'s. This is the
     /// same graph for caller preparation and the body's composition walk.
     pub fn appendDescriptorComponents(self: *Program, ty: TypeId, out: *std.ArrayList(TypeId), allocator: Allocator) Allocator.Error!void {
@@ -2167,6 +2172,7 @@ pub const Program = struct {
             .emission_unit = LIR.EmissionUnit.module(@backingInt(module_index)),
             .args = .empty(),
             .ret_layout = .zst,
+            .origin = self.moduleOrigin(module_index),
         }, self.templateLoc(module_index, template));
         try self.workers.append(self.allocator, .{
             .key = key,
@@ -2237,6 +2243,7 @@ pub const Program = struct {
             .emission_unit = LIR.EmissionUnit.module(@backingInt(module_index)),
             .args = .empty(),
             .ret_layout = .zst,
+            .origin = self.moduleOrigin(module_index),
         }, self.templateLoc(module_index, template));
         var int_worker = generic;
         int_worker.key = key;
@@ -2708,6 +2715,7 @@ pub const Program = struct {
             .args = .empty(),
             .ret_layout = .zst,
             .abi = abi,
+            .origin = self.result.store.getProcSpecImmediate(outer_worker.proc).origin,
         }, base.SourceLoc.none);
         try self.workers.append(self.allocator, .{
             .key = key,
@@ -2812,6 +2820,7 @@ pub const Program = struct {
             .args = .empty(),
             .ret_layout = .zst,
             .abi = .roc,
+            .origin = self.result.store.getProcSpecImmediate(original.proc).origin,
         }, base.SourceLoc.none);
         var variant = original;
         variant.key = key;

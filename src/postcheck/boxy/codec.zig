@@ -1494,6 +1494,7 @@ fn pieceWorker(program: *Program, module: ModuleIndex, piece: Piece, params: []c
         .args = .empty(),
         .ret_layout = .zst,
         .abi = if (erased) .erased_record else .roc,
+        .origin = .derived,
     }, base.SourceLoc.none);
     try program.workers.append(program.allocator, .{
         .key = key,

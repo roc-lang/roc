@@ -34,6 +34,7 @@ pub const post_check_task_executor = @import("post_check_task_executor.zig");
 pub const ConcurrentU64 = @import("ConcurrentU64.zig").ConcurrentU64;
 pub const SmallStringInterner = @import("SmallStringInterner.zig");
 
+pub const ProcOrigin = @import("proc_origin.zig").ProcOrigin;
 pub const invariant = @import("invariant.zig").invariant;
 /// Whether this build checks what a cache entry it reads contains, beyond
 /// the length its file records at both ends: Debug builds only (design.md

@@ -24,6 +24,7 @@ const rc_conformance = @import("rc_conformance.zig");
 const backend = @import("backend");
 const host_trampoline = @import("host_trampoline.zig");
 const builtins = @import("builtins");
+const frame_stack = builtins.frame_stack;
 const boxy = @import("boxy_runtime");
 const numeric_conversion = base.numeric_conversion;
 const sljmp = @import("sljmp");
@@ -2754,6 +2755,7 @@ pub const Interpreter = struct {
                         .callable_proc = null,
                         .unique_args = self.store.stmtRowOrDefault(assign.extra).unique_args,
                         .interchangeable = self.store.stmtRowOrDefault(assign.extra).interchangeable,
+                        .immediate = self.store.stmtRowOrDefault(assign.extra).immediate,
                     });
                     if (observation) |obs| {
                         self.conformanceSnapshotResult(obs, value, ret_layout);
@@ -5193,6 +5195,8 @@ pub const Interpreter = struct {
         /// in-place branch is statically dead, so the op yields 0 without the
         /// runtime uniqueness check. Ignored by every other op.
         interchangeable: layout_mod.WidthValues(bool) = layout_mod.WidthValues(bool).both(true, true),
+        /// See `LIR.LowLevelExtra.immediate`.
+        immediate: u32 = 0,
         /// The element descriptor of a list operation a `.boxy` generic body
         /// emits (`LowLevelExtra.dyn_elem_desc`). Its list arguments and
         /// results, and element results, are then the values' bytes.
@@ -6617,6 +6621,36 @@ pub const Interpreter = struct {
             .ptr_store => try self.evalPtrStore(args[0], args[1], ll.arg_layouts[1]),
             .ptr_load => try self.evalPtrLoad(args[0], ll.ret_layout),
             .ptr_cast => try self.evalPtrCast(args[0], ll.ret_layout),
+            .ptr_field => try self.evalPtrField(args[0], ll.arg_layouts[0], ll.immediate, ll.ret_layout),
+            .frame_stack_enter => blk: {
+                const storage = try self.frame_stack.alloc(frame_stack.storageSize(@sizeOf(usize)), .fromByteUnits(frame_stack.record_alignment));
+                frame_stack.FrameStack.enter(@alignCast(storage.ptr));
+                break :blk try self.pointerValue(ll.ret_layout, storage.ptr);
+            },
+            .frame_stack_leave => blk: {
+                self.frameStackArg(args[0]).leave(&self.roc_ops);
+                break :blk Value.zst;
+            },
+            .frame_push => try self.pointerValue(ll.ret_layout, self.frameStackArg(args[0]).push(self.recordSizeOf(ll.ret_layout), &self.roc_ops)),
+            .frame_top => blk: {
+                const top: [*]u8 = self.frameStackArg(args[0]).top;
+                break :blk try self.pointerValue(ll.ret_layout, top - self.recordSizeOf(ll.ret_layout));
+            },
+            .frame_pop => blk: {
+                self.frameStackArg(args[0]).pop(self.recordSizeOf(ll.arg_layouts[1]), &self.roc_ops);
+                break :blk Value.zst;
+            },
+            .frame_set_resume => blk: {
+                const record: [*]u8 = @ptrFromInt(self.readPointerInt(args[0]));
+                std.mem.writeInt(u64, record[self.recordSizeOf(ll.arg_layouts[0]) - frame_stack.resume_bytes ..][0..8], ll.immediate, builtin.cpu.arch.endian());
+                break :blk Value.zst;
+            },
+            .frame_resume => blk: {
+                const top: [*]u8 = self.frameStackArg(args[0]).top;
+                const result = try self.alloc(ll.ret_layout);
+                result.copyFrom(.{ .ptr = top - frame_stack.resume_bytes }, frame_stack.resume_bytes);
+                break :blk result;
+            },
 
             // ── Crash ──
             .crash => return self.triggerCrash("Roc crashed"),
@@ -8328,6 +8362,30 @@ pub const Interpreter = struct {
         const result = try self.alloc(ret_layout);
         self.layoutRuntime().writePointerInt(result, self.readPointerInt(ptr_val));
         return result;
+    }
+
+    /// ptr_field: the address of one field of the pointed-at struct.
+    fn evalPtrField(self: *LirInterpreter, ptr_val: Value, ptr_layout: layout_mod.Idx, field: u32, ret_layout: layout_mod.Idx) Error!Value {
+        const record = self.layout_store.getLayout(self.layout_store.getLayout(ptr_layout).getIdx());
+        const offset = self.layout_store.getStructFieldOffsetByOriginalIndex(record.getStruct().idx, field);
+        const result = try self.alloc(ret_layout);
+        self.layoutRuntime().writePointerInt(result, self.readPointerInt(ptr_val) + offset);
+        return result;
+    }
+
+    fn pointerValue(self: *LirInterpreter, ret_layout: layout_mod.Idx, address: [*]u8) Error!Value {
+        const result = try self.alloc(ret_layout);
+        self.layoutRuntime().writePointerInt(result, @intFromPtr(address));
+        return result;
+    }
+
+    fn frameStackArg(self: *LirInterpreter, arg: Value) *frame_stack.FrameStack {
+        return @ptrFromInt(self.readPointerInt(arg));
+    }
+
+    /// The bytes a frame stack record takes whose Ptr layout is `ptr_layout`.
+    fn recordSizeOf(self: *LirInterpreter, ptr_layout: layout_mod.Idx) u32 {
+        return frame_stack.recordSize(self.helper.sizeOf(self.layout_store.getLayout(ptr_layout).getIdx()));
     }
 
     // ── `.boxy` dynamic values (design.md "`.boxy` Runtime Lowering") ──

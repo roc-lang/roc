@@ -2038,6 +2038,7 @@ pub fn cloneCallVariant(
         .body = .some(body),
         .ret_layout = spec.ret_layout,
         .abi = .roc,
+        .origin = source_spec.origin,
     }, store.procLoc(source));
     try store.copyProcDebugInfo(variant, source);
 

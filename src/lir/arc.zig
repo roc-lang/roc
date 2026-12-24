@@ -2035,6 +2035,7 @@ const VariantTable = struct {
             .tail_carry = source_spec.tail_carry,
             // The variant's body is the source's, so it has the source's shapes.
             .shapes = source_spec.shapes,
+            .origin = source_spec.origin,
             .stack_probe = source_spec.stack_probe,
         }, store.procLoc(callee));
         try store.copyProcDebugInfo(variant, callee);
@@ -2091,6 +2092,7 @@ const VariantTable = struct {
             .emission_unit = source_spec.emission_unit,
             .external = true,
             .linked = true,
+            .origin = source_spec.origin,
             .may_leave_pending = source_spec.may_leave_pending,
             .tail_carry = source_spec.tail_carry,
             .rc_read_only_params = source_spec.rc_read_only_params,
