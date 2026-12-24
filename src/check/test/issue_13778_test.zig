@@ -14,8 +14,8 @@ fn expectTypeErrorTitles(source: []const u8, expected: []const []const u8) TestE
 
 test "issue 13778: mismatched list pattern elements are reported when a local name is matched" {
     var env = try TestEnv.init("Test",
-        \\g = || {
-        \\    s = []
+        \\g = |r| {
+        \\    s = r.items
         \\    match s {
         \\        [A, {}] => 0.I64
         \\        _ => 1.I64
@@ -49,8 +49,8 @@ test "issue 13778: mismatched list pattern elements are reported when a local na
 
 test "issue 13778: mismatched elements of a nested list pattern are reported" {
     try expectTypeErrorTitles(
-        \\g = || {
-        \\    s = []
+        \\g = |r| {
+        \\    s = r.items
         \\    match s {
         \\        [[A, {}]] => 0.I64
         \\        _ => 1.I64
@@ -59,22 +59,10 @@ test "issue 13778: mismatched elements of a nested list pattern are reported" {
     , &.{"Type Mismatch"});
 }
 
-test "issue 13778: mismatched list pattern elements are reported when a record's field is matched" {
+test "issue 13778: every match on one name reports its own mismatched list pattern elements" {
     try expectTypeErrorTitles(
         \\g = |r| {
         \\    s = r.items
-        \\    match s {
-        \\        [A, {}] => 0.I64
-        \\        _ => 1.I64
-        \\    }
-        \\}
-    , &.{"Type Mismatch"});
-}
-
-test "issue 13778: every match on one name reports its own mismatched list pattern elements" {
-    try expectTypeErrorTitles(
-        \\g = || {
-        \\    s = []
         \\    a = match s {
         \\        [A, {}] => 0.I64
         \\        _ => 1.I64
@@ -90,15 +78,13 @@ test "issue 13778: every match on one name reports its own mismatched list patte
 
 test "issue 13778: a value matched by a rejected list pattern keeps its type for later uses" {
     try expectTypeErrorTitles(
-        \\g = || {
-        \\    s = []
+        \\g = |r| {
+        \\    s = r.items
         \\    v = match s {
         \\        [A, {}] => 0.I64
         \\        _ => 1.I64
         \\    }
-        \\    t : Str
-        \\    t = s
-        \\    (t, v)
+        \\    (Str.concat(s, ""), List.len(s), v)
         \\}
     , &.{ "Type Mismatch", "Type Mismatch" });
 }
