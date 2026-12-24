@@ -518,6 +518,8 @@ bool_var: Var = undefined,
 str_var: Var = undefined,
 /// Copied U64 type from Builtin module (for generated structural metadata counts, etc.)
 u64_var: Var = undefined,
+/// Copied Hasher type from Builtin module (the argument and result of a derived `to_hash`)
+hasher_var: Var = undefined,
 /// Builtin type vars are initialized during Check.init and may be reused by later entrypoints.
 builtin_types_copied: bool = false,
 /// Map representation of Ident -> Var, used in checking static dispatch constraints
@@ -2109,6 +2111,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .bool_var = .input,
     .str_var = .input,
     .u64_var = .input,
+    .hasher_var = .input,
     .builtin_types_copied = .input,
     .ident_to_var_map = .scratch,
     .int_unbound_vars = .keyed,
@@ -15795,6 +15798,12 @@ fn freshU64(self: *Self, env: *Env, new_region: Region) Allocator.Error!Var {
     return try self.freshBuiltinTypeInstance(self.u64_var, env, new_region);
 }
 
+/// Create a Hasher var
+fn freshHasher(self: *Self, env: *Env, new_region: Region) Allocator.Error!Var {
+    // Use the copied Hasher type from the type store (set by copyBuiltinTypes)
+    return try self.freshBuiltinTypeInstance(self.hasher_var, env, new_region);
+}
+
 /// An instance of a builtin type `copyBuiltinTypes` set up. Each is a
 /// generalized nominal application with no arguments and no scheme, so its
 /// instantiation is exactly one fresh node carrying the same application:
@@ -17385,6 +17394,16 @@ fn copyBuiltinTypes(self: *Self) Allocator.Error!void {
         };
         break :blk indices.u64_type;
     };
+    const hasher_stmt_idx = if (checking_builtin_directly)
+        self.findLocalTypeDeclByName(self.cir.idents.builtin_hasher) orelse {
+            base.invariant("type checker invariant violated: local Builtin.Hasher declaration not found while checking Builtin", .{});
+        }
+    else blk: {
+        const indices = self.builtin_ctx.builtin_indices orelse {
+            base.invariant("type checker invariant violated: builtin indices missing while copying Builtin.Hasher", .{});
+        };
+        break :blk indices.hasher_type;
+    };
 
     if (!checking_builtin_directly and self.builtin_ctx.builtin_module != null) {
         const builtin_env = self.builtin_ctx.builtin_module.?;
@@ -17399,12 +17418,17 @@ fn copyBuiltinTypes(self: *Self) Allocator.Error!void {
         // Copy U64 type from Builtin module using the direct reference
         const u64_type_var = ModuleEnv.varFrom(u64_stmt_idx);
         self.u64_var = try self.copyVar(u64_type_var, builtin_env, Region.zero());
+
+        // Copy Hasher type from Builtin module using the direct reference
+        const hasher_type_var = ModuleEnv.varFrom(hasher_stmt_idx);
+        self.hasher_var = try self.copyVar(hasher_type_var, builtin_env, Region.zero());
     } else {
         // If Builtin module reference is null, use the statement from the current module
         // This happens when compiling the Builtin module itself
         self.bool_var = ModuleEnv.varFrom(bool_stmt_idx);
         self.str_var = ModuleEnv.varFrom(str_stmt_idx);
         self.u64_var = ModuleEnv.varFrom(u64_stmt_idx);
+        self.hasher_var = ModuleEnv.varFrom(hasher_stmt_idx);
     }
 
     // Try type is accessed via external references, no need to copy it here
@@ -63174,17 +63198,7 @@ fn mkDerivedComponentConstraint(
     const region = self.getRegionAt(parent_constraint.fn_var);
     const arg1_var = switch (derivation) {
         .equality => component_var,
-        // The component is hashed with the parent comparison's own hasher: share
-        // the hasher argument from the parent's `to_hash : _, Hasher -> Hasher`
-        // signature when it has one, so the child contract is the real one.
-        .hash => blk: {
-            const resolved_parent = self.types.resolveThroughAliases(parent_constraint.fn_var);
-            if (resolved_parent.desc.content.unwrapFunc()) |parent_func| {
-                const parent_args = self.types.sliceVars(parent_func.args);
-                if (parent_args.len == 2) break :blk parent_args[1];
-            }
-            break :blk try self.freshFromContent(.{ .flex = Flex.init() }, env, region);
-        },
+        .hash => try self.freshHasher(env, region),
     };
     const ret_var = switch (derivation) {
         .equality => try self.freshBool(env, region),
@@ -67388,8 +67402,8 @@ fn satisfyDerivedMapConstraint(
 
 /// Satisfy a derived `is_eq` or `to_hash` constraint for an anonymous
 /// structural type. `is_eq : self, self -> Bool`. `to_hash : self, Hasher ->
-/// Hasher`—the receiver is the dispatcher, and the Hasher argument is threaded
-/// straight through to the return type. The method call is rewritten to an
+/// Hasher`—the receiver is the dispatcher, and the argument and the return
+/// type are the Builtin `Hasher`. The method call is rewritten to an
 /// explicit structural node so later stages decompose the operation
 /// structurally instead of dispatching to a method.
 fn satisfyDerivedStructuralConstraint(
@@ -67416,7 +67430,7 @@ fn satisfyDerivedStructuralConstraint(
                 break :blk try self.types.mkFuncUnbound(&.{ dispatcher_var, dispatcher_var }, bool_var);
             },
             .hash => blk: {
-                const hasher_var = try self.freshFromContent(.{ .flex = Flex.init() }, env, region);
+                const hasher_var = try self.freshHasher(env, region);
                 break :blk try self.types.mkFuncUnbound(&.{ dispatcher_var, hasher_var }, hasher_var);
             },
         };
@@ -67447,8 +67461,12 @@ fn satisfyDerivedStructuralConstraint(
             const ret_related = try self.relateDerivedDispatchOperand(dispatcher_var, constraint, env, failure_expr, try self.freshBool(env, region), ret, arg0_related and arg1_related);
             break :blk arg1_related and ret_related;
         },
-        // The Hasher argument is threaded through unchanged to the return type.
-        .hash => try self.relateDerivedDispatchOperand(dispatcher_var, constraint, env, failure_expr, arg1, ret, arg0_related),
+        .hash => blk: {
+            const hasher_var = try self.freshHasher(env, region);
+            const arg1_related = try self.relateDerivedDispatchOperand(dispatcher_var, constraint, env, failure_expr, hasher_var, arg1, arg0_related);
+            const ret_related = try self.relateDerivedDispatchOperand(dispatcher_var, constraint, env, failure_expr, hasher_var, ret, arg0_related and arg1_related);
+            break :blk arg1_related and ret_related;
+        },
     };
     if (!(arg0_related and rest_related)) return;
     if (!self.rewriteDerivedMethodCallAsStructural(derivation, constraint)) {
@@ -67461,7 +67479,8 @@ fn satisfyDerivedStructuralConstraint(
 /// of poisoning them, and is reported once per dispatcher/method pair like any
 /// other dispatch failure. Every relation still runs after a mismatch, so the
 /// dispatch's result keeps its type; only the first mismatch reports, which
-/// `report_mismatch` selects. Returns whether this relation was accepted.
+/// `report_mismatch` selects, at the operand, or at the use when the dispatch
+/// is a copy that use instantiated. Returns whether this relation was accepted.
 fn relateDerivedDispatchOperand(
     self: *Self,
     dispatcher_var: Var,
@@ -67476,7 +67495,14 @@ fn relateDerivedDispatchOperand(
     if (!result.isProblem()) return true;
     if (!report_mismatch) return false;
     if (!try self.constraintErrorAlreadyReported(dispatcher_var, constraint, env, failure_expr)) {
-        _ = try self.appendTypeMismatch(expected, actual, self.mismatchContext(.none, actual));
+        const problem_idx = try self.appendTypeMismatch(expected, actual, self.mismatchContext(.none, actual));
+        // An operand of a copy a use made out of a definition's scheme has the
+        // definition's region; the use is what fails.
+        if (self.constraintWasInstantiated(constraint)) {
+            if (self.constraintOwnerRegion(failure_expr)) |region| {
+                self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.actual_region = region;
+            }
+        }
         try self.poisonConstraintFailure(dispatcher_var, constraint, env, failure_expr);
         try self.markStaticDispatchRejected(constraint);
     }

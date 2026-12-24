@@ -5373,6 +5373,11 @@ and poisons neither class, so `C` keeps the tag type it was checked at.
 A derived structural `is_eq` or `to_hash` relates the dispatcher, its operands,
 and its result the same way: a rejected relation rejects the dispatch and is
 reported once per dispatcher and method, like any other dispatch failure.
+The derived signatures are `is_eq : T, T -> Bool` and `to_hash : T, Hasher ->
+Hasher` with the Builtin `Hasher`, so selecting a derived `to_hash` decides the
+type of a hasher that was still open. Each component's own requirement states
+that same `Hasher`, never the parent call's argument, so a rejected hasher is
+reported once.
 An expression statement is such a consumer of its expression's value: the
 `{}` demand is owned by the statement, and a call's result class is its
 callee's return slot, which a monomorphic callee shares with every other use.
