@@ -23378,6 +23378,30 @@ compacts that suffix. Queue capacity follows the peak outstanding work, not
 the total number of jobs submitted during a lowering run.
 All accepted tasks are joined before releasing their contexts, including on OOM.
 
+A body discovers its requests when it finishes, but ordered acceptance
+reserves and queues them only when the body's turn comes, so one slow body
+would hold back the work of every finished body behind it. When no entry can
+be handed out or accepted in order and a lane is free, the coordinator gives
+that lane an early body instead: a request of a finished, unaccepted body,
+copied out of the requester's lane domain into a store of its own and shaped
+by demand exactly as acceptance shapes it. A request that depends on its
+requester's lexical context, carries evidence naming its requester's draft,
+uses a codec contract, completes on the coordinator, or may already have a
+specialization is not lowered early. The early body names its own function by
+a placeholder id. When acceptance later queues a job, the job adopts the early
+body for the same template whose request type, substitution, evidence,
+source key and demand are exactly equal, and commit maps the placeholder to
+the job's reservation; a body no job adopts is discarded when the stream
+ends. Acceptance, final ids and deduplication therefore stay in dispatch
+order, and the program receives exactly what ordered lowering produces.
+Because a lane's epochs no longer reach acceptance in the lane's order, the
+coordinator absorbs each epoch as its shard arrives, in the order the lane
+captured them (each epoch names its predecessor; an executor may deliver one
+lane's completions out of order), and accepts a shard only once its epoch is
+absorbed. A lane frees its own interface summaries only through its settled
+epoch: the latest epoch through which every shard of the lane has been
+committed or discarded.
+
 Workers never borrow the mutable coordinator Program. Their captured input
 contains only committed types, interned names, imported-function references,
 and constant-function evidence. Each job also carries its own immutable
