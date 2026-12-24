@@ -4418,14 +4418,14 @@ pub const ReportBuilder = struct {
         errdefer report.deinit();
 
         const owned_ident = try report.addOwnedString(self.can_ir.getIdent(data.ident));
-        try report.headline.addReflowingText("The function ");
+        try report.headline.addReflowingText("The local function ");
         try report.headline.addUnqualifiedSymbol(owned_ident);
         try report.headline.addReflowingText(if (data.called) " calls itself" else " refers to itself");
         try report.headline.addReflowingText(", but it is not defined using a plain lambda.");
 
         try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
         try report.document.addLineBreak();
-        try report.document.addReflowingText("Recursive functions must always be defined as plain lambdas.");
+        try report.document.addReflowingText("Recursive functions must always be defined either at the top level or as plain lambdas.");
 
         if (data.wrapping != .unavailable) {
             const definition = self.source[data.definition.start.offset..data.definition.end.offset];
@@ -4456,15 +4456,12 @@ pub const ReportBuilder = struct {
             });
             try report.document.addLineBreaks(2);
             try report.document.addCodeBlock(try report.addOwnedString(example.items));
-            try report.document.addLineBreaks(2);
             if (elided) {
+                try report.document.addLineBreaks(2);
                 try report.document.addReflowingText("Here, ");
                 try report.document.addInlineCode("...");
-                try report.document.addReflowingText(" stands for the current definition. ");
+                try report.document.addReflowingText(" stands for the current definition.");
             }
-            try report.document.addReflowingText("Note that the code inside the new lambda will run again every time ");
-            try report.document.addUnqualifiedSymbol(owned_ident);
-            try report.document.addReflowingText(" is called.");
         }
 
         return report;
@@ -4485,28 +4482,18 @@ pub const ReportBuilder = struct {
         }
     }
 
-    fn buildReferenceCycleReport(self: *Self, data: ReferenceCycle) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Reference Cycle", "", .runtime_error, .source);
+    fn buildRecursiveValueReport(self: *Self, data: RecursiveValue) Allocator.Error!Report {
+        var report = try Report.init(self.gpa, "Recursive Value", "", .runtime_error, .source);
         errdefer report.deinit();
 
         const owned_ident = try report.addOwnedString(self.can_ir.getIdent(data.ident));
         try report.headline.addReflowingText("The value ");
         try report.headline.addUnqualifiedSymbol(owned_ident);
-        try report.headline.addReflowingText(" is referenced by a function inside its own definition.");
+        try report.headline.addReflowingText(" references itself, but it is not a function:");
 
         try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
         try report.document.addLineBreak();
-        try report.document.addReflowingText("If this were allowed, ");
-        try report.document.addUnqualifiedSymbol(owned_ident);
-        try report.document.addReflowingText(" could hold a reference to itself, and Roc values can't form reference cycles. A local definition can only refer to itself if it is a function, like this:");
-        try report.document.addLineBreaks(2);
-        const example = try std.fmt.allocPrint(self.gpa, "{s} = |arg| ...", .{owned_ident});
-        defer self.gpa.free(example);
-        try report.document.addCodeBlock(try report.addOwnedString(example));
-        try report.document.addLineBreaks(2);
-        try report.document.addReflowingText("If you want a recursive function, define it on its own first, and then use it in ");
-        try report.document.addUnqualifiedSymbol(owned_ident);
-        try report.document.addReflowingText(".");
+        try report.document.addReflowingText("Only functions may refer to themselves.");
 
         return report;
     }
