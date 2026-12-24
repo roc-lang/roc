@@ -32634,6 +32634,20 @@ The procedure the rest of the program calls keeps its id and signature and runs
 the first segment natively. It enters a frame stack only at its first cut, so
 following a value with nothing nested in it costs what it did.
 
+**Storage that outlives a segment.** A dynamic value's bytes (Dynamic Values In
+LIR) stay where they are for the whole activation. An activation on a frame
+stack pushes its dynamic frame region there, below its record (`DynOp`'s
+`frame_region`), a record saves a dynamic local's address, and each segment
+gives the local that address again (`place`). An activation that began in a
+native frame keeps its region in that frame, which waits below the frame stack.
+The added procedures take the address of a dynamic argument, and of the storage
+a dynamic result goes to, as `opaque_ptr` parameters, so none has a dynamic
+signature. Other bytes whose address outlives a segment are slots of the record:
+a closed value passed to a dynamic parameter, a closed target of a dynamic
+result, a closed value a view points into, a `ptr_alloca` cell, and a loop step
+slot. A call into the cycle that would have to relocate its dynamic arguments
+(Frame-Replacing Calls) waits instead, in a record, for the call to return.
+
 **The frame stack** (`builtins.frame_stack`) is a stack of records in the native
 frame of the procedure that entered the cycle. Its first records go in inline
 storage there, so a shallow value allocates nothing. Deeper ones go in heap
