@@ -9720,13 +9720,12 @@ function body (`g = C.f`, `size = List.len`), directly or through further such
 names, owns no value: whether or not its type has variables, it is an alias
 like a scheme alias (`ModuleIndex.isSchemeAlias`), and each use lowers what its
 chain of names reaches. A method that refers to it therefore captures nothing
-for it, and the two may be recursive. A method's captures of other local procedures are
-immutable callable graph edges, reserved before following a recursive edge,
-rather than reads of declaration-order-dependent runtime binders. The graph
-retains its declaration instance, instantiated type inputs, and callable
-representation. This rule does not apply to ordinary closures, whose
-invocation-specific values remain runtime captures even when their code is
-identical.
+for it, and the two may be recursive. Nor does it capture another local procedure it
+refers to: its body builds that procedure's function value from the
+procedure's declaration. So a method's function value holds no value of the
+body, only its table, and is immortal. This does not extend to ordinary
+closures, whose invocation-specific values remain runtime captures even when
+their code is identical.
 
 ### Local Functions Read Snapshots Of `var`s
 

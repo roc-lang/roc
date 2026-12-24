@@ -14101,18 +14101,6 @@ const Builder = struct {
         self.module_index.putAssumeCapacity(self.root_view.key.bytes, .root);
     }
 
-    /// The view of the module declaring a local procedure method target,
-    /// which names it by module index: `site`, the view whose evidence
-    /// selected the target, when that is the declaring module, and otherwise
-    /// the module of that index an importing module reaches it in.
-    fn localProcTargetView(self: *Builder, site: ModuleView, module_idx: u32) ModuleView {
-        if (site.module_identity.module_idx == module_idx) return site;
-        for (self.moduleViews()) |*view| {
-            if (view.module_identity.module_idx == module_idx) return view;
-        }
-        Common.invariant("a checked method target named a module that is not in the lowering input");
-    }
-
     /// The module view whose content identity matches `origin_hash`, or null
     /// (used to resolve a defaulted field's declaring module—design.md
     /// "Defaulted Fields").
@@ -59562,7 +59550,7 @@ const BodyContext = struct {
                 .target = node.target,
             },
             .callable_binding => |binding| .{ .view = self.builder.moduleForDigest(binding.module), .target = node.target },
-            .local_proc => .{ .view = self.builder.localProcTargetView(site_view, node.target.module_idx), .target = node.target },
+            .local_proc => |local| .{ .view = self.builder.moduleForDigest(local.module), .target = node.target },
             .structural => Common.invariant("structural method target reached callable checked evidence"),
         };
         const lookup = try self.methodLookupForEvidencePurpose(base_lookup, purpose);
@@ -60959,8 +60947,8 @@ const BodyContext = struct {
             // A method of a type declared in a function body belongs to the
             // module declaring that body, which an importing module reaches
             // through a requirement its scheme carries.
-            .local_proc => .{
-                .view = self.builder.localProcTargetView(self.view, target.module_idx),
+            .local_proc => |local| .{
+                .view = self.builder.moduleForDigest(local.module),
                 .target = target,
             },
             .callable_binding => |binding| .{
@@ -75609,6 +75597,7 @@ test "specialization evidence equality includes exact target instantiation" {
         .module_idx = 5,
         .def_idx = @fromBackingInt(@intCast(6)),
         .kind = .{ .local_proc = .{
+            .module = .{},
             .binder = @fromBackingInt(@intCast(7)),
             .expr = @fromBackingInt(@intCast(8)),
             .context_anchor = @fromBackingInt(@intCast(9)),
@@ -80028,7 +80017,7 @@ test "local proc method index preserves anchor order" {
         .target = .{
             .module_idx = 7,
             .def_idx = @fromBackingInt(@as(u32, 0)),
-            .kind = .{ .local_proc = .{ .binder = binder_1, .expr = @fromBackingInt(@as(u32, 101)), .context_anchor = anchor_a } },
+            .kind = .{ .local_proc = .{ .module = .{}, .binder = binder_1, .expr = @fromBackingInt(@as(u32, 101)), .context_anchor = anchor_a } },
             .callable_ty = @fromBackingInt(@as(u32, 0)),
         },
     });
@@ -80037,7 +80026,7 @@ test "local proc method index preserves anchor order" {
         .target = .{
             .module_idx = 9,
             .def_idx = @fromBackingInt(@as(u32, 1)),
-            .kind = .{ .local_proc = .{ .binder = binder_other_mod, .expr = @fromBackingInt(@as(u32, 102)), .context_anchor = anchor_b } },
+            .kind = .{ .local_proc = .{ .module = .{}, .binder = binder_other_mod, .expr = @fromBackingInt(@as(u32, 102)), .context_anchor = anchor_b } },
             .callable_ty = @fromBackingInt(@as(u32, 0)),
         },
     });
@@ -80046,7 +80035,7 @@ test "local proc method index preserves anchor order" {
         .target = .{
             .module_idx = 7,
             .def_idx = @fromBackingInt(@as(u32, 2)),
-            .kind = .{ .local_proc = .{ .binder = binder_2, .expr = @fromBackingInt(@as(u32, 103)), .context_anchor = anchor_a } },
+            .kind = .{ .local_proc = .{ .module = .{}, .binder = binder_2, .expr = @fromBackingInt(@as(u32, 103)), .context_anchor = anchor_a } },
             .callable_ty = @fromBackingInt(@as(u32, 0)),
         },
     });

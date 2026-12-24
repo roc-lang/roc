@@ -2505,6 +2505,7 @@ test "ConstStore: build, serialize/relocate, and read back values, fns, strings"
                 .module_idx = 4,
                 .def_idx = @fromBackingInt(@intCast(5)),
                 .kind = .{ .local_proc = .{
+                    .module = target_view,
                     .binder = @fromBackingInt(@intCast(8)),
                     .expr = @fromBackingInt(@intCast(9)),
                     .context_anchor = @fromBackingInt(@intCast(10)),

@@ -364,7 +364,7 @@ const ContentDigester = struct {
                 self.writeU32(@backingInt(procedure.template.template));
             },
             .local_proc => |local| {
-                self.hasher.update(&self.owner.bytes);
+                self.hasher.update(&local.module.bytes);
                 self.writeU32(@backingInt(local.binder));
                 self.writeU32(@backingInt(local.expr));
                 self.writeU32(@backingInt(local.context_anchor));

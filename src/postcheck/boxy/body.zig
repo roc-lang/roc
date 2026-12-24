@@ -839,8 +839,6 @@ pub const Builder = struct {
     /// The generated codec constructors being composed, innermost last
     /// (`codec.composeConstructor`).
     codec_compositions: std.ArrayList(CodecComposition) = .empty,
-    /// Active immutable callable constructions, reserved before capture edges.
-    static_callables: std.ArrayList(StaticCallable) = .empty,
     /// Expressions whose value is built at a row coercion's destination
     /// type rather than their own (design.md "Row Coercion Primitive"), as
     /// their parents read them: for a row-coerced result, the destination of
@@ -1141,7 +1139,6 @@ pub const Builder = struct {
         self.table_demand.deinit(self.allocator);
         self.entry_locals.deinit(self.allocator);
         self.codec_compositions.deinit(self.allocator);
-        self.static_callables.deinit(self.allocator);
         self.join_points.deinit(self.allocator);
         self.join_infos.deinit(self.allocator);
         self.destination_types.deinit(self.allocator);
@@ -6296,15 +6293,6 @@ pub const Builder = struct {
         /// table gives it.
         scope_table: ?Word,
         adapt: ?struct { own_ty: TypeId, use_ty: TypeId } = null,
-        /// Static methods capture only other checked local procedures. Their
-        /// edges are traversed after reserving the callable, never as LIR values.
-        static_scope: ?LocalProcScope = null,
-    };
-
-    const StaticCallable = struct {
-        closure: LocalProcClosure,
-        inputs: []const Word,
-        recipe: Tables.RecipeId,
     };
 
     /// The function value of local procedure `local` used at the function
@@ -6318,7 +6306,7 @@ pub const Builder = struct {
     /// the variables its type does not relate. `site` owns the evidence and
     /// substitution when a dispatch selects an imported body-local method.
     pub fn localProcInstanceValue(self: *Builder, local: checked.LocalProcedureBinding, use_ty: TypeId, evidence: ?[]const static_dispatch.CheckedEvidence, edge: ?checked.LiteralEdge, subst: []const checked.CheckedTypeId, site: ?*const types.ModuleView) Allocator.Error!LocalId {
-        const closure = (try self.localProcClosureAt(local, use_ty, evidence, edge, subst, site, false)) orelse return try self.localProcValue(local);
+        const closure = (try self.localProcClosureAt(local, use_ty, evidence, edge, subst, site)) orelse return try self.localProcValue(local);
         const inputs = closure.inputs;
         const packed_closure = if (try self.allClosed(closure.capture_types))
             try self.packClosure(closure.callee, closure.values, closure.capture_types, inputs)
@@ -6333,53 +6321,32 @@ pub const Builder = struct {
     /// body, which captures no values, as a descriptor's override or a
     /// dictionary holds it. `localProcInstanceValue` gives its arguments.
     pub fn localProcWord(self: *Builder, local: checked.LocalProcedureBinding, use_ty: TypeId, evidence: ?[]const static_dispatch.CheckedEvidence, edge: ?checked.LiteralEdge, subst: []const checked.CheckedTypeId, site: ?*const types.ModuleView) Allocator.Error!Word {
-        const closure = (try self.localProcClosureAt(local, use_ty, evidence, edge, subst, site, true)) orelse try self.localProcClosureWithCaptures(local, true);
+        const closure = (try self.localProcClosureAt(local, use_ty, evidence, edge, subst, site)) orelse try self.localProcClosure(local);
         return .{ .recipe = try self.immortalRecipe(closure) };
     }
 
-    /// The immortal callable recipe of `closure`, adapted to its use's type.
+    /// The immortal callable recipe of `closure`, a method's, adapted to its
+    /// use's type. It holds no captured value, only the callee's table.
     fn immortalRecipe(self: *Builder, closure: LocalProcClosure) Allocator.Error!Tables.RecipeId {
         if (closure.values.len != 0) invariant("an immortal function value captures a value, which methods never do");
         if (self.program.worker(closure.callee).direct) invariant("a function value was built of a local procedure only direct calls reach");
-        const scope = closure.static_scope orelse invariant("a static callable has no producer capture context");
-        const arena = self.program.arena.allocator();
-        const inputs = closure.inputs;
-        for (self.static_callables.items) |active| {
-            if (active.closure.callee != closure.callee or active.closure.static_scope.?.declaration != scope.declaration or
-                !std.meta.eql(active.closure.adapt, closure.adapt) or !std.mem.eql(TypeId, active.closure.capture_types, closure.capture_types) or
-                active.inputs.len != inputs.len) continue;
-            const same_inputs = for (active.inputs, inputs) |a, b| {
-                if (!std.meta.eql(a, b)) break false;
-            } else true;
-            if (same_inputs) return active.recipe;
-        }
-        const reserved = try self.recipes.reserve();
-        try self.static_callables.append(self.allocator, .{ .closure = closure, .inputs = inputs, .recipe = reserved });
-        defer _ = self.static_callables.pop();
-        const worker = self.program.worker(closure.callee).*;
-        const has_table = !self.program.perCall(closure.callee) and inputs.len != 0;
-        const captures = try arena.alloc(Word, worker.captures.len + @intFromBool(has_table));
-        for (worker.captures, closure.capture_types, captures[0..worker.captures.len]) |capture, ty, *word| {
-            const local = (try self.program.localProcBinding(self.module, capture)) orelse
-                invariant("an immortal local method captures invocation-specific data rather than a local procedure");
-            const use_ty = try self.program.substitute(self.allocator, ty, scope.bound);
-            word.* = try self.localProcWord(local, use_ty, null, null, &.{}, null);
-        }
-        if (has_table) captures[worker.captures.len] = try self.tableWord(closure.callee, inputs);
-        const callable = try self.recipes.intern(.{ .callable = .{ .entry = closure.callee, .captures = captures } });
-        const result = if (closure.adapt) |adapt| switch (try self.adaptDictionary(.{ .recipe = callable }, adapt.own_ty, adapt.use_ty)) {
+        const captures: []const Word = if (self.program.perCall(closure.callee) or closure.inputs.len == 0)
+            &.{}
+        else
+            &.{try self.tableWord(closure.callee, closure.inputs)};
+        const callable = try self.recipes.intern(.{ .callable = .{ .entry = closure.callee, .captures = try self.program.arena.allocator().dupe(Word, captures) } });
+        const adapt = closure.adapt orelse return callable;
+        return switch (try self.adaptDictionary(.{ .recipe = callable }, adapt.own_ty, adapt.use_ty)) {
             .recipe => |id| id,
             .static => invariant("an adapted recipe became static"),
-        } else callable;
-        self.recipes.setSame(reserved, result);
-        return reserved;
+        };
     }
 
     /// `localProcInstanceValue`'s closure for a generalized local procedure
     /// whose calls pass its own scheme's instantiation, instantiated at the
     /// use; null for any other local procedure, whose function value is the
     /// one its declaration bound (`localProcClosure`).
-    fn localProcClosureAt(self: *Builder, local: checked.LocalProcedureBinding, use_ty: TypeId, evidence: ?[]const static_dispatch.CheckedEvidence, edge: ?checked.LiteralEdge, subst: []const checked.CheckedTypeId, site: ?*const types.ModuleView, comptime static_captures: bool) Allocator.Error!?LocalProcClosure {
+    fn localProcClosureAt(self: *Builder, local: checked.LocalProcedureBinding, use_ty: TypeId, evidence: ?[]const static_dispatch.CheckedEvidence, edge: ?checked.LiteralEdge, subst: []const checked.CheckedTypeId, site: ?*const types.ModuleView) Allocator.Error!?LocalProcClosure {
         const arena = self.program.arena.allocator();
         const lambda_expr = switch (self.bodies().exprDataKind(local.expr)) {
             .lambda => local.expr,
@@ -6429,10 +6396,8 @@ pub const Builder = struct {
         defer self.allocator.free(related);
         scheme.per_call = false;
         const callee = try self.program.lambdaWorker(scope_worker, lambda_expr, per_call_worker.captures, per_call_worker.capture_types, generic_fn, scheme, null);
-        const values = try arena.alloc(LocalId, if (static_captures) 0 else per_call_worker.captures.len);
-        if (!static_captures) {
-            for (per_call_worker.captures, values) |capture, *value| value.* = self.localProcCapturedValue(scope, capture);
-        }
+        const values = try arena.alloc(LocalId, per_call_worker.captures.len);
+        for (per_call_worker.captures, values) |capture, *value| value.* = self.localProcCapturedValue(scope, capture);
         const own_types = try self.localSchemeOwnTypes(scheme, lambda_ty, related[outer_count..], subst, site);
         defer self.allocator.free(own_types);
         const own_descs = try self.descWords(own_types);
@@ -6462,7 +6427,6 @@ pub const Builder = struct {
             .inputs = inputs,
             .scope_table = scope.table,
             .adapt = .{ .own_ty = procedure_ty, .use_ty = use_ty },
-            .static_scope = if (static_captures) scope else null,
         };
     }
 
@@ -6536,7 +6500,7 @@ pub const Builder = struct {
     pub fn localMethodValue(self: *Builder, node: static_dispatch.EvidenceNode, fn_ty: TypeId) Allocator.Error!LocalId {
         const method = try self.localMethod(node);
         const site = self.view;
-        const declaring = self.program.moduleByIdx(node.target.module_idx);
+        const declaring = self.program.moduleByKey(method.module);
         self.enterSiteView(declaring);
         defer self.leaveSiteView(site.index, site);
         return try self.localProcInstanceValue(method.local, fn_ty, method.evidence, null, method.subst, site);
@@ -6546,21 +6510,22 @@ pub const Builder = struct {
     pub fn localMethodWord(self: *Builder, node: static_dispatch.EvidenceNode, fn_ty: TypeId) Allocator.Error!Word {
         const method = try self.localMethod(node);
         const site = self.view;
-        const declaring = self.program.moduleByIdx(node.target.module_idx);
+        const declaring = self.program.moduleByKey(method.module);
         self.enterSiteView(declaring);
         defer self.leaveSiteView(site.index, site);
         return try self.localProcWord(method.local, fn_ty, method.evidence, null, method.subst, site);
     }
 
-    /// The local procedure a dispatch edge `node` selected, and the edge's
-    /// evidence and substitution of its scheme.
-    fn localMethod(self: *Builder, node: static_dispatch.EvidenceNode) Allocator.Error!struct { local: checked.LocalProcedureBinding, evidence: ?[]const static_dispatch.CheckedEvidence, subst: []const checked.CheckedTypeId } {
+    /// The local procedure a dispatch edge `node` selected, the module that
+    /// declares it, and the edge's evidence and substitution of its scheme.
+    fn localMethod(self: *Builder, node: static_dispatch.EvidenceNode) Allocator.Error!struct { module: checked.ModuleId, local: checked.LocalProcedureBinding, evidence: ?[]const static_dispatch.CheckedEvidence, subst: []const checked.CheckedTypeId } {
         const target = switch (node.target.kind) {
             .local_proc => |target| target,
             .procedure, .structural, .callable_binding => invariant("a local method value names a procedure that is not local"),
         };
         const table = self.view.view.static_dispatch_plans;
         return .{
+            .module = target.module,
             .local = .{ .binder = target.binder, .expr = target.expr, .dispatch_scope = target.dispatch_scope },
             .evidence = switch (node.nested) {
                 .resolved => table.nestedEvidence(node),
@@ -7179,10 +7144,6 @@ pub const Builder = struct {
     /// checker makes visible wherever the procedure is, and the scope it was
     /// declared in, whose descriptors and dictionaries this body holds.
     fn localProcClosure(self: *Builder, local: checked.LocalProcedureBinding) Allocator.Error!LocalProcClosure {
-        return try self.localProcClosureWithCaptures(local, false);
-    }
-
-    fn localProcClosureWithCaptures(self: *Builder, local: checked.LocalProcedureBinding, comptime static_captures: bool) Allocator.Error!LocalProcClosure {
         const lambda_expr = switch (self.bodies().exprDataKind(local.expr)) {
             .lambda => local.expr,
             .closure => self.bodies().exprDataOf(local.expr, .closure).lambda,
@@ -7191,10 +7152,8 @@ pub const Builder = struct {
         const scope = try self.localProcWorker(local, try self.localProcDeclaration(lambda_expr));
         const target = scope.worker;
         const target_worker = self.program.worker(target).*;
-        const values = try self.program.arena.allocator().alloc(LocalId, if (static_captures) 0 else target_worker.captures.len);
-        if (!static_captures) {
-            for (target_worker.captures, values) |capture, *value| value.* = self.localProcCapturedValue(scope, capture);
-        }
+        const values = try self.program.arena.allocator().alloc(LocalId, target_worker.captures.len);
+        for (target_worker.captures, values) |capture, *value| value.* = self.localProcCapturedValue(scope, capture);
         // A procedure whose calls pass its table captures none.
         const inputs: []const Word = if (self.program.perCall(target)) &.{} else try self.lambdaInputs(target, scope.table, &.{});
         return .{
@@ -7203,7 +7162,6 @@ pub const Builder = struct {
             .capture_types = target_worker.capture_types,
             .inputs = inputs,
             .scope_table = scope.table,
-            .static_scope = if (static_captures) scope else null,
         };
     }
 
@@ -10522,11 +10480,10 @@ pub const Builder = struct {
     /// A function value: an erased callable of the lambda's worker, whose
     /// captures hold the captured values and this worker's descriptors.
     pub fn lowerClosure(self: *Builder, expr_id: ExprId, lambda_expr: ExprId, captures: []const PatternId) Allocator.Error!void {
-        // rejectCapturingMethods removes methods that transitively capture
-        // invocation-specific values before the registry records a target.
-        // Only that checked proof authorizes immutable capture edges here.
+        // A method captures nothing (design.md "Methods Never Capture"), so
+        // its function value is immortal.
         if (try self.program.localMethodBinding(self.module, lambda_expr)) |method| {
-            const closure = try self.localProcClosureWithCaptures(method, true);
+            const closure = try self.localProcClosure(method);
             return try self.pushValue(try self.materialize(.{ .recipe = try self.immortalRecipe(closure) }));
         }
         const made = try self.closureWorker(expr_id, lambda_expr, captures);

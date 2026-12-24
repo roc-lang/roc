@@ -926,6 +926,7 @@ fn writeMethodTarget(
             writeU32(hasher, @backingInt(procedure.template.template));
         },
         .local_proc => |local| {
+            writeEvidenceModule(hasher, &local.module.bytes, site_names);
             writeU32(hasher, @backingInt(local.binder));
             writeU32(hasher, @backingInt(local.expr));
         },

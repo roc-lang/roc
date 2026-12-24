@@ -1011,7 +1011,6 @@ pub const OmittedField = struct { module: ModuleIndex, expr: ExprId, name: types
 pub const ExprKey = struct { module: ModuleIndex, expr: ExprId };
 
 /// A pattern binder by its module in this lowering.
-pub const BinderKey = struct { module: ModuleIndex, binder: BinderId };
 
 /// A procedure template by its module in this lowering.
 pub const TemplateKey = struct { module: ModuleIndex, template: checked_names.CheckedProcedureTemplateId };
@@ -1082,8 +1081,6 @@ pub const Program = struct {
     /// The program-local source file of each module, by module index.
     source_files: []u32 = &.{},
     lowering_module_ids: []LIR.LoweringModuleId = &.{},
-    /// Modules by the checker's `module_idx`.
-    by_module_idx: std.AutoHashMapUnmanaged(u32, ModuleIndex) = .empty,
     /// The constant store plans and stored types of the compile-time roots
     /// this lowering evaluates (`ConstSchema`).
     const_schema: ConstSchema = .{},
@@ -1126,8 +1123,6 @@ pub const Program = struct {
     local_scopes: std.AutoHashMapUnmanaged(ExprKey, checked.DispatchScopeId) = .empty,
     /// The lambda and closure expressions local procedures bind.
     local_procs: std.AutoHashMapUnmanaged(ExprKey, void) = .empty,
-    /// Each local procedure by the binder that binds it.
-    local_proc_bindings: std.AutoHashMapUnmanaged(BinderKey, checked.LocalProcedureBinding) = .empty,
     /// Method declarations are immutable callables, unlike ordinary closures.
     local_method_bindings: std.AutoHashMapUnmanaged(ExprKey, checked.LocalProcedureBinding) = .empty,
     /// `nominalOverrides` of each nominal type asked about.
@@ -1219,7 +1214,6 @@ pub const Program = struct {
             switch (target.kind) {
                 .local_proc => |local| {
                     try program.local_procs.put(allocator, .{ .module = view.index, .expr = local.expr }, {});
-                    try program.local_proc_bindings.put(allocator, .{ .module = view.index, .binder = local.binder }, .{ .binder = local.binder, .expr = local.expr, .dispatch_scope = local.dispatch_scope });
                     const binding: checked.LocalProcedureBinding = .{ .binder = local.binder, .expr = local.expr, .dispatch_scope = local.dispatch_scope };
                     try program.local_method_bindings.put(allocator, .{ .module = view.index, .expr = local.expr }, binding);
                     switch (bodies.exprDataKind(local.expr)) {
@@ -1243,7 +1237,6 @@ pub const Program = struct {
                 .local_param, .local_value, .local_mutable_version, .pattern_binder, .selected_hoisted_const, .top_level_const, .imported_const, .top_level_proc, .imported_proc, .hosted_proc, .platform_required_declaration, .platform_required_checked_error, .platform_required_const, .platform_required_proc, .promoted_top_level_proc => continue,
             };
             try program.local_procs.put(allocator, .{ .module = view.index, .expr = local.expr }, {});
-            try program.local_proc_bindings.put(allocator, .{ .module = view.index, .binder = local.binder }, local);
             switch (bodies.exprDataKind(local.expr)) {
                 .closure => try program.local_procs.put(allocator, .{ .module = view.index, .expr = bodies.exprDataOf(local.expr, .closure).lambda }, {}),
                 .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => {},
@@ -1259,11 +1252,6 @@ pub const Program = struct {
     pub fn localScope(self: *Program, module_index: ModuleIndex, expr: ExprId) Allocator.Error!?checked.DispatchScopeId {
         try self.indexBodyMetadata(module_index);
         return self.local_scopes.get(.{ .module = module_index, .expr = expr });
-    }
-
-    pub fn localProcBinding(self: *Program, module_index: ModuleIndex, binder: BinderId) Allocator.Error!?checked.LocalProcedureBinding {
-        try self.indexBodyMetadata(module_index);
-        return self.local_proc_bindings.get(.{ .module = module_index, .binder = binder });
     }
 
     pub fn localMethodBinding(self: *Program, module_index: ModuleIndex, expr: ExprId) Allocator.Error!?checked.LocalProcedureBinding {
@@ -1919,7 +1907,6 @@ pub const Program = struct {
         self.scope_conversions.types.deinit(self.allocator);
         if (self.list_methods) |*methods| methods.deinit(self.allocator);
         self.list_item_slots.deinit(self.allocator);
-        self.by_module_idx.deinit(self.allocator);
         self.exported_bindings.deinit(self.allocator);
         self.callable_eval_by_pattern.deinit(self.allocator);
         self.platform_identities.deinit(self.allocator);
@@ -1934,7 +1921,6 @@ pub const Program = struct {
         self.allocator.free(self.body_indexed);
         self.local_scopes.deinit(self.allocator);
         self.local_procs.deinit(self.allocator);
-        self.local_proc_bindings.deinit(self.allocator);
         self.local_method_bindings.deinit(self.allocator);
         self.sites_by_expr.deinit(self.allocator);
         self.default_first_sites.deinit(self.allocator);
@@ -2015,11 +2001,6 @@ pub const Program = struct {
         const root = self.module(binding.module).view.callable_eval_templates.templates[@backingInt(binding.template)].root;
         return self.wrapper_by_root.get(.{ .module = binding.module, .root = root }) orelse
             invariant("a callable-eval binding's root has no entry wrapper");
-    }
-
-    pub fn moduleByIdx(self: *const Program, idx: u32) *const types.ModuleView {
-        const index = self.by_module_idx.get(idx) orelse invariant("a checked target named a module index outside this lowering");
-        return self.modules.get(index);
     }
 
     pub fn sourceLoc(self: *const Program, index: ModuleIndex, region: base.Region) base.SourceLoc {
@@ -4823,7 +4804,7 @@ pub const Program = struct {
                 const owner = self.moduleByKey(required.artifact);
                 break :blk .{ .module = owner.index, .body = owner.view.top_level_procedure_bindings.bindings.items()[@backingInt(required.procedure_binding)].body };
             },
-            .hosted => |hosted| .{ .module = self.moduleByIdx(hosted.module_idx).index, .body = .{ .direct_template = .{ .proc_value = hosted.proc, .template = .{ .checked = hosted.template } } } },
+            .hosted => |hosted| .{ .module = self.moduleByKey(checked_names.procedureValueModuleDigest(hosted.proc)).index, .body = .{ .direct_template = .{ .proc_value = hosted.proc, .template = .{ .checked = hosted.template } } } },
         };
     }
 
@@ -5642,7 +5623,6 @@ pub fn addSchemaModules(program: *Program, views: []const checked.ImportedModule
 fn indexModules(program: *Program, first: usize) Allocator.Error!void {
     const allocator = program.allocator;
     for (program.modules.views.items[first..]) |view| {
-        try program.by_module_idx.put(allocator, view.view.module_identity.module_idx, view.index);
         for (view.view.exported_procedure_bindings.bindings) |*binding| {
             try program.exported_bindings.put(allocator, .{ .module = view.index, .def = binding.binding.def, .pattern = binding.binding.pattern }, binding);
         }
@@ -5928,14 +5908,15 @@ fn seedUnitWorkers(program: *Program) Allocator.Error!void {
             // "Loop Step Slots").
             if (program.returnsIterator(worker)) _ = try program.reuseVariant(worker, .slot);
         }
-        var seeded_local_procedures: collections.DenseMapUnmanaged(ExprId, void) = .empty;
-        defer seeded_local_procedures.deinit(program.allocator);
+        // Several entries may name one method.
+        var seeded_methods: collections.DenseMapUnmanaged(ExprId, void) = .empty;
+        defer seeded_methods.deinit(program.allocator);
         for (view.view.method_registry.entries.items()) |entry| {
             const target = entry.target orelse continue;
             const template = switch (target.kind) {
                 .procedure => |procedure| procedure.template,
                 .local_proc => |local| {
-                    try seedLocalMethod(program, view, local.expr, &seeded_local_procedures);
+                    if (!(try seeded_methods.getOrPut(program.allocator, local.expr)).found_existing) try seedLocalMethod(program, view, local.expr);
                     continue;
                 },
                 .structural, .callable_binding => continue,
@@ -5970,47 +5951,34 @@ fn seedUnitWorkers(program: *Program) Allocator.Error!void {
 /// in a declaration context. A caller of the declaring function in another
 /// module builds one when a dictionary it passes calls the method, as a
 /// lambda of the function's own worker capturing the instantiation of the
-/// method's scheme (`Builder.localProcDeclaration`), and with it the other
-/// local procedures the method refers to. `seeded` holds the local procedures
-/// of `view` already set up, so each is visited once however many methods
-/// refer to it.
-fn seedLocalMethod(program: *Program, view: *const types.ModuleView, method: ExprId, seeded: *collections.DenseMapUnmanaged(ExprId, void)) Allocator.Error!void {
+/// method's scheme (`Builder.localProcDeclaration`). Another local procedure
+/// the method refers to is built by the method's own body.
+fn seedLocalMethod(program: *Program, view: *const types.ModuleView, method: ExprId) Allocator.Error!void {
     const bodies = view.bodies();
-    var pending: std.ArrayList(ExprId) = .empty;
-    defer pending.deinit(program.allocator);
-    try pending.append(program.allocator, method);
-    while (pending.pop()) |procedure| {
-        if ((try seeded.getOrPut(program.allocator, procedure)).found_existing) continue;
-        if (try program.hasError(view.index, bodies.exprType(procedure))) continue;
-        const site_index = (try program.nestedProcSite(view.index, procedure)) orelse
-            invariant("a local procedure has no nested procedure site");
-        const site = view.view.nested_proc_sites.sites.items()[site_index];
-        // A default's own local procedures are reached only in its body.
-        const owner = switch (site.owner) {
-            .template => |ref| ref,
-            .default_root => continue,
-        };
-        if (try templateRejected(program, view, view.view.checked_procedure_templates.get(owner.template))) continue;
-        for (try program.siteCaptures(view.index, procedure)) |capture| {
-            const local = (try program.localProcBinding(view.index, capture)) orelse continue;
-            try pending.append(program.allocator, local.expr);
-        }
-        // A procedure only direct calls reach has no function value.
-        if (site.direct_calls_only) continue;
-        // Its own scheme is the only generalized local it stands in, so the
-        // template's scope is its whole scope (`Body.localProcWorker`).
-        switch (site.lexical_scope) {
-            .root => {},
-            .generalized => |scope| if (try program.localScope(view.index, procedure) != scope)
-                invariant("a local type's method is declared in a generalized local"),
-        }
-        const lambda_expr = if (bodies.exprDataKind(procedure) == .closure) bodies.exprDataOf(procedure, .closure).lambda else procedure;
-        const outer = try program.templateRefScope(owner);
-        var builder = try Body.Builder.init(program, outer);
-        defer builder.deinit();
-        _ = try builder.storedLambdaWorker(outer, lambda_expr, false);
-        _ = try builder.storedLambdaWorker(outer, lambda_expr, true);
+    if (try program.hasError(view.index, bodies.exprType(method))) return;
+    const site_index = (try program.nestedProcSite(view.index, method)) orelse
+        invariant("a local procedure has no nested procedure site");
+    const site = view.view.nested_proc_sites.sites.items()[site_index];
+    // A default's own local procedures are reached only in its body.
+    const owner = switch (site.owner) {
+        .template => |ref| ref,
+        .default_root => return,
+    };
+    if (try templateRejected(program, view, view.view.checked_procedure_templates.get(owner.template))) return;
+    if (site.direct_calls_only) invariant("a method is a local procedure only direct calls reach");
+    // Its own scheme is the only generalized local it stands in, so the
+    // template's scope is its whole scope (`Body.localProcWorker`).
+    switch (site.lexical_scope) {
+        .root => {},
+        .generalized => |scope| if (try program.localScope(view.index, method) != scope)
+            invariant("a local type's method is declared in a generalized local"),
     }
+    const lambda_expr = if (bodies.exprDataKind(method) == .closure) bodies.exprDataOf(method, .closure).lambda else method;
+    const outer = try program.templateRefScope(owner);
+    var builder = try Body.Builder.init(program, outer);
+    defer builder.deinit();
+    _ = try builder.storedLambdaWorker(outer, lambda_expr, false);
+    _ = try builder.storedLambdaWorker(outer, lambda_expr, true);
 }
 
 /// Set up the workers the stored function values of `view`'s compile-time
