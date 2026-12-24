@@ -61,70 +61,43 @@ pub const headerpad: u32 = 0x1000;
 
 const prov_section = "__roc_prov";
 const tramp_section = "__roc_tramp";
-/// The room in `__TEXT` a patch link writes the executable's unwind tables
-/// into (`PatchLink.zig`).
+/// The room in `__TEXT` for the unwind tables a patch link rebuilds
+/// (`PatchLink.zig`): zero-fill, so it takes addresses and no bytes of the
+/// host's file. Only the host's own unwind tables follow it, which the
+/// rebuilt ones replace.
 pub const unwind_section = "__roc_unwind";
+/// The room's size, which holds the tables of every program an executable
+/// can describe, so a host serves them all. An `__unwind_info` entry names a
+/// function's FDE by a 24-bit offset in `__eh_frame`
+/// (`UnwindInfo.max_fde_offset`), so all the records but the last end within
+/// that, and there are no more functions than FDEs of the smallest size fit
+/// in it, each with an entry in `__unwind_info`. The host's own part of
+/// `__unwind_info` fits in the addresses of the host's own table, after the
+/// room.
+///
+/// The linker orders the sections of `__TEXT` by the input that has each
+/// first, with the unwind tables last. So the room is the only section of an
+/// object of its own (`unwindRoomObject`), which is no argument of the link:
+/// the generated object, the last argument, names it as a framework to link,
+/// and the linker loads what objects name only after every argument and
+/// after compiling the bitcode among them.
+pub const unwind_room_size: u64 = room: {
+    const records: u64 = @as(u64, UnwindInfo.max_fde_offset) + 1;
+    const functions = std.math.divCeil(u64, records, eh_frame.min_fde_size) catch unreachable; // an FDE is never empty
+    break :room std.mem.alignForward(u64, records + UnwindInfo.appSize(functions), 1 << unwind_room_align);
+};
+const unwind_room_align = 3;
 /// The code section that anchors the host's `__unwind_info` (`linkObject`).
 const unwind_anchor_section = "__roc_unw_anchor";
 const unwind_anchor_size = 4;
 const compact_unwind_entry_size = 32;
-
-/// The unwind room's size is a class: 64 KiB times a power of 4. The room
-/// holds the host's own tables (`hostUnwindNeed`), and what they leave
-/// (`View.unwindCapacity`) holds the program's. A host's key names its
-/// class, which is `first_unwind_class` for every program whose tables
-/// (`PatchLink.Program.unwind_need`) fit beside the host's there, so the
-/// host is found or linked before the program is compiled, and one link of
-/// it serves them all. A larger program takes the smallest class that holds
-/// both.
-pub const UnwindClass = u4;
-/// The largest class, whose 4 GiB room is as far as a Mach-O section's
-/// 32-bit file offset reaches.
-pub const max_unwind_class: UnwindClass = 8;
-/// The class every host is linked at first: a 1 MiB room, which holds the
-/// tables of over ten thousand functions. What a program leaves of it is
-/// zeros in its executable.
-pub const first_unwind_class: UnwindClass = 2;
-
-/// The size of the room of `class`.
-pub fn unwindClassSize(class: UnwindClass) u64 {
-    std.debug.assert(class <= max_unwind_class);
-    return @as(u64, 64 << 10) << (2 * @as(u6, class));
-}
-
-/// The smallest class from `first_unwind_class` whose room holds `need`
-/// bytes, or null when none does.
-pub fn unwindClass(need: u64) ?UnwindClass {
-    var class = first_unwind_class;
-    while (unwindClassSize(class) < need) {
-        if (class == max_unwind_class) return null;
-        class += 1;
-    }
-    return class;
-}
-
-/// The room a linked host needs for its own unwind tables, at most, in a
-/// patch link: its `__eh_frame` records, 4-aligned, and its part of the
-/// rebuilt `__unwind_info` (`UnwindInfo.hostSize`), rounded to the room's
-/// 8-byte alignment, which a patch link's leftover room header keeps. It
-/// does not depend on the room's size, which `linkObject` places after the
-/// host's code.
-pub fn hostUnwindNeed(exe: []const u8) FinishError!u64 {
-    var parsed: Executable.Parsed = undefined;
-    const image = parsed.parse(exe) catch return error.UnexpectedHostLayout;
-    const tables = image.unwindTables() orelse return error.UnexpectedHostLayout;
-    const host_unwind = UnwindInfo.parse(exe[tables.unwind_info.offset..][0..@intCast(tables.unwind_info.size)]) catch return error.UnexpectedHostLayout;
-    var records_end: u64 = 0;
-    if (tables.eh_frame) |section| {
-        records_end = eh_frame_link.recordsEnd(exe[section.offset..][0..@intCast(section.size)]) orelse return error.UnexpectedHostLayout;
-    }
-    return std.mem.alignForward(u64, std.mem.alignForward(u64, records_end, 4) + UnwindInfo.hostSize(host_unwind), 8);
-}
+/// The section of Objective-C method names (`linkObject`).
+const method_names_section = "__objc_methname";
 
 /// The generated object of a host link, for arm64 or x86_64. `provides` and
-/// `keep` must be sorted and distinct. `unwind_reserve` is the size of the
-/// room in `__TEXT` for the unwind tables.
-pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, keep: []const []const u8, unwind_reserve: u64) Allocator.Error![]u8 {
+/// `keep` must be sorted and distinct. It is the last argument of the link,
+/// and links the unwind room (`unwind_room_size`).
+pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, keep: []const []const u8) Allocator.Error![]u8 {
     const trampoline_size = trampolineSize(arm64);
     var procedures: u32 = 0;
     var data_size: u64 = 0;
@@ -157,10 +130,6 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, 
         section_count += 1;
         data_prov_ordinal = @intCast(section_count);
     }
-    // The unwind room: zeros, which the host's own unwind tables never
-    // reference.
-    specs[section_count] = .{ .segname = "__TEXT", .sectname = unwind_section, .size = unwind_reserve, .flags = macho.S_ATTR_NO_DEAD_STRIP, .@"align" = 3 };
-    section_count += 1;
     // A trap with a compact unwind entry that says it has no frame to
     // unwind: the linker writes `__unwind_info` only for an executable with
     // such an entry, and a patch link rebuilds the host's table, so the
@@ -171,6 +140,11 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, 
     specs[section_count] = .{ .segname = "__LD", .sectname = "__compact_unwind", .size = compact_unwind_entry_size, .flags = macho.S_ATTR_DEBUG, .@"align" = 3 };
     section_count += 1;
     const compact_unwind_ordinal: u8 = @intCast(section_count);
+    // The linker makes method names of its own for a host that calls
+    // Objective-C methods through `objc_msgSend$` stubs, and orders their
+    // section after every input's unless an input has it too.
+    specs[section_count] = .{ .segname = "__TEXT", .sectname = method_names_section, .size = 0, .flags = macho.S_CSTRING_LITERALS, .@"align" = 0 };
+    section_count += 1;
     const sections = specs[0..section_count];
 
     const header_size: usize = 32;
@@ -178,7 +152,7 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, 
     const symtab_size: usize = 24;
     const dysymtab_size: usize = 80;
     const build_version_size: usize = 24;
-    const commands_size = segment_size + symtab_size + dysymtab_size + build_version_size;
+    const commands_size = segment_size + symtab_size + dysymtab_size + build_version_size + unwind_room_option.len;
     const contents_offset = header_size + commands_size;
     // Sections contiguous in one address space, each 16-aligned.
     var addrs: [6]u64 = undefined;
@@ -206,7 +180,7 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, 
     std.mem.writeInt(u32, bytes[4..8], if (arm64) macho.CPU_TYPE_ARM64 else macho.CPU_TYPE_X86_64, .little);
     std.mem.writeInt(u32, bytes[8..12], if (arm64) 0 else cpu_subtype_x86_64_all, .little);
     std.mem.writeInt(u32, bytes[12..16], macho.MH_OBJECT, .little);
-    std.mem.writeInt(u32, bytes[16..20], 4, .little);
+    std.mem.writeInt(u32, bytes[16..20], 5, .little);
     std.mem.writeInt(u32, bytes[20..24], @intCast(commands_size), .little);
 
     var at: usize = header_size;
@@ -262,6 +236,8 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, 
     std.mem.writeInt(u32, bytes[at + 12 ..][0..4], macos_11, .little);
     std.mem.writeInt(u32, bytes[at + 16 ..][0..4], macos_11, .little);
     at += build_version_size;
+    @memcpy(bytes[at..][0..unwind_room_option.len], &unwind_room_option);
+    at += unwind_room_option.len;
     std.debug.assert(at == contents_offset);
 
     // Windows trap until a build fills them; trampolines branch, each
@@ -365,6 +341,66 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, 
     return try out.toOwnedSlice(allocator);
 }
 
+/// The framework the generated object links for the unwind room, which holds
+/// `unwindRoomObject` in the directory the link searches frameworks in.
+pub const unwind_room_framework = "roc_unwind_room";
+
+/// The load command that names `unwind_room_framework` as one to link.
+const unwind_room_option = option: {
+    const strings = "-framework\x00" ++ unwind_room_framework ++ "\x00";
+    // The command, its size and the count of strings, then the strings.
+    const size = std.mem.alignForward(usize, 3 * @sizeOf(u32) + strings.len, 8);
+    var bytes: [size]u8 = @splat(0);
+    std.mem.writeInt(u32, bytes[0..4], @backingInt(macho.LC.LINKER_OPTION), .little);
+    std.mem.writeInt(u32, bytes[4..8], size, .little);
+    std.mem.writeInt(u32, bytes[8..12], 2, .little);
+    @memcpy(bytes[12..][0..strings.len], strings);
+    break :option bytes;
+};
+
+/// The object of the host's link that holds the unwind room and nothing
+/// else.
+pub fn unwindRoomObject(arm64: bool) [unwind_room_object_size]u8 {
+    var bytes: [unwind_room_object_size]u8 = @splat(0);
+    const header: macho.mach_header_64 = .{
+        .cputype = if (arm64) macho.CPU_TYPE_ARM64 else macho.CPU_TYPE_X86_64,
+        .cpusubtype = if (arm64) 0 else cpu_subtype_x86_64_all,
+        .filetype = macho.MH_OBJECT,
+        .ncmds = 1,
+        .sizeofcmds = @sizeOf(macho.segment_command_64) + @sizeOf(macho.section_64),
+    };
+    const segment: macho.segment_command_64 = .{
+        .cmdsize = header.sizeofcmds,
+        .segname = @splat(0),
+        .vmsize = unwind_room_size,
+        .maxprot = .{ .READ = true },
+        .initprot = .{ .READ = true },
+        .nsects = 1,
+    };
+    const section: macho.section_64 = .{
+        .sectname = sectionName(unwind_section),
+        .segname = sectionName("__TEXT"),
+        .size = unwind_room_size,
+        .@"align" = unwind_room_align,
+        .flags = macho.S_ZEROFILL | macho.S_ATTR_NO_DEAD_STRIP,
+    };
+    var at: usize = 0;
+    inline for (.{ header, segment, section }) |part| {
+        @memcpy(bytes[at..][0..@sizeOf(@TypeOf(part))], std.mem.asBytes(&part));
+        at += @sizeOf(@TypeOf(part));
+    }
+    std.debug.assert(at == bytes.len);
+    return bytes;
+}
+
+const unwind_room_object_size = @sizeOf(macho.mach_header_64) + @sizeOf(macho.segment_command_64) + @sizeOf(macho.section_64);
+
+fn sectionName(name: []const u8) [16]u8 {
+    var bytes: [16]u8 = @splat(0);
+    @memcpy(bytes[0..name.len], name);
+    return bytes;
+}
+
 const brk_instruction: u32 = 0xd420_0000;
 const b_instruction: u32 = 0x1400_0000;
 const int3_instruction: u8 = 0xcc;
@@ -375,7 +411,7 @@ const macho_platform_macos: u32 = 1;
 const macos_11: u32 = 0x000b_0000;
 
 /// The record format; bumped whenever `finish`'s output changes.
-pub const format_version: u32 = 5;
+pub const format_version: u32 = 6;
 const magic = "RHSM".*;
 
 /// One symbol the app region may import, as the host provides it.
@@ -435,10 +471,6 @@ const Trailer = extern struct {
     /// The host's `__eh_frame` records, moved to the unwind room's start.
     eh_records_offset: u64,
     eh_records_size: u64,
-    /// The unwind room, and how much of it the host's own tables take
-    /// (`hostUnwindNeed`), which can be more than the room.
-    unwind_room_size: u64,
-    host_unwind_need: u64,
     total_size: u64,
     /// BLAKE3 of the host's bytes: what identifies the host in a link's
     /// build id, whatever compiler or key produced it.
@@ -465,9 +497,8 @@ pub fn appDataSegment(exe: Executable) usize {
 const max_opcode_segment = 15;
 
 /// Make the host executable LLD linked from `linkObject(provides, keep)` and
-/// the platform's inputs into a host record, whose unwind room is the size
-/// of `unwind_class`.
-pub fn finish(allocator: Allocator, exe: []const u8, provides: []const Provide, keep: []const []const u8, unwind_class: UnwindClass) FinishError![]align(16) u8 {
+/// the platform's inputs into a host record.
+pub fn finish(allocator: Allocator, exe: []const u8, provides: []const Provide, keep: []const []const u8) FinishError![]align(16) u8 {
     var parsed: Executable.Parsed = undefined;
     const image = parsed.parse(exe) catch return error.UnexpectedHostLayout;
     if (image.code_signature != null) return error.UnexpectedHostLayout;
@@ -534,11 +565,10 @@ pub fn finish(allocator: Allocator, exe: []const u8, provides: []const Provide, 
     // The unwind tables a patch link rebuilds in the unwind room: the
     // host's `__eh_frame` records move to the room's start, which they must
     // reach. Every link of the host moves them to the same place, so the
-    // record holds them moved, and what of the room they and the host's
-    // part of `__unwind_info` leave.
+    // record holds them moved.
     const tables = image.unwindTables() orelse return error.UnexpectedHostLayout;
-    if (tables.room.size != unwindClassSize(unwind_class)) return error.UnexpectedHostLayout;
-    const host_unwind_need = try hostUnwindNeed(exe);
+    if (tables.room.size != unwind_room_size or !image.textEndsInUnwindTables(tables)) return error.UnexpectedHostLayout;
+    _ = UnwindInfo.parse(exe[tables.unwind_info.offset..][0..@intCast(tables.unwind_info.size)]) catch return error.UnexpectedHostLayout;
     const moved_records: []u8 = if (tables.eh_frame) |section| moved: {
         const bytes = exe[section.offset..][0..@intCast(section.size)];
         const moved = try allocator.dupe(u8, bytes[0 .. eh_frame_link.recordsEnd(bytes) orelse return error.UnexpectedHostLayout]);
@@ -652,8 +682,6 @@ pub fn finish(allocator: Allocator, exe: []const u8, provides: []const Provide, 
         .page_hashes_offset = page_hashes_offset,
         .eh_records_offset = eh_records_offset,
         .eh_records_size = moved_records.len,
-        .unwind_room_size = tables.room.size,
-        .host_unwind_need = host_unwind_need,
         .total_size = total,
         .host_digest = host_digest,
     };
@@ -746,15 +774,6 @@ pub const View = struct {
     /// room, where every link puts them.
     pub fn ehRecords(self: View) []const u8 {
         return self.bytes[@intCast(self.trailer.eh_records_offset)..][0..@intCast(self.trailer.eh_records_size)];
-    }
-    /// How much of the unwind room the host's own tables take.
-    pub fn hostUnwindNeed(self: View) u64 {
-        return self.trailer.host_unwind_need;
-    }
-    /// How much of the unwind room the host's own tables leave for the
-    /// program's (`PatchLink.Program.unwind_need`).
-    pub fn unwindCapacity(self: View) u64 {
-        return self.trailer.unwind_room_size -| self.trailer.host_unwind_need;
     }
     /// The SHA-256 of each page (`pageSize`) of `segments()`.
     pub fn pageHashes(self: View) []const [32]u8 {
@@ -1022,19 +1041,62 @@ pub const Executable = struct {
     };
 
     /// The host's `__TEXT,__unwind_info`, its `__TEXT,__eh_frame` when it
-    /// has one, and the unwind room (`unwind_section`), each with its
-    /// contents in the file; null without the table or the room.
+    /// has one, each with its contents in the file, and the unwind room
+    /// (`unwind_section`), which has none; null without the table or the
+    /// room.
     pub fn unwindTables(self: Executable) ?UnwindTables {
         var unwind_info: ?Section = null;
         var eh_frame_section: ?Section = null;
         var room: ?Section = null;
         for (self.sections) |section| {
-            if (!std.mem.eql(u8, section.segname, "__TEXT") or section.offset == 0) continue;
+            if (section.segment != self.text) continue;
+            if (section.offset == 0) {
+                if (std.mem.eql(u8, section.sectname, unwind_section)) room = section;
+                continue;
+            }
             if (std.mem.eql(u8, section.sectname, "__unwind_info")) unwind_info = section;
             if (std.mem.eql(u8, section.sectname, "__eh_frame")) eh_frame_section = section;
-            if (std.mem.eql(u8, section.sectname, unwind_section)) room = section;
         }
         return .{ .unwind_info = unwind_info orelse return null, .eh_frame = eh_frame_section, .room = room orelse return null };
+    }
+
+    /// The offset in the file of the unwind room's address: where a patch
+    /// link writes the rebuilt tables.
+    pub fn roomOffset(self: Executable, tables: UnwindTables) u64 {
+        const text = self.segments[self.text];
+        return text.fileoff + (tables.room.addr - text.vmaddr);
+    }
+
+    /// Whether a patch link can end `__TEXT` with the unwind tables it
+    /// writes at the room's address: only the tables they replace follow the
+    /// room, every other section of `__TEXT` lies before it, as far into the
+    /// file as into the segment, and every later segment lies past `__TEXT`
+    /// on pages of its own, so it can move in the file by whole pages.
+    pub fn textEndsInUnwindTables(self: Executable, tables: UnwindTables) bool {
+        const text = self.segments[self.text];
+        for (self.sections) |section| {
+            if (section.segment != self.text or section.header_offset == tables.room.header_offset) continue;
+            if (section.header_offset == tables.unwind_info.header_offset) continue;
+            if (tables.eh_frame) |eh_frame_section| if (section.header_offset == eh_frame_section.header_offset) continue;
+            if (section.size == 0) {
+                if (section.addr > tables.room.addr) return false;
+                continue;
+            }
+            if (section.addr < text.vmaddr or !fits(tables.room.addr, section.addr, section.size)) return false;
+            if (section.offset < text.fileoff or section.offset - text.fileoff != section.addr - text.vmaddr) return false;
+        }
+        const page_size = pageSize(self.arm64);
+        if (self.linkedit != self.segments.len - 1) return false;
+        if (!fits(text.vmaddr + text.vmsize, tables.room.addr, tables.room.size)) return false;
+        for (self.segments, 0..) |segment, index| {
+            if (index < self.text) {
+                if (segment.filesize != 0) return false;
+            } else if (index > self.text) {
+                if (segment.vmaddr < text.vmaddr + text.vmsize) return false;
+                if (segment.fileoff < text.fileoff + text.filesize or segment.fileoff % page_size != 0) return false;
+            }
+        }
+        return (text.fileoff + text.filesize) % page_size == 0;
     }
 
     /// The end of the last `__LINKEDIT` piece other than the signature.
@@ -1084,7 +1146,7 @@ test "the host link object defines windows and trampolines" {
     const object = try linkObject(allocator, true, &.{
         .{ .name = "roc_config", .kind = .data, .size = 24 },
         .{ .name = "roc_main_for_host", .kind = .procedure, .size = 0 },
-    }, &.{ "memcpy", "roc_alloc" }, 64);
+    }, &.{ "memcpy", "roc_alloc" });
     defer allocator.free(object);
     // The object is a Mach-O relocatable the image converter reads: the
     // windows are its exports, the trampolines' targets its imports.
@@ -1109,7 +1171,7 @@ test "the host link object defines windows and trampolines" {
     // On x86_64 the windows trap with int3, the trampolines jump.
     const x86_object = try linkObject(allocator, false, &.{
         .{ .name = "roc_main_for_host", .kind = .procedure, .size = 0 },
-    }, &.{ "memcpy", "roc_alloc" }, 64);
+    }, &.{ "memcpy", "roc_alloc" });
     defer allocator.free(x86_object);
     const x86_image = try UnitImage.build(allocator, &.{x86_object}, .{ .keep_debug = false, .atoms = .whole });
     defer allocator.free(x86_image);
@@ -1124,14 +1186,14 @@ test "the host link object defines windows and trampolines" {
     try std.testing.expectEqual(@as(i64, -4), alloc_site.addend);
 }
 
-test "every program takes the first unwind class until its tables outgrow it" {
-    const first = unwindClassSize(first_unwind_class);
-    try std.testing.expectEqual(@as(u64, 1 << 20), first);
-    try std.testing.expectEqual(@as(?UnwindClass, first_unwind_class), unwindClass(0));
-    try std.testing.expectEqual(@as(?UnwindClass, first_unwind_class), unwindClass(first));
-    try std.testing.expectEqual(@as(?UnwindClass, first_unwind_class + 1), unwindClass(first + 1));
-    try std.testing.expectEqual(@as(?UnwindClass, max_unwind_class), unwindClass(unwindClassSize(max_unwind_class)));
-    try std.testing.expectEqual(@as(?UnwindClass, null), unwindClass(unwindClassSize(max_unwind_class) + 1));
+test "the unwind room holds the tables of the largest program an executable describes" {
+    // The records up to the last FDE an entry can name, and an entry for
+    // each FDE of the smallest size among them.
+    const records: u64 = 1 << 24;
+    const functions = records / 24 + 1;
+    try std.testing.expect(unwind_room_size >= records + UnwindInfo.appSize(functions));
+    try std.testing.expect(unwind_room_size < 2 * records);
+    try std.testing.expectEqual(@as(u64, 0), unwind_room_size % 8);
 }
 
 test "an executable whose load commands or link-edit data overrun it does not parse" {
@@ -1232,5 +1294,5 @@ test "a host whose app data segment dyld's opcodes cannot name is not admitted" 
     const sixteen = try testSegmentsExecutable(allocator, 16);
     defer allocator.free(sixteen);
     try std.testing.expectEqual(@as(usize, max_opcode_segment + 1), appDataSegment(try parsed.parse(sixteen)));
-    try std.testing.expectError(error.UnexpectedHostLayout, finish(allocator, sixteen, &.{}, &.{}, 0));
+    try std.testing.expectError(error.UnexpectedHostLayout, finish(allocator, sixteen, &.{}, &.{}));
 }

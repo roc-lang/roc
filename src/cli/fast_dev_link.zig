@@ -103,8 +103,6 @@ pub const HostJob = struct {
     provides_known: std.Io.Event = .unset,
     /// Set with `provides_known` when the build ends without a link.
     abandoned: bool = false,
-    /// A Mach-O host's unwind room class, and 0 for any other host.
-    unwind_class: HostPrelink.UnwindClass,
     key: [32]u8 = undefined,
     /// The content digests of the host inputs.
     digests: std.ArrayList([32]u8) = .empty,
@@ -172,20 +170,15 @@ pub const HostJob = struct {
             self.provides_known.set(self.std_io);
         }
         self.wait();
-        self.release();
-        if (self.takeLinkerOutcome()) |said| self.gpa.free(said.diagnostics);
-        self.digests.deinit(self.gpa);
-    }
-
-    fn release(self: *HostJob) void {
         switch (self.outcome) {
             .placed => |*record| record.deinit(self.std_io),
             .pending, .unreadable_input, .unlinked, .failed => {},
         }
-        self.outcome = .pending;
+        if (self.takeLinkerOutcome()) |said| self.gpa.free(said.diagnostics);
+        self.digests.deinit(self.gpa);
     }
 
-    /// What the linker said when the job last linked the host, if it did.
+    /// What the linker said when the job linked the host, if it did.
     /// The caller frees the diagnostics.
     pub fn takeLinkerOutcome(self: *HostJob) ?embedded_lld.Outcome {
         defer self.linker_outcome = null;
@@ -211,22 +204,12 @@ pub const HostJob = struct {
         if (!self.abandoned) self.placeHost();
     }
 
-    /// Replace the placed Mach-O host with the one whose unwind room is of
-    /// `unwind_class`, on the calling thread, after the job finished.
-    pub fn moveToUnwindClass(self: *HostJob, unwind_class: HostPrelink.UnwindClass) void {
-        std.debug.assert(self.thread == null and self.outcome == .placed);
-        std.debug.assert(self.spec.format == .macho and unwind_class > self.unwind_class);
-        self.release();
-        self.unwind_class = unwind_class;
-        self.placeHost();
-    }
-
     fn fail(self: *HostJob, err: OutputFile.Error) void {
         self.outcome = .{ .failed = err };
     }
 
-    /// Find or link the host whose windows and unwind room are known, and
-    /// put it into the output.
+    /// Find or link the host whose windows are known, and put it into the
+    /// output.
     fn placeHost(self: *HostJob) void {
         self.key = self.keyFor();
         const lookup_started = now(self.std_io);
@@ -242,7 +225,7 @@ pub const HostJob = struct {
             self.outcome = .{ .unlinked = err };
             return;
         };
-        self.link_ns += elapsed(self.std_io, link_started);
+        self.link_ns = elapsed(self.std_io, link_started);
         self.place(record, record.source.linked.handle, path);
     }
 
@@ -250,7 +233,7 @@ pub const HostJob = struct {
     /// build holds none of it in memory while the program compiles.
     fn linkRecord(self: *HostJob, path: []const u8) PrelinkError!Record {
         {
-            const bytes = try prelink(&self.ctx, self.spec, self.scratch_dir, self.provides, self.unwind_class, &self.linker_outcome);
+            const bytes = try prelink(&self.ctx, self.spec, self.scratch_dir, self.provides, &self.linker_outcome);
             defer self.gpa.free(bytes);
             if (self.manager) |manager| manager.storeFamilyBytes(.prelinked_host, self.key, bytes, host_scope, "prelinked host");
             std.Io.Dir.cwd().writeFile(self.std_io, .{ .sub_path = path, .data = bytes }) catch return error.LinkFailed;
@@ -277,12 +260,11 @@ pub const HostJob = struct {
             unplaced.deinit(self.std_io);
             return self.fail(err);
         };
-        self.copy_ns += elapsed(self.std_io, copy_started);
+        self.copy_ns = elapsed(self.std_io, copy_started);
         self.outcome = .{ .placed = record };
     }
 
-    /// The host's key, from the hashed inputs, the provides' layouts and a
-    /// Mach-O host's unwind room class.
+    /// The host's key, from the hashed inputs and the provides' layouts.
     fn keyFor(self: *const HostJob) [32]u8 {
         return host_prelink.key(.{
             .record_version = switch (self.spec.format) {
@@ -298,7 +280,6 @@ pub const HostJob = struct {
             .shared = self.spec.shared,
             .pie = self.spec.pie,
             .exports = self.spec.exports,
-            .unwind_class = self.unwind_class,
             .link_items = self.spec.link_items,
             .bundle_hash = self.spec.bundle_hash,
             .input_digests = self.digests.items,
@@ -425,24 +406,23 @@ pub const PrelinkError = linker.LinkError || host_prelink.FinishError || HostPre
 /// Link the platform's host with LLD into a host record, which the caller
 /// owns. What the linker said goes to `said`, for the caller to report.
 /// `provides` carries the layouts for section-backed windows (ELF PIE/shared,
-/// Mach-O and COFF); `unwind_class` is a Mach-O host's unwind room class,
-/// and 0 for any other.
-fn prelink(ctx: *CliCtx, spec: *const HostSpec, scratch_dir: []const u8, provides: []const host_prelink.Provide, unwind_class: HostPrelink.UnwindClass, said: *?embedded_lld.Outcome) PrelinkError![]align(16) u8 {
+/// Mach-O and COFF).
+fn prelink(ctx: *CliCtx, spec: *const HostSpec, scratch_dir: []const u8, provides: []const host_prelink.Provide, said: *?embedded_lld.Outcome) PrelinkError![]align(16) u8 {
     std.debug.assert(!spec.pie or (spec.format == .elf and !spec.shared));
-    std.debug.assert(spec.format == .macho or unwind_class == 0);
     const arm64 = spec.target.toCpuArch() == .aarch64;
     const elf_kind: host_prelink.Kind = if (spec.shared) .shared else if (spec.pie) .pie else .executable;
     const object_path = try std.fs.path.join(ctx.arena, &.{ scratch_dir, if (spec.format == .coff) "roc_fast_dev_host.obj" else "roc_fast_dev_host.o" });
     const exe_path = try std.fs.path.join(ctx.arena, &.{ scratch_dir, "roc_fast_dev_host" });
     const object = switch (spec.format) {
         .elf => if (elf_kind.positionIndependent()) try host_prelink.linkPositionIndependentObject(ctx.gpa, arm64, provides) else try host_prelink.linkObject(ctx.gpa, arm64, spec.provides),
-        .macho => try HostPrelink.linkObject(ctx.gpa, arm64, provides, spec.keep, HostPrelink.unwindClassSize(unwind_class)),
+        .macho => try HostPrelink.linkObject(ctx.gpa, arm64, provides, spec.keep),
         .coff => try CoffHostPrelink.linkObject(ctx.gpa, arm64, provides, spec.keep),
     };
     {
         defer ctx.gpa.free(object);
         std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = object_path, .data = object }) catch return error.LinkFailed;
     }
+    if (spec.format == .macho) try writeUnwindRoom(ctx, scratch_dir, arm64);
     const outcome = try linker.run(ctx, switch (spec.format) {
         .elf => elfLinkConfig(spec, &.{object_path}, exe_path, scratch_dir),
         .macho => try machoLinkConfig(ctx.arena, spec, &.{object_path}, exe_path, scratch_dir),
@@ -461,9 +441,18 @@ fn prelink(ctx: *CliCtx, spec: *const HostSpec, scratch_dir: []const u8, provide
     defer link_output.unmapReadOnly(exe);
     return switch (spec.format) {
         .elf => unreachable, // returned above
-        .macho => try HostPrelink.finish(ctx.gpa, exe, provides, spec.keep, unwind_class),
+        .macho => try HostPrelink.finish(ctx.gpa, exe, provides, spec.keep),
         .coff => try CoffHostPrelink.finish(ctx.gpa, exe, provides, spec.keep),
     };
+}
+
+/// Put the object that holds a Mach-O host's unwind room where the link finds
+/// the framework the generated object names.
+fn writeUnwindRoom(ctx: *CliCtx, scratch_dir: []const u8, arm64: bool) PrelinkError!void {
+    const dir = try std.fs.path.join(ctx.arena, &.{ scratch_dir, HostPrelink.unwind_room_framework ++ ".framework" });
+    const path = try std.fs.path.join(ctx.arena, &.{ dir, HostPrelink.unwind_room_framework });
+    std.Io.Dir.cwd().createDirPath(ctx.io.std_io, dir) catch return error.LinkFailed;
+    std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = path, .data = &HostPrelink.unwindRoomObject(arm64) }) catch return error.LinkFailed;
 }
 
 fn mapLinkedHost(std_io: std.Io, exe_path: []const u8) PrelinkError![]align(std.heap.page_size_min) const u8 {
@@ -473,13 +462,16 @@ fn mapLinkedHost(std_io: std.Io, exe_path: []const u8) PrelinkError![]align(std.
     return mapReadOnly(file.handle, std.math.cast(usize, stat.size) orelse return error.HostTooLarge) catch return error.ReadFailed;
 }
 
-/// The Mach-O host's link contract.
+/// The Mach-O host's link contract. The generated object comes after every
+/// input of the platform, wherever the platform places the app, so the unwind
+/// room it links is the last section of `__TEXT` before the unwind tables
+/// (`HostPrelink.unwind_room_size`).
 fn machoLinkConfig(arena: Allocator, spec: *const HostSpec, objects: []const []const u8, output_path: []const u8, scratch_dir: []const u8) Allocator.Error!linker.LinkConfig {
     // Every kept symbol is left to dynamic lookup when nothing defines it,
     // so a host lacking one still links; the patch link reports it when
     // the app imports it.
     var extra_args: std.ArrayList([]const u8) = .empty;
-    try extra_args.appendSlice(arena, &.{ "-headerpad", headerpad_arg, "-S", "-no_fixup_chains", "-no_adhoc_codesign" });
+    try extra_args.appendSlice(arena, &.{ "-headerpad", headerpad_arg, "-S", "-no_fixup_chains", "-no_adhoc_codesign", "-F", scratch_dir });
     for (spec.keep) |name| {
         try extra_args.append(arena, "-U");
         try extra_args.append(arena, try std.fmt.allocPrint(arena, "_{s}", .{name}));
@@ -494,8 +486,7 @@ fn machoLinkConfig(arena: Allocator, spec: *const HostSpec, objects: []const []c
         .export_symbols = spec.exports,
         .lazy_platform_archives = true,
         .object_files = objects,
-        .platform_files_pre = spec.platform_files_pre,
-        .platform_files_post = spec.platform_files_post,
+        .platform_files_pre = try std.mem.concat(arena, []const u8, &.{ spec.platform_files_pre, spec.platform_files_post }),
         .extra_args = extra_args.items,
         .platform_files_dir = spec.platform_files_dir,
         .scratch_dir = scratch_dir,

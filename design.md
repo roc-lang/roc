@@ -37577,7 +37577,9 @@ kept symbol lists, the provides' layouts, the link item names, and the
 bundle hash or per-file content digests of the inputs); it never contains a
 path, so checkouts at different paths share the entry. Reserved room in the
 host holds only what the platform or target fixes the count of; anything
-whose size depends on the app is appended after the host. A Mach-O host is
+whose size depends on the app is appended after the host, except for the
+unwind tables of a Mach-O link, which the loader finds only inside the
+host's `__TEXT` (Unwind Tables). A Mach-O host is
 linked with classic dyld info (`-no_fixup_chains`), whose rebase and bind
 opcode streams the patch link extends, and its record puts the host first,
 so an output on the same APFS volume as the cache begins as a clone of it.
@@ -37627,7 +37629,7 @@ the host's other tables as they were, the app's symbols inserted among the
 host's locals with the indirect symbol table moved past them, and an ad hoc
 signature last. The signature hashes every page of the file, taking the
 host's pages from hashes the record filed with it and hashing only the load
-commands, the windows, the app and `__LINKEDIT`. An absolute word in code
+commands, the windows, the unwind tables, the app and `__LINKEDIT`. An absolute word in code
 cannot be rebased, so the image builder admits none in the block; the dev
 backend's Mach-O writer keeps its pointer-bearing read-only data in
 `__DATA`. The binary is position independent, so every placement is an
@@ -37733,12 +37735,20 @@ PC-relative pointers and the host's FDEs sorted by code address, so a link
 moves the host's records and indexes them without reading them.
 
 On macOS the unwinder finds frames only through the executable binary's
-`__TEXT,__unwind_info` and `__TEXT,__eh_frame`. A fast dev link places the
-app's code in its own segment after the host's, and the linker that
-prelinks the host fixes the size of `__TEXT`. So the prelink reserves a
-file-backed room in `__TEXT` (`__roc_unwind`), which the linker places
-just before the host's `__unwind_info` and `__eh_frame`. The patch link writes
-the following into the room:
+`__TEXT,__unwind_info` and `__TEXT,__eh_frame`, which dyld requires to lie
+within the `__TEXT` segment. A fast dev link places the app's code in its own
+segment after the host's, and the linker that prelinks the host fixes the
+addresses of the host's segments. So the prelink reserves a room of addresses
+at the end of `__TEXT` (`__roc_unwind`), a zero-fill section, which takes no
+bytes of any file. The linker places `__TEXT`'s sections in the order of the
+inputs that first have them, and `__unwind_info` and `__eh_frame` after all
+others. So the room is an object of its own, which the generated object, the
+last argument of the link, names as a framework to link: the linker loads such
+objects after all its arguments and after compiling the bitcode among them.
+Only the two tables then follow the room. The prelink checks that, and rejects
+a host laid out otherwise.
+
+The patch link writes the following at the room's address:
 - the host's `__eh_frame` records, moved, which the host record holds
   already moved, as every link moves them to the room's start;
 - every placed image's kept records;
@@ -37746,21 +37756,21 @@ the following into the room:
   host's pages with their offsets moved, and adds pages of its own that
   give each app function a DWARF-mode entry naming its FDE.
 
-The section headers of `__eh_frame` and `__unwind_info` then point into the
-room.
+The section headers of `__eh_frame` and `__unwind_info` then name these
+tables. A segment's bytes lie in the file as far apart as in memory, so the
+tables take the place in the file of the host's own, and as much more as they
+need. `__TEXT` ends at the page boundary after them, in memory and in the
+file (`PatchLink.TextEnd`). The host's later segments keep their addresses,
+and the addresses between are mapped to nothing. In the file they follow
+`__TEXT` directly, so they move by a whole number of pages. A moved page's
+bytes come from the host record, and its hash in the signature is the
+host's.
 
-The room's size is a class: 64 KiB times a power of 4. The class is part of
-the host's key. The room holds the host's own tables and the program's. Every
-host is linked at one class first, a 1 MiB room (`first_unwind_class`), so
-the host does not wait for the program, and one link of it serves every
-program whose tables fit. What the program reaches does not depend on the
-host, since an import resolves to an image's export before the host's symbol,
-so the program's tables are exactly its kept records and an `__unwind_info`
-entry for each of their FDEs. The host record stores how much of the room the
-host's own tables take, which do not depend on the room, as it follows the
-host's code. When a program's tables do not fit beside them, the link step
-moves to the smallest class that holds both and finds or links the host of
-that class.
+The room has one size (`HostPrelink.unwind_room_size`), so a host does not
+depend on the program and serves every program. A DWARF-mode entry names its
+FDE by a 24-bit offset in `__eh_frame`, which bounds the records, and so the
+number of functions and the size of their entries. The room's size is that
+bound. A program past it is a reported dev-program-too-large error.
 
 A Mach-O object stores an FDE's address and length as 8-byte fields. The
 linker reads a 4-byte address that carries no relocation as unsigned. An

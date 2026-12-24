@@ -434,9 +434,9 @@ test "fx platform host unwinds through Roc frames with call frame information (s
 }
 
 /// Where `unwind_check!` has an unwinder to walk with: the fx platform links
-/// LLVM's libunwind on its Linux targets.
+/// LLVM's libunwind on its Linux targets, and macOS has one in libSystem.
 fn unwindCheckSupported() bool {
-    return builtin.os.tag == .linux;
+    return builtin.os.tag == .linux or builtin.os.tag == .macos;
 }
 
 test "every function of a dev-built Linux executable's app is in its .eh_frame_hdr search table" {

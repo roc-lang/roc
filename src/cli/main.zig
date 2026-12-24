@@ -12497,7 +12497,6 @@ const FastDevLink = struct {
             .spec = &self.spec,
             .output = &self.output,
             .scratch_dir = build_scratch_dir,
-            .unwind_class = if (format == .macho) macho_host_prelink.first_unwind_class else 0,
         };
         if (!self.spec.windowsNeedLayouts()) self.job.giveProvides(&.{});
         self.job.start() catch |err| {
@@ -12693,36 +12692,9 @@ const FastDevLink = struct {
         };
         var pool_source = try BuildPoolSource.init(ctx.gpa, build_env);
         defer pool_source.deinit();
-        // A Mach-O link reaches the program apart from the host, as what it
-        // keeps must fit the host's unwind room.
-        var macho_program: macho_patch_link.Program = undefined;
-        if (self.spec.format == .macho) try macho_program.init(ctx.gpa, .{
-            .support = .{ .view = support_view },
-            .units = units,
-            .root = library.images.len,
-            .provides = self.spec.provides,
-            .host_required = self.spec.host_required,
-            .pool = pool_source.source(),
-        });
-        defer if (self.spec.format == .macho) macho_program.deinit(ctx.gpa);
-
         const wait_started = std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds;
         self.job.wait();
-        var record_bytes = try self.placedHost(ctx, reporter, target_name);
-        if (self.spec.format == .macho) {
-            const view = macho_host_prelink.View.init(record_bytes) catch unreachable; // the job admitted the record
-            if (view.unwindCapacity() < macho_program.unwind_need) {
-                // The class that holds the host's tables and the program's
-                // does so in whatever class the host is linked, as every
-                // link of the host makes the same tables.
-                const unwind_class = macho_host_prelink.unwindClass(macho_program.unwind_need + view.hostUnwindNeed()) orelse {
-                    reporter.fail();
-                    return ctx.fail(.{ .dev_program_too_large = .{ .target = target_name } });
-                };
-                self.job.moveToUnwindClass(unwind_class);
-                record_bytes = try self.placedHost(ctx, reporter, target_name);
-            }
-        }
+        const record_bytes = try self.placedHost(ctx, reporter, target_name);
         const wait_ns: u64 = @intCast(@max(0, std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds - wait_started));
 
         var timing: patch_link.Timing = .{};
@@ -12738,7 +12710,11 @@ const FastDevLink = struct {
             }, &self.output, build_env.postCheckExecutor(), &timing, &outcome),
             .macho => macho_patch_link.link(ctx.gpa, ctx.arena, ctx.io.std_io, .{
                 .host = macho_host_prelink.View.init(record_bytes) catch unreachable, // the job admitted the record
-                .program = &macho_program,
+                .support = .{ .view = support_view },
+                .units = units,
+                .root = library.images.len,
+                .host_required = self.spec.host_required,
+                .pool = pool_source.source(),
             }, &self.output, build_env.postCheckExecutor(), &timing, &outcome),
             .coff => coff_patch_link.link(ctx.gpa, ctx.arena, ctx.io.std_io, .{
                 .host = coff_host_prelink.View.init(record_bytes) catch unreachable, // the job admitted the record
