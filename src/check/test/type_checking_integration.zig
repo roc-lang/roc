@@ -1627,6 +1627,55 @@ test "check type - list literal with annotated elem type rejects wrong element" 
     );
 }
 
+test "check type - each mismatched string literal pattern is reported at itself" {
+    const source =
+        \\main! = |_| {}
+        \\
+        \\x : List(U8)
+        \\x = []
+        \\
+        \\y = match x {
+        \\    "a" => 0
+        \\    "b" => 0
+        \\    _ => 1
+        \\}
+    ;
+    // Both patterns' conversions fail on the one receiver they share, and
+    // each report highlights its own literal.
+    try checkTypesModule(source, .{ .fail_with_all = &.{
+        \\**Type Mismatch**
+        \\This string literal is being used where a non-string type is needed.
+        \\```roc
+        \\    "a" => 0
+        \\```
+        \\    ^^^
+        \\
+        \\Other code expects this to have the type:
+        \\
+        \\    List(U8)
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
+        \\
+        \\
+        ,
+        \\**Type Mismatch**
+        \\This string literal is being used where a non-string type is needed.
+        \\```roc
+        \\    "b" => 0
+        \\```
+        \\    ^^^
+        \\
+        \\Other code expects this to have the type:
+        \\
+        \\    List(U8)
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
+        \\
+        \\
+        ,
+    } }, "");
+}
+
 test "check type - record - opt - optional access on required field" {
     // spellchecker:off
     const source =
@@ -1855,6 +1904,23 @@ test "check type - record - opt - unconstrained literal field kind commits to re
     // rather than staying flex for the read boundaries to reinterpret.
     const source =
         \\x = { hello: 1 }
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+
+    const kind = try resolveOnlyFieldKindContent(&test_env, "x");
+    try testing.expectEqual(types.Content{ .field_presence = .required }, kind);
+}
+
+test "check type - record - opt - unconstrained instantiated field kind commits to required at finalize" {
+    // An instantiation copies `mk`'s still-flex literal kind into `x`'s type,
+    // outside every scheme, and nothing pins the copy. The finalize sweep
+    // commits it to `required` like the literal's own kind, so a module
+    // constant's type carries no undetermined kind (design.md "Field Kinds").
+    const source =
+        \\mk = |v| { a: v }
+        \\x = mk(1)
     ;
     var test_env = try TestEnv.init("Test", source);
     defer test_env.deinit();
@@ -3362,14 +3428,30 @@ test "check type - def - forward ref" {
 }
 
 test "check type - def - nested lambda with wrong annotation" {
-
-    // Currently the below produces two errors instead of just one.
-    // NOTE: Num(a) syntax is deprecated - this test may need updating when it's re-enabled
     const source =
-        \\curried_add : Num(a), Num(a), Num(a), Num(a) -> Num(a)
+        \\curried_add : I64, I64, I64, I64 -> I64
         \\curried_add = |a| |b| |c| |d| a + b + c + d
     ;
     try checkTypesModule(source, .fail, "Type Mismatch");
+}
+
+test "check type - def - a body-free declaration with an erroneous annotation is not retired" {
+    {
+        var env = try TestEnv.init("Test",
+            \\missing : U64 -> Missing
+        );
+        defer env.deinit();
+        try testing.expect(env.module_env.store.getExpr(try env.defExpr("missing")) == .e_anno_only);
+    }
+    {
+        var env = try TestEnv.initHosted("Effect",
+            \\Effect := [].{
+            \\    call! : U64 => Missing
+            \\}
+        );
+        defer env.deinit();
+        try testing.expect(env.module_env.store.getExpr(try env.defExpr("Effect.call!")) == .e_hosted_lambda);
+    }
 }
 
 test "check type - def - wrong arg" {
@@ -8488,7 +8570,7 @@ test "check type - mutually recursive functions - constraint propagation" {
     try checkTypesModuleDefs(
         source,
         &.{
-            .{ .def = "test", .expected = "(c -> { a: c, b: c }, d -> d)" },
+            .{ .def = "test", .expected = "((c -> { a: c, b: c }), (d -> d))" },
         },
     );
 }

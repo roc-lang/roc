@@ -13581,18 +13581,21 @@ fn writeCliTestRunSummary(
 ) std.Io.Writer.Error!void {
     const all_passed = summary.allPassed();
     if (all_passed) {
-        try writer.print("All ({}) tests passed", .{summary.passed});
+        if (summary.passed == 1) {
+            try writer.writeAll("1 test passed");
+        } else {
+            try writer.print("All ({}) tests passed", .{summary.passed});
+        }
     } else {
         const total_tests = summary.passed + summary.failed + summary.compiler_errors;
-        try writer.print("Ran {} tests", .{total_tests});
+        try writer.print("Ran {} test{s}", .{ total_tests, plural(total_tests) });
     }
 
     try writer.writeAll(" in ");
     try formatElapsedTime(writer, elapsed_ns);
-    try writer.writeByte('.');
 
     if (all_passed) {
-        try writer.writeByte('\n');
+        try writer.writeAll(".\n");
         return;
     }
 
@@ -13600,7 +13603,7 @@ fn writeCliTestRunSummary(
     const red = if (use_color) ansi_term.red else "";
     const yellow = if (use_color) ansi_term.yellow else "";
     const reset = if (use_color) ansi_term.reset else "";
-    try writer.print(":\n    {s}{}{s} passed\n    {s}{}{s} failed\n    {s}{}{s} compiler errors\n", .{
+    try writer.print(":\n    {s}{}{s} passed\n    {s}{}{s} failed\n    {s}{}{s} compiler error{s}\n", .{
         green,
         summary.passed,
         reset,
@@ -13610,13 +13613,19 @@ fn writeCliTestRunSummary(
         yellow,
         summary.compiler_errors,
         reset,
+        plural(summary.compiler_errors),
     });
     if (summary.diagnostic_errors != 0) {
         try writer.print("Compilation failed with {} error{s}.\n", .{
             summary.diagnostic_errors,
-            if (summary.diagnostic_errors == 1) "" else "s",
+            plural(summary.diagnostic_errors),
         });
     }
+}
+
+/// The plural suffix for a noun counted `count` times.
+fn plural(count: u64) []const u8 {
+    return if (count == 1) "" else "s";
 }
 
 test "issue 10624: roc test summaries share duration formatting" {
@@ -13637,19 +13646,27 @@ test "issue 10624: roc test summaries share duration formatting" {
         },
         .{
             .summary = .{ .passed = 1, .failed = 1, .compiler_errors = 1 },
-            .expected = "Ran 3 tests in 1.2 ms.:\n    1 passed\n    1 failed\n    1 compiler errors\n",
+            .expected = "Ran 3 tests in 1.2 ms:\n    1 passed\n    1 failed\n    1 compiler error\n",
         },
         .{
             .summary = .{ .passed = 1, .failed = 1, .compiler_errors = 1 },
-            .expected = "Ran 3 tests in 1.2 ms.:\n    1 passed\n    1 failed\n    1 compiler errors\n",
+            .expected = "Ran 3 tests in 1.2 ms:\n    1 passed\n    1 failed\n    1 compiler error\n",
         },
         .{
             .summary = .{ .passed = 2, .compiler_errors = 1, .diagnostic_errors = 2 },
-            .expected = "Ran 3 tests in 1.2 ms.:\n    2 passed\n    0 failed\n    1 compiler errors\nCompilation failed with 2 errors.\n",
+            .expected = "Ran 3 tests in 1.2 ms:\n    2 passed\n    0 failed\n    1 compiler error\nCompilation failed with 2 errors.\n",
+        },
+        .{
+            .summary = .{ .passed = 1 },
+            .expected = "1 test passed in 1.2 ms.\n",
+        },
+        .{
+            .summary = .{ .failed = 1, .compiler_errors = 2 },
+            .expected = "Ran 3 tests in 1.2 ms:\n    0 passed\n    1 failed\n    2 compiler errors\n",
         },
         .{
             .summary = .{ .passed = 1, .diagnostic_errors = 1 },
-            .expected = "Ran 1 tests in 1.2 ms.:\n    1 passed\n    0 failed\n    0 compiler errors\nCompilation failed with 1 error.\n",
+            .expected = "Ran 1 test in 1.2 ms:\n    1 passed\n    0 failed\n    0 compiler errors\nCompilation failed with 1 error.\n",
         },
     };
 
@@ -16839,7 +16856,6 @@ fn runUnitImageTestPlan(
 }
 
 const watch_debounce_ms = 25;
-const watch_file_hash_limit = 256 * 1024 * 1024;
 const watch_inputs_file_limit = 64 * 1024 * 1024;
 const watch_inputs_magic = "roc-watch-inputs-v1";
 const watch_separator = "\n--- roc watch: change detected; rerunning ---\n\n";
@@ -17469,11 +17485,14 @@ fn readWatchInputsFileAfterChild(ctx: *CliCtx, file_path: []const u8, extra_path
     };
 }
 
+/// The state of the file at `path` now. It is compared with the state a
+/// compiler run recorded, so it reads the file as the compiler does: a path
+/// the two classified differently would rerun the command forever.
 fn readWatchFileState(ctx: *CliCtx, path: []const u8) WatchSnapshotError!WatchFileState {
-    const bytes = std.Io.Dir.cwd().readFileAlloc(ctx.io.std_io, path, ctx.gpa, .limited(watch_file_hash_limit)) catch |err| switch (base.read_file_failure.kind(err)) {
-        .file_not_found => return .missing,
-        .out_of_memory => return error.OutOfMemory,
-        .other => return .unreadable,
+    const bytes = ctx.coreCtx().readFile(path, ctx.gpa) catch |err| switch (err) {
+        error.FileNotFound => return .missing,
+        error.OutOfMemory => return error.OutOfMemory,
+        error.AccessDenied, error.StreamTooLong, error.IoError => return .unreadable,
     };
     defer ctx.gpa.free(bytes);
 
@@ -20300,6 +20319,8 @@ const UnitImageGlueGenerator = struct {
         try discoverRunDependencies(ctx, build_env, self.glue_spec, self.glue_spec, &reporter);
         self.units = try lowerRunUnits(ctx, build_env, tables, target, self.glue_spec, &reporter, false);
         const units = &self.units.?;
+        // A spec with errors does not say what files it means to generate.
+        if (units.counts.errors != 0) return error.TypeCheckingFailed;
         const root_artifact = units.root_artifact;
 
         const selected_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(ctx.gpa, root_artifact.root_requests.runtimeRequests());

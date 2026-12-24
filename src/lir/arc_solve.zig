@@ -302,6 +302,10 @@ pub const Solution = struct {
     unique_conds: []arc_sig.ParamMask,
     /// Flat conditional-return rows referenced by `RcSig.ret_conditions`.
     ret_conditions: []arc_sig.RetCondition,
+    /// Flat borrowed read-slot rows and each procedure's span of them
+    /// (`arc_read_slots.solve`, `SigTable.read_slot_spans`).
+    read_slots: []arc_sig.ParamReadSlots = &.{},
+    read_slot_spans: []arc_sig.ReadSlotSpan = &.{},
     /// Bit set => the proc's signature is pinned by ABI (roots, hosted,
     /// erased-callable, bodyless, and address-escaping procs) or for
     /// stability (`LIR.LirProcSpec.stable_signature`). Pinned procs are never
@@ -335,6 +339,8 @@ pub const Solution = struct {
         self.allocator.free(self.sigs);
         self.allocator.free(self.outcomes);
         self.allocator.free(self.ret_conditions);
+        self.allocator.free(self.read_slots);
+        self.allocator.free(self.read_slot_spans);
         self.allocator.free(self.proc_statements.starts);
         self.allocator.free(self.proc_statements.items);
         self.allocator.free(self.available_outcome_spans);
@@ -680,7 +686,7 @@ pub const Solution = struct {
     }
 
     pub fn sigTable(self: *const Solution) arc_sig.SigTable {
-        return .{ .sigs = self.sigs, .outcomes = self.outcomes, .ret_conditions = self.ret_conditions };
+        return .{ .sigs = self.sigs, .outcomes = self.outcomes, .ret_conditions = self.ret_conditions, .read_slots = self.read_slots, .read_slot_spans = self.read_slot_spans };
     }
 
     pub fn sigOf(self: *const Solution, proc: LIR.LirProcSpecId) arc_sig.RcSig {
@@ -1837,6 +1843,40 @@ pub fn findOutcomeRefinement(
                 },
                 .field, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => return null,
             },
+            .dyn => |dyn_stmt| switch (store.stmtRow(dyn_stmt.data)) {
+                // A result known by its descriptor reads its discriminant
+                // through it; a union with a closed row switches on the same
+                // constant positions its callee's `dyn.tag` constructs.
+                .tag_discriminant => |read| {
+                    if (discriminant != null) return null;
+                    if (std.mem.findScalar(LIR.LocalId, aliases.items, read.base) == null) return null;
+                    discriminant = dyn_stmt.target.?;
+                    cursor = dyn_stmt.next;
+                },
+                .frame_alloc,
+                .erased_slot,
+                .table_entry,
+                .copy,
+                .field_addr,
+                .list_item_addr,
+                .box_payload_addr,
+                .tag_payload_addr,
+                .record,
+                .record_update,
+                .tag,
+                .list,
+                .box,
+                .slot_alloc,
+                .slot_store,
+                .eq,
+                .hash,
+                .inspect,
+                .call_erased,
+                .closure,
+                .view,
+                .adapt,
+                => return null,
+            },
             .join => |join| {
                 // A statement `match` over the result declares its merge join
                 // before reading the discriminant and switches in the join's
@@ -1875,7 +1915,6 @@ pub fn findOutcomeRefinement(
             .jump,
             .ret,
             .crash,
-            .dyn,
             => return null,
         }
     }
@@ -2246,9 +2285,17 @@ fn computeOutcomeRestitution(
                         }
                         if (!valid) break;
                     },
-                    .assign_call_erased => {
-                        valid = false;
-                        break;
+                    .assign_call_erased => |assign_stmt| {
+                        // An erased call demands its closure's unit and owns
+                        // its argument records, as an all-owned direct call
+                        // does: neither returns to the caller on this path.
+                        const assign = store.stmtRow(assign_stmt.data);
+                        if (!active.consume(&next_state.present, LIR.erasedCallOwner(assign)) or
+                            !active.consumeSpan(store, &next_state.present, assign.args))
+                        {
+                            valid = false;
+                            break;
+                        }
                     },
                     .assign_packed_erased_fn => |assign_stmt| {
                         const assign = store.stmtRow(assign_stmt.data);
@@ -2365,8 +2412,15 @@ fn computeOutcomeRestitution(
                                 }
                             },
                             .call_erased => {
-                                valid = false;
-                                break;
+                                const call = op.call_erased;
+                                if (!active.consume(&next_state.present, LIR.erasedCallOwner(call))) {
+                                    valid = false;
+                                    break;
+                                }
+                                if (call.args) |args| if (!active.consume(&next_state.present, args)) {
+                                    valid = false;
+                                    break;
+                                };
                             },
                         }
                     },
@@ -4036,15 +4090,21 @@ fn propagateDemands(solver: *Solver, graph: *const ParamModeGraph, demanded: *st
     }
 }
 
-/// The single-unit aggregates and join parameters: the bindings that borrow
-/// only because borrowing is optional for them, and that own their value
-/// at no extra cost when it is consumed.
+/// The single-unit aggregates, immortal values and join parameters: the
+/// bindings that borrow only because borrowing is optional for them, and
+/// that own their value at no extra cost when it is consumed. An immortal
+/// value's unit is one no runtime count observes, so owning it from its
+/// definition lets a consumer move it instead of retaining it.
 fn mergedBorrowTargets(solver: *const Solver) SolveError!std.bit_set.DynamicBitSetUnmanaged {
     var targets = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(solver.allocator, solver.demand.len);
     errdefer targets.deinit(solver.allocator);
     for (solver.binding_facts.items) |fact| {
-        if (fact != .aggregate_unit) continue;
-        const target = solver.domain.indexOf(fact.aggregate_unit.target) orelse continue;
+        const local = switch (fact) {
+            .aggregate_unit => |unit| unit.target,
+            .immortal => |local| local,
+            .fresh, .multi, .borrow, .alias, .join_write, .demand, .consuming_result, .complete_projection, .call_result => continue,
+        };
+        const target = solver.domain.indexOf(local) orelse continue;
         targets.set(target);
     }
     var join_params = solver.join_param.iterator(.{});
@@ -4074,10 +4134,10 @@ fn appendDefSources(solver: *const Solver, index: u32, sources: *std.ArrayList(u
     }
 }
 
-/// A merged borrow (a single-unit aggregate or a join parameter) borrows
-/// only while nothing consumes it or a value read through it. A consumed
-/// borrow is retained where it is consumed and its lenders are released at
-/// their own deaths; owning the merged borrow instead moves its sources'
+/// A merged borrow (a single-unit aggregate, an immortal value or a join
+/// parameter) borrows only while nothing consumes it or a value read through
+/// it. A consumed borrow is retained where it is consumed and its lenders are
+/// released at their own deaths; owning the merged borrow instead moves its sources'
 /// units into it, so the consumer (or a complete read of the aggregate's
 /// payload) can take that unit, which never costs more. A merged borrow the
 /// solve leaves owned (no lender qualifies) is demanded too, so its sources
@@ -5836,7 +5896,22 @@ pub const BorrowFacts = struct {
 
 const FieldStoreEdge = struct { source: u32, container: u32, field: u32, stmt: u32 };
 const MaskAliasEdge = struct { source: u32, target: u32 };
-const FieldReadEdge = struct { container: u32, target: u32, field: u32, stmt: u32, take: bool };
+const FieldReadEdge = struct {
+    container: u32,
+    target: u32,
+    field: u32,
+    stmt: u32,
+    take: bool,
+    /// A take whose value the next statement drops, which is how emission
+    /// releases a dying field. It hands its value to no one, so no copy of
+    /// the field or the container that reaches it can be observed through it.
+    released: bool,
+
+    /// Whether the read hands the container's stored unit on.
+    fn moves(self: FieldReadEdge) bool {
+        return self.take and !self.released;
+    }
+};
 /// One definition's statement about a container's fields: the fields in
 /// `mask` are born under no condition, the fields in `vetoed` are unborn,
 /// and the rest are left to the container's other inputs.
@@ -8620,13 +8695,13 @@ fn computeUniquenessDetailed(
         for (0..local_count) |container_index| {
             const reads = read_rows.row(@intCast(container_index));
             var any_take = false;
-            for (reads) |read_index| any_take = any_take or field_reads.items[read_index].take;
+            for (reads) |read_index| any_take = any_take or field_reads.items[read_index].moves();
             if (!any_take) continue;
             const container: LIR.LocalId = @fromBackingInt(@intCast(index_to_local[container_index]));
             // Marks: the container's takes. A consume of the container
             // from which a take follows kills the container's takes.
             sources.clearRetainingCapacity();
-            for (reads) |read_index| if (field_reads.items[read_index].take) try sources.append(allocator, field_reads.items[read_index].stmt);
+            for (reads) |read_index| if (field_reads.items[read_index].moves()) try sources.append(allocator, field_reads.items[read_index].stmt);
             try order.markAmong(container, sources.items);
             var container_killed = false;
             for (consume_rows.row(@intCast(container_index))) |consume_index| {
@@ -8636,18 +8711,18 @@ fn computeUniquenessDetailed(
                 }
             }
             if (container_killed) {
-                for (reads) |read_index| if (field_reads.items[read_index].take) killed.set(read_index);
+                for (reads) |read_index| if (field_reads.items[read_index].moves()) killed.set(read_index);
                 continue;
             }
             // Per field: a retained read of the field from which a take of
             // that field follows kills the field's takes.
             for (reads) |take_index| {
                 const take = field_reads.items[take_index];
-                if (!take.take or killed.isSet(take_index)) continue;
+                if (!take.moves() or killed.isSet(take_index)) continue;
                 sources.clearRetainingCapacity();
                 for (reads) |read_index| {
                     const read = field_reads.items[read_index];
-                    if (read.take and read.field == take.field) try sources.append(allocator, read.stmt);
+                    if (read.moves() and read.field == take.field) try sources.append(allocator, read.stmt);
                 }
                 try order.markAmong(container, sources.items);
                 var field_killed = false;
@@ -8666,7 +8741,7 @@ fn computeUniquenessDetailed(
                 if (field_killed) {
                     for (reads) |read_index| {
                         const read = field_reads.items[read_index];
-                        if (read.take and read.field == take.field) killed.set(read_index);
+                        if (read.moves() and read.field == take.field) killed.set(read_index);
                     }
                 }
             }
@@ -8783,12 +8858,25 @@ fn noteFieldRead(
 ) SolveError!void {
     const target = marks.indexOf(target_local) orelse return;
     const container = marks.indexOf(container_local) orelse return;
+    var released = false;
     const take = switch (takes) {
         .none => false,
-        .stamped => store.stmtRowOrDefault(store.getCFStmtImmediate(@fromBackingInt(@intCast(stmt))).assign_ref.extra).take_kind == .take,
+        .stamped => stamped: {
+            const read = store.getCFStmtImmediate(@fromBackingInt(@intCast(stmt))).assign_ref;
+            const next = store.getCFStmtImmediate(read.next);
+            released = next.* == .decref and next.decref.value == target_local;
+            break :stamped store.stmtRowOrDefault(read.extra).take_kind == .take;
+        },
         .set => |set| set.takes.isSet(stmt),
     };
-    try reads.append(allocator, .{ .container = container, .target = target, .field = field, .stmt = stmt, .take = take });
+    try reads.append(allocator, .{
+        .container = container,
+        .target = target,
+        .field = field,
+        .stmt = stmt,
+        .take = take,
+        .released = take and released,
+    });
 }
 
 /// Strongly connected components of the direct-call graph.
