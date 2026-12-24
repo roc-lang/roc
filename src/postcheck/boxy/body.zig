@@ -6138,7 +6138,7 @@ pub const Builder = struct {
                 if (self.bodies().index().destructuredAliasDecl(binding.binder)) |decl| return try self.lowerDestructuredAliasUse(expr_id, binding.binder, decl);
                 return try self.pushValue(self.binders.get(binding.binder) orelse invariant("a local lookup named a binder this body never bound"));
             },
-            .top_level_const, .imported_const => |use| return try self.restoreConstUse(expr_id, use, try self.constReadType(expr_id)),
+            .top_level_const, .imported_const => |use| return try self.restoreConstUse(expr_id, use, false, try self.constReadType(expr_id)),
             // A local binding compile-time evaluation hoisted is read as the
             // constant it stored; the root computing that constant reads
             // the binding its own body bound.
@@ -6146,7 +6146,7 @@ pub const Builder = struct {
                 if (self.own_root) |own| if (self.hoistedRootOfConstRef(selected.const_use.const_ref) == own) {
                     return try self.pushValue(self.binders.get(selected.local.binder) orelse invariant("a hoisted root's own binding was read before its body bound it"));
                 };
-                return try self.restoreConstUse(expr_id, selected.const_use, try self.constReadType(expr_id));
+                return try self.restoreConstUse(expr_id, selected.const_use, false, try self.constReadType(expr_id));
             },
             .local_proc => |local| {
                 if (local.is_alias) {
@@ -6157,7 +6157,7 @@ pub const Builder = struct {
             },
             .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc => |use| return try self.procedureValue(expr_id, use, null, at orelse try self.exprType(expr_id)),
             .platform_required_proc => |required| return try self.procedureValue(expr_id, required.procedure, required, at orelse try self.exprType(expr_id)),
-            .platform_required_const => |required| return try self.restoreConstUse(expr_id, required.const_use, try self.constReadType(expr_id)),
+            .platform_required_const => |required| return try self.restoreConstUse(expr_id, required.const_use, true, try self.constReadType(expr_id)),
             .platform_required_checked_error => return try self.crashValue("runtime error", at orelse try self.exprType(expr_id)),
             .platform_required_declaration => invariant("a platform requirement reached lowering unpaired with its app binding"),
         }
@@ -7480,7 +7480,13 @@ pub const Builder = struct {
         };
     }
 
-    pub fn restoreConstUse(self: *Builder, expr_id: ExprId, use: checked.ConstUseTemplate, ty: TypeId) Allocator.Error!void {
+    /// Read the constant `use` names at use `expr_id`. A platform's use of
+    /// the app binding that satisfies a requirement (`required`) has no
+    /// checked edge of its own: checking pairs the two after the platform's
+    /// use, so the read's literal arguments derive from its instantiation,
+    /// as those of a platform's use of an app procedure do
+    /// (`requiredInstanceAt`).
+    pub fn restoreConstUse(self: *Builder, expr_id: ExprId, use: checked.ConstUseTemplate, required: bool, ty: TypeId) Allocator.Error!void {
         const owner = self.program.moduleByKey(use.const_ref.artifact);
         self.program.assertConstReadable(owner, use.const_ref);
         const template = owner.view.const_templates.get(use.const_ref);
@@ -7499,11 +7505,18 @@ pub const Builder = struct {
             // evaluation of the platform could produce.
             .eval_template => |eval| {
                 const wrapper = try self.program.templateRefWorker(eval.entry_template);
-                if (self.constantInstanceRequirement(wrapper) != null) return try self.readConstantInstance(wrapper, self.useEdge(expr_id), ty);
+                // A required value never generalizes (design.md
+                // "Platform-Required Values"), so it is never a polymorphic
+                // constant's instance.
+                if (self.constantInstanceRequirement(wrapper) != null) {
+                    if (required) invariant("a platform-required value is a polymorphic constant");
+                    return try self.readConstantInstance(wrapper, self.useEdge(expr_id), ty);
+                }
                 if (rootOfConstRef(owner, use.const_ref)) |root| if (try self.program.readsRootSlot(owner.index, root)) return try self.pendingValueRead(owner.index, root, ty);
                 const read_ty = try self.exprType(expr_id);
                 const fn_ty = try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = read_ty, .effectful = false } });
-                const instance = try self.callInstanceAt(wrapper, self.siteSubstitution(expr_id), self.view.view.static_dispatch_plans.siteEvidence(expr_id) orelse &.{}, fn_ty, .{ .use = expr_id });
+                const edge: checked.LiteralEdge = if (required) .literal else .{ .use = expr_id };
+                const instance = try self.callInstanceAt(wrapper, self.siteSubstitution(expr_id), self.view.view.static_dispatch_plans.siteEvidence(expr_id) orelse &.{}, fn_ty, edge);
                 defer self.allocator.free(instance.hidden);
                 try self.finishCall(wrapper, instance.hidden, instance.bound, &.{}, instance.ret, read_ty);
             },
