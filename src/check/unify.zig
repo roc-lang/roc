@@ -452,6 +452,7 @@ pub fn unify(env: *const Env, a: Var, b: Var, opts: *const Options, repeated_lab
             .method_conflict = method_conflict,
             .local_type_escape = local_type_escape,
             .record_tail_refusal = env.unify_scratch.record_tail_refusal,
+            .row_kind_refusal = try snapshotRowKindRefusal(env),
         } });
         try env.types.poisonOnMismatch(a, b);
         try poisonMethodConflictReceivers(env);
@@ -463,7 +464,24 @@ pub fn unify(env: *const Env, a: Var, b: Var, opts: *const Options, repeated_lab
     // A refusal a mismatch handler absorbed did not reject this relation.
     env.unify_scratch.bounded_row_violation = null;
     env.unify_scratch.record_tail_refusal = null;
+    env.unify_scratch.row_kind_refusal = null;
     return .unified;
+}
+
+/// A row variable whose kind refused the type the unifier related it to.
+pub const RowKindRefusal = struct {
+    variable: Var,
+    kind: problem_mod.RowKind,
+};
+
+/// The current relation's row kind refusal, snapshotted for its report
+/// before the mismatch poisons the operands.
+pub fn snapshotRowKindRefusal(env: *const Env) std.mem.Allocator.Error!?problem_mod.RowKindRefusal {
+    const refusal = env.unify_scratch.row_kind_refusal orelse return null;
+    return .{
+        .variable = try env.snapshots.snapshotVarForError(env.types, env.type_writer, refusal.variable),
+        .kind = refusal.kind,
+    };
 }
 
 /// The effect half of unifying a function whose effect is still unbound with
@@ -1154,10 +1172,10 @@ const Unifier = struct {
             // Check kind before the plain-flex and same-content fast paths.
             // The class may occur in another argument or in a result row;
             // the relation that first fixes it to a non-row owns the error.
-            if (a.word.requiresTagRow()) try self.checkTagRowKind(b);
-            if (b.word.requiresTagRow()) try self.checkTagRowKind(a);
-            if (a.word.requiresRecordRow()) try self.checkRecordRowKind(a, b);
-            if (b.word.requiresRecordRow()) try self.checkRecordRowKind(b, a);
+            if (a.word.requiresTagRow()) self.checkTagRowKind(b) catch |err| return self.refuseRowKind(err, a.var_, .tag_union);
+            if (b.word.requiresTagRow()) self.checkTagRowKind(a) catch |err| return self.refuseRowKind(err, b.var_, .tag_union);
+            if (a.word.requiresRecordRow()) self.checkRecordRowKind(a, b) catch |err| return self.refuseRowKind(err, a.var_, .record);
+            if (b.word.requiresRecordRow()) self.checkRecordRowKind(b, a) catch |err| return self.refuseRowKind(err, b.var_, .record);
             // An uncommitted record tail is a record row too, and a literal's
             // type is never one.
             if (a.word.kind == .flex and b.word.kind == .flex) {
@@ -1706,6 +1724,9 @@ const Unifier = struct {
             switch (current.word.kind) {
                 .flex, .rigid, .tag_union => {
                     if (current.word.flags().uncommitted_record_tail or current.word.requiresRecordRow()) return error.TypeMismatch;
+                    // A literal's type is a number or a string, never a tag
+                    // union.
+                    if (current.word.kind == .flex and self.isLiteralType(current)) return error.TypeMismatch;
                     // A transparent alias keeps its own spelling. The
                     // obligation must reach its backing's independent uses.
                     if (other.word.kind == .alias) try self.types_store.unifierRequireTagRow(current.var_);
@@ -1729,7 +1750,8 @@ const Unifier = struct {
     /// copies, which are flexes, are checked against what they meet, and the
     /// rigid only refuses to join a class that must be a tag row when it is
     /// not also one (an annotation that ends both rows with it, which
-    /// checking rejects in `validateSettledValueRows`).
+    /// checking reports where it writes the second, in
+    /// `Check.requireAnnotatedRowExtKind`).
     fn checkRecordRowKind(self: *Self, required: ResolvedVarWord, other: ResolvedVarWord) Error!void {
         if (other.word.requiresRecordRow()) return;
         var current = other;
@@ -3772,6 +3794,19 @@ const Unifier = struct {
     }
 
     /// Keep the first refusal of a use's record this relation meets.
+    /// Keep the first row variable whose kind refused the type it was related
+    /// to (design.md "Record Row Variables"), so the report can say what it
+    /// stands for.
+    fn refuseRowKind(self: *Self, err: Error, variable: Var, kind: problem_mod.RowKind) Error {
+        switch (err) {
+            error.TypeMismatch => if (self.scratch.row_kind_refusal == null) {
+                self.scratch.row_kind_refusal = .{ .variable = variable, .kind = kind };
+            },
+            error.OutOfMemory, error.ErroneousType => {},
+        }
+        return err;
+    }
+
     fn refuseRecordTail(self: *Self, refusal: problem_mod.RecordTailRefusal) void {
         if (self.scratch.record_tail_refusal == null) self.scratch.record_tail_refusal = refusal;
     }
@@ -6380,6 +6415,8 @@ pub const Scratch = struct {
     /// The first refusal of a use's record to become more than its binding
     /// built (design.md "Uncommitted Record Tails").
     record_tail_refusal: ?problem_mod.RecordTailRefusal,
+    /// The first row variable whose kind refused the type it was related to.
+    row_kind_refusal: ?RowKindRefusal,
     /// The root operands' contents, read through aliases just before the
     /// reported mismatch of the current unify call poisoned them.
     rejected_roots: ?RejectedRoots,
@@ -6575,6 +6612,7 @@ pub const Scratch = struct {
             .gathered_tags = try TagSafeList.initCapacity(gpa, 32),
             .bounded_row_violation = null,
             .record_tail_refusal = null,
+            .row_kind_refusal = null,
             .rejected_roots = null,
             .only_in_a_tags = try TagSafeList.initCapacity(gpa, 32),
             .only_in_b_tags = try TagSafeList.initCapacity(gpa, 32),
@@ -6679,6 +6717,7 @@ pub const Scratch = struct {
         self.gathered_tags.clearRetainingCapacity();
         self.bounded_row_violation = null;
         self.record_tail_refusal = null;
+        self.row_kind_refusal = null;
         self.rejected_roots = null;
         self.only_in_a_tags.clearRetainingCapacity();
         self.only_in_b_tags.clearRetainingCapacity();
