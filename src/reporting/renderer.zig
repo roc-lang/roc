@@ -76,10 +76,11 @@ pub const RenderTarget = enum {
 
 /// In debug builds, enforce that a report's headline reads as a complete
 /// sentence ending in a period, or in a colon when it introduces the source
-/// snippet printed after it. Even then it must read correctly on its own. The headline is the one-sentence summary below the diagnostic header
-/// (or below the title in markdown/HTML, and first in LSP). Compiled out of
-/// release builds. Reports that have not yet been migrated to a headline
-/// (none of the elements carry text) are exempt.
+/// snippet printed after it. Even then it must read correctly on its own. The
+/// headline is the one-sentence summary below the diagnostic header (or below
+/// the title in markdown/HTML, and first in LSP). Compiled out of release
+/// builds. Reports that have not yet been migrated to a headline (none of the
+/// elements carry text) are exempt.
 fn assertValidHeadline(report: *const Report) void {
     if (builtin.mode != .debug) return;
 

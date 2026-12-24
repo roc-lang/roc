@@ -57,6 +57,7 @@ pub const NodeFlags = packed struct(u8) {
     /// (`bindsDestructuredSchemeAlias`): set on its statement and on each
     /// binder its pattern binds.
     destructured_alias: bool = false,
+    _padding: u2 = 0,
 };
 
 /// Whether an expression's own kind is a literal or a construction: it does
@@ -943,8 +944,7 @@ pub const ModuleIndex = struct {
             }
         }
 
-        /// Rejected method declarations, recursive value declarations and
-        /// their binders, and scheme alias declarations.
+        /// Rejected method declarations and scheme alias declarations.
         fn indexDeclarations(self: *Builder) Allocator.Error!void {
             const env = self.env;
             const store = &env.store;
@@ -969,18 +969,13 @@ pub const ModuleIndex = struct {
                 if (bindsLocalSchemeAlias(env, decl.pattern, decl.expr)) {
                     self.node_flags[@backingInt(decl.pattern)].scheme_alias_binder = true;
                 }
-                // Only a destructuring scheme alias and a recursive value
-                // need the declaration's binders.
-                const destructured_alias = bindsDestructuredSchemeAlias(env, decl.pattern, decl.expr);
-                if (!destructured_alias and recursively_referenced.count() == 0) continue;
+                if (!bindsDestructuredSchemeAlias(env, decl.pattern, decl.expr)) continue;
                 binders.clearRetainingCapacity();
                 try can.DependencyGraph.appendPatternBinders(env, decl.pattern, &binders, &scratch, self.allocator);
-                if (destructured_alias) {
-                    self.node_flags[@backingInt(statement)].destructured_alias = true;
-                    for (binders.items) |binder| {
-                        self.node_flags[@backingInt(binder)].destructured_alias = true;
-                        try self.destructured_aliases.append(self.allocator, .{ .binder = @backingInt(binder), .statement = statement });
-                    }
+                self.node_flags[@backingInt(statement)].destructured_alias = true;
+                for (binders.items) |binder| {
+                    self.node_flags[@backingInt(binder)].destructured_alias = true;
+                    try self.destructured_aliases.append(self.allocator, .{ .binder = @backingInt(binder), .statement = statement });
                 }
             }
         }
