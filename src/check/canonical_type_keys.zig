@@ -2430,6 +2430,44 @@ test "keys follow variable sharing across referenced children" {
     try std.testing.expectEqualDeep(try fromVar(gpa, &store, &env, shared), try fromVar(gpa, &store, &env, shared_renamed));
 }
 
+test "keys follow variable sharing when a shared type's tree repeats its variables billions of times" {
+    const gpa = std.testing.allocator;
+    var env = try ModuleEnv.init(gpa, "");
+    defer env.deinit();
+    var store = try TypeStore.initCapacity(gpa, 1024, 32);
+    defer store.deinit();
+    const Build = struct {
+        fn pair(s: *TypeStore, left: Var, right: Var) Allocator.Error!Var {
+            return try s.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = try s.appendVars(&.{ left, right }) } } });
+        }
+
+        /// (left, right) inside `depth` pairs of itself: a tree repeating
+        /// its two variables 2^depth times each, in `depth + 1` nodes.
+        fn doubled(s: *TypeStore, left: Var, right: Var, depth: usize) Allocator.Error!Var {
+            var var_ = try pair(s, left, right);
+            for (0..depth) |_| var_ = try pair(s, var_, var_);
+            return var_;
+        }
+    };
+    const a = try store.fresh();
+    const b = try store.fresh();
+    const c = try store.fresh();
+    const d = try store.fresh();
+
+    for ([_]usize{ 1, 29, 30, 31, 32, 33, 62, 63, 64, 100 }) |depth| {
+        const same = try fromVar(gpa, &store, &env, try Build.pair(&store, try Build.doubled(&store, a, b, depth), try Build.doubled(&store, a, b, depth)));
+        const renamed = try fromVar(gpa, &store, &env, try Build.pair(&store, try Build.doubled(&store, d, c, depth), try Build.doubled(&store, d, c, depth)));
+        const swapped = try fromVar(gpa, &store, &env, try Build.pair(&store, try Build.doubled(&store, a, b, depth), try Build.doubled(&store, b, a, depth)));
+        const overlapping = try fromVar(gpa, &store, &env, try Build.pair(&store, try Build.doubled(&store, a, b, depth), try Build.doubled(&store, b, c, depth)));
+        const separate = try fromVar(gpa, &store, &env, try Build.pair(&store, try Build.doubled(&store, a, b, depth), try Build.doubled(&store, c, d, depth)));
+        try std.testing.expectEqualDeep(same, renamed);
+        const distinct = [_]@TypeOf(same){ same, swapped, overlapping, separate };
+        for (distinct, 0..) |left, index| {
+            for (distinct[index + 1 ..]) |right| try std.testing.expect(!std.meta.eql(left, right));
+        }
+    }
+}
+
 /// Whether two rooted types denote the same (possibly infinite) tree up to a
 /// consistent renaming of their type variables: the definition keys encode.
 /// Pairs already assumed equal are not revisited (co-induction), and each
