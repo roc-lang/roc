@@ -67631,7 +67631,8 @@ fn satisfyDerivedStructuralConstraint(
     };
     if (!(arg0_related and rest_related)) return;
     const rewritten = switch (relation) {
-        inline else => |_, derivation| self.rewriteDerivedMethodCallAsStructural(derivation, constraint),
+        .equality => self.rewriteDerivedMethodCallAsStructural(.equality, constraint),
+        .hash => self.rewriteDerivedMethodCallAsStructural(.hash, constraint),
     };
     if (!rewritten) {
         try self.markStaticDispatchRejected(constraint);
