@@ -89,6 +89,7 @@ const HostedUnboxedFunction = problem_mod.HostedUnboxedFunction;
 const PolymorphicRecursion = problem_mod.PolymorphicRecursion;
 const HostedFunctionNotEffectful = problem_mod.HostedFunctionNotEffectful;
 const HostedTypeVariableNotBoxed = problem_mod.HostedTypeVariableNotBoxed;
+const HostedTypeVariableWithoutSource = problem_mod.HostedTypeVariableWithoutSource;
 const HostBoundaryOpenRow = problem_mod.HostBoundaryOpenRow;
 const HostBoundaryOptionalField = problem_mod.HostBoundaryOptionalField;
 const AnnotationOnlyValue = problem_mod.AnnotationOnlyValue;
@@ -1158,6 +1159,9 @@ pub const ReportBuilder = struct {
             .hosted_type_variable_not_boxed => |data| {
                 return self.buildHostedTypeVariableNotBoxedReport(data);
             },
+            .hosted_type_variable_without_source => |data| {
+                return self.buildHostedTypeVariableWithoutSourceReport(data);
+            },
             .host_boundary_open_row => |data| {
                 return self.buildHostBoundaryOpenRowReport(data);
             },
@@ -1225,6 +1229,7 @@ pub const ReportBuilder = struct {
             .try_operator_expr => |ctx| self.buildTryOperatorExprReport(mismatch.types, ctx),
             .try_operator_value => |ctx| self.buildTryOperatorValueReport(mismatch.types, ctx),
             .statement_value => self.buildStatementValueReport(mismatch.types, mismatch.actual_region),
+            .var_update_call => |ctx| self.buildVarUpdateCallReport(mismatch.types, mismatch.actual_region, ctx),
             .early_return => self.buildEarlyReturnReport(mismatch.types, mismatch.actual_region),
             .try_operator => |ctx| self.buildTryOperatorReport(mismatch.types, mismatch.actual_region, ctx),
             .nominal_constructor => |ctx| switch (ctx.backing_type) {
@@ -1857,6 +1862,71 @@ pub const ReportBuilder = struct {
                 },
             },
         );
+    }
+
+    /// Build a report for a var update call whose method's result does not
+    /// fit the reassignment the call desugars to.
+    fn buildVarUpdateCallReport(self: *Self, types: TypePair, actual_region: Region, ctx: Context.VarUpdateCallContext) Allocator.Error!Report {
+        const var_text = self.can_ir.getIdent(ctx.var_ident);
+        const var_name = D.ident(ctx.var_ident).withAnnotation(.inline_code);
+        switch (ctx.form) {
+            .statement => {
+                const meaning = try std.fmt.allocPrint(self.gpa, "{s} = {s}.method(args)", .{ var_text, var_text });
+                defer self.gpa.free(meaning);
+                const as_value = try std.fmt.allocPrint(self.gpa, "result = {s}->method(args)", .{var_text});
+                defer self.gpa.free(as_value);
+                return try self.makeMismatchReport(
+                    .{ .direct = actual_region },
+                    &.{
+                        D.bytes("This var update call stores its method's result back in"),
+                        var_name,
+                        D.bytes(", but the result does not have").withNoPrecedingSpace(),
+                        var_name,
+                        D.bytes("'s type.").withNoPrecedingSpace(),
+                    },
+                    &.{D.bytes("The method returns:")},
+                    types.actual_snapshot,
+                    &.{ D.bytes("But"), var_name, D.bytes("has the type:") },
+                    types.expected_snapshot,
+                    &.{
+                        &.{
+                            D.bytes("Hint:").withAnnotation(.emphasized),
+                            D.bytes("Written as a statement, the call means"),
+                            D.bytes(meaning).withAnnotation(.inline_code),
+                            D.bytes(". If the method returns a pair of a result and the updated value, use the call as a value instead, as in").withNoPrecedingSpace(),
+                            D.bytes(as_value).withAnnotation(.inline_code),
+                            D.bytes(".").withNoPrecedingSpace(),
+                        },
+                    },
+                );
+            },
+            .expression => {
+                const meaning = try std.fmt.allocPrint(self.gpa, "(result, {s}) = {s}.method(args)", .{ var_text, var_text });
+                defer self.gpa.free(meaning);
+                return try self.makeMismatchReport(
+                    .{ .direct = actual_region },
+                    &.{
+                        D.bytes("This var update call is used as a value, so its method must return a pair of the call's value and the updated"),
+                        var_name,
+                        D.bytes(".").withNoPrecedingSpace(),
+                    },
+                    &.{D.bytes("The method returns:")},
+                    types.actual_snapshot,
+                    &.{ D.bytes("But it needs to return a pair whose second element has"), var_name, D.bytes("'s type:").withNoPrecedingSpace() },
+                    types.expected_snapshot,
+                    &.{
+                        &.{
+                            D.bytes("Hint:").withAnnotation(.emphasized),
+                            D.bytes("Used as a value, the call means"),
+                            D.bytes(meaning).withAnnotation(.inline_code),
+                            D.bytes(". To store the method's result in").withNoPrecedingSpace(),
+                            var_name,
+                            D.bytes("instead, write the call as a statement on its own line."),
+                        },
+                    },
+                );
+            },
+        }
     }
 
     /// Build a report for early return type mismatch
@@ -2644,12 +2714,16 @@ pub const ReportBuilder = struct {
     ) Allocator.Error!Report {
         var report = try Report.init(self.gpa, "Unbound Where Receiver", "", .runtime_error, .source);
         errdefer report.deinit();
+        const requirement_name, const requirement_kind = switch (data.requirement) {
+            .method => |method_name| .{ D.ident(method_name).withAnnotation(.symbol), D.bytes("method to it.") },
+            .where_alias => |alias_name| .{ D.ident(alias_name).withAnnotation(.inline_code), D.bytes("requirements to it.") },
+        };
         try D.renderSliceInto(&.{
             D.bytes("The type variable"),
             D.ident(data.type_var_name).withAnnotation(.inline_code),
             D.bytes("is not introduced by this annotation's type or a connected method constraint, so this where clause cannot add the"),
-            D.ident(data.method_name).withAnnotation(.symbol),
-            D.bytes("method to it."),
+            requirement_name,
+            requirement_kind,
         }, self, &report, &report.headline);
 
         try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
@@ -5709,6 +5783,26 @@ pub const ReportBuilder = struct {
         });
     }
 
+    fn buildHostedTypeVariableWithoutSourceReport(self: *Self, data: HostedTypeVariableWithoutSource) Allocator.Error!Report {
+        const explanation = [_]D{
+            D.bytes("The host has to be able to build every value this hosted function gives back from the values Roc gives it, using an argument's value directly, a parameter of a function the host returns, or the result of a callback it can call because it has everything that callback needs. Nothing Roc gives the host supplies a value of this type where the result needs one. Every caller chooses the variable's type, and the host cannot know which type was chosen, so it has no value of that type to give. Take an argument whose type fixes the variable, like a"),
+            D.bytes("Box(a)").withAnnotation(.inline_code),
+            D.bytes("or a typed handle such as"),
+            D.bytes("Capability(a)").withAnnotation(.inline_code),
+            D.bytes("."),
+        };
+        if (data.variable) |variable| {
+            return self.buildHighlightedRegionReport("Hosted Type Variable Has No Source", "The host has no way to obtain a value of this type variable's type.", .runtime_error, data.region, &([_]D{
+                D.bytes("The result of this hosted function mentions the type variable"),
+                D.ident(variable).withAnnotation(.inline_code),
+                D.bytes("."),
+            } ++ explanation));
+        }
+        return self.buildHighlightedRegionReport("Hosted Type Variable Has No Source", "The host has no way to obtain a value of this type variable's type.", .runtime_error, data.region, &([_]D{
+            D.bytes("The result of this hosted function mentions a type variable."),
+        } ++ explanation));
+    }
+
     fn buildPolymorphicProvidedFunctionReport(self: *Self, data: problem_mod.PolymorphicProvidedFunction) Allocator.Error!Report {
         var report = try Report.init(self.gpa, "Polymorphic Provided Function", "A function provided to the host cannot have type variables.", .runtime_error, .source);
         errdefer report.deinit();
@@ -5758,7 +5852,9 @@ pub const ReportBuilder = struct {
     }
 
     fn buildEffectfulExpectReport(self: *Self, data: EffectfulExpect) Allocator.Error!Report {
-        return self.buildEffectCauseReport("Effectful Expect", "This expect", " while evaluating its condition.", data.region, data.cause, "Keep expect conditions pure, and test effectful behavior from a function body instead.");
+        var report = try self.buildEffectCauseReport("Effectful Expect", "This expect", " while evaluating its condition.", data.region, data.cause, "Keep expect conditions pure, and test effectful behavior from a function body instead.");
+        report.expect_performs_effects = true;
+        return report;
     }
 
     /// A report on `region` whose headline is `subject`, what makes it
@@ -6083,6 +6179,25 @@ pub const ReportBuilder = struct {
             },
             .plain_record => |plain_row| try self.renderPlainRowRefusal(report, plain_row, .record),
             .plain_tag_union => |plain_row| try self.renderPlainRowRefusal(report, plain_row, .tag_union),
+            .closed_tags_non_exhaustive => |nominal| {
+                try D.renderSlice(&.{
+                    D.typeIdent(nominal).withAnnotation(.inline_code),
+                    D.bytes("is declared non-exhaustive: its tag list ends with"),
+                    D.bytes("..").withAnnotation(.inline_code),
+                    D.bytes(", so it may gain more tags later. This tag union has exactly the tags a").withNoPrecedingSpace(),
+                    D.bytes("match").withAnnotation(.inline_code),
+                    D.bytes("or pattern handles, so it can't hold a value of a type that may gain tags."),
+                }, self, report);
+                try report.document.addLineBreaks(2);
+                try D.renderSlice(&.{
+                    D.bytes("Hint:").withAnnotation(.emphasized),
+                    D.bytes("Wherever these tags are handled, handle every other tag too, for example with a"),
+                    D.bytes("_").withAnnotation(.inline_code),
+                    D.bytes("branch in a"),
+                    D.bytes("match").withAnnotation(.inline_code),
+                    D.bytes(".").withNoPrecedingSpace(),
+                }, self, report);
+            },
         }
     }
 
@@ -6931,6 +7046,25 @@ pub const ReportBuilder = struct {
         }
     }
 
+    /// Explain that a missing pattern stands for the tags a non-exhaustive
+    /// nominal type does not list, when one does.
+    fn appendUnlistedTagsExplanation(self: *Self, report: *Report, type_name: problem_mod.ExtraStringIdx, site: enum { match, destructure }) Allocator.Error!void {
+        if (type_name.count == 0) return;
+        const name = try report.addOwnedString(self.problems.getExtraString(type_name));
+        try report.document.addLineBreak();
+        try D.renderSlice(&.{
+            D.bytes(name).withAnnotation(.type_variable),
+            D.bytes("is declared non-exhaustive: its tag list ends with"),
+            D.bytes("..").withAnnotation(.inline_code),
+            D.bytes(", so it may gain more tags later.").withNoPrecedingSpace(),
+            D.bytes(switch (site) {
+                .match => "A match on it needs a branch that handles tags it does not list yet, even when every tag it lists today has a branch.",
+                .destructure => "A pattern on it cannot cover every value, even when it names every tag the type lists today.",
+            }),
+        }, self, report);
+        try report.document.addLineBreak();
+    }
+
     fn buildNonExhaustiveMatchReport(self: *Self, data: NonExhaustiveMatch) Allocator.Error!Report {
         var report = try Report.init(self.gpa, "Non Exhaustive Match", "This match expression doesn't cover all possible cases.", .runtime_error, .source);
         errdefer report.deinit();
@@ -6949,6 +7083,7 @@ pub const ReportBuilder = struct {
         try report.document.addLineBreaks(2);
 
         try self.appendMissingPatterns(&report, data.missing_patterns, data.unlisted_missing);
+        try self.appendUnlistedTagsExplanation(&report, data.unlisted_tags_type, .match);
 
         try report.document.addLineBreak();
         try D.renderSlice(&.{
@@ -6983,6 +7118,7 @@ pub const ReportBuilder = struct {
         try report.document.addLineBreaks(2);
 
         try self.appendMissingPatterns(&report, data.missing_patterns, data.unlisted_missing);
+        try self.appendUnlistedTagsExplanation(&report, data.unlisted_tags_type, .destructure);
 
         if (data.empirical) {
             try report.document.addLineBreak();
@@ -7170,20 +7306,24 @@ pub const ReportBuilder = struct {
         try D.renderSlice(&.{
             D.bytes("Calling a method on"),
             var_name,
+            D.bytes("with"),
+            D.bytes(".").withAnnotation(.inline_code),
             D.bytes("does not change"),
             var_name,
-            D.bytes(". To update").withNoPrecedingSpace(),
+            D.bytes(". To store the updated copy in").withNoPrecedingSpace(),
             var_name,
-            D.bytes(", reassign it:").withNoPrecedingSpace(),
+            D.bytes(", call the method with").withNoPrecedingSpace(),
+            D.bytes("->").withAnnotation(.inline_code),
+            D.bytes("instead:"),
         }, self, &report);
         try report.document.addLineBreak();
 
-        const reassignment = try std.fmt.allocPrint(self.gpa, "{s} = {s}", .{
+        const update_call = try std.fmt.allocPrint(self.gpa, "{s}->{s}", .{
             self.can_ir.getIdent(data.var_ident),
-            self.source[data.expr_region.start.offset..data.expr_region.end.offset],
+            self.source[data.method_name_region.start.offset..data.expr_region.end.offset],
         });
-        defer self.gpa.free(reassignment);
-        try report.document.addCodeBlock(try report.addOwnedString(reassignment));
+        defer self.gpa.free(update_call);
+        try report.document.addCodeBlock(try report.addOwnedString(update_call));
 
         return report;
     }
