@@ -99,3 +99,57 @@ test "local associated values: a value that dispatches to a method declared afte
     defer env.deinit();
     try env.assertNoErrors();
 }
+
+test "local associated values: a dispatch to a later annotated method leaves the enclosing function generic" {
+    var env = try TestEnv.init("Test",
+        \\poly : a -> (U64, Str)
+        \\poly = |x| {
+        \\    T := [T(a)].{
+        \\        step : T, U64 -> (U64, Str)
+        \\        step = |t, n| (t.next(n), t.next("s"))
+        \\        next : T, b -> b
+        \\        next = |_, n| n
+        \\    }
+        \\    T.step(T.T(x), 3)
+        \\}
+        \\
+        \\both = (poly("a"), poly(2.U8))
+    );
+    defer env.deinit();
+
+    try env.assertNoErrors();
+}
+
+test "local associated values: methods calling each other leave the enclosing function generic" {
+    var env = try TestEnv.init("Test",
+        \\poly : a -> U64
+        \\poly = |x| {
+        \\    T := [T(a)].{
+        \\        step : T, U64 -> U64
+        \\        step = |t, n| if n == 0 { 0 } else { T.next(t, n) }
+        \\        next = |t, n| T.step(t, n - 1) + 1
+        \\    }
+        \\    T.T(x).step(3)
+        \\}
+        \\
+        \\both = (poly("a"), poly(2.U8))
+    );
+    defer env.deinit();
+
+    try env.assertNoErrors();
+}
+
+test "local associated values: a use of a later annotated method is checked against its annotation" {
+    try expectTitles(
+        \\poly : a -> U64
+        \\poly = |x| {
+        \\    T := [T(a)].{
+        \\        step : T -> U64
+        \\        step = |t| t.next("s")
+        \\        next : T, U64 -> U64
+        \\        next = |_, n| n
+        \\    }
+        \\    T.step(T.T(x))
+        \\}
+    , &.{"Type Mismatch"});
+}

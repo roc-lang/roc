@@ -196,6 +196,43 @@ test "method naming an enclosing type variable captures nothing" {
     try std.testing.expectEqual(@as(usize, 0), test_env.checker.promotedLocalProcedures().len);
 }
 
+test "a method that uses a local name for a function is promoted like one naming the function" {
+    var test_env = try TestEnv.init("Test",
+        \\make = |n| {
+        \\    wrap = |v| [v]
+        \\    name = wrap
+        \\    again = name
+        \\    T := [T(U64)].{
+        \\        key = |T(k)| (again(k), T.size(["q"]))
+        \\        size = List.len
+        \\    }
+        \\    T.T(n).key()
+        \\}
+    );
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+    try std.testing.expectEqual(@as(usize, 2), test_env.checker.promotedLocalProcedures().len);
+}
+
+test "a method that uses a name annotated with an enclosing type variable is not promoted" {
+    var test_env = try TestEnv.init("Test",
+        \\make : a -> U64
+        \\make = |x| {
+        \\    count : List(a) -> U64
+        \\    count = List.len
+        \\    T := [T(U64)].{
+        \\        size = |T(k), items| count(items) + k
+        \\    }
+        \\    T.T(1).size([x])
+        \\}
+    );
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+    try std.testing.expectEqual(@as(usize, 0), test_env.checker.promotedLocalProcedures().len);
+}
+
 test "ordinary local functions and closures may capture" {
     try expectNoErrors(
         \\make = |offset, n| {
