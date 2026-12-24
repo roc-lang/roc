@@ -2378,7 +2378,7 @@ expect {
 	blah == 1")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 1685)
+								(e-call (constraint-fn-var 1264)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0")))))))))))
@@ -2472,15 +2472,15 @@ expect {
 }")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 1712)
+								(e-call (constraint-fn-var 1284)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))
-								(e-call (constraint-fn-var 1715)
+								(e-call (constraint-fn-var 1287)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_2"))))
-								(e-call (constraint-fn-var 1719)
+								(e-call (constraint-fn-var 1291)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_3"))))))))))))
