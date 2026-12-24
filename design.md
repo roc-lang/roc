@@ -2015,10 +2015,10 @@ checker recovery. The recovery rules:
   literal expression whose conversion fails is not a pattern owner: it
   becomes a runtime error itself, like the source of any other rejected
   dispatch.
-- A list pattern whose element patterns' types do not unify is rejected: they
-  state no one element type, so no list type built from them is related to the
+- A list pattern whose item patterns' types do not unify is rejected: they
+  state no one item type, so no list type built from them is related to the
   matched value. The value keeps its own type, so a name matched this way stays
-  usable, and the report about the elements is not withdrawn as the consequence
+  usable, and the report about the items is not withdrawn as the consequence
   of an erroneous value.
 - A source literal's conversion, and every requirement derived from it, fails
   at the literal's own occurrences (every literal merged into its relation),
