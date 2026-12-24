@@ -125,10 +125,12 @@ pub const MAGIC: u32 = 0x52494c52; // "RLIR" in little-endian bytes.
 /// v94: a `for` loop's step slot is a dynamic operation (`erased_slot`).
 /// v95: a dynamic packing records whether its placement is decided at run
 ///      time (`heap_if_refcounted`).
-/// v96: the frame-stack low-level and dynamic operations, whose immediates a
+/// v96: a procedure records the owned parameters whose unit may reach a
+///      runtime uniqueness check (`rc_checked_params`).
+/// v97: the frame-stack low-level and dynamic operations, whose immediates a
 ///      low-level statement carries, and each procedure's origin, by which the
 ///      Heap Frames pass picks the recursion it converts.
-pub const FORMAT_VERSION: u32 = 96;
+pub const FORMAT_VERSION: u32 = 97;
 const StaticDataImage = @import("lir_image_static_data.zig").Schema(@This());
 
 /// Public `ImageError` declaration.

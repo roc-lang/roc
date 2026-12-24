@@ -1372,7 +1372,7 @@ pub fn run(
         var finalization_timing_scope = TimingPhaseScope.begin(options.timing, .finalization);
         defer finalization_timing_scope.end();
         program.next_symbol = builder.symbols.coordinator.next;
-        try builder.stampSourceFacts();
+        try builder.stampOriginsAndSingleCalls();
         try builder.stampSiteIdentities();
         try program.sealRemainingCaptureIdentities();
         try recordComptimeValueReads(allocator, &program);
@@ -13865,7 +13865,7 @@ const Builder = struct {
     /// Stamp every function with who wrote its body (`Ast.FnTemplate.origin`)
     /// and whether its module's source calls it at exactly one site, wherever
     /// it was created: a fresh specialization or a restored function value.
-    fn stampSourceFacts(self: *Builder) Allocator.Error!void {
+    fn stampOriginsAndSingleCalls(self: *Builder) Allocator.Error!void {
         for (0..self.program.fnCount()) |raw| {
             const id: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(raw))));
             var source = self.program.getFn(id).source;
