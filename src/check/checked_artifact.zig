@@ -1985,7 +1985,7 @@ const CompileTimeRequestScheduler = struct {
     }
 
     /// What each resolved ref of the span `refs` names.
-    fn readValueRefFacts(self: *CompileTimeRequestScheduler, refs: artifact_serialize.Span) Allocator.Error!void {
+    fn readValueRefFacts(self: *CompileTimeRequestScheduler, refs: ResolvedValueRefTableRef) Allocator.Error!void {
         const end = refs.start + refs.len;
         if (end > self.resolved_value_refs.template_refs.items().len) {
             checkedArtifactInvariant("compile-time request dependency ref span was outside the checked table", .{});
@@ -28529,7 +28529,7 @@ pub const DefaultScheme = struct {
     literal_requirements: artifact_serialize.Span = .{},
     /// Its resolved value refs, a range of
     /// `ResolvedValueRefTable.template_refs`.
-    value_refs: artifact_serialize.Span = .{},
+    value_refs: ResolvedValueRefTableRef = .{},
 };
 
 /// The instance a record construction's omission of a defaulted field gives
