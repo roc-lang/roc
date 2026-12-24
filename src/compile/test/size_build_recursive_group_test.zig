@@ -1,25 +1,30 @@
 //! A size build holds one copy of each member of a mutually recursive group.
 //!
-//! `skip_value`, `skip_list`, and `skip_record` skip one value of a small text
-//! format by calling each other. Two separate rules keep each of them single.
-//! `skip_value` tail-calls the other two with a freshly trimmed string, so
-//! ownership inference makes their base versions own that argument instead of
-//! adding an owning variant of the group. `main!` calls `skip_value` with the
-//! constant `Strict` and also with a choice read from the program's
-//! arguments, so SpecConstr keeps only the original group, because a copy for
-//! `Strict` would not replace it.
+//! Two separate rules keep the members single, and each has its own program
+//! here. In the first, `main!` calls `skip_value` with the constant `Strict`
+//! and also with a choice read from the program's arguments. SpecConstr keeps
+//! only the original group, because a copy for `Strict` would not replace it.
+//!
+//! In the second, `ping` and `pong` only read their string, but each
+//! tail-calls the other with a freshly made one, while `main!` keeps using the
+//! string it passes them. Ownership inference makes their base versions own
+//! that argument instead of adding an owning variant of each.
 
 const std = @import("std");
 const layout = @import("layout");
 const lir = @import("lir");
 const harness = @import("lower_to_lir_harness.zig");
 
-const app_body =
+const constant_argument_app =
     \\Commas : [Strict, Trailing]
     \\
     \\skip_value : Commas, Str -> Try(Str, [Invalid])
     \\skip_value = |commas, raw| {
-    \\    trimmed = raw.trim_start()
+    \\    var $trimmed = raw.trim_start()
+    \\    while $trimmed.starts_with("-") {
+    \\        $trimmed = $trimmed.drop_prefix("-").trim_start()
+    \\    }
+    \\    trimmed = $trimmed
     \\    if trimmed.starts_with("{") {
     \\        skip_record(commas, trimmed)
     \\    } else if trimmed.starts_with("[") {
@@ -95,26 +100,80 @@ const app_body =
     \\}
 ;
 
-const group = [_][]const u8{ "skip_value", "skip_list", "skip_record" };
+const fresh_argument_app =
+    \\ping : Str, U64, U64 -> U64
+    \\ping = |text, steps, sum| {
+    \\    var $total = sum
+    \\    var $left = steps
+    \\    while $left > 0 {
+    \\        $total = $total + text.count_utf8_bytes()
+    \\        $left = $left - 1
+    \\    }
+    \\    if steps == 0 {
+    \\        $total
+    \\    } else {
+    \\        pong($total.to_str(), steps - 1, $total)
+    \\    }
+    \\}
+    \\
+    \\pong : Str, U64, U64 -> U64
+    \\pong = |text, steps, sum| {
+    \\    var $total = sum
+    \\    var $left = steps
+    \\    while $left > 0 {
+    \\        $total = $total + text.count_utf8_bytes()
+    \\        $left = $left - 1
+    \\    }
+    \\    if steps == 0 {
+    \\        $total
+    \\    } else {
+    \\        ping($total.to_str(), steps - 1, $total)
+    \\    }
+    \\}
+    \\
+    \\main! = |args| {
+    \\    text = Str.join_with(args, "")
+    \\    first = ping(text, args.len(), 0)
+    \\    second = pong(text, 3, first)
+    \\    echo!(second.to_str())
+    \\    echo!(text)
+    \\    Ok({})
+    \\}
+;
 
-fn expectOneCopyOfEachMember(store: *const lir.LirStore, _: *const layout.Store) harness.LowerToLirHarnessError!void {
-    var copies: [group.len]usize = @splat(0);
-    for (0..store.procSpecCount()) |index| {
-        const proc_id: lir.LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
-        const name = store.procDebugName(proc_id) orelse continue;
-        const member_name = if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| name[dot + 1 ..] else name;
-        for (group, &copies) |member, *count| {
-            if (std.mem.eql(u8, member_name, member)) count.* += 1;
+fn expectOneCopyOfEach(comptime members: []const []const u8) fn (*const lir.LirStore, *const layout.Store) harness.LowerToLirHarnessError!void {
+    return struct {
+        fn check(store: *const lir.LirStore, _: *const layout.Store) harness.LowerToLirHarnessError!void {
+            for (members) |member| {
+                var copies: usize = 0;
+                for (0..store.procSpecCount()) |index| {
+                    const proc_id: lir.LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
+                    const name = store.procDebugName(proc_id) orelse continue;
+                    if (std.mem.eql(u8, name, member)) copies += 1;
+                }
+                std.testing.expectEqual(@as(usize, 1), copies) catch |err| {
+                    std.debug.print("a size build holds {d} copies of {s}\n", .{ copies, member });
+                    return err;
+                };
+            }
         }
-    }
-    try std.testing.expectEqualSlices(usize, &.{ 1, 1, 1 }, &copies);
+    }.check;
 }
 
-test "a size build holds one copy of each member of a mutually recursive group" {
-    try harness.expectLirInspectionWithOptions(app_body, .{
+test "a size build holds one copy of a recursive group called with a constant argument" {
+    try harness.expectLirInspectionWithOptions(constant_argument_app, .{
         .inline_mode = .wrappers,
         .spec_constr_clone_inlining = .all_calls,
         .spec_constr_call_pattern_copies = .replacing_original,
         .optimized_lir = true,
-    }, expectOneCopyOfEachMember);
+    }, expectOneCopyOfEach(&.{ "skip_value", "skip_list", "skip_record" }));
+}
+
+test "a size build holds one copy of a recursive group that passes itself fresh values" {
+    try harness.expectLirInspectionWithOptions(fresh_argument_app, .{
+        .inline_mode = .wrappers,
+        .spec_constr_clone_inlining = .all_calls,
+        .spec_constr_call_pattern_copies = .replacing_original,
+        .optimized_lir = true,
+    }, expectOneCopyOfEach(&.{ "ping", "pong" }));
 }
