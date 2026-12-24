@@ -21330,8 +21330,8 @@ is filed per strategy only because of its stored images, Stored Images).
   at the construction: the image of each variable is the type at its
   position there (`defaultInstanceSubstitution`), and the image of a row
   variable is the construction's row less the fields or tags the default's
-  type lists. The checked module records the substitution with the edge
-  (`omission_substs`) so `.boxy` can enter the default's frame along a
+  type lists. The checked module records the substitution with the omission
+  (`omission_defaults`) so `.boxy` can enter the default's frame along a
   literal chain. A construction inside a generic body forwards, as any
   edge does. The checked module records the default's literal requirements
   with its scheme (`default_schemes`), so a construction in another module

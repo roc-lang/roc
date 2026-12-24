@@ -20533,11 +20533,9 @@ pub const CheckedProcedureTemplateTable = struct {
     /// The scheme of each defaulted-field expression this module declares
     /// (design.md "Defaulted Fields"), by expression node, ascending.
     default_schemes: collections.SafeList(DefaultScheme) = .{},
-    /// The default each omission materializes, indexed by omission.
+    /// The default each omission materializes and its instance of the
+    /// default's scheme, indexed by omission.
     omission_defaults: collections.SafeList(OmissionDefault) = .{},
-    /// Each omission's instance of its default's scheme, by omission,
-    /// ascending.
-    omission_substs: collections.SafeList(OmissionSubst) = .{},
     /// Base lookups of pattern extraction and validation roots, by root id.
     literal_pattern_base_edges: collections.SafeList(LiteralEdgeEntry) = .{},
     /// Relation semantics of each
@@ -20574,7 +20572,6 @@ pub const CheckedProcedureTemplateTable = struct {
         literal_omission_edges: SerializedSlice(LiteralEdgeEntry) = .{},
         default_schemes: SerializedSlice(DefaultScheme) = .{},
         omission_defaults: SerializedSlice(OmissionDefault) = .{},
-        omission_substs: SerializedSlice(OmissionSubst) = .{},
         literal_pattern_base_edges: SerializedSlice(LiteralEdgeEntry) = .{},
         dispatch_relation_kinds: SerializedSlice(DispatchRelationKind) = .{},
         dispatch_scopes: SerializedSlice(DispatchRefScope) = .{},
@@ -20947,21 +20944,10 @@ pub const CheckedProcedureTemplateTable = struct {
         return @intCast(index);
     }
 
-    /// The default omission `omission` of this module materializes.
+    /// The default omission `omission` of this module materializes, at the
+    /// instance the omission gives it.
     pub fn omissionDefault(self: *const CheckedProcedureTemplateTable, omission: u32) OmissionDefault {
         return self.omission_defaults.items()[omission];
-    }
-
-    /// The instance omission `omission` of this module gives its default's
-    /// scheme variables, a range of `site_substitutions`.
-    pub fn omissionSubst(self: *const CheckedProcedureTemplateTable, omission: u32) OmissionSubst {
-        const entries = self.omission_substs.items();
-        const index = std.sort.binarySearch(OmissionSubst, entries, omission, struct {
-            fn order(target: u32, item: OmissionSubst) std.math.Order {
-                return std.math.order(target, item.omission);
-            }
-        }.order) orelse checkedArtifactInvariant("a construction's omission has no published instance of its default", .{});
-        return entries[index];
     }
 
     /// A defaulted-field expression's quantified variables.
@@ -24069,6 +24055,120 @@ fn importerOf(
     return created;
 }
 
+/// The omissions of defaulted fields `publishLiteralArgumentRoots` publishes
+/// for one module (design.md "Defaulted Fields"). `defaults`, `views` and
+/// `substs` are indexed by omission.
+const Omissions = struct {
+    defaults: []OmissionDefault,
+    /// The module declaring each omission's default; null for this one.
+    views: []?*const ImportedModuleView,
+    /// The types each collected omission gives its default's scheme
+    /// variables, held by the collector's `composed_substs`.
+    substs: []([]const CheckedTypeId),
+    collected: std.DynamicBitSetUnmanaged,
+    /// The templates whose evaluation materializes each of this module's
+    /// defaults, by the default's index in `default_schemes`.
+    holders: []std.ArrayListUnmanaged(u32),
+    /// Each default of this module that the default `enclosing` materializes.
+    nested: std.ArrayListUnmanaged(struct { enclosing: u32, default: u32 }) = .empty,
+
+    fn init(allocator: Allocator, omission_count: usize, default_count: usize) Allocator.Error!Omissions {
+        const defaults = try allocator.alloc(OmissionDefault, omission_count);
+        errdefer allocator.free(defaults);
+        const views = try allocator.alloc(?*const ImportedModuleView, omission_count);
+        errdefer allocator.free(views);
+        const substs = try allocator.alloc([]const CheckedTypeId, omission_count);
+        errdefer allocator.free(substs);
+        @memset(substs, &.{});
+        var collected = try std.DynamicBitSetUnmanaged.initEmpty(allocator, omission_count);
+        errdefer collected.deinit(allocator);
+        const holders = try allocator.alloc(std.ArrayListUnmanaged(u32), default_count);
+        @memset(holders, .empty);
+        return .{ .defaults = defaults, .views = views, .substs = substs, .collected = collected, .holders = holders };
+    }
+
+    fn deinit(self: *Omissions, allocator: Allocator) void {
+        allocator.free(self.defaults);
+        allocator.free(self.views);
+        allocator.free(self.substs);
+        self.collected.deinit(allocator);
+        for (self.holders) |*list| list.deinit(allocator);
+        allocator.free(self.holders);
+        self.nested.deinit(allocator);
+    }
+
+    fn takeDefaults(self: *Omissions) []OmissionDefault {
+        defer self.defaults = &.{};
+        return self.defaults;
+    }
+
+    /// Record that the scheme `scope` names holds `omission`: its instance
+    /// of the default's scheme, and its edge where that scheme can have a
+    /// literal requirement. Templates are collected in ascending order.
+    fn collect(
+        self: *Omissions,
+        allocator: Allocator,
+        collector: anytype,
+        bodies: *const CheckedBodies,
+        store: *CheckedTypeStore,
+        names: *canonical.CanonicalNameStore,
+        projectors: *Projectors,
+        templates: *const CheckedProcedureTemplateTable,
+        scope_states: anytype,
+        omission: u32,
+        scope: anytype,
+    ) Allocator.Error!void {
+        const default = self.defaults[omission];
+        const view = self.views[omission];
+        const table = if (view) |imported| imported.checked_procedure_templates else templates;
+        const ordinal = table.defaultSchemeIndex(default.expr_node);
+        const scheme = &table.default_schemes.items()[ordinal];
+        const vars = table.defaultSchemeVars(scheme);
+        if (view == null) {
+            if (scope.template) |template| {
+                const holders = &self.holders[ordinal];
+                if (holders.getLastOrNull() != template) try holders.append(allocator, template);
+            }
+            // A default materializing itself adds no holder.
+            if (scope.default) |enclosing| if (enclosing != ordinal) try self.nested.append(allocator, .{ .enclosing = enclosing, .default = ordinal });
+        }
+        const omitted = bodies.recordOmittedDefaults()[omission];
+        if (vars.len != 0 and !self.collected.isSet(omission)) {
+            const field_ty = try constructionFieldType(allocator, store, bodies.exprType(omitted.expr), bodies.recordOmittedDefault(omitted).field_name) orelse
+                checkedArtifactInvariant("a construction omitting a defaulted field has no such field in its type", .{});
+            const subst = if (view) |imported| instance: {
+                const importer = try importerOf(allocator, projectors, store, names, default.artifact, imported);
+                const formal = try importer.project(scheme.ty);
+                const formals = try allocator.alloc(CheckedTypeId, vars.len);
+                defer allocator.free(formals);
+                for (vars, formals) |variable, *out| out.* = try importer.project(variable);
+                break :instance try defaultInstanceSubstitution(allocator, store, formal, field_ty, formals);
+            } else try defaultInstanceSubstitution(allocator, store, scheme.ty, field_ty, vars);
+            {
+                errdefer allocator.free(subst);
+                try collector.composed_substs.append(allocator, subst);
+            }
+            self.substs[omission] = subst;
+        }
+        self.collected.set(omission);
+        // Another module's scheme has the literal requirements it was
+        // published with. This module's schemes hold their own literals'
+        // here, and only a scheme with variables gains any from its edges.
+        const can_require = if (view != null)
+            scheme.literal_requirements.len != 0
+        else
+            vars.len != 0 or scope_states.contains(.{ .default = ordinal });
+        if (!can_require) return;
+        try collector.add(.{
+            .key = .{ .omission = omission },
+            .callee = .{ .default = .{ .artifact = default.artifact, .expr_node = default.expr_node } },
+            .subst = self.substs[omission],
+            .scope = scope,
+            .owner_expr = omitted.expr,
+        });
+    }
+};
+
 /// The type of field `label` of a record construction whose type is `ty`:
 /// through aliases, the record's extension, and a nominal the construction
 /// is lifted to, whose backing is instantiated at the nominal's arguments;
@@ -25386,91 +25486,41 @@ fn publishLiteralArgumentRoots(
     // Each construction's omission of a defaulted field instantiates the
     // default's scheme at the field's type there (design.md "Defaulted
     // Fields").
-    {
-        const OmissionEdges = struct {
-            fn add(
-                gpa: Allocator,
-                edge_collector: anytype,
-                body_types: *const CheckedBodies,
-                type_store: *CheckedTypeStore,
-                type_names: *canonical.CanonicalNameStore,
-                views: *const std.AutoHashMapUnmanaged([32]u8, *const ImportedModuleView),
-                importers: *Projectors,
-                owner: canonical.ArtifactRef,
-                local_templates: *const CheckedProcedureTemplateTable,
-                self_origin: canonical.ModuleIdentityId,
-                site: CollectedOmissionSite,
-                scope: ScopeKey,
-            ) Allocator.Error!void {
-                const omitted = body_types.recordOmittedDefaults()[site.omission];
-                const checked_omission = body_types.recordOmittedDefault(omitted);
-                const origin = checked_omission.default.origin() orelse checkedArtifactInvariant("an omitted default has no origin module", .{});
-                const view: ?*const ImportedModuleView = if (origin == self_origin) null else views.get(type_names.moduleIdentityBytes(origin).*) orelse
-                    checkedArtifactInvariant("an omitted default's declaring module has no checked view", .{});
-                const table = if (view) |imported| imported.checked_procedure_templates else local_templates;
-                const artifact = if (view) |imported| imported.key.digest() else owner;
-                const scheme = table.defaultScheme(omitted.default_expr_node);
-                const vars = table.defaultSchemeVars(scheme);
-                // A default whose type names no variable has one instance.
-                const subst: []const CheckedTypeId = if (vars.len == 0) &.{} else instance: {
-                    const field_ty = try constructionFieldType(gpa, type_store, body_types.exprType(omitted.expr), checked_omission.field_name) orelse
-                        checkedArtifactInvariant("a construction omitting a defaulted field has no such field in its type", .{});
-                    const imported = view orelse break :instance try defaultInstanceSubstitution(gpa, type_store, scheme.ty, field_ty, vars);
-                    const importer = try importerOf(gpa, importers, type_store, type_names, artifact, imported);
-                    const formal = try importer.project(scheme.ty);
-                    const formals = try gpa.alloc(CheckedTypeId, vars.len);
-                    defer gpa.free(formals);
-                    for (vars, formals) |variable, *out| out.* = try importer.project(variable);
-                    break :instance try defaultInstanceSubstitution(gpa, type_store, formal, field_ty, formals);
-                };
-                if (subst.len != 0) {
-                    errdefer gpa.free(subst);
-                    try edge_collector.composed_substs.append(gpa, subst);
-                }
-                try edge_collector.add(.{
-                    .key = .{ .omission = site.omission },
-                    .callee = .{ .default = .{ .artifact = artifact, .expr_node = omitted.default_expr_node } },
-                    .subst = subst,
-                    .scope = scope,
-                    .owner_expr = omitted.expr,
-                });
-            }
-        };
+    const omitted_defaults = module.moduleEnvConst().record_omitted_defaults.items();
+    var omissions = try Omissions.init(allocator, omitted_defaults.len, default_roots.len);
+    defer omissions.deinit(allocator);
+    if (omitted_defaults.len != 0) {
         const module_env = module.moduleEnvConst();
         // The checked view of each module identity a default can come from.
         // Where several lists hold one identity, the direct imports' view
         // is the one used, then the available modules'.
         var views_by_identity = std.AutoHashMapUnmanaged([32]u8, *const ImportedModuleView).empty;
         defer views_by_identity.deinit(allocator);
-        if (module_env.record_omitted_defaults.items().len != 0) {
-            for (import_views.relations) |*view| try views_by_identity.put(allocator, view.module_identity.stable_hash, view);
-            for (import_views.available) |*view| try views_by_identity.put(allocator, view.module_identity.stable_hash, view);
-            for (import_views.direct) |*import_artifact| try views_by_identity.put(allocator, import_artifact.view.module_identity.stable_hash, &import_artifact.view);
+        for (import_views.relations) |*view| try views_by_identity.put(allocator, view.module_identity.stable_hash, view);
+        for (import_views.available) |*view| try views_by_identity.put(allocator, view.module_identity.stable_hash, view);
+        for (import_views.direct) |*import_artifact| try views_by_identity.put(allocator, import_artifact.view.module_identity.stable_hash, &import_artifact.view);
+        const self_identity = module_env.selfModuleIdentity();
+        for (omitted_defaults, omissions.views, omissions.defaults) |omitted, *view, *default| {
+            view.* = if (omitted.origin_module == self_identity) null else views_by_identity.get(module_env.moduleIdentityHash(omitted.origin_module).*) orelse
+                checkedArtifactInvariant("an omitted default's declaring module has no checked view", .{});
+            default.* = .{
+                .artifact = if (view.*) |imported| imported.key.digest() else owner_artifact,
+                .expr_node = omitted.default_expr_node,
+            };
         }
-        const self_origin = try names.internModuleIdentity(module_env.moduleIdentityHash(module_env.selfModuleIdentity()));
         for (template_iterator_refs.omission_site_spans, 0..) |span, template_index| {
             for (template_iterator_refs.omission_sites[span.start..][0..span.len]) |site| {
-                try OmissionEdges.add(allocator, &collector, bodies, store, names, &views_by_identity, &projectors, owner_artifact, templates, self_origin, site, scopeKeyOf(@intCast(template_index), site.scope));
+                try omissions.collect(allocator, &collector, bodies, store, names, &projectors, templates, &scope_states, site.omission, scopeKeyOf(@intCast(template_index), site.scope));
             }
         }
         const span = template_iterator_refs.default_omission_sites;
         var site_start: u32 = 0;
         for (default_roots, 0..) |root, ordinal| {
             for (template_iterator_refs.omission_sites[span.start..][site_start..root.omission_end]) |site| {
-                try OmissionEdges.add(allocator, &collector, bodies, store, names, &views_by_identity, &projectors, owner_artifact, templates, self_origin, site, defaultScopeKey(@intCast(ordinal), site.scope));
+                try omissions.collect(allocator, &collector, bodies, store, names, &projectors, templates, &scope_states, site.omission, defaultScopeKey(@intCast(ordinal), site.scope));
             }
             site_start = root.omission_end;
         }
-        const omission_defaults = try allocator.alloc(OmissionDefault, module_env.record_omitted_defaults.items().len);
-        errdefer allocator.free(omission_defaults);
-        for (module_env.record_omitted_defaults.items(), omission_defaults) |omitted, *out| {
-            const origin = try names.internModuleIdentity(module_env.moduleIdentityHash(omitted.origin_module));
-            const artifact = if (origin == self_origin) owner_artifact else (views_by_identity.get(names.moduleIdentityBytes(origin).*) orelse
-                checkedArtifactInvariant("an omitted default's declaring module has no checked view", .{})).key.digest();
-            out.* = .{ .artifact = artifact, .expr_node = omitted.default_expr_node };
-        }
-        templates.omission_defaults.deinit(allocator);
-        templates.omission_defaults = .fromOwnedSlice(omission_defaults);
     }
 
     // Inspection's use of each `to_inspect` override this module declares is
@@ -25927,43 +25977,16 @@ fn publishLiteralArgumentRoots(
         errdefer use_edges.deinit(allocator);
         var omission_edges = std.ArrayListUnmanaged(LiteralEdgeEntry).empty;
         errdefer omission_edges.deinit(allocator);
-        // The templates whose evaluation materializes each of this module's
-        // defaults: those holding a construction that omits its field, and
-        // those materializing a default that does.
-        const default_holders = try allocator.alloc(std.ArrayListUnmanaged(u32), default_roots.len);
-        defer {
-            for (default_holders) |*list| list.deinit(allocator);
-            allocator.free(default_holders);
-        }
-        @memset(default_holders, .empty);
-        if (default_roots.len != 0) {
-            // The edges materializing this module's defaults, with their
-            // defaults' indices: the only edges the fixpoint revisits.
-            var default_edges = std.ArrayListUnmanaged(struct { edge: u32, target: u32 }).empty;
-            defer default_edges.deinit(allocator);
-            for (edges.items, 0..) |edge, edge_index| switch (edge.callee) {
-                .default => |default| if (default.artifact.eql(owner_artifact)) try default_edges.append(allocator, .{
-                    .edge = @intCast(edge_index),
-                    .target = templates.defaultSchemeIndex(default.expr_node),
-                }),
-                .template, .scope => {},
-            };
-            var changed = default_edges.items.len != 0;
-            while (changed) {
-                changed = false;
-                for (default_edges.items) |default_edge| {
-                    const edge = edges.items[default_edge.edge];
-                    const holders = edge_templates.items[default_edge.edge];
-                    const target = default_edge.target;
-                    // A default materializing itself adds no holder.
-                    const enclosing: ?u32 = if (edge.scope) |scope| if (scope.default != target) scope.default else null else null;
-                    for ([_][]const u32{ holders.items, if (enclosing) |d| default_holders[d].items else &.{} }) |sources| {
-                        for (sources) |template_index| {
-                            if (sliceContains(u32, default_holders[target].items, template_index)) continue;
-                            try default_holders[target].append(allocator, template_index);
-                            changed = true;
-                        }
-                    }
+        // A default another default of this module omits a field to is
+        // materialized by every template materializing the enclosing one.
+        var changed = omissions.nested.items.len != 0;
+        while (changed) {
+            changed = false;
+            for (omissions.nested.items) |nested| {
+                for (omissions.holders[nested.enclosing].items) |template_index| {
+                    if (sliceContains(u32, omissions.holders[nested.default].items, template_index)) continue;
+                    try omissions.holders[nested.default].append(allocator, template_index);
+                    changed = true;
                 }
             }
         }
@@ -25991,7 +26014,7 @@ fn publishLiteralArgumentRoots(
                 if (arg == .root) {
                     const id: ComptimeRootId = @fromBackingInt(@intCast(@as(u32, @intCast(first_root + arg.root))));
                     const enclosing: ?u32 = if (edge.scope) |scope| scope.default else null;
-                    for ([_][]const u32{ holders.items, if (enclosing) |d| default_holders[d].items else &.{} }) |sources| {
+                    for ([_][]const u32{ holders.items, if (enclosing) |d| omissions.holders[d].items else &.{} }) |sources| {
                         for (sources) |template_index| {
                             const list = &demand[template_index];
                             if (!sliceContains(ComptimeRootId, list.items, id)) try list.append(allocator, id);
@@ -26047,25 +26070,14 @@ fn publishLiteralArgumentRoots(
 
     // Each omission's instance of its default's scheme, which lowering reads
     // back to enter the default's frame.
-    {
-        var substs = std.ArrayListUnmanaged(OmissionSubst).empty;
-        defer substs.deinit(allocator);
-        for (edges.items) |edge| {
-            const omission = switch (edge.key) {
-                .omission => |omission| omission,
-                .literal, .node, .use, .pattern_base, .requirement, .canonical => continue,
-            };
-            const range = try plans.site_substitutions.appendSlice(allocator, edge.subst);
-            try substs.append(allocator, .{ .omission = omission, .start = @intCast(@backingInt(range.start)), .len = @intCast(edge.subst.len) });
-        }
-        std.sort.pdq(OmissionSubst, substs.items, {}, struct {
-            fn lessThan(_: void, a: OmissionSubst, b: OmissionSubst) bool {
-                return a.omission < b.omission;
-            }
-        }.lessThan);
-        templates.omission_substs.deinit(allocator);
-        templates.omission_substs = .fromOwnedSlice(try substs.toOwnedSlice(allocator));
+    for (omissions.defaults, omissions.substs) |*default, subst| {
+        if (subst.len == 0) continue;
+        const range = try plans.site_substitutions.appendSlice(allocator, subst);
+        default.subst_start = @intCast(@backingInt(range.start));
+        default.subst_len = @intCast(subst.len);
     }
+    templates.omission_defaults.deinit(allocator);
+    templates.omission_defaults = .fromOwnedSlice(omissions.takeDefaults());
 
     // Each destructured use's substitution of its declaration's lookup, which
     // its edge instantiates and lowering reads back. Appended last: the edges
@@ -28557,22 +28569,17 @@ pub const DefaultScheme = struct {
     value_refs: ResolvedValueRefTableRef = .{},
 };
 
-/// The instance a record construction's omission of a defaulted field gives
-/// the default's scheme variables (`DefaultScheme.scheme_vars`), by the
-/// omission's index in `record_omitted_defaults`: a range of
-/// `StaticDispatchPlanTable.site_substitutions`, types of this module.
-pub const OmissionSubst = struct {
-    omission: u32,
-    start: u32,
-    len: u32,
-};
-
 /// The default a record construction's omission of a field materializes:
 /// the artifact of the module declaring it, whose
-/// `CheckedProcedureTemplateTable.defaultScheme` names it by `expr_node`.
+/// `CheckedProcedureTemplateTable.defaultScheme` names it by `expr_node`,
+/// and the types the omission gives the scheme's variables
+/// (`DefaultScheme.scheme_vars`), a range of
+/// `StaticDispatchPlanTable.site_substitutions`.
 pub const OmissionDefault = struct {
     artifact: canonical.ArtifactRef,
     expr_node: u32,
+    subst_start: u32 = 0,
+    subst_len: u32 = 0,
 };
 
 /// The literal arguments of one edge, in the instantiated scheme's
@@ -36811,7 +36818,7 @@ pub const CheckedModuleArtifact = struct {
             // POD inline `key`/`source_hash`/`module_identity` contribute 0. Fixed at
             // compile time, independent of stored data size. Bodies are the module's
             // CIR, so no body column contributes a pointer.
-            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 238);
+            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 237);
         }
 
         /// Every field but the inline POD `key`, `source_hash`, and

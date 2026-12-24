@@ -5690,8 +5690,8 @@ pub const Builder = struct {
                 const omitted = self.bodies().recordOmittedDefault(self.bodies().recordOmittedDefaults()[omission]);
                 const default = try self.program.modules.fieldDefault(self.module, omitted.default);
                 const callee = try self.program.defaultWorker(default.module, try self.program.defaultAt(default.module, default.ordinal));
-                const range = self.view.view.checked_procedure_templates.omissionSubst(omission);
-                const subst = self.view.view.static_dispatch_plans.site_substitutions.items()[range.start..][0..range.len];
+                const instance = self.view.view.checked_procedure_templates.omissionDefault(omission);
+                const subst = self.view.view.static_dispatch_plans.site_substitutions.items()[instance.subst_start..][0..instance.subst_len];
                 return try self.enterSubstitutedWorkerFrame(callee, subst, &.{}, edge, .none);
             },
             // The instantiation every compilation evaluates a polymorphic
