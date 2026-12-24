@@ -100,8 +100,8 @@ pub const FrameStack = extern struct {
     /// Pop the last record, which starts at `record`.
     pub inline fn pop(self: *FrameStack, record: [*]align(record_alignment) u8, roc_ops: *RocOps) void {
         self.top = record;
-        // An entered stack holds the entry's own record, so only a heap
-        // chunk's records can all be popped before `leave`.
+        // An entry's own record is first and stays until `leave`, so only a
+        // heap chunk's records can all be popped.
         if (self.top == self.base) self.leaveChunk(roc_ops);
     }
 
@@ -132,7 +132,7 @@ pub const FrameStack = extern struct {
     noinline fn leaveChunk(self: *FrameStack, roc_ops: *RocOps) void {
         @branchHint(.cold);
         const chunk = self.chunk orelse
-            unreachable; // the entry's own record is inline and popped only with the stack
+            unreachable; // the entry's own record is inline and never popped
         self.chunk = chunk.below;
         self.top = chunk.below_top;
         self.limit = chunk.below_limit;

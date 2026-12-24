@@ -908,12 +908,12 @@ const Cycle = struct {
             .value = number,
             .body = try self.replaceFrame(segment, args, origin),
         };
-        const bottom = try store.addLocal(.{ .layout_idx = try self.layouts.insertPtr(try self.bottomRecord(result)) });
         var chain: Chain = .{ .cycle = self, .origin = origin };
-        try chain.lowLevel(bottom, .frame_top, &.{self.frames}, 0);
         if (value) |returned| {
-            // The bottom record holds the address the whole walk's result
-            // goes to.
+            // The bottom record, which goes away with the frame stack, holds
+            // the address the whole walk's result goes to.
+            const bottom = try store.addLocal(.{ .layout_idx = try self.layouts.insertPtr(try self.bottomRecord(result)) });
+            try chain.lowLevel(bottom, .frame_top, &.{self.frames}, 0);
             const cell_ptr = try self.layouts.insertPtr(result.?);
             const cell_slot = try store.addLocal(.{ .layout_idx = try self.layouts.insertPtr(cell_ptr) });
             const cell = try store.addLocal(.{ .layout_idx = cell_ptr });
@@ -921,7 +921,6 @@ const Cycle = struct {
             try chain.lowLevel(cell, .ptr_load, &.{cell_slot}, 0);
             try chain.lowLevel(self.unit, .ptr_store, &.{ cell, returned }, 0);
         }
-        try chain.lowLevel(self.unit, .frame_pop, &.{ self.frames, bottom }, 0);
         const done = try chain.finish(try self.returnUnit(origin));
 
         var entry: Chain = .{ .cycle = self, .origin = origin };
@@ -1808,19 +1807,28 @@ fn cutSegments(arena: Allocator, nodes: []const Node, pred: Adjacency, order: Or
         if (node.cut != .none) is_head.set(index);
     }
     // A node belongs to the nearest head that dominates it, unless some path
-    // reaches it through another head first.
+    // reaches it through another head first. In reverse postorder the owners a
+    // forward edge joins are both known for the heads found so far. A back
+    // edge's source comes later, so back edges are compared once every owner
+    // is known, and a head one of them adds takes another sweep.
     const owner = try arena.alloc(u32, nodes.len);
     owner[0] = 0;
     changed = true;
     while (changed) {
         changed = false;
-        for (order.nodes[1..]) |node| owner[node] = if (is_head.isSet(node)) node else owner[dominator[node]];
+        for (order.nodes[1..]) |node| {
+            owner[node] = if (is_head.isSet(node)) node else owner[dominator[node]];
+            for (pred.of(node)) |source| {
+                if (order.position[source] >= order.position[node] or owner[source] == owner[node]) continue;
+                is_head.set(node);
+                owner[node] = node;
+            }
+        }
         for (order.nodes[1..]) |node| {
             if (is_head.isSet(node)) continue;
             for (pred.of(node)) |source| {
                 if (owner[source] == owner[node]) continue;
                 is_head.set(node);
-                owner[node] = node;
                 changed = true;
                 break;
             }
@@ -2016,6 +2024,33 @@ test "a dynamic argument reaches the procedures of the frame stack as an address
     // The procedure other code calls keeps its dynamic parameter.
     const params = f.store.getLocalSpan(f.store.getProcSpecImmediate(proc).args);
     try testing.expect(f.store.localDyn(GuardedList.at(params, 2)) != null);
+}
+
+/// Check which nodes of the graph with `edges` start a segment when the nodes
+/// in `cuts` are calls that wait.
+fn expectHeads(node_count: usize, edges: []const [2]u32, cuts: []const u32, expected: []const u32) (Allocator.Error || error{TestExpectedEqual})!void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const nodes = try arena.alloc(Node, node_count);
+    @memset(nodes, .{ .stmt = undefined }); // cutting reads only the graph and the cuts
+    for (cuts, 0..) |node, position| nodes[node].cut = .some(@intCast(position));
+    const order = try reversePostorder(arena, try groupEdges(arena, node_count, edges, 0));
+    const is_head = try cutSegments(arena, nodes, try groupEdges(arena, node_count, edges, 1), order);
+    var heads = std.ArrayList(u32).empty;
+    for (0..node_count) |node| if (is_head.isSet(node)) try heads.append(arena, @intCast(node));
+    try testing.expectEqualSlices(u32, expected, heads.items);
+}
+
+test "only a cut and the first node two segments share start a segment" {
+    // A loop at node 1 that waits at node 3: the loop's start is shared, and
+    // the straight-line code around the call stays with what leads to it.
+    try expectHeads(8, &.{ .{ 0, 1 }, .{ 1, 2 }, .{ 2, 3 }, .{ 3, 4 }, .{ 4, 5 }, .{ 5, 1 }, .{ 1, 6 }, .{ 6, 7 } }, &.{3}, &.{ 1, 3 });
+    // A merge below a merge: node 4 is reached with and without waiting, and
+    // node 6 with and without passing node 4.
+    try expectHeads(8, &.{ .{ 0, 1 }, .{ 1, 2 }, .{ 1, 3 }, .{ 2, 4 }, .{ 3, 4 }, .{ 3, 5 }, .{ 4, 6 }, .{ 5, 6 }, .{ 6, 7 } }, &.{2}, &.{ 2, 4, 6 });
+    // Nothing waits, so nothing is cut.
+    try expectHeads(4, &.{ .{ 0, 1 }, .{ 1, 2 }, .{ 2, 1 }, .{ 1, 3 } }, &.{}, &.{});
 }
 
 test {

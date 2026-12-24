@@ -2448,7 +2448,8 @@ test "a dynamic closure passed only to a keeping parameter gets frame storage si
         const result = try p.f.local(.u64);
         const call = try p.f.call(p.keeps, &.{p.callable}, result, try p.f.ret(result));
         const closure = try p.f.store.addDynStmt(p.callable, .{ .closure = .{ .proc = p.worker, .capture = record } }, call, .test_fixture);
-        const proc = try p.packer(&.{ desc, record }, closure);
+        const alloc = try p.f.store.addDynStmt(null, .frame_alloc, closure, .test_fixture);
+        const proc = try p.packer(&.{ desc, record }, alloc);
         const packer_frame_locals = try p.f.store.addLocalSpan(&.{ desc, record, p.callable, result });
         p.f.store.getProcSpecPtr(proc).frame_locals = packer_frame_locals;
         const frame = capture_storage == .frame;
@@ -2493,7 +2494,8 @@ test "a dynamic closure a callee may take over is placed at run time, keeping it
             .capture = record,
             .reuse = if (case == .transfers_repacking) reuse else null,
         } }, use, .test_fixture);
-        const proc = try p.packer(&.{ desc, record, reuse }, closure);
+        const alloc = try p.f.store.addDynStmt(null, .frame_alloc, closure, .test_fixture);
+        const proc = try p.packer(&.{ desc, record, reuse }, alloc);
         const packer_frame_locals = try p.f.store.addLocalSpan(&.{ desc, record, p.callable, result });
         p.f.store.getProcSpecPtr(proc).frame_locals = packer_frame_locals;
         // A closure that repacks an allocation keeps it: the frame form
