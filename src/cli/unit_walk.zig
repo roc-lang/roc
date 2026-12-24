@@ -35,9 +35,6 @@ pub const Target = union(enum) {
     host: u64,
     /// A symbol the host must provide and does not.
     missing,
-    /// A symbol no image defines, resolved by a walk that ran before the
-    /// host was known; `Native.Resolver.bindHost` binds it to the host.
-    unbound,
     /// A stored constant's image in the constant pool, by its index among
     /// the pool's entries (`Pool.entries`).
     pool: u32,
@@ -110,7 +107,7 @@ pub const Pool = struct {
                 .pool => |entry| if (used) {
                     self.entries.items[entry].kept = true;
                 },
-                .app, .host, .missing, .unbound => {},
+                .app, .host, .missing => {},
             };
         };
     }
@@ -258,8 +255,6 @@ pub fn AtomWalk(comptime Kind: type) type {
         resolver: Kind.Resolver,
         /// Per image, once reached: its reached atoms and its import targets.
         states: []?State = &.{},
-        /// The reached images, in the order the walk reached them.
-        placed: std.ArrayList(u32) = .empty,
         stack: std.ArrayList(struct { image: u32, atom: u32 }) = .empty,
 
         pub const State = struct {
@@ -281,7 +276,6 @@ pub fn AtomWalk(comptime Kind: type) type {
                 self.gpa.free(state.imports_used);
             };
             self.gpa.free(self.states);
-            self.placed.deinit(self.gpa);
             self.stack.deinit(self.gpa);
             if (@hasDecl(Kind.Resolver, "deinit")) self.resolver.deinit(self.gpa);
         }
@@ -329,7 +323,6 @@ pub fn AtomWalk(comptime Kind: type) type {
             errdefer self.gpa.free(imports_used);
             @memset(imports_used, false);
             for (targets, 0..) |*target, import| target.* = try self.resolver.resolve(self.gpa, self.images, image, @intCast(import));
-            try self.placed.append(self.gpa, image);
             // Once recorded, the state is the walk's to free; recording it
             // before following the roots lets a cycle of imports find it.
             const state: State = .{ .atoms = atoms, .targets = targets, .imports_used = imports_used };
@@ -359,9 +352,7 @@ pub const Native = struct {
     /// Resolves a native image's imports.
     pub const Resolver = struct {
         exports: *const Exports,
-        /// Null for a walk that runs before the host is known: an import no
-        /// image defines is then `.unbound` until `bindHost`.
-        host: ?HostLookup,
+        host: HostLookup,
         /// Symbols the host must provide when the app imports them, sorted:
         /// an import of one the host lacks is the user's missing-host-symbol
         /// error, and an import resolving to nothing else is a compiler
@@ -381,12 +372,7 @@ pub const Native = struct {
                 return .{ .pool = try pool.entryOf(gpa, name) };
             }
             if (self.exports.get(name)) |found| return .{ .app = found };
-            const host = self.host orelse return .unbound;
-            return self.resolveHost(gpa, host, name);
-        }
-
-        fn resolveHost(self: *Resolver, gpa: Allocator, host: HostLookup, name: []const u8) Allocator.Error!unit_walk_Target {
-            if (host.find(host.context, name)) |found| return .{ .host = found };
+            if (self.host.find(self.host.context, name)) |host| return .{ .host = host };
             if (findSorted(self.host_required, name) == null) {
                 base.invariant("unit image link invariant violated: the app imports {s}, which is neither a program symbol nor a symbol the host may define", .{name});
             }
@@ -426,7 +412,7 @@ pub const Native = struct {
     pub fn reference(target: unit_walk_Target) ?SymbolRef {
         return switch (target) {
             .app => |found| found,
-            .host, .missing, .unbound, .pool => null,
+            .host, .missing, .pool => null,
         };
     }
     pub fn exportCount(image: Image) u32 {
@@ -449,20 +435,6 @@ const unit_walk_Target = Target;
 
 /// The walk over native unit images.
 pub const Walk = AtomWalk(Native);
-
-/// Bind every import a walk that ran without the host left unbound, in the
-/// order the walk reached the images, as a walk with the host would have
-/// resolved it.
-pub fn bindHost(walk: *Walk, host: HostLookup) Allocator.Error!void {
-    std.debug.assert(walk.resolver.host == null);
-    walk.resolver.host = host;
-    for (walk.placed.items) |image| {
-        const view = walk.images[image].view;
-        for (walk.states[image].?.targets, view.imports()) |*target, import| {
-            if (target.* == .unbound) target.* = try walk.resolver.resolveHost(walk.gpa, host, view.name(import.name));
-        }
-    }
-}
 
 /// The index of `wanted` in the sorted `list`, if it is there.
 pub fn findSorted(list: []const []const u8, wanted: []const u8) ?usize {
