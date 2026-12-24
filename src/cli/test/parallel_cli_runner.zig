@@ -19050,7 +19050,7 @@ fn customAarch64ElfBti(
             .contains = &.{.{ .stream = .stdout, .text = "successfully building" }},
         })) |failure| return failure;
 
-        const object_path = (findKeptLlvmAppObject(io, allocator, env.dirs.roc_cache_dir, target.cliName()) catch |err|
+        const object_path = (findKeptLlvmAppObject(io, allocator, env.dirs.roc_cache_dir, target.cliName(), .speed) catch |err|
             return customInfraFailure(allocator, timer, "failed to search the compiler cache: {}", .{err})) orelse
             return customFailure(allocator, timer, "{s}: expected exactly one kept LLVM app object in {s}", .{ target.cliName(), env.dirs.roc_cache_dir });
         const bytes = std.Io.Dir.cwd().readFileAlloc(io, object_path, allocator, .unlimited) catch |err|
