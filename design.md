@@ -11410,7 +11410,7 @@ determine it, its obligation belongs to that use: when a definition's scheme
 carries the relation, each use substitutes the relation's variables and
 validates its own copy, and reports one that is still undetermined there. At
 the final codec boundary a variable of any other relation is never
-determined, even when the definition generalizes it (the element type of the
+determined, even when the definition generalizes it (the item type of the
 empty list in `Json.parse(s) ?? List.first([])`, which nothing publishes), and
 the two directions differ. A
 generated parser reads that part of the shape whenever its input names it, so
