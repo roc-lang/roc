@@ -1,6 +1,8 @@
 //! Values and methods in the associated block of a type declared in a function
 //! body, read by direct name or through a type alias, before or after their own
 //! statement. Both specialization strategies must agree on every result.
+const std = @import("std");
+const base = @import("base");
 const harness = @import("lower_to_lir_harness.zig");
 
 test "local associated values: a generic function's closures capture a value read through an alias" {
@@ -222,4 +224,140 @@ test "local associated values: an unannotated method is recursive through a sibl
         \\
         \\main! = |_args| if offset(7.U64) == 9 { Ok({}) } else { Err(Exit(1)) }
     );
+}
+
+test "local associated values: a recursive method calls a sibling name in a stored function" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\make = |s| {
+        \\    T := [T].{
+        \\        wrap = |v| [v]
+        \\        name : Str -> List(Str)
+        \\        name = T.wrap
+        \\        again = |v| if v == "" { T.name(v) } else { T.again("") }
+        \\    }
+        \\    { f: |v| (v, T.again("b"), s) }
+        \\}
+        \\
+        \\held = make("s")
+        \\
+        \\main! = |_args| if (held.f)(1.U8) == (1, [""], "s") and (make("t").f)("u") == ("u", [""], "t") { Ok({}) } else { Err(Exit(1)) }
+    );
+}
+
+test "local associated values: a constant holds a function that calls a recursive method" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\held = {
+        \\    T := [T].{
+        \\        same = |v| v
+        \\        name = T.same
+        \\        again : Str -> Str
+        \\        again = |v| if v == "" { T.name(v) } else { T.again("") }
+        \\    }
+        \\    |{}| T.again("b")
+        \\}
+        \\
+        \\main! = |_args| if held({}) == "" { Ok({}) } else { Err(Exit(1)) }
+    );
+}
+
+test "local associated values: a method calls a local function through its name" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\make = |s| {
+        \\    wrap = |v| [v]
+        \\    name = wrap
+        \\    T := [T].{
+        \\        again = |v| if v == "" { name(v) } else { T.again("") }
+        \\    }
+        \\    pair = |v| (v, T.again("b"))
+        \\    { pair, s }
+        \\}
+        \\
+        \\held = make("s")
+        \\
+        \\main! = |_args| if (held.pair)("x") == ("x", [""]) and held.s == "s" { Ok({}) } else { Err(Exit(1)) }
+    );
+}
+
+test "local associated values: a method calls siblings that name top-level functions" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\add_one : U64 -> U64
+        \\add_one = |n| n + 1
+        \\
+        \\describe : a -> Str where [a.is_eq : a, a -> Bool]
+        \\describe = |v| if v == v { Str.inspect(v) } else { "no" }
+        \\
+        \\run = |x| {
+        \\    T := { n : U64 }.{
+        \\        next = add_one
+        \\        again = T.next
+        \\        size = List.len
+        \\        show = describe
+        \\        all = |t| (T.next(t.n), T.again(1), T.size(["a", "b"]), T.show("s"), T.show(t.n))
+        \\    }
+        \\    T.{ n: x }.all()
+        \\}
+        \\
+        \\main! = |_args| if run(4.U64) == (5, 2, 2, "\"s\"", "4") { Ok({}) } else { Err(Exit(1)) }
+    );
+}
+
+test "local associated values: a method calls local names for functions of other modules" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\Top := [].{
+        \\    same = |v| v
+        \\    size = 5.U64
+        \\}
+        \\
+        \\run = |x| {
+        \\    trim = Str.trim
+        \\    T := { s : Str }.{
+        \\        same = Top.same
+        \\        size = Top.size
+        \\        trimmed = trim
+        \\        all = |t| (T.same(t.s), T.same(1.U8), T.trimmed(" b "), T.size)
+        \\    }
+        \\    T.{ s: x }.all()
+        \\}
+        \\
+        \\main! = |_args| if run("a") == ("a", 1, "b", 5) { Ok({}) } else { Err(Exit(1)) }
+    );
+}
+
+test "local associated values: a value dispatches to methods declared after it" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\run = |x| {
+        \\    T := { n : U64 }.{
+        \\        two = T.one.next()
+        \\        same = T.one == T.two
+        \\        one = T.{ n: x }
+        \\        next = |t| T.{ n: t.n + 1 }
+        \\        is_eq = |a, b| a.n % 3 == b.n % 3
+        \\        wraps = T.one == T.{ n: x + 3 }
+        \\    }
+        \\    (T.two.n, T.same, T.wraps)
+        \\}
+        \\
+        \\main! = |_args| if run(4.U64) == (5, False, True) { Ok({}) } else { Err(Exit(1)) }
+    );
+}
+
+test "local associated values: a rejected method and a value declared between methods still lower" {
+    for (std.enums.values(base.SpecializationStrategy)) |strategy| {
+        try harness.expectLowersToLirWithOptions(
+            \\run = |x| {
+            \\    T := { n : U64 }.{
+            \\        make = |n| T.{ n: n }
+            \\        zero = T.make(T.start)
+            \\        start = x
+            \\        is_eq = |a, b| T.key(a) == T.key(b)
+            \\        key = |t| t.n % T.modulus
+            \\        modulus = 10
+            \\    }
+            \\    f = |y| (T.zero == T.make(x + 10), y)
+            \\    (f("a"), f(1.U8))
+            \\}
+            \\
+            \\main! = |_args| if run(4.U64) == ((True, "a"), (True, 1)) { Ok({}) } else { Err(Exit(1)) }
+        , .{ .allow_user_errors = true, .specialization_strategy = strategy });
+    }
 }

@@ -223,3 +223,32 @@ test "a value of a function-body type may leave its block" {
         \\main = make(1).value()
     );
 }
+
+test "method calling a sibling that names a function from another module or the top level is accepted" {
+    try expectNoErrors(
+        \\top = |n| n + 1
+        \\run = |x| {
+        \\    trim = Str.trim
+        \\    T := { n : U64 }.{
+        \\        size = List.len
+        \\        next = top
+        \\        clean = trim
+        \\        all = |t| (T.size(["a"]), T.next(t.n), T.clean(" b "))
+        \\    }
+        \\    T.{ n: x }.all()
+        \\}
+    );
+}
+
+test "method reading a var of the enclosing body is reported at the read" {
+    try expectCapturesAt(
+        \\run = |x| {
+        \\    var $total = x
+        \\    $total = $total + 1
+        \\    T := { n : U64 }.{
+        \\        sum = |t| t.n + $total
+        \\    }
+        \\    T.{ n: x }.sum()
+        \\}
+    , &.{"$total"}, &.{"$total"});
+}

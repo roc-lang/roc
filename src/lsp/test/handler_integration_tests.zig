@@ -322,6 +322,7 @@ pub const specs = [_]integration_spec.Spec{
     .{ .name = "rename handler rewrites the name a var reassignment writes to", .run = renameHandlerRewritesVarReassignment },
     .{ .name = "binding handlers resolve plain var reassignment occurrences", .run = bindingHandlersResolvePlainReassignments },
     .{ .name = "binding handlers resolve structural var reassignment occurrences", .run = bindingHandlersResolveStructuralReassignments },
+    .{ .name = "binding handlers resolve var reads inside local functions", .run = bindingHandlersResolveReadsInLocalFunctions },
     .{ .name = "rename handler refuses a name already visible in scope", .run = renameHandlerRefusesNameAlreadyInScope },
     .{ .name = "rename handler distinguishes record labels from bindings (issue 12518)", .run = renameHandlerDistinguishesRecordLabelsFromBindings },
     .{ .name = "rename handler refuses a name that changes what it means", .run = renameHandlerRefusesMeaningChangingName },
@@ -1038,6 +1039,32 @@ pub fn bindingHandlersResolveStructuralReassignments() integration_spec.SpecErro
         .{ .line = 6, .start = 5, .write = true },
         .{ .line = 6, .start = 15 },
         .{ .line = 7, .start = 4 },
+    });
+}
+
+/// A local function reads the value a `var` had where the function is
+/// declared. Those reads are occurrences of the `var` like any other.
+pub fn bindingHandlersResolveReadsInLocalFunctions() integration_spec.SpecError!void {
+    const body =
+        \\count_up = |start| {
+        \\    var $x = start
+        \\    add = |n| {
+        \\        inner = |m| m + $x
+        \\        inner(n) + $x
+        \\    }
+        \\    $x = add($x)
+        \\    late = || $x
+        \\    add(1) + late()
+        \\}
+        \\main = count_up(1)
+    ;
+    try checkReassignmentHandlers(body, &.{
+        .{ .line = 3, .start = 8 },
+        .{ .line = 5, .start = 24 },
+        .{ .line = 6, .start = 19 },
+        .{ .line = 8, .start = 4, .write = true },
+        .{ .line = 8, .start = 13 },
+        .{ .line = 9, .start = 14 },
     });
 }
 

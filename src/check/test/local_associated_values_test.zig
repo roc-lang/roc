@@ -84,3 +84,18 @@ test "local associated values: a value whose function calls that value is accept
     defer env.deinit();
     try env.assertNoErrors();
 }
+
+test "local associated values: a value that dispatches to a method declared after it is accepted" {
+    var env = try TestEnv.init("Test",
+        \\run = |x| {
+        \\    T := { n : U64 }.{
+        \\        two = T.one.next()
+        \\        one = T.{ n: x }
+        \\        next = |t| T.{ n: t.n + 1 }
+        \\    }
+        \\    T.two.n
+        \\}
+    );
+    defer env.deinit();
+    try env.assertNoErrors();
+}

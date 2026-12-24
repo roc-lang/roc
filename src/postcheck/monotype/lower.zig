@@ -72313,13 +72313,20 @@ const BodyContext = struct {
         expr: CIR.Expr.Idx,
         context_anchor: CIR.Statement.Idx,
     ) Allocator.Error!void {
-        try self.registerLocalProcDeclaration(.{
+        const declaration: DraftLocalProcDeclaration = .{
             .module = self.view.key.bytes,
             .binder = self.localProcBinder(pattern_id),
             .expr = expr,
             .context_anchor = context_anchor,
             .method = false,
-        });
+        };
+        // A method reads no value of the body it is declared in, so the
+        // context its type's declaration registered is its whole context,
+        // whatever the statements between the two have bound since.
+        if (self.local_proc_contexts.get(declaration.address())) |existing| {
+            if (self.draft.local_proc_contexts.items[@backingInt(existing)].declaration.method) return;
+        }
+        try self.registerLocalProcDeclaration(declaration);
     }
 
     fn registerLocalAssociatedProcedures(

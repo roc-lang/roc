@@ -6955,10 +6955,14 @@ order them, because which of them a lookup through an alias names is the
 checker's answer (Associated Item Lookup Through Aliases). When checking enters
 a block, before its first statement, it puts each such run of statements in
 dependency order in place (`Check.orderLocalAssociatedStatements`,
-`DependencyGraph.orderLocalAssociatedStatements`): a depth-first walk in source
-order that emits each statement after the ones it names, so statements keep
-their source order except that a value another one names moves ahead of it. The
-type declarations of a run evaluate nothing and go first. A run covers the
+`DependencyGraph.orderLocalAssociatedStatements`). The type declarations of a
+run go first, then its functions and the names it gives to functions and to
+bindings outside the run, then its other values. The first two evaluate
+nothing, and a value may dispatch to a method without naming it, so every
+method is declared before any value is evaluated. Within each part, a
+depth-first walk in source order emits each statement after the ones it names,
+so statements keep their source order except that one another names moves ahead
+of it. A run covers the
 values of nested types too, since they and the outer type's values may name
 each other. Types declared one after the other share a run, which changes
 nothing: a declaration is in scope only after it, so an earlier type's values
@@ -9710,17 +9714,54 @@ local procedure a dispatch selects directly as its nested worker, and treats a
 method selection with runtime captures as an invariant failure.
 
 The checked method registry also determines how a local method declaration
-becomes a value. A method bound to a name rather than a lambda (`g = C.f`) owns
-no value: whether or not its type has variables, it is an alias like a scheme
-alias (`ModuleIndex.isSchemeAlias`), and each use lowers the function its chain
-of names reaches. A method that refers to it therefore captures nothing for it,
-and the two may be recursive. A method's captures of other local procedures are
+becomes a value. In a module that declares a method in a function body, a local
+binding that is only a name for a function or for a binding outside every
+function body (`g = C.f`, `size = List.len`), directly or through further such
+names, owns no value: whether or not its type has variables, it is an alias
+like a scheme alias (`ModuleIndex.isSchemeAlias`), and each use lowers what its
+chain of names reaches. A method that refers to it therefore captures nothing
+for it, and the two may be recursive. A method's captures of other local procedures are
 immutable callable graph edges, reserved before following a recursive edge,
 rather than reads of declaration-order-dependent runtime binders. The graph
 retains its declaration instance, instantiated type inputs, and callable
 representation. This rule does not apply to ordinary closures, whose
 invocation-specific values remain runtime captures even when their code is
 identical.
+
+### Local Functions Read Snapshots Of `var`s
+
+A local function reads the value each `var` declared outside it had where the
+function is declared, whatever the `var` holds when the function is called.
+Canonicalization makes that explicit. For each outside `var` the right-hand
+side of a local function declaration reads, it binds an immutable snapshot
+(`Pattern.assign.snapshot_of`) in a statement directly before the declaration,
+in the order the body first reads them, and every read in that right-hand side
+names the snapshot. In
+
+```roc
+var $x = 1
+f = |n| n + $x
+$x = 2
+```
+
+`f` reads a binding whose declaration, between the first two lines, is `$x`. A
+declaration nested in another function's body reads the snapshot the outermost
+function made, unless the `var` belongs to a function in between. A `var` can
+be read only while it has a value, so a function that reads one declared
+without a value, ahead of its first assignment, is reported at that read.
+
+No reassignable binder is then ever read from outside the function declaration
+that reads it, so a local function is the same function wherever it is used:
+every stage may build it from its declaration at each use, from bindings that
+never change. Checking, capture lists, constant storage and lowering treat a
+snapshot like any other local binding.
+
+A lambda that is not itself the right-hand side of a declaration is evaluated
+once, where it is written, and reads the `var` there.
+
+A snapshot is not in the source. `NodeStore.getSourceExpr` reads through one to
+the `var`, and `NodeStore.isVarSnapshotStatement` identifies the statement, so
+tooling that shows or renames source names sees only the `var`.
 
 ### Body-Local Type Context
 
@@ -24084,14 +24125,11 @@ adds none), less the binders the site itself binds. The walk reads them from
 the checked body's resolved lookups, after checking has resolved every lookup
 through an alias and retired every use of an erroneous value. The captures
 canonicalization lists on a closure predate both, and no stage after checking
-reads them. An ordinary local function is not a binder read: a use of it
-constructs the function from its declaration. The exception is a local function
-that captures a reassignable binder, which keeps the value the binder had at
-its declaration. A site outside that function's body that selects it also lists
-the function's own binder (`CheckedCapture.Kind.snapshotting_proc`), because
-the binder's value in the enclosing frame may have changed since. A site's
-needs propagate to its lexical parent the same way, and the walk records which
-site binds each binder so the subtraction is exact. Recursive selections make
+reads them. A local function is not a binder read: a use of it constructs the
+function from its declaration, and the bindings that function reads never
+change (Local Functions Read Snapshots Of `var`s). A site's needs propagate to
+its lexical parent the same way, and the walk records which site binds each
+binder so the subtraction is exact. Recursive selections make
 this a least fixpoint, solved after the walk over the recorded selections.
 
 Monotype's capture identity for a nested procedure (lambda, closure, or local
@@ -24101,19 +24139,12 @@ capture slots). A lambda that captures nothing itself but calls a local
 procedure therefore differs between two enclosing instantiations whenever that
 procedure's captures do, and a local procedure does not differ on in-scope
 binders it never reads. Only a frame value in the list is read from the
-enclosing frame. A scheme alias contributes none: its uses lower the callable
-it names. Neither does a method of a body-declared type, which a local
-procedure referring to it lists when it is a local procedure itself: a promoted
-method is a top-level procedure, and the uses of an unpromoted one (the checked method
-registry's `.local_proc` target) lower the procedure from its declaration
-context, its own runtime captures already in the referring site's list through
-that selection. A function listed as `snapshotting_proc` contributes none for
-the same reason: its declaration context holds the snapshot. Boxy reads the same
-list, builds an unpromoted sibling method's capture as that procedure's function
-value, and captures the function value a `snapshotting_proc` declaration bound.
-A hoisted constant's
-binder contributes none either: it is a frame local only while its own root
-lowers and is otherwise read through the ConstStore.
+enclosing frame. A destructuring scheme alias contributes none: its uses lower
+the callable it names. A hoisted constant's binder contributes none either: it
+is a frame local only while its own root lowers and is otherwise read through
+the ConstStore. No list holds the binder of a local procedure, a method, or an
+alias of one. Boxy reads the same list, and builds a local procedure's function
+value from the bindings in it wherever the procedure is used.
 A stored function's captures are the lifted capture slots of the specialization
 that was evaluated, so it holds a value for each enclosing-frame binder that
 specialization's body reads. A binder the source body names only in code the
