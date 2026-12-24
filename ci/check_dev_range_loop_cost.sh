@@ -53,12 +53,12 @@ extra_iterations=$(((${#long_count} - ${#short_count}) * 1000))
 
 # loop:strategy:largest instruction count per iteration
 budgets=(
-    "for:no:NO_FOR"
-    "chain:no:NO_CHAIN"
-    "list:no:NO_LIST"
-    "for:yes:YES_FOR"
-    "chain:yes:YES_CHAIN"
-    "list:yes:YES_LIST"
+    "for:no:40"
+    "chain:no:220"
+    "list:no:140"
+    "for:yes:840"
+    "chain:yes:4200"
+    "list:yes:550"
 )
 
 count_instructions() {

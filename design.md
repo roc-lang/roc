@@ -26197,7 +26197,7 @@ adapters over it, runs as a counter or index loop that builds and calls no
 step function (`body.zig` `iteratorChain`, `forChainStart`). The chain is
 read from the checker's `IteratorProducer` stamps alone: the checker stamps a
 procedure target whose definition is one of a fixed set of Builtin
-definitions (`static_dispatch_registry.zig` `iterator_producer_names`, matched
+definitions (`BuiltinLowLevel.zig` `iterator_producer_names`, matched
 only in the Builtin module, as compiler intrinsics are). The plan's `iter`
 dispatch stamped `list_iter`, `list_iter_rev` or `str_iter_utf8` makes the
 iterable the source; one stamped `range_iter` makes it a range source when

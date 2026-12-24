@@ -12062,12 +12062,16 @@ pub const Builder = struct {
         return args[0];
     }
 
-    /// `lhs op rhs`, a value of type `ty` or, for a comparison, a `Bool`.
+    /// `lhs op rhs` for an arithmetic `op`, a value of type `ty`.
     fn numOp(self: *Builder, op: LIR.LowLevel, ty: TypeId, lhs: LocalId, rhs: LocalId) Allocator.Error!LocalId {
-        const local = switch (op) {
-            .num_is_eq, .num_is_lt, .num_is_lte => try self.closedLocal(.bool),
-            else => try self.localOf(ty, .frame),
-        };
+        const local = try self.localOf(ty, .frame);
+        try self.emitLowLevel(local, op, &.{ lhs, rhs });
+        return local;
+    }
+
+    /// `lhs op rhs` for a comparison `op`, a `Bool`.
+    fn numCompare(self: *Builder, op: LIR.LowLevel, lhs: LocalId, rhs: LocalId) Allocator.Error!LocalId {
+        const local = try self.closedLocal(.bool);
         try self.emitLowLevel(local, op, &.{ lhs, rhs });
         return local;
     }
@@ -12221,7 +12225,7 @@ pub const Builder = struct {
         // A `take_first` at its count is done before anything steps.
         for (chain, slot_of) |layer, slot| {
             if (layer != .take_first) continue;
-            try self.exitWhen(try self.numOp(.num_is_eq, u64_ty, current[slot.?], try self.intValue(0, u64_ty)), exit);
+            try self.exitWhen(try self.numCompare(.num_is_eq, current[slot.?], try self.intValue(0, u64_ty)), exit);
         }
 
         // The source's item.
@@ -12231,7 +12235,7 @@ pub const Builder = struct {
             .list => |source| {
                 const index = current[source_slot];
                 const reversed = chain[0] == .list_rev;
-                try self.exitWhen(try self.numOp(.num_is_eq, u64_ty, index, if (reversed) try self.intValue(0, u64_ty) else source.len), exit);
+                try self.exitWhen(try self.numCompare(.num_is_eq, index, if (reversed) try self.intValue(0, u64_ty) else source.len), exit);
                 const one = try self.intValue(1, u64_ty);
                 const at = if (reversed) try self.numOp(.num_int_sub_wrap, u64_ty, index, one) else index;
                 const value = try self.localOf(source.item_ty, .frame);
@@ -12241,7 +12245,7 @@ pub const Builder = struct {
             },
             .str => |source| {
                 const index = current[source_slot];
-                try self.exitWhen(try self.numOp(.num_is_eq, u64_ty, index, source.len), exit);
+                try self.exitWhen(try self.numCompare(.num_is_eq, index, source.len), exit);
                 const value = try self.closedLocal(.u8);
                 try self.emitLowLevel(value, .str_get_utf8_byte_unsafe, &.{ source.str, index });
                 item = .{ .value = value, .ty = try store.primitive(.u8) };
@@ -12254,11 +12258,11 @@ pub const Builder = struct {
                 const value = current[source_slot];
                 const inclusive = chain[0].range.inclusive;
                 if (inclusive) try self.exitWhen(current[source_slot + 1], exit);
-                const within = try self.numOp(if (inclusive) .num_is_lte else .num_is_lt, source.item_ty, value, source.upper);
+                const within = try self.numCompare(if (inclusive) .num_is_lte else .num_is_lt, value, source.upper);
                 try self.exitUnless(within, exit);
                 item = .{ .value = value, .ty = source.item_ty };
                 current[source_slot] = try self.numOp(.num_int_add_wrap, source.item_ty, value, try self.intValue(1, source.item_ty));
-                if (inclusive) current[source_slot + 1] = try self.numOp(.num_is_eq, source.item_ty, value, source.upper);
+                if (inclusive) current[source_slot + 1] = try self.numCompare(.num_is_eq, value, source.upper);
             },
             .map, .keep_if, .drop_if, .with_index, .take_first, .drop_first => invariant("a chain does not start with a source"),
         }
@@ -12290,7 +12294,7 @@ pub const Builder = struct {
                 .take_first => current[slot.?] = try self.numOp(.num_int_sub_wrap, u64_ty, current[slot.?], try self.intValue(1, u64_ty)),
                 .drop_first => {
                     const pending = current[slot.?];
-                    const holes = try self.emitBoolSwitch(try self.numOp(.num_is_eq, u64_ty, pending, try self.intValue(0, u64_ty)));
+                    const holes = try self.emitBoolSwitch(try self.numCompare(.num_is_eq, pending, try self.intValue(0, u64_ty)));
                     self.hole = holes.otherwise;
                     current[slot.?] = try self.numOp(.num_int_sub_wrap, u64_ty, pending, try self.intValue(1, u64_ty));
                     try self.emitJump(head, try self.buildStruct(state_ty, current));

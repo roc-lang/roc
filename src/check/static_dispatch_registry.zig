@@ -210,55 +210,7 @@ pub const ProcedureMethodTarget = struct {
 
 /// A Builtin procedure that produces or adapts an `Iter` and whose steps a
 /// `.boxy` `for` loop reproduces itself (design.md "Iterator `for`").
-pub const IteratorProducer = enum(u8) {
-    /// `Iter.iter`, which returns its iterator.
-    iter_identity,
-    list_iter,
-    list_iter_rev,
-    str_iter_utf8,
-    /// `Range.iter`.
-    range_iter,
-    /// An integer type's `range_exclusive_to`, which `lower..<upper` calls.
-    range_exclusive_to,
-    /// An integer type's `range_inclusive_to`, which `lower..=upper` calls.
-    range_inclusive_to,
-    map,
-    keep_if,
-    drop_if,
-    with_index,
-    take_first,
-    drop_first,
-};
-
-/// The integer types whose ranges step by one through `range_iter_standard`.
-const range_producer_integer_names = [_][]const u8{ "U8", "I8", "U16", "I16", "U32", "I32", "U64", "I64", "U128", "I128" };
-
-const IteratorProducerName = struct { name: []const u8, producer: IteratorProducer };
-
-/// Every Builtin definition that is an `IteratorProducer`, by its qualified
-/// name in the Builtin module.
-pub const iterator_producer_names = blk: {
-    const fixed = [_]IteratorProducerName{
-        .{ .name = "Builtin.Iter.iter", .producer = .iter_identity },
-        .{ .name = "Builtin.List.iter", .producer = .list_iter },
-        .{ .name = "Builtin.List.iter_rev", .producer = .list_iter_rev },
-        .{ .name = "Builtin.Str.iter_utf8", .producer = .str_iter_utf8 },
-        .{ .name = "Builtin.Num.Range.iter", .producer = .range_iter },
-        .{ .name = "Builtin.Iter.map", .producer = .map },
-        .{ .name = "Builtin.Iter.keep_if", .producer = .keep_if },
-        .{ .name = "Builtin.Iter.drop_if", .producer = .drop_if },
-        .{ .name = "Builtin.Iter.with_index", .producer = .with_index },
-        .{ .name = "Builtin.Iter.take_first", .producer = .take_first },
-        .{ .name = "Builtin.Iter.drop_first", .producer = .drop_first },
-    };
-    var entries: [fixed.len + 2 * range_producer_integer_names.len]IteratorProducerName = undefined;
-    for (fixed, 0..) |entry, index| entries[index] = entry;
-    for (range_producer_integer_names, 0..) |integer, index| {
-        entries[fixed.len + 2 * index] = .{ .name = "Builtin.Num." ++ integer ++ ".range_exclusive_to", .producer = .range_exclusive_to };
-        entries[fixed.len + 2 * index + 1] = .{ .name = "Builtin.Num." ++ integer ++ ".range_inclusive_to", .producer = .range_inclusive_to };
-    }
-    break :blk entries;
-};
+pub const IteratorProducer = can.BuiltinLowLevel.IteratorProducer;
 
 /// The iterator producer a Builtin definition is, if any.
 fn iteratorProducerForDef(module: TypedCIR.Module, def_idx: CIR.Def.Idx) ?IteratorProducer {
@@ -266,12 +218,7 @@ fn iteratorProducerForDef(module: TypedCIR.Module, def_idx: CIR.Def.Idx) ?Iterat
     if (!can.BuiltinLowLevel.isBuiltinModule(env)) return null;
     const pattern = env.store.getPattern(env.store.getDef(def_idx).pattern);
     if (pattern != .assign) return null;
-    for (iterator_producer_names) |entry| {
-        if (env.common.findIdent(entry.name)) |ident| {
-            if (pattern.assign.ident.eql(ident)) return entry.producer;
-        }
-    }
-    return null;
+    return can.BuiltinLowLevel.iteratorProducerAnnotation(env, pattern.assign.ident);
 }
 
 fn procedureRuntimeTargetForDef(
