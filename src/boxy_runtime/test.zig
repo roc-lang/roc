@@ -930,7 +930,7 @@ test "a Try hashes Ok as variant 0 and Err as variant 1" {
     });
     const try_desc = env.descs.tryOf(row);
     const value: i64 = 4;
-    const payload: [*]u8 = @constCast(@ptrCast(&value));
+    const payload: [*]u8 = @ptrCast(@constCast(&value));
     const domain = @backingInt(hash_mod.HasherDomain.u64);
     // The row's discriminants are in name order: `Err` 0 and `Ok` 1.
     for ([_]u64{ 1, 0 }, 0..) |index, discriminant| {
