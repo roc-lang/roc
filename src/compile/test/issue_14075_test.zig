@@ -159,3 +159,45 @@ test "a closure reading a captured uninitialized var only in unreachable code lo
         \\}
     , "Reading Uninitialized Var");
 }
+
+test "local declarations with no implementation whose types are erroneous lower" {
+    try expectLowers(
+        \\main! = |_args| {
+        \\    _ = 1
+        \\    d : Nope -> U64
+        \\    l : List(Nope)
+        \\    T := [A].{
+        \\        g : Nope -> U64
+        \\        h = |x| T.g(x)
+        \\    }
+        \\    f = |x| d(x)
+        \\    _ = f(1)
+        \\    _ = T.h(1)
+        \\    Ok({})
+        \\}
+    , "Undeclared Type");
+}
+
+test "calling a derived method of a type with an erroneous payload lowers" {
+    try expectLowers(
+        \\main! = |_args| {
+        \\    T := [A(Nope), B].{
+        \\        is_eq : _
+        \\    }
+        \\    f = |x| T.is_eq(x, T.B)
+        \\    _ = f(T.B)
+        \\    _ = T.is_eq(T.B, T.B)
+        \\    Ok({})
+        \\}
+    , "Undeclared Type");
+    try expectLowers(
+        \\T := [A(Nope), B].{
+        \\    is_eq : _
+        \\}
+        \\
+        \\main! = |_args| {
+        \\    _ = T.is_eq(T.B, T.B)
+        \\    Ok({})
+        \\}
+    , "Undeclared Type");
+}

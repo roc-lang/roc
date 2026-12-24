@@ -842,6 +842,10 @@ direct_callee_scheme: ?Var = null,
 /// Set when that callee names a compiler-derived associated method; the call
 /// then dispatches the method on the method's owner type.
 derived_method_callee: ?DerivedMethodCallee = null,
+/// The callee of each call of a derived method by name that was retired for an
+/// erroneous argument. It names a dispatch and not a value, so evaluating the
+/// call evaluates only the arguments (`appendEvaluationOperands`).
+retired_derived_method_callees: collections.DenseMapUnmanaged(CIR.Expr.Idx, void) = .empty,
 /// Nonzero while checking code reached only through a closure body that is not
 /// the immediate callee of the current call expression. Recursive references
 /// reached under this depth are delayed dependencies, not strict value cycles.
@@ -2192,6 +2196,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .direct_callee_expr = .lexical,
     .direct_callee_scheme = .lexical,
     .derived_method_callee = .lexical,
+    .retired_derived_method_callees = .keyed,
     .delayed_dependency_depth = .lexical,
     .checking_executable_root = .lexical,
     .checking_binding_rhs = .lexical,
@@ -11936,6 +11941,8 @@ fn retireCodeReachingRejectedCycles(self: *Self, rejected: []const Var) Allocato
 /// - A `match` or `for` whose branch or loop pattern reaches one reads a value
 ///   of that type, so it is retired the same way.
 /// - A statement binding a pattern whose type reaches one binds nothing.
+/// - A declaration without a body has no code to retire, so neither its
+///   expression nor the statement that declares it in a block changes.
 fn retireCodeReachingErrors(self: *Self) Allocator.Error!void {
     if (!self.types.mayContainErrorState()) return;
     const tags = self.cir.store.nodes.field(.tag);
@@ -11970,12 +11977,15 @@ fn retireCodeReachingErrors(self: *Self) Allocator.Error!void {
         if (!isExprNodeTag(tag)) continue;
         const expr_idx: CIR.Expr.Idx = @fromBackingInt(@as(u32, @intCast(node_slot)));
         const kind = self.cir.store.exprKind(expr_idx);
-        // A declaration the host or nothing implements has no body to
-        // retire, and what else is wrong with it is still reported.
-        if (kind == .e_runtime_error or kind == .e_anno_only or kind == .e_hosted_lambda) continue;
+        // What else is wrong with a declaration that has no body is still
+        // reported.
+        if (kind == .e_runtime_error or exprStandsForNoBody(kind)) continue;
         if (self.cir.store.exprAs(expr_idx, .e_block)) |block| {
             for (self.cir.store.sliceStatements(block.stmts)) |statement| {
                 if (self.cir.expectSlotDeclUnit(statement) != null) continue;
+                if (self.statementValueExpr(statement)) |value| {
+                    if (exprStandsForNoBody(self.cir.store.exprKind(value))) continue;
+                }
                 patterns.found = false;
                 try self.visitStatementChildren(statement, &patterns);
                 if (patterns.found) try self.retireStatementReachingError(statement, &reaching);
@@ -42144,7 +42154,7 @@ fn appendEvaluationOperands(self: *Self, expr_idx: CIR.Expr.Idx, pool: *std.Arra
         .e_runtime_error => try pool.appendSlice(self.gpa, store.sliceExpr(store.exprView(expr_idx).e_runtime_error.get(.evaluated))),
         .e_call => {
             const call = store.exprView(expr_idx).e_call.decode();
-            try pool.append(self.gpa, call.func);
+            if (!self.retired_derived_method_callees.contains(call.func)) try pool.append(self.gpa, call.func);
             try pool.appendSlice(self.gpa, store.sliceExpr(call.args));
         },
         .e_method_call => {
@@ -42671,6 +42681,12 @@ fn isFunctionDef(store: *const CIR.NodeStore, expr_idx: CIR.Expr.Idx) bool {
         kind == .e_anno_only or
         kind == .e_derived_method or
         kind == .e_hosted_lambda;
+}
+
+/// Whether an expression stands for the missing body of a declaration: one
+/// that is only an annotation, a derived method, or a hosted function.
+fn exprStandsForNoBody(kind: CIR.Expr.Kind) bool {
+    return kind == .e_anno_only or kind == .e_derived_method or kind == .e_hosted_lambda;
 }
 
 fn exprDefinesMethod(self: *const Self, expr_idx: CIR.Expr.Idx) bool {
@@ -68406,7 +68422,11 @@ fn stepDerivedMethodCall(self: *Self, task: *ExprTask, state: *CallCheck, env: *
         child_request.* = .{ .expr = arg_expr_idxs[state.arg_index], .expected = frame.nested_expected.forStatement() };
         return .child;
     }
-    if (try self.retireCallLikeExprWithErroneousOperands(expr_idx, expr_var, arg_expr_idxs)) return .done;
+    if (try self.callLikeOperandsContainErroneousValue(arg_expr_idxs)) {
+        try self.retired_derived_method_callees.put(self.gpa, call.func, {});
+        _ = try self.retireCallLikeExprForErroneousOperands(expr_idx, expr_var, true);
+        return .done;
+    }
 
     var arg_vars_sfa_buffer: [16 * @sizeOf(Var)]u8 align(@alignOf(usize)) = undefined;
     var arg_vars_sfa = std.heap.BufferFirstAllocator.init(&arg_vars_sfa_buffer, self.gpa);
