@@ -25409,10 +25409,6 @@ const BodyContext = struct {
     /// instantiation creates or resolves is recorded here, so each nested
     /// context forked from it can join its own answer for the variable.
     relation_variables: ?*std.ArrayList(InstantiatedVariable) = null,
-    /// The binder relations a recursive nested instance was forked from
-    /// (`recursiveNestedRelationBase`), owned by this context because they
-    /// belong to no binder environment another nested context shares.
-    owned_relation_base: ?*NestedRelationBase = null,
     /// The quantified variables of a generalized scope this context is
     /// constructing: they stay fresh until the construction request
     /// determines them.
@@ -26593,7 +26589,6 @@ const BodyContext = struct {
         self.local_proc_contexts.deinit();
         self.typed_binders.deinit();
         self.binders.deinit();
-        if (self.owned_relation_base) |relation_base| destroyRelationBase(self.allocator, relation_base);
     }
 
     fn draftTypeCell(self: *BodyContext, ty: Type.TypeId) Allocator.Error!DraftTypeCell {
@@ -29836,22 +29831,8 @@ const BodyContext = struct {
         var child = try self.childContextWithTypeCells(current_fn_key, false);
         errdefer child.deinit();
         // The child starts from this context's binder relations, related
-        // once for every nested context rather than once by each. Another
-        // instance of a generalized scope made inside an instance of that
-        // same scope (a recursive use, which an annotated local may make at
-        // other types) has variables of its own where the enclosing
-        // instance's binders mention the enclosing instance's: it starts
-        // from relations of the binders that mention none of them. A child
-        // in the enclosing instance itself (such as one constructing a
-        // nested function's scheme in this context's own evidence) shares
-        // that instance's variables, and with them the shared relations.
-        const recursive_instance = evidence.schema != null and
-            if (self.evidence.atScope(evidence.scope)) |active| !active.sameInstance(evidence) else false;
-        const relation_base = if (recursive_instance) owned: {
-            const owned = try self.recursiveNestedRelationBase(evidence.schema.?);
-            child.owned_relation_base = owned;
-            break :owned owned;
-        } else try self.nestedRelationBase();
+        // once for every nested context rather than once by each.
+        const relation_base = try self.nestedRelationBase();
         child.instantiation.replaceNodeMap(relation_base.ctx.instantiation.node_map.forkCompleted());
         var kinds = relation_base.ctx.instantiation.field_kind_map.iterator();
         while (kinds.next()) |entry| try child.instantiation.field_kind_map.put(child.allocator, entry.key_ptr.*, entry.value_ptr.*);
@@ -29916,76 +29897,6 @@ const BodyContext = struct {
         defer self.allocator.free(entries);
         for (entries) |entry| try relation_base.relate(entry);
         return relation_base;
-    }
-
-    /// Relations of the environment's binders whose types mention none of
-    /// `scheme`'s quantified variables, for one recursive nested instance of
-    /// the scope `scheme` quantifies; the caller owns them.
-    fn recursiveNestedRelationBase(self: *BodyContext, scheme: SchemeRequirements) Allocator.Error!*NestedRelationBase {
-        const relation_base = try self.allocator.create(NestedRelationBase);
-        errdefer self.allocator.destroy(relation_base);
-        relation_base.* = .{
-            .ctx = try self.childContextWithTypeCells(self.current_fn_key, false),
-            .related = collections.DenseMap(BinderId, DraftLocalId).init(self.allocator),
-        };
-        errdefer {
-            relation_base.ctx.deinit();
-            relation_base.related.deinit();
-        }
-        relation_base.ctx.relation_variables = &relation_base.variables;
-        const entries = try self.allocator.alloc(BinderMap.Entry, self.binders.count());
-        defer self.allocator.free(entries);
-        var filled: usize = 0;
-        var binders = self.binders.iterator();
-        while (binders.next()) |entry| {
-            entries[filled] = entry;
-            filled += 1;
-        }
-        std.mem.sort(BinderMap.Entry, entries, {}, BinderMap.Entry.binderLessThan);
-        for (entries) |entry| {
-            if (moduleBytesEqual(scheme.view.key.bytes, self.view.key.bytes) and
-                try self.checkedTypeMentionsSchemeVar(checkedBinderType(self.view, entry.binder), scheme.scheme_vars)) continue;
-            try relation_base.relate(entry);
-        }
-        return relation_base;
-    }
-
-    /// Whether `root` mentions one of `scheme_vars`.
-    fn checkedTypeMentionsSchemeVar(self: *BodyContext, root: checked.CheckedTypeId, scheme_vars: []const checked.CheckedTypeId) Allocator.Error!bool {
-        var pending = std.ArrayList(checked.CheckedTypeId).empty;
-        defer pending.deinit(self.allocator);
-        var visited = collections.DenseMap(checked.CheckedTypeId, void).init(self.allocator);
-        defer visited.deinit();
-        try pending.append(self.allocator, root);
-        while (pending.pop()) |ty| {
-            if ((try visited.getOrPut(ty)).found_existing) continue;
-            switch (checkedPayload(self.view, ty)) {
-                .flex, .rigid => if (try self.builder.schemeVarSlot(scheme_vars, ty) != null) return true,
-                .alias => |alias| {
-                    try pending.appendSlice(self.allocator, alias.args);
-                    try pending.append(self.allocator, alias.backing);
-                },
-                .function => |function| {
-                    try pending.appendSlice(self.allocator, function.args);
-                    try pending.append(self.allocator, function.ret);
-                },
-                .tuple => |items| try pending.appendSlice(self.allocator, items),
-                .record => |record| {
-                    for (0..record.fields.len()) |field_index| try pending.append(self.allocator, record.fields.get(field_index).ty);
-                    try pending.append(self.allocator, record.ext);
-                },
-                .tag_union => |tag_union| {
-                    for (0..tag_union.tags.len()) |tag_index| try pending.appendSlice(self.allocator, tag_union.tags.get(tag_index).args);
-                    try pending.append(self.allocator, tag_union.ext);
-                },
-                .nominal => |nominal| {
-                    try pending.appendSlice(self.allocator, nominal.args);
-                    try pending.appendSlice(self.allocator, nominal.padding_field_types);
-                },
-                .pending, .err, .field_kind, .empty_record, .empty_tag_union => {},
-            }
-        }
-        return false;
     }
 
     /// The environment's binders `relation_base` has not related, in binder
@@ -50968,11 +50879,20 @@ const BodyContext = struct {
             self.view = previous_view;
             self.source_file_id = previous_source_file_id;
         }
-        const crosses_module = !moduleBytesEqual(previous_view.key.bytes, local_view.key.bytes);
-        const saved_binders = if (crosses_module)
-            try self.enterFreshBinderEnvironment(local_view.bodies.nodeCount())
+        const lexical_owner_scope = try self.draft.enterOwner(context.lexical_owner);
+        defer lexical_owner_scope.leave();
+        // The procedure's body and type see the bindings in scope at its
+        // declaration. In the body that declares it they are all still bound,
+        // to the locals the declaration read, and what that body has bound
+        // since mentions no variable of the procedure's own scheme. Any other
+        // body may be nested in an instance of this same procedure, whose own
+        // bindings hold that instance's types, or belong to another module.
+        const declaring_body = std.meta.eql(lexical_owner_scope.previous, context.lexical_owner) and
+            moduleBytesEqual(previous_view.key.bytes, local_view.key.bytes);
+        const saved_binders = if (declaring_body)
+            null
         else
-            null;
+            try self.enterFreshBinderEnvironment(local_view.bodies.nodeCount());
         defer if (saved_binders) |saved| self.restoreBinderEnvironment(saved);
         var installed_context = try self.installLocalProcContext(context);
         defer installed_context.deinit();
@@ -50996,8 +50916,6 @@ const BodyContext = struct {
             }
             break :blk context.evidence;
         };
-        const lexical_owner_scope = try self.draft.enterOwner(context.lexical_owner);
-        defer lexical_owner_scope.leave();
         // Recursion belongs to the requesting body, retained by the owner
         // scope, while specialization identity uses the declaration owner.
         // The declaration context's capture types are part of the

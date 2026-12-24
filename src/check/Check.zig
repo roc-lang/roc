@@ -1247,6 +1247,10 @@ local_pattern_candidate_depths: collections.DenseMapUnmanaged(CIR.Pattern.Idx, u
 /// candidate is promoted only when each of these is a top-level binding or a
 /// promoted candidate itself.
 local_procedure_outer_refs: std.ArrayListUnmanaged(LocalProcedureOuterRef) = .empty,
+/// Lookups that share the type variables of a binding still being inferred.
+/// A dispatch that does records it on its own edge
+/// (`DispatchTargetInstantiation.shared_type`).
+shared_type_uses: std.ArrayListUnmanaged(SharedTypeUse) = .empty,
 /// Local function bindings promoted to procedures after solving, in
 /// declaration order. Publication consumes this slice.
 promoted_local_procedures: std.ArrayListUnmanaged(hoist_roots.PromotedLocalProcedure) = .empty,
@@ -1616,6 +1620,9 @@ captured_scheme_owners: std.AutoHashMapUnmanaged(Var, void) = .empty,
 /// Whether this module declares a method in a function body. Only such a
 /// method can be a local procedure, so no dispatch selects one otherwise.
 module_declares_local_methods: ?bool = null,
+/// Whether this module declares a method that converts a literal, collected
+/// with `module_declares_local_methods`.
+module_declares_literal_conversion: bool = false,
 /// The definition of each associated value a type declared in a function body
 /// declares, by the block statement binding it, collected with
 /// `module_declares_local_methods`.
@@ -1627,7 +1634,7 @@ local_method_names: std.ArrayListUnmanaged(Ident.Idx) = .empty,
 /// its constraint callable. Recorded only in a module that declares a method
 /// in a function body, as the sites a promotion dependency is read from.
 dispatch_candidate_frames: collections.DenseMapUnmanaged(Var, CandidateFrames) = .empty,
-dispatch_candidate_frame_patterns: std.ArrayListUnmanaged(CIR.Pattern.Idx) = .empty,
+candidate_frame_patterns: std.ArrayListUnmanaged(CIR.Pattern.Idx) = .empty,
 /// For each type declared in a function body whose annotation names a type
 /// variable of an enclosing function, the shallowest candidate depth of such
 /// a variable: checking still writes its backing template through them.
@@ -2278,6 +2285,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .module_type_decls = .keyed,
     .local_pattern_candidate_depths = .keyed,
     .local_procedure_outer_refs = .settled,
+    .shared_type_uses = .settled,
     .promoted_local_procedures = .keyed,
     .promoted_local_procedure_patterns = .keyed,
     .contextual_dispatch_fn_vars = .keyed,
@@ -2410,10 +2418,11 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .captured_scheme_owners = .keyed,
     .component_derivation_by_child_fn_var = .keyed,
     .module_declares_local_methods = .keyed,
+    .module_declares_literal_conversion = .keyed,
     .local_method_names = .keyed,
     .local_associated_defs = .keyed,
     .dispatch_candidate_frames = .keyed,
-    .dispatch_candidate_frame_patterns = .keyed,
+    .candidate_frame_patterns = .keyed,
     .local_type_context_depths = .keyed,
     .local_type_context_ranges = .keyed,
     .local_type_context_rigids = .keyed,
@@ -3047,6 +3056,10 @@ const DispatchTargetInstantiation = struct {
     method_var: Var,
     /// The scheme `method_var` is an instance of, when it is one.
     scheme_var: collections.OptionalId(Var) = .none,
+    /// The type of a target of this module that was still being inferred, or
+    /// its predeclared scheme when uses share the annotation's holes. The edge
+    /// shares its variables rather than taking an instance of its scheme.
+    shared_type: collections.OptionalId(Var) = .none,
     /// The edge's own nested requirements: the `dispatch_derivations` its
     /// target instantiation recorded.
     derivations_start: u32 = 0,
@@ -4001,6 +4014,18 @@ const LocalProcedureOuterRef = struct {
     referenced: CIR.Pattern.Idx,
 };
 
+/// A lookup of a binding whose type was still being inferred, so the lookup
+/// shares the binding's type variables rather than taking an instance of its
+/// scheme.
+const SharedTypeUse = struct {
+    binding: CIR.Pattern.Idx,
+    /// The binding's type, or the predeclared scheme whose annotation holes
+    /// every use shares.
+    shared: Var,
+    /// The candidates whose right-hand sides enclose the lookup.
+    candidates: CandidateFrames,
+};
+
 /// A binding whose annotation introduced `rigid`, a context variable of the
 /// body-local nominal type `decl` (`local_type_context_owners`).
 const LocalTypeContextOwner = struct {
@@ -4046,7 +4071,9 @@ const LocalProcedureCandidate = struct {
     expr: CIR.Expr.Idx,
     kind: Kind,
     /// The lambda refers to a type variable or a type declaration of an
-    /// enclosing function, so it cannot become a procedure of its own.
+    /// enclosing function, or shares a type variable with one
+    /// (`markCandidatesSharingVariables`), so it cannot become a procedure of
+    /// its own.
     contextual: bool = false,
     /// Allocated only when a lookup relies on this candidate's promotion.
     dependency: ?HoistPromotionDependencyId = null,
@@ -5634,6 +5661,7 @@ fn finalizePromotedLocalProcedures(self: *Self) Allocator.Error!void {
     try self.appendLocalProcedureDispatchRefs(&dispatch_refs);
 
     try self.finalizeLocalTypeContexts();
+    try self.markCandidatesSharingVariables();
 
     var candidates = self.local_procedure_candidates.constIterator();
     while (candidates.next()) |entry| {
@@ -5681,22 +5709,27 @@ fn finalizePromotedLocalProcedures(self: *Self) Allocator.Error!void {
     try self.finalizeContextualDispatches();
 }
 
-/// A dispatch is a reference to the local procedure it selects. Its
-/// candidates are those enclosing the outermost site of its lineage, where
-/// the evidence reaching any generic body it passes through is supplied.
+/// The candidates enclosing a dispatch: those enclosing the outermost site of
+/// its lineage, where the evidence reaching any generic body it passes through
+/// is supplied.
+fn dispatchSiteCandidates(self: *const Self, constraint_fn_var: Var) ?CandidateFrames {
+    var frames: ?CandidateFrames = null;
+    var current: ?Var = constraint_fn_var;
+    while (current) |fn_var| {
+        if (self.dispatch_candidate_frames.get(fn_var)) |recorded| frames = recorded;
+        current = self.dispatchDerivationParent(fn_var);
+    }
+    return frames;
+}
+
+/// A dispatch is a reference to the local procedure it selects.
 fn appendLocalProcedureDispatchRefs(self: *Self, dispatch_refs: *std.ArrayListUnmanaged(LocalProcedureOuterRef)) Allocator.Error!void {
     for (self.dispatch_target_instantiations.items) |instantiation| {
         const pattern = (try self.localProcedureTargetPattern(instantiation.target_env, instantiation.target_binding)) orelse continue;
-        var frames: ?CandidateFrames = null;
-        var current: ?Var = instantiation.constraint_fn_var;
-        while (current) |fn_var| {
-            if (self.dispatch_candidate_frames.get(fn_var)) |recorded| frames = recorded;
-            current = self.dispatchDerivationParent(fn_var);
-        }
-        const site = frames orelse continue;
+        const site = self.dispatchSiteCandidates(instantiation.constraint_fn_var) orelse continue;
         const depth = self.local_pattern_candidate_depths.get(pattern) orelse 0;
         if (depth >= site.len) continue;
-        for (self.dispatch_candidate_frame_patterns.items[site.start + depth .. site.start + site.len]) |candidate| {
+        for (self.candidate_frame_patterns.items[site.start + depth .. site.start + site.len]) |candidate| {
             try dispatch_refs.append(self.gpa, .{ .candidate = candidate, .referenced = pattern });
         }
     }
@@ -5746,33 +5779,78 @@ fn finalizeLocalTypeContexts(self: *Self) Allocator.Error!void {
             if (self.local_procedure_candidates.getPtr(pattern)) |candidate| candidate.contextual = true;
         }
     }
-    try self.markCandidatesHoldingLocalTypes();
 }
 
-/// Make each candidate whose own type holds a body-local type with a context
-/// contextual. No reference inside such a function need name the type: an
-/// unannotated method that an earlier one dispatches to takes its parameter
-/// types from that dispatch (design.md "Associated Values Of Body-Local
-/// Types"). The type never leaves the functions its context belongs to
-/// (`rejectEscapingLocalTypes`), so they enclose the candidate.
-fn markCandidatesHoldingLocalTypes(self: *Self) Allocator.Error!void {
-    if (self.local_type_context_owners.items.len == 0) return;
-    var held: HeldNominalSearch = .{};
-    defer held.deinit(self.gpa);
-    var candidates = self.local_procedure_candidates.iterator();
-    while (candidates.next()) |entry| {
-        const candidate = entry.value_ptr;
-        if (candidate.contextual) continue;
-        try held.begin(self.gpa, ModuleEnv.varFrom(entry.key_ptr.*));
-        search: while (try held.next(self)) |decl| {
-            for (self.local_type_context_owners.items) |owner| {
-                if (owner.decl != decl) continue;
-                candidate.contextual = true;
-                break :search;
-            }
-        }
+/// Make each candidate that shares a type variable of an enclosing function
+/// contextual. A use of a binding whose type is still being inferred shares
+/// the binding's variables rather than taking an instance of its scheme, so a
+/// variable the type ends up quantifying belongs to a function around both:
+/// the binding itself, when the use is in its body, or one enclosing it. Every
+/// candidate between that function and the use holds the variable, and so does
+/// the binding when the use is outside it.
+fn markCandidatesSharingVariables(self: *Self) Allocator.Error!void {
+    var search: QuantifiedVariableSearch = .{ .checker = self };
+    defer search.deinit();
+    for (self.shared_type_uses.items) |use| {
+        try self.markCandidatesOfSharedUse(use.candidates, use.binding, use.shared, &search);
+    }
+    for (self.dispatch_target_instantiations.items) |instantiation| {
+        const shared = instantiation.shared_type.get() orelse continue;
+        const binding = self.cir.store.getDef(instantiation.target_binding.def_idx).pattern;
+        const candidates = self.dispatchSiteCandidates(instantiation.constraint_fn_var) orelse CandidateFrames{ .start = 0, .len = 0 };
+        try self.markCandidatesOfSharedUse(candidates, binding, shared, &search);
     }
 }
+
+/// `markCandidatesSharingVariables` for one use, whose site `site` encloses.
+fn markCandidatesOfSharedUse(self: *Self, site: CandidateFrames, binding: CIR.Pattern.Idx, shared: Var, search: *QuantifiedVariableSearch) Allocator.Error!void {
+    const quantifies = if (self.holeSharedVars(shared)) |holes| for (holes) |hole| {
+        if (try search.holds(hole)) break true;
+    } else false else try search.holds(shared);
+    if (!quantifies) return;
+    const depth = @min(self.local_pattern_candidate_depths.get(binding) orelse 0, site.len);
+    var inside_binding = false;
+    for (self.candidate_frame_patterns.items[site.start + depth .. site.start + site.len]) |candidate| {
+        if (candidate == binding) {
+            inside_binding = true;
+        } else {
+            self.local_procedure_candidates.getPtr(candidate).?.contextual = true;
+        }
+    }
+    if (inside_binding) return;
+    if (self.local_procedure_candidates.getPtr(binding)) |candidate| candidate.contextual = true;
+}
+
+/// Whether types hold a quantified type variable. One search judges many
+/// types without clearing its map between them.
+const QuantifiedVariableSearch = struct {
+    checker: *Self,
+    stack: std.ArrayList(Var) = .empty,
+    /// The judgment that last visited each type node.
+    visited_by: collections.DenseMapUnmanaged(Var, u32) = .empty,
+    judgments: u32 = 0,
+
+    fn deinit(search: *QuantifiedVariableSearch) void {
+        search.stack.deinit(search.checker.gpa);
+        search.visited_by.deinit(search.checker.gpa);
+    }
+
+    fn holds(search: *QuantifiedVariableSearch, root: Var) Allocator.Error!bool {
+        const checker = search.checker;
+        search.judgments += 1;
+        search.stack.clearRetainingCapacity();
+        try search.stack.append(checker.gpa, root);
+        while (search.stack.pop()) |pending| {
+            const resolved = checker.types.resolveVar(pending);
+            const visit = try search.visited_by.getOrPut(checker.gpa, resolved.var_);
+            if (visit.found_existing and visit.value_ptr.* == search.judgments) continue;
+            visit.value_ptr.* = search.judgments;
+            if (resolved.desc.rank == .generalized and canonical_type_keys.isIdentityVariable(resolved.desc)) return true;
+            try checker.appendTypeChildren(resolved.desc.content, &search.stack);
+        }
+        return false;
+    }
+};
 
 /// The context of the type declaration whose template `var_` is, or nothing
 /// when `var_` is no type declaration's variable.
@@ -6318,57 +6396,27 @@ fn appendTypeChildren(self: *Self, content: types_mod.Content, stack: *std.Array
     }
 }
 
-/// Finds the nominal types of this module that a type holds. One search walks
-/// many types in turn without clearing its map between them.
-const HeldNominalSearch = struct {
-    stack: std.ArrayList(Var) = .empty,
-    /// The walk that last visited each type node.
-    visited_by: collections.DenseMapUnmanaged(Var, u32) = .empty,
-    walks: u32 = 0,
-
-    fn deinit(search: *HeldNominalSearch, gpa: Allocator) void {
-        search.stack.deinit(gpa);
-        search.visited_by.deinit(gpa);
-    }
-
-    fn begin(search: *HeldNominalSearch, gpa: Allocator, root: Var) Allocator.Error!void {
-        search.walks += 1;
-        search.stack.clearRetainingCapacity();
-        try search.stack.append(gpa, root);
-    }
-
-    /// The declaration of the next such type, or null once there is none.
-    fn next(search: *HeldNominalSearch, checker: *Self) Allocator.Error!?CIR.Statement.Idx {
-        while (search.stack.pop()) |pending| {
-            const resolved = checker.types.resolveVar(pending);
-            const visit = try search.visited_by.getOrPut(checker.gpa, resolved.var_);
-            if (visit.found_existing and visit.value_ptr.* == search.walks) continue;
-            visit.value_ptr.* = search.walks;
-            try checker.appendTypeChildren(resolved.desc.content, &search.stack);
-            if (resolved.desc.content != .structure or resolved.desc.content.structure != .nominal_type) continue;
-            const nominal = resolved.desc.content.structure.nominal_type;
-            if (nominal.origin_module != checker.cir.selfModuleIdentity()) continue;
-            return @fromBackingInt(nominal.sourceDeclOptional() orelse continue);
-        }
-        return null;
-    }
-};
-
 /// Judges bindings for `rejectEscapingLocalTypes`: a binding may not hold a
 /// body-local type with a context unless the body of a binding that owns one
 /// of its context variables encloses it (`inside`).
 const LocalTypeEscapeJudge = struct {
     checker: *Self,
+    self_module: base.ModuleIdentity.Idx,
     /// The owners whose bodies enclose the binding being judged.
     inside: std.ArrayList(CIR.Pattern.Idx) = .empty,
-    held: HeldNominalSearch = .{},
+    stack: std.ArrayList(Var) = .empty,
+    /// The judgment (plus one) that last visited each type node, so each
+    /// binding's type is walked once without clearing the map between them.
+    visited_by: collections.DenseMapUnmanaged(Var, u32) = .empty,
+    judgments: u32 = 0,
     /// The local types that escaped, whose methods are rejected.
     escaped: collections.DenseMapUnmanaged(CIR.Statement.Idx, void) = .empty,
 
     fn deinit(judge: *LocalTypeEscapeJudge) void {
         const gpa = judge.checker.gpa;
         judge.inside.deinit(gpa);
-        judge.held.deinit(gpa);
+        judge.stack.deinit(gpa);
+        judge.visited_by.deinit(gpa);
         judge.escaped.deinit(gpa);
     }
 
@@ -6388,14 +6436,29 @@ const LocalTypeEscapeJudge = struct {
         const pattern_var = ModuleEnv.varFrom(pattern);
         if (checker.types.resolveVar(pattern_var).desc.content == .err) return false;
         const owners = checker.local_type_context_owners.items;
-        try judge.held.begin(gpa, pattern_var);
-        const escaping: usize = search: while (try judge.held.next(checker)) |decl| {
-            for (owners, 0..) |entry, entry_index| {
-                if (entry.decl != decl) continue;
-                for (judge.inside.items) |inside| {
-                    if (inside == entry.owner) break;
-                } else break :search entry_index;
+        judge.judgments += 1;
+        const visit_mark = judge.judgments;
+        judge.stack.clearRetainingCapacity();
+        try judge.stack.append(gpa, pattern_var);
+        const escaping: usize = search: while (judge.stack.pop()) |pending| {
+            const resolved = checker.types.resolveVar(pending);
+            const visit = try judge.visited_by.getOrPut(gpa, resolved.var_);
+            if (visit.found_existing and visit.value_ptr.* == visit_mark) continue;
+            visit.value_ptr.* = visit_mark;
+            if (resolved.desc.content == .structure and resolved.desc.content.structure == .nominal_type) {
+                const nominal = resolved.desc.content.structure.nominal_type;
+                if (nominal.origin_module == judge.self_module) {
+                    if (nominal.sourceDeclOptional()) |statement| {
+                        for (owners, 0..) |entry, entry_index| {
+                            if (@backingInt(entry.decl) != statement) continue;
+                            for (judge.inside.items) |inside| {
+                                if (inside == entry.owner) break;
+                            } else break :search entry_index;
+                        }
+                    }
+                }
             }
+            try checker.appendTypeChildren(resolved.desc.content, &judge.stack);
         } else return false;
         const entry = owners[escaping];
 
@@ -6522,7 +6585,7 @@ fn rejectEscapingLocalTypes(self: *Self) Allocator.Error!void {
     if (owners.len == 0) return;
     const gpa = self.gpa;
 
-    var judge: LocalTypeEscapeJudge = .{ .checker = self };
+    var judge: LocalTypeEscapeJudge = .{ .checker = self, .self_module = self.cir.selfModuleIdentity() };
     defer judge.deinit();
 
     // A top-level definition is inside no function body.
@@ -7722,24 +7785,64 @@ fn noteHoistDispatchDependency(self: *Self, receiver_var: Var, method_name: Iden
 
 /// A literal conversion dispatches like any other constraint, and selects a
 /// local procedure only when this module declares a conversion method of that
-/// name in a function body, so only then is it recorded.
+/// name in a function body, so only then does it record a proof. It can share
+/// a conversion method's variables only when this module declares one.
 fn noteLiteralDispatchSite(self: *Self, receiver_var: Var, method_name: Ident.Idx, constraint_fn_var: Var) Allocator.Error!void {
-    if (!try self.moduleDeclaresLocalMethodNamed(method_name)) return;
-    try self.noteHoistDispatchDependency(receiver_var, method_name, constraint_fn_var);
+    if (try self.moduleDeclaresLocalMethodNamed(method_name)) return self.noteHoistDispatchDependency(receiver_var, method_name, constraint_fn_var);
+    if (self.module_declares_literal_conversion) try self.recordDispatchCandidateFrames(constraint_fn_var);
 }
 
 /// Record the candidates enclosing a dispatch constraint's creation. Once
 /// targets settle, a lineage that selects a local procedure makes each of
-/// them depend on that procedure, as a lookup of its binding would.
+/// them depend on that procedure, as a lookup of its binding would, and one
+/// that selected a method of this module still being inferred makes them share
+/// its variables. A module that declares no method has neither.
 fn recordDispatchCandidateFrames(self: *Self, constraint_fn_var: Var) Allocator.Error!void {
-    const stack = self.local_procedure_candidate_stack.items;
-    if (stack.len == 0) return;
-    if (!try self.moduleDeclaresLocalMethods()) return;
+    if (self.local_procedure_candidate_stack.items.len == 0) return;
+    if (self.cir.method_defs.entries.items().len == 0) return;
     // A recorded site names a callable that only a committed relation keeps.
     std.debug.assert(self.probe_depth == 0);
-    const start: u32 = @intCast(self.dispatch_candidate_frame_patterns.items.len);
-    try self.dispatch_candidate_frame_patterns.appendSlice(self.gpa, stack);
-    try self.dispatch_candidate_frames.put(self.gpa, constraint_fn_var, .{ .start = start, .len = @intCast(stack.len) });
+    try self.dispatch_candidate_frames.put(self.gpa, constraint_fn_var, try self.enclosingCandidates());
+}
+
+/// The candidates whose right-hand sides are being checked, as a range of
+/// `candidate_frame_patterns`.
+fn enclosingCandidates(self: *Self) Allocator.Error!CandidateFrames {
+    const stack = self.local_procedure_candidate_stack.items;
+    const recorded = self.candidate_frame_patterns.items;
+    // Sites in one body follow each other, so most repeat the last range.
+    if (!std.mem.endsWith(CIR.Pattern.Idx, recorded, stack)) try self.candidate_frame_patterns.appendSlice(self.gpa, stack);
+    return .{ .start = @intCast(self.candidate_frame_patterns.items.len - stack.len), .len = @intCast(stack.len) };
+}
+
+/// Record a lookup of a binding whose type is still being inferred. `shared`
+/// is the type the lookup shares, or the predeclared scheme it instantiates.
+fn noteSharedTypeUse(self: *Self, binding: CIR.Pattern.Idx, shared: Var) Allocator.Error!void {
+    if (self.local_procedure_candidate_stack.items.len == 0) return;
+    try self.shared_type_uses.append(self.gpa, .{ .binding = binding, .shared = shared, .candidates = try self.enclosingCandidates() });
+}
+
+/// Whether the boundary that generalizes a top-level definition is still to
+/// come.
+fn topLevelDefIsBeingInferred(self: *const Self, def: DefProcessed) bool {
+    return def.status != .processed or self.defInOnStackGroup(def.def_idx);
+}
+
+/// The type a dispatch to a method of this module shares the variables of,
+/// because it is still being inferred: the method's own type, or its
+/// predeclared scheme when every use shares the annotation's holes.
+fn methodSharedType(self: *const Self, binding: ModuleEnv.MethodBinding, predeclared_scheme: ?Var) ?Var {
+    const def = self.cir.store.getDef(binding.def_idx);
+    const top_level = self.topLevelPattern(def.pattern);
+    const being_inferred = if (top_level) |processing_def|
+        self.topLevelDefIsBeingInferred(processing_def)
+    else
+        self.unchecked_local_methods.contains(def.pattern) or self.local_processing_ptrns.contains(def.pattern);
+    if (!being_inferred) return null;
+    if (predeclared_scheme) |scheme| return if (self.holeSharedVars(scheme) != null) scheme else null;
+    // A top-level definition's right-hand side is in the frame that
+    // generalizes it.
+    return if (top_level != null) ModuleEnv.varFrom(def.expr) else ModuleEnv.varFrom(def.pattern);
 }
 
 /// The local procedure a receiver already of nominal type selects for this
@@ -7757,7 +7860,12 @@ fn receiverLocalProcedureMethod(self: *Self, receiver_var: Var, method_name: Ide
 
 fn moduleDeclaresLocalMethods(self: *Self) Allocator.Error!bool {
     if (self.module_declares_local_methods) |declares| return declares;
+    const idents = &self.cir.idents;
     for (self.cir.method_defs.entries.items()) |entry| {
+        const method = entry.key.methodIdent();
+        if (method.eql(idents.from_numeral) or method.eql(idents.from_quote) or method.eql(idents.from_interpolation)) {
+            self.module_declares_literal_conversion = true;
+        }
         if (self.cir.store.nodes.get(entry.value.type_node_idx).tag != .statement_decl) continue;
         const statement: CIR.Statement.Idx = @fromBackingInt(@intCast(@backingInt(entry.value.type_node_idx)));
         try self.local_associated_defs.put(self.gpa, statement, entry.value.def_idx);
@@ -36800,6 +36908,11 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                 // (Once the def is `.processed`, its own pattern var carries
                 // the checked scheme and the ordinary tail below applies.)
                 const mb_predeclared_scheme = self.predeclaredSchemeVar(processing_def.def_idx);
+                if (mb_predeclared_scheme) |scheme_var| {
+                    if (self.holeSharedVars(scheme_var) != null and self.topLevelDefIsBeingInferred(processing_def)) {
+                        try self.noteSharedTypeUse(lookup.pattern_idx, scheme_var);
+                    }
+                }
 
                 switch (processing_def.status) {
                     .not_processed => {
@@ -36840,6 +36953,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                             // (`rejectUncheckedStrictValueCycles`,
                             // `finalizeTopLevelDemandDependencies`).
                             _ = try self.unifyInContext(expr_var, pat_var, env, .{ .recursive_def = .{ .def_name = processing_def.def_name } });
+                            try self.noteSharedTypeUse(lookup.pattern_idx, pat_var);
                             try self.recordSharedSchemeUse(
                                 @backingInt(expr_idx),
                                 .shared_value_use,
@@ -36907,6 +37021,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                         // whole merged group out of generalization instead of
                         // generalizing with the suspended group's boundary.
                         _ = try self.unifyInContext(expr_var, ModuleEnv.varFrom(referenced_def.expr), env, .{ .recursive_def = .{ .def_name = processing_def.def_name } });
+                        try self.noteSharedTypeUse(lookup.pattern_idx, ModuleEnv.varFrom(referenced_def.expr));
                         try self.recordSharedSchemeUse(
                             @backingInt(expr_idx),
                             .shared_value_use,
@@ -37048,6 +37163,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                 std.debug.assert(self.types.resolveVar(pat_var).desc.rank != .generalized);
 
                 _ = try self.unifyInContext(expr_var, pat_var, env, .{ .recursive_def = .{ .def_name = local_def_name } });
+                try self.noteSharedTypeUse(lookup.pattern_idx, pat_var);
                 try self.recordSharedSchemeUse(
                     @backingInt(expr_idx),
                     .shared_value_use,
@@ -37102,6 +37218,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                         ModuleEnv.varFrom(processing_def.def_idx),
                     );
                     if (self.defInOnStackGroup(processing_def.def_idx)) {
+                        try self.noteSharedTypeUse(lookup.pattern_idx, pat_var);
                         try self.recordRecursiveReference(
                             @backingInt(expr_idx),
                             ModuleEnv.varFrom(processing_def.def_idx),
@@ -58511,6 +58628,7 @@ fn instantiateDispatchTargetMethodVar(
         .method_name = constraint.fn_name,
         .method_var = method_var,
         .scheme_var = .of(method_scheme_var),
+        .shared_type = .of(if (method_lookup.is_this_module) self.methodSharedType(method_lookup.binding, predeclared_scheme_for_method) else null),
         .derivations_start = derivations_start,
         .derivations_end = derivations_end,
         .intro_expr = .of(constraintIntroExpr(constraint)),

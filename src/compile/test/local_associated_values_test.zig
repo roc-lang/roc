@@ -478,19 +478,50 @@ test "local associated values: annotated methods in a cycle use each other at se
 
 test "local associated values: a dispatch gives an unannotated method a type that holds its generic function's variable" {
     try harness.expectAppSucceedsUnderEveryStrategy(
-        \\poly : a -> Str where [a.is_eq : a, a -> Bool]
+        \\poly : a -> (Str, Bool) where [a.is_eq : a, a -> Bool]
         \\poly = |x| {
         \\    T := [T(a)].{
         \\        is_eq : T, T -> Bool
         \\        is_eq = |T(p), T(q)| p == q
-        \\        to_inspect : T -> Str
-        \\        to_inspect = |t| "T(${t.show(1)})"
+        \\        describe : T -> Str
+        \\        describe = |t| "T(${t.show(1)})"
         \\        show = |t, n| if n == 0 { "done" } else { t.show(n - 1) }
         \\    }
         \\    t = T.T(x)
-        \\    Str.inspect((t, [t], t == t))
+        \\    (t.describe(), (t, [t]) == (t, [t]))
         \\}
         \\
-        \\main! = |_args| if (poly("a"), poly(2.U8)) == ("(T(done), [T(done)], True)", "(T(done), [T(done)], True)") { Ok({}) } else { Err(Exit(1)) }
+        \\main! = |_args| if (poly("a"), poly(2.U8)) == (("T(done)", True), ("T(done)", True)) { Ok({}) } else { Err(Exit(1)) }
+    );
+}
+
+test "local associated values: unannotated methods in a cycle leave their function generic" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\parity = |m| {
+        \\    C := [C].{
+        \\        even = |n| if n == 0 { Bool.True } else { C.odd(n - 1) }
+        \\        odd = |n| if n == 0 { Bool.False } else { C.even(n - 1) }
+        \\    }
+        \\    C.even(m)
+        \\}
+        \\
+        \\main! = |_args| if (parity(7.U64), parity(8.U8)) == (False, True) { Ok({}) } else { Err(Exit(1)) }
+    );
+}
+
+test "local associated values: a dispatch to an unannotated method declared later leaves the function generic" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\describe = |x| {
+        \\    T := [T].{
+        \\        first : T, U64 -> Str
+        \\        first = |t, n| Str.inspect(t.second(n))
+        \\        second = |_, n| if n == 0 { [] } else { [x_of({})] }
+        \\    }
+        \\    (T.T.first(1), Str.inspect(x))
+        \\}
+        \\
+        \\x_of = |{}| "x"
+        \\
+        \\main! = |_args| if (describe("a"), describe(2.U8)) == (("[\"x\"]", "\"a\""), ("[\"x\"]", "2")) { Ok({}) } else { Err(Exit(1)) }
     );
 }

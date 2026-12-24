@@ -67,3 +67,69 @@ test "local function values: one called and passed on inside a loop of a lambda"
         \\main! = |_args| if run(["a", "b", "a"], "a") == (44, 2) { Ok({}) } else { Err(Exit(1)) }
     );
 }
+
+test "local function values: one that calls the generic function around it" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\f = |x, k| {
+        \\    g = |y| f(y, 0)
+        \\    if k == 0 { [x] } else { g(x) }
+        \\}
+        \\
+        \\main! = |_args| if (f("a", 1.U8), f(2.U8, 1.U8)) == (["a"], [2]) { Ok({}) } else { Err(Exit(1)) }
+    );
+}
+
+test "local function values: one that calls the generic function around it at a type of its own" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\f = |x, k| {
+        \\    g = |{}| List.len(f([], 0))
+        \\    if k == 0 { [Str.inspect(x)] } else { [Str.inspect(x), Str.inspect(g({}))] }
+        \\}
+        \\
+        \\main! = |_args| if (f([1.U8], 1.U8), f(["a"], 1.U8)) == (["[1]", "1"], ["[\"a\"]", "1"]) { Ok({}) } else { Err(Exit(1)) }
+    );
+}
+
+test "local function values: one that calls another member of its function's recursive group" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\f = |x, k| {
+        \\    g = |y| h(y, 0)
+        \\    if k == 0 { [x] } else { g(x) }
+        \\}
+        \\
+        \\h = |x, k| if k == 1 { f(x, 0) } else { [x, x] }
+        \\
+        \\main! = |_args| if (f("a", 1.U8), f(2.U8, 1.U8), h("b", 1), h(3.U8, 1)) == (["a", "a"], [2, 2], ["b"], [3]) { Ok({}) } else { Err(Exit(1)) }
+    );
+}
+
+test "local function values: one that calls the generic local function around it" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\outer = |z| {
+        \\    f = |x, k| {
+        \\        g = |y, j| if j == 0 { f(y, 0) } else { g(y, j - 1) }
+        \\        h = |y| g(y, 2.U8)
+        \\        if k == 0 { Str.inspect(x) } else { h(x) }
+        \\    }
+        \\    (f(z, 1.U8), f("b", 1.U8))
+        \\}
+        \\
+        \\main! = |_args| if (outer([1.U8]), outer("a")) == (("[1]", "\"b\""), ("\"a\"", "\"b\"")) { Ok({}) } else { Err(Exit(1)) }
+    );
+}
+
+test "local function values: one that dispatches to the generic method around it" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\Foo := [Foo].{
+        \\    go = |_, x, k| {
+        \\        g = |y| foo({}).go(y, 0)
+        \\        if k == 0 { [x] } else { g(x) }
+        \\    }
+        \\}
+        \\
+        \\foo : {} -> Foo
+        \\foo = |_| Foo.Foo
+        \\
+        \\main! = |_args| if (Foo.Foo.go("a", 1.U8), Foo.Foo.go(2.U8, 1.U8)) == (["a"], [2]) { Ok({}) } else { Err(Exit(1)) }
+    );
+}

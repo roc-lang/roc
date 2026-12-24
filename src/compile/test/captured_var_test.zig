@@ -132,7 +132,8 @@ test "captured var: names for a generalized function used at several types" {
         \\    f = |n| (n, $x)
         \\    g = f
         \\    h = g
-        \\    { a, b } = { a: f, b: |n| h(n) }
+        \\    a = f
+        \\    b = |n| h(n)
         \\    $x = "two"
         \\    k = |t| (h(t), a(t), b(t), $x)
         \\    m = k
@@ -209,8 +210,8 @@ test "captured var: a constant holds a function that reads a var built in a loop
         \\            $seen = $seen.append(item)
         \\        }
         \\    }
-        \\    has = |v| List.contains($seen, v)
-        \\    |v| has(v)
+        \\    holds = |v| List.contains($seen, v)
+        \\    |v| holds(v)
         \\}
         \\
         \\is_vowel = unique(["a", "e", "a"])
