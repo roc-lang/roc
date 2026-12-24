@@ -52814,11 +52814,12 @@ const BodyContext = struct {
     /// the instance to, or the one at the constant's type as the read
     /// instantiates it (`constantInstanceNode`), as a literal's root is read
     /// (`restoredLiteralArgument`), each decided variable of that type at its
-    /// one instantiation. Null, and the
-    /// reader computes the constant at the read, exactly for a monomorphic
-    /// constant (which has no instances), for the instance root's own
-    /// evaluation, and for a `.open_inspect_override` read. Any other read
-    /// that finds no instance is a compiler bug.
+    /// one instantiation. A body specialized at a wider row than the one
+    /// checking named the instance at widens the instance's value to the
+    /// read's row. Null, and the reader computes the constant at the read,
+    /// exactly for a monomorphic constant (which has no instances), for the
+    /// instance root's own evaluation, and for a `.open_inspect_override`
+    /// read. Any other read that finds no instance is a compiler bug.
     fn restoredConstantInstance(self: *BodyContext, view: ModuleView, constant: checked.ComptimeRootId, request_node: NodeId, edge: ?checked.LiteralEdge, read: InstanceRead) Allocator.Error!?DraftExprId {
         const wrapper = view.entry_wrappers.lookupByRoot(constant) orelse return null;
         if (view.templates.constantInstanceRequirement(&view.templates.get(wrapper.template.template)) == null) return null;
