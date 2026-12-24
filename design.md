@@ -22848,8 +22848,11 @@ immutable input capture graph, with value captures as nodes of the constant
 store. Scoped override callables and dictionaries retain their exact capture
 edges, including cycles. Restoration reserves the graph's recipe nodes before
 connecting them, then emits the completed callable, values, and tables as
-immutable data. It neither resolves overrides in the receiving body's scope
-nor re-infers dictionary requirements from stored types.
+immutable data. A function several others capture is one runtime allocation, and
+the store holds it as one node that each of them names, so a value's nodes grow
+with the functions it holds rather than with the paths to them. Restoration
+neither resolves overrides in the receiving body's scope nor re-infers
+dictionary requirements from stored types.
 
 The recipe begins with the table of the modules it names, by checked key, each
 once, which the constant store reads to name a stored function in an identity
