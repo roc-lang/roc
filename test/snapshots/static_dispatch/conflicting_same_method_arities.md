@@ -93,16 +93,12 @@ NO CHANGE
 				(p-assign (ident "value")))
 			(e-tuple
 				(elems
-					(e-dispatch-call (method "convert") (constraint-fn-var 218)
+					(e-dispatch-call (method "convert") (constraint-fn-var 215)
 						(receiver
 							(e-lookup-local
 								(p-assign (ident "value"))))
 						(args))
-					(e-dispatch-call (method "convert") (constraint-fn-var 219)
-						(receiver
-							(e-runtime-error (tag "erroneous_value_expr")))
-						(args
-							(e-num (value "1")))))))))
+					(e-runtime-error (tag "erroneous_value_expr")))))))
 ~~~
 # TYPES
 ~~~clojure
