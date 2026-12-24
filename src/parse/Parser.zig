@@ -793,14 +793,14 @@ fn recordDestructuredValueNames(
             .list => |p| {
                 var has_rest = false;
                 for (self.store.patternSlice(p.patterns)) |item| {
-                    switch (self.store.getPattern(item)) {
-                        .list_rest => |rest| {
-                            if (has_rest) continue;
-                            has_rest = true;
-                            if (rest.name) |name| try self.addDeclValueName(scope_idx, decl_idx, name);
-                        },
-                        else => try pending.append(self.gpa, item),
+                    const item_pattern = self.store.getPattern(item);
+                    if (item_pattern != .list_rest) {
+                        try pending.append(self.gpa, item);
+                        continue;
                     }
+                    if (has_rest) continue;
+                    has_rest = true;
+                    if (item_pattern.list_rest.name) |name| try self.addDeclValueName(scope_idx, decl_idx, name);
                 }
             },
             .tag => |p| {

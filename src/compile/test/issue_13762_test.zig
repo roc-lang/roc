@@ -172,7 +172,7 @@ test "issue 13762: an `as` over a malformed pattern binds nothing" {
         \\module [x]
         \\
         \\x = b
-        \\({ a? } as b) = { a: 1 }
+        \\{ r: { a? } as b } = { r: 1 }
         \\
     );
     try std.testing.expectEqual(ReportCounts{ .name_not_in_scope = 1, .other_errors = 2 }, counts);
