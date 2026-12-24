@@ -113,12 +113,13 @@ test "issue 13837: a polymorphic constant read by the platform and the app repor
             const app_path = try writeVariant(tmp.dir, items_with_dbg_source, n);
             defer std.testing.allocator.free(app_path);
 
-            var dbg_count: usize = 0;
+            var stderr: std.Io.Writer.Allocating = .init(std.testing.allocator);
+            defer stderr.deinit();
             try harness.expectAppPathLowersToLirWithOptions(app_path, .{
                 .specialization_strategy = strategy,
-                .compile_time_dbg_count_out = &dbg_count,
+                .stderr_out = &stderr,
             });
-            try std.testing.expectEqual(@as(usize, 1), dbg_count);
+            try std.testing.expectEqualStrings("[dbg] \"building empty\"\n", stderr.written());
         }
     }
 }

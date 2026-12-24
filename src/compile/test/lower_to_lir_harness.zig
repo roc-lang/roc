@@ -211,9 +211,9 @@ pub const LirLoweringOptions = struct {
     /// With `expected_report_title`, require exactly this many reports with
     /// that title, rather than at least one.
     expected_report_count: ?usize = null,
-    /// Receives how many `dbg` lines the compile-time evaluation of the
-    /// program's modules reported.
-    compile_time_dbg_count_out: ?*usize = null,
+    /// Receives everything the compile writes to stderr, such as compile-time
+    /// `dbg` output, in place of the test process's stderr.
+    stderr_out: ?*std.Io.Writer.Allocating = null,
     /// Receives the expression count of the lifted program handed to lambda-set
     /// solving, for tests that assert on post-check program growth.
     lifted_expr_count_out: ?*usize = null,
@@ -1299,6 +1299,13 @@ fn loweringTarget(opts: LirLoweringOptions) lir.CheckedPipeline.TargetConfig {
     };
 }
 
+/// `CoreCtx.VTable.writeStderr` for a context whose `ctx` is the
+/// `LirLoweringOptions.stderr_out` writer.
+fn captureStderr(raw: ?*anyopaque, _: std.Io, data: []const u8) CoreCtx.StdioError!void {
+    const out: *std.Io.Writer.Allocating = @ptrCast(@alignCast(raw.?));
+    out.writer.writeAll(data) catch return error.IoError;
+}
+
 fn lowerAppPathToLir(
     gpa: std.mem.Allocator,
     app_path: []const u8,
@@ -1313,6 +1320,12 @@ fn lowerAppPathToLir(
 
     const builtin_modules = try sharedBuiltinModules();
 
+    var roc_ctx = CoreCtx.default(gpa, arena, std.testing.io);
+    if (opts.stderr_out) |out| {
+        roc_ctx.ctx = out;
+        roc_ctx.vtable.writeStderr = captureStderr;
+    }
+
     var coord = try Coordinator.init(
         gpa,
         if (opts.specialization_workers > 1) .multi_threaded else .single_threaded,
@@ -1321,7 +1334,7 @@ fn lowerAppPathToLir(
         builtin_modules,
         compiler_identity.compiler_compatibility_id,
         null,
-        CoreCtx.default(gpa, arena, std.testing.io),
+        roc_ctx,
         opts.specialization_strategy,
     );
     defer coord.deinit();
@@ -1359,17 +1372,6 @@ fn lowerAppPathToLir(
             try std.testing.expect(found != 0);
         }
     } else std.debug.assert(opts.expected_report_count == null);
-
-    if (opts.compile_time_dbg_count_out) |out| {
-        out.* = 0;
-        var packages = coord.packages.iterator();
-        while (packages.next()) |package| {
-            for (package.value_ptr.*.modules.items) |*module| {
-                const artifact = module.checkedArtifact() orelse continue;
-                out.* += artifact.compile_time_debug.entries.items().len;
-            }
-        }
-    }
 
     const root = coord.executableRootCheckedArtifact();
     const imports = try coord.collectImportedArtifactViews(arena, root);
