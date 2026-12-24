@@ -9873,10 +9873,11 @@ can differ in their captures.
 
 A recursive function must be defined either at the top level or as a plain
 lambda. Block-local recursion is therefore allowed only through a plain lambda:
-the definition itself is a lambda, with or without parentheses around it (`count = |n| ... count(n - 1) ...`). In any
-other block-local definition, no function inside the definition may refer to a
-name the definition binds. This is how Roc guarantees that no value holds a
-reference to itself, so reference counting frees every value.
+the definition itself is a lambda, with or without parentheses around it
+(`count = |n| ... count(n - 1) ...`). In any other block-local definition, no
+function inside the definition may refer to a name the definition binds. This is
+how Roc guarantees that no value holds a reference to itself, so reference
+counting frees every value.
 
 The rule goes by how the definition is written, not by what it evaluates to:
 
@@ -9891,8 +9892,8 @@ A plain lambda is exempt because its reference to itself names a procedure: the
 closure does not hold itself. Top-level definitions, and associated items of
 top-level types, are exempt because a function refers to them by name and never
 captures them, so `top = same(|n| ... top(n - 1) ...)` is allowed. An associated
-item of a type declared inside a function body is block-local. "Function Values In Strict
-Demand" says which of those are circular value definitions.
+item of a type declared inside a function body is block-local. "Function Values
+In Strict Demand" says which top-level definitions are circular values.
 
 Canonicalization applies the rule where it resolves the name: a lambda suspends
 the definitions in progress around it, and a lookup of a suspended block-local
@@ -35699,12 +35700,12 @@ value instead of replacing it with source-level identity.
 
 Roc source cannot define an eager recursive non-function value, or a block-local
 value that holds itself ("Recursive Definitions"); those definitions are errors,
-and their source nodes are recorded as `Malformed` instead. A recursive local function stores a cycle all the same: the
-function its body refers to is the function being stored. Accordingly, every
-cycle in a completed `ConstStore` graph must cross at least one
-function capture: a `ConstFn -> ConstCapture.value` edge, or a `boxy_fn`
-capture edge. A cycle made only from eager value edges
-is a compiler bug. `Malformed` source nodes are never output as valid
+and their source nodes are recorded as `Malformed` instead. A recursive local
+function stores a cycle all the same: the function its body refers to is the
+function being stored. Accordingly, every cycle in a completed `ConstStore`
+graph must cross at least one function capture: a `ConstFn -> ConstCapture.value`
+edge, or a `boxy_fn` capture edge. A cycle made only from eager value edges is a
+compiler bug. `Malformed` source nodes are never output as valid
 `ConstStore` values.
 
 ```zig
@@ -36036,15 +36037,15 @@ graph materialization, not recovery of a discarded source binding: the checked
 module data already contains every value edge needed by the operation.
 
 Nodes of a `ConstStore` value can be shared, and its restore keeps them shared
-without breaking the Monotype sharing invariant. Each restore owns a binding scope that
-memoizes the nodes it completed, keyed by `(module, ConstNodeId,
+without breaking the Monotype sharing invariant. Each restore owns a binding
+scope that memoizes the nodes it completed, keyed by `(module, ConstNodeId,
 representation, static-data constant)`. A restore nested in another one in the
 same owner joins the enclosing scope: a restored function's captures and a
-stored codec's encoding are lexically inside the value restoring them, so a
-node they share is built once. A static-data candidate's runtime value restores
-in a scope of its own, since its initializer can be emitted as a procedure of
-its own. A restore in another owner opens its own scope, so no restored
-expression is read outside its owner.
+stored codec's encoding are lexically inside the value restoring them, so a node
+they share is built once. A static-data candidate's runtime value restores in a
+scope of its own, since its initializer can be emitted as a procedure of its
+own. A restore in another owner opens its own scope, so no restored expression
+is read outside its owner.
 
 - The first read of a completed node uses its expression in place. Nothing is
   bound, so a tree-shaped constant restores with no extra locals or lets.
@@ -36054,10 +36055,6 @@ expression is read outside its owner.
   parent holds, becomes a read of that local. Each later read is a fresh read
   of the local. Static-data candidates and parts reached again in one restore
   are promoted the same way.
-- A completed node whose expression carries statements, as one in a cycle
-  carries its recursive binding, is promoted before its first read. An operand
-  gives its statements to its consumer (Operand Sequencing), so a node promoted
-  after that would bind them twice.
 - A leaf (an image, an empty list, a crash) is
   never bound. Each read restores its own literal or static datum, which costs nothing where
   a shared local would cost a reference count.
@@ -36091,8 +36088,9 @@ materialization that reached it. Its specialization belongs to the outermost
 owner of the body draft rather than to the restoring site, so every restore of
 that stored function at one type in the draft, including the one that a read of
 its own constant performs inside its body, reuses one specialization. A
-constant whose closure reads the constant materializes without a cycle, and is
-static data the same as any other constant.
+constant whose closure reads the constant materializes without a cycle, and its
+stable static-data representation is decided by its `ConstStore` nodes alone,
+the same as for any other constant.
 
 When `.boxy` runtime lowering restores a cached non-function const, it does not
 create Monotype expressions. It reads the stored `ConstStore` node, interprets
