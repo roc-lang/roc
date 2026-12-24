@@ -778,7 +778,10 @@ const PositionAdapter = struct {
                     .ty => {},
                     .ty_var, .underscore_type_var, .underscore, .tag_union, .tuple, .record, .@"fn", .parens, .malformed => return .invalid,
                 };
-                if (union_.ext == .named) try self.children.append(self.allocator, union_.ext.named.anno);
+                return .{ .tag_union = .{
+                    .payloads = self.children.items,
+                    .ext = if (union_.ext == .named) union_.ext.named.anno else null,
+                } };
             },
             .tuple => |tuple| return .{ .children = ast.store.typeAnnoSlice(tuple.annos) },
             .record => |record| {

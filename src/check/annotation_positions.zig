@@ -138,8 +138,7 @@ const Adapter = struct {
             },
             .tag_union => {
                 const union_ = owner.store.typeAnnoView(annotation).tag_union.decode();
-                try self.children.appendSlice(self.allocator, owner.store.sliceTypeAnnos(union_.tags));
-                if (union_.ext) |ext| try self.children.append(self.allocator, ext);
+                return .{ .tag_union = .{ .payloads = owner.store.sliceTypeAnnos(union_.tags), .ext = union_.ext } };
             },
             .tag => return .{ .children = owner.store.sliceTypeAnnos(owner.store.typeAnnoView(annotation).tag.get(.args)) },
             .tuple => return .{ .children = owner.store.sliceTypeAnnos(owner.store.typeAnnoView(annotation).tuple.get(.elems)) },
