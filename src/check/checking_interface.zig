@@ -605,7 +605,6 @@ const Publication = struct {
         const gpa = self.env.gpa;
         var mapper = SlotBinding{ .publication = self };
         try self.projected.types.rebindSourceReferences(&mapper);
-        try self.projected.types.seal();
 
         std.mem.sort(can.InterfaceTypes.Root, self.roots.items(), {}, can.InterfaceTypes.Root.lessThan);
         const Requirement = ModuleEnv.BindingSchemeCodecRequirement;
@@ -615,6 +614,19 @@ const Publication = struct {
             }
         }.lessThan);
 
+        var interface = try self.moveInterface();
+        errdefer interface.deinit(gpa);
+        // Importers read each row in one piece, exactly as every reader of a
+        // checked module's own store does. No variable keeps its number: the
+        // interface's tables hold every one an importer starts from.
+        try interface.types.canonicalizeAndSeal(&interface.idents, 0, &interface);
+        return interface;
+    }
+
+    /// Move the projected types and the tables over them out of this
+    /// publication, leaving it empty.
+    fn moveInterface(self: *Publication) Allocator.Error!can.InterfaceTypes {
+        const gpa = self.env.gpa;
         var empty_types = try types.Store.initCapacity(gpa, 0, 0);
         errdefer empty_types.deinit();
         var empty_idents = try base.Ident.Store.initCapacity(gpa, 0);

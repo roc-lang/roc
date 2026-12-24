@@ -64,6 +64,19 @@ pub fn deinit(self: *Self, gpa: Allocator) void {
     self.requirement_identity_ranges.deinit(gpa);
 }
 
+/// Hand every variable and constraint index this interface records outside its
+/// store to `visitor`, as sealing the store needs them
+/// (`types.Store.canonicalizeAndSeal`).
+pub fn visitSealHolders(self: *Self, visitor: anytype) void {
+    for (self.roots.items()) |*root| visitor.rawVar(&root.type_var);
+    for (self.codec_requirements.items()) |*requirement| {
+        visitor.rawVar(&requirement.scheme_root);
+        visitor.rawVar(&requirement.receiver_var);
+        visitor.constraintIndex(&requirement.constraint_index);
+    }
+    for (self.requirement_identities.items()) |*identity| visitor.typeVar(identity);
+}
+
 /// The content identity hash of an identity index in this interface's table.
 pub fn identityHash(self: *const Self, identity: base.ModuleIdentity.Idx) *const base.ModuleIdentity.Hash {
     const bytes = self.identities.getText(@backingInt(identity));
