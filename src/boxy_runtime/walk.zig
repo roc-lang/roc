@@ -6,7 +6,9 @@
 //! hashing, and inspection follow the shared value rules (`value_rules`), so a
 //! value compared, hashed, or rendered here means what it means in
 //! specialized code. They all keep their pending work on an explicit stack
-//! allocated through `RocOps` rather than on the thread's call stack.
+//! allocated through `RocOps` rather than on the thread's call stack, so they
+//! compare, hash and render the entries of a `Dict` or `Set` themselves
+//! instead of calling its methods (`desc.Collection`).
 
 const std = @import("std");
 const builtins = @import("builtins");
@@ -63,10 +65,41 @@ pub const Value = struct {
         return .{ .desc = payload, .ptr = if (data == 0) zeroSizedPtr() else @ptrFromInt(data) };
     }
 
+    /// The entries of a `Dict` or `Set`: a list of key and value pairs.
+    fn entries(self: Value) WalkedEntries {
+        const dict: Value = switch (self.desc.flags.collection) {
+            .none => unreachable, // only an unordered collection has entries
+            .dict => self,
+            .set => .at(self.desc.child.?, self.ptr),
+        };
+        const record: Value = .at(dict.desc.child.?.variants()[0].payload, dict.ptr);
+        const list = record.field(record.desc.fieldBySemanticIndex(dict.desc.count));
+        return .{ .list = list.rocList().*, .pair = list.desc.child.? };
+    }
+
     /// The argument `index` of the variant `variant` of a tag union value.
     fn tagPayload(self: Value, variant: *const desc_mod.Variant, index: u32) Value {
         if (variant.payload_count == 1) return .at(variant.payload, self.ptr);
         return Value.at(variant.payload, self.ptr).field(variant.payload.fieldBySemanticIndex(index));
+    }
+};
+
+/// The entries of one unordered collection.
+const WalkedEntries = struct {
+    list: RocList,
+    /// The descriptor of a (key, value) tuple.
+    pair: *const TypeDesc,
+
+    fn at(self: WalkedEntries, index: u64) Value {
+        return listItem(self.list, self.pair, index);
+    }
+
+    fn key(self: WalkedEntries, index: u64) Value {
+        return self.at(index).field(self.pair.fieldBySemanticIndex(0));
+    }
+
+    fn value(self: WalkedEntries, index: u64) Value {
+        return self.at(index).field(self.pair.fieldBySemanticIndex(1));
     }
 };
 
@@ -527,6 +560,8 @@ const EqCtx = struct {
     pub const Aggregate = structural.OperandPair(Value);
     pub const TagUnion = structural.OperandPair(Value);
     pub const List = struct { lhs: RocList, rhs: RocList, elem: *const TypeDesc };
+    pub const Entries = struct { lhs: [*]u8, rhs: [*]u8, desc: *const TypeDesc };
+    pub const Lookup = *EntryLookup;
 
     const Eval = structural.EqEval(EqCtx);
     pub const Pending = PendingFrames(Eval.Frame);
@@ -547,7 +582,9 @@ const EqCtx = struct {
             .record, .tuple => .{ .components = .{ .lhs = lhs, .rhs = rhs } },
             .tag_union => .{ .tag_union = .{ .lhs = lhs, .rhs = rhs } },
             .erased_callable => invariant(self.ops, "a function value reached descriptor-guided equality"),
-            .nominal => if (override(d, .is_eq)) |is_eq|
+            .nominal => if (d.flags.collection != .none)
+                .{ .entries = .{ .lhs = lhs.ptr, .rhs = rhs.ptr, .desc = d } }
+            else if (override(d, .is_eq)) |is_eq|
                 .{ .done = callIsEq(is_eq, lhs, rhs, self.ops) }
             else
                 .{ .retarget = .{ .lhs = .at(d.child.?, lhs.ptr), .rhs = .at(d.child.?, rhs.ptr) } },
@@ -586,6 +623,98 @@ const EqCtx = struct {
 
     pub fn itemOperands(_: EqCtx, list: List, index: u64) WalkError!Pair {
         return .{ .lhs = listItem(list.lhs, list.elem, index), .rhs = listItem(list.rhs, list.elem, index) };
+    }
+
+    fn sidesOf(both: Entries) [2]WalkedEntries {
+        return .{ Value.at(both.desc, both.lhs).entries(), Value.at(both.desc, both.rhs).entries() };
+    }
+
+    pub fn entryCounts(_: EqCtx, both: Entries) [2]u64 {
+        const lhs, const rhs = sidesOf(both);
+        return .{ lhs.list.len(), rhs.list.len() };
+    }
+
+    pub fn keyOperands(_: EqCtx, both: Entries, lhs_index: u64, rhs_index: u64) Pair {
+        const lhs, const rhs = sidesOf(both);
+        return .{ .lhs = lhs.key(lhs_index), .rhs = rhs.key(rhs_index) };
+    }
+
+    pub fn valueOperands(_: EqCtx, both: Entries, lhs_index: u64, rhs_index: u64) Pair {
+        const lhs, const rhs = sidesOf(both);
+        return .{ .lhs = lhs.value(lhs_index), .rhs = rhs.value(rhs_index) };
+    }
+
+    pub fn startLookup(self: EqCtx, both: Entries) *EntryLookup {
+        return EntryLookup.init(sidesOf(both)[1], self.ops);
+    }
+
+    pub fn firstCandidate(self: EqCtx, both: Entries, lookup: *EntryLookup, lhs_index: u64) ?u64 {
+        lookup.hash = EntryLookup.keyHash(sidesOf(both)[0], lhs_index, self.ops);
+        lookup.probe = lookup.hash;
+        return lookup.next();
+    }
+
+    pub fn nextCandidate(_: EqCtx, lookup: *EntryLookup) ?u64 {
+        return lookup.next();
+    }
+
+    pub fn endLookup(self: EqCtx, lookup: *EntryLookup) void {
+        self.ops.dealloc(@ptrCast(lookup), @alignOf(EntryLookup));
+    }
+};
+
+/// Finds the entries of a collection whose key has a given hash: a table of
+/// every key's hash, searched by linear probing.
+const EntryLookup = struct {
+    /// The number of slots less one, which is a power of two less one.
+    mask: u64,
+    /// The hash being looked for.
+    hash: u64,
+    /// The next slot to read, before masking.
+    probe: u64,
+
+    /// `entry` is one more than the entry's index, and 0 in an empty slot.
+    const Slot = struct { hash: u64, entry: u64 };
+
+    comptime {
+        std.debug.assert(@alignOf(EntryLookup) == @alignOf(Slot) and @sizeOf(EntryLookup) % @alignOf(Slot) == 0);
+    }
+
+    fn slots(self: *EntryLookup) [*]Slot {
+        const first: [*]EntryLookup = @ptrCast(self);
+        return @ptrCast(first + 1);
+    }
+
+    fn init(entries: WalkedEntries, ops: *RocOps) *EntryLookup {
+        const len = entries.list.len();
+        // At most half the slots are taken, so every search ends.
+        const slot_count = std.math.ceilPowerOfTwoAssert(usize, utils.checkedByteCount(len, 2, ops));
+        const bytes = utils.checkedByteCount(slot_count, @sizeOf(Slot), ops) + @sizeOf(EntryLookup);
+        const self: *EntryLookup = @ptrCast(@alignCast(ops.allocRaw(bytes, @alignOf(EntryLookup))));
+        self.* = .{ .mask = slot_count - 1, .hash = 0, .probe = 0 };
+        const table = self.slots()[0..slot_count];
+        @memset(table, .{ .hash = 0, .entry = 0 });
+        for (0..len) |index| {
+            const hashed = keyHash(entries, index, ops);
+            var probe = hashed;
+            while (table[@intCast(probe & self.mask)].entry != 0) probe +%= 1;
+            table[@intCast(probe & self.mask)] = .{ .hash = hashed, .entry = index + 1 };
+        }
+        return self;
+    }
+
+    fn keyHash(entries: WalkedEntries, index: u64, ops: *RocOps) u64 {
+        const key = entries.key(index);
+        return hash_mod.hasher_finish(hash(key.desc, 0, key.ptr, ops));
+    }
+
+    fn next(self: *EntryLookup) ?u64 {
+        while (true) {
+            const slot = self.slots()[@intCast(self.probe & self.mask)];
+            if (slot.entry == 0) return null;
+            self.probe +%= 1;
+            if (slot.hash == self.hash) return slot.entry - 1;
+        }
     }
 };
 
@@ -666,6 +795,7 @@ const HashCtx = struct {
     pub const Aggregate = Value;
     pub const TagUnion = Value;
     pub const List = struct { list: RocList, elem: *const TypeDesc };
+    pub const Entries = WalkedEntries;
 
     const Eval = structural.HashEval(HashCtx);
     pub const Pending = PendingFrames(Eval.Frame);
@@ -685,7 +815,9 @@ const HashCtx = struct {
             .record, .tuple => .{ .components = value },
             .tag_union => .{ .tag_union = value },
             .erased_callable => invariant(self.ops, "a function value reached descriptor-guided hashing"),
-            .nominal => if (override(d, .to_hash)) |to_hash|
+            .nominal => if (d.flags.collection != .none)
+                .{ .entries = value.entries() }
+            else if (override(d, .to_hash)) |to_hash|
                 .{ .done = callToHash(to_hash, value, hasher, self.ops) }
             else
                 .{ .retarget = .at(d.child.?, value.ptr) },
@@ -725,6 +857,18 @@ const HashCtx = struct {
 
     pub fn itemOperand(_: HashCtx, list: List, index: u64) WalkError!Value {
         return listItem(list.list, list.elem, index);
+    }
+
+    pub fn entryCount(_: HashCtx, entries: Entries) u64 {
+        return entries.list.len();
+    }
+
+    pub fn entryOperand(_: HashCtx, entries: Entries, index: u64) Value {
+        return entries.at(index);
+    }
+
+    pub fn finish(_: HashCtx, hasher: u64) u64 {
+        return hash_mod.hasher_finish(hasher);
     }
 };
 
@@ -775,6 +919,9 @@ const InspectWork = union(enum) {
     child: Named,
     /// The items of a list from `index` on, then its closing bracket.
     list_items: struct { list: RocList, elem: *const TypeDesc, names: ?*const Names, index: u64 },
+    /// The items of a set, each the key of an entry, from `index` on, then the
+    /// closing bracket. `pair` describes an entry, whose names `names` holds.
+    set_items: struct { list: RocList, pair: *const TypeDesc, names: ?*const Names, index: u64 },
 };
 
 /// A value inspection renders and the names block of its type, which holds
@@ -805,6 +952,18 @@ const Named = struct {
     fn childNames(self: Named) ?*const Names {
         const names = self.names orelse return null;
         return names.child;
+    }
+
+    /// The names of a (key, value) entry of a `Dict` or `Set`.
+    fn entriesNames(self: Named) ?*const Names {
+        const dict: Named = if (self.value.desc.flags.collection == .set)
+            .at(self.value.desc.child.?, self.value.ptr, self.childNames())
+        else
+            self;
+        const variants: Named = .at(dict.value.desc.child.?, dict.value.ptr, dict.childNames());
+        const record: Named = .at(variants.value.desc.variants()[0].payload, dict.value.ptr, variants.entryNames(0));
+        const list = record.value.desc.fieldBySemanticIndex(dict.value.desc.count);
+        return Named.at(list.desc, record.value.ptr, record.entryNames(record.slotOf(list))).childNames();
     }
 
     /// The memory slot of `field` among its record's fields.
@@ -1009,7 +1168,30 @@ pub fn inspect(desc: *const TypeDesc, names: ?*const Names, ptr: [*]u8, ops: *Ro
             const separator = Spec.listSeparator(items.index);
             if (separator.len != 0) stack.push(.{ .literal = separator }, ops);
         },
-        .child => |named| {
+        .set_items => |items| {
+            if (items.index == items.list.len()) {
+                out.append(inspect_rules.text.list_close, ops);
+                continue;
+            }
+            stack.push(.{ .set_items = .{ .list = items.list, .pair = items.pair, .names = items.names, .index = items.index + 1 } }, ops);
+            const pair: Named = .{ .value = listItem(items.list, items.pair, items.index), .names = items.names };
+            stack.push(.{ .child = InspectCtx.tupleElem(ctx, pair, 0) }, ops);
+            const separator = Spec.listSeparator(items.index);
+            if (separator.len != 0) stack.push(.{ .literal = separator }, ops);
+        },
+        .child => |named| if (named.value.desc.kind == .nominal and named.value.desc.flags.collection != .none) {
+            // `Dict.from_list([...])` or `Set.from_list([...])`.
+            const is_set = named.value.desc.flags.collection == .set;
+            const entries = named.value.entries();
+            const entry_names = named.entriesNames();
+            out.append(if (is_set) "Set.from_list(" else "Dict.from_list(", ops);
+            out.append(inspect_rules.text.list_open, ops);
+            stack.push(.{ .literal = ")" }, ops);
+            stack.push(if (is_set)
+                .{ .set_items = .{ .list = entries.list, .pair = entries.pair, .names = entry_names, .index = 0 } }
+            else
+                .{ .list_items = .{ .list = entries.list, .elem = entries.pair, .names = entry_names, .index = 0 } }, ops);
+        } else {
             const start = stack.len;
             const value = named.value;
             switch (Spec.action(ctx, named)) {

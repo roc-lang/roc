@@ -729,7 +729,7 @@ pub const StaticDescs = struct {
     /// prints an opaque type without one as opaque; a record, tuple, tag
     /// payload, list item, box payload, or recursion box continues into its
     /// components; a function value ends it; a SIMD vector inspects
-    /// through its `to_inspect`.
+    /// through its `to_inspect`. Comparing a `Dict` also hashes its keys.
     fn followDemand(self: *StaticDescs, key: Key, op: DescOp) Allocator.Error!void {
         const ty = key.ty;
         if (!key.recursive_box) {
@@ -745,9 +745,12 @@ pub const StaticDescs = struct {
                 .nominal => |nominal| {
                     if (nominal.builtin == .bool) return;
                     if (try self.overrideCallable(key, op) != null) return;
-                    if (op == .inspect and nominal.is_opaque) return;
+                    const collection = collectionOf(nominal);
+                    if (op == .inspect and nominal.is_opaque and collection == .none) return;
                     const backing = try self.layouts.converter.backing(ty);
-                    return try self.demand(.{ .ty = backing, .recursive_box = false, .scope = try self.restrictScope(key.scope, backing) }, op);
+                    const backing_key: Key = .{ .ty = backing, .recursive_box = false, .scope = try self.restrictScope(key.scope, backing) };
+                    if (op == .eq and collection == .dict) try self.demand(try self.dictKeyDescriptor(backing_key), .hash);
+                    return try self.demand(backing_key, op);
                 },
                 .list, .record, .tuple, .tag_union => {},
                 .variable => types.invariant("a type variable reached descriptor demand"),
@@ -763,6 +766,26 @@ pub const StaticDescs = struct {
             .tag_union => |tag_union| for (tag_union.variants) |variant| try self.demand(variant.payload, op),
             .leaf, .bool_, .nominal => types.invariant("a descriptor demand's structure disagrees with its type"),
         }
+    }
+
+    /// The descriptor of the keys of the `Dict` whose backing `backing`
+    /// describes.
+    fn dictKeyDescriptor(self: *StaticDescs, backing: Key) Allocator.Error!Key {
+        const variants = try self.shapeOf(backing);
+        defer variants.deinit(self.allocator);
+        const record = try self.shapeOf(variants.tag_union.variants[0].payload);
+        defer record.deinit(self.allocator);
+        const entries_index = self.dictEntriesField(backing.ty);
+        const entries = for (record.record) |field| {
+            if (field.field_index == entries_index) break field.key;
+        } else types.invariant("a Dict's record shape lacks its entries field");
+        const list = try self.shapeOf(entries);
+        defer list.deinit(self.allocator);
+        const pair = try self.shapeOf(list.list);
+        defer pair.deinit(self.allocator);
+        return for (pair.tuple) |field| {
+            if (field.field_index == 0) break field.key;
+        } else types.invariant("a Dict entry's shape lacks its key");
     }
 
     /// The override callable for `op` of the nominal or SIMD vector
@@ -1321,7 +1344,9 @@ pub const StaticDescs = struct {
                 } else {
                     kind = .nominal;
                     flags.inspect_opaque = nominal.is_opaque;
+                    flags.collection = collectionOf(nominal);
                     const backing = try self.layouts.converter.backing(ty);
+                    if (flags.collection == .dict) count = self.dictEntriesField(backing);
                     const backing_node = (try self.reserveDescriptor(.{ .ty = backing, .recursive_box = false, .scope = try self.restrictScope(scope_id, backing) })).node;
                     try pointers.append(self.allocator, .{ .offset = desc_layout.of(.child), .target = backing_node });
                 }
@@ -1338,6 +1363,23 @@ pub const StaticDescs = struct {
             .discriminant_size = discriminant_size,
         });
         try self.setRelocations(item.node, pointers.items);
+    }
+
+    /// Which unordered collection a nominal type is.
+    fn collectionOf(nominal: types.Nominal) desc_format.Collection {
+        if (nominal.builtin == .dict) return .dict;
+        if (nominal.builtin == .set) return .set;
+        return .none;
+    }
+
+    /// The index, among the fields of the record a `Dict`'s backing holds, of
+    /// its entries.
+    fn dictEntriesField(self: *StaticDescs, backing: TypeId) u32 {
+        const payload = self.store.span(self.store.tagSpan(self.store.get(backing).tag_union.tags)[0].payloads)[0];
+        for (self.store.fieldSpan(self.store.get(payload).record.fields), 0..) |field, index| {
+            if (std.mem.eql(u8, self.store.nameText(field.name), "entries")) return @intCast(index);
+        }
+        types.invariant("Builtin's Dict has no entries field");
     }
 
     /// The components of a record, tuple, or argument record, by storage

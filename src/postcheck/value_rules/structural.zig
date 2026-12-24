@@ -16,6 +16,11 @@
 //! - a tag value hashes its variant index as a `u64`, then its payloads;
 //! - a list hashes its length as a `u64`, then its items, and two lists are
 //!   equal when their lengths and items are;
+//! - an unordered collection's entries are key and value pairs: it hashes its
+//!   length as a `u64`, then as a `u64` the exclusive or of its entries' finished
+//!   hashes, each fed the hasher the collection was given; and two collections
+//!   are equal when they have as many entries and each entry of one has an entry
+//!   of the other with an equal key and an equal value;
 //! - a value whose type has no components (the empty record, a
 //!   zero-sized union) equals every value of its type and hashes nothing.
 //!
@@ -662,7 +667,7 @@ pub fn VariantPair(comptime Operand: type) type {
 /// `Ctx` supplies:
 ///
 /// ```
-/// Operand, WalkError, Aggregate, TagUnion, List
+/// Operand, WalkError, Aggregate, TagUnion, List, Entries, Lookup
 /// eqStep(lhs, rhs) WalkError!Step
 /// componentCount(Aggregate) u32
 /// componentOperands(Aggregate, index) WalkError!?OperandPair   // null: padding, which holds no value
@@ -671,6 +676,13 @@ pub fn VariantPair(comptime Operand: type) type {
 /// payloadOperands(TagUnion, discriminant, index) WalkError!OperandPair
 /// listLens(List) [2]u64
 /// itemOperands(List, index) WalkError!OperandPair
+/// entryCounts(Entries) [2]u64
+/// keyOperands(Entries, lhs_index, rhs_index) OperandPair
+/// valueOperands(Entries, lhs_index, rhs_index) OperandPair
+/// startLookup(Entries) Lookup          // finds right entries by their key's hash
+/// firstCandidate(Entries, Lookup, lhs_index) ?u64   // a right entry whose key may equal the left one's
+/// nextCandidate(Lookup) ?u64           // another, for the same left entry
+/// endLookup(Lookup) void
 /// Pending   // a stack of `EqEval(Ctx).Frame`: push(Frame), last() ?*Frame, drop()
 /// ```
 ///
@@ -692,6 +704,7 @@ pub fn EqEval(comptime Ctx: type) type {
             components: Ctx.Aggregate,
             tag_union: Ctx.TagUnion,
             list: Ctx.List,
+            entries: Ctx.Entries,
         };
 
         /// A value whose parts are not all compared yet; `index` is the next.
@@ -699,73 +712,152 @@ pub fn EqEval(comptime Ctx: type) type {
             components: struct { aggregate: Ctx.Aggregate, index: u32, count: u32 },
             payloads: struct { tag_union: Ctx.TagUnion, discriminant: u32, index: u32, count: u32 },
             items: struct { list: Ctx.List, index: u64, len: u64 },
+            entries: EntriesFrame,
         };
+
+        /// Unordered collections whose left entries before `index` each have
+        /// an equal right entry.
+        const EntriesFrame = struct {
+            entries: Ctx.Entries,
+            index: u64,
+            len: u64,
+            /// The right entry being compared with left entry `index`.
+            candidate: u64 = 0,
+            /// Set once some entry is not where its equal is on the left.
+            /// Collections built alike have their entries in one order, and
+            /// comparing them never hashes a key.
+            lookup: ?Ctx.Lookup = null,
+            comparing: enum { nothing, key, value } = .nothing,
+        };
+
+        /// What to compare next, or the answer.
+        const Next = union(enum) { pair: Pair, finished: bool };
 
         pub fn eq(ctx: Ctx, pending: *Ctx.Pending, lhs: Operand, rhs: Operand) Error!bool {
             var pair: Pair = .{ .lhs = lhs, .rhs = rhs };
             while (true) {
-                switch (try ctx.eqStep(pair.lhs, pair.rhs)) {
-                    .done => |equal| if (!equal) return false,
+                const equal = switch (try ctx.eqStep(pair.lhs, pair.rhs)) {
+                    .done => |equal| equal,
                     .retarget => |target| {
                         pair = target;
                         continue;
                     },
-                    .always_equal => {},
+                    .always_equal => true,
                     // Components compare first to last, stopping at the first
                     // unequal one.
-                    .components => |aggregate| {
+                    .components => |aggregate| blk: {
                         const count = ctx.componentCount(aggregate);
                         if (count != 0) pending.push(.{ .components = .{ .aggregate = aggregate, .index = 0, .count = count } });
+                        break :blk true;
                     },
                     // Equal discriminants, then the variant's payloads.
                     .tag_union => |tag_union| switch (try ctx.variants(tag_union)) {
-                        .different => return false,
+                        .different => false,
                         .extension => |extension| {
                             pair = extension;
                             continue;
                         },
-                        .same => |discriminant| {
+                        .same => |discriminant| blk: {
                             const count = ctx.payloadCount(tag_union, discriminant);
                             if (count != 0) pending.push(.{ .payloads = .{ .tag_union = tag_union, .discriminant = discriminant, .index = 0, .count = count } });
+                            break :blk true;
                         },
                     },
                     // Equal lengths, then the items in order.
-                    .list => |list| {
+                    .list => |list| blk: {
                         const lens = ctx.listLens(list);
-                        if (lens[0] != lens[1]) return false;
-                        if (lens[0] != 0) pending.push(.{ .items = .{ .list = list, .index = 0, .len = lens[0] } });
+                        if (lens[0] == lens[1] and lens[0] != 0) pending.push(.{ .items = .{ .list = list, .index = 0, .len = lens[0] } });
+                        break :blk lens[0] == lens[1];
                     },
-                }
-                pair = (try nextPair(ctx, pending)) orelse return true;
+                    // Equal lengths, then an equal right entry for each left one.
+                    .entries => |entries| blk: {
+                        const counts = ctx.entryCounts(entries);
+                        if (counts[0] == counts[1] and counts[0] != 0) pending.push(.{ .entries = .{ .entries = entries, .index = 0, .len = counts[0] } });
+                        break :blk counts[0] == counts[1];
+                    },
+                };
+                pair = switch (if (equal) try afterEqual(ctx, pending) else try afterUnequal(ctx, pending)) {
+                    .pair => |next| next,
+                    .finished => |answer| return answer,
+                };
             }
         }
 
-        /// The next operands of the innermost unfinished value, which leaves
-        /// `pending` with its last part.
-        fn nextPair(ctx: Ctx, pending: *Ctx.Pending) Error!?Pair {
+        /// What follows an equal comparison: the next operands of the
+        /// innermost unfinished value, which leaves `pending` with its last
+        /// part.
+        fn afterEqual(ctx: Ctx, pending: *Ctx.Pending) Error!Next {
             while (pending.last()) |frame| switch (frame.*) {
                 .components => |*state| {
                     const aggregate = state.aggregate;
                     const index = state.index;
                     state.index += 1;
                     if (state.index == state.count) pending.drop();
-                    if (try ctx.componentOperands(aggregate, index)) |pair| return pair;
+                    if (try ctx.componentOperands(aggregate, index)) |pair| return .{ .pair = pair };
                 },
                 .payloads => |*state| {
                     const now = state.*;
                     state.index += 1;
                     if (state.index == state.count) pending.drop();
-                    return try ctx.payloadOperands(now.tag_union, now.discriminant, now.index);
+                    return .{ .pair = try ctx.payloadOperands(now.tag_union, now.discriminant, now.index) };
                 },
                 .items => |*state| {
                     const list = state.list;
                     const index = state.index;
                     state.index += 1;
                     if (state.index == state.len) pending.drop();
-                    return try ctx.itemOperands(list, index);
+                    return .{ .pair = try ctx.itemOperands(list, index) };
+                },
+                .entries => |*state| {
+                    if (state.comparing == .key) {
+                        state.comparing = .value;
+                        return .{ .pair = ctx.valueOperands(state.entries, state.index, state.candidate) };
+                    }
+                    if (state.comparing == .value) state.index += 1;
+                    state.comparing = .nothing;
+                    if (state.index == state.len) {
+                        dropEntries(ctx, pending, state);
+                        continue;
+                    }
+                    const candidate = if (state.lookup) |lookup| ctx.firstCandidate(state.entries, lookup, state.index) else state.index;
+                    return .{ .pair = compareKeys(ctx, state, candidate) orelse return try afterUnequal(ctx, pending) };
                 },
             };
-            return null;
+            return .{ .finished = true };
+        }
+
+        /// What follows an unequal comparison: an unequal key has other
+        /// candidates, and every other unequal part makes the value holding it
+        /// unequal.
+        fn afterUnequal(ctx: Ctx, pending: *Ctx.Pending) Error!Next {
+            while (pending.last()) |frame| switch (frame.*) {
+                .components, .payloads, .items => pending.drop(),
+                .entries => |*state| {
+                    if (state.comparing == .key) {
+                        const candidate = if (state.lookup) |lookup| ctx.nextCandidate(lookup) else blk: {
+                            const lookup = ctx.startLookup(state.entries);
+                            state.lookup = lookup;
+                            break :blk ctx.firstCandidate(state.entries, lookup, state.index);
+                        };
+                        if (compareKeys(ctx, state, candidate)) |pair| return .{ .pair = pair };
+                    }
+                    dropEntries(ctx, pending, state);
+                },
+            };
+            return .{ .finished = false };
+        }
+
+        /// The keys of left entry `state.index` and right entry `candidate`,
+        /// which are compared next.
+        fn compareKeys(ctx: Ctx, state: *EntriesFrame, candidate: ?u64) ?Pair {
+            state.candidate = candidate orelse return null;
+            state.comparing = .key;
+            return ctx.keyOperands(state.entries, state.index, state.candidate);
+        }
+
+        fn dropEntries(ctx: Ctx, pending: *Ctx.Pending, state: *EntriesFrame) void {
+            if (state.lookup) |lookup| ctx.endLookup(lookup);
+            pending.drop();
         }
     };
 }
@@ -785,7 +877,7 @@ pub fn HashVariant(comptime Operand: type) type {
 /// `Ctx` supplies:
 ///
 /// ```
-/// Operand, Hasher, WalkError, Aggregate, TagUnion, List
+/// Operand, Hasher, WalkError, Aggregate, TagUnion, List, Entries
 /// hashStep(value, hasher) WalkError!Step
 /// componentCount(Aggregate) u32
 /// componentOperand(Aggregate, index) WalkError!?Operand   // null: padding
@@ -795,6 +887,9 @@ pub fn HashVariant(comptime Operand: type) type {
 /// writeU64(hasher, value) Hasher
 /// listLen(List) u64
 /// itemOperand(List, index) WalkError!Operand
+/// entryCount(Entries) u64
+/// entryOperand(Entries, index) Operand     // the key and value as a tuple
+/// finish(Hasher) u64
 /// Pending   // a stack of `HashEval(Ctx).Frame`: push(Frame), last() ?*Frame, drop()
 /// ```
 ///
@@ -817,6 +912,7 @@ pub fn HashEval(comptime Ctx: type) type {
             components: Ctx.Aggregate,
             tag_union: Ctx.TagUnion,
             list: Ctx.List,
+            entries: Ctx.Entries,
         };
 
         /// A value whose parts are not all hashed yet; `index` is the next.
@@ -824,6 +920,10 @@ pub fn HashEval(comptime Ctx: type) type {
             components: struct { aggregate: Ctx.Aggregate, index: u32, count: u32 },
             payloads: struct { tag_union: Ctx.TagUnion, discriminant: u32, index: u32, count: u32 },
             items: struct { list: Ctx.List, index: u64, len: u64 },
+            /// `given` is the hasher the collection was given, and `combined`
+            /// combines the finished hashes of the entries before the one
+            /// being hashed.
+            entries: struct { entries: Ctx.Entries, index: u64, len: u64, given: Hasher, combined: u64 },
         };
 
         pub fn hash(ctx: Ctx, pending: *Ctx.Pending, root: Operand, initial: Hasher) Error!Hasher {
@@ -861,14 +961,16 @@ pub fn HashEval(comptime Ctx: type) type {
                         hasher = ctx.writeU64(hasher, len);
                         if (len != 0) pending.push(.{ .items = .{ .list = list, .index = 0, .len = len } });
                     },
+                    .entries => |entries| pending.push(.{ .entries = .{ .entries = entries, .index = 0, .len = ctx.entryCount(entries), .given = hasher, .combined = 0 } }),
                 }
-                value = (try nextValue(ctx, pending)) orelse return hasher;
+                value = (try nextValue(ctx, pending, &hasher)) orelse return hasher;
             }
         }
 
         /// The next part of the innermost unfinished value, which leaves
-        /// `pending` with its last part.
-        fn nextValue(ctx: Ctx, pending: *Ctx.Pending) Error!?Operand {
+        /// `pending` with its last part. `hasher` holds what the last part
+        /// hashed to, and is left holding what the next one is fed.
+        fn nextValue(ctx: Ctx, pending: *Ctx.Pending, hasher: *Hasher) Error!?Operand {
             while (pending.last()) |frame| switch (frame.*) {
                 .components => |*state| {
                     const aggregate = state.aggregate;
@@ -889,6 +991,18 @@ pub fn HashEval(comptime Ctx: type) type {
                     state.index += 1;
                     if (state.index == state.len) pending.drop();
                     return try ctx.itemOperand(list, index);
+                },
+                .entries => |*state| {
+                    if (state.index != 0) state.combined ^= ctx.finish(hasher.*);
+                    if (state.index == state.len) {
+                        hasher.* = ctx.writeU64(ctx.writeU64(state.given, state.len), state.combined);
+                        pending.drop();
+                        continue;
+                    }
+                    hasher.* = state.given;
+                    const index = state.index;
+                    state.index += 1;
+                    return ctx.entryOperand(state.entries, index);
                 },
             };
             return null;

@@ -20696,7 +20696,9 @@ The closure has these seeds and propagation rules:
   nominal type with an override for the operation (its override scope's
   callable where the scope names the type, otherwise its static override)
   builds that one override callable and stops. A nominal type without one
-  continues into its backing, except that inspection stops at an opaque type.
+  continues into its backing, except that inspection stops at an opaque type
+  that is not a `Dict` or `Set`. Comparing a `Dict` or `Set` also demands the
+  hash of its keys.
   Records, tuples (padding excluded), tag payloads, list items, box payloads,
   and recursion boxes continue into their components with the same operation.
   `Bool`, scalars, strings, and function values stop. A SIMD vector demands
@@ -32825,7 +32827,17 @@ retains, releases or inspects them.
 codec never hands a format method a function that descends (Structural
 Serialization Methods). The Boxy runtime's descriptor-guided equality, hashing
 and inspection keep their work on an explicit stack of their own
-(`src/boxy_runtime/walk.zig`).
+(`src/boxy_runtime/walk.zig`). A nominal type's own method runs natively and may
+walk its components in turn, so a value nested through such a method uses native
+stack at every level. Builtin has three types whose methods call the methods of
+their type parameters, and the walkers do what those methods do rather than call
+them (`Program.nominalOverrides` gives the three no overrides). A `Try` compares
+and hashes as its tag union. A `Dict` or `Set` is marked in its descriptor
+(`desc.Collection`), and the shared value rules define its equality and hash
+over its entries: two are equal when they have as many entries and each entry
+of one has an entry of the other with an equal key and an equal value. The
+walk compares entries place by place, which is all it takes for two that were
+built alike; from the first key that differs it finds candidates by hash.
 
 ### Queued Teardown
 

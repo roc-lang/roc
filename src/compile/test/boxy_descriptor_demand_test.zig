@@ -103,6 +103,29 @@ test "hashing a nominal type with derived hashing reaches the to_hash override i
     , expectKeepsTokenToHash);
 }
 
+test "comparing a type that holds a Dict reaches the to_hash override of its keys" {
+    try expectFor(
+        \\Index := [Index(Dict(Token, U64))].{
+        \\    is_eq : _
+        \\}
+        \\main! = |args| {
+        \\    left = Index.Index(Dict.single(Token.Token(args.len()), 1.U64))
+        \\    right = Index.Index(Dict.single(Token.Token(0), 1))
+        \\    echo!(if identity(left) == right { "same" } else { "different" })
+        \\    Ok({})
+        \\}
+    , expectKeepsTokenToHash);
+}
+
+test "inspecting a Dict reaches the to_inspect override of its keys" {
+    try expectFor(
+        \\main! = |args| {
+        \\    echo!(Str.inspect(identity([Dict.single(Token.Token(args.len()), 1.U64)])))
+        \\    Ok({})
+        \\}
+    , expectKeepsTokenToInspect);
+}
+
 test "inspecting an opaque type without to_inspect does not reach the to_inspect override in its backing" {
     try expectFor(
         \\Hidden :: [Hidden(Token)]

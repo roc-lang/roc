@@ -644,6 +644,114 @@ test "nominal inspection uses the override, hides opaque structure, or shows the
     erased_callable.decref(custom, ops);
 }
 
+/// Write the entries of a `Dict(I64, I64)` or `Set(I64)` as `(key, value)`
+/// pairs; a set's values are zero-sized and are not written.
+fn writeEntries(dict_desc: *const TypeDesc, slot: *Slot, entries: []const [2]i64, ops: *RocOps) void {
+    const record = dict_desc.child.?.variants()[0].payload;
+    const list_field = record.fieldBySemanticIndex(dict_desc.count);
+    const pair = list_field.desc.child.?;
+    const list = RocList.list_allocate(pair.alignment, entries.len, pair.size, false, ops);
+    for (entries, 0..) |entry, index| {
+        for (entry, 0..) |part, element| {
+            const field = pair.fieldBySemanticIndex(@intCast(element));
+            if (field.desc.size == 0) continue;
+            @as(*align(1) i64, @ptrCast(list.bytes.? + index * pair.size + field.offset)).* = part;
+        }
+    }
+    slot.write(list_field.offset, RocList, list);
+}
+
+test "a Dict or Set compares, hashes and inspects by its entries" {
+    var env = Env.init();
+    defer env.deinit();
+    const ops = env.ops();
+    const int = desc_mod.scalarDesc(.i64);
+    const dict = env.descs.dict(&name_ok, &name_a, &name_b, int, int);
+    const items = env.descs.dict(&name_ok, &name_a, &name_b, int, env.descs.record(&.{}));
+    const set = env.descs.set(items);
+
+    const Case = struct { entries: []const [2]i64, same: bool };
+    const base: []const [2]i64 = &.{ .{ 1, 10 }, .{ 2, 20 }, .{ 3, 30 }, .{ 4, 40 } };
+    for ([_]Case{
+        .{ .entries = base, .same = true },
+        .{ .entries = &.{ .{ 1, 10 }, .{ 4, 40 }, .{ 3, 30 }, .{ 2, 20 } }, .same = true },
+        .{ .entries = &.{ .{ 4, 40 }, .{ 3, 30 }, .{ 2, 20 }, .{ 1, 11 } }, .same = false },
+        .{ .entries = &.{ .{ 1, 10 }, .{ 2, 20 }, .{ 3, 30 }, .{ 5, 40 } }, .same = false },
+        .{ .entries = &.{ .{ 1, 10 }, .{ 2, 20 }, .{ 3, 30 } }, .same = false },
+        .{ .entries = &.{}, .same = false },
+    }) |case| {
+        var lhs: Slot = .{};
+        var rhs: Slot = .{};
+        writeEntries(dict, &lhs, base, ops);
+        writeEntries(dict, &rhs, case.entries, ops);
+        const baseline = env.allocations();
+        try testing.expectEqual(case.same, walk.eq(dict, lhs.ptr(), rhs.ptr(), ops));
+        try testing.expectEqual(case.same, walk.eq(dict, rhs.ptr(), lhs.ptr(), ops));
+        try testing.expectEqual(case.same, walk.hash(dict, 7, lhs.ptr(), ops) == walk.hash(dict, 7, rhs.ptr(), ops));
+
+        // A comparison that looked keys up releases its table.
+        try testing.expectEqual(baseline, env.allocations());
+        walk.decref(dict, lhs.ptr(), ops);
+        walk.decref(dict, rhs.ptr(), ops);
+    }
+
+    var slot: Slot = .{};
+    writeEntries(dict, &slot, base[0..2], ops);
+    try expectInspect(&env, dict, slot.ptr(), "Dict.from_list([(1, 10), (2, 20)])");
+    walk.decref(dict, slot.ptr(), ops);
+
+    var one: Slot = .{};
+    var other: Slot = .{};
+    writeEntries(items, &one, base, ops);
+    writeEntries(items, &other, &.{ .{ 3, 0 }, .{ 1, 0 }, .{ 2, 0 }, .{ 4, 0 } }, ops);
+    try testing.expect(walk.eq(set, one.ptr(), other.ptr(), ops));
+    try testing.expectEqual(walk.hash(set, 7, one.ptr(), ops), walk.hash(set, 7, other.ptr(), ops));
+    try expectInspect(&env, set, other.ptr(), "Set.from_list([3, 1, 2, 4])");
+    walk.decref(set, one.ptr(), ops);
+    walk.decref(set, other.ptr(), ops);
+    var none: Slot = .{};
+    writeEntries(items, &none, &.{}, ops);
+    try expectInspect(&env, set, none.ptr(), "Set.from_list([])");
+    walk.decref(set, none.ptr(), ops);
+}
+
+test "a Dict keyed by Dicts finds each key among the others" {
+    var env = Env.init();
+    defer env.deinit();
+    const ops = env.ops();
+    const int = desc_mod.scalarDesc(.i64);
+    const inner = env.descs.dict(&name_ok, &name_a, &name_b, int, int);
+    const outer = env.descs.dict(&name_ok, &name_a, &name_b, inner, int);
+    const record = outer.child.?.variants()[0].payload;
+    const list_field = record.fieldBySemanticIndex(outer.count);
+    const pair = list_field.desc.child.?;
+
+    // The same three keys, each with its entries and its place reversed.
+    var sides: [2]Slot = .{ .{}, .{} };
+    for (&sides, 0..) |*side, which| {
+        const list = RocList.list_allocate(pair.alignment, 3, pair.size, true, ops);
+        for (0..3) |index| {
+            const key: i64 = @intCast(if (which == 0) index else 2 - index);
+            var inner_slot: Slot = .{};
+            const first: [2]i64 = .{ key, 1 };
+            const second: [2]i64 = .{ key + 100, 2 };
+            writeEntries(inner, &inner_slot, if (which == 0) &.{ first, second } else &.{ second, first }, ops);
+            const at = list.bytes.? + index * pair.size;
+            walk.copy(inner, at + pair.fieldBySemanticIndex(0).offset, inner_slot.ptr());
+            @as(*align(1) i64, @ptrCast(at + pair.fieldBySemanticIndex(1).offset)).* = key * 7;
+        }
+        side.write(list_field.offset, RocList, list);
+    }
+    try testing.expect(walk.eq(outer, sides[0].ptr(), sides[1].ptr(), ops));
+    try testing.expectEqual(walk.hash(outer, 7, sides[0].ptr(), ops), walk.hash(outer, 7, sides[1].ptr(), ops));
+
+    // One value differs.
+    const list: RocList = @as(*align(1) RocList, @ptrCast(sides[1].ptr() + list_field.offset)).*;
+    @as(*align(1) i64, @ptrCast(list.bytes.? + pair.fieldBySemanticIndex(1).offset)).* += 1;
+    try testing.expect(!walk.eq(outer, sides[0].ptr(), sides[1].ptr(), ops));
+    for (&sides) |*side| walk.decref(outer, side.ptr(), ops);
+}
+
 test "the shared capture drop releases a dynamic capture record" {
     var env = Env.init();
     defer env.deinit();

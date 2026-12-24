@@ -101,7 +101,23 @@ pub const Flags = packed struct(u8) {
     /// This type is, or stores inline, a type on a recursive size cycle: only
     /// such a type can have recursion boxes among its components.
     recursive: bool = false,
-    _: u3 = 0,
+    /// Which of Builtin's unordered collections a nominal is.
+    collection: Collection = .none,
+    _: u1 = 0,
+};
+
+/// Builtin's unordered collections, whose equality, hash and inspection the
+/// walkers define over their entries: Builtin's methods call the methods of
+/// their type parameters, so a value nested through them would use native
+/// stack at every level.
+pub const Collection = enum(u2) {
+    none,
+    /// `Dict(k, v)`. `child` is a tag union whose one variant holds one
+    /// record, and `count` is the semantic index of the record's field that
+    /// is the `List((k, v))` of entries.
+    dict,
+    /// `Set(item)`. `child` is a `Dict(item, {})`.
+    set,
 };
 
 /// A field label or tag name, which a names block holds (`Names`). Static
@@ -201,7 +217,8 @@ pub const TypeDesc = extern struct {
     /// The layout `SortKey`'s backing integer.
     sort_key: u8,
     flags: Flags,
-    /// The number of fields (record, tuple) or variants (tag union).
+    /// The number of fields (record, tuple) or variants (tag union), or where
+    /// a `Dict` keeps its entries (`Collection.dict`).
     count: u32,
     /// Tag union only.
     discriminant_offset: u32,

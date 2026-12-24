@@ -323,6 +323,27 @@ pub const Builder = struct {
         });
     }
 
+    /// A `Dict(key, value)`: a tag union of one variant whose record holds the
+    /// entries, a field named `entries_name`, beside one named `buckets`, which
+    /// sorts before it.
+    pub fn dict(self: *Builder, variant: *const Name, buckets: *const Name, entries_name: *const Name, key: *const TypeDesc, value: *const TypeDesc) *const TypeDesc {
+        const record_desc = self.record(&.{
+            .{ .name = entries_name, .desc = self.list(self.tuple(&.{ key, value })) },
+            .{ .name = buckets, .desc = desc_mod.scalarDesc(.u8) },
+        });
+        var built = self.nominal(self.tagUnion(&.{.{ .name = variant, .payloads = &.{record_desc} }}), null, true).*;
+        built.flags.collection = .dict;
+        built.count = 1;
+        return self.one(built);
+    }
+
+    /// A `Set` whose items are the keys of `dict_desc`, a `Dict(item, {})`.
+    pub fn set(self: *Builder, dict_desc: *const TypeDesc) *const TypeDesc {
+        var built = self.nominal(dict_desc, null, true).*;
+        built.flags.collection = .set;
+        return self.one(built);
+    }
+
     /// Lay out `members` (indexed by input position) as one struct and build
     /// its descriptor. Semantic indices must be a permutation of the
     /// positions.

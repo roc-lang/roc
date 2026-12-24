@@ -3638,6 +3638,10 @@ pub const Program = struct {
     /// The override method entries a nominal type's descriptor carries, in
     /// `Methods` order (`is_eq`, `to_hash`, `to_inspect`): each method's
     /// dictionary entry and the types its scheme takes at `nominal_ty`.
+    /// `Try`, `Dict` and `Set` carry none: their methods call the methods of
+    /// their type parameters, which would use native stack at every level of
+    /// a value nested through them, so the walkers do what those methods do
+    /// (`desc.Collection`; a `Try` compares and hashes as its tag union).
     pub fn nominalOverrides(self: *Program, nominal_ty: TypeId) Allocator.Error!NominalOverrides {
         if (self.nominal_overrides.get(nominal_ty)) |memo| return memo;
         const nominal = switch (self.store.get(nominal_ty)) {
@@ -3669,7 +3673,7 @@ pub const Program = struct {
             .empty_record, .record, .tuple, .tag_union, .list, .box, .function, .variable => invariant("asked for the overrides of a non-nominal type"),
         };
         var result: NominalOverrides = .{ null, null, null };
-        if (nominal.has_backing) {
+        if (nominal.has_backing and !walkersDefine(nominal.builtin)) {
             const view = self.module(nominal.decl.module);
             const declaration = view.types().nominalDeclarationById(nominal.decl.decl.get().?);
             const owner: static_dispatch.MethodOwner = if (nominal.builtin) |builtin| (if (builtin == .try_)
@@ -3728,6 +3732,14 @@ pub const Program = struct {
         }
         try self.nominal_overrides.put(self.allocator, nominal_ty, result);
         return result;
+    }
+
+    /// Whether the runtime walkers define what a nominal's methods do.
+    fn walkersDefine(builtin_nominal: ?checked.CheckedBuiltinNominal) bool {
+        return switch (builtin_nominal orelse return false) {
+            .try_, .dict, .set => true,
+            .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .list, .box, .iter, .stream, .fields, .field, .crypto_sha256_digest, .crypto_sha256_hasher, .crypto_blake3_digest, .crypto_blake3_hasher => false,
+        };
     }
 
     /// The Builtin `Hasher`: the hasher every runtime `hash` operation
