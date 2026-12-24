@@ -130,6 +130,9 @@ pub fn validateTargetFilesExist(
 ) Allocator.Error!ValidationResult {
     for (targets_config.targets) |spec| {
         if (spec.hasDeclaredTargetFiles()) break;
+        if (spec.isolated()) |isolated_spec| {
+            if (isolated_spec.hasDeclaredTargetFiles()) break;
+        }
     } else return .{ .valid = {} };
     const files_dir_path = targets_config.inputsDir();
 
@@ -145,6 +148,13 @@ pub fn validateTargetFilesExist(
     for (targets_config.targets) |spec| {
         if (try validateTargetSpec(allocator, std_io, spec, files_dir_path, files_dir)) |result| {
             return result;
+        }
+        // A platform ships its isolated-effects host with the rest of the
+        // target's files.
+        if (spec.isolated()) |isolated_spec| {
+            if (try validateTargetSpec(allocator, std_io, isolated_spec, files_dir_path, files_dir)) |result| {
+                return result;
+            }
         }
     }
 
@@ -739,4 +749,26 @@ test "validateTargetFilesExist checks the default inputs directory and reports p
     defer allocator.free(missing_file.missing_target_file.expected_full_path);
     const sep = std.fs.path.sep_str;
     try std.testing.expectEqualStrings("inputs" ++ sep ++ "x64mac" ++ sep ++ "host.o", missing_file.missing_target_file.expected_full_path);
+}
+
+test "validateTargetFilesExist checks a target whose only input files are for its isolated-effects link" {
+    const allocator = std.testing.allocator;
+
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    const specs: []const TargetLinkSpec = &.{
+        .{ .target = .x64mac, .output = .exe, .items = &.{.app}, .isolated_items = &.{ .{ .file_path = "isolated.o" }, .app } },
+    };
+    const config = TargetsConfig{ .inputs_dir = "inputs/", .targets = specs };
+
+    const missing_dir = try validateTargetFilesExist(allocator, std.testing.io, config, tmp_dir.dir);
+    try std.testing.expect(missing_dir == .missing_files_directory);
+
+    const sep = std.fs.path.sep_str;
+    try tmp_dir.dir.createDirPath(std.testing.io, "inputs" ++ sep ++ "x64mac");
+    const missing_file = try validateTargetFilesExist(allocator, std.testing.io, config, tmp_dir.dir);
+    try std.testing.expect(missing_file == .missing_target_file);
+    defer allocator.free(missing_file.missing_target_file.expected_full_path);
+    try std.testing.expectEqualStrings("inputs" ++ sep ++ "x64mac" ++ sep ++ "isolated.o", missing_file.missing_target_file.expected_full_path);
 }

@@ -124,6 +124,7 @@ pub const Problem = union(enum) {
     hosted_unboxed_function: HostedUnboxedFunction,
     hosted_function_not_effectful: HostedFunctionNotEffectful,
     hosted_type_variable_not_boxed: HostedTypeVariableNotBoxed,
+    hosted_type_variable_without_source: HostedTypeVariableWithoutSource,
     host_boundary_open_row: HostBoundaryOpenRow,
     host_boundary_optional_field: HostBoundaryOptionalField,
     polymorphic_provided_function: PolymorphicProvidedFunction,
@@ -219,6 +220,15 @@ pub const HostedFunctionNotEffectful = struct {
 /// variables may appear only where the host sees a pointer: inside a `Box`.
 pub const HostedTypeVariableNotBoxed = struct {
     region: base.Region,
+};
+
+/// The host never learns which type a caller chose for a hosted declaration's
+/// type variable, so it can hand Roc a value whose type mentions that variable
+/// only if Roc handed it one too. `variable` names the rejected variable when
+/// the annotation gave it a name.
+pub const HostedTypeVariableWithoutSource = struct {
+    region: base.Region,
+    variable: ?Ident.Idx,
 };
 
 /// Host-bound types must not contain open record or tag-union rows.
@@ -752,6 +762,11 @@ pub const RecordTailRefusal = union(enum) {
     plain_record: PlainRow,
     /// A nominal type over a tag union met a committed plain tag union.
     plain_tag_union: PlainRow,
+    /// A non-exhaustive nominal type met a tag union whose row a match or
+    /// pattern closed: the union has exactly the tags its branches handle,
+    /// and the type may gain others (design.md "Non-Exhaustive Nominal Tag
+    /// Unions"). The payload is the nominal type.
+    closed_tags_non_exhaustive: Ident.Idx,
 
     /// Which refusal this is.
     pub const Kind = std.meta.Tag(RecordTailRefusal);
@@ -802,7 +817,7 @@ pub const RecordTailRefusal = union(enum) {
         return switch (self) {
             .padded_nominal => |padded| padded.taken_apart,
             .added_field => |added| added.taken_apart,
-            .compared_plain, .compared_plain_tags, .plain_record, .plain_tag_union => false,
+            .compared_plain, .compared_plain_tags, .plain_record, .plain_tag_union, .closed_tags_non_exhaustive => false,
         };
     }
 };
@@ -1009,6 +1024,9 @@ pub const NonExhaustiveMatch = struct {
     missing_patterns: MissingPatternsRange,
     /// The missing patterns `missing_patterns` leaves out.
     unlisted_missing: UnlistedMissingPatterns,
+    /// The name of a non-exhaustive nominal type whose unlisted tags a
+    /// missing pattern needs; empty when no missing pattern needs one.
+    unlisted_tags_type: ExtraStringIdx,
     /// This was discovered by compile-time evaluation taking the generated miss branch.
     empirical: bool = false,
 };
@@ -1022,6 +1040,9 @@ pub const NonExhaustiveDestructure = struct {
     missing_patterns: MissingPatternsRange,
     /// The missing patterns `missing_patterns` leaves out.
     unlisted_missing: UnlistedMissingPatterns,
+    /// The name of a non-exhaustive nominal type whose unlisted tags a
+    /// missing pattern needs; empty when no missing pattern needs one.
+    unlisted_tags_type: ExtraStringIdx,
     /// This was discovered by compile-time evaluation taking the generated miss branch.
     empirical: bool = false,
 };
@@ -1108,6 +1129,8 @@ pub const MatchAltBinderMissing = struct {
 pub const DiscardedVarUpdate = struct {
     /// The discarded method call.
     expr_region: base.Region,
+    /// The called method's name, without the `.` before it.
+    method_name_region: base.Region,
     /// The `var` the method was called on.
     var_ident: Ident.Idx,
 };
@@ -1423,8 +1446,16 @@ pub const RecursiveWhereAlias = struct {
 /// variable introduced by a different annotation.
 pub const WhereClauseReceiverNotIntroduced = struct {
     type_var_name: base.Ident.Idx,
-    method_name: base.Ident.Idx,
+    requirement: Requirement,
     region: base.Region,
+
+    /// What the where clause tried to add to the receiver.
+    pub const Requirement = union(enum) {
+        /// A method constraint, by the method's name.
+        method: base.Ident.Idx,
+        /// A where alias reference, by the where alias's name.
+        where_alias: base.Ident.Idx,
+    };
 };
 
 /// Error when a where clause requires a method whose type is not a function.

@@ -57,7 +57,7 @@ const Resolved = union(enum) {
     /// A procedure, through its checked evidence edge. A local procedure
     /// (a method of a type declared in a function body) is the family's
     /// local value `local`.
-    callable: struct { node: static_dispatch.EvidenceNodeId, fn_ty: TypeId, checked_fn: checked.CheckedTypeId, local: ?u32 = null },
+    callable: struct { node: static_dispatch.EvidenceNodeId, fn_ty: TypeId, checked_fn: checked.CheckedTypeId, env: types.Env, local: ?u32 = null },
     /// A nested generated derivation, walked structurally by this family.
     structural: DerivationId,
     /// A call checking rejected.
@@ -81,6 +81,14 @@ const LocalCall = struct {
     fn_ty: TypeId,
 };
 
+/// A dictionary slot in a codec family's type table for a `.constraint`
+/// evidence reference inside a `.callable` target's nested evidence.
+const DictSlot = struct {
+    forwarded_pos: u32,
+    ref_index: u32,
+    fn_ty: ?TypeId,
+};
+
 /// The generated codec workers of one derivation at one instantiation.
 pub const Family = struct {
     module: ModuleIndex,
@@ -101,11 +109,17 @@ pub const Family = struct {
     names: std.ArrayList(NameEntry) = .empty,
     /// The first name of each record's fields, by record type.
     record_names: collections.DenseMapUnmanaged(TypeId, u32) = .empty,
+    /// Explicit dict key route by dict type (`TypeId`) and key type (`TypeId`).
+    dict_routes: collections.DenseMapUnmanaged(TypeId, static_dispatch.DictKeyRoute) = .empty,
+    key_routes: collections.DenseMapUnmanaged(TypeId, static_dispatch.DictKeyRoute) = .empty,
     /// The function values the family calls: local procedures, whose values
     /// a use builds in its own body, where they are declared, and the
     /// dictionaries of forwarded calls, which a use supplies from its own
     /// evidence. The constructor captures them.
     locals: std.ArrayList(LocalCall) = .empty,
+    /// Dictionaries of `.constraint` entries inside `.callable` calls'
+    /// nested evidence, passed through the family's type table.
+    dict_slots: std.ArrayList(DictSlot) = .empty,
     /// How many of `locals` are forwarded dictionaries.
     forwarded_count: u32 = 0,
     /// The tuple of every renamed name, then every local procedure's
@@ -194,7 +208,10 @@ pub const State = struct {
             family.calls.deinit(allocator);
             family.names.deinit(allocator);
             family.record_names.deinit(allocator);
+            family.dict_routes.deinit(allocator);
+            family.key_routes.deinit(allocator);
             family.locals.deinit(allocator);
+            family.dict_slots.deinit(allocator);
         }
         self.families.deinit(allocator);
         self.family_ids.deinit(allocator);
@@ -221,7 +238,11 @@ fn convertIn(program: *Program, env: types.Env, ty: checked.CheckedTypeId) Alloc
 /// results' rows vary with a use. A variable that seals to its row default is
 /// no variable of the family either: no generated code can produce a value at
 /// such a row's tail, so a use wider than the sealed row converts at
-/// `constructorAt` (design.md "Sealed Result Rows").
+/// `constructorAt` (design.md "Sealed Result Rows"). Nor is a variable the
+/// family's representation never holds: the phantom `_shape` argument of
+/// `Encoding.FieldName.FieldNames` and `Encoding.FieldName` is no runtime
+/// data (`types.nominalHoldsArguments`), so no use's type relates it and no
+/// descriptor could describe a value of it.
 fn contractEnv(program: *Program, module: ModuleIndex, constructor_ty: checked.CheckedTypeId, shape_ty: checked.CheckedTypeId, forwarded_subjects: []const checked.CheckedTypeId) Allocator.Error!types.Env {
     const allocator = program.allocator;
     const store = program.module(module).types();
@@ -253,7 +274,7 @@ fn contractEnv(program: *Program, module: ModuleIndex, constructor_ty: checked.C
                 try pending.append(allocator, record.ext);
             },
             .tuple => |items| try pending.appendSlice(allocator, items),
-            .nominal => |nominal| try pending.appendSlice(allocator, nominal.args),
+            .nominal => |nominal| if (types.nominalHoldsArguments(nominal)) try pending.appendSlice(allocator, nominal.args),
             .function => |function| {
                 try pending.appendSlice(allocator, function.args);
                 try pending.append(allocator, function.ret);
@@ -314,7 +335,7 @@ pub fn familyFor(program: *Program, module: ModuleIndex, id: DerivationId) Alloc
 
     const forwarded_refs = try forwardedRefs(allocator, table, id);
     defer allocator.free(forwarded_refs);
-    const forwarded_subjects = try forwardedSubjects(allocator, table, id);
+    const forwarded_subjects = try forwardedSubjects(program, module, table, id);
     defer allocator.free(forwarded_subjects);
     const env = try contractEnv(program, module, derivation.constructor_ty, derivation.shape_ty, forwarded_subjects);
     const constructor_fn = try convertIn(program, env, derivation.constructor_ty);
@@ -389,16 +410,79 @@ fn peelable(nominal: types.Nominal) bool {
     return builtin == .try_;
 }
 
-/// The `evidence_refs` entries the forwarded calls of contract `root` and of
-/// the contracts it nests name, in a fixed order: contracts in first-visit
-/// order of a depth-first walk over nested calls, and each contract's calls
-/// in order. Equal contracts list their forwarded calls in the same order,
-/// whichever module recorded them, so a family's forwarded dictionaries are
-/// numbered by it and a use supplies them in it.
+fn appendNodeConstraintRefs(
+    allocator: Allocator,
+    table: *const static_dispatch.StaticDispatchPlanTable,
+    root_node: static_dispatch.EvidenceNodeId,
+    refs: *std.ArrayList(u32),
+    refs_seen: *collections.DenseMapUnmanaged(u32, void),
+    nodes_seen: *collections.DenseMapUnmanaged(static_dispatch.EvidenceNodeId, void),
+    nested_codecs: *std.ArrayList(DerivationId),
+    visited_codecs: *collections.DenseMapUnmanaged(DerivationId, void),
+) Allocator.Error!void {
+    const Task = union(enum) {
+        node: static_dispatch.EvidenceNodeId,
+        span: @TypeOf(@as(static_dispatch.EvidenceNested, undefined).resolved),
+    };
+    var stack: std.ArrayList(Task) = .empty;
+    defer stack.deinit(allocator);
+    try stack.append(allocator, .{ .node = root_node });
+    while (stack.pop()) |task| switch (task) {
+        .node => |node_id| {
+            if ((try nodes_seen.getOrPut(allocator, node_id)).found_existing) continue;
+            const node = table.evidenceNode(node_id);
+            switch (node.nested) {
+                .from_callable => {},
+                .resolved, .through_alias => |span| try stack.append(allocator, .{ .span = span }),
+            }
+        },
+        .span => |span| {
+            const slice = table.evidence_refs.items()[span.start..][0..span.len];
+            for (slice, 0..) |ref, offset| {
+                const ref_index: u32 = span.start + @as(u32, @intCast(offset));
+                switch (ref.resolution) {
+                    .constraint => if (!(try refs_seen.getOrPut(allocator, ref_index)).found_existing) {
+                        try refs.append(allocator, ref_index);
+                    },
+                    .direct, .structural, .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
+                }
+            }
+            var rev = slice.len;
+            while (rev > 0) {
+                rev -= 1;
+                const ref = slice[rev];
+                if (ref.callable_contracts.len != 0) {
+                    try stack.append(allocator, .{ .span = ref.callable_contracts });
+                }
+                switch (ref.resolution) {
+                    .direct => |nested_node| try stack.append(allocator, .{ .node = nested_node }),
+                    .structural => |structural| if (structural.generated_codec_derivation) |nested| {
+                        if (!(try visited_codecs.getOrPut(allocator, nested)).found_existing) {
+                            try nested_codecs.append(allocator, nested);
+                        }
+                    },
+                    .constraint, .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
+                }
+            }
+        },
+    };
+}
+
+/// The `evidence_refs` entries the forwarded calls and nested `.callable`
+/// `.constraint` requirements of contract `root` and of the contracts it
+/// nests name, in a fixed order: contracts in first-visit order of a
+/// depth-first walk over nested calls, and each contract's calls in order.
+/// Equal contracts list their forwarded calls in the same order, whichever
+/// module recorded them, so a family's forwarded dictionaries are numbered by
+/// it and a use supplies them in it.
 fn forwardedRefs(allocator: Allocator, table: *const static_dispatch.StaticDispatchPlanTable, root: DerivationId) Allocator.Error![]u32 {
     var refs: std.ArrayList(u32) = .empty;
     errdefer refs.deinit(allocator);
     if (!table.generated_codec_derivations.items()[@backingInt(root)].forwarded) return try refs.toOwnedSlice(allocator);
+    var refs_seen: collections.DenseMapUnmanaged(u32, void) = .empty;
+    defer refs_seen.deinit(allocator);
+    var nodes_seen: collections.DenseMapUnmanaged(static_dispatch.EvidenceNodeId, void) = .empty;
+    defer nodes_seen.deinit(allocator);
     var pending: std.ArrayList(DerivationId) = .empty;
     defer pending.deinit(allocator);
     var visited: collections.DenseMapUnmanaged(DerivationId, void) = .empty;
@@ -407,11 +491,21 @@ fn forwardedRefs(allocator: Allocator, table: *const static_dispatch.StaticDispa
     try visited.put(allocator, root, {});
     while (pending.pop()) |id| {
         const calls = table.generated_codec_derivations.items()[@backingInt(id)].callsSlice(table);
-        for (calls) |call| switch (call.resolution) {
-            .forwarded => |ref| try refs.append(allocator, ref),
-            .callable, .structural, .pending, .checked_error => {},
-        };
         const nested_start = pending.items.len;
+        for (calls) |call| switch (call.resolution) {
+            .forwarded => |ref| if (!(try refs_seen.getOrPut(allocator, ref)).found_existing) try refs.append(allocator, ref),
+            .callable => |node_id| try appendNodeConstraintRefs(
+                allocator,
+                table,
+                node_id,
+                &refs,
+                &refs_seen,
+                &nodes_seen,
+                &pending,
+                &visited,
+            ),
+            .structural, .pending, .checked_error => {},
+        };
         for (calls) |call| switch (call.resolution) {
             .structural => |nested| if (!(try visited.getOrPut(allocator, nested)).found_existing) try pending.append(allocator, nested),
             .forwarded, .callable, .pending, .checked_error => {},
@@ -421,26 +515,614 @@ fn forwardedRefs(allocator: Allocator, table: *const static_dispatch.StaticDispa
     return try refs.toOwnedSlice(allocator);
 }
 
-/// The subject types of the forwarded calls of contract `root` and of the
-/// contracts it nests.
-fn forwardedSubjects(allocator: Allocator, table: *const static_dispatch.StaticDispatchPlanTable, root: DerivationId) Allocator.Error![]checked.CheckedTypeId {
+const SnapshotPair = struct {
+    outer: checked.CheckedTypeId,
+    inner: checked.CheckedTypeId,
+};
+
+const SnapshotLeaves = collections.DenseMapUnmanaged(checked.CheckedTypeId, []const checked.CheckedTypeId);
+
+fn unwrapCheckedAlias(
+    store: *const checked.CheckedTypeStoreView,
+    ty_in: checked.CheckedTypeId,
+) checked.CheckedTypeId {
+    var ty = ty_in;
+    while (store.payload(ty) == .alias) {
+        ty = store.payload(ty).alias.backing;
+    }
+    return ty;
+}
+
+fn findRecordFieldInRow(
+    store: *const checked.CheckedTypeStoreView,
+    record_in: checked.CheckedRecordType,
+    name: anytype,
+) ?checked.CheckedTypeId {
+    var record = record_in;
+    while (true) {
+        for (0..record.fields.len()) |i| {
+            const field = record.fields.get(i);
+            if (field.name == name) return field.ty;
+        }
+        const ext = unwrapCheckedAlias(store, record.ext);
+        const payload = store.payload(ext);
+        if (payload != .record) return null;
+        record = payload.record;
+    }
+}
+
+fn findTagInUnion(
+    store: *const checked.CheckedTypeStoreView,
+    tu_in: checked.CheckedTagUnionType,
+    name: anytype,
+    arg_len: usize,
+) ?[]const checked.CheckedTypeId {
+    var tu = tu_in;
+    while (true) {
+        for (0..tu.tags.len()) |i| {
+            const tag = tu.tags.get(i);
+            if (tag.name == name and tag.args.len == arg_len) return tag.args;
+        }
+        const ext = unwrapCheckedAlias(store, tu.ext);
+        const payload = store.payload(ext);
+        if (payload != .tag_union) return null;
+        tu = payload.tag_union;
+    }
+}
+
+/// Correlate `inner`'s snapshot variables against `outer` by walking structural
+/// components in parallel. Returns unique `(inner_var, outer_ty)` bindings in
+/// first-visit order.
+fn correlateCheckedRoots(
+    allocator: Allocator,
+    store: *const checked.CheckedTypeStoreView,
+    initial_pairs: []const SnapshotPair,
+    bindings: *std.ArrayList(SnapshotPair),
+) Allocator.Error!void {
+    var pending: std.ArrayList(SnapshotPair) = .empty;
+    defer pending.deinit(allocator);
+    var visited: std.AutoHashMapUnmanaged(SnapshotPair, void) = .empty;
+    defer visited.deinit(allocator);
+    var seen_inner: collections.DenseMapUnmanaged(checked.CheckedTypeId, void) = .empty;
+    defer seen_inner.deinit(allocator);
+    try pending.appendSlice(allocator, initial_pairs);
+    while (pending.pop()) |pair| {
+        if ((try visited.getOrPut(allocator, pair)).found_existing) continue;
+        const inner_payload = store.payload(pair.inner);
+        if (inner_payload == .alias) {
+            try pending.append(allocator, .{ .outer = pair.outer, .inner = inner_payload.alias.backing });
+            continue;
+        }
+        if (inner_payload == .flex or inner_payload == .rigid) {
+            if (!inner_payload.variableSealsToRowDefault() and
+                !(try seen_inner.getOrPut(allocator, pair.inner)).found_existing)
+            {
+                try bindings.append(allocator, pair);
+            }
+            continue;
+        }
+        const outer_payload = store.payload(pair.outer);
+        if (outer_payload == .alias) {
+            try pending.append(allocator, .{ .outer = outer_payload.alias.backing, .inner = pair.inner });
+            continue;
+        }
+        switch (outer_payload) {
+            .record => |outer_rec| if (inner_payload == .record) {
+                const inner_rec = inner_payload.record;
+                for (0..inner_rec.fields.len()) |i| {
+                    const inner_field = inner_rec.fields.get(i);
+                    if (findRecordFieldInRow(store, outer_rec, inner_field.name)) |outer_field_ty| {
+                        try pending.append(allocator, .{ .outer = outer_field_ty, .inner = inner_field.ty });
+                    }
+                }
+                try pending.append(allocator, .{ .outer = outer_rec.ext, .inner = inner_rec.ext });
+            },
+            .tag_union => |outer_tu| if (inner_payload == .tag_union) {
+                const inner_tu = inner_payload.tag_union;
+                for (0..inner_tu.tags.len()) |i| {
+                    const inner_tag = inner_tu.tags.get(i);
+                    if (findTagInUnion(store, outer_tu, inner_tag.name, inner_tag.args.len)) |outer_args| {
+                        for (outer_args, inner_tag.args) |outer_arg, inner_arg| {
+                            try pending.append(allocator, .{ .outer = outer_arg, .inner = inner_arg });
+                        }
+                    }
+                }
+                try pending.append(allocator, .{ .outer = outer_tu.ext, .inner = inner_tu.ext });
+            },
+            .tuple => |outer_items| if (inner_payload == .tuple and outer_items.len == inner_payload.tuple.len) {
+                for (outer_items, inner_payload.tuple) |outer_item, inner_item| {
+                    try pending.append(allocator, .{ .outer = outer_item, .inner = inner_item });
+                }
+            },
+            .nominal => |outer_nom| if (inner_payload == .nominal) {
+                const inner_nom = inner_payload.nominal;
+                if (outer_nom.origin_module == inner_nom.origin_module and
+                    outer_nom.source_decl == inner_nom.source_decl and
+                    outer_nom.args.len == inner_nom.args.len)
+                {
+                    for (outer_nom.args, inner_nom.args) |outer_arg, inner_arg| {
+                        try pending.append(allocator, .{ .outer = outer_arg, .inner = inner_arg });
+                    }
+                }
+            },
+            .function => |outer_fn| if (inner_payload == .function and outer_fn.args.len == inner_payload.function.args.len) {
+                const inner_fn = inner_payload.function;
+                for (outer_fn.args, inner_fn.args) |outer_arg, inner_arg| {
+                    try pending.append(allocator, .{ .outer = outer_arg, .inner = inner_arg });
+                }
+                try pending.append(allocator, .{ .outer = outer_fn.ret, .inner = inner_fn.ret });
+            },
+            .flex, .rigid, .empty_record, .empty_tag_union, .pending, .field_kind, .err, .alias => {},
+        }
+    }
+}
+
+fn appendMappedSubjectLeaves(
+    program: *Program,
+    store: *const checked.CheckedTypeStoreView,
+    snapshot_map: *const SnapshotLeaves,
+    root_ty: checked.CheckedTypeId,
+    leaves: *std.ArrayList(checked.CheckedTypeId),
+) Allocator.Error!void {
+    const allocator = program.allocator;
+    var seen: collections.DenseMapUnmanaged(checked.CheckedTypeId, void) = .empty;
+    defer seen.deinit(allocator);
+    var pending: std.ArrayList(checked.CheckedTypeId) = .empty;
+    defer pending.deinit(allocator);
+    try pending.append(allocator, root_ty);
+    while (pending.pop()) |ty| {
+        if ((try seen.getOrPut(allocator, ty)).found_existing) continue;
+        switch (store.payload(ty)) {
+            .flex, .rigid => if (snapshot_map.get(ty)) |mapped| {
+                try leaves.appendSlice(allocator, mapped);
+            } else if (!store.payload(ty).variableSealsToRowDefault()) {
+                try leaves.append(allocator, ty);
+            },
+            .alias => |alias| try pending.append(allocator, alias.backing),
+            .record => |record| {
+                for (0..record.fields.len()) |field_index| {
+                    try pending.append(allocator, record.fields.get(field_index).ty);
+                }
+                try pending.append(allocator, record.ext);
+            },
+            .tuple => |items| try pending.appendSlice(allocator, items),
+            .nominal => |nominal| if (types.nominalHoldsArguments(nominal)) try pending.appendSlice(allocator, nominal.args),
+            .function => |function| {
+                try pending.appendSlice(allocator, function.args);
+                try pending.append(allocator, function.ret);
+            },
+            .tag_union => |tag_union| {
+                for (0..tag_union.tags.len()) |tag_index| {
+                    try pending.appendSlice(allocator, tag_union.tags.get(tag_index).args);
+                }
+                try pending.append(allocator, tag_union.ext);
+            },
+            .empty_record, .empty_tag_union => {},
+            .pending, .field_kind, .err => invariant("a generated codec contract's subject is not a checked type"),
+        }
+    }
+}
+
+fn nestedSubjectLeaves(
+    program: *Program,
+    arena: Allocator,
+    store: *const checked.CheckedTypeStoreView,
+    table: *const static_dispatch.StaticDispatchPlanTable,
+    parent_map: *const SnapshotLeaves,
+    outer_subject_ty: ?checked.CheckedTypeId,
+    outer_callable_ty: checked.CheckedTypeId,
+    nested_id: DerivationId,
+) Allocator.Error!SnapshotLeaves {
+    const nested = table.generated_codec_derivations.items()[@backingInt(nested_id)];
+    var initial_buf: [2]SnapshotPair = undefined;
+    var initial_len: usize = 0;
+    initial_buf[initial_len] = .{ .outer = outer_callable_ty, .inner = nested.constructor_ty };
+    initial_len += 1;
+    if (outer_subject_ty) |subject_ty| {
+        initial_buf[initial_len] = .{ .outer = subject_ty, .inner = nested.shape_ty };
+        initial_len += 1;
+    }
+    var bindings: std.ArrayList(SnapshotPair) = .empty;
+    defer bindings.deinit(program.allocator);
+    try correlateCheckedRoots(program.allocator, store, initial_buf[0..initial_len], &bindings);
+    var child_map: SnapshotLeaves = .empty;
+    for (bindings.items) |binding| {
+        var mapped: std.ArrayList(checked.CheckedTypeId) = .empty;
+        defer mapped.deinit(program.allocator);
+        try appendMappedSubjectLeaves(program, store, parent_map, binding.outer, &mapped);
+        try child_map.put(arena, binding.inner, try arena.dupe(checked.CheckedTypeId, mapped.items));
+    }
+    return child_map;
+}
+
+const SubjectCodecTask = struct {
+    id: DerivationId,
+    map: SnapshotLeaves,
+};
+
+fn appendNodeConstraintSubjects(
+    program: *Program,
+    arena: Allocator,
+    store: *const checked.CheckedTypeStoreView,
+    table: *const static_dispatch.StaticDispatchPlanTable,
+    parent_map: *const SnapshotLeaves,
+    root_node: static_dispatch.EvidenceNodeId,
+    subjects: *std.ArrayList(checked.CheckedTypeId),
+    nodes_seen: *collections.DenseMapUnmanaged(static_dispatch.EvidenceNodeId, void),
+    pending_codecs: *std.ArrayList(SubjectCodecTask),
+    visited_codecs: *collections.DenseMapUnmanaged(DerivationId, void),
+) Allocator.Error!void {
+    const allocator = program.allocator;
+    const Task = union(enum) {
+        node: static_dispatch.EvidenceNodeId,
+        span: @TypeOf(@as(static_dispatch.EvidenceNested, undefined).resolved),
+    };
+    var stack: std.ArrayList(Task) = .empty;
+    defer stack.deinit(allocator);
+    try stack.append(allocator, .{ .node = root_node });
+    while (stack.pop()) |task| switch (task) {
+        .node => |node_id| {
+            if ((try nodes_seen.getOrPut(allocator, node_id)).found_existing) continue;
+            const node = table.evidenceNode(node_id);
+            switch (node.nested) {
+                .from_callable => {},
+                .resolved, .through_alias => |span| try stack.append(allocator, .{ .span = span }),
+            }
+        },
+        .span => |span| {
+            for (table.evidence_refs.items()[span.start..][0..span.len]) |ref| {
+                if (ref.callable_contracts.len != 0) try stack.append(allocator, .{ .span = ref.callable_contracts });
+                switch (ref.resolution) {
+                    .constraint => try appendMappedSubjectLeaves(program, store, parent_map, ref.dispatcher_ty, subjects),
+                    .direct => |nested_node| try stack.append(allocator, .{ .node = nested_node }),
+                    .structural => |structural| if (structural.generated_codec_derivation) |nested| {
+                        if (!(try visited_codecs.getOrPut(allocator, nested)).found_existing) {
+                            const nested_map = try nestedSubjectLeaves(
+                                program,
+                                arena,
+                                store,
+                                table,
+                                parent_map,
+                                structural.dispatcher_ty,
+                                structural.callable_ty,
+                                nested,
+                            );
+                            try pending_codecs.append(allocator, .{ .id = nested, .map = nested_map });
+                        }
+                    },
+                    .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
+                }
+            }
+        },
+    };
+}
+
+/// The subject types of the forwarded calls and nested `.callable`
+/// `.constraint` requirements of contract `root` and of the contracts it
+/// nests, correlated back to `root`'s snapshot and expanded through aliases
+/// and open rows to their variable leaves.
+fn forwardedSubjects(program: *Program, module: ModuleIndex, table: *const static_dispatch.StaticDispatchPlanTable, root: DerivationId) Allocator.Error![]checked.CheckedTypeId {
+    const allocator = program.allocator;
+    const store = program.module(module).types();
     var subjects: std.ArrayList(checked.CheckedTypeId) = .empty;
     errdefer subjects.deinit(allocator);
     if (!table.generated_codec_derivations.items()[@backingInt(root)].forwarded) return try subjects.toOwnedSlice(allocator);
-    var pending: std.ArrayList(DerivationId) = .empty;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var nodes_seen: collections.DenseMapUnmanaged(static_dispatch.EvidenceNodeId, void) = .empty;
+    defer nodes_seen.deinit(allocator);
+    var pending: std.ArrayList(SubjectCodecTask) = .empty;
     defer pending.deinit(allocator);
     var visited: collections.DenseMapUnmanaged(DerivationId, void) = .empty;
     defer visited.deinit(allocator);
-    try pending.append(allocator, root);
+    try pending.append(allocator, .{ .id = root, .map = .empty });
     try visited.put(allocator, root, {});
-    while (pending.pop()) |id| {
-        for (table.generated_codec_derivations.items()[@backingInt(id)].callsSlice(table)) |call| switch (call.resolution) {
-            .forwarded => try subjects.append(allocator, call.subject_ty.get() orelse invariant("a forwarded generated codec call has no subject")),
-            .structural => |nested| if (!(try visited.getOrPut(allocator, nested)).found_existing) try pending.append(allocator, nested),
-            .callable, .pending, .checked_error => {},
+    while (pending.pop()) |entry| {
+        for (table.generated_codec_derivations.items()[@backingInt(entry.id)].callsSlice(table)) |call| switch (call.resolution) {
+            .forwarded => try appendMappedSubjectLeaves(
+                program,
+                store,
+                &entry.map,
+                call.subject_ty.get() orelse invariant("a forwarded generated codec call has no subject"),
+                &subjects,
+            ),
+            .callable => |node_id| try appendNodeConstraintSubjects(
+                program,
+                arena.allocator(),
+                store,
+                table,
+                &entry.map,
+                node_id,
+                &subjects,
+                &nodes_seen,
+                &pending,
+                &visited,
+            ),
+            .structural => |nested| if (!(try visited.getOrPut(allocator, nested)).found_existing) {
+                const nested_map = try nestedSubjectLeaves(
+                    program,
+                    arena.allocator(),
+                    store,
+                    table,
+                    &entry.map,
+                    call.subject_ty.get(),
+                    call.callable_ty,
+                    nested,
+                );
+                try pending.append(allocator, .{ .id = nested, .map = nested_map });
+            },
+            .pending, .checked_error => {},
         };
     }
     return try subjects.toOwnedSlice(allocator);
+}
+
+fn nestedDerivationEnv(
+    program: *Program,
+    arena: Allocator,
+    module: ModuleIndex,
+    table: *const static_dispatch.StaticDispatchPlanTable,
+    outer_env: types.Env,
+    outer_subject_ty: ?checked.CheckedTypeId,
+    outer_callable_ty: checked.CheckedTypeId,
+    nested_id: DerivationId,
+) Allocator.Error!types.Env {
+    const store = program.module(module).types();
+    const nested = table.generated_codec_derivations.items()[@backingInt(nested_id)];
+    var initial_buf: [2]SnapshotPair = undefined;
+    var initial_len: usize = 0;
+    initial_buf[initial_len] = .{ .outer = outer_callable_ty, .inner = nested.constructor_ty };
+    initial_len += 1;
+    if (outer_subject_ty) |subject_ty| {
+        initial_buf[initial_len] = .{ .outer = subject_ty, .inner = nested.shape_ty };
+        initial_len += 1;
+    }
+    var bindings: std.ArrayList(SnapshotPair) = .empty;
+    defer bindings.deinit(program.allocator);
+    try correlateCheckedRoots(program.allocator, store, initial_buf[0..initial_len], &bindings);
+    const vars = try arena.alloc(checked.CheckedTypeId, bindings.items.len);
+    const bound = try arena.alloc(TypeId, bindings.items.len);
+    for (bindings.items, vars, bound) |binding, *var_slot, *bound_slot| {
+        var_slot.* = binding.inner;
+        bound_slot.* = try convertIn(program, outer_env, binding.outer);
+    }
+    return .{ .module = module, .vars = vars, .bound = bound };
+}
+
+const NodeParamInfo = struct {
+    module: ModuleIndex,
+    params: []const static_dispatch.EvidenceParamRecord,
+    env: types.Env,
+    bound: []TypeId,
+};
+
+fn nodeParamInfo(
+    program: *Program,
+    env: types.Env,
+    module: ModuleIndex,
+    table: *const static_dispatch.StaticDispatchPlanTable,
+    node: static_dispatch.EvidenceNode,
+    call_fn: ?TypeId,
+) Allocator.Error!?NodeParamInfo {
+    const allocator = program.allocator;
+    switch (node.nested) {
+        .from_callable => return null,
+        .resolved => switch (node.target.kind) {
+            .procedure => |procedure| {
+                const callee = try program.templateRefWorker(procedure.template);
+                const target = program.worker(callee).*;
+                const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
+                const node_fn = switch (node.instantiation) {
+                    .monomorphic => null,
+                    .callable, .alias, .derived_from_callable => |ty| try convertIn(program, env, ty),
+                } orelse call_fn;
+                const bound = try program.boundTypesIn(module, env, callee, subst, node_fn);
+                const key = target.key.template;
+                const templates = program.module(key.module).view.checked_procedure_templates;
+                const params = lower.poolSlice(
+                    static_dispatch.EvidenceParamRecord,
+                    templates.evidence_params_pool.items(),
+                    templates.templates.items()[@backingInt(key.template)].evidence_params,
+                );
+                return .{
+                    .module = key.module,
+                    .params = params,
+                    .env = .{ .module = key.module, .vars = target.scheme_vars, .bound = bound },
+                    .bound = bound,
+                };
+            },
+            .local_proc => |local| {
+                const scope_id = local.dispatch_scope orelse return null;
+                const local_module = program.moduleByIdx(node.target.module_idx).index;
+                const templates = program.module(local_module).view.checked_procedure_templates;
+                const scope = templates.dispatch_scopes.items()[@backingInt(scope_id)];
+                const vars = lower.poolSlice(checked.CheckedTypeId, templates.scheme_vars_pool.items(), scope.scheme_vars);
+                const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
+                if (subst.len != vars.len) return null;
+                const params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), scope.evidence_params);
+                const bound = try allocator.alloc(TypeId, subst.len);
+                errdefer allocator.free(bound);
+                for (subst, bound) |checked_ty, *ty| ty.* = try convertIn(program, env, checked_ty);
+                return .{
+                    .module = local_module,
+                    .params = params,
+                    .env = .{ .module = local_module, .vars = vars, .bound = bound },
+                    .bound = bound,
+                };
+            },
+            .structural, .callable_binding => return null,
+        },
+        .through_alias => {
+            const alias = node.target.alias orelse invariant("an alias-instantiated target has no alias binding");
+            const alias_module = program.moduleByKey(alias.module).index;
+            const alias_scope: struct {
+                vars: []const checked.CheckedTypeId,
+                params: []const static_dispatch.EvidenceParamRecord,
+            } = switch (alias.binding) {
+                .top_level => |pattern| blk: {
+                    const template_id = program.callable_eval_by_pattern.get(.{ .module = alias_module, .pattern = pattern }) orelse
+                        invariant("a method's alias binding has no callable-eval template");
+                    const view = program.module(alias_module);
+                    const template = view.view.callable_eval_templates.templates[@backingInt(template_id)];
+                    const wrapper = program.wrapper_by_root.get(.{ .module = alias_module, .root = template.root }) orelse
+                        invariant("a callable-eval template's root has no entry wrapper");
+                    const owner = program.moduleByKey(.{ .bytes = wrapper.artifact.bytes });
+                    const templates = owner.view.checked_procedure_templates;
+                    const wrapper_template = templates.templates.items()[@backingInt(wrapper.template)];
+                    break :blk .{
+                        .vars = lower.poolSlice(checked.CheckedTypeId, templates.scheme_vars_pool.items(), wrapper_template.scheme_vars),
+                        .params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), wrapper_template.evidence_params),
+                    };
+                },
+                .local => |local| blk: {
+                    const scope_id = local.dispatch_scope orelse return null;
+                    const templates = program.module(alias_module).view.checked_procedure_templates;
+                    const scope = templates.dispatch_scopes.items()[@backingInt(scope_id)];
+                    break :blk .{
+                        .vars = lower.poolSlice(checked.CheckedTypeId, templates.scheme_vars_pool.items(), scope.scheme_vars),
+                        .params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), scope.evidence_params),
+                    };
+                },
+            };
+            const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
+            if (subst.len != alias_scope.vars.len) invariant("an alias edge's substitution differs from its alias's scope");
+            const bound = try allocator.alloc(TypeId, subst.len);
+            errdefer allocator.free(bound);
+            for (subst, bound) |checked_ty, *ty| ty.* = try convertIn(program, env, checked_ty);
+            return .{
+                .module = alias_module,
+                .params = alias_scope.params,
+                .env = .{ .module = alias_module, .vars = alias_scope.vars, .bound = bound },
+                .bound = bound,
+            };
+        },
+    }
+}
+
+fn collectNodeDictSlots(
+    program: *Program,
+    arena: Allocator,
+    family_index: u32,
+    root_env: types.Env,
+    module: ModuleIndex,
+    table: *const static_dispatch.StaticDispatchPlanTable,
+    root_node: static_dispatch.EvidenceNodeId,
+    root_fn_ty: TypeId,
+    forwarded_refs: []const u32,
+    slots_seen: *collections.DenseMapUnmanaged(u32, void),
+    codecs_seen: *collections.DenseMapUnmanaged(DerivationId, void),
+) Allocator.Error!void {
+    const Span = @TypeOf(@as(static_dispatch.EvidenceNested, undefined).resolved);
+    const Task = union(enum) {
+        node: struct { node: static_dispatch.EvidenceNodeId, call_fn: ?TypeId, env: types.Env },
+        span: struct { span: Span, param_info: ?NodeParamInfo, owns_param_info: bool, env: types.Env },
+        codec: struct { id: DerivationId, env: types.Env },
+    };
+    const allocator = program.allocator;
+    var stack: std.ArrayList(Task) = .empty;
+    defer {
+        for (stack.items) |task| switch (task) {
+            .span => |s| if (s.owns_param_info) if (s.param_info) |info| allocator.free(info.bound),
+            .node, .codec => {},
+        };
+        stack.deinit(allocator);
+    }
+    var nodes_seen: collections.DenseMapUnmanaged(static_dispatch.EvidenceNodeId, void) = .empty;
+    defer nodes_seen.deinit(allocator);
+    try stack.append(allocator, .{ .node = .{ .node = root_node, .call_fn = root_fn_ty, .env = root_env } });
+    while (stack.pop()) |task| switch (task) {
+        .node => |entry| {
+            if ((try nodes_seen.getOrPut(allocator, entry.node)).found_existing) continue;
+            const node = table.evidenceNode(entry.node);
+            const span = switch (node.nested) {
+                .from_callable => continue,
+                .resolved, .through_alias => |s| s,
+            };
+            const param_info = try nodeParamInfo(program, entry.env, module, table, node, entry.call_fn);
+            try stack.append(allocator, .{ .span = .{ .span = span, .param_info = param_info, .owns_param_info = true, .env = entry.env } });
+        },
+        .span => |entry| {
+            defer if (entry.owns_param_info) if (entry.param_info) |info| allocator.free(info.bound);
+            const refs = table.evidence_refs.items()[entry.span.start..][0..entry.span.len];
+            for (refs, 0..) |ref, offset| {
+                const ref_index: u32 = entry.span.start + @as(u32, @intCast(offset));
+                const param_fn: ?TypeId = if (entry.param_info) |info| blk: {
+                    if (offset < info.params.len) {
+                        break :blk try program.converter().convert(info.module, info.params[offset].callable_ty, info.env);
+                    }
+                    break :blk null;
+                } else null;
+                if (ref.callable_contracts.len != 0) {
+                    try stack.append(allocator, .{ .span = .{ .span = ref.callable_contracts, .param_info = null, .owns_param_info = false, .env = entry.env } });
+                }
+                switch (ref.resolution) {
+                    .constraint => {
+                        if (!(try slots_seen.getOrPut(allocator, ref_index)).found_existing) {
+                            const pos = std.mem.findScalar(u32, forwarded_refs, ref_index) orelse
+                                invariant("a codec callable constraint reference is outside its family's forwarded calls");
+                            try program.codec.families.items[family_index].dict_slots.append(allocator, .{
+                                .forwarded_pos = @intCast(pos),
+                                .ref_index = ref_index,
+                                .fn_ty = param_fn,
+                            });
+                        }
+                    },
+                    .direct => |nested_node| try stack.append(allocator, .{ .node = .{ .node = nested_node, .call_fn = param_fn, .env = entry.env } }),
+                    .structural => |structural| if (structural.generated_codec_derivation) |nested| {
+                        if (!(try codecs_seen.getOrPut(allocator, nested)).found_existing) {
+                            const nested_env = try nestedDerivationEnv(
+                                program,
+                                arena,
+                                module,
+                                table,
+                                entry.env,
+                                structural.dispatcher_ty,
+                                structural.callable_ty,
+                                nested,
+                            );
+                            try stack.append(allocator, .{ .codec = .{ .id = nested, .env = nested_env } });
+                        }
+                    },
+                    .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
+                }
+            }
+        },
+        .codec => |nested_entry| {
+            const derivation = table.generated_codec_derivations.items()[@backingInt(nested_entry.id)];
+            for (derivation.callsSlice(table)) |call| switch (call.resolution) {
+                .forwarded => |ref_index| {
+                    if (!(try slots_seen.getOrPut(allocator, ref_index)).found_existing) {
+                        const pos = std.mem.findScalar(u32, forwarded_refs, ref_index) orelse
+                            invariant("a codec nested derivation forwarded reference is outside its family's forwarded calls");
+                        try program.codec.families.items[family_index].dict_slots.append(allocator, .{
+                            .forwarded_pos = @intCast(pos),
+                            .ref_index = ref_index,
+                            .fn_ty = try convertIn(program, nested_entry.env, call.callable_ty),
+                        });
+                    }
+                },
+                .callable => |nested_node| try stack.append(allocator, .{ .node = .{
+                    .node = nested_node,
+                    .call_fn = try convertIn(program, nested_entry.env, call.callable_ty),
+                    .env = nested_entry.env,
+                } }),
+                .structural => |sub_nested| if (!(try codecs_seen.getOrPut(allocator, sub_nested)).found_existing) {
+                    const sub_env = try nestedDerivationEnv(
+                        program,
+                        arena,
+                        module,
+                        table,
+                        nested_entry.env,
+                        call.subject_ty.get(),
+                        call.callable_ty,
+                        sub_nested,
+                    );
+                    try stack.append(allocator, .{ .codec = .{ .id = sub_nested, .env = sub_env } });
+                },
+                .pending, .checked_error => {},
+            };
+        },
+    };
 }
 
 /// Every call of the root derivation's contract and of each nested
@@ -448,37 +1130,84 @@ fn forwardedSubjects(allocator: Allocator, table: *const static_dispatch.StaticD
 fn collectCalls(program: *Program, family_index: u32, forwarded_refs: []const u32) Allocator.Error!void {
     const allocator = program.allocator;
     const module = program.codec.families.items[family_index].module;
-    const env = program.codec.families.items[family_index].env;
+    const root_env = program.codec.families.items[family_index].env;
     const table = program.module(module).view.static_dispatch_plans;
     const names = program.module(module).nameStore();
-    var visited: collections.DenseMapUnmanaged(DerivationId, void) = .empty;
+    const env_arena = program.arena.allocator();
+    const VisitKey = struct { id: DerivationId, shape: TypeId };
+    const CallDerivationTask = struct { id: DerivationId, env: types.Env, shape: TypeId };
+    var visited: std.AutoHashMapUnmanaged(VisitKey, void) = .empty;
     defer visited.deinit(allocator);
-    var pending: std.ArrayList(DerivationId) = .empty;
+    var pending: std.ArrayList(CallDerivationTask) = .empty;
     defer pending.deinit(allocator);
-    try pending.append(allocator, program.codec.families.items[family_index].root);
-    try visited.put(allocator, program.codec.families.items[family_index].root, {});
-    while (pending.pop()) |id| {
-        const derivation = table.generated_codec_derivations.items()[@backingInt(id)];
+    var slots_seen: collections.DenseMapUnmanaged(u32, void) = .empty;
+    defer slots_seen.deinit(allocator);
+    var slot_codecs_seen: collections.DenseMapUnmanaged(DerivationId, void) = .empty;
+    defer slot_codecs_seen.deinit(allocator);
+    const root_id = program.codec.families.items[family_index].root;
+    const root_shape = program.codec.families.items[family_index].shape;
+    try pending.append(allocator, .{ .id = root_id, .env = root_env, .shape = root_shape });
+    try visited.put(allocator, .{ .id = root_id, .shape = root_shape }, {});
+    while (pending.pop()) |entry_task| {
+        const derivation = table.generated_codec_derivations.items()[@backingInt(entry_task.id)];
+        const env = entry_task.env;
         for (derivation.callsSlice(table)) |call| {
             const method = try methodName(program, names.methodNameText(call.method));
-            const subject: ?TypeId = if (call.subject_ty.get()) |subject_ty|
-                try subjectKey(program, method, try convertIn(program, env, subject_ty))
+            const raw_subject_mono: ?TypeId = if (call.subject_ty.get()) |subject_ty|
+                try convertIn(program, env, subject_ty)
+            else
+                null;
+            const subject: ?TypeId = if (raw_subject_mono) |subj_ty|
+                try subjectKey(program, method, subj_ty)
             else
                 null;
             const resolved: Resolved = switch (call.resolution) {
                 .pending => invariant("a generated codec contract retained an unlinked call"),
                 .checked_error => .{ .checked_error = try convertIn(program, env, call.callable_ty) },
-                .callable => |node| .{ .callable = .{ .node = node, .fn_ty = try convertIn(program, env, call.callable_ty), .checked_fn = call.callable_ty } },
+                .callable => |node| .{ .callable = .{ .node = node, .fn_ty = try convertIn(program, env, call.callable_ty), .checked_fn = call.callable_ty, .env = env } },
                 .forwarded => |ref| .{ .forwarded = .{
                     .local = @intCast(std.mem.findScalar(u32, forwarded_refs, ref) orelse invariant("a forwarded generated codec call is outside its family's forwarded calls")),
                     .fn_ty = try convertIn(program, env, call.callable_ty),
                 } },
                 .structural => |nested| blk: {
-                    if ((try visited.getOrPut(allocator, nested)).found_existing == false) try pending.append(allocator, nested);
+                    const target_shape = raw_subject_mono orelse invariant("nested structural codec call lacked a subject");
+                    if ((try visited.getOrPut(allocator, .{ .id = nested, .shape = target_shape })).found_existing == false) {
+                        const nested_env = try nestedDerivationEnv(
+                            program,
+                            env_arena,
+                            module,
+                            table,
+                            env,
+                            call.subject_ty.get(),
+                            call.callable_ty,
+                            nested,
+                        );
+                        try pending.append(allocator, .{ .id = nested, .env = nested_env, .shape = target_shape });
+                    }
                     break :blk .{ .structural = nested };
                 },
             };
             const family = &program.codec.families.items[family_index];
+            if (call.dict_key_route != .none) {
+                const dict_ty = subject orelse invariant("generated dict key route call had no subject");
+                const route_entry = try family.dict_routes.getOrPut(allocator, dict_ty);
+                if (route_entry.found_existing) {
+                    if (route_entry.value_ptr.* != call.dict_key_route) {
+                        invariant("generated dict calls on one subject disagreed on dict key route");
+                    }
+                } else {
+                    route_entry.value_ptr.* = call.dict_key_route;
+                }
+                const dict_args = builtinArgs(program, dict_ty, .dict) orelse invariant("dict key route subject was not a Dict nominal");
+                const key_entry = try family.key_routes.getOrPut(allocator, dict_args[0]);
+                if (key_entry.found_existing) {
+                    if (key_entry.value_ptr.* != call.dict_key_route) {
+                        invariant("generated dict calls on one key type disagreed on dict key route");
+                    }
+                } else {
+                    key_entry.value_ptr.* = call.dict_key_route;
+                }
+            }
             const entry = try family.calls.getOrPut(allocator, .{ .method = method, .subject = subject });
             if (!entry.found_existing) {
                 var value = resolved;
@@ -486,6 +1215,8 @@ fn collectCalls(program: *Program, family_index: u32, forwarded_refs: []const u3
                     .callable => |*callable| if (table.evidenceNode(callable.node).target.kind == .local_proc) {
                         callable.local = @intCast(family.locals.items.len);
                         try family.locals.append(allocator, .{ .source = .{ .local_proc = callable.node }, .fn_ty = callable.fn_ty });
+                    } else if (forwarded_refs.len != 0) {
+                        try collectNodeDictSlots(program, env_arena, family_index, env, module, table, callable.node, callable.fn_ty, forwarded_refs, &slots_seen, &slot_codecs_seen);
                     },
                     .forwarded => |*forwarded| {
                         const position = forwarded.local;
@@ -637,23 +1368,14 @@ fn recordFields(program: *Program, record_ty: TypeId) []const types.Field {
     };
 }
 
-/// A dict key the format renders as a key string: a scalar, or a structural
-/// union of payload-free tags.
-fn keyIsUnitTags(program: *Program, ty: TypeId) bool {
-    const tag_union = switch (program.store.get(ty)) {
-        .tag_union => |tag_union| tag_union,
-        .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function, .variable => return false,
-    };
-    const tags = program.store.tagSpan(tag_union.tags);
-    if (tags.len == 0) return false;
-    for (tags) |tag| {
-        if (tag.payloads.len != 0) return false;
-    }
-    return true;
+fn dictKeyRoute(program: *const Program, family_index: u32, dict_ty: TypeId) static_dispatch.DictKeyRoute {
+    return program.codec.families.items[family_index].dict_routes.get(dict_ty) orelse
+        invariant("a generated dict codec lacked a checker-authored dict_key_route");
 }
 
-fn keyIsStringRendered(program: *Program, ty: TypeId) bool {
-    return scalarOf(program, ty) != null or keyIsUnitTags(program, ty);
+fn dictKeyRouteForKey(program: *const Program, family_index: u32, key_ty: TypeId) static_dispatch.DictKeyRoute {
+    return program.codec.families.items[family_index].key_routes.get(key_ty) orelse
+        invariant("a generated dict key thunk lacked a checker-authored dict_key_route");
 }
 
 /// Record every record the family reaches, in the order the checked codec
@@ -686,7 +1408,9 @@ fn planNames(program: *Program, family_index: u32) Allocator.Error!void {
             .set => |elem| try pending.append(allocator, .{ .ty = elem, .field_payload = false }),
             .dict => |dict| {
                 try pending.append(allocator, .{ .ty = dict.value, .field_payload = false });
-                if (!keyIsStringRendered(program, dict.key)) try pending.append(allocator, .{ .ty = dict.key, .field_payload = false });
+                if (dictKeyRoute(program, family_index, ty) == .codec_with_key_start) {
+                    try pending.append(allocator, .{ .ty = dict.key, .field_payload = false });
+                }
             },
             .list => |list_ty| try pending.append(allocator, .{ .ty = program.store.get(list_ty).list, .field_payload = false }),
             .box => |payload| try pending.append(allocator, .{ .ty = payload, .field_payload = false }),
@@ -840,6 +1564,23 @@ fn callbackWorker(program: *Program, family_index: u32, piece: Piece, fn_ty: Typ
 
 // -- Hooks --
 
+/// Number of forwarded `.constraint` dictionaries a codec piece's family takes in its type table.
+pub fn pieceDictCount(program: *const Program, piece_index: u32) u32 {
+    const piece = program.codec.pieces.items[piece_index];
+    const family = piece.family.get() orelse return 0;
+    return @intCast(program.codec.families.items[family].dict_slots.items.len);
+}
+
+/// Type-table dictionary slot and declared interface type for checked evidence reference `ref_index`, if forwarded by the piece's family.
+pub fn codecDictSlot(program: *const Program, piece_index: u32, ref_index: u32) ?struct { index: u32, fn_ty: ?TypeId } {
+    const piece = program.codec.pieces.items[piece_index];
+    const family = piece.family.get() orelse return null;
+    for (program.codec.families.items[family].dict_slots.items, 0..) |slot, index| {
+        if (slot.ref_index == ref_index) return .{ .index = @intCast(index), .fn_ty = slot.fn_ty };
+    }
+    return null;
+}
+
 /// The dictionary of structural parser or encoder evidence: the erased
 /// constructor of the evidence's derivation.
 pub fn dictionary(b: *Builder, structural: static_dispatch.StructuralEvidence) Allocator.Error!Body.Word {
@@ -864,7 +1605,9 @@ fn constructorAt(b: *Builder, family: u32, use_id: DerivationId, actual: TypeId)
     };
     const captures = try b.allocator.alloc(Body.Word, fam_.locals.items.len + 1);
     defer b.allocator.free(captures);
-    if (fam_.locals.items.len != 0) {
+    const dict_words = try b.allocator.alloc(Body.Word, fam_.dict_slots.items.len);
+    defer b.allocator.free(dict_words);
+    if (fam_.locals.items.len != 0 or fam_.dict_slots.items.len != 0) {
         const table = b.view.view.static_dispatch_plans;
         const use_refs = try forwardedRefs(b.allocator, table, use_id);
         defer b.allocator.free(use_refs);
@@ -878,16 +1621,24 @@ fn constructorAt(b: *Builder, family: u32, use_id: DerivationId, actual: TypeId)
                     break :local try b.localMethodWord(table.evidenceNode(node), fn_ty);
                 },
                 // The use's own evidence for the call's type variable.
-                .forwarded => |position| try b.dictionaryOfAt(table.evidence_refs.items()[use_refs[position]], fn_ty),
+                .forwarded => |position| try b.dictionaryOfRef(use_refs[position], table.evidence_refs.items()[use_refs[position]], fn_ty),
             };
+        }
+        for (fam_.dict_slots.items, dict_words) |slot, *dict_word| {
+            const expected_fn = if (slot.fn_ty) |fn_ty| try b.program.substitute(b.allocator, fn_ty, bound) else null;
+            dict_word.* = try b.dictionaryOfRef(use_refs[slot.forwarded_pos], table.evidence_refs.items()[use_refs[slot.forwarded_pos]], expected_fn);
         }
     }
     // The constructor captures the local procedures' function values, then
-    // its type table at the descriptors of its family's types.
+    // its type table at the descriptors of its family's types and its
+    // forwarded dictionaries.
     const constructor = try constructorWorker(b.program, family);
     const descs = try b.descWords(bound);
-    const words: []const Body.Word = if (descs.len == 0) captures[0..fam_.locals.items.len] else blk: {
-        captures[fam_.locals.items.len] = try b.tableWord(constructor, descs);
+    const table_inputs = try b.program.arena.allocator().alloc(Body.Word, descs.len + dict_words.len);
+    @memcpy(table_inputs[0..descs.len], descs);
+    @memcpy(table_inputs[descs.len..], dict_words);
+    const words: []const Body.Word = if (table_inputs.len == 0) captures[0..fam_.locals.items.len] else blk: {
+        captures[fam_.locals.items.len] = try b.tableWord(constructor, table_inputs);
         break :blk captures[0 .. fam_.locals.items.len + 1];
     };
     const composed: Body.Word = .{ .recipe = try b.recipes.intern(.{ .callable = .{ .entry = constructor, .captures = words } }) };
@@ -1376,18 +2127,23 @@ const Gen = struct {
                 // instantiation, and the target's own evidence is the edge's
                 // nested evidence (design.md "Workers And Hidden Inputs").
                 const target_worker = program_.worker(callee).*;
-                const nested: []const static_dispatch.CheckedEvidence = if (target_worker.dictionary_params.len == 0) &.{} else switch (node.nested) {
-                    .resolved => table.nestedEvidence(node),
-                    .from_callable, .through_alias => invariant("a generated codec call's evidence is not resolved"),
-                };
                 const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
+                const saved_env = b.env;
+                b.env = callable.env;
+                defer b.env = saved_env;
                 const instance = switch (node.instantiation) {
                     .alias => blk: {
                         if (b.module != self.fam().module) invariant("a generated codec piece is lowered outside its family's module");
                         break :blk try b.aliasTargetInstance(node, callee, .{ .node = callable.node });
                     },
                     .derived_from_callable => |callable_ty| try b.callableDerivedInstance(callee, &.{}, try b.convert(callable_ty)),
-                    .callable, .monomorphic => try b.callInstanceAt(callee, subst, nested, callable.fn_ty, .{ .node = callable.node }),
+                    .callable, .monomorphic => blk: {
+                        const nested: []const static_dispatch.CheckedEvidence = if (target_worker.dictionary_params.len == 0) &.{} else switch (node.nested) {
+                            .resolved => table.nestedEvidence(node),
+                            .from_callable, .through_alias => invariant("a generated codec call's evidence is not resolved"),
+                        };
+                        break :blk try b.callInstanceAt(callee, subst, nested, callable.fn_ty, .{ .node = callable.node });
+                    },
                 };
                 defer b.allocator.free(instance.hidden);
                 const ret_ty = fnRet(program_, callable.fn_ty);
@@ -1426,10 +2182,14 @@ const Gen = struct {
         return try self.packFamilyClosure(worker, captured, capture_types);
     }
 
-    /// The inputs of the family's workers: the descriptors of its types,
-    /// which this worker's are.
+    /// The inputs of the family's workers: the descriptors of its types and
+    /// its forwarded `.callable` dictionaries, which this worker's are.
     fn familyInputs(self: *Gen) Allocator.Error![]Body.Word {
-        return try self.b.descInputWords(0, self.b.scopeCounts().descs);
+        const counts = self.b.scopeCounts();
+        const words = try self.b.program.arena.allocator().alloc(Body.Word, counts.descs + counts.dicts);
+        for (0..counts.descs) |i| words[i] = try self.b.inputWord(i);
+        for (0..counts.dicts) |i| words[counts.descs + i] = try self.b.dictInputWord(i);
+        return words;
     }
 
     /// Renamed name `index` of the family's names.
@@ -1538,8 +2298,8 @@ const Gen = struct {
         b.entry_hole = try b.newHole();
         const capture_ptr = try b.closedLocal(.opaque_ptr);
         // The reuse argument holds this worker's own dynamic capture record,
-        // which owns the capture views `dynamicCaptures` reads, so it exists
-        // before them.
+        // which `dynamicCaptures` borrows or takes, so it exists before
+        // them.
         _ = try b.beginReuseArg(.dynamic);
         const start: Builder.ErasedStart = .{
             .entry = b.entry_hole,
@@ -1914,19 +2674,25 @@ const Gen = struct {
         const worker = self.b.currentWorker().*;
         const key = values[0];
         const state = frame.args[0];
-        const result = if (scalarOf(program_, key_ty)) |scalar| blk: {
-            var buf: [40]u8 = undefined;
-            const method = std.fmt.bufPrint(&buf, "encode_key_{s}", .{@tagName(scalar)}) catch unreachable; // scalar names are short
-            const written = try self.callFormat(method, key_ty, &.{ self.encoding, key, state });
-            break :blk try self.injectTry(written.value, written.ty, worker.ret);
-        } else if (keyIsUnitTags(program_, key_ty)) blk: {
-            const text = try self.unitTagName(key, key_ty);
-            const written = try self.callFormat("encode_key_str", try self.strTy(), &.{ self.encoding, text, state });
-            break :blk try self.injectTry(written.value, written.ty, worker.ret);
-        } else blk: {
-            const started = try self.callFormat("encode_key_start", null, &.{ self.encoding, state });
-            const opened = try self.unwrap(started.value, started.ty, .{ .ret = worker.ret });
-            break :blk try self.callHelper(.encoder, key_ty, worker.ret, &.{ key, opened });
+        const result = switch (dictKeyRouteForKey(program_, self.familyIndex(), key_ty)) {
+            .scalar_key => blk: {
+                const scalar = scalarOf(program_, key_ty) orelse invariant("scalar dict key route had a non-scalar key");
+                var buf: [40]u8 = undefined;
+                const method = std.fmt.bufPrint(&buf, "encode_key_{s}", .{@tagName(scalar)}) catch unreachable; // scalar names are short
+                const written = try self.callFormat(method, key_ty, &.{ self.encoding, key, state });
+                break :blk try self.injectTry(written.value, written.ty, worker.ret);
+            },
+            .unit_tag_key => blk: {
+                const text = try self.unitTagName(key, key_ty);
+                const written = try self.callFormat("encode_key_str", try self.strTy(), &.{ self.encoding, text, state });
+                break :blk try self.injectTry(written.value, written.ty, worker.ret);
+            },
+            .codec_with_key_start => blk: {
+                const started = try self.callFormat("encode_key_start", null, &.{ self.encoding, state });
+                const opened = try self.unwrap(started.value, started.ty, .{ .ret = worker.ret });
+                break :blk try self.callHelper(.encoder, key_ty, worker.ret, &.{ key, opened });
+            },
+            .none => invariant("generated dict encoder key had .none dict_key_route"),
         };
         try self.ret(result);
         try self.finishErased(frame);
@@ -2200,7 +2966,7 @@ const Gen = struct {
                 after_entry = parsed.rest;
             },
             .dict => |dict| {
-                const key = try self.parseKey(dict.key, entry_state, ret_ty);
+                const key = try self.parseKey(container_ty, dict.key, entry_state, ret_ty);
                 const separated = try self.callFormat("parse_dict_after_key", container_ty, &.{ self.encoding, key.rest });
                 const value_state = try self.unwrap(separated.value, separated.ty, on_err);
                 const parsed = try self.parseWith(dict.value, value_state, ret_ty, on_err);
@@ -2238,38 +3004,43 @@ const Gen = struct {
         return appended;
     }
 
-    /// A dict key: a key string for scalars and payload-free tag unions,
-    /// otherwise the key's own parser after `parse_key_start`.
-    fn parseKey(self: *Gen, key_ty: TypeId, state: LocalId, ret_ty: TypeId) Allocator.Error!Parsed {
+    /// A dict key: routed explicitly by the checker's `dict_key_route`.
+    fn parseKey(self: *Gen, dict_ty: TypeId, key_ty: TypeId, state: LocalId, ret_ty: TypeId) Allocator.Error!Parsed {
         const program_ = self.program();
         const on_err: OnErr = .{ .ret = ret_ty };
-        if (scalarOf(program_, key_ty)) |scalar| {
-            var buf: [40]u8 = undefined;
-            const result = try self.callFormat(scalarMethod(&buf, "parse_key_", scalar), key_ty, &.{ self.encoding, state });
-            return try self.unwrapParsed(result.value, result.ty, on_err);
+        switch (dictKeyRoute(program_, self.familyIndex(), dict_ty)) {
+            .scalar_key => {
+                const scalar = scalarOf(program_, key_ty) orelse invariant("scalar dict key route had a non-scalar key");
+                var buf: [40]u8 = undefined;
+                const result = try self.callFormat(scalarMethod(&buf, "parse_key_", scalar), key_ty, &.{ self.encoding, state });
+                return try self.unwrapParsed(result.value, result.ty, on_err);
+            },
+            .unit_tag_key => {
+                const result = try self.callFormat("parse_key_str", try self.strTy(), &.{ self.encoding, state });
+                const parsed = try self.unwrapParsed(result.value, result.ty, on_err);
+                const tags = try self.b.allocator.dupe(types.Tag, unionTags(program_, key_ty));
+                defer self.b.allocator.free(tags);
+                const merged = try self.merge(key_ty);
+                for (tags) |tag_info| {
+                    const literal = try self.b.strLiteral(program_.store.nameText(tag_info.name));
+                    const matches = try self.lowLevelLayout(.str_is_eq, &.{ parsed.value, literal }, .bool);
+                    const miss = try self.branchIf(matches);
+                    try self.jump(merged.id, &.{merged.param}, &.{try self.b.buildTag(key_ty, tag_info.name, &.{})});
+                    self.b.hole = miss;
+                }
+                // A name no tag has is the one key failure the codec detects.
+                const invalid = try self.callFormat("invalid_value", null, &.{ self.encoding, parsed.rest });
+                try self.failWith(invalid.value, invalid.ty, on_err);
+                self.b.hole = merged.after;
+                return .{ .value = merged.param, .rest = parsed.rest };
+            },
+            .codec_with_key_start => {
+                const started = try self.callFormat("parse_key_start", key_ty, &.{ self.encoding, state });
+                const opened = try self.unwrap(started.value, started.ty, on_err);
+                return try self.parseWith(key_ty, opened, ret_ty, on_err);
+            },
+            .none => invariant("generated dict parser key had .none dict_key_route"),
         }
-        if (keyIsUnitTags(program_, key_ty)) {
-            const result = try self.callFormat("parse_key_str", try self.strTy(), &.{ self.encoding, state });
-            const parsed = try self.unwrapParsed(result.value, result.ty, on_err);
-            const tags = try self.b.allocator.dupe(types.Tag, unionTags(program_, key_ty));
-            defer self.b.allocator.free(tags);
-            const merged = try self.merge(key_ty);
-            for (tags) |tag_info| {
-                const literal = try self.b.strLiteral(program_.store.nameText(tag_info.name));
-                const matches = try self.lowLevelLayout(.str_is_eq, &.{ parsed.value, literal }, .bool);
-                const miss = try self.branchIf(matches);
-                try self.jump(merged.id, &.{merged.param}, &.{try self.b.buildTag(key_ty, tag_info.name, &.{})});
-                self.b.hole = miss;
-            }
-            // A name no tag has is the one key failure the codec detects.
-            const invalid = try self.callFormat("invalid_value", null, &.{ self.encoding, parsed.rest });
-            try self.failWith(invalid.value, invalid.ty, on_err);
-            self.b.hole = merged.after;
-            return .{ .value = merged.param, .rest = parsed.rest };
-        }
-        const started = try self.callFormat("parse_key_start", key_ty, &.{ self.encoding, state });
-        const opened = try self.unwrap(started.value, started.ty, on_err);
-        return try self.parseWith(key_ty, opened, ret_ty, on_err);
     }
 
     /// A tuple has a static arity: the format is told the element count.

@@ -285,6 +285,35 @@ pub fn targetRefcountFrame(target_word_size: u32) i64 {
     return if (target_word_size == 4) std.math.minInt(i32) else std.math.minInt(i64);
 }
 
+/// The refcount word of a `for` loop's step slot holding one reference
+/// (design.md "Loop Step Slots"): frame storage the loop owns, into which
+/// the call producing its iterator packs the step closure and each step
+/// repacks its successor. A slot holding `k` references has the word
+/// `REFCOUNT_FRAME + k`, so a slot is unique exactly when its word is this
+/// value, and its last release turns the word into `REFCOUNT_FRAME`: the
+/// release drops the capture and frees nothing.
+pub const REFCOUNT_SLOT_UNIQUE: isize = REFCOUNT_FRAME + 1;
+
+/// The largest number of references a slot may hold. A slot never leaves
+/// the loop that owns it, so it holds at most a handful; the bound keeps
+/// slot words far from every other refcount word, `POISON_VALUE` included.
+pub const SLOT_MAX_REFS: isize = 1 << 15;
+
+/// Whether `refcount` is the word of a slot holding at least one reference.
+pub inline fn rcSlot(refcount: isize) bool {
+    return refcount > REFCOUNT_FRAME and refcount <= REFCOUNT_FRAME + SLOT_MAX_REFS;
+}
+
+/// `REFCOUNT_SLOT_UNIQUE` for a target whose words are `target_word_size`
+/// bytes.
+pub fn targetRefcountSlotUnique(target_word_size: u32) i64 {
+    return targetRefcountFrame(target_word_size) + 1;
+}
+
+comptime {
+    std.debug.assert(!rcSlot(POISON_VALUE));
+}
+
 /// Low bits of a refcounted data pointer that may carry tag bits (for example a
 /// recursive tag union's tag id). They are cleared before locating the refcount.
 pub const DATA_PTR_TAG_MASK: usize = targetDataPtrTagMask(@sizeOf(usize));

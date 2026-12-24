@@ -130,10 +130,7 @@ test "linked Boxy CTFE roots omit unrelated workers while both producer modes ex
     });
     defer producer.lir_result.deinit();
     defer static_data_exports.deinitStaticData(allocator, producer.static_data);
-    for (producer.lir_result.exported_procs.items) |proc| {
-        const identity = producer.lir_result.store.getProcSpec(proc).identity;
-        _ = try interfaces.putProc(&producer.lir_result.store, proc, producer.lir_result.boxy_table_needs.get(identity) orelse &.{}, producer.lir_result.boxy_exports.get(identity).?);
-    }
+    try interfaces.putUnit(&producer.lir_result);
 
     // Identify the worker from the checked declaration, independently of the
     // lowering's export inventory. Its generic argument also requires a table
@@ -148,7 +145,8 @@ test "linked Boxy CTFE roots omit unrelated workers while both producer modes ex
         if (std.mem.eql(u8, library.canonical_names.exportNameText(name), "used")) break template.template_id;
     } else return error.TestUnexpectedResult;
     const used_identity = lir.CheckedPipeline.boxyTemplateWorkerIdentity(names.of(&library_view), library_view.templateName(used_template));
-    const roots = library.root_requests.compile_time_requests.items();
+    const roots = try library.root_requests.compileTimeRequests().toOwnedSlice(std.testing.allocator);
+    defer std.testing.allocator.free(roots);
     try std.testing.expect(roots.len != 0);
 
     const Case = struct {
