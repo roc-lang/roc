@@ -542,7 +542,7 @@ pub const Writer = struct {
     // names a function's template and a nominal's plan rather than copying
     // them.
     comptime {
-        if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(StoreFrame) == 88);
+        if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(StoreFrame) == 96);
     }
 
     fn storeValue(
