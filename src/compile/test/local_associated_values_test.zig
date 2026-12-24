@@ -361,3 +361,136 @@ test "local associated values: a rejected method and a value declared between me
         , .{ .allow_user_errors = true, .specialization_strategy = strategy });
     }
 }
+
+test "local associated values: an imported function returns a value whose method uses a local name for a function" {
+    try harness.expectAppWithModulesSucceedsUnderEveryStrategy(
+        \\held = Lib.wrapped(3.U64)
+        \\
+        \\equal : a, a -> Bool where [a.is_eq : a, a -> Bool]
+        \\equal = |a, b| a == b
+        \\
+        \\main! = |_args| {
+        \\    (p, q) = Lib.wrapped(4.U64)
+        \\    if (equal(p, p), equal(p, q), equal([p, q], [p, q]), equal(held.0, held.1)) == (True, False, True, False) { Ok({}) } else { Err(Exit(1)) }
+        \\}
+    , &.{.{ .name = "Lib", .source =
+        \\Lib := [].{
+        \\    wrapped = |x| {
+        \\        wrap = |v| [v]
+        \\        name = wrap
+        \\        T := [T(U64)].{
+        \\            is_eq = |a, b| T.key(a) == T.key(b)
+        \\            key = |t| match t { T(n) => (wrap(n), name("s"), T.size(["q"])) }
+        \\            size = List.len
+        \\        }
+        \\        (T.T(x), T.T(x + 1))
+        \\    }
+        \\}
+    }});
+}
+
+test "local associated values: an imported generic function's method calls itself by name" {
+    try harness.expectAppWithModulesSucceedsUnderEveryStrategy(
+        \\main! = |_args| if (Lib.poly("a"), Lib.poly(2.U8)) == (3, 3) { Ok({}) } else { Err(Exit(1)) }
+    , &.{.{ .name = "Lib", .source =
+        \\Lib := [].{
+        \\    poly : a -> U64
+        \\    poly = |x| {
+        \\        T := [T(a)].{
+        \\            step : T, U64 -> U64
+        \\            step = |t, n| if n == 0 { 0 } else { T.step(t, n - 1) + 1 }
+        \\        }
+        \\        T.step(T.T(x), 3)
+        \\    }
+        \\}
+    }});
+}
+
+test "local associated values: an imported generic function's methods dispatch to each other" {
+    try harness.expectAppWithModulesSucceedsUnderEveryStrategy(
+        \\main! = |_args| if (Lib.poly("a"), Lib.poly(2.U8)) == (3, 3) { Ok({}) } else { Err(Exit(1)) }
+    , &.{.{ .name = "Lib", .source =
+        \\Lib := [].{
+        \\    poly : a -> U64 where [a.is_eq : a, a -> Bool]
+        \\    poly = |x| {
+        \\        T := [T(a)].{
+        \\            step : T, U64 -> U64
+        \\            step = |t, n| if n == 0 { 0 } else { t.next(n) }
+        \\            next = |t, n| T.step(t, n - 1) + 1
+        \\        }
+        \\        t = T.T(x)
+        \\        if t.step(0) == 0 { t.step(3) } else { 9 }
+        \\    }
+        \\}
+    }});
+}
+
+test "local associated values: a method dispatches to an annotated method declared after it" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\poly : a -> (U64, Str)
+        \\poly = |x| {
+        \\    T := [T(a)].{
+        \\        step : T, U64 -> (U64, Str)
+        \\        step = |t, n| (t.next(n), t.next("s"))
+        \\        next : T, b -> b
+        \\        next = |_, n| n
+        \\    }
+        \\    T.step(T.T(x), 3)
+        \\}
+        \\
+        \\main! = |_args| if (poly("a"), poly(2.U8)) == ((3, "s"), (3, "s")) { Ok({}) } else { Err(Exit(1)) }
+    );
+}
+
+test "local associated values: methods of a generic function's type call each other in a cycle" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\poly : a -> U64
+        \\poly = |x| {
+        \\    T := [T(a)].{
+        \\        step : T, U64 -> U64
+        \\        step = |t, n| if n == 0 { 0 } else { T.next(t, n) }
+        \\        next = |t, n| T.step(t, n - 1) + 1
+        \\    }
+        \\    t = T.T(x)
+        \\    t.step(3)
+        \\}
+        \\
+        \\main! = |_args| if (poly("a"), poly(2.U8)) == (3, 3) { Ok({}) } else { Err(Exit(1)) }
+    );
+}
+
+test "local associated values: annotated methods in a cycle use each other at several types" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\poly : a -> List(Str)
+        \\poly = |x| {
+        \\    T := [T(a)].{
+        \\        first : T, U64, b, (b -> Str) -> List(Str)
+        \\        first = |t, n, v, show| if n == 0 { [show(v)] } else { List.concat(T.second(t, n - 1, 1.U8, |b| Str.inspect(b)), T.second(t, n - 1, v, show)) }
+        \\        second : T, U64, c, (c -> Str) -> List(Str)
+        \\        second = |t, n, v, show| if n == 0 { [show(v)] } else { T.first(t, n - 1, v, show) }
+        \\    }
+        \\    T.first(T.T(x), 1, "s", |s| s)
+        \\}
+        \\
+        \\main! = |_args| if (poly("a"), poly(2.U8)) == (["1", "s"], ["1", "s"]) { Ok({}) } else { Err(Exit(1)) }
+    );
+}
+
+test "local associated values: a dispatch gives an unannotated method a type that holds its generic function's variable" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\poly : a -> Str where [a.is_eq : a, a -> Bool]
+        \\poly = |x| {
+        \\    T := [T(a)].{
+        \\        is_eq : T, T -> Bool
+        \\        is_eq = |T(p), T(q)| p == q
+        \\        to_inspect : T -> Str
+        \\        to_inspect = |t| "T(${t.show(1)})"
+        \\        show = |t, n| if n == 0 { "done" } else { t.show(n - 1) }
+        \\    }
+        \\    t = T.T(x)
+        \\    Str.inspect((t, [t], t == t))
+        \\}
+        \\
+        \\main! = |_args| if (poly("a"), poly(2.U8)) == ("(T(done), [T(done)], True)", "(T(done), [T(done)], True)") { Ok({}) } else { Err(Exit(1)) }
+    );
+}

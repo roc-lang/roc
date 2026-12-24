@@ -1093,6 +1093,13 @@ pub const ModuleIndex = struct {
     };
 };
 
+/// Whether an expression of this kind is only the name of a binding, of this
+/// module or another one.
+pub fn isBindingLookup(kind: std.meta.Tag(can.CIR.Expr)) bool {
+    return kind == .e_lookup_local or kind == .e_lookup_external or
+        kind == .e_lookup_required or kind == .e_lookup_associated_resolved;
+}
+
 /// Whether `pattern = expr` binds an exact procedure alias, local or top
 /// level (design.md "Procedure Aliases").
 pub fn bindsProcedureAlias(env: *const ModuleEnv, pattern: PatternId, expr: ExprId) bool {
@@ -1107,10 +1114,7 @@ pub fn bindsProcedureAlias(env: *const ModuleEnv, pattern: PatternId, expr: Expr
 /// way a use lowers the lookup at the use's own instantiation; the
 /// declaration computes nothing.
 pub fn bindsLocalSchemeAlias(env: *const ModuleEnv, pattern: PatternId, expr: ExprId) bool {
-    const rhs_kind = env.store.exprKind(expr);
-    const is_lookup = rhs_kind == .e_lookup_local or rhs_kind == .e_lookup_external or
-        rhs_kind == .e_lookup_required or rhs_kind == .e_lookup_associated_resolved;
-    return is_lookup and env.store.patternKind(pattern) == .assign and
+    return isBindingLookup(env.store.exprKind(expr)) and env.store.patternKind(pattern) == .assign and
         env.nodeIsBindingScheme(ModuleEnv.nodeIdxFrom(pattern));
 }
 
@@ -1126,10 +1130,7 @@ pub fn bindsDestructuredSchemeAlias(env: *const ModuleEnv, pattern: PatternId, e
 
 /// Whether `pattern = expr` takes a looked-up value apart.
 pub fn destructuresLookup(env: *const ModuleEnv, pattern: PatternId, expr: ExprId) bool {
-    const rhs_kind = env.store.exprKind(expr);
-    const is_lookup = rhs_kind == .e_lookup_local or rhs_kind == .e_lookup_external or
-        rhs_kind == .e_lookup_required or rhs_kind == .e_lookup_associated_resolved;
-    return is_lookup and env.store.patternKind(pattern) != .assign;
+    return isBindingLookup(env.store.exprKind(expr)) and env.store.patternKind(pattern) != .assign;
 }
 
 fn dedupeSorted(list: *std.ArrayList(u32)) void {

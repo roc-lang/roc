@@ -239,7 +239,12 @@ pub const LirLoweringOptions = struct {
     /// The allocator checking and lowering run on, for tests that measure
     /// the memory lowering holds. Null uses `std.testing.allocator`.
     allocator: ?std.mem.Allocator = null,
+    /// Modules beside the app, each imported by name ahead of the app's body.
+    modules: []const AppModule = &.{},
 };
+
+/// A module of an app: its name, and the source of the file `<name>.roc`.
+pub const AppModule = struct { name: []const u8, source: []const u8 };
 
 /// Lower an app whose body is `app_body` (everything after the platform header
 /// and the echo wiring) to LIR. Reaching the end without a panic means the
@@ -409,8 +414,14 @@ fn expectAppRuns(comptime leaks: Leaks) LoweredInspectFn {
 /// Lower the app under each specialization strategy and run it, expecting it to
 /// exit zero and to leak nothing.
 pub fn expectAppSucceedsUnderEveryStrategy(app_body: []const u8) LowerToLirHarnessError!void {
+    try expectAppWithModulesSucceedsUnderEveryStrategy(app_body, &.{});
+}
+
+/// `expectAppSucceedsUnderEveryStrategy`, for an app that imports modules of
+/// its own.
+pub fn expectAppWithModulesSucceedsUnderEveryStrategy(app_body: []const u8, modules: []const AppModule) LowerToLirHarnessError!void {
     for (std.enums.values(base.SpecializationStrategy)) |strategy| {
-        try runLoweredInspection(app_body, .{ .specialization_strategy = strategy }, expectAppRuns(.none));
+        try runLoweredInspection(app_body, .{ .specialization_strategy = strategy, .modules = modules }, expectAppRuns(.none));
     }
 }
 
@@ -1240,14 +1251,24 @@ fn runToLirInspected(
         "\nauxiliary! = |arg| {\n    named_local = arg\n    named_local\n}\n"
     else
         "";
+    var module_imports: std.ArrayList(u8) = .empty;
+    defer module_imports.deinit(gpa);
+    for (opts.modules) |module| {
+        const file_name = try std.fmt.allocPrint(gpa, "{s}.roc", .{module.name});
+        defer gpa.free(file_name);
+        try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = file_name, .data = module.source });
+        try module_imports.appendSlice(gpa, "import ");
+        try module_imports.appendSlice(gpa, module.name);
+        try module_imports.append(gpa, '\n');
+    }
     const synthetic_source = try std.fmt.allocPrint(
         gpa,
         "app [{s}] {{ pf: platform \"./.roc_echo_platform/main.roc\" }}\n\n" ++
-            "import pf.Echo\n\n" ++
+            "import pf.Echo\n{s}\n" ++
             "echo! = |msg| Echo.line!(msg)\n\n" ++
             "{s}\n" ++
             "{s}",
-        .{ app_exports, auxiliary_source, app_body },
+        .{ app_exports, module_imports.items, auxiliary_source, app_body },
     );
     defer gpa.free(synthetic_source);
     try tmp_dir.dir.writeFile(std.testing.io, .{

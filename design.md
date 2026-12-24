@@ -6971,6 +6971,20 @@ counts, lambda bodies included. A block's statements are checked, evaluated and
 lowered in that one order, so no later stage meets a statement that names an
 associated value ahead of its binding.
 
+A method can still be checked before one it refers to: methods may name each
+other in a cycle, and a dispatch names no method for the order to follow. Such
+a use reaches the unchecked method as it would one in flight. On entering the
+block, checking gives each associated binding's pattern the block's rank and
+predeclares the scheme of each function whose annotation has no `_`
+(`declareUncheckedLocalMethod`). A use of an annotated function instantiates
+that scheme (Predeclared Scheme Uses), and a use of an unannotated one shares
+its pattern's variable, which the function's own statement then checks at the
+types those uses gave it. Because the variable has the block's rank from the
+start, sharing it never lowers a variable of the block below the enclosing
+function's boundary, so the enclosing function generalizes as if the methods
+had been written in the other order. Every use of a method of a body-local type,
+by name or by dispatch, relates to its pattern's variable.
+
 Functions may name each other in a cycle. Associated values that are not
 functions may not, and each value in such a cycle is reported as a circular
 value definition, like a top-level one. Unlike at the top level, a reference
@@ -7265,7 +7279,10 @@ records the use against its own scheme, and the target's boundary relates
 it, while the using definition is still open. Second, a use of a binding
 whose group is on the group stack is related by that group's boundary, so
 its copies are pinned at that boundary's rank, as a deferred dispatch
-obligation's vars are pinned at the boundary that resolves it. Nothing
+obligation's vars are pinned at the boundary that resolves it. A method of a
+body-local type has no group, so a use of one that is not checked yet waits
+for its body the same way, with its copies pinned at the rank of the block
+that declares the type, which the use is nested in. Nothing
 nested inside the boundary generalizes them first: neither a local definition
 in the binding's own body nor a group checked at the boundary whose
 definitions refer back to the binding, as a method `get` that a function
@@ -9650,7 +9667,14 @@ its own procedure template (`ProcBaseKind.promoted_local`), and its pattern's
 scheme; references resolve to `promoted_top_level_proc`, so it specializes
 exactly like a top-level procedure. Hoisting treats a lookup of it as known, so
 a top-level-equivalent call through a local helper is selected as a hoisted
-root. Lexically context-dependent local procedures are unchanged. A method
+root. Lexically context-dependent local procedures are unchanged. In a module that
+declares a method in a function body, a local binding that is only a name for
+another binding (Methods Never Capture) joins the same fixpoint: it qualifies
+when its annotation is not contextual and what it names is a top-level or
+imported binding, or a binding that qualifies. So a function that refers to a
+function through a local name is promoted exactly when it would be if it named
+the function itself. The name itself is never promoted, since it has no
+procedure: each use of it lowers what it names. A method
 declared by a type in a function body is such a local binding: the method
 registry resolves its dispatch target to the promoted template when checking
 promoted it, and to the local procedure otherwise. A dispatch whose selected
@@ -9798,7 +9822,8 @@ context variables (`NominalDecl.formals`, the last `flags.context_len` of
 them), and its template application, built when the declaration is
 generated, lists the context variables themselves after its header's. An
 instance of a body-local declaration's template shares the context variables
-rather than copying them (`typeDeclTemplateContext`), so every application
+rather than copying them (`typeDeclTemplateContext`), and so does the scheme predeclared from a local function's annotation that
+names the type (`collectEnclosingRigidVars`), so every application
 inside the body means the body's own variables, and an application inside the
 declaration's own backing lists them too. Opening an application's backing
 substitutes its trailing arguments for the context formals by variable, as it
@@ -9832,8 +9857,12 @@ favor of the escape's report.
 
 Once every body is checked, `finalizeLocalTypeContexts` makes each candidate
 enclosing a recorded reference to a type with a context contextual from the
-shallowest of its variables, and records the binding that owns each context
-variable of a nominal declaration (`local_type_context_owners`).
+shallowest of its variables. A function's settled type can hold such a type
+that nothing in the function names, when another method's use decided its
+parameter types (Associated Values Of Body-Local Types), so it also makes each
+candidate whose own type holds one contextual
+(`markCandidatesHoldingLocalTypes`). It then records the binding that owns
+each context variable of a nominal declaration (`local_type_context_owners`).
 
 Checked output reads the arguments as they are. A nominal use of such a
 declaration lists, after its own arguments, its context arguments, and its
@@ -9857,14 +9886,18 @@ another module resolves it at its own instantiation of the scheme, and its
 evidence selects methods of the type, which are local procedures of the
 declaring module. Method lookup across checked views therefore returns a
 local procedure target of an imported module like any other target
-(`lookupCheckedMethodTarget`); the target names its declaring module
-(`MethodTarget.module_idx`), and both backends build the procedure in that
+(`lookupCheckedMethodTarget`); the target names its declaring module by
+checked-module digest (`LocalProcedureMethodTarget.module`), and both backends build the procedure in that
 module, from the declaration context of the call instance of the declaring
 function whose dictionaries the caller is building, or of the instance a
 scheme handing the requirement on instantiates it at (Sealed Result Rows),
 while reading the
-dispatch's evidence and substitution in the caller's view. Monotype resolves
-the target's view by that module index (`moduleForModuleIdx`); Boxy lowers
+dispatch's evidence and substitution in the caller's view. A module index
+(`MethodTarget.module_idx`) cannot name it: each module numbers its own
+imports, so an index means nothing outside the checking session that assigned
+it. Monotype resolves the target's view by the digest (`moduleForDigest`), and
+publication projects the target's callable type from that module's checked
+types when it is not the module being published; Boxy lowers
 the procedure's value with its declaring module's view and switches back to
 the caller's view to read the evidence (`localMethodValue`,
 `localProcInstanceValue`). The instantiated context arguments give the

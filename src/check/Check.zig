@@ -771,14 +771,14 @@ annotation_generation_is_retainable: bool = false,
 /// (`instantiateVarPolarized`).
 retainable_generation_shared_roots: std.ArrayListUnmanaged(Var) = .empty,
 /// Backing storage for `PendingPredeclaredSchemeUse.fresh` and
-/// `WaitingPredeclaredDispatchUse.fresh`: one use's copies of its predeclared
+/// `WaitingPredeclaredUse.fresh`: one use's copies of its predeclared
 /// scheme's identity slots, in `appendPredeclaredUseFreshVars` layout. Reclaimed
 /// once no pending or waiting use remains.
 predeclared_use_fresh_vars: std.ArrayListUnmanaged(Var) = .empty,
 /// Dispatch uses of an annotated method whose body has not generated its
 /// annotation yet. Each is recorded against the method's own scheme when that
 /// body generates its annotation (`recordPredeclaredBodySlots`).
-waiting_predeclared_dispatch_uses: std.ArrayListUnmanaged(WaitingPredeclaredDispatchUse) = .empty,
+waiting_predeclared_uses: std.ArrayListUnmanaged(WaitingPredeclaredUse) = .empty,
 /// Uses of a predeclared scheme whose binding has not published its own
 /// scheme yet. Each is related to the published scheme by the boundary that
 /// publishes it (`relatePendingPredeclaredUsesOf`); see design.md "Predeclared
@@ -788,10 +788,16 @@ pending_predeclared_use_relations: std.ArrayListUnmanaged(PendingPredeclaredUseR
 /// no relation is pending.
 predeclared_relation_vars: std.ArrayListUnmanaged(Var) = .empty,
 /// The block-local (`s_decl`) analogue of `predeclared_scheme_vars`, keyed by
-/// pattern and live only while the local def is in flight (entries are
-/// removed when the statement finishes). The value is the def's annotation,
+/// pattern and live from the local def's predeclaration until its statement
+/// finishes: a method of a body-local type is predeclared when its block is
+/// entered, any other function when its own statement is reached. The value is the def's annotation,
 /// whose `predeclared_slots` entry holds the scheme.
 predeclared_local_annotations: collections.DenseMapUnmanaged(CIR.Pattern.Idx, CIR.Annotation.Idx) = .empty,
+/// Methods of the types declared in the blocks being checked whose own
+/// statements are not checked yet, by pattern. A method checked earlier can
+/// name one of them in a cycle or dispatch to one, and reaches it as it would
+/// a method in flight (design.md "Associated Values Of Body-Local Types").
+unchecked_local_methods: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty,
 /// Predeclared schemes that share live vars with their definition, keyed by
 /// the scheme var: annotations with `_` inference holes (predeclared at
 /// their recursive group's start), whose live annotation hole vars every use
@@ -1210,9 +1216,12 @@ hoist_guarded_exprs: std.AutoHashMapUnmanaged(CIR.Expr.Idx, void) = .{},
 selected_hoisted_roots: std.ArrayListUnmanaged(hoist_roots.SelectedHoistedRoot) = .empty,
 /// Local function bindings whose right-hand side is a lambda or closure,
 /// keyed by binding pattern: the candidates for promotion to procedures of
-/// their own (`hoist_roots.PromotedLocalProcedure`). Checking marks a
-/// candidate contextual when its lambda refers to a type variable or a type
-/// declaration of an enclosing function.
+/// their own (`hoist_roots.PromotedLocalProcedure`). In a module that declares
+/// a method in a function body, the local bindings that only name another
+/// binding are here too: none is promoted, but a function that refers to one
+/// is promoted only when what it names allows it. Checking marks a candidate
+/// contextual when its right-hand side or annotation refers to a type
+/// variable or a type declaration of an enclosing function.
 local_procedure_candidates: collections.DenseMapUnmanaged(CIR.Pattern.Idx, LocalProcedureCandidate) = .empty,
 /// Binding patterns of the candidates whose declarations are being checked,
 /// innermost last.
@@ -2175,10 +2184,11 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .annotation_generation_is_retainable = .lexical,
     .retainable_generation_shared_roots = .scratch,
     .predeclared_use_fresh_vars = .keyed,
-    .waiting_predeclared_dispatch_uses = .boundary,
+    .waiting_predeclared_uses = .boundary,
     .pending_predeclared_use_relations = .boundary,
     .predeclared_relation_vars = .keyed,
     .predeclared_local_annotations = .lexical,
+    .unchecked_local_methods = .lexical,
     .hole_shared_schemes = .keyed,
     .hole_shared_vars = .keyed,
     .suppress_generalize_expr = .lexical,
@@ -3755,7 +3765,7 @@ const GroupFrame = struct {
     /// targets, early annotated uses are a stack-owned suffix and must be
     /// replayed before this frame generalizes.
     pending_predeclared_uses_top: usize,
-    /// `waiting_predeclared_dispatch_uses` length on entry: entries at or
+    /// `waiting_predeclared_uses` length on entry: entries at or
     /// above this index belong to this frame (recorded while it was the
     /// innermost frame, or left by a frame nested in it), and each of its
     /// generalization boundaries checks their targets' unchecked groups
@@ -3785,15 +3795,17 @@ comptime {
     if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(PendingPredeclaredSchemeUse) == 36);
 }
 
-/// A dispatch use of an annotated method whose body has not generated its
-/// annotation yet, waiting in `waiting_predeclared_dispatch_uses` to be
-/// recorded against the method's own scheme.
-const WaitingPredeclaredDispatchUse = struct {
-    /// The annotated method the use dispatched to, and its annotation.
-    target_def: CIR.Def.Idx,
+/// A use of an annotated method whose body has not generated its annotation
+/// yet, waiting in `waiting_predeclared_uses` to be recorded against the
+/// method's own scheme.
+const WaitingPredeclaredUse = struct {
+    /// The top-level definition of the method, or null for a method of a type
+    /// declared in a function body.
+    target_def: ?CIR.Def.Idx,
     annotation: CIR.Annotation.Idx,
+    slot: ModuleEnv.SchemeUseRecord.Slot,
     node_idx: u32,
-    constraint_fn_var: Var,
+    slot_data: u32,
     scheme_root: Var,
     record_policy: PredeclaredRecordPolicy,
     fresh: VarRange,
@@ -3852,6 +3864,9 @@ const PredeclaredSlots = struct {
     /// Whether the binding's own scheme is final: the boundary that publishes
     /// it has related every pending use, and a later use is related at once.
     published: bool = false,
+    /// For a block-local annotation, the rank of the block that declares its
+    /// binding.
+    block_rank: ?Rank = null,
     /// Set while the annotation's nodes still hold the generation the scheme
     /// was copied from, for the definition's body to take over
     /// (`takeOverRetainedAnnotation`): the pool entries of the classes that
@@ -4027,13 +4042,23 @@ const PendingComptimeCondition = struct {
 };
 
 const LocalProcedureCandidate = struct {
-    /// The binding's lambda or closure expression.
+    /// The binding's right-hand side.
     expr: CIR.Expr.Idx,
+    kind: Kind,
     /// The lambda refers to a type variable or a type declaration of an
     /// enclosing function, so it cannot become a procedure of its own.
     contextual: bool = false,
     /// Allocated only when a lookup relies on this candidate's promotion.
     dependency: ?HoistPromotionDependencyId = null,
+
+    const Kind = enum {
+        /// The right-hand side is a lambda or closure.
+        function,
+        /// The right-hand side is only the name of another binding. The
+        /// binding owns no value (`body_analyses.Builder.markLocalNames`), so
+        /// a function that refers to it depends on what it names.
+        name,
+    };
 };
 
 const HoistKnownValue = struct {
@@ -5586,11 +5611,20 @@ fn typeDeclHeaderArgs(self: *const Self, decl_idx: CIR.Statement.Idx) []const CI
     return self.cir.store.sliceTypeAnnos(self.cir.store.getTypeHeader(header).args);
 }
 
+/// Whether an unchecked expression of this kind is only the name of a
+/// binding: a lookup, or an associated lookup that checking resolves to one.
+fn exprMayNameBinding(kind: CIR.Expr.Kind) bool {
+    return body_analyses.isBindingLookup(kind) or
+        kind == .e_lookup_associated_local or kind == .e_lookup_associated;
+}
+
 /// Decide which local function candidates become procedures of their own. A
 /// candidate qualifies when it is not contextual, checked without error, and
 /// every local name it refers to from outside its lambda is itself a
 /// qualifying candidate; that rule is a greatest fixpoint, so recursive and
-/// mutually recursive local functions qualify together.
+/// mutually recursive local functions qualify together. A binding that only
+/// names another one qualifies by the same rule, and is not promoted: each
+/// use of it lowers what it names.
 fn finalizePromotedLocalProcedures(self: *Self) Allocator.Error!void {
     self.promoted_local_procedures.clearRetainingCapacity();
     self.promoted_local_procedure_patterns.clearRetainingCapacity();
@@ -5610,7 +5644,11 @@ fn finalizePromotedLocalProcedures(self: *Self) Allocator.Error!void {
         if (self.erroneous_value_exprs.contains(candidate.expr)) continue;
         if (self.hoistExprInvalidated(candidate.expr)) continue;
         const expr_kind = self.cir.store.exprKind(candidate.expr);
-        if (expr_kind != .e_lambda and expr_kind != .e_closure) continue;
+        const still_candidate = switch (candidate.kind) {
+            .function => expr_kind == .e_lambda or expr_kind == .e_closure,
+            .name => body_analyses.isBindingLookup(expr_kind),
+        };
+        if (!still_candidate) continue;
         try self.promoted_local_procedure_patterns.put(self.gpa, pattern, {});
     }
 
@@ -5630,6 +5668,13 @@ fn finalizePromotedLocalProcedures(self: *Self) Allocator.Error!void {
     var promoted = self.local_procedure_candidates.constIterator();
     while (promoted.next()) |entry| {
         if (!self.promoted_local_procedure_patterns.contains(entry.key_ptr.*)) continue;
+        switch (entry.value_ptr.kind) {
+            .function => {},
+            .name => {
+                _ = self.promoted_local_procedure_patterns.remove(entry.key_ptr.*);
+                continue;
+            },
+        }
         try self.promoted_local_procedures.append(self.gpa, .{ .pattern = entry.key_ptr.*, .expr = entry.value_ptr.expr });
     }
 
@@ -5699,6 +5744,32 @@ fn finalizeLocalTypeContexts(self: *Self) Allocator.Error!void {
         const frames = self.local_type_reference_frame_patterns.items[reference.frames.start .. reference.frames.start + reference.frames.len];
         for (frames[depth..]) |pattern| {
             if (self.local_procedure_candidates.getPtr(pattern)) |candidate| candidate.contextual = true;
+        }
+    }
+    try self.markCandidatesHoldingLocalTypes();
+}
+
+/// Make each candidate whose own type holds a body-local type with a context
+/// contextual. No reference inside such a function need name the type: an
+/// unannotated method that an earlier one dispatches to takes its parameter
+/// types from that dispatch (design.md "Associated Values Of Body-Local
+/// Types"). The type never leaves the functions its context belongs to
+/// (`rejectEscapingLocalTypes`), so they enclose the candidate.
+fn markCandidatesHoldingLocalTypes(self: *Self) Allocator.Error!void {
+    if (self.local_type_context_owners.items.len == 0) return;
+    var held: HeldNominalSearch = .{};
+    defer held.deinit(self.gpa);
+    var candidates = self.local_procedure_candidates.iterator();
+    while (candidates.next()) |entry| {
+        const candidate = entry.value_ptr;
+        if (candidate.contextual) continue;
+        try held.begin(self.gpa, ModuleEnv.varFrom(entry.key_ptr.*));
+        search: while (try held.next(self)) |decl| {
+            for (self.local_type_context_owners.items) |owner| {
+                if (owner.decl != decl) continue;
+                candidate.contextual = true;
+                break :search;
+            }
         }
     }
 }
@@ -6247,27 +6318,57 @@ fn appendTypeChildren(self: *Self, content: types_mod.Content, stack: *std.Array
     }
 }
 
+/// Finds the nominal types of this module that a type holds. One search walks
+/// many types in turn without clearing its map between them.
+const HeldNominalSearch = struct {
+    stack: std.ArrayList(Var) = .empty,
+    /// The walk that last visited each type node.
+    visited_by: collections.DenseMapUnmanaged(Var, u32) = .empty,
+    walks: u32 = 0,
+
+    fn deinit(search: *HeldNominalSearch, gpa: Allocator) void {
+        search.stack.deinit(gpa);
+        search.visited_by.deinit(gpa);
+    }
+
+    fn begin(search: *HeldNominalSearch, gpa: Allocator, root: Var) Allocator.Error!void {
+        search.walks += 1;
+        search.stack.clearRetainingCapacity();
+        try search.stack.append(gpa, root);
+    }
+
+    /// The declaration of the next such type, or null once there is none.
+    fn next(search: *HeldNominalSearch, checker: *Self) Allocator.Error!?CIR.Statement.Idx {
+        while (search.stack.pop()) |pending| {
+            const resolved = checker.types.resolveVar(pending);
+            const visit = try search.visited_by.getOrPut(checker.gpa, resolved.var_);
+            if (visit.found_existing and visit.value_ptr.* == search.walks) continue;
+            visit.value_ptr.* = search.walks;
+            try checker.appendTypeChildren(resolved.desc.content, &search.stack);
+            if (resolved.desc.content != .structure or resolved.desc.content.structure != .nominal_type) continue;
+            const nominal = resolved.desc.content.structure.nominal_type;
+            if (nominal.origin_module != checker.cir.selfModuleIdentity()) continue;
+            return @fromBackingInt(nominal.sourceDeclOptional() orelse continue);
+        }
+        return null;
+    }
+};
+
 /// Judges bindings for `rejectEscapingLocalTypes`: a binding may not hold a
 /// body-local type with a context unless the body of a binding that owns one
 /// of its context variables encloses it (`inside`).
 const LocalTypeEscapeJudge = struct {
     checker: *Self,
-    self_module: base.ModuleIdentity.Idx,
     /// The owners whose bodies enclose the binding being judged.
     inside: std.ArrayList(CIR.Pattern.Idx) = .empty,
-    stack: std.ArrayList(Var) = .empty,
-    /// The judgment (plus one) that last visited each type node, so each
-    /// binding's type is walked once without clearing the map between them.
-    visited_by: collections.DenseMapUnmanaged(Var, u32) = .empty,
-    judgments: u32 = 0,
+    held: HeldNominalSearch = .{},
     /// The local types that escaped, whose methods are rejected.
     escaped: collections.DenseMapUnmanaged(CIR.Statement.Idx, void) = .empty,
 
     fn deinit(judge: *LocalTypeEscapeJudge) void {
         const gpa = judge.checker.gpa;
         judge.inside.deinit(gpa);
-        judge.stack.deinit(gpa);
-        judge.visited_by.deinit(gpa);
+        judge.held.deinit(gpa);
         judge.escaped.deinit(gpa);
     }
 
@@ -6287,29 +6388,14 @@ const LocalTypeEscapeJudge = struct {
         const pattern_var = ModuleEnv.varFrom(pattern);
         if (checker.types.resolveVar(pattern_var).desc.content == .err) return false;
         const owners = checker.local_type_context_owners.items;
-        judge.judgments += 1;
-        const visit_mark = judge.judgments;
-        judge.stack.clearRetainingCapacity();
-        try judge.stack.append(gpa, pattern_var);
-        const escaping: usize = search: while (judge.stack.pop()) |pending| {
-            const resolved = checker.types.resolveVar(pending);
-            const visit = try judge.visited_by.getOrPut(gpa, resolved.var_);
-            if (visit.found_existing and visit.value_ptr.* == visit_mark) continue;
-            visit.value_ptr.* = visit_mark;
-            if (resolved.desc.content == .structure and resolved.desc.content.structure == .nominal_type) {
-                const nominal = resolved.desc.content.structure.nominal_type;
-                if (nominal.origin_module == judge.self_module) {
-                    if (nominal.sourceDeclOptional()) |statement| {
-                        for (owners, 0..) |entry, entry_index| {
-                            if (@backingInt(entry.decl) != statement) continue;
-                            for (judge.inside.items) |inside| {
-                                if (inside == entry.owner) break;
-                            } else break :search entry_index;
-                        }
-                    }
-                }
+        try judge.held.begin(gpa, pattern_var);
+        const escaping: usize = search: while (try judge.held.next(checker)) |decl| {
+            for (owners, 0..) |entry, entry_index| {
+                if (entry.decl != decl) continue;
+                for (judge.inside.items) |inside| {
+                    if (inside == entry.owner) break;
+                } else break :search entry_index;
             }
-            try checker.appendTypeChildren(resolved.desc.content, &judge.stack);
         } else return false;
         const entry = owners[escaping];
 
@@ -6436,7 +6522,7 @@ fn rejectEscapingLocalTypes(self: *Self) Allocator.Error!void {
     if (owners.len == 0) return;
     const gpa = self.gpa;
 
-    var judge: LocalTypeEscapeJudge = .{ .checker = self, .self_module = self.cir.selfModuleIdentity() };
+    var judge: LocalTypeEscapeJudge = .{ .checker = self };
     defer judge.deinit();
 
     // A top-level definition is inside no function body.
@@ -6970,9 +7056,8 @@ const LocalFunctionCaptures = struct {
     /// The right-hand side of a function-like local binding.
     fn functionLikeExpr(self: *LocalFunctionCaptures, pattern: CIR.Pattern.Idx) Allocator.Error!?CIR.Expr.Idx {
         const expr = (try self.checker.localDeclExprForPattern(pattern)) orelse return null;
-        const data_kind = self.checker.cir.store.exprKind(expr);
-        const function_like = data_kind == .e_lambda or data_kind == .e_closure or data_kind == .e_lookup_local or
-            data_kind == .e_lookup_external or data_kind == .e_lookup_associated_resolved or data_kind == .e_lookup_required;
+        const kind = self.checker.cir.store.exprKind(expr);
+        const function_like = kind == .e_lambda or kind == .e_closure or body_analyses.isBindingLookup(kind);
         return if (function_like) expr else null;
     }
 
@@ -7620,7 +7705,7 @@ fn noteHoistDispatchDependency(self: *Self, receiver_var: Var, method_name: Iden
     if (!try self.moduleDeclaresLocalMethods()) return;
     if (try self.receiverLocalProcedureMethod(receiver_var, method_name)) |pattern| {
         if (self.local_procedure_candidates.getPtr(pattern)) |candidate| {
-            if (!candidate.contextual) {
+            if (candidate.kind == .function and !candidate.contextual) {
                 try self.noteHoistProcedureDependency(pattern, candidate);
                 return;
             }
@@ -13856,7 +13941,7 @@ fn finalizeBindingSchemeNodes(self: *Self) Allocator.Error!void {
 /// still be waiting for a body. Debug builds also confirm that no record names
 /// a predeclared scheme as its root.
 fn verifyPredeclaredSchemeUsesRecorded(self: *Self) Allocator.Error!void {
-    if (self.waiting_predeclared_dispatch_uses.items.len != 0) {
+    if (self.waiting_predeclared_uses.items.len != 0) {
         base.invariant("type checker invariant violated: a dispatch use of a predeclared scheme was never recorded", .{});
     }
     if (builtin.mode != .debug) return;
@@ -25645,19 +25730,19 @@ fn recordPredeclaredBodySlots(self: *Self, annotation_idx: CIR.Annotation.Idx) A
             .len = @intCast(self.predeclared_slot_vars.items.len - start),
         };
     }
-    if (self.waiting_predeclared_dispatch_uses.items.len == 0) return;
+    if (self.waiting_predeclared_uses.items.len == 0) return;
 
     // Each frame's index into the list moves down by the entries removed
     // below it, so every frame keeps exactly its own entries.
     const frames = self.group_stack.items;
     var frame_index: usize = 0;
     var write: usize = 0;
-    for (self.waiting_predeclared_dispatch_uses.items, 0..) |waiting, read| {
+    for (self.waiting_predeclared_uses.items, 0..) |waiting, read| {
         while (frame_index < frames.len and frames[frame_index].waiting_dispatch_uses_top <= read) : (frame_index += 1) {
             frames[frame_index].waiting_dispatch_uses_top = write;
         }
         if (waiting.annotation != annotation_idx) {
-            self.waiting_predeclared_dispatch_uses.items[write] = waiting;
+            self.waiting_predeclared_uses.items[write] = waiting;
             write += 1;
             continue;
         }
@@ -25665,9 +25750,9 @@ fn recordPredeclaredBodySlots(self: *Self, annotation_idx: CIR.Annotation.Idx) A
         try self.appendPredeclaredUsePairs(annotation_idx, waiting.fresh.slice(self.predeclared_use_fresh_vars.items));
         try self.writePredeclaredSchemeUse(
             annotation_idx,
-            .dispatch_target,
+            waiting.slot,
             waiting.node_idx,
-            @backingInt(waiting.constraint_fn_var),
+            waiting.slot_data,
             waiting.scheme_root,
             waiting.record_policy,
         );
@@ -25676,7 +25761,7 @@ fn recordPredeclaredBodySlots(self: *Self, annotation_idx: CIR.Annotation.Idx) A
         try self.deferPredeclaredUse(annotation_idx, waiting.fresh.slice(self.predeclared_use_fresh_vars.items), waiting.site);
     }
     for (frames[frame_index..]) |*frame| frame.waiting_dispatch_uses_top = write;
-    self.waiting_predeclared_dispatch_uses.shrinkRetainingCapacity(write);
+    self.waiting_predeclared_uses.shrinkRetainingCapacity(write);
     self.reclaimPredeclaredUseFreshVars();
 }
 
@@ -25714,7 +25799,7 @@ fn predeclaredBodySlots(self: *Self, annotation_idx: CIR.Annotation.Idx) Allocat
 /// reclaimed whenever neither list holds one.
 fn reclaimPredeclaredUseFreshVars(self: *Self) void {
     if (self.pending_predeclared_scheme_uses.items.len == 0 and
-        self.waiting_predeclared_dispatch_uses.items.len == 0)
+        self.waiting_predeclared_uses.items.len == 0)
     {
         self.predeclared_use_fresh_vars.clearRetainingCapacity();
     }
@@ -25914,11 +25999,7 @@ fn relateOrDeferPredeclaredUse(
                 const boundary_rank = self.group_stack.items[frame_index].boundary_rank;
                 const body = try self.predeclaredBodySlots(annotation_idx);
                 for (body, use_copies[0..body.len]) |body_var, use_copy| {
-                    const written_type_variable = switch (self.types.resolveVar(body_var).desc.content) {
-                        .rigid => |rigid| !rigid.name.eql(self.cir.idents.polarity_var),
-                        .flex, .alias, .field_presence, .structure, .err => false,
-                    };
-                    if (!written_type_variable) try self.pinVarAtRank(use_copy, boundary_rank, env);
+                    if (!self.isWrittenTypeVariable(body_var)) try self.pinVarAtRank(use_copy, boundary_rank, env);
                 }
             }
         }
@@ -26110,8 +26191,7 @@ fn rejectPredeclaredUse(self: *Self, annotation_idx: CIR.Annotation.Idx, site: P
 }
 
 /// Record a dispatch edge to an annotated method that selected the method's
-/// predeclared scheme. Call immediately after the instantiation. If the
-/// method's body has not generated its annotation yet, the edge waits for it.
+/// predeclared scheme. Call immediately after the instantiation.
 fn recordPredeclaredDispatchUse(
     self: *Self,
     target_def: CIR.Def.Idx,
@@ -26123,27 +26203,74 @@ fn recordPredeclaredDispatchUse(
     region: Region,
     env: *Env,
 ) Allocator.Error!void {
-    const annotation_idx = self.cir.store.getDef(target_def).annotation.?;
-    const site: PredeclaredUseSite = .{
-        .node_idx = node_idx,
-        .use_var = use_var,
-        .region = region,
-        .def_name = null,
-    };
+    const def = self.cir.store.getDef(target_def);
+    return self.recordPredeclaredUse(
+        def.annotation.?,
+        if (self.topLevelPattern(def.pattern) != null) target_def else null,
+        .dispatch_target,
+        node_idx,
+        @backingInt(constraint_fn_var),
+        scheme_root,
+        policy,
+        .{ .node_idx = node_idx, .use_var = use_var, .region = region, .def_name = null },
+        env,
+    );
+}
+
+/// Record a use of a predeclared scheme that is not a use of a finished
+/// binding. Call immediately after the instantiation, while `var_map` still
+/// holds it. If the binding's body has not generated its annotation yet, the
+/// use waits for it. `target_def` is the binding's top-level definition, or
+/// null for a block-local binding.
+///
+/// No group boundary checks a block-local binding before the definition using
+/// it generalizes. The relation to the binding's scheme unifies the use's copy
+/// of a slot the body may solve, so that copy is pinned at the rank of the
+/// block that declares the binding, which every such use is nested in.
+fn recordPredeclaredUse(
+    self: *Self,
+    annotation_idx: CIR.Annotation.Idx,
+    target_def: ?CIR.Def.Idx,
+    slot: ModuleEnv.SchemeUseRecord.Slot,
+    node_idx: u32,
+    slot_data: u32,
+    scheme_root: Var,
+    policy: PredeclaredRecordPolicy,
+    site: PredeclaredUseSite,
+    env: *Env,
+) Allocator.Error!void {
     const target_slots = self.predeclaredSlotsPtr(annotation_idx);
     if (target_slots.body != null or target_slots.body_took_over) {
-        return self.recordInFlightPredeclaredSchemeUse(annotation_idx, target_def, .dispatch_target, node_idx, @backingInt(constraint_fn_var), scheme_root, policy, site, env);
+        return self.recordInFlightPredeclaredSchemeUse(annotation_idx, target_def, slot, node_idx, slot_data, scheme_root, policy, site, env);
     }
-    try self.waiting_predeclared_dispatch_uses.append(self.gpa, .{
+    const use_copies = try self.appendPredeclaredUseFreshVars(annotation_idx);
+    if (target_slots.block_rank) |block_rank| {
+        const predeclared = try self.predeclaredSchemeSlots(annotation_idx);
+        for (predeclared, use_copies.slice(self.predeclared_use_fresh_vars.items)[0..predeclared.len]) |slot_var, use_copy| {
+            if (!self.isWrittenTypeVariable(slot_var)) try self.pinVarAtRank(use_copy, block_rank, env);
+        }
+    }
+    try self.waiting_predeclared_uses.append(self.gpa, .{
         .target_def = target_def,
         .annotation = annotation_idx,
+        .slot = slot,
         .node_idx = node_idx,
-        .constraint_fn_var = constraint_fn_var,
+        .slot_data = slot_data,
         .scheme_root = scheme_root,
         .record_policy = policy,
-        .fresh = try self.appendPredeclaredUseFreshVars(annotation_idx),
+        .fresh = use_copies,
         .site = site,
     });
+}
+
+/// Whether an identity slot of an annotation is a type variable the
+/// annotation writes, which its body cannot solve, rather than an implicitly
+/// opened row.
+fn isWrittenTypeVariable(self: *const Self, slot_var: Var) bool {
+    return switch (self.types.resolveVar(slot_var).desc.content) {
+        .rigid => |rigid| !rigid.name.eql(self.cir.idents.polarity_var),
+        .flex, .alias, .field_presence, .structure, .err => false,
+    };
 }
 
 /// Reset every type-annotation node var this annotation's generation wrote
@@ -26188,14 +26315,31 @@ fn enclosingRigidLookup(cir: *const ModuleEnv, nodes: []const CIR.TypeAnno.Idx, 
     return lookup.ref;
 }
 
+/// The declaration of this module that a type annotation node names, if it
+/// names one.
+fn annotatedLocalDecl(self: *const Self, anno_idx: CIR.TypeAnno.Idx) ?CIR.Statement.Idx {
+    const named: CIR.TypeAnno.LocalOrExternal = switch (self.cir.store.typeAnnoKind(anno_idx)) {
+        .lookup => self.cir.store.typeAnnoView(anno_idx).lookup.decode().base,
+        .apply => self.cir.store.typeAnnoView(anno_idx).apply.decode().base,
+        .underscore, .rigid_var, .rigid_var_lookup, .malformed, .tag_union, .tag, .tuple, .record, .@"fn", .parens => return null,
+    };
+    return switch (named) {
+        .local => |local| local.decl_idx,
+        .builtin, .external, .external_identity, .pending => null,
+    };
+}
+
 /// Append the var of every enclosing annotation's type variable that this
-/// annotation looks up.
+/// annotation looks up, or that the context of a body-local type it names
+/// holds: an application of such a type lists the enclosing function's own
+/// variables (design.md "Body-Local Type Context").
 fn collectEnclosingRigidVars(
     self: *Self,
     annotation_idx: CIR.Annotation.Idx,
     out: *std.ArrayListUnmanaged(Var),
 ) std.mem.Allocator.Error!void {
-    if (!self.cir.store.getAnnotation(annotation_idx).mentions_type_var) return;
+    const names_local_contexts = self.local_type_context_ranges.count() != 0;
+    if (!names_local_contexts and !self.cir.store.getAnnotation(annotation_idx).mentions_type_var) return;
     var stack_allocator_state_buffer: [1024]u8 align(@alignOf(usize)) = undefined;
     var stack_allocator_state = std.heap.BufferFirstAllocator.init(&stack_allocator_state_buffer, self.gpa);
     const stack_allocator = stack_allocator_state.allocator();
@@ -26203,8 +26347,11 @@ fn collectEnclosingRigidVars(
     defer nodes.deinit(stack_allocator);
     try self.collectAnnotationTypeAnnos(annotation_idx, &nodes, stack_allocator);
     for (nodes.items) |anno_idx| {
-        const ref = enclosingRigidLookup(self.cir, nodes.items, anno_idx) orelse continue;
-        try out.append(self.gpa, ModuleEnv.varFrom(ref));
+        if (enclosingRigidLookup(self.cir, nodes.items, anno_idx)) |ref| try out.append(self.gpa, ModuleEnv.varFrom(ref));
+        if (!names_local_contexts) continue;
+        const decl = self.annotatedLocalDecl(anno_idx) orelse continue;
+        if (try self.isModuleTypeDecl(decl)) continue;
+        for (self.localTypeContext(decl)) |rigid| try out.append(self.gpa, ModuleEnv.varFrom(rigid));
     }
 }
 
@@ -26746,7 +26893,7 @@ fn beginGroup(self: *Self, state: *GroupActivity, env: *Env) std.mem.Allocator.E
         .boundary_rank = boundary_rank,
         .pending_targets_top = self.pending_dispatch_targets.items.len,
         .pending_predeclared_uses_top = self.pending_predeclared_scheme_uses.items.len,
-        .waiting_dispatch_uses_top = self.waiting_predeclared_dispatch_uses.items.len,
+        .waiting_dispatch_uses_top = self.waiting_predeclared_uses.items.len,
         .try_row_fixpoint = state.try_row_fixpoint,
     });
     // An unannotated function member is reached monomorphically through its
@@ -27018,8 +27165,8 @@ fn waitingDispatchUseTargetGroup(self: *const Self) ?u32 {
         0
     else
         self.group_stack.items[self.group_stack.items.len - 1].waiting_dispatch_uses_top;
-    for (self.waiting_predeclared_dispatch_uses.items[top..]) |waiting| {
-        const group_index = self.defGroupIndex(waiting.target_def) orelse continue;
+    for (self.waiting_predeclared_uses.items[top..]) |waiting| {
+        const group_index = self.defGroupIndex(waiting.target_def orelse continue) orelse continue;
         if (self.group_states.items[group_index] == .pending) return group_index;
     }
     return null;
@@ -36819,7 +36966,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                 // graph settles. Roots and diagnostics consume the same final
                 // promotion result; a candidate alone is not warning evidence.
                 if (self.local_procedure_candidates.getPtr(lookup.pattern_idx)) |candidate| {
-                    if (!candidate.contextual) {
+                    if (candidate.kind == .function and !candidate.contextual) {
                         try self.noteHoistProcedureDependency(lookup.pattern_idx, candidate);
                         break :known true;
                     }
@@ -36864,13 +37011,15 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
             // A reference to an already-finished sibling local def is NOT in this
             // map (removed after it generalizes), so it falls through to the tail
             // below and instantiates normally.
-            if (self.local_processing_ptrns.get(lookup.pattern_idx)) |local_def| {
+            const is_unchecked_method = self.unchecked_local_methods.contains(lookup.pattern_idx);
+            if (is_unchecked_method or self.local_processing_ptrns.contains(lookup.pattern_idx)) {
+                const local_def_name = self.getPatternIdent(lookup.pattern_idx);
                 if (self.predeclared_local_annotations.get(lookup.pattern_idx)) |annotation_idx| {
                     // Annotated local self/enclosing reference: instantiate
                     // the declared scheme (sound polymorphic recursion), and
                     // record the edge against the def's own scheme.
                     const instantiated = try self.instantiateBindingVar(self.predeclaredSchemeVarForAnnotation(annotation_idx), env, .use_last_var, .none);
-                    try self.recordInFlightPredeclaredSchemeUse(
+                    try self.recordPredeclaredUse(
                         annotation_idx,
                         null,
                         .value_use,
@@ -36882,7 +37031,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                             .node_idx = @backingInt(expr_idx),
                             .use_var = expr_var,
                             .region = expr_region,
-                            .def_name = local_def.def_name,
+                            .def_name = local_def_name,
                         },
                         env,
                     );
@@ -36894,10 +37043,11 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                     break :blk;
                 }
 
-                // The def is mid-check, so it must not be generalized yet.
+                // The def is unchecked or mid-check, so it must not be
+                // generalized yet.
                 std.debug.assert(self.types.resolveVar(pat_var).desc.rank != .generalized);
 
-                _ = try self.unifyInContext(expr_var, pat_var, env, .{ .recursive_def = .{ .def_name = local_def.def_name } });
+                _ = try self.unifyInContext(expr_var, pat_var, env, .{ .recursive_def = .{ .def_name = local_def_name } });
                 try self.recordSharedSchemeUse(
                     @backingInt(expr_idx),
                     .shared_value_use,
@@ -38094,8 +38244,9 @@ fn resumeNominalCheck(self: *Self, task: *ExprTask, state: *NominalCheck, env: *
 /// source order, directly after the type's own declaration. Each run of such
 /// statements is ordered as a whole, since the values of a type and those of
 /// the types nested in it may name each other. Its type declarations evaluate
-/// nothing, so they go first.
-fn orderLocalAssociatedStatements(self: *Self, span: CIR.Statement.Span) Allocator.Error!void {
+/// nothing, so they go first. The run's functions are then ready for one
+/// checked earlier to refer to (`declareUncheckedLocalMethod`).
+fn orderLocalAssociatedStatements(self: *Self, span: CIR.Statement.Span, env: *Env) Allocator.Error!void {
     if (!try self.moduleDeclaresLocalMethods()) return;
     const statements = self.cir.store.sliceStatements(span);
     var associated: std.ArrayListUnmanaged(DependencyGraph.LocalAssociatedStatement) = .empty;
@@ -38156,7 +38307,24 @@ fn orderLocalAssociatedStatements(self: *Self, span: CIR.Statement.Span) Allocat
         for (order.positions) |position| try ordered.append(self.gpa, evaluated.items[position]);
         @memcpy(statements[start..next], ordered.items);
         if (order.value_cycles) |*cycles| _ = try self.rejectStrictValueCycles(cycles, .before_checking);
+        for (associated.items, evaluated.items) |associated_statement, statement| {
+            if (associated_statement.def == null) continue;
+            try self.declareUncheckedLocalMethod(self.cir.store.statementView(statement).s_decl.decode(), associated_statement.is_function, env);
+        }
     }
+}
+
+/// Ready an associated binding of a body-local type for the methods checked
+/// before it. Its variable belongs to the enclosing block, so a relation made
+/// before the binding is checked never lowers the block's own variables below
+/// the block's generalization boundary. A function's annotation is its scheme
+/// for every such reference; an unannotated one is shared monomorphically
+/// until its statement is checked.
+fn declareUncheckedLocalMethod(self: *Self, decl: @FieldType(CIR.Statement, "s_decl"), is_function: bool, env: *Env) Allocator.Error!void {
+    try self.setVarRank(ModuleEnv.varFrom(decl.pattern), env);
+    if (!is_function) return;
+    try self.unchecked_local_methods.put(self.gpa, decl.pattern, {});
+    if (self.localFunctionIsPredeclarable(decl)) try self.predeclareLocalFunction(decl, env);
 }
 
 const BlockCheck = struct {
@@ -38182,7 +38350,7 @@ fn resumeBlockCheck(self: *Self, task: *ExprTask, slot: *?*BlockCheck, env: *Env
 
     switch (state.phase) {
         .start => {
-            try self.orderLocalAssociatedStatements(block.stmts);
+            try self.orderLocalAssociatedStatements(block.stmts, env);
             state.hoist_scope = try self.beginHoistLexicalScope();
             state.statements.init(&nested_expected.forStatement());
             if (self.cir.blockIsExpectValueCapture(frame.expr_idx)) {
@@ -38463,6 +38631,48 @@ fn releaseDeclStatement(self: *Self, decl: DeclStatementCheck) void {
     }
 }
 
+/// Record the binding a local declaration makes as a promotion candidate,
+/// when it can be one (`LocalProcedureCandidate`). Returns whether it is.
+fn recordLocalProcedureCandidate(self: *Self, decl: @FieldType(CIR.Statement, "s_decl")) Allocator.Error!bool {
+    if (self.cir.store.patternKind(decl.pattern) != .assign) return false;
+    const rhs_kind = self.cir.store.exprKind(decl.expr);
+    const kind: LocalProcedureCandidate.Kind = if (rhs_kind == .e_lambda or rhs_kind == .e_closure)
+        .function
+    else if (exprMayNameBinding(rhs_kind) and try self.moduleDeclaresLocalMethods())
+        .name
+    else
+        return false;
+    const candidate = try self.local_procedure_candidates.getOrPut(self.gpa, decl.pattern);
+    if (!candidate.found_existing) candidate.value_ptr.* = .{ .expr = decl.expr, .kind = kind };
+    return true;
+}
+
+/// Whether a local function's scheme can be predeclared from its annotation.
+fn localFunctionIsPredeclarable(self: *const Self, decl: @FieldType(CIR.Statement, "s_decl")) bool {
+    const annotation = decl.anno orelse return false;
+    return self.cir.store.patternKind(decl.pattern) == .assign and
+        !self.cir.store.getAnnotation(annotation).contains_underscore;
+}
+
+/// Predeclare a local function's scheme from its annotation. The annotation
+/// is the function's own: generated here first, the type variables it
+/// introduces take the depth of the function's candidate, as they do when the
+/// body pass generates it again (`recordRigidVarCandidateDepth`), and a lookup
+/// of an enclosing function's variable is that candidate's.
+fn predeclareLocalFunction(self: *Self, decl: @FieldType(CIR.Statement, "s_decl"), env: *Env) Allocator.Error!void {
+    const is_candidate = try self.recordLocalProcedureCandidate(decl);
+    if (is_candidate) try self.local_procedure_candidate_stack.append(self.gpa, decl.pattern);
+    const scheme = scheme: {
+        defer if (is_candidate) {
+            _ = self.local_procedure_candidate_stack.pop();
+        };
+        break :scheme try self.predeclareAnnotationScheme(decl.anno.?, env);
+    };
+    try self.registerPredeclaredSlots(decl.anno.?, scheme);
+    self.predeclaredSlotsPtr(decl.anno.?).block_rank = env.rank();
+    try self.predeclared_local_annotations.put(self.gpa, decl.pattern, decl.anno.?);
+}
+
 /// Check a statement until it needs a child expression, which is written to
 /// `child_request`; `.done` when the statement is fully checked.
 fn startStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *StatementCheck, env: *Env, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
@@ -38479,13 +38689,7 @@ fn startStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *S
             // its annotation and lambda are checked, so references they
             // make to an enclosing function's type variables or type
             // declarations mark it contextual.
-            const decl_rhs_kind = self.cir.store.exprKind(decl_stmt.expr);
-            const is_local_procedure_candidate = self.cir.store.patternKind(decl_stmt.pattern) == .assign and
-                (decl_rhs_kind == .e_lambda or decl_rhs_kind == .e_closure);
-            if (is_local_procedure_candidate) {
-                const candidate = try self.local_procedure_candidates.getOrPut(self.gpa, decl_stmt.pattern);
-                if (!candidate.found_existing) candidate.value_ptr.* = .{ .expr = decl_stmt.expr };
-            }
+            const is_local_procedure_candidate = try self.recordLocalProcedureCandidate(decl_stmt);
 
             const decl_is_fn = isFunctionDef(&self.cir.store, decl_stmt.expr);
 
@@ -38495,9 +38699,7 @@ fn startStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *S
             // checked on the ordinary path. A type variable the annotation
             // looks up from an enclosing annotation stays shared by the
             // scheme (`predeclareAnnotationSchemeHelp`).
-            const decl_predeclared = decl_is_fn and decl_stmt.anno != null and
-                self.cir.store.patternKind(decl_stmt.pattern) == .assign and
-                !self.cir.store.getAnnotation(decl_stmt.anno.?).contains_underscore;
+            const decl_predeclared = decl_is_fn and self.localFunctionIsPredeclarable(decl_stmt);
 
             // A local function def is a binding group of one: its pattern
             // var and its RHS share one rank frame that generalizes once,
@@ -38519,22 +38721,9 @@ fn startStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *S
             } };
             const decl = &statement.kind.decl;
 
-            if (decl_predeclared) {
-                // The annotation is the local function's own: generated here
-                // first, the type variables it introduces take the depth of
-                // the function's candidate, as they do when the body pass
-                // generates it again (`recordRigidVarCandidateDepth`), and a
-                // lookup of an enclosing function's variable is that
-                // candidate's.
-                if (is_local_procedure_candidate) try self.local_procedure_candidate_stack.append(self.gpa, decl_stmt.pattern);
-                const scheme = scheme: {
-                    defer if (is_local_procedure_candidate) {
-                        _ = self.local_procedure_candidate_stack.pop();
-                    };
-                    break :scheme try self.predeclareAnnotationScheme(decl_stmt.anno.?, env);
-                };
-                try self.registerPredeclaredSlots(decl_stmt.anno.?, scheme);
-                try self.predeclared_local_annotations.put(self.gpa, decl_stmt.pattern, decl_stmt.anno.?);
+            _ = self.unchecked_local_methods.remove(decl_stmt.pattern);
+            if (decl_predeclared and !self.predeclared_local_annotations.contains(decl_stmt.pattern)) {
+                try self.predeclareLocalFunction(decl_stmt, env);
             }
 
             const decl_pattern_var: Var = ModuleEnv.varFrom(decl_stmt.pattern);
@@ -48098,7 +48287,7 @@ const InstantiationMark = struct {
     pending_tuple_accesses_len: usize,
     scheme_uses_len: usize,
     scheme_use_pairs_len: usize,
-    waiting_predeclared_dispatch_uses_len: usize,
+    waiting_predeclared_uses_len: usize,
     generated_codec_derivations_len: usize,
     generated_codec_calls_len: usize,
     generated_codec_renamings_len: usize,
@@ -48175,7 +48364,7 @@ const InstantiationMark = struct {
         // A dispatch edge the probe selected is rolled back with
         // `dispatch_target_instantiations` below, so its waiting record goes
         // too. Its fresh-var range stays allocated until the next reclaim.
-        self.check.waiting_predeclared_dispatch_uses.shrinkRetainingCapacity(self.waiting_predeclared_dispatch_uses_len);
+        self.check.waiting_predeclared_uses.shrinkRetainingCapacity(self.waiting_predeclared_uses_len);
         self.check.cir.generated_codec_derivations.shrinkRetainingCapacity(self.generated_codec_derivations_len);
         self.check.cir.generated_codec_calls.shrinkRetainingCapacity(self.generated_codec_calls_len);
         self.check.cir.generated_codec_renamings.shrinkRetainingCapacity(self.generated_codec_renamings_len);
@@ -48261,7 +48450,7 @@ fn markInstantiations(self: *Self, mark: *InstantiationMark, env: ?*Env) void {
     const pending_tuple_accesses_len = self.pending_tuple_accesses.items.len;
     const scheme_uses_len = self.cir.scheme_uses.items().len;
     const scheme_use_pairs_len = self.cir.scheme_use_pairs.items().len;
-    const waiting_predeclared_dispatch_uses_len = self.waiting_predeclared_dispatch_uses.items.len;
+    const waiting_predeclared_uses_len = self.waiting_predeclared_uses.items.len;
     const generated_codec_derivations_len = self.cir.generated_codec_derivations.items().len;
     const generated_codec_calls_len = self.cir.generated_codec_calls.items().len;
     const generated_codec_renamings_len = self.cir.generated_codec_renamings.items().len;
@@ -48306,7 +48495,7 @@ fn markInstantiations(self: *Self, mark: *InstantiationMark, env: ?*Env) void {
         .pending_tuple_accesses_len = pending_tuple_accesses_len,
         .scheme_uses_len = scheme_uses_len,
         .scheme_use_pairs_len = scheme_use_pairs_len,
-        .waiting_predeclared_dispatch_uses_len = waiting_predeclared_dispatch_uses_len,
+        .waiting_predeclared_uses_len = waiting_predeclared_uses_len,
         .generated_codec_derivations_len = generated_codec_derivations_len,
         .generated_codec_calls_len = generated_codec_calls_len,
         .generated_codec_renamings_len = generated_codec_renamings_len,
@@ -48383,7 +48572,7 @@ fn probeSideLists(self: *Self) ProbeSideLists {
         self.pending_tuple_accesses.items.len,
         self.cir.scheme_uses.items().len,
         self.cir.scheme_use_pairs.items().len,
-        self.waiting_predeclared_dispatch_uses.items.len,
+        self.waiting_predeclared_uses.items.len,
         self.cir.generated_codec_derivations.items().len,
         self.cir.generated_codec_calls.items().len,
         self.cir.generated_codec_renamings.items().len,
@@ -54724,10 +54913,9 @@ fn staticDispatchConstraintAcceptsCandidate(
         self.cir,
         constraint.fn_name,
     ) orelse return false;
-    const def_var: Var = ModuleEnv.varFrom(method_lookup.binding.type_node_idx);
 
     const method_var = if (method_lookup.is_this_module) blk: {
-        break :blk try self.instantiateBindingVar(def_var, env, .use_last_var, .none);
+        break :blk try self.instantiateBindingVar(self.localMethodBindingVar(method_lookup.binding), env, .use_last_var, .none);
     } else blk: {
         const imported_scheme = try self.importedMethodScheme(method_lookup);
         break :blk try self.instantiateVar(imported_scheme, env, .{ .explicit = self.getRegionAt(candidate_var) }, .none);
@@ -58253,7 +58441,7 @@ fn instantiateDispatchTargetMethodVar(
         const context_before = self.method_receiver_context;
         defer self.method_receiver_context = context_before;
         if (method_lookup.is_this_module) {
-            const local_method_type_var = predeclared_scheme_for_method orelse method_type_var;
+            const local_method_type_var = predeclared_scheme_for_method orelse self.localMethodBindingVar(method_lookup.binding);
             method_scheme_var = local_method_type_var;
             self.method_receiver_context = receiver_context.subs();
             const instance = try self.instantiateBindingVar(local_method_type_var, env, .use_last_var, evidence);
@@ -60947,6 +61135,24 @@ fn settleDispatchRepeats(self: *Self, env: *Env) Allocator.Error!void {
     self.open_recursive_dispatches.clearRetainingCapacity();
 }
 
+/// The variable whose type a use of a method of this module relates to. A
+/// method of a type declared in a function body is a local binding, reached
+/// through its pattern as a lookup of it is, so a use made while the method is
+/// unchecked or in flight shares the type its statement is about to check.
+fn localMethodBindingVar(self: *const Self, binding: ModuleEnv.MethodBinding) Var {
+    if (self.cir.store.nodes.get(binding.type_node_idx).tag != .statement_decl) return ModuleEnv.varFrom(binding.type_node_idx);
+    const statement: CIR.Statement.Idx = @fromBackingInt(@intCast(@backingInt(binding.type_node_idx)));
+    return ModuleEnv.varFrom(self.cir.store.statementView(statement).s_decl.get(.pattern));
+}
+
+/// The predeclared scheme of an annotated method of a type declared in a
+/// function body while the method is unchecked or in flight.
+fn predeclaredLocalMethodScheme(self: *Self, binding: ModuleEnv.MethodBinding) ?Var {
+    const pattern = self.cir.store.getDef(binding.def_idx).pattern;
+    const annotation_idx = self.predeclared_local_annotations.get(pattern) orelse return null;
+    return self.predeclaredSchemeVarForAnnotation(annotation_idx);
+}
+
 fn localProcedureMethodBinding(self: *const Self, method_lookup: StaticDispatchMethodBinding) bool {
     if (!method_lookup.is_this_module) return false;
     const raw_node = @backingInt(method_lookup.binding.type_node_idx);
@@ -62189,6 +62395,8 @@ inline fn processDeferredDispatchEntryRelations(
                             .in_flight_rhs => |rhs_var| cycle_method_expr_var = rhs_var,
                             .waiting => continue,
                         }
+                    } else {
+                        predeclared_scheme_for_method = self.predeclaredLocalMethodScheme(method_binding);
                     }
                 }
 
@@ -68848,11 +69056,11 @@ fn instantiateGeneratedCodecMethodTarget(
 ) Allocator.Error!Var {
     const method_type_var: Var = ModuleEnv.varFrom(method_lookup.binding.type_node_idx);
     const predeclared_scheme = if (method_lookup.is_this_module)
-        self.predeclaredSchemeVar(method_lookup.binding.def_idx)
+        self.predeclaredSchemeVar(method_lookup.binding.def_idx) orelse self.predeclaredLocalMethodScheme(method_lookup.binding)
     else
         null;
     const scheme_var = if (method_lookup.is_this_module)
-        predeclared_scheme orelse method_type_var
+        predeclared_scheme orelse self.localMethodBindingVar(method_lookup.binding)
     else
         try self.importedMethodScheme(method_lookup);
 
@@ -68910,7 +69118,7 @@ fn instantiateGeneratedCodecMethodTarget(
             0,
             .dispatch_target,
             @backingInt(evidence_var),
-            scheme_var,
+            if (method_lookup.is_this_module) method_type_var else scheme_var,
         );
     }
     return method_var;
