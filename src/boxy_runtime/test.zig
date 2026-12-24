@@ -457,6 +457,46 @@ test "record traversal preserves final drop order and pending container releases
     }
 }
 
+/// A value of `descs`' last type, each level of which is a record holding a
+/// one-item list of the level below, then a number. `descs[0]` is `Str`.
+fn deepRecord(descs: []const *const TypeDesc, bottom: []const u8, ops: *RocOps) Slot {
+    var value: Slot = .{};
+    value.write(0, RocStr, bigStr(bottom, ops));
+    for (descs[1..], descs[0 .. descs.len - 1], 0..) |desc, below, level| {
+        const list = RocList.list_allocate(@alignOf(usize), 1, below.size, true, ops);
+        @memcpy(list.bytes.?[0..below.size], value.ptr()[0..below.size]);
+        value = .{};
+        value.write(fieldOffset(desc, 0), RocList, list);
+        value.write(fieldOffset(desc, 1), i64, @intCast(level));
+    }
+    return value;
+}
+
+test "equality and hashing of a deep recursive value keep their work off the call stack" {
+    var env = Env.init();
+    defer env.deinit();
+    const ops = env.ops();
+    // The number after each level's list is still to do when the walk goes
+    // into the list, so every level waits.
+    const depth = 10_000;
+    var descs: [depth + 1]*const TypeDesc = undefined;
+    descs[0] = desc_mod.strDesc();
+    for (1..depth + 1) |level| descs[level] = recordAB(&env, env.descs.list(descs[level - 1]), desc_mod.scalarDesc(.i64));
+    const top = descs[depth];
+    const baseline = env.allocations();
+
+    var value = deepRecord(&descs, "the string at the bottom of the nesting", ops);
+    var same = deepRecord(&descs, "the string at the bottom of the nesting", ops);
+    var different = deepRecord(&descs, "another string at the bottom of the nesting", ops);
+    try testing.expect(walk.eq(top, value.ptr(), same.ptr(), ops));
+    try testing.expect(!walk.eq(top, value.ptr(), different.ptr(), ops));
+    try testing.expectEqual(walk.hash(top, 7, value.ptr(), ops), walk.hash(top, 7, same.ptr(), ops));
+    try testing.expect(walk.hash(top, 7, value.ptr(), ops) != walk.hash(top, 7, different.ptr(), ops));
+
+    for ([_]*Slot{ &value, &same, &different }) |slot| walk.decref(top, slot.ptr(), ops);
+    try testing.expectEqual(baseline, env.allocations());
+}
+
 test "equality compares structure and honors is_eq overrides" {
     var env = Env.init();
     defer env.deinit();

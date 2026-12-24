@@ -5,9 +5,8 @@
 //! Each walker reads a value at an address through its descriptor. Equality,
 //! hashing, and inspection follow the shared value rules (`value_rules`), so a
 //! value compared, hashed, or rendered here means what it means in
-//! specialized code. Incref, decref, and inspection keep their pending work on
-//! an explicit stack allocated through `RocOps` rather than on the thread's
-//! call stack.
+//! specialized code. They all keep their pending work on an explicit stack
+//! allocated through `RocOps` rather than on the thread's call stack.
 
 const std = @import("std");
 const builtins = @import("builtins");
@@ -111,6 +110,17 @@ pub fn Stack(comptime T: type, comptime inline_count: usize) type {
             if (self.len == 0) return null;
             self.len -= 1;
             return self.items()[self.len];
+        }
+
+        /// The item `pop` would return, in place until the next push.
+        pub fn last(self: *Self) ?*T {
+            if (self.len == 0) return null;
+            return &self.items()[self.len - 1];
+        }
+
+        /// Remove the last item.
+        pub fn drop(self: *Self) void {
+            self.len -= 1;
         }
 
         /// Reverse the items pushed since the stack held `start` items, so
@@ -519,6 +529,7 @@ const EqCtx = struct {
     pub const List = struct { lhs: RocList, rhs: RocList, elem: *const TypeDesc };
 
     const Eval = structural.EqEval(EqCtx);
+    pub const Pending = PendingFrames(Eval.Frame);
     const Pair = structural.OperandPair(Value);
 
     pub fn eqStep(self: EqCtx, lhs: Value, rhs: Value) WalkError!Eval.Step {
@@ -578,6 +589,37 @@ const EqCtx = struct {
     }
 };
 
+/// The values a comparison or hash has not finished.
+fn PendingFrames(comptime Frame: type) type {
+    return struct {
+        stack: Stack(Frame, 16),
+        ops: *RocOps,
+
+        const Self = @This();
+
+        fn init(self: *Self, ops: *RocOps) void {
+            self.stack.init();
+            self.ops = ops;
+        }
+
+        pub fn push(self: *Self, frame: Frame) void {
+            self.stack.push(frame, self.ops);
+        }
+
+        pub fn last(self: *Self) ?*Frame {
+            return self.stack.last();
+        }
+
+        pub fn drop(self: *Self) void {
+            self.stack.drop();
+        }
+
+        fn deinit(self: *Self) void {
+            self.stack.deinit(self.ops);
+        }
+    };
+}
+
 fn listItem(list: RocList, elem: *const TypeDesc, index: u64) Value {
     if (elem.size == 0) return .at(elem, zeroSizedPtr());
     return .at(elem, list.bytes.? + @as(usize, @intCast(index)) * elem.size);
@@ -607,7 +649,10 @@ pub fn eq(desc: *const TypeDesc, lhs: [*]u8, rhs: [*]u8, ops: *RocOps) bool {
     // A custom `is_eq` can compare its own components through here.
     builtins.stack_guard.check();
     const ctx: EqCtx = .{ .ops = ops };
-    return EqCtx.Eval.eq(ctx, .at(desc, lhs), .at(desc, rhs)) catch |err| switch (err) {};
+    var pending: EqCtx.Pending = undefined;
+    pending.init(ops);
+    defer pending.deinit();
+    return EqCtx.Eval.eq(ctx, &pending, .at(desc, lhs), .at(desc, rhs)) catch |err| switch (err) {};
 }
 
 // Hashing.
@@ -623,6 +668,7 @@ const HashCtx = struct {
     pub const List = struct { list: RocList, elem: *const TypeDesc };
 
     const Eval = structural.HashEval(HashCtx);
+    pub const Pending = PendingFrames(Eval.Frame);
 
     pub fn hashStep(self: HashCtx, value: Value, hasher: u64) WalkError!Eval.Step {
         const d = value.desc;
@@ -715,7 +761,10 @@ pub fn hash(desc: *const TypeDesc, hasher: u64, ptr: [*]u8, ops: *RocOps) u64 {
     // A custom `to_hash` can hash its own components through here.
     builtins.stack_guard.check();
     const ctx: HashCtx = .{ .ops = ops };
-    return HashCtx.Eval.hash(ctx, .at(desc, ptr), hasher) catch |err| switch (err) {};
+    var pending: HashCtx.Pending = undefined;
+    pending.init(ops);
+    defer pending.deinit();
+    return HashCtx.Eval.hash(ctx, &pending, .at(desc, ptr), hasher) catch |err| switch (err) {};
 }
 
 // Inspection.

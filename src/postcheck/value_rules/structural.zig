@@ -24,7 +24,6 @@
 //! `EqEval` and `HashEval` realize them over runtime values.
 
 const std = @import("std");
-const stack_guard = @import("builtins").stack_guard;
 
 /// One component of an aggregate as a lowering reads it: its type, and the
 /// index LIR reads it at.
@@ -672,7 +671,11 @@ pub fn VariantPair(comptime Operand: type) type {
 /// payloadOperands(TagUnion, discriminant, index) WalkError!OperandPair
 /// listLens(List) [2]u64
 /// itemOperands(List, index) WalkError!OperandPair
+/// Pending   // a stack of `EqEval(Ctx).Frame`: push(Frame), last() ?*Frame, drop()
 /// ```
+///
+/// The values left to compare wait in `Pending`, so a comparison uses constant
+/// native stack however deeply the values nest.
 pub fn EqEval(comptime Ctx: type) type {
     return struct {
         const Operand = Ctx.Operand;
@@ -691,47 +694,78 @@ pub fn EqEval(comptime Ctx: type) type {
             list: Ctx.List,
         };
 
-        pub fn eq(ctx: Ctx, lhs: Operand, rhs: Operand) Error!bool {
-            stack_guard.check();
-            switch (try ctx.eqStep(lhs, rhs)) {
-                .done => |equal| return equal,
-                .retarget => |pair| return try eq(ctx, pair.lhs, pair.rhs),
-                .always_equal => return true,
-                // Components compare first to last, stopping at the first
-                // unequal one.
-                .components => |aggregate| {
-                    var index: u32 = 0;
-                    while (index < ctx.componentCount(aggregate)) : (index += 1) {
-                        const pair = (try ctx.componentOperands(aggregate, index)) orelse continue;
-                        if (!try eq(ctx, pair.lhs, pair.rhs)) return false;
-                    }
-                    return true;
-                },
-                // Equal discriminants, then the variant's payloads.
-                .tag_union => |tag_union| switch (try ctx.variants(tag_union)) {
-                    .different => return false,
-                    .extension => |pair| return try eq(ctx, pair.lhs, pair.rhs),
-                    .same => |discriminant| {
-                        var index: u32 = 0;
-                        while (index < ctx.payloadCount(tag_union, discriminant)) : (index += 1) {
-                            const pair = try ctx.payloadOperands(tag_union, discriminant, index);
-                            if (!try eq(ctx, pair.lhs, pair.rhs)) return false;
-                        }
-                        return true;
+        /// A value whose parts are not all compared yet; `index` is the next.
+        pub const Frame = union(enum) {
+            components: struct { aggregate: Ctx.Aggregate, index: u32, count: u32 },
+            payloads: struct { tag_union: Ctx.TagUnion, discriminant: u32, index: u32, count: u32 },
+            items: struct { list: Ctx.List, index: u64, len: u64 },
+        };
+
+        pub fn eq(ctx: Ctx, pending: *Ctx.Pending, lhs: Operand, rhs: Operand) Error!bool {
+            var pair: Pair = .{ .lhs = lhs, .rhs = rhs };
+            while (true) {
+                switch (try ctx.eqStep(pair.lhs, pair.rhs)) {
+                    .done => |equal| if (!equal) return false,
+                    .retarget => |target| {
+                        pair = target;
+                        continue;
                     },
-                },
-                // Equal lengths, then the items in order.
-                .list => |list| {
-                    const lens = ctx.listLens(list);
-                    if (lens[0] != lens[1]) return false;
-                    var index: u64 = 0;
-                    while (index < lens[0]) : (index += 1) {
-                        const pair = try ctx.itemOperands(list, index);
-                        if (!try eq(ctx, pair.lhs, pair.rhs)) return false;
-                    }
-                    return true;
-                },
+                    .always_equal => {},
+                    // Components compare first to last, stopping at the first
+                    // unequal one.
+                    .components => |aggregate| {
+                        const count = ctx.componentCount(aggregate);
+                        if (count != 0) pending.push(.{ .components = .{ .aggregate = aggregate, .index = 0, .count = count } });
+                    },
+                    // Equal discriminants, then the variant's payloads.
+                    .tag_union => |tag_union| switch (try ctx.variants(tag_union)) {
+                        .different => return false,
+                        .extension => |extension| {
+                            pair = extension;
+                            continue;
+                        },
+                        .same => |discriminant| {
+                            const count = ctx.payloadCount(tag_union, discriminant);
+                            if (count != 0) pending.push(.{ .payloads = .{ .tag_union = tag_union, .discriminant = discriminant, .index = 0, .count = count } });
+                        },
+                    },
+                    // Equal lengths, then the items in order.
+                    .list => |list| {
+                        const lens = ctx.listLens(list);
+                        if (lens[0] != lens[1]) return false;
+                        if (lens[0] != 0) pending.push(.{ .items = .{ .list = list, .index = 0, .len = lens[0] } });
+                    },
+                }
+                pair = (try nextPair(ctx, pending)) orelse return true;
             }
+        }
+
+        /// The next operands of the innermost unfinished value, which leaves
+        /// `pending` with its last part.
+        fn nextPair(ctx: Ctx, pending: *Ctx.Pending) Error!?Pair {
+            while (pending.last()) |frame| switch (frame.*) {
+                .components => |*state| {
+                    const aggregate = state.aggregate;
+                    const index = state.index;
+                    state.index += 1;
+                    if (state.index == state.count) pending.drop();
+                    if (try ctx.componentOperands(aggregate, index)) |pair| return pair;
+                },
+                .payloads => |*state| {
+                    const now = state.*;
+                    state.index += 1;
+                    if (state.index == state.count) pending.drop();
+                    return try ctx.payloadOperands(now.tag_union, now.discriminant, now.index);
+                },
+                .items => |*state| {
+                    const list = state.list;
+                    const index = state.index;
+                    state.index += 1;
+                    if (state.index == state.len) pending.drop();
+                    return try ctx.itemOperands(list, index);
+                },
+            };
+            return null;
         }
     };
 }
@@ -761,7 +795,11 @@ pub fn HashVariant(comptime Operand: type) type {
 /// writeU64(hasher, value) Hasher
 /// listLen(List) u64
 /// itemOperand(List, index) WalkError!Operand
+/// Pending   // a stack of `HashEval(Ctx).Frame`: push(Frame), last() ?*Frame, drop()
 /// ```
+///
+/// The values left to hash wait in `Pending`, so hashing uses constant native
+/// stack however deeply the value nests.
 pub fn HashEval(comptime Ctx: type) type {
     return struct {
         const Operand = Ctx.Operand;
@@ -781,46 +819,79 @@ pub fn HashEval(comptime Ctx: type) type {
             list: Ctx.List,
         };
 
-        pub fn hash(ctx: Ctx, value: Operand, hasher: Hasher) Error!Hasher {
-            stack_guard.check();
-            switch (try ctx.hashStep(value, hasher)) {
-                .done => |result| return result,
-                .retarget => |operand| return try hash(ctx, operand, hasher),
-                .nothing => return hasher,
-                // Components hash first to last, each feeding the hasher the
-                // previous one produced.
-                .components => |aggregate| {
-                    var state = hasher;
-                    var index: u32 = 0;
-                    while (index < ctx.componentCount(aggregate)) : (index += 1) {
-                        const component = (try ctx.componentOperand(aggregate, index)) orelse continue;
-                        state = try hash(ctx, component, state);
-                    }
-                    return state;
-                },
-                // The variant's index in its row, then its payloads.
-                .tag_union => |tag_union| switch (try ctx.variant(tag_union)) {
-                    .extension => |operand| return try hash(ctx, operand, hasher),
-                    .variant => |variant| {
-                        var state = ctx.writeU64(hasher, variant.row_index);
-                        var index: u32 = 0;
-                        while (index < ctx.payloadCount(tag_union, variant.discriminant)) : (index += 1) {
-                            state = try hash(ctx, try ctx.payloadOperand(tag_union, variant.discriminant, index), state);
-                        }
-                        return state;
+        /// A value whose parts are not all hashed yet; `index` is the next.
+        pub const Frame = union(enum) {
+            components: struct { aggregate: Ctx.Aggregate, index: u32, count: u32 },
+            payloads: struct { tag_union: Ctx.TagUnion, discriminant: u32, index: u32, count: u32 },
+            items: struct { list: Ctx.List, index: u64, len: u64 },
+        };
+
+        pub fn hash(ctx: Ctx, pending: *Ctx.Pending, root: Operand, initial: Hasher) Error!Hasher {
+            var value = root;
+            var hasher = initial;
+            while (true) {
+                switch (try ctx.hashStep(value, hasher)) {
+                    .done => |result| hasher = result,
+                    .retarget => |operand| {
+                        value = operand;
+                        continue;
                     },
-                },
-                // The length, then the items in order.
-                .list => |list| {
-                    const len = ctx.listLen(list);
-                    var state = ctx.writeU64(hasher, len);
-                    var index: u64 = 0;
-                    while (index < len) : (index += 1) {
-                        state = try hash(ctx, try ctx.itemOperand(list, index), state);
-                    }
-                    return state;
-                },
+                    .nothing => {},
+                    // Components hash first to last, each feeding the hasher
+                    // the previous one produced.
+                    .components => |aggregate| {
+                        const count = ctx.componentCount(aggregate);
+                        if (count != 0) pending.push(.{ .components = .{ .aggregate = aggregate, .index = 0, .count = count } });
+                    },
+                    // The variant's index in its row, then its payloads.
+                    .tag_union => |tag_union| switch (try ctx.variant(tag_union)) {
+                        .extension => |operand| {
+                            value = operand;
+                            continue;
+                        },
+                        .variant => |variant| {
+                            hasher = ctx.writeU64(hasher, variant.row_index);
+                            const count = ctx.payloadCount(tag_union, variant.discriminant);
+                            if (count != 0) pending.push(.{ .payloads = .{ .tag_union = tag_union, .discriminant = variant.discriminant, .index = 0, .count = count } });
+                        },
+                    },
+                    // The length, then the items in order.
+                    .list => |list| {
+                        const len = ctx.listLen(list);
+                        hasher = ctx.writeU64(hasher, len);
+                        if (len != 0) pending.push(.{ .items = .{ .list = list, .index = 0, .len = len } });
+                    },
+                }
+                value = (try nextValue(ctx, pending)) orelse return hasher;
             }
+        }
+
+        /// The next part of the innermost unfinished value, which leaves
+        /// `pending` with its last part.
+        fn nextValue(ctx: Ctx, pending: *Ctx.Pending) Error!?Operand {
+            while (pending.last()) |frame| switch (frame.*) {
+                .components => |*state| {
+                    const aggregate = state.aggregate;
+                    const index = state.index;
+                    state.index += 1;
+                    if (state.index == state.count) pending.drop();
+                    if (try ctx.componentOperand(aggregate, index)) |value| return value;
+                },
+                .payloads => |*state| {
+                    const now = state.*;
+                    state.index += 1;
+                    if (state.index == state.count) pending.drop();
+                    return try ctx.payloadOperand(now.tag_union, now.discriminant, now.index);
+                },
+                .items => |*state| {
+                    const list = state.list;
+                    const index = state.index;
+                    state.index += 1;
+                    if (state.index == state.len) pending.drop();
+                    return try ctx.itemOperand(list, index);
+                },
+            };
+            return null;
         }
     };
 }
