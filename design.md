@@ -1789,7 +1789,9 @@ checker recovery. The recovery rules:
   type the annotation generates, so one that names an undeclared type, or a
   builtin type internal to its module (`Encoding.JsonEncoding`), makes the
   annotation erroneous too. The
-  definition's right-hand side becomes the runtime error, a method included.
+  definition's right-hand side is checked as if unannotated, so none of its
+  types, nor any requirement it places on a captured value, is related to the
+  erroneous type, and it becomes the runtime error, a method included.
   Every use of the definition, in its own module or an importing one, by name
   or as an associated item, is erroneous at the use (`defReference` classifies
   it `.erroneous_annotation`; see the use rule below), so a call of it is
@@ -1812,6 +1814,13 @@ checker recovery. The recovery rules:
   `match`, so its name is erroneous too. A lambda parameter binds from no
   value at its definition; the call that supplies an erroneous argument is
   retired instead (Erroneous Call Operand Retirement).
+- A closure's capture of a binder whose every use checking retires (a name
+  that binds nothing, or one whose own type is erroneous) is a use too, and is
+  removed from the closure's captures once the last erroneous-use sweep has
+  run (`Check.removeRetiredClosureCaptures`). The closure's body no longer
+  reads the binder, so constructing the closure reads nothing for it, and no
+  procedure that encloses the closure lists a binder its own body declares
+  as a value it needs from outside.
 - A value's rejection can be decided after the names bound from it were
   checked: a literal's conversion is a dispatch on the literal's own type,
   which only a later relation determines (`"abc"?` relates the literal to
@@ -9301,6 +9310,22 @@ published expression owner or a live-binder extraction will run. This prevents a
 non-concrete or otherwise rejected prospective owner from losing the validation,
 while a kept owner prevents the right-hand side from evaluating twice.
 
+A validation-only root does not survive pruning when its right-hand side
+needs evidence an enclosing function supplies: its type reaches a quantified
+variable with a static dispatch constraint (a `where` clause, or a numeral's
+conversion requirement) that the scheme of an enclosing binding quantifies,
+which is when that binding's type reaches the variable too. Checking records
+those bindings with the candidate: the definitions of the top-level group
+being checked and the local function bindings around the destructure, the
+only bindings that generalize. Each instance of such a function supplies its
+own evidence and can give the right-hand side a different value, so one
+evaluation with no evidence of its own validates none of them, and the
+destructure is decided like any runtime destructure. A constrained variable
+no enclosing scheme reaches is fixed by no instance and needs no evidence
+from one, and a quantified variable with no constraint (an open error row,
+an item type nothing constrains) changes no evaluation, so neither keeps a
+root out.
+
 A surviving validation-only root evaluates the right-hand side and matches the
 complete source pattern, but its successful result is discarded rather than
 archived as a unit constant. A failure is discarded only once it is reported.
@@ -16598,7 +16623,13 @@ an enclosing scope. When a refinable component escapes through a member's
 interface, a use can still refine it, so the relation also stays in the scheme
 and each use validates it at its own types. Validation uses ordinary
 unification and retains the exact selected calls and contract roots. Their snapshot waits until final type settlement, so error-row
-widening does not require validating the shape again. Unsettled inputs retain
+widening does not require validating the shape again. Whichever boundary
+validates a codec relation, it resolves under the expression that owns it
+(Every Rejection Is Explicit Recovery): parking the relation records its
+failure expression and its owning relation, and `Check.validateBoundaryCodec`
+enters them as the deferred queue does. So a method the format lacks, or
+declares at the wrong type, is reported at the call that needs the codec, for
+parsers and encoders alike, wherever that call is written. Unsettled inputs retain
 their complete receiver/callable requirement when any refinable component of
 that relation escapes through a member's interface or belongs to an enclosing
 scope. Capturing an error-only dependency does not authorize
@@ -17606,8 +17637,12 @@ copy stands for a fresh instance, so it carries none of the flags that record
 what happened to the source's own classes, such as a defaulting decision or a
 rejection. It does so only while the instance is still ground, since a ground
 type changes later only by being poisoned, so a ground instance is still the
-one the source settled to; an instance that is no longer ground, or that holds
-a row not closed directly, is never frozen and its source never replays. The
+one the source settled to; an instance that is no longer ground, that holds
+a row not closed directly, or whose graph has a cycle, is never frozen and its
+source never replays. The freeze walks nominal types through their arguments
+only, so a cycle it finds is an infinite or anonymously recursive type, which
+the settled infinite-type check rejects and poisons: it is not the type the
+source settles to. The
 source's scheme-use substitution is restated over the copy; its
 nested-requirement callables stay the source's own. The replay walks the
 frozen instance and the edge's callable together. Where the callable already
@@ -17715,7 +17750,10 @@ records its relations wrote, and the payload each of its derived `map`/`map!`
 relations selected are restated over the copy. The replayed use
 then relates its root's parts, and every variable of its own substitution
 that carries a relation, to the frozen node at the same position. Its own
-relations are skipped, and its scheme-use record names the source's restated
+relations are skipped wherever they are queued, including in an entry whose
+receiver also carries another use's relations (two uses that pass the same
+value queue their relations on one receiver), which keeps only those other
+relations. Its scheme-use record names the source's restated
 substitution, so call-edge evidence analysis resolves that substitution's
 evidence once for every use that shares it. The use's other copies are
 reachable only from its skipped relations and its former substitution, so
@@ -23762,6 +23800,21 @@ structure without mutable field-presence or representation evidence is interned
 directly as Monotype content, without retaining intermediate active snapshots.
 Capture records each settled type once: classes holding the same settled type,
 whichever checked occurrence each was reached through, become one leaf.
+A request capture likewise records equal open structure once: a list, box,
+tuple, record or tag union that carries no evidence of its own takes the id of
+an earlier captured node with the same content over the same captured
+components. Requests that differ only in which equal copies their graph joined
+therefore share one input identity, so each recursive call of a generic
+function, whose checked type is its own copy of the function's type, joins the
+expansion already in progress. Three kinds of node keep their own ids: a
+variable or field-presence cell, which equals only itself; a function or named
+type; and an owned occurrence, a row's tail or a nominal's backing, whose class
+the graph marks when it writes the owner's content. The pins are the monotype
+capture tests "interface request identity gives structurally equal open classes
+one id", "interface request keeps a nominal's backing apart from an equal
+public value", "interface request keeps a row's tail apart from an equal
+public value" and "interface request finds equal structure without comparing
+every type over one variable", and the growth test in `src/compile/test/issue_13806_test.zig`.
 This capture does not finalize the surrounding graph or apply variable defaults.
 Settled leaves retain only their interned identities; storage for open structure
 and producer evidence is proportional to the open portion of the interface.
@@ -30075,7 +30128,11 @@ branches.
   such as `Err(BadUtf8)` in a union whose other variants hold strings) holds
   no allocation. Neither needs a lender: such a binding is borrowed with no
   anchor unless something demands it, in which case it is owned exactly as
-  before, with a unit that no runtime count ever observes.
+  before, with a unit that no runtime count ever observes. Borrowing it is an
+  option like a merged borrow's (below), so a consumption that demands a
+  merged borrow demands it too: `Err(Stopped)` returned by a procedure whose
+  return is owned is owned from its definition and moved out, rather than
+  borrowed and retained at the return.
   `immortal_locals` still elides the RC statements an owned literal
   receives; this rule only stops ARC from creating them for values nothing
   consumes.
@@ -31618,11 +31675,15 @@ fields still updates them in place.
 A tag union qualifies through a payload view. The union must be owned, bound
 once (an owned parameter never reassigned in the body, or a local bound once by
 a value-producing statement), and not a join parameter, and
-every occurrence of it must be a discriminant read, a borrowed pure alias, an
-operand-position whole use, or exactly one borrowed `tag_payload_struct` view
-that owns every refcounted byte of the union (the union's other variants carry
-none). That view is the struct candidate, judged by the struct rules above;
-its takes spend the union's unit, and the union is the container ARC releases
+every occurrence of it must be a discriminant read, a payload read holding no
+refcounted data, a borrowed pure alias, an operand-position whole use, or
+exactly one borrowed `tag_payload_struct` view that owns every refcounted byte
+of the union (the union's other variants carry none). A payload read holding
+no refcounted data reads the union's inline bytes, which every take leaves in
+place, so like a discriminant read it observes none of the union's slots:
+`?` reads the `Err` payload on its error edge, and that read must not keep
+the `Ok` record's fields from leaving the dying result. That view is the
+struct candidate, judged by the struct rules above; its takes spend the union's unit, and the union is the container ARC releases
 residually. No discriminant read of the union needs to exist: the residual
 dispatch reads the discriminant into its own `u32` scratch local, the width of
 every LIR tag id, so a payload view with no guarding switch, because tag
@@ -37506,8 +37567,8 @@ failure.
 
 A shared library's host is prelinked as one (`-shared`, `-dylib`, `/dll`),
 exporting the provides and the host inputs' own exports, with its windows in
-sections of the host as a Mach-O or COFF program binary's are, so its key waits
-for the provides' layouts in every format. An ELF shared host's generated
+sections of the host as a Mach-O or COFF program binary's are, so its key covers
+the provides' layouts in every format. An ELF shared host's generated
 object also carries one absolute word against its reserve, whose relocation
 makes LLD write a dynamic relocation table; the patch link places a new
 table after the app's code holding the host's entries and one relative
@@ -37684,8 +37745,15 @@ error. For ELF PIE/shared hosts, macOS and Windows the
 windows are sections of the host itself, a procedure's 16 bytes of code for a
 long jump and a value's layout size of writable data, where the pointers in
 the copied value can be relocated; which provides are procedures and how
-large the values are is part of the host's key, read from the program's
-images, so those hosts' lookups wait for them and nothing is ever too large.
+large the values are is part of the host's key, so nothing is ever too large.
+A procedure's window has one size, so when every provide is a procedure the
+checked platform module, which completes before the app is checked, tells the
+layouts (`Coordinator.platform_checked_observer`). Otherwise the program's
+images do, and the host's lookup waits for them. A build goes on after an
+error, so the checked platform may leave a provided name undefined: no
+declaration defines it, or its type holds an error. The platform's checked
+exports tell which, and the link step reports them and ends, so every name
+the link reaches from has an export.
 The object also reserves what the patch link appends: in an ELF host room
 in the host's first segment for a program header table with spare entries, on macOS
 a header pad for the app's segment load commands; on Windows the prelink's
@@ -37705,7 +37773,9 @@ kept symbol lists, the provides' layouts, the link item names, and the
 bundle hash or per-file content digests of the inputs); it never contains a
 path, so checkouts at different paths share the entry. Reserved room in the
 host holds only what the platform or target fixes the count of; anything
-whose size depends on the app is appended after the host. A Mach-O host is
+whose size depends on the app is appended after the host, except for the
+unwind tables of a Mach-O link, which the loader finds only inside the
+host's `__TEXT` (Unwind Tables). A Mach-O host is
 linked with classic dyld info (`-no_fixup_chains`), whose rebase and bind
 opcode streams the patch link extends, and its record puts the host first,
 so an output on the same APFS volume as the cache begins as a clone of it.
@@ -37719,9 +37789,13 @@ other unresolved name is a compiler invariant.
 
 **The link.** The output is created in the destination directory when the
 build starts (an anonymous file on Linux, a temporary name elsewhere), and a
-background job hashes the host inputs, looks the host up and copies it into
-the output while the program compiles;
-on a miss the link step prelinks the host. The link then walks atoms from
+background job (`HostJob`) hashes the host inputs, looks the host up, on a
+miss prelinks and files it, and copies it into the output, while the program
+compiles. The record of a host it linked goes to a scratch file and is mapped
+from there, as a cached one is from the cache, so the build holds no host in
+its own memory. The job reports nothing: the link step waits for it, then
+reports what the linker said and any failure, so a program that does not check
+reports only that. The link then walks atoms from
 the `provides` symbols, places the reached images after the host at
 addresses that are a function of their content digests (in an ELF link,
 each run of an image's consecutive reached atoms keeps its bytes together
@@ -37751,7 +37825,7 @@ the host's other tables as they were, the app's symbols inserted among the
 host's locals with the indirect symbol table moved past them, and an ad hoc
 signature last. The signature hashes every page of the file, taking the
 host's pages from hashes the record filed with it and hashing only the load
-commands, the windows, the app and `__LINKEDIT`. An absolute word in code
+commands, the windows, the unwind tables, the app and `__LINKEDIT`. An absolute word in code
 cannot be rebased, so the image builder admits none in the block; the dev
 backend's Mach-O writer keeps its pointer-bearing read-only data in
 `__DATA`. The binary is position independent, so every placement is an
@@ -37857,12 +37931,20 @@ PC-relative pointers and the host's FDEs sorted by code address, so a link
 moves the host's records and indexes them without reading them.
 
 On macOS the unwinder finds frames only through the executable binary's
-`__TEXT,__unwind_info` and `__TEXT,__eh_frame`. A fast dev link places the
-app's code in its own segment after the host's, and the linker that
-prelinks the host fixes the size of `__TEXT`. So the prelink reserves a
-file-backed room in `__TEXT` (`__roc_unwind`), which the linker places
-just before the host's `__unwind_info` and `__eh_frame`. The patch link writes
-the following into the room:
+`__TEXT,__unwind_info` and `__TEXT,__eh_frame`, which dyld requires to lie
+within the `__TEXT` segment. A fast dev link places the app's code in its own
+segment after the host's, and the linker that prelinks the host fixes the
+addresses of the host's segments. So the prelink reserves a room of addresses
+at the end of `__TEXT` (`__roc_unwind`), a zero-fill section, which takes no
+bytes of any file. The linker places `__TEXT`'s sections in the order of the
+inputs that first have them, and `__unwind_info` and `__eh_frame` after all
+others. So the room is an object of its own, which the generated object, the
+last argument of the link, names as a framework to link: the linker loads such
+objects after all its arguments and after compiling the bitcode among them.
+Only the two tables then follow the room. The prelink checks that, and rejects
+a host laid out otherwise.
+
+The patch link writes the following at the room's address:
 - the host's `__eh_frame` records, moved, which the host record holds
   already moved, as every link moves them to the room's start;
 - every placed image's kept records;
@@ -37870,24 +37952,21 @@ the following into the room:
   host's pages with their offsets moved, and adds pages of its own that
   give each app function a DWARF-mode entry naming its FDE.
 
-The section headers of `__eh_frame` and `__unwind_info` then point into the
-room.
+The section headers of `__eh_frame` and `__unwind_info` then name these
+tables. A segment's bytes lie in the file as far apart as in memory, so the
+tables take the place in the file of the host's own, and as much more as they
+need. `__TEXT` ends at the page boundary after them, in memory and in the
+file (`PatchLink.TextEnd`). The host's later segments keep their addresses,
+and the addresses between are mapped to nothing. In the file they follow
+`__TEXT` directly, so they move by a whole number of pages. A moved page's
+bytes come from the host record, and its hash in the signature is the
+host's.
 
-The room's size is a class: 64 KiB times a power of 4. The class is part of
-the host's key. The room holds the host's own tables and the program's.
-What the program reaches does not depend on the host, since an import
-resolves to an image's export before the host's symbol. So a link reaches
-the program and plans the records it keeps before it looks the host up,
-and binds the imports no image defines once the host is known. The
-program's tables are then exactly its kept records and an `__unwind_info`
-entry for each of their FDEs. The link starts from the smallest class that
-holds them. The host's
-tables are known only once the host is linked, and they do not depend on
-the room, which follows the host's code. So the host record stores how much
-of the room they take. When they leave too little for the program's tables,
-the link moves to the class that holds both, whether the host came from the
-cache or from a fresh link. A host links once unless its own tables do not
-fit beside the program's in the first class.
+The room has one size (`HostPrelink.unwind_room_size`), so a host does not
+depend on the program and serves every program. A DWARF-mode entry names its
+FDE by a 24-bit offset in `__eh_frame`, which bounds the records, and so the
+number of functions and the size of their entries. The room's size is that
+bound. A program past it is a reported dev-program-too-large error.
 
 A Mach-O object stores an FDE's address and length as 8-byte fields. The
 linker reads a 4-byte address that carries no relocation as unsigned. An
