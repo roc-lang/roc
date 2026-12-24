@@ -83,6 +83,14 @@ pub const record_field_release_test = TestSpec{
     .description = "Regression test: a record's field is released right after its last read, not at the record's last read",
 };
 
+/// A tail call that passes a constant list for an argument keeps the count of
+/// the list the caller passed.
+pub const constant_loop_argument_test = TestSpec{
+    .roc_file = "test/fx/constant_loop_argument.roc",
+    .io_spec = "1>[7, 8] [7, 8, 100] [57, 60]|1>[0] [0, 100] [57, 60]|1>long enough to be on the heap 7",
+    .description = "Regression test: a tail call with a constant argument keeps the reference count of the caller's argument",
+};
+
 /// A loop whose only operation on its list is `append_le_bytes_to`: the
 /// promoter guards each append with a word of slack and runs it unchecked,
 /// so the bytes must match a byte-at-a-time construction across growth.
