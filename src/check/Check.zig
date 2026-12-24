@@ -3568,6 +3568,41 @@ fn copyContextRequirements(
     }
 }
 
+/// Append a pair of itself for each variable a method instance shares with
+/// the declaration its receiver applies: the variables of `sub.source`'s
+/// requirements, where `sub.copy` is a variable, which carries requirements
+/// of its own (`copyContextRequirements`). Only an imported declaration's
+/// need one. This module publishes the types of its own annotations, but an
+/// imported declaration's formals are copies no annotation of this module
+/// names, so the instance's record is what publishes theirs.
+fn appendSharedContextRequirementPairs(
+    self: *Self,
+    sub: Instantiator.SharedSubtree,
+    var_map: *const collections.EpochMap(Var, Var),
+) std.mem.Allocator.Error!void {
+    // A formal of this module's own declarations is its annotation's node.
+    if (@backingInt(sub.source) < self.binding_scheme_nodes.bit_length) return;
+    switch (self.types.resolveThroughAliases(sub.copy).desc.content) {
+        .flex, .rigid => {},
+        .structure, .field_presence, .err => return,
+        .alias => unreachable, // resolveThroughAliases never stops at an alias
+    }
+    const range = staticDispatchConstraintsOf(self.types.resolveVar(sub.source).desc.content);
+    var shared: std.ArrayListUnmanaged(Var) = .empty;
+    defer shared.deinit(self.gpa);
+    for (self.types.sliceStaticDispatchConstraints(range)) |constraint| {
+        try self.canonical_key_writer.appendIdentityVarsFromVar(constraint.fn_var, &shared);
+    }
+    for (shared.items) |var_| {
+        const root = self.types.resolveVar(var_).var_;
+        if (var_map.get(root) != null) continue;
+        try self.scratch_evidence_pairs.append(self.gpa, .{
+            .old_var = @backingInt(root),
+            .fresh_var = @backingInt(root),
+        });
+    }
+}
+
 /// Append the (scheme var -> fresh var) evidence substitutions contributed by
 /// copied explicit requirements to `scratch_evidence_pairs`: the receiver
 /// pair when the copy detached from the scheme receiver, and always the
@@ -15216,6 +15251,7 @@ fn instantiateVarHelpFromScheme(
     var deferred_saved = false;
     if (evidence.recordsSchemeUse()) {
         try self.appendSchemeRequirementEvidencePairs(self.instantiated_requirements_stack.items[requirements_start..]);
+        for (self.method_receiver_context) |sub| try self.appendSharedContextRequirementPairs(sub, instantiator.var_map);
         try self.canonicalizeSchemeUsePairs(&self.scratch_evidence_pairs);
         // Nonempty substitutions already require a record; only an empty
         // substitution needs to query whether shared requirements need one.

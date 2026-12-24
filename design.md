@@ -9702,11 +9702,15 @@ requirement, so a failure is reported there and the copy, with every relation
 derived from it, is rejected without a second report
 (`contextUseReportsRequirement`). A context argument that is itself a
 variable carries its own requirements, and the instance's evidence resolves
-through that variable. A method of a type an imported module declares in a
-function body is copied with the importing module's copy of the declaration's
-context formals in place of the context variables
+through that variable; the instance then shares the variables the declared
+requirements' callables name (a row a `where` clause leaves to its use), and
+its record leaves them unpaired. A method of a type an imported module
+declares in a function body is copied with the importing module's copy of the
+declaration's context formals in place of the context variables
 (`importedOwnerContextSubstitutions`), so its instance reads them as the
-receiver's context arguments the same way. A method whose signature does not
+receiver's context arguments the same way. No annotation of the importing
+module names those copies, so the record pairs each shared variable with
+itself, which publishes its type (`appendSharedContextRequirementPairs`). A method whose signature does not
 name its type (a format's `encode_str : Str, s -> Try(s, e)`) is otherwise
 related to the receiver by nothing, so a fresh copy would make each
 derivation that instantiates it ask for a format no derivation in its chain
@@ -11643,8 +11647,9 @@ and the absolute index of its owner parameter in the checked module's evidence
 pool. Monotype uses the lexical coordinate; Boxy uses the owner index to bind
 and capture a dictionary without recovering ownership from a receiver type.
 The owner parameter records the first edge at its scheme's own scope that
-hands it on, or the first in a generalized local procedure nested in that scope
-when there is none, a use or a dispatch edge (whose evidence is the alias
+hands it on, or, when there is none, the first in a generalized local procedure
+nested in that scope that hands on it or that procedure's own parameter stating
+the same requirement, a use or a dispatch edge (whose evidence is the alias
 scope's when the edge is bound to an alias), with the scope holding the edge
 and the parameter of the instantiated scheme that edge fills
 (`EvidenceParamRecord.forwarded`), so a caller building the requirement's
@@ -20404,12 +20409,12 @@ as the lookup's evidence names it. A use of a procedure alias builds the
 dictionaries of its chain's first scope in a declaration context of that
 scope (`Builder.aliasUseDictionaries`), so a codec those dictionaries build
 for the procedure the chain reaches finds its instance through the chain the
-same way, whether or not anything hands the requirement on further. Every
-generalized scope between an edge
-and the scheme a requirement belongs to captures the requirement in its own
-scheme, since the relation names a variable of a scope outside it, so the
-edge that hands a requirement on is always at the scope whose parameter it
-fills, at evidence depth zero.
+same way, whether or not anything hands the requirement on further. A
+relation that names no variable of the generalized local procedure holding the
+edge can be a requirement of that procedure's scheme and of an enclosing
+scheme at once. The two are one requirement
+(`EvidenceParamRecord.statesRequirementOf`), so an edge that fills a parameter
+with the inner one hands the enclosing one on as well, from the inner scope.
 `test/cli/WidenClosedImplDeclarationContext.roc` runs that case and local
 procedures built from a declaration context whose own requirements and
 bodies call a method at a wider row; `test/cli/ForwardedLocalCodecRequirement.roc`

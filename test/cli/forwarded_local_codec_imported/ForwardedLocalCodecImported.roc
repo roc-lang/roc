@@ -48,3 +48,16 @@ expect {
     go = |y| ForwardedLocalCodecImportedLib.with_custom(y)
     go(Job.Failed)("") == Ok("Err(broken)")
 }
+
+# Generic callers in this module: one stating a narrower row than the library's
+# function does, and one handing the requirement on once more.
+expect {
+    go : b -> (Str -> Try(Str, [])) where [b.status : b -> [Ok(Str)]]
+    go = |y| ForwardedLocalCodecImportedLib.with_sibling(y)
+    go(Only.One)("") == Ok("Ok(only)")
+}
+expect {
+    inner = |y| ForwardedLocalCodecImportedLib.forward_custom(y)
+    outer = |z| inner(z)
+    outer(Job.Pending)("") == Ok("Ok(cv)")
+}

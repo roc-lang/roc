@@ -26,7 +26,7 @@ LocalFormatImportingLib :: [].{
 			Shape : value
 			Shape.encoder_for(LocalFormat.Default(x))(value, x.label())
 		}
-		encode_with({ name })
+		encode_with({ name: name })
 	}
 
 	# A caller of the function above in the importing module builds this

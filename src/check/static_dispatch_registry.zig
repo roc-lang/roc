@@ -1404,6 +1404,13 @@ pub const EvidenceParamRecord = struct {
     /// itself: that edge, the scope it is in, and the evidence parameter of
     /// the scheme the edge instantiates that this one fills there.
     forwarded: ForwardedRequirement = .{},
+
+    /// Whether this parameter and `other`, a parameter of a scheme nested in
+    /// this one's or enclosing it, state one requirement: the same method of
+    /// the same types.
+    pub fn statesRequirementOf(self: *const EvidenceParamRecord, other: *const EvidenceParamRecord) bool {
+        return self.method == other.method and self.dispatcher_ty == other.dispatcher_ty and self.callable_ty == other.callable_ty;
+    }
 };
 
 /// An edge inside a scheme's body that instantiates another scheme: a use of
@@ -1572,9 +1579,9 @@ pub const StaticDispatchCallPlan = struct {
 
 comptime {
     std.debug.assert(@sizeOf(StaticDispatchCallPlan) == 88);
-    std.debug.assert(@sizeOf(StoredEvidenceNode) == 136);
+    std.debug.assert(@sizeOf(StoredEvidenceNode) == 132);
     std.debug.assert(@sizeOf(EvidenceParamRecord) == 60);
-    std.debug.assert(@sizeOf(MethodRegistryEntry) == 128);
+    std.debug.assert(@sizeOf(MethodRegistryEntry) == 124);
 }
 
 /// Public `StaticDispatchPlanId` declaration.

@@ -12899,7 +12899,6 @@ pub const LocalBindingRef = struct {
 
 /// Public `HostedProcRef` declaration.
 pub const HostedProcRef = struct {
-    module_idx: u32,
     def: CIR.Def.Idx,
     proc: canonical.ProcedureValueRef,
     template: canonical.ProcedureTemplateRef,
@@ -14143,7 +14142,6 @@ fn categorizeTopLevelValueRef(
         .procedure_binding => |binding| if (hostedProcForDef(hosted_procs, entry.def)) |hosted|
             .{ .hosted_proc = .{
                 .binding = .{ .hosted = .{
-                    .module_idx = hosted.module_idx,
                     .def = hosted.def_idx,
                     .proc = hosted.proc,
                     .template = hosted.template,
@@ -15280,8 +15278,18 @@ const EvidencePass = struct {
         /// The generalized local this level is the scope of, or `.none` for
         /// a template's.
         scope: collections.OptionalId(DispatchScopeId) = .none,
+        /// A template level's params in the published pool. A generalized
+        /// local's are its scope's (`DispatchRefScope.evidence_params`).
+        template_params: artifact_serialize.Span = .{},
 
         const empty: ChainLevel = .{ .params = &.{}, .by_dispatcher = .{} };
+    };
+    /// Where an edge stands: the innermost generalized local around it, or
+    /// `.none` in a template's own body, and the published params of that
+    /// template.
+    const EdgePosition = struct {
+        scope: collections.OptionalId(DispatchScopeId) = .none,
+        template_params: artifact_serialize.Span = .{},
     };
     const SchemeSchema = struct {
         params: []EvidenceParam,
@@ -15364,13 +15372,14 @@ const EvidencePass = struct {
     /// identity, independent of which checker record requested it.
     evidence_node_buckets: std.AutoHashMap(u64, static_dispatch.EvidenceNodeId),
     evidence_node_next: std.ArrayList(collections.OptionalId(static_dispatch.EvidenceNodeId)),
-    /// By `evidence_nodes` index, the innermost generalized local around the
-    /// edge the node was first built for, which its evidence is read in.
-    evidence_node_scopes: std.ArrayListUnmanaged(collections.OptionalId(DispatchScopeId)) = .empty,
+    /// By `evidence_nodes` index, the position of the edge the node was first
+    /// built for, which its evidence is read at.
+    evidence_node_positions: std.ArrayListUnmanaged(EdgePosition) = .empty,
     record_in_progress: collections.DenseMap(u32, void),
     /// Site-evidence dedupe (a checked expr can be reachable from two
-    /// templates, e.g. a const body and its entry wrapper).
-    site_seen: collections.DenseMap(u32, collections.OptionalId(DispatchScopeId)),
+    /// templates, e.g. a const body and its entry wrapper), with the position
+    /// each site's evidence is read at.
+    site_seen: collections.DenseMap(u32, EdgePosition),
 
     evidence_nodes: std.ArrayList(static_dispatch.EvidenceNode),
     evidence_refs: std.ArrayList(static_dispatch.CheckedEvidence),
@@ -15515,7 +15524,7 @@ const EvidencePass = struct {
             .evidence_node_buckets = std.AutoHashMap(u64, static_dispatch.EvidenceNodeId).init(allocator),
             .evidence_node_next = .empty,
             .record_in_progress = collections.DenseMap(u32, void).init(allocator),
-            .site_seen = collections.DenseMap(u32, collections.OptionalId(DispatchScopeId)).init(allocator),
+            .site_seen = collections.DenseMap(u32, EdgePosition).init(allocator),
             .evidence_nodes = .empty,
             .evidence_refs = .empty,
             .site_evidence = .empty,
@@ -15557,7 +15566,7 @@ const EvidencePass = struct {
         self.node_by_record.deinit();
         self.evidence_node_buckets.deinit();
         self.evidence_node_next.deinit(self.allocator);
-        self.evidence_node_scopes.deinit(self.allocator);
+        self.evidence_node_positions.deinit(self.allocator);
         self.record_in_progress.deinit();
         self.site_seen.deinit();
         self.evidence_nodes.deinit(self.allocator);
@@ -15798,7 +15807,7 @@ const EvidencePass = struct {
                 self.current_chain = &.{};
                 const spans = (try self.evidenceRefsForRecord(deferred.record_idx, .commit)).?;
                 if (spans.refs.len == 0 and spans.subst.len == 0) continue;
-                try self.site_seen.put(deferred.site_key, self.currentScope());
+                try self.site_seen.put(deferred.site_key, self.currentPosition());
                 try self.site_evidence.append(self.allocator, .{
                     .key = deferred.site_key,
                     .start = spans.refs.start,
@@ -15882,8 +15891,8 @@ const EvidencePass = struct {
             }
             // A node bound to an alias records the evidence of the alias's
             // scope, whose parameters its chain hands on to the target's.
-            for (self.evidence_nodes.items, self.evidence_node_scopes.items, 0..) |node, scope, raw| switch (node.nested) {
-                .resolved, .through_alias => |span| self.recordForwardedFrom(edges, span, .{ .node = @fromBackingInt(@as(u32, @intCast(raw))) }, scope),
+            for (self.evidence_nodes.items, self.evidence_node_positions.items, 0..) |node, position, raw| switch (node.nested) {
+                .resolved, .through_alias => |span| self.recordForwardedFrom(edges, span, .{ .node = @fromBackingInt(@as(u32, @intCast(raw))) }, position),
                 .from_callable => {},
             };
         }
@@ -15899,29 +15908,47 @@ const EvidencePass = struct {
         edges: ForwardingEdges,
         span: artifact_serialize.Span,
         edge: static_dispatch.RequirementEdge,
-        scope: collections.OptionalId(DispatchScopeId),
+        position: EdgePosition,
     ) void {
         const pool = self.templates.evidence_params_pool.items();
         for (self.evidence_refs.items[span.start..][0..span.len], 0..) |entry, index| switch (entry.resolution) {
             .constraint => |constraint| {
-                // Depth zero is the innermost scope around the edge, the
-                // scope whose parameter `scheme_param` names.
-                const wanted: ForwardingEdges = if (constraint.index.depth == 0) .own_scope else .nested_scopes;
-                if (wanted != edges or (edges == .nested_scopes and !self.scopeIsProcedure(scope))) continue;
                 const owner = constraint.scheme_param orelse continue;
-                const param = &pool[owner];
-                if (param.source != .scheme_requirement or param.forwarded.edge != .none) continue;
-                param.forwarded = .{ .edge = edge, .callee_param = @intCast(index), .scope = scope };
+                if (pool[owner].source != .scheme_requirement) continue;
+                const forwarded: static_dispatch.ForwardedRequirement = .{ .edge = edge, .callee_param = @intCast(index), .scope = position.scope };
+                switch (edges) {
+                    // Depth zero is the innermost scope around the edge, the
+                    // scope whose parameter `scheme_param` names.
+                    .own_scope => if (constraint.index.depth == 0 and pool[owner].forwarded.edge == .none) {
+                        pool[owner].forwarded = forwarded;
+                    },
+                    // A relation naming no variable of a local is one
+                    // requirement of the local's scheme and of each enclosing
+                    // scheme that states it.
+                    .nested_scopes => {
+                        const scope_id = position.scope.get() orelse continue;
+                        if (!self.scopeIsProcedure(scope_id)) continue;
+                        const scopes = self.templates.dispatch_scopes.items();
+                        var enclosing: ?DispatchScopeId = scope_id;
+                        while (enclosing) |inner| {
+                            enclosing = scopes[@backingInt(inner)].parent.get();
+                            const params = if (enclosing) |outer| scopes[@backingInt(outer)].evidence_params else position.template_params;
+                            for (pool[params.start..][0..params.len]) |*param| {
+                                if (param.source != .scheme_requirement or param.forwarded.edge != .none) continue;
+                                if (param.statesRequirementOf(&pool[owner])) param.forwarded = forwarded;
+                            }
+                        }
+                    },
+                }
             },
             .direct, .structural, .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
         };
     }
 
-    /// Whether `scope` is a local procedure's own, rather than the scope of
+    /// Whether `scope_id` is a local procedure's own, rather than the scope of
     /// a local alias, whose one lookup its uses enter as part of the alias's
     /// chain.
-    fn scopeIsProcedure(self: *const EvidencePass, scope: collections.OptionalId(DispatchScopeId)) bool {
-        const scope_id = scope.get() orelse checkedArtifactInvariant("evidence naming an enclosing scope was read in no scope of its own", .{});
+    fn scopeIsProcedure(self: *const EvidencePass, scope_id: DispatchScopeId) bool {
         const kind = self.module.moduleEnvConst().store.exprKind(self.templates.dispatch_scopes.items()[@backingInt(scope_id)].checked_expr);
         return kind == .e_lambda or kind == .e_closure;
     }
@@ -16248,7 +16275,7 @@ const EvidencePass = struct {
         }
         const scheme_var = self.templateEvidenceSchemeVar(template, template_defs) orelse return .empty;
         const schema = try self.schemeSchema(scheme_var);
-        return .{ .params = schema.params, .by_dispatcher = schema.by_dispatcher };
+        return .{ .params = schema.params, .by_dispatcher = schema.by_dispatcher, .template_params = template.evidence_params };
     }
 
     fn enumerateTemplateParams(
@@ -17041,10 +17068,13 @@ const EvidencePass = struct {
         return self.chain_scratch.items;
     }
 
-    /// The innermost generalized local around the edge whose evidence is
-    /// being resolved, or `.none` in a template's own body.
-    fn currentScope(self: *const EvidencePass) collections.OptionalId(DispatchScopeId) {
-        return if (self.current_chain.len == 0) .none else self.current_chain[0].scope;
+    /// The position of the edge whose evidence is being resolved.
+    fn currentPosition(self: *const EvidencePass) EdgePosition {
+        if (self.current_chain.len == 0) return .{};
+        return .{
+            .scope = self.current_chain[0].scope,
+            .template_params = self.current_chain[self.current_chain.len - 1].template_params,
+        };
     }
 
     fn paramsForScope(self: *EvidencePass, _: DispatchScopeId, scheme_var: Var) Allocator.Error![]const EvidenceParam {
@@ -18374,7 +18404,7 @@ const EvidencePass = struct {
         const node_id: static_dispatch.EvidenceNodeId = @fromBackingInt(@intCast(@as(u32, @intCast(self.evidence_nodes.items.len))));
         try self.evidence_nodes.append(self.allocator, candidate);
         try self.evidence_node_next.append(self.allocator, .of(self.evidence_node_buckets.get(hash)));
-        try self.evidence_node_scopes.append(self.allocator, self.currentScope());
+        try self.evidence_node_positions.append(self.allocator, self.currentPosition());
         try self.evidence_node_buckets.put(hash, node_id);
         return node_id;
     }
@@ -18972,7 +19002,7 @@ const EvidencePass = struct {
             }
             const span = try self.appendEvidenceRefs(entries.items);
             const subst = try self.appendSiteSubstitution(scope.scheme_var, &.{}, &.{});
-            try self.site_seen.put(site_key, self.currentScope());
+            try self.site_seen.put(site_key, self.currentPosition());
             try self.site_evidence.append(self.allocator, .{
                 .key = site_key,
                 .start = span.start,
@@ -19022,7 +19052,7 @@ const EvidencePass = struct {
         self.current_chain = chain;
         defer self.current_chain = &.{};
         const spans = (try self.evidenceRefsForRecord(record_idx, .from_callable)).?;
-        try self.site_seen.put(site_key, self.currentScope());
+        try self.site_seen.put(site_key, self.currentPosition());
         try self.site_evidence.append(self.allocator, .{
             .key = site_key,
             .start = spans.refs.start,
@@ -19073,7 +19103,7 @@ const EvidencePass = struct {
             try self.deferred_use_sites.append(self.allocator, .{ .record_idx = record_idx, .site_key = site_key });
             return;
         };
-        try self.site_seen.put(site_key, self.currentScope());
+        try self.site_seen.put(site_key, self.currentPosition());
         try self.site_evidence.append(self.allocator, .{
             .key = site_key,
             .start = spans.refs.start,
@@ -19160,7 +19190,7 @@ const EvidencePass = struct {
         }
 
         const span = try self.appendEvidenceRefs(entries.items);
-        try self.site_seen.put(site_key, self.currentScope());
+        try self.site_seen.put(site_key, self.currentPosition());
         try self.site_evidence.append(self.allocator, .{ .key = site_key, .start = span.start, .len = span.len });
     }
 
@@ -20870,7 +20900,7 @@ pub const CheckedProcedureTemplateTable = struct {
         while (true) : (depth += 1) {
             const span = if (enclosing.get()) |scope_id| self.dispatch_scopes.items()[@backingInt(scope_id)].evidence_params else template.evidence_params;
             for (self.evidence_params_pool.items()[span.start .. span.start + span.len], 0..) |*candidate, index| {
-                if (candidate.method == param.method and candidate.dispatcher_ty == param.dispatcher_ty and candidate.callable_ty == param.callable_ty) return .{ .depth = depth, .index = @intCast(index) };
+                if (candidate.statesRequirementOf(param)) return .{ .depth = depth, .index = @intCast(index) };
             }
             enclosing = self.dispatch_scopes.items()[@backingInt(enclosing.get() orelse return null)].parent;
         }

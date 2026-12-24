@@ -4827,7 +4827,7 @@ pub const Program = struct {
                 const owner = self.moduleByKey(required.artifact);
                 break :blk .{ .module = owner.index, .body = owner.view.top_level_procedure_bindings.bindings.items()[@backingInt(required.procedure_binding)].body };
             },
-            .hosted => |hosted| .{ .module = self.moduleByIdx(hosted.module_idx).index, .body = .{ .direct_template = .{ .proc_value = hosted.proc, .template = .{ .checked = hosted.template } } } },
+            .hosted => |hosted| .{ .module = self.moduleByKey(.{ .bytes = hosted.template.artifact.bytes }).index, .body = .{ .direct_template = .{ .proc_value = hosted.proc, .template = .{ .checked = hosted.template } } } },
         };
     }
 
