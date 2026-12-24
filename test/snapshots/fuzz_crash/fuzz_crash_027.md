@@ -257,7 +257,7 @@ DECLARATION HAS NO VALUE - fuzz_crash_027.md:28:1:31:2
 TYPE MISMATCH - fuzz_crash_027.md:50:5:50:8
 NAME NOT BOUND IN EVERY ALTERNATIVE - fuzz_crash_027.md:64:17:64:20
 TYPE MISMATCH - fuzz_crash_027.md:68:3:68:8
-TYPE MISMATCH - fuzz_crash_027.md:68:3:68:8
+TYPE MISMATCH - fuzz_crash_027.md:70:3:70:8
 TYPE MISMATCH - fuzz_crash_027.md:64:2:64:2
 TOO FEW ARGS - fuzz_crash_027.md:111:2:113:3
 # PROBLEMS
@@ -1994,11 +1994,11 @@ TOO FEW ARGS - fuzz_crash_027.md:111:2:113:3
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
-		(region (start 68 3) (end 68 8))
+		(region (start 70 3) (end 70 8))
 		(headline
 			(reflow "This string literal is being used where a non-string type is needed."))
 		(document
-			(source-region (file "fuzz_crash_027.md") (start 68 3) (end 68 8) (annotation error) (line-text "\t\t\"foo\" => # ent"))
+			(source-region (file "fuzz_crash_027.md") (start 70 3) (end 70 8) (annotation error) (line-text "\t\t\"foo\" | \"bar\" => 20[1, 2, 3, .. as rest] # Aftet"))
 			(line-break)
 			(reflow "Other code expects this to have the type:")
 			(line-break)
