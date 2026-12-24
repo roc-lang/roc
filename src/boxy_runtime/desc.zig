@@ -103,7 +103,9 @@ pub const Flags = packed struct(u8) {
     recursive: bool = false,
     /// Which of Builtin's unordered collections a nominal is.
     collection: Collection = .none,
-    _: u1 = 0,
+    /// This nominal is Builtin's `Try`. Its hash numbers `Ok` 0 and `Err` 1,
+    /// as `Try.to_hash` does; a tag union's numbers its tags in name order.
+    is_try: bool = false,
 };
 
 /// Builtin's unordered collections, whose equality, hash and inspection the

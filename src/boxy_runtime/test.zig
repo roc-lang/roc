@@ -918,6 +918,31 @@ test "tag construction by discriminant reaches every variant of structural and n
     }
 }
 
+test "a Try hashes Ok as variant 0 and Err as variant 1" {
+    var env = Env.init();
+    defer env.deinit();
+    const ops = env.ops();
+    const int = desc_mod.scalarDesc(.i64);
+    const name_err = name("Err");
+    const row = env.descs.tagUnion(&.{
+        .{ .name = &name_ok, .payloads = &.{int} },
+        .{ .name = &name_err, .payloads = &.{int} },
+    });
+    const try_desc = env.descs.tryOf(row);
+    const value: i64 = 4;
+    const payload: [*]u8 = @constCast(@ptrCast(&value));
+    const domain = @backingInt(hash_mod.HasherDomain.u64);
+    // The row's discriminants are in name order: `Err` 0 and `Ok` 1.
+    for ([_]u64{ 1, 0 }, 0..) |index, discriminant| {
+        var slot: Slot = .{};
+        compiled.buildTag(try_desc, @intCast(discriminant), slot.ptr(), &.{@ptrCast(&value)}, ops);
+        const as_try = walk.hash(int, hash_mod.hasher_write_u64(7, domain, index, 8), payload, ops);
+        const as_row = walk.hash(int, hash_mod.hasher_write_u64(7, domain, discriminant, 8), payload, ops);
+        try testing.expectEqual(as_try, walk.hash(try_desc, 7, slot.ptr(), ops));
+        try testing.expectEqual(as_row, walk.hash(row, 7, slot.ptr(), ops));
+    }
+}
+
 /// A re-tag plan from `from` to `to` whose entries are `targets`.
 fn retagPlan(from: *const TypeDesc, to: *const TypeDesc, targets: []const desc_mod.AdaptVariant) desc_mod.AdaptPlan {
     return .{ .kind = .retag, .count = @intCast(targets.len), .discriminant = 0, .from = from, .to = to, .child = null, .entries = targets.ptr };

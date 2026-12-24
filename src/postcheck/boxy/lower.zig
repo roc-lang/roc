@@ -3645,7 +3645,8 @@ pub const Program = struct {
     /// `Try`, `Dict` and `Set` carry none: their methods call the methods of
     /// their type parameters, which would use native stack at every level of
     /// a value nested through them, so the walkers do what those methods do
-    /// (`desc.Collection`; a `Try` compares and hashes as its tag union).
+    /// (`desc.Collection`; a `Try` compares as its tag union, and hashes as
+    /// one whose `Ok` is numbered before its `Err`, `desc.Flags.is_try`).
     pub fn nominalOverrides(self: *Program, nominal_ty: TypeId) Allocator.Error!NominalOverrides {
         if (self.nominal_overrides.get(nominal_ty)) |memo| return memo;
         const nominal = switch (self.store.get(nominal_ty)) {

@@ -13,7 +13,8 @@
 //!   previous one produced;
 //! - two tag values are equal when their discriminants are equal and the
 //!   variant's payloads are, compared like an aggregate's components;
-//! - a tag value hashes its variant index as a `u64`, then its payloads;
+//! - a tag value hashes its variant index as a `u64`, then its payloads (a
+//!   `Try` indexes `Ok` 0 and `Err` 1, as `Try.to_hash` does);
 //! - a list hashes its length as a `u64`, then its items, and two lists are
 //!   equal when their lengths and items are;
 //! - an unordered collection's entries are key and value pairs: it hashes its

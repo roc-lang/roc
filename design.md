@@ -33080,7 +33080,9 @@ walk its components in turn, so a value nested through such a method uses native
 stack at every level. Builtin has three types whose methods call the methods of
 their type parameters, and the walkers do what those methods do rather than call
 them (`Program.nominalOverrides` gives the three no overrides). A `Try` compares
-and hashes as its tag union. A `Dict` or `Set` is marked in its descriptor
+as its tag union, and hashes as one whose `Ok` is numbered 0 and `Err` 1, which
+is how `Try.to_hash` numbers them (`desc.Flags.is_try`). A `Dict` or `Set` is
+marked in its descriptor
 (`desc.Collection`), and the shared value rules define its equality and hash
 over its entries: two are equal when they have as many entries and each entry
 of one has an entry of the other with an equal key and an equal value. The

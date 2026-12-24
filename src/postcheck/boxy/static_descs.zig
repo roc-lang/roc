@@ -1345,6 +1345,7 @@ pub const StaticDescs = struct {
                     kind = .nominal;
                     flags.inspect_opaque = nominal.is_opaque;
                     flags.collection = collectionOf(nominal);
+                    flags.is_try = nominal.builtin == .try_;
                     const backing = try self.layouts.converter.backing(ty);
                     if (flags.collection == .dict) self.assertDictFields(backing);
                     const backing_node = (try self.reserveDescriptor(.{ .ty = backing, .recursive_box = false, .scope = try self.restrictScope(scope_id, backing) })).node;

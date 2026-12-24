@@ -6629,10 +6629,8 @@ Builtin :: [].{
 				err.to_hash : err, Hasher -> Hasher,
 			]
 		to_hash = |try, hasher| match try {
-			# As the tag union it is: its tags in name order, then the payload.
-			# Code that walks values by their type descriptors relies on it.
-			Err(err) => err.to_hash(Hasher.write_u64(hasher, 0))
-			Ok(ok) => ok.to_hash(Hasher.write_u64(hasher, 1))
+			Ok(ok) => ok.to_hash(Hasher.write_u64(hasher, 0))
+			Err(err) => err.to_hash(Hasher.write_u64(hasher, 1))
 		}
 	}
 

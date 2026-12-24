@@ -323,6 +323,13 @@ pub const Builder = struct {
         return built;
     }
 
+    /// A `Try` whose tag union is `row`.
+    pub fn tryOf(self: *Builder, row: *const TypeDesc) *const TypeDesc {
+        var built = self.nominal(row, null, false).*;
+        built.flags.is_try = true;
+        return self.one(built);
+    }
+
     /// A nominal type over `backing`, whose layout it shares.
     pub fn nominal(self: *Builder, backing: *const TypeDesc, methods: ?*const Methods, inspect_opaque: bool) *const TypeDesc {
         return self.one(.{
