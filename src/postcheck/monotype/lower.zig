@@ -25030,6 +25030,14 @@ const BodyContext = struct {
         return optionalFieldSlotForType(self.typeStore(), self.nameStore(), slot_ty);
     }
 
+    /// The shape a parser reads at a cursor: an optional field's slot and the
+    /// value it holds are at one checked cursor, so a walk that visits each
+    /// cursor once visits it at the held value.
+    fn parsedShapeAtCursor(self: *const BodyContext, shape_ty: Type.TypeId) Type.TypeId {
+        const slot = self.optionalFieldSlot(shape_ty) orelse return shape_ty;
+        return slot.payload_ty;
+    }
+
     fn recordField(self: *const BodyContext, ty: Type.TypeId, name: names.RecordFieldNameId) Type.Field {
         return sortedRecordField(recordFields(self.typeStore(), ty), self.nameStore(), name);
     }
@@ -25363,6 +25371,7 @@ const BodyContext = struct {
                 cursor = stepCursorNominalBody(cursor);
             }
         }
+        if (kind == .parser) shape_ty = self.parsedShapeAtCursor(shape_ty);
         const cursor_key = try cursor.key(self.allocator);
         if (inputs.seen_cursors.contains(cursor_key)) return;
         try inputs.seen_cursors.put(cursor_key, {});
@@ -25392,12 +25401,6 @@ const BodyContext = struct {
                     return try pending.append(self.allocator, .{
                         .ty = info.ok_ty,
                         .cursor = tryStepCursorTryOk(cursor) orelse cursor,
-                    });
-                }
-                if (self.optionalFieldSlot(shape_ty)) |slot| {
-                    return try pending.append(self.allocator, .{
-                        .ty = slot.payload_ty,
-                        .cursor = cursor,
                     });
                 }
                 if (self.scalarCodecMethodName(shape_ty, "parse_") != null) return;
@@ -34029,128 +34032,100 @@ const BodyContext = struct {
         }
     }
 
-    fn producedValueHasExplicitRepresentationEvidence(
+    /// Whether a produced value can stand where its checked node is: every
+    /// part of it has the checked part's own type, completes it, or carries
+    /// representation evidence the checked part lacks. Each pair of parts is
+    /// compared once, however often the two types share it.
+    fn producedValueFitsCheckedNode(
         self: *BodyContext,
         checked_node: NodeId,
         produced_node: NodeId,
     ) Allocator.Error!bool {
-        var evidence = ProducedValueEvidence{
-            .ctx = self,
-            .visiting = std.AutoHashMap(ProducedValuePair, void).init(self.allocator),
-        };
-        defer evidence.visiting.deinit();
-        return try ProducedValueEvidence.Eval.run(self.allocator, &evidence, .{ .request = checked_node, .produced = produced_node });
-    }
-
-    /// Whether a produced value carries representation evidence its checked
-    /// node lacks: every differing child of a matching container must carry
-    /// it, and at least one must differ. Evaluated on explicit stacks; a pair
-    /// already on the current path carries none.
-    const ProducedValueEvidence = struct {
-        ctx: *BodyContext,
-        visiting: std.AutoHashMap(ProducedValuePair, void),
-
-        const Eval = collections.AnyAll.Evaluation(ProducedValuePair, ProducedValueEvidence);
-
-        pub fn enter(self: *ProducedValueEvidence, items: Eval.Items, pair: ProducedValuePair) Allocator.Error!Eval.Expansion {
-            const graph = self.ctx.graph;
+        const graph = self.graph;
+        var seen = std.AutoHashMap(ProducedValuePair, void).init(self.allocator);
+        defer seen.deinit();
+        var pending = std.ArrayListUnmanaged(ProducedValuePair).empty;
+        defer pending.deinit(self.allocator);
+        try pending.append(self.allocator, .{ .request = checked_node, .produced = produced_node });
+        while (pending.pop()) |pair| {
             const checked_root = graph.rootNode(pair.request);
             const produced_root = graph.rootNode(pair.produced);
-            if (checked_root == produced_root) return .{ .value = false };
-            if (try graph.containsGeneratedPrivate(checked_root)) return .{ .value = true };
-            if (try graph.containsGeneratedPrivate(produced_root)) return .{ .value = true };
-            if (try self.ctx.resultCompletesRequest(checked_root, produced_root)) return .{ .value = true };
+            if (checked_root == produced_root) continue;
+            if ((try seen.getOrPut(.{ .request = checked_root, .produced = produced_root })).found_existing) continue;
+            if (try graph.containsGeneratedPrivate(checked_root)) continue;
+            if (try graph.containsGeneratedPrivate(produced_root)) continue;
+            if (try self.resultCompletesRequest(checked_root, produced_root)) continue;
 
-            const root_pair = ProducedValuePair{ .request = checked_root, .produced = produced_root };
-            if (self.visiting.contains(root_pair)) return .{ .value = false };
-
-            var children: usize = 0;
             const checked_content = (try graph.content(checked_root));
             const produced_content = (try graph.content(produced_root));
             switch (checked_content) {
                 .named => |checked_named| switch (produced_content) {
                     .named => |produced_named| {
-                        if (!sameNamedValueDefinition(checked_named, produced_named)) return .{ .value = false };
-                        const checked_backing = checked_named.backing.get() orelse return .{ .value = false };
-                        const produced_backing = produced_named.backing.get() orelse return .{ .value = false };
-                        try items.add(.{ .request = checked_backing.node, .produced = produced_backing.node });
-                        children += 1;
+                        if (!sameNamedValueDefinition(checked_named, produced_named)) return false;
+                        const checked_backing = checked_named.backing.get() orelse return false;
+                        const produced_backing = produced_named.backing.get() orelse return false;
+                        try pending.append(self.allocator, .{ .request = checked_backing.node, .produced = produced_backing.node });
                     },
-                    .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .func, .tag_union, .record, .empty_tag_union, .empty_record, .erased, .zst, .hole => return .{ .value = false },
+                    .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .func, .tag_union, .record, .empty_tag_union, .empty_record, .erased, .zst, .hole => return false,
                 },
                 .func => |checked_fn| switch (produced_content) {
-                    .func => |produced_fn| return .{ .value = checked_fn.args.len == produced_fn.args.len },
-                    .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .tag_union, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => return .{ .value = false },
+                    .func => |produced_fn| if (checked_fn.args.len != produced_fn.args.len) return false,
+                    .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .tag_union, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => return false,
                 },
                 .list => |checked_elem| switch (produced_content) {
                     .list => |produced_elem| {
-                        try items.add(.{ .request = checked_elem, .produced = produced_elem });
-                        children += 1;
+                        try pending.append(self.allocator, .{ .request = checked_elem, .produced = produced_elem });
                     },
-                    .redirect, .leaf, .unresolved, .primitive, .box, .tuple, .func, .tag_union, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => return .{ .value = false },
+                    .redirect, .leaf, .unresolved, .primitive, .box, .tuple, .func, .tag_union, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => return false,
                 },
                 .box => |checked_elem| switch (produced_content) {
                     .box => |produced_elem| {
-                        try items.add(.{ .request = checked_elem, .produced = produced_elem });
-                        children += 1;
+                        try pending.append(self.allocator, .{ .request = checked_elem, .produced = produced_elem });
                     },
-                    .redirect, .leaf, .unresolved, .primitive, .list, .tuple, .func, .tag_union, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => return .{ .value = false },
+                    .redirect, .leaf, .unresolved, .primitive, .list, .tuple, .func, .tag_union, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => return false,
                 },
                 .tuple => |checked_items| switch (produced_content) {
                     .tuple => |produced_items| {
-                        if (checked_items.len != produced_items.len) return .{ .value = false };
+                        if (checked_items.len != produced_items.len) return false;
                         for (checked_items, produced_items) |checked_item, produced_item| {
-                            if (graph.sameClass(checked_item, produced_item)) continue;
-                            try items.add(.{ .request = checked_item, .produced = produced_item });
-                            children += 1;
+                            try pending.append(self.allocator, .{ .request = checked_item, .produced = produced_item });
                         }
                     },
-                    .redirect, .leaf, .unresolved, .primitive, .list, .box, .func, .tag_union, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => return .{ .value = false },
+                    .redirect, .leaf, .unresolved, .primitive, .list, .box, .func, .tag_union, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => return false,
                 },
                 .record => |checked_row| switch (produced_content) {
                     .record => |produced_row| {
-                        if (checked_row.fields.len != produced_row.fields.len) return .{ .value = false };
-                        if (!(try self.ctx.rowExtsAreValueCompatible(checked_row.ext, produced_row.ext, .record))) return .{ .value = false };
+                        if (checked_row.fields.len != produced_row.fields.len) return false;
+                        if (!(try self.rowExtsAreValueCompatible(checked_row.ext, produced_row.ext, .record))) return false;
                         for (checked_row.fields, produced_row.fields) |checked_field, produced_field| {
-                            if (checked_field.name != produced_field.name) return .{ .value = false };
-                            if (graph.sameClass(checked_field.ty, produced_field.ty)) continue;
-                            try items.add(.{ .request = checked_field.ty, .produced = produced_field.ty });
-                            children += 1;
+                            if (checked_field.name != produced_field.name) return false;
+                            try pending.append(self.allocator, .{ .request = checked_field.ty, .produced = produced_field.ty });
                         }
                     },
-                    .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .func, .tag_union, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => return .{ .value = false },
+                    .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .func, .tag_union, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => return false,
                 },
                 .tag_union => |checked_row| switch (produced_content) {
                     .tag_union => |produced_row| {
-                        if (checked_row.tags.len != produced_row.tags.len) return .{ .value = false };
-                        if (!(try self.ctx.rowExtsAreValueCompatible(checked_row.ext, produced_row.ext, .tag_union))) return .{ .value = false };
+                        if (checked_row.tags.len != produced_row.tags.len) return false;
+                        if (!(try self.rowExtsAreValueCompatible(checked_row.ext, produced_row.ext, .tag_union))) return false;
                         for (checked_row.tags, produced_row.tags) |checked_tag, produced_tag| {
                             if (checked_tag.name != produced_tag.name or checked_tag.payloads.len != produced_tag.payloads.len) {
-                                return .{ .value = false };
+                                return false;
                             }
                             for (checked_tag.payloads, produced_tag.payloads) |checked_payload, produced_payload| {
-                                if (graph.sameClass(checked_payload, produced_payload)) continue;
-                                try items.add(.{ .request = checked_payload, .produced = produced_payload });
-                                children += 1;
+                                try pending.append(self.allocator, .{ .request = checked_payload, .produced = produced_payload });
                             }
                         }
                     },
-                    .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .func, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => return .{ .value = false },
+                    .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .func, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => return false,
                 },
-                .redirect, .leaf, .unresolved, .primitive, .empty_tag_union, .empty_record, .erased, .zst, .hole => return .{ .value = false },
+                .primitive => |checked_primitive| if (produced_content != .primitive or produced_content.primitive != checked_primitive) return false,
+                .empty_tag_union, .empty_record, .zst => if (std.meta.activeTag(produced_content) != std.meta.activeTag(checked_content)) return false,
+                .redirect, .leaf, .unresolved, .erased, .hole => return false,
             }
-            if (children == 0) return .{ .value = false };
-            try self.visiting.put(root_pair, {});
-            return .{ .group = .all };
         }
-
-        pub fn exit(self: *ProducedValueEvidence, pair: ProducedValuePair, _: ?bool) Allocator.Error!void {
-            _ = self.visiting.remove(.{
-                .request = self.ctx.graph.rootNode(pair.request),
-                .produced = self.ctx.graph.rootNode(pair.produced),
-            });
-        }
-    };
+        return true;
+    }
 
     fn rowExtsAreValueCompatible(self: *BodyContext, checked_ext: NodeId, produced_ext: NodeId, kind: ProducedValueRowKind) Allocator.Error!bool {
         const checked_root = self.graph.rootNode(checked_ext);
@@ -45346,6 +45321,7 @@ const BodyContext = struct {
                     cursor = stepCursorNominalBody(cursor);
                 }
             }
+            if (kind == .parser) shape_ty = self.parsedShapeAtCursor(shape_ty);
             const cursor_key = try cursor.key(self.allocator);
             if (seen_cursors.contains(cursor_key)) continue;
             try seen_cursors.put(cursor_key, {});
@@ -45364,14 +45340,6 @@ const BodyContext = struct {
                         .kind = .ty,
                         .ty = info.ok_ty,
                         .cursor = tryStepCursorTryOk(cursor) orelse cursor,
-                    });
-                    continue;
-                }
-                if (self.optionalFieldSlot(shape_ty)) |slot| {
-                    try pending.append(self.allocator, .{
-                        .kind = .ty,
-                        .ty = slot.payload_ty,
-                        .cursor = cursor,
                     });
                     continue;
                 }
@@ -54077,12 +54045,13 @@ const BodyContext = struct {
         if (try self.graph.containsGeneratedPrivate(slot_node)) {
             return .{ .slot = slot_node, .requires_witness = false };
         }
-        // The child now completes the slot or carries explicit representation
-        // evidence the slot lacks; anything else is a compiler bug. Both
-        // queries only confirm that, so they run in debug builds alone.
+        // The child now has the slot's own type in a class of its own (as a
+        // field a record update carries over from its base can), completes the
+        // slot, or carries explicit representation evidence the slot lacks;
+        // anything else is a compiler bug. The query only confirms that, so it
+        // runs in debug builds alone.
         if (@import("builtin").mode == .debug and
-            !(try self.resultCompletesRequest(slot_node, child_node) or
-                try self.producedValueHasExplicitRepresentationEvidence(slot_node, child_node)))
+            !(try self.producedValueFitsCheckedNode(slot_node, child_node)))
         {
             Common.invariant(missing_evidence_message);
         }
@@ -64091,7 +64060,7 @@ const BodyContext = struct {
     /// value may be missing there. Each is looked at once: the check ends at
     /// the first unsupported type, so a cursor reached again is supported or
     /// is still being looked at, which closes recursive types.
-    const CodecSupportSeen = std.AutoHashMap(struct { cursor: CheckedCodecCursorKey, allow_missing: bool }, void);
+    const CodecSupportSeen = std.AutoHashMap(struct { cursor: CheckedCodecCursorKey, may_be_missing: bool }, void);
 
     /// Push `tys` with tuple item cursors so they are checked in order.
     fn pushCodecTupleSupportChecks(
@@ -64200,7 +64169,17 @@ const BodyContext = struct {
                 cursor = stepCursorNominalBody(cursor);
             }
         }
-        const reached = try seen.getOrPut(.{ .cursor = try cursor.key(self.allocator), .allow_missing = allow_missing });
+        // An optional field's slot and the value it holds are at one cursor.
+        // The slot is what may be missing; the value it holds may not.
+        var may_be_missing = allow_missing;
+        if (kind == .parser) {
+            if (self.optionalFieldSlot(ty)) |slot| {
+                if (!allow_missing) return false;
+                ty = slot.payload_ty;
+                may_be_missing = false;
+            }
+        }
+        const reached = try seen.getOrPut(.{ .cursor = try cursor.key(self.allocator), .may_be_missing = may_be_missing });
         if (reached.found_existing) return true;
         // An encoder never runs on a value of a proven-uninhabited type: the
         // checker discharged that dispatch as statically unreachable
@@ -64219,13 +64198,8 @@ const BodyContext = struct {
         if (self.scalarCodecMethodName(ty, scalar_prefix) != null) return true;
         if (kind == .parser) {
             if (try self.missingTryInfo(ty, cursor, .peek)) |info| {
-                if (!allow_missing) return false;
+                if (!may_be_missing) return false;
                 try pending.append(self.allocator, .{ .check = .{ .ty = info.ok_ty, .cursor = tryStepCursorTryOk(cursor) orelse cursor } });
-                return true;
-            }
-            if (self.optionalFieldSlot(ty)) |slot| {
-                if (!allow_missing) return false;
-                try pending.append(self.allocator, .{ .check = .{ .ty = slot.payload_ty, .cursor = cursor } });
                 return true;
             }
         }
