@@ -7262,6 +7262,7 @@ pub const CheckedTypeStore = struct {
         // semantic result and the DAG-preserving representation; hashing and
         // cloning it would manufacture an equal tree for no substitution.
         if (!try self.rootContainsIdentityVariables(source)) return .{ .done = source };
+        if (substitution.reached) |reached| if (!try reached.reachesFormal(self, substitution, source)) return .{ .done = source };
 
         const target = try self.reserveSyntheticTypeRoot(allocator);
         try substitution.images.put(source, target);
@@ -9619,6 +9620,9 @@ pub const CheckedTypeSubstitution = struct {
     /// When set, every root outside it reaches no formal and is its own
     /// image.
     independent: ?*const CheckedTypeSet = null,
+    /// When set, a root it finds to reach no formal is its own image, so a
+    /// type of the scope holding the instantiation stays the type it is.
+    reached: ?*SubstitutionReach = null,
 
     /// `formals` and `actuals` must outlive the substitution.
     pub fn init(
@@ -9674,6 +9678,61 @@ pub const CheckedTypeSubstitution = struct {
 
     fn checkPayloadPair(self: *CheckedTypeSubstitution, allocator: Allocator, left: CheckedTypeId, right: CheckedTypeId) Allocator.Error!void {
         if (std.debug.runtime_safety) try self.payload_pairs.append(allocator, .{ left, right });
+    }
+};
+
+/// Which checked types reach a formal of one substitution, found for the types
+/// a clone asks about and those they reach.
+const SubstitutionReach = struct {
+    allocator: Allocator,
+    known: collections.DenseMapUnmanaged(CheckedTypeId, bool) = .empty,
+    pending: std.ArrayList(CheckedTypeId) = .empty,
+    children: std.ArrayList(CheckedTypeId) = .empty,
+    edges: std.ArrayListUnmanaged(Edge) = .empty,
+
+    const Edge = struct { parent: CheckedTypeId, child: CheckedTypeId };
+
+    fn deinit(self: *SubstitutionReach) void {
+        self.known.deinit(self.allocator);
+        self.pending.deinit(self.allocator);
+        self.children.deinit(self.allocator);
+        self.edges.deinit(self.allocator);
+    }
+
+    /// Whether `root` reaches a formal of `substitution`, over the child
+    /// positions a substituting clone rewrites. Every type `root` reaches is
+    /// decided with it, so an answer never changes.
+    fn reachesFormal(self: *SubstitutionReach, store: *const CheckedTypeStore, substitution: *const CheckedTypeSubstitution, root: CheckedTypeId) Allocator.Error!bool {
+        if (self.known.get(root)) |answer| return answer;
+        self.edges.clearRetainingCapacity();
+        try self.pending.append(self.allocator, root);
+        while (self.pending.pop()) |ty| {
+            const entry = try self.known.getOrPut(self.allocator, ty);
+            if (entry.found_existing) continue;
+            entry.value_ptr.* = substitution.boundActual(store, ty) != null;
+            if (entry.value_ptr.* or !try store.rootContainsIdentityVariables(ty)) continue;
+            self.children.clearRetainingCapacity();
+            try store.appendSubstitutionChildren(self.allocator, ty, &self.children);
+            for (self.children.items) |child| {
+                try self.edges.append(self.allocator, .{ .parent = ty, .child = child });
+                try self.pending.append(self.allocator, child);
+            }
+        }
+        // A parent's edges are listed before its children's, so one pass from
+        // the last edge decides every type outside a cycle.
+        var changed = true;
+        while (changed) {
+            changed = false;
+            var index = self.edges.items.len;
+            while (index > 0) {
+                index -= 1;
+                const edge = self.edges.items[index];
+                if (!self.known.get(edge.child).? or self.known.get(edge.parent).?) continue;
+                self.known.getPtr(edge.parent).?.* = true;
+                changed = true;
+            }
+        }
+        return self.known.get(root).?;
     }
 };
 
@@ -23893,48 +23952,70 @@ fn literalRequirementTypeIdentity(
     return hasher.finalResult();
 }
 
-/// `identity`, the identity of the open type `ty` instantiated at a use, with
-/// the records and tag unions of the use in it, which are among `rows`: two
-/// row nodes of one scope can have the same fields and the same row variable,
-/// and a use of the scope gives each a type of its own (design.md "Methods On
-/// Open Rows").
-fn literalRequirementRowsIdentity(
+/// The part of an open literal requirement type's identity its fields and row
+/// variables do not say: which of the module's own records and tag unions it
+/// holds. A requirement forwarded out of a scope keeps each of them that the
+/// instantiation does not change (`SubstitutionReach`). Two row nodes of one scope can have the same labels and the same row
+/// variable, and a use of the scope gives each a type of its own (design.md
+/// "Methods On Open Rows").
+const RequirementRows = struct {
     allocator: Allocator,
     store: *const CheckedTypeStore,
-    identity: [32]u8,
-    ty: CheckedTypeId,
-    rows: []const CheckedTypeId,
-) Allocator.Error![32]u8 {
-    const Rows = struct {
-        allocator: Allocator,
-        pending: std.ArrayListUnmanaged(CheckedTypeId) = .empty,
+    /// How many types were synthesized before any requirement was
+    /// instantiated: a later one is an instantiation's, which no scope's
+    /// signature holds.
+    synthesized_before: usize,
+    pending: std.ArrayListUnmanaged(CheckedTypeId) = .empty,
+    /// The types a walk reached, by the order it reached them in.
+    seen: collections.DenseMapUnmanaged(CheckedTypeId, u32) = .empty,
 
-        pub fn add(self: *@This(), child: CheckedTypeId) Allocator.Error!void {
-            try self.pending.append(self.allocator, child);
-        }
-
-        pub fn addSlice(self: *@This(), children: []const CheckedTypeId) Allocator.Error!void {
-            try self.pending.appendSlice(self.allocator, children);
-        }
-    };
-    if (rows.len == 0) return identity;
-    var walk: Rows = .{ .allocator = allocator };
-    defer walk.pending.deinit(allocator);
-    var seen: collections.DenseMapUnmanaged(CheckedTypeId, void) = .empty;
-    defer seen.deinit(allocator);
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update(&identity);
-    try walk.add(ty);
-    while (walk.pending.pop()) |root| {
-        if ((try seen.getOrPut(allocator, root)).found_existing) continue;
-        if (std.mem.findScalar(CheckedTypeId, rows, root) != null) {
-            const row: u32 = @backingInt(root);
-            hasher.update(std.mem.asBytes(&row));
-        }
-        _ = try checkedTypeIdentityChildren(&walk, store.payload(root));
+    fn deinit(self: *RequirementRows) void {
+        self.pending.deinit(self.allocator);
+        self.seen.deinit(self.allocator);
     }
-    return hasher.finalResult();
-}
+
+    pub fn add(self: *RequirementRows, child: CheckedTypeId) Allocator.Error!void {
+        try self.pending.append(self.allocator, child);
+    }
+
+    pub fn addSlice(self: *RequirementRows, children: []const CheckedTypeId) Allocator.Error!void {
+        try self.pending.appendSlice(self.allocator, children);
+    }
+
+    /// Whether `ty` is a record or tag union of the module's own types.
+    fn isOwnRow(self: *const RequirementRows, ty: CheckedTypeId) bool {
+        if (type_ids.isSynthesized(ty) and type_ids.synthesizedIndex(ty) >= self.synthesized_before) return false;
+        return switch (self.store.payloadTag(ty)) {
+            .record, .tag_union => true,
+            .pending, .err, .flex, .rigid, .alias, .tuple, .nominal, .function, .empty_record, .empty_tag_union, .field_kind => false,
+        };
+    }
+
+    /// `identity`, the identity of the open type `ty` instantiated at a use,
+    /// with the module's own records and tag unions in it, each by where a walk
+    /// of `ty` reaches it.
+    fn typeIdentity(self: *RequirementRows, identity: [32]u8, ty: CheckedTypeId) Allocator.Error![32]u8 {
+        self.seen.clearRetainingCapacity();
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update(&identity);
+        var reached: u32 = 0;
+        try self.add(ty);
+        while (self.pending.pop()) |root| {
+            const visit = try self.seen.getOrPut(self.allocator, root);
+            if (visit.found_existing) {
+                const again = [2]u32{ 1, visit.value_ptr.* };
+                hasher.update(std.mem.asBytes(&again));
+                continue;
+            }
+            visit.value_ptr.* = reached;
+            reached += 1;
+            const first = [2]u32{ 0, if (self.isOwnRow(root)) @as(u32, @backingInt(root)) + 1 else 0 };
+            hasher.update(std.mem.asBytes(&first));
+            _ = try checkedTypeIdentityChildren(self, self.store.payload(root));
+        }
+        return hasher.finalResult();
+    }
+};
 
 /// The root recorded for the literal requirement type identity `identity`,
 /// recording `ty` the first time the identity is seen. Two roots with one
@@ -24165,14 +24246,15 @@ fn sealDecidedVariables(
 /// Literal requirements are computed to a fixpoint over this module's schemes;
 /// imported schemes' literal requirements come published with their artifacts.
 /// The substitution each destructured use instantiates its declaration's
-/// lookup at, once per use, in the order the uses were collected.
+/// lookup at, and the lookup's type there, once per use, in the order the uses
+/// were collected.
 const DestructuredSubsts = struct {
-    entries: std.ArrayListUnmanaged(struct { use: CIR.Expr.Idx, subst: []const CheckedTypeId }) = .empty,
+    entries: std.ArrayListUnmanaged(struct { use: CIR.Expr.Idx, subst: []const CheckedTypeId, instance_ty: CheckedTypeId }) = .empty,
     seen: collections.DenseMapUnmanaged(CIR.Expr.Idx, void) = .empty,
 
-    fn record(self: *DestructuredSubsts, allocator: Allocator, use: CIR.Expr.Idx, subst: []const CheckedTypeId) Allocator.Error!void {
+    fn record(self: *DestructuredSubsts, allocator: Allocator, use: CIR.Expr.Idx, subst: []const CheckedTypeId, instance_ty: CheckedTypeId) Allocator.Error!void {
         if ((try self.seen.getOrPut(allocator, use)).found_existing) return;
-        try self.entries.append(allocator, .{ .use = use, .subst = subst });
+        try self.entries.append(allocator, .{ .use = use, .subst = subst, .instance_ty = instance_ty });
     }
 
     fn deinit(self: *DestructuredSubsts, allocator: Allocator) void {
@@ -24197,16 +24279,18 @@ const RowInstanceRelation = struct {
     actuals: *std.ArrayListUnmanaged(CheckedTypeId),
     pending: std.ArrayListUnmanaged(Pair) = .empty,
     seen: std.AutoHashMapUnmanaged(Pair, void) = .empty,
+    /// The scheme's records and tag unions already related.
+    related: collections.DenseMapUnmanaged(CheckedTypeId, void) = .empty,
 
     const Pair = struct { formal: CheckedTypeId, actual: CheckedTypeId };
 
     fn deinit(self: *RowInstanceRelation) void {
         self.pending.deinit(self.allocator);
         self.seen.deinit(self.allocator);
+        self.related.deinit(self.allocator);
     }
 
     fn relate(self: *RowInstanceRelation, scheme_ty: CheckedTypeId, use_ty: CheckedTypeId) Allocator.Error!void {
-        const variable_count = self.formals.items.len;
         try self.push(scheme_ty, use_ty);
         while (self.pending.pop()) |pair| {
             if ((try self.seen.getOrPut(self.allocator, pair)).found_existing) continue;
@@ -24215,7 +24299,7 @@ const RowInstanceRelation = struct {
             // An erroneous type at the use spells no instance.
             if (self.store.payload(actual) == .err) continue;
             switch (self.store.payload(formal)) {
-                .record, .tag_union => if (std.mem.findScalar(CheckedTypeId, self.formals.items[variable_count..], formal) == null) {
+                .record, .tag_union => if (!(try self.related.getOrPut(self.allocator, formal)).found_existing) {
                     try self.formals.append(self.allocator, formal);
                     try self.actuals.append(self.allocator, actual);
                 },
@@ -25049,12 +25133,16 @@ fn publishLiteralArgumentRoots(
             try relation.relate(self.bodies.patternType(binder), self.bodies.exprType(record.expr));
             var substitution = CheckedTypeSubstitution.init(self.allocator, name_formals.items, name_actuals.items);
             defer substitution.deinit();
+            var reached: SubstitutionReach = .{ .allocator = self.allocator };
+            defer reached.deinit();
+            substitution.reached = &reached;
             const composed = try self.allocator.alloc(CheckedTypeId, inner.subst.len);
             errdefer self.allocator.free(composed);
             for (inner.subst, composed) |ty, *out| out.* = try self.store.cloneCheckedTypeRootSubstituting(self.allocator, ty, &substitution);
             try self.composed_substs.append(self.allocator, composed);
-            try self.destructured_substs.record(self.allocator, record.expr, composed);
-            return .{ .callee = inner.callee, .subst = composed, .instance_ty = try self.store.cloneCheckedTypeRootSubstituting(self.allocator, inner.instance_ty, &substitution) };
+            const instance_ty = try self.store.cloneCheckedTypeRootSubstituting(self.allocator, inner.instance_ty, &substitution);
+            try self.destructured_substs.record(self.allocator, record.expr, composed, instance_ty);
+            return .{ .callee = inner.callee, .subst = composed, .instance_ty = instance_ty };
         }
 
         fn scopeSite(self: *@This(), site: CollectedScopeConstructionSite, scope: ?ScopeKey) Allocator.Error!void {
@@ -25327,6 +25415,15 @@ fn publishLiteralArgumentRoots(
     defer formals.deinit(allocator);
     var actuals = std.ArrayListUnmanaged(CheckedTypeId).empty;
     defer actuals.deinit(allocator);
+    var requirement_rows: RequirementRows = .{ .allocator = allocator, .store = store, .synthesized_before = store.payloads.items().len };
+    defer requirement_rows.deinit();
+    // Only two rows ending in one variable can be told apart by nothing but
+    // the row nodes they are.
+    const repeats_row_tail = for (templates.templates.items()) |template| {
+        if (template.repeats_row_tail) break true;
+    } else for (templates.dispatch_scopes.items()) |scope| {
+        if (scope.repeats_row_tail) break true;
+    } else false;
     const EdgeType = struct {
         instance: ?LiteralRequirementInstance,
         instantiated_is_flex: bool,
@@ -25406,13 +25503,16 @@ fn publishLiteralArgumentRoots(
             for (callee.vars) |variable| try formals.append(allocator, if (projector) |p| try p.project(variable) else variable);
             actuals.clearRetainingCapacity();
             try actuals.appendSlice(allocator, edge.subst);
-            // Only a constant's type holds a record or tag union of the
-            // scheme: a literal's is the type its conversion makes.
+            // A requirement at a bare variable holds no record or tag union
+            // of the scheme.
             if (edge.subst.len != 0) if (edge.instance_ty) |instance_ty| {
-                const holds_constant = for (callee.obligations) |obligation| {
-                    if (obligation.site.kind == .constant_instance) break true;
+                const holds_structure = for (callee.obligations[args.items.len..]) |obligation| {
+                    switch (store.payloadTag(if (projector) |p| try p.project(obligation.ty) else obligation.ty)) {
+                        .flex, .rigid => {},
+                        .pending, .err, .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union, .field_kind => break true,
+                    }
                 } else false;
-                if (holds_constant) {
+                if (holds_structure) {
                     var relation: RowInstanceRelation = .{ .allocator = allocator, .store = store, .formals = &formals, .actuals = &actuals };
                     defer relation.deinit();
                     try relation.relate(if (projector) |p| try p.project(callee.root) else callee.root, instance_ty);
@@ -25420,6 +25520,9 @@ fn publishLiteralArgumentRoots(
             };
             var substitution: ?CheckedTypeSubstitution = if (edge.subst.len != 0) CheckedTypeSubstitution.init(allocator, formals.items, actuals.items) else null;
             defer if (substitution) |*s| s.deinit();
+            var reached: SubstitutionReach = .{ .allocator = allocator };
+            defer reached.deinit();
+            if (substitution) |*s| s.reached = &reached;
             // The callee's requirements name few distinct types: each is
             // instantiated and classified once for this edge.
             edge_types.clearRetainingCapacity();
@@ -25441,10 +25544,10 @@ fn publishLiteralArgumentRoots(
                     const closed = instance == null or instance.? == .decided;
                     const sealed_ty = if (closed) try sealDecidedVariables(allocator, store, instantiated) else instantiated;
                     const type_identity = try literalRequirementTypeIdentity(store, &identity_orderer, sealed_ty);
-                    const identity = if (closed or instance.? == .unbound)
+                    const identity = if (closed or instance.? == .unbound or !repeats_row_tail)
                         type_identity
                     else
-                        try literalRequirementRowsIdentity(allocator, store, type_identity, sealed_ty, actuals.items[edge.subst.len..]);
+                        try requirement_rows.typeIdentity(type_identity, sealed_ty);
                     edge_type.value_ptr.* = .{
                         .instance = instance,
                         .instantiated_is_flex = store.payloadTag(instantiated) == .flex,
@@ -25728,6 +25831,7 @@ fn publishLiteralArgumentRoots(
         }.order) orelse checkedArtifactInvariant("a destructured use's substitution has no destructured use entry", .{});
         uses[index].subst_start = @intCast(@backingInt(range.start));
         uses[index].subst_len = @intCast(subst.len);
+        uses[index].instance_ty = .some(entry.instance_ty);
     }
 }
 
@@ -30089,8 +30193,9 @@ pub const NamedRowNodeWalk = struct {
 
     /// Whether `tail` is one of `scheme_vars` that is not sealed.
     fn endsInOwnVariable(tail: CheckedTypeId, scheme_vars: []const CheckedTypeId, sealed_slots: []const u32) bool {
-        const slot = std.mem.findScalar(CheckedTypeId, scheme_vars, tail) orelse return false;
-        return std.mem.findScalar(u32, sealed_slots, @intCast(slot)) == null;
+        for (sealed_slots) |slot| if (scheme_vars[slot] == tail) return false;
+        for (scheme_vars) |variable| if (variable == tail) return true;
+        return false;
     }
 
     /// Whether two records, or two tag unions, name the same fields or tags.

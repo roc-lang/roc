@@ -824,11 +824,11 @@ const SourceAdapter = struct {
     fn noteRowTail(self: *SourceAdapter, tail_var: Var) Allocator.Error!void {
         if (!self.note_row_tails or self.saw_repeated_row_tail) return;
         const tail = self.store.resolveVar(tail_var).var_;
-        if (std.mem.findScalar(Var, self.row_tails.items, tail) != null) {
+        for (self.row_tails.items) |noted| if (noted == tail) {
             self.saw_repeated_row_tail = true;
-        } else {
-            try self.row_tails.append(self.allocator, tail);
-        }
+            return;
+        };
+        try self.row_tails.append(self.allocator, tail);
     }
 
     fn appendRecordFields(self: *SourceAdapter, range: types.RecordField.SafeMultiList.Range) Allocator.Error!void {

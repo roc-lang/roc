@@ -681,6 +681,8 @@ const SavedScope = struct {
 const AliasStep = struct {
     module: ModuleIndex,
     lookup: ExprId,
+    /// The alias's scheme, when it has one.
+    scheme: ?lower.SchemeSource,
     vars: []const checked.CheckedTypeId,
     /// The named row nodes of the alias's scheme.
     named_row_nodes: []const checked.CheckedTypeId = &.{},
@@ -5723,7 +5725,7 @@ pub const Builder = struct {
                     switch (record.ref) {
                         .local_proc => |local| {
                             const scope_id = local.dispatch_scope orelse invariant("a literal argument's edge uses a local procedure without a scheme");
-                            return try self.enterLocalScopeFrame(scope_id, expr);
+                            return try self.enterLocalScopeFrame(scope_id, expr, self.useType(expr));
                         },
                         inline .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc, .platform_required_proc => |ref, tag| {
                             const use = if (tag == .platform_required_proc) ref.procedure else ref;
@@ -5736,10 +5738,10 @@ pub const Builder = struct {
                                 // A use of a callable binding instantiates
                                 // its entry wrapper's scheme, as a read of a
                                 // constant does.
-                                .callable_eval => |eval| return try self.enterSubstitutedWorkerFrame(try self.callableEvalWrapper(eval.module, eval.template), self.siteSubstitution(expr), self.view.view.static_dispatch_plans.siteEvidence(expr) orelse &.{}, edge, .{ .value = self.bodies().exprType(expr) }),
+                                .callable_eval => |eval| return try self.enterSubstitutedWorkerFrame(try self.callableEvalWrapper(eval.module, eval.template), self.siteSubstitution(expr), self.view.view.static_dispatch_plans.siteEvidence(expr) orelse &.{}, edge, .{ .value = self.useType(expr) }),
                             };
                             if (tag == .platform_required_proc) invariant("a platform requirement's use is no literal argument edge");
-                            return try self.enterSubstitutedWorkerFrame(callee, self.siteSubstitution(expr), self.view.view.static_dispatch_plans.siteEvidence(expr) orelse &.{}, edge, .{ .function = self.bodies().exprType(expr) });
+                            return try self.enterSubstitutedWorkerFrame(callee, self.siteSubstitution(expr), self.view.view.static_dispatch_plans.siteEvidence(expr) orelse &.{}, edge, .{ .function = self.useType(expr) });
                         },
                         // A use of a constant instantiates its entry
                         // procedure's scheme, as a read of its value does.
@@ -5751,7 +5753,7 @@ pub const Builder = struct {
                                 .reserved, .stored_const, .unimplemented => invariant("a literal argument's edge uses a constant with no entry procedure"),
                             };
                             const callee = try self.program.templateRefScope(eval.entry_template);
-                            return try self.enterSubstitutedWorkerFrame(callee, self.siteSubstitution(expr), self.view.view.static_dispatch_plans.siteEvidence(expr) orelse &.{}, edge, .{ .value = self.bodies().exprType(expr) });
+                            return try self.enterSubstitutedWorkerFrame(callee, self.siteSubstitution(expr), self.view.view.static_dispatch_plans.siteEvidence(expr) orelse &.{}, edge, .{ .value = self.useType(expr) });
                         },
                         .local_param, .local_value, .local_mutable_version, .pattern_binder, .platform_required_const, .platform_required_declaration, .platform_required_checked_error => invariant("a literal argument's edge uses no procedure"),
                     }
@@ -5759,7 +5761,7 @@ pub const Builder = struct {
                 // A generalized local function's construction: the scope
                 // the function owns.
                 for (self.view.view.checked_procedure_templates.dispatch_scopes.items(), 0..) |scope, scope_index| {
-                    if (scope.checked_expr == expr) return try self.enterLocalScopeFrame(@fromBackingInt(@intCast(scope_index)), expr);
+                    if (scope.checked_expr == expr) return try self.enterLocalScopeFrame(@fromBackingInt(@intCast(scope_index)), expr, self.view.view.static_dispatch_plans.siteInstanceType(expr));
                 }
                 invariant("a literal argument's edge is neither a use nor a construction");
             },
@@ -5772,12 +5774,11 @@ pub const Builder = struct {
         const target = self.program.worker(callee).*;
         const arena = self.program.arena.allocator();
         const variables = target.scheme_vars[0 .. target.scheme_vars.len - target.row_nodes.len];
-        const env = try types.LazySubstitution.init(arena, target.module, variables, try self.program.keptSubstitution(callee, subst), self.module, self.env, .{ .module = target.module, .vars = &.{}, .bound = &.{} });
-        // The frame binds the scheme's variables alone, each resolved when a
-        // demanded type reads it, so it holds no row node's whole value.
-        var requirements = self.ownScopeRequirements(callee, &.{});
-        requirements.env = env;
-        requirements.row_nodes = &.{};
+        const env = try types.LazySubstitution.init(arena, target.module, variables, try self.program.keptSubstitution(callee, subst), self.module, self.env, .{ .module = target.module, .vars = &.{}, .bound = &.{} }, try self.frameRows(target.module, switch (target.key) {
+            .template => |key| .{ .template = key.template },
+            .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => null,
+        }, callable));
+        const requirements: ParamContext = .{ .module = target.module, .params = if (target.dict_scope_params.len == 0) &.{} else target.dict_scope_params[0], .env = env };
         var dictionaries = try self.deferredDictionaries(evidence, requirements, target.dictionary_params.len);
         dictionaries.declaring = callee;
         dictionaries.callable = callable;
@@ -5808,8 +5809,9 @@ pub const Builder = struct {
         var alias_step = self.aliasTargetFirstStep(node);
         var subst: []const checked.CheckedTypeId = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
         var evidence = table.aliasScopeEvidence(node);
+        var use_ty = node.instantiation.callableType() orelse invariant("an alias instantiation records no callable");
         while (true) {
-            const env = try types.LazySubstitution.init(self.program.arena.allocator(), alias_step.module, alias_step.vars, subst, self.module, self.env, .{ .module = alias_step.module, .vars = &.{}, .bound = &.{} });
+            const env = try types.LazySubstitution.init(self.program.arena.allocator(), alias_step.module, alias_step.vars, subst, self.module, self.env, .{ .module = alias_step.module, .vars = &.{}, .bound = &.{} }, try self.aliasFrameRows(alias_step, use_ty));
             const context: ParamContext = .{ .module = alias_step.module, .params = alias_step.params, .env = env };
             var dictionaries = try self.deferredDictionaries(evidence, context, alias_step.params.len);
             dictionaries.covered = true;
@@ -5824,6 +5826,7 @@ pub const Builder = struct {
                 .saved_env = env,
             });
             const lookup = alias_step.lookup;
+            use_ty = self.bodies().exprType(lookup);
             subst = self.siteSubstitution(lookup);
             evidence = self.view.view.static_dispatch_plans.siteEvidence(lookup) orelse &.{};
             const ref_id = self.view.view.resolved_value_refs.lookupIdByExpr(lookup) orelse invariant("an alias's forwarded lookup has no resolved reference");
@@ -5852,7 +5855,7 @@ pub const Builder = struct {
     fn enterAliasFrame(self: *Builder, alias: AliasCallee, site: ExprId) Allocator.Error![]const checked.LiteralRequirement {
         const alias_step = self.callableEvalAliasStep(alias.module, alias.template);
         const evidence = self.view.view.static_dispatch_plans.siteEvidence(site) orelse &.{};
-        const env = try types.LazySubstitution.init(self.program.arena.allocator(), alias_step.module, alias_step.vars, self.siteSubstitution(site), self.module, self.env, .{ .module = alias_step.module, .vars = &.{}, .bound = &.{} });
+        const env = try types.LazySubstitution.init(self.program.arena.allocator(), alias_step.module, alias_step.vars, self.siteSubstitution(site), self.module, self.env, .{ .module = alias_step.module, .vars = &.{}, .bound = &.{} }, try self.aliasFrameRows(alias_step, self.useType(site)));
         const requirements: ParamContext = .{ .module = alias_step.module, .params = alias_step.params, .env = env };
         const deferred_dicts = try self.deferredDictionaries(evidence, requirements, alias_step.params.len);
         const args = self.view.view.checked_procedure_templates.literalEdgeArgs(self.useEdge(site));
@@ -5873,16 +5876,72 @@ pub const Builder = struct {
         return alias_step.literal_requirements;
     }
 
+    /// The type a use `expr` instantiates its scheme at: its own, or, at a use
+    /// of a name a destructuring scheme alias binds, the type that use gives
+    /// the declaration's lookup.
+    fn useType(self: *const Builder, expr: ExprId) checked.CheckedTypeId {
+        if (self.destructured_use) |destructured| {
+            if (destructured.module == self.module and destructured.lookup == expr) {
+                if (self.view.view.static_dispatch_plans.destructuredUseInstanceType(destructured.use)) |ty| return ty;
+            }
+        }
+        return self.bodies().exprType(expr);
+    }
+
+    /// The row nodes of the scheme `source` of `module`, each at the whole
+    /// value an edge of this body instantiating the scheme at `callable`
+    /// gives it (`types.LazySubstitution.rows`).
+    fn frameRows(self: *Builder, module: ModuleIndex, source: ?lower.SchemeSource, callable: DeferredDictionaries.Callable) Allocator.Error!types.Env {
+        const none: types.Env = .{ .module = module, .vars = &.{}, .bound = &.{} };
+        const frame = try self.program.frameScheme(module, source orelse return none);
+        if (frame.checked_nodes.len == 0) return none;
+        const formal, const actual = switch (callable) {
+            .none => return none,
+            .function => |ty| .{ frame.scope.fn_ty, try self.convert(ty) },
+            .value => |ty| .{ self.program.functionResult(frame.scope.fn_ty), try self.convert(ty) },
+        };
+        const captured = try self.allocator.alloc(lower.Related, frame.scope.row_nodes.len);
+        defer self.allocator.free(captured);
+        @memset(captured, .none);
+        self.allocator.free(try self.program.relateVariablesCapturing(self.allocator, &.{.{ formal, actual }}, frame.scope.vars.len, null, frame.scope.row_nodes, captured));
+        const arena = self.program.arena.allocator();
+        var nodes: std.ArrayList(checked.CheckedTypeId) = .empty;
+        var wholes: std.ArrayList(TypeId) = .empty;
+        for (frame.checked_nodes) |node| {
+            for (frame.scope.row_nodes, captured) |row_node, whole| {
+                if (row_node.index != node.index) continue;
+                if (whole.get()) |ty| {
+                    try nodes.append(arena, node.ty);
+                    try wholes.append(arena, ty);
+                }
+                break;
+            }
+        }
+        return .{ .module = module, .vars = nodes.items, .bound = wholes.items };
+    }
+
+    /// `frameRows` of the scheme of alias `alias_step` at a use of type
+    /// `use_ty`: an alias bound by a root's entry wrapper is the value the
+    /// wrapper returns.
+    fn aliasFrameRows(self: *Builder, alias_step: AliasStep, use_ty: checked.CheckedTypeId) Allocator.Error!types.Env {
+        const source = alias_step.scheme orelse return try self.frameRows(alias_step.module, null, .none);
+        return try self.frameRows(alias_step.module, source, switch (source) {
+            .template => .{ .value = use_ty },
+            .scope => .{ .function = use_ty },
+        });
+    }
+
     /// Enter the frame of the generalized local scope `scope_id` of this
-    /// body's module as the site `site` instantiates it.
-    fn enterLocalScopeFrame(self: *Builder, scope_id: checked.DispatchScopeId, site: ExprId) Allocator.Error![]const checked.LiteralRequirement {
+    /// body's module as the site `site` instantiates it, at type `use_ty`
+    /// where checking recorded one.
+    fn enterLocalScopeFrame(self: *Builder, scope_id: checked.DispatchScopeId, site: ExprId, use_ty: ?checked.CheckedTypeId) Allocator.Error![]const checked.LiteralRequirement {
         const arena = self.program.arena.allocator();
         const scheme = try self.localScheme(scope_id);
         const subst = self.siteSubstitution(site);
         const context: ParamContext = .{
             .module = self.module,
             .params = self.scopeParams(scope_id),
-            .env = try types.LazySubstitution.init(arena, self.module, scheme.scheme_vars, subst, self.module, self.env, self.env),
+            .env = try types.LazySubstitution.init(arena, self.module, scheme.scheme_vars, subst, self.module, self.env, self.env, try self.frameRows(self.module, .{ .scope = scope_id }, if (use_ty) |ty| .{ .function = ty } else .none)),
         };
         const evidence = self.view.view.static_dispatch_plans.siteEvidence(site) orelse &.{};
         const deferred_dicts = try self.deferredDictionaries(evidence, context, scheme.dictionaries.len);
@@ -5907,7 +5966,11 @@ pub const Builder = struct {
     /// derived from those types.
     fn enterDerivedFrame(self: *Builder, owner: WorkerId, bound: []const TypeId) Allocator.Error!void {
         const worker = self.program.worker(owner).*;
-        const requirements = self.ownScopeRequirements(owner, bound);
+        const requirements: ParamContext = .{
+            .module = worker.module,
+            .params = if (worker.dict_scope_params.len == 0) &.{} else worker.dict_scope_params[0],
+            .env = try self.program.frameEnv(owner, bound),
+        };
         self.module = worker.module;
         self.view = self.program.module(worker.module);
         self.env = requirements.env;
@@ -5922,18 +5985,6 @@ pub const Builder = struct {
             .deferred_dicts = try self.deferredDictionaries(&.{}, requirements, params.len),
             .saved_env = self.env,
         });
-    }
-
-    /// The requirements of worker `owner`'s own scope, read at the types
-    /// `bound` its scheme's variables take.
-    fn ownScopeRequirements(self: *const Builder, owner: WorkerId, bound: []const TypeId) ParamContext {
-        const worker = self.program.worker(owner).*;
-        return .{
-            .module = worker.module,
-            .params = if (worker.dict_scope_params.len == 0) &.{} else worker.dict_scope_params[0],
-            .env = .{ .module = worker.module, .vars = worker.scheme_vars, .bound = bound },
-            .row_nodes = worker.generic_row_nodes,
-        };
     }
 
     pub fn restoreConversionRoot(self: *Builder, root_id: checked.ComptimeRootId, at: LiteralAt, kind: LIR.LiteralRejectionKind, plan_id: ?static_dispatch.StaticDispatchPlanId) Allocator.Error!void {
@@ -9106,12 +9157,13 @@ pub const Builder = struct {
     /// `module`, which owns generalized scope `dispatch_scope` when its
     /// scheme has one.
     fn localAliasStep(self: *Builder, module: ModuleIndex, lookup: ExprId, dispatch_scope: ?checked.DispatchScopeId) AliasStep {
-        const scope_id = dispatch_scope orelse return .{ .module = module, .lookup = lookup, .vars = &.{}, .params = &.{} };
+        const scope_id = dispatch_scope orelse return .{ .module = module, .lookup = lookup, .scheme = null, .vars = &.{}, .params = &.{} };
         const templates = self.program.module(module).view.checked_procedure_templates;
         const scope = templates.dispatch_scopes.items()[@backingInt(scope_id)];
         return .{
             .module = module,
             .lookup = lookup,
+            .scheme = .{ .scope = scope_id },
             .vars = lower.poolSlice(checked.CheckedTypeId, templates.scheme_vars_pool.items(), scope.scheme_vars),
             .named_row_nodes = templates.scopeNamedRowNodes(&scope),
             .params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), scope.evidence_params),
@@ -9133,6 +9185,7 @@ pub const Builder = struct {
         return .{
             .module = module_index,
             .lookup = template.forwarded_lookup.get() orelse invariant("a method's alias binding is not an exact procedure alias"),
+            .scheme = .{ .template = wrapper.template },
             .vars = lower.poolSlice(checked.CheckedTypeId, templates.scheme_vars_pool.items(), wrapper_template.scheme_vars),
             .named_row_nodes = templates.templateNamedRowNodes(&wrapper_template),
             .params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), wrapper_template.evidence_params),

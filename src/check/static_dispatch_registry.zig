@@ -1332,6 +1332,9 @@ pub const DestructuredUse = extern struct {
     /// use's types, which the use's edge instantiates the lookup's scheme at.
     subst_start: u32 = 0,
     subst_len: u32 = 0,
+    /// The type of the declaration's lookup at the use, with each record or
+    /// tag union of the name's type at the use's own.
+    instance_ty: collections.OptionalId(CheckedTypeId) = .none,
 };
 
 /// Public `SiteEvidenceEntry` declaration.
@@ -2586,6 +2589,14 @@ pub const StaticDispatchPlanTable = struct {
         // A lookup whose scheme has no variable is instantiated as it is.
         if (found.subst_len == 0) return null;
         return self.site_substitutions.items()[found.subst_start .. found.subst_start + found.subst_len];
+    }
+
+    /// The type a use `expr` of a destructured name instantiates its
+    /// declaration's lookup at, where that lookup's scheme is one the use
+    /// instantiates.
+    pub fn destructuredUseInstanceType(self: *const StaticDispatchPlanTable, expr: CIR.Expr.Idx) ?CheckedTypeId {
+        const found = artifact_serialize.binarySearchByKey(DestructuredUse, u32, self.destructured_uses.items(), @backingInt(expr), destructuredUseOrder) orelse return null;
+        return found.instance_ty.get();
     }
 
     /// The quantified variables of the scheme of the destructured name a

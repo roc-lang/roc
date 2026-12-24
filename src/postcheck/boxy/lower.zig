@@ -946,6 +946,22 @@ pub const RowScope = struct {
     fn_ty: TypeId,
 };
 
+/// Names a checked scheme of a module.
+pub const SchemeSource = union(enum) {
+    template: checked_names.CheckedProcedureTemplateId,
+    scope: checked.DispatchScopeId,
+};
+
+/// A checked record or tag union that is a row node of a scheme, and the
+/// node's scheme position (`RowNode.index`).
+pub const CheckedRowNode = struct { ty: checked.CheckedTypeId, index: u32 };
+
+/// A checked scheme as a literal chain's frame instantiates it: its scope,
+/// declared in no other, and the checked types that are its row nodes.
+pub const FrameScheme = struct { scope: RowScope, checked_nodes: []const CheckedRowNode };
+
+const FrameSchemeKey = struct { module: ModuleIndex, source: SchemeSource };
+
 /// Names the scope a lambda's scheme is declared in and its dispatch scope.
 const DeclaredSchemeKey = struct { creator: WorkerId, scope: checked.DispatchScopeId };
 
@@ -1110,6 +1126,10 @@ pub const Program = struct {
     row_node_reads: std.AutoHashMapUnmanaged(RowNodeRead, TypeId) = .empty,
     /// `declaredScheme` of each scheme asked about.
     declared_schemes: std.AutoHashMapUnmanaged(DeclaredSchemeKey, *const DeclaredScheme) = .empty,
+    /// `frameScheme` of each scheme asked about, and `workerRowNodes` of each
+    /// worker.
+    frame_schemes: std.AutoHashMapUnmanaged(FrameSchemeKey, *const FrameScheme) = .empty,
+    worker_row_nodes: std.AutoHashMapUnmanaged(WorkerId, []const CheckedRowNode) = .empty,
     /// `Builder.convert`'s conversions under one worker scope environment.
     scope_conversions: ScopeConversions = .{},
     /// The Builtin module, found on first use (`builtinModule`).
@@ -1956,6 +1976,8 @@ pub const Program = struct {
         self.type_contents.deinit(self.allocator);
         self.row_node_reads.deinit(self.allocator);
         self.declared_schemes.deinit(self.allocator);
+        self.frame_schemes.deinit(self.allocator);
+        self.worker_row_nodes.deinit(self.allocator);
         self.scope_conversions.types.deinit(self.allocator);
         if (self.list_methods) |*methods| methods.deinit(self.allocator);
         self.list_item_slots.deinit(self.allocator);
@@ -2543,6 +2565,138 @@ pub const Program = struct {
             .row_nodes = row_nodes,
             .kinds = try self.schemeKinds(roots, scope_vars.items.len),
             .fn_ty = roots[0],
+        };
+    }
+
+    /// The checked scheme `source` of `module_index`, in the parts its row
+    /// nodes are found from.
+    const SchemeParts = struct {
+        vars: []const checked.CheckedTypeId,
+        sealed_slots: []const u32,
+        named_row_nodes: []const checked.CheckedTypeId,
+        root: checked.CheckedTypeId,
+        params: []const static_dispatch.EvidenceParamRecord,
+    };
+
+    fn schemeParts(self: *Program, module_index: ModuleIndex, source: SchemeSource) SchemeParts {
+        const view = self.module(module_index);
+        const templates = view.view.checked_procedure_templates;
+        switch (source) {
+            .template => |id| {
+                const template = templates.templates.items()[@backingInt(id)];
+                return .{
+                    .vars = templates.scheme_vars_pool.items()[template.scheme_vars.start..][0..template.scheme_vars.len],
+                    .sealed_slots = templates.templateSealedSlots(&template),
+                    .named_row_nodes = templates.templateNamedRowNodes(&template),
+                    .root = template.checked_fn_root,
+                    .params = templates.templateEvidenceParams(&template),
+                };
+            },
+            .scope => |id| {
+                const scope = templates.dispatch_scopes.items()[@backingInt(id)];
+                return .{
+                    .vars = templates.scopeSchemeVars(&scope),
+                    .sealed_slots = &.{},
+                    .named_row_nodes = templates.scopeNamedRowNodes(&scope),
+                    .root = view.bodies().exprType(scope.checked_expr),
+                    .params = templates.scopeEvidenceParams(&scope),
+                };
+            },
+        }
+    }
+
+    /// Append to `out` each checked record and tag union of the scheme
+    /// `parts` that is one of `row_nodes`, the row nodes of the scope the
+    /// environment `env` names, whose variables are all generic.
+    fn appendCheckedRowNodes(self: *Program, parts: SchemeParts, env: types.Env, row_nodes: []const RowNode, out: *std.ArrayList(CheckedRowNode)) Allocator.Error!void {
+        var walk: checked.NamedRowNodeWalk = .{ .allocator = self.allocator, .types = self.module(env.module).types().* };
+        defer walk.deinit();
+        var found: std.ArrayList(checked.CheckedTypeId) = .empty;
+        defer found.deinit(self.allocator);
+        try walk.append(parts.root, parts.params, parts.vars, parts.sealed_slots, &found);
+        for (walk.open.items) |row| try found.append(self.allocator, row.ty);
+        for (found.items) |ty| {
+            const converted = try self.converter().convert(env.module, ty, env);
+            for (row_nodes) |node| {
+                if (node.ty != converted) continue;
+                try out.append(self.arena.allocator(), .{ .ty = ty, .index = node.index });
+                break;
+            }
+        }
+    }
+
+    /// The scheme `source` of `module_index` as a literal chain's frame
+    /// instantiates it.
+    pub fn frameScheme(self: *Program, module_index: ModuleIndex, source: SchemeSource) Allocator.Error!*const FrameScheme {
+        const key: FrameSchemeKey = .{ .module = module_index, .source = source };
+        if (self.frame_schemes.get(key)) |known| return known;
+        const parts = self.schemeParts(module_index, source);
+        var vars: std.ArrayList(checked.CheckedTypeId) = .empty;
+        defer vars.deinit(self.allocator);
+        for (parts.vars, 0..) |variable, slot| {
+            if (std.mem.findScalar(u32, parts.sealed_slots, @intCast(slot)) == null) try vars.append(self.allocator, variable);
+        }
+        const scope = try self.rowScope(module_index, &.{}, vars.items, parts.named_row_nodes, parts.root, parts.params);
+        var nodes: std.ArrayList(CheckedRowNode) = .empty;
+        if (scope.row_nodes.len != 0) {
+            const generic = try self.genericBound(scope.vars.len);
+            defer self.allocator.free(generic);
+            try self.appendCheckedRowNodes(parts, .{ .module = module_index, .vars = scope.vars, .bound = generic }, scope.row_nodes, &nodes);
+        }
+        const frame = try self.arena.allocator().create(FrameScheme);
+        frame.* = .{ .scope = scope, .checked_nodes = nodes.items };
+        try self.frame_schemes.put(self.allocator, key, frame);
+        return frame;
+    }
+
+    /// The checked records and tag unions that are row nodes of the scopes of
+    /// worker `id`, each with its position among the worker's scheme
+    /// variables.
+    fn workerRowNodes(self: *Program, id: WorkerId) Allocator.Error![]const CheckedRowNode {
+        const target = self.worker(id).*;
+        if (target.generic_row_nodes.len == 0) return &.{};
+        if (self.worker_row_nodes.get(id)) |known| return known;
+        const generic = try self.genericBound(target.scheme_vars.len);
+        defer self.allocator.free(generic);
+        const env: types.Env = .{ .module = target.module, .vars = target.scheme_vars, .bound = generic };
+        var nodes: std.ArrayList(CheckedRowNode) = .empty;
+        const owners = try self.scopeOwners(self.allocator, id);
+        defer self.allocator.free(owners);
+        for (owners) |owner| {
+            const source: SchemeSource = switch (self.worker(owner).key) {
+                .template => |key| .{ .template = key.template },
+                .lambda => |key| .{ .scope = (try self.localScope(key.module, key.expr)) orelse continue },
+                .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => continue,
+            };
+            try self.appendCheckedRowNodes(self.schemeParts(target.module, source), env, target.generic_row_nodes, &nodes);
+        }
+        try self.worker_row_nodes.put(self.allocator, id, nodes.items);
+        return nodes.items;
+    }
+
+    /// The environment of worker `id`'s scopes where its scheme positions
+    /// take `bound`: each checked record or tag union that is a row node is
+    /// the whole value at its position.
+    pub fn frameEnv(self: *Program, id: WorkerId, bound: []const TypeId) Allocator.Error!types.Env {
+        const target = self.worker(id).*;
+        const nodes = try self.workerRowNodes(id);
+        const arena = self.arena.allocator();
+        const vars = try arena.alloc(checked.CheckedTypeId, target.scheme_vars.len + nodes.len);
+        const types_at = try arena.alloc(TypeId, vars.len);
+        @memcpy(vars[0..target.scheme_vars.len], target.scheme_vars);
+        @memcpy(types_at[0..bound.len], bound);
+        for (nodes, vars[target.scheme_vars.len..], types_at[bound.len..]) |node, *variable, *ty| {
+            variable.* = node.ty;
+            ty.* = bound[node.index];
+        }
+        return .{ .module = target.module, .vars = vars, .bound = types_at };
+    }
+
+    /// The result type of the function type `fn_ty`.
+    pub fn functionResult(self: *const Program, fn_ty: TypeId) TypeId {
+        return switch (self.store.get(fn_ty)) {
+            .function => |function| function.ret,
+            .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .variable => invariant("a root's entry wrapper's type is not a function type"),
         };
     }
 
@@ -4918,7 +5072,7 @@ pub const Program = struct {
         if (bound.len != target_worker.scheme_vars.len) invariant("a literal thunk's types differ from its target's scheme");
         if (target_worker.literal_scopes.len == 0 or literal_requirement >= target_worker.literal_scopes[0].len) invariant("a literal thunk names an literal_requirement its target's scope does not have");
         const ty = target_worker.literal_scopes[0][literal_requirement].ty;
-        const ret = try self.converter().convert(target_worker.module, ty, .{ .module = target_worker.module, .vars = target_worker.scheme_vars, .bound = bound });
+        const ret = try self.typeAtUse(target_worker.module, ty, .{ .module = target_worker.module, .vars = target_worker.scheme_vars, .bound = bound }, target_worker.generic_row_nodes);
         return try self.addErasedWorker(key, target_worker.module, &.{}, &.{}, ret, "boxy.literal_thunk");
     }
 

@@ -8165,9 +8165,12 @@ the use, and instantiates each record or tag union of a forwarded instance's
 type at the type the use has there (`RowInstanceRelation`). Where a generic
 function forwards the instance, that type is a row node of the function's own
 signature (Methods On Open Rows), so the function's callers give it their whole
-types in turn, and two row nodes with the same fields forward two instances
-(`literalRequirementRowsIdentity`). Uses at a nominal type and at the plain
-record of its fields are two instances.
+types in turn. A forwarded type keeps each record of an enclosing function
+that an instantiation does not change (`SubstitutionReach`), so it stays that
+function's row node through any number of scopes, and two row nodes with the
+same fields forward two instances (`RequirementRows`). Uses at a nominal type and at the plain record of its
+fields are two instances. A literal whose type is built from such a record
+(Literal Arguments) is converted at the nominal type in the same way.
 No global mutable state and no adapter or re-tagging wrapper exists. Each
 instance's stored functions are built at that closed instance, so their type
 descriptors are that instance's.
@@ -21364,7 +21367,13 @@ Each demanded type reads its variables' actuals through those scoped
 substitutions before ordinary type conversion, including field kinds and
 lexical bindings (`LazySubstitution`). Substitution is lazy, iterative and
 memoized within the frame. Unread actuals are never converted, and the ordinary concrete converter does not perform
-lazy variable lookup. A local procedure that actually reads its declaration
+lazy variable lookup. A frame of a scheme with row nodes (Methods On Open Rows)
+also binds the checked records and tag unions that are those nodes, each to the
+whole value at its position of the type the edge instantiates the scheme at
+(`Builder.frameRows`, `LazySubstitution.rows`): a literal at `Namer({ w : U16,
+..r })` converts at `Namer(Pad)` where a caller's record is a `Pad`. A frame at
+types already converted, as a literal thunk's, binds them to the types at their
+positions (`Program.frameEnv`). A local procedure that actually reads its declaration
 table demands that complete instance separately.
 
 Forwarding a dictionary through a chain frame still crosses that frame's

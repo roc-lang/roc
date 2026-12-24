@@ -528,6 +528,9 @@ pub const LazySubstitution = struct {
     source_module: ModuleIndex,
     source: Env,
     lexical: Env,
+    /// The scheme's records and tag unions that are row nodes, each at the
+    /// whole value the use has there (design.md "Methods On Open Rows").
+    rows: Env,
     memo: std.AutoHashMapUnmanaged(Key, TypeId) = .empty,
     allocator: Allocator,
 
@@ -543,11 +546,11 @@ pub const LazySubstitution = struct {
     };
 
     /// The arena owns the frame, its memo, and the immutable substitution.
-    pub fn init(arena: Allocator, module: ModuleIndex, vars: []const checked.CheckedTypeId, actuals: []const checked.CheckedTypeId, source_module: ModuleIndex, source: Env, lexical: Env) Allocator.Error!Env {
+    pub fn init(arena: Allocator, module: ModuleIndex, vars: []const checked.CheckedTypeId, actuals: []const checked.CheckedTypeId, source_module: ModuleIndex, source: Env, lexical: Env, rows: Env) Allocator.Error!Env {
         if (vars.len != actuals.len) invariant("a literal frame's substitution differs from its scheme");
-        if (vars.len == 0) return lexical;
+        if (vars.len == 0 and rows.vars.len == 0) return lexical;
         const frame = try arena.create(LazySubstitution);
-        frame.* = .{ .module = module, .vars = vars, .actuals = actuals, .source_module = source_module, .source = source, .lexical = lexical, .allocator = arena };
+        frame.* = .{ .module = module, .vars = vars, .actuals = actuals, .source_module = source_module, .source = source, .lexical = lexical, .rows = rows, .allocator = arena };
         return .{ .module = module, .vars = &.{}, .bound = &.{}, .lazy_substitution = frame };
     }
 
@@ -559,6 +562,7 @@ pub const LazySubstitution = struct {
                     const actual = frame.actuals[index];
                     return .{ .source = .{ .query = .{ .module = frame.source_module, .ty = actual, .env = frame.source } } };
                 }
+                if (frame.rows.lookup(module, ty)) |whole| return .{ .source = .{ .concrete = whole } };
             }
             env = frame.lexical;
         }
@@ -2745,11 +2749,11 @@ test "Boxy literal substitution visits only demanded substitutions and preserves
     defer store.deinit();
     const converter: Converter = .{ .store = &store, .modules = &modules };
     const empty: Env = .{ .module = module, .vars = &.{}, .bound = &.{} };
-    const outer = try LazySubstitution.init(arena.allocator(), module, &.{ first, second }, &.{ record, unrelated }, module, empty, empty);
+    const outer = try LazySubstitution.init(arena.allocator(), module, &.{ first, second }, &.{ record, unrelated }, module, empty, empty, empty);
     try std.testing.expectEqual(try store.emptyRecord(), try converter.convert(module, first, outer));
     try std.testing.expectEqual(@as(usize, 1), outer.lazy_substitution.?.memo.count());
     // The local's own second binding shadows the unused outer argument.
-    const inner = try LazySubstitution.init(arena.allocator(), module, &.{second}, &.{tags}, module, empty, outer);
+    const inner = try LazySubstitution.init(arena.allocator(), module, &.{second}, &.{tags}, module, empty, outer, empty);
     const result = try converter.convert(module, pair, inner);
     const items = store.span(store.get(result).tuple);
     try std.testing.expectEqualSlices(TypeId, &.{ try store.emptyRecord(), try store.emptyTagUnion() }, items);
@@ -2793,7 +2797,7 @@ test "Boxy literal substitution shares conversion row flattening and binds field
     const empty: Env = .{ .module = module, .vars = &.{}, .bound = &.{} };
     for ([_]TypeId{ try store.emptyTagUnion(), try store.variable(7) }) |row_value| {
         const row_binding: Env = .{ .module = module, .vars = &.{row}, .bound = &.{row_value} };
-        const substituted = try LazySubstitution.init(arena.allocator(), module, &.{ value, kind }, &.{ empty_record, optional }, module, empty, row_binding);
+        const substituted = try LazySubstitution.init(arena.allocator(), module, &.{ value, kind }, &.{ empty_record, optional }, module, empty, row_binding, empty);
         const concrete: Env = .{
             .module = module,
             .vars = &.{ value, kind, row },
@@ -2826,9 +2830,9 @@ test "Boxy literal substitution composes deep chains without native recursion" {
     defer store.deinit();
     const converter: Converter = .{ .store = &store, .modules = &modules };
     const empty: Env = .{ .module = module, .vars = &.{}, .bound = &.{} };
-    var env = try LazySubstitution.init(arena.allocator(), module, &.{variable}, &.{record}, module, empty, empty);
+    var env = try LazySubstitution.init(arena.allocator(), module, &.{variable}, &.{record}, module, empty, empty, empty);
     for (0..4096) |_| {
-        env = try LazySubstitution.init(arena.allocator(), module, &.{variable}, &.{variable}, module, env, empty);
+        env = try LazySubstitution.init(arena.allocator(), module, &.{variable}, &.{variable}, module, env, empty, empty);
     }
     try std.testing.expectEqual(try store.emptyRecord(), try converter.convert(module, variable, env));
 }
