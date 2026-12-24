@@ -2189,6 +2189,12 @@ const wasm_static_lib_carts = [_]WasmStaticLibCart{
     // the value, under either backend.
     .{ .app = "issue_12917_deep_recursive_drop_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "issue_12917_deep_recursive_drop_dev_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced" } },
     .{ .app = "issue_12917_deep_recursive_drop_static_lib_app.roc", .options = &.{"--opt=size"}, .output = "issue_12917_deep_recursive_drop_size_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced" } },
+    // Neither do parsing, encoding, comparing, hashing and inspecting one,
+    // under either backend and either lowering strategy.
+    .{ .app = "issue_14132_deep_recursive_derived_ops_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "issue_14132_deep_recursive_derived_ops_dev_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced" } },
+    .{ .app = "issue_14132_deep_recursive_derived_ops_static_lib_app.roc", .options = &.{"--opt=size"}, .output = "issue_14132_deep_recursive_derived_ops_size_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced" } },
+    .{ .app = "issue_14132_deep_recursive_derived_ops_static_lib_app.roc", .options = &.{ "--opt=dev", "--specialize=no" }, .output = "issue_14132_deep_recursive_derived_ops_boxy_dev_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced" } },
+    .{ .app = "issue_14132_deep_recursive_derived_ops_static_lib_app.roc", .options = &.{ "--opt=size", "--specialize=no" }, .output = "issue_14132_deep_recursive_derived_ops_boxy_size_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced" } },
     // A constant record whose pointer fields are laid out in the opposite
     // order to their field order: its relocations must still reach the
     // object in offset order, or wasm-ld refuses it (#11419).
