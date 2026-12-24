@@ -56,6 +56,8 @@ pub const View = struct { source: LocalId, offset: u32 };
 /// `field` (its original index), or the payload of the tag whose
 /// discriminant is `payload`.
 pub const Construction = union(enum) { field: u32, payload: u32 };
+/// One element of a list literal: element `index` of the `assign_list` `list`.
+pub const ListElement = struct { list: CFStmtId, index: u32 };
 /// The storage used by a memory local in the current procedure. A `view`'s
 /// definition writes nothing: it names bytes its owner already holds. A
 /// `part` is an operand of a record or tag construction whose own definition
@@ -70,7 +72,10 @@ pub const Construction = union(enum) { field: u32, payload: u32 };
 /// A `result` local lives in the caller's result storage: its definition
 /// writes the procedure's result where the caller reads it, so the `ret`
 /// that returns it copies nothing.
-pub const Place = union(enum) { slot, parameter, result, view: View, part: View, carried: View };
+/// An `element` local lives in the allocation of the list literal that holds
+/// it, which begins before the element's bytes are first written, so the
+/// literal's statement leaves the element in place instead of copying it.
+pub const Place = union(enum) { slot, parameter, result, element: ListElement, view: View, part: View, carried: View };
 
 /// How the emitter accesses one operand.
 pub const Access = enum {
@@ -694,6 +699,21 @@ part_candidates: std.ArrayList(PartCandidate) = .empty,
 /// Whole-value writes whose value could live in its target's storage, in
 /// walk order.
 carry_candidates: std.ArrayList(CarryCandidate) = .empty,
+/// List literal elements that could be defined in the list's allocation, in
+/// walk order.
+element_candidates: std.ArrayList(ElementCandidate) = .empty,
+/// Storage owners whose whole group was checked as a list element's, so each
+/// group is walked at most once.
+element_owners: std.AutoHashMapUnmanaged(u32, void) = .empty,
+/// By stack-plan node, the owner placed in a list's allocation whose bytes
+/// that node writes first; filled only while elements are placed.
+element_nodes: std.AutoHashMapUnmanaged(u32, LocalId) = .empty,
+/// By statement, the owner placed in a list's allocation whose bytes the
+/// statement writes first.
+element_starts: std.AutoHashMapUnmanaged(u32, LocalId) = .empty,
+/// The stack-plan nodes that can reach the host, in position order; filled
+/// only while elements are placed.
+host_nodes: std.ArrayList(u32) = .empty,
 /// Locals whose definition the procedure's `ret` of them follows directly,
 /// which may live in the caller's result storage.
 result_candidates: std.ArrayList(LocalId) = .empty,
@@ -703,7 +723,8 @@ result_writes: std.ArrayList(ResultWrite) = .empty,
 /// The most parts any `str_from_parts` of the procedure concatenates.
 max_str_parts: u32 = 0,
 /// By local id, the next member of its storage owner's group, or
-/// `no_member`. Meaningful only while parts are placed.
+/// `no_member`. Meaningful only for a procedure with part, carry or element
+/// candidates.
 group_next: std.ArrayList(u32) = .empty,
 /// By storage owner, the last member of its group.
 group_tail: std.ArrayList(u32) = .empty,
@@ -738,6 +759,7 @@ const ViewState = enum { untracked, candidate, pending, visiting, resolved, para
 const no_member = std.math.maxInt(u32);
 const PartCandidate = struct { target: LocalId, part: LocalId, offset: u32, stmt: CFStmtId };
 const CarryCandidate = struct { target: LocalId, value: LocalId };
+const ElementCandidate = struct { target: LocalId, value: LocalId, element: ListElement };
 /// A statement that writes the caller's result storage other than by defining
 /// a local placed there: a `ret` of `returned` (which writes nothing when
 /// `returned` is placed there) or a frame-replacing call (`returned` null).
@@ -772,6 +794,11 @@ pub fn deinit(self: *Self) void {
     self.copies.deinit(self.allocator);
     self.part_candidates.deinit(self.allocator);
     self.carry_candidates.deinit(self.allocator);
+    self.element_candidates.deinit(self.allocator);
+    self.element_owners.deinit(self.allocator);
+    self.element_nodes.deinit(self.allocator);
+    self.element_starts.deinit(self.allocator);
+    self.host_nodes.deinit(self.allocator);
     self.copy_stmts.deinit(self.allocator);
     self.copy_nodes.deinit(self.allocator);
     self.result_candidates.deinit(self.allocator);
@@ -809,7 +836,7 @@ pub fn place(self: *const Self, local: LocalId) Place {
 pub fn storageRoot(self: *const Self, local: LocalId) LocalId {
     return switch (self.place(local)) {
         .view, .part, .carried => |view| view.source,
-        .slot, .parameter, .result => local,
+        .slot, .parameter, .result, .element => local,
     };
 }
 
@@ -817,9 +844,45 @@ pub fn storageRoot(self: *const Self, local: LocalId) LocalId {
 pub fn storageOffset(self: *const Self, local: LocalId) u32 {
     return switch (self.place(local)) {
         .view, .part, .carried => |view| view.offset,
-        .slot, .parameter, .result => 0,
+        .slot, .parameter, .result, .element => 0,
     };
 }
+
+/// The owner placed in a list literal's allocation whose bytes `stmt` writes
+/// first: from that statement on, its storage group lives there.
+pub fn elementStart(self: *const Self, stmt: CFStmtId) ?LocalId {
+    return self.element_starts.get(@backingInt(stmt));
+}
+
+/// Whether `local`'s bytes are where the list literal of `element` stores
+/// that element.
+pub fn isListElement(self: *const Self, local: LocalId, element: ListElement) bool {
+    return switch (self.place(self.storageRoot(local))) {
+        .element => |placed| placed.list == element.list and placed.index == element.index,
+        .slot, .parameter, .result => false,
+        .view, .part, .carried => unreachable, // a storage root owns its bytes
+    };
+}
+
+/// The locals sharing the storage of `owner`, itself first. Meaningful only
+/// when `owner` is placed in a list literal's allocation.
+pub fn storageGroup(self: *const Self, owner: LocalId) GroupIterator {
+    return .{ .plan = self, .member = @backingInt(owner) };
+}
+
+/// Walks the locals of one storage group (`storageGroup`).
+pub const GroupIterator = struct {
+    plan: *const Self,
+    member: u32,
+
+    /// The group's next local, or null after the last.
+    pub fn next(self: *GroupIterator) ?LocalId {
+        if (self.member == no_member) return null;
+        const local: LocalId = @fromBackingInt(@intCast(self.member));
+        self.member = self.plan.group_next.items[self.member];
+        return local;
+    }
+};
 
 /// Whether `local` takes part in a deferred string-match capture: the
 /// emitter writes its bytes, or reads them, outside the statements LIR says
@@ -838,7 +901,7 @@ pub fn ownerDefinition(self: *const Self, local: LocalId) StackPlan.AliasDefinit
     return switch (self.place(local)) {
         .part => if (self.first_parts.contains(@backingInt(local))) .writes else .updates,
         .carried => .writes,
-        .slot, .parameter, .result, .view => .reads,
+        .slot, .parameter, .result, .element, .view => .reads,
     };
 }
 
@@ -890,6 +953,11 @@ pub fn clear(self: *Self) void {
     self.copy_nodes.clearRetainingCapacity();
     self.part_candidates.clearRetainingCapacity();
     self.carry_candidates.clearRetainingCapacity();
+    self.element_candidates.clearRetainingCapacity();
+    self.element_owners.clearRetainingCapacity();
+    self.element_nodes.clearRetainingCapacity();
+    self.element_starts.clearRetainingCapacity();
+    self.host_nodes.clearRetainingCapacity();
     self.result_candidates.clearRetainingCapacity();
     self.result_writes.clearRetainingCapacity();
     self.max_str_parts = 0;
@@ -915,9 +983,13 @@ pub fn clear(self: *Self) void {
 /// construction stores one operand in its target's own slot),
 /// `carries(target, value)` (a whole-value write of `value` into `target`
 /// copies exactly `target`'s storage), `slotSize(local)` (the bytes of a
-/// memory local's storage), `returnAccess()` (how a `ret` reads its
-/// value), and `resultStorage(local)` (the procedure writes its result
-/// through the caller's result pointer, in `local`'s layout).
+/// memory local's storage), `storesElement(list, local)` (a list literal
+/// `list` stores exactly `local`'s storage as an element),
+/// `reachesHost(stmt)` (executing `stmt` can reach the host other than
+/// through its allocator, so no allocation moves across it), `returnAccess()`
+/// (how a `ret` reads its value), and `resultStorage(local)` (the procedure
+/// writes its result through the caller's result pointer, in `local`'s
+/// layout).
 pub fn plan(
     self: *Self,
     store: *const LirStore,
@@ -1021,6 +1093,15 @@ pub fn plan(
             .assign_tag => |assign| if (assign.payload) |payload| {
                 try self.notePartCandidate(id, assign.target, payload, .{ .payload = assign.discriminant }, ops);
             },
+            .assign_list => |assign| {
+                const elems = store.getLocalSpan(assign.elems);
+                for (0..elems.len) |i| {
+                    const elem = GuardedList.at(elems, i);
+                    if (!ops.storesElement(assign.target, elem)) continue;
+                    self.view_states.items[@backingInt(elem)] = .candidate;
+                    try self.element_candidates.append(self.allocator, .{ .target = assign.target, .value = elem, .element = .{ .list = id, .index = @intCast(i) } });
+                }
+            },
             .assign_literal => |assign| switch (assign.value) {
                 .str_literal => |literal| try self.noteStrLiteralDef(assign.target, literal, null),
                 .i64_literal, .i128_literal, .f64_literal, .f32_literal, .dec_literal, .static_data, .bytes_literal, .proc_ref => {},
@@ -1033,7 +1114,6 @@ pub fn plan(
             .dyn,
             .assign_call_erased,
             .assign_packed_erased_fn,
-            .assign_list,
             .store_struct,
             .store_tag,
             .debug,
@@ -1285,6 +1365,91 @@ fn planMemory(self: *Self, store: *const LirStore, stack: *StackPlan, params: Lo
     self.placeResults(stack);
     try self.placeCarries(stack, entry, ops);
     self.placeResultParts(stack, entry, ops);
+    try self.placeElements(stack, ops);
+}
+
+/// Define each list literal element whose storage owner still has a slot of
+/// its own in the list's allocation, where the literal stores it, so the
+/// literal copies nothing.
+///
+/// The allocation begins right before the first statement that writes one of
+/// the list's placed elements. Every statement that accesses a placed owner's
+/// storage group is in the literal's straight-line block and no later than
+/// the literal, so the allocation dominates each access, no path leaves
+/// between the allocation and the literal except by crashing, and nothing
+/// reads the element's bytes once the list owns them. The host sees when a
+/// program allocates, so no statement from an element's first write to the
+/// literal can reach the host. An element computed in an earlier block or
+/// before such a statement, or read after the literal, keeps its slot and is
+/// copied.
+fn placeElements(self: *Self, stack: *const StackPlan, ops: anytype) Allocator.Error!void {
+    if (self.element_candidates.items.len == 0) return;
+    for (self.planned.items) |stmt| {
+        if (ops.reachesHost(stmt)) try self.host_nodes.append(self.allocator, self.indexes.nodeOf(stmt).?);
+    }
+    std.mem.sortUnstable(u32, self.host_nodes.items, stack, struct {
+        fn before(plan_: *const StackPlan, a: u32, b: u32) bool {
+            return plan_.nodePosition(a) < plan_.nodePosition(b);
+        }
+    }.before);
+    const accesses = stack.sortedAccesses();
+    for (self.element_candidates.items) |candidate| {
+        const owner = self.storageRoot(candidate.value);
+        if (self.place(owner) != .slot or self.storageOffset(candidate.value) != 0) continue;
+        if (owner != candidate.value and !ops.storesElement(candidate.target, owner)) continue;
+        if (!self.singleDefinitionMemory(stack, owner)) continue;
+        const literal = self.indexes.nodeOf(candidate.element.list).?;
+        const span = self.value_accesses.items[stack.localIndex(candidate.value).?];
+        if (accesses[span.end - 1].node != literal) continue;
+        if ((try self.element_owners.getOrPut(self.allocator, @backingInt(owner))).found_existing) continue;
+        const first = self.groupStartBefore(stack, accesses, owner, literal) orelse continue;
+        if (self.reachesHostBetween(stack, first, literal)) continue;
+        self.places.items[@backingInt(owner)] = .{ .element = candidate.element };
+        try self.element_nodes.putNoClobber(self.allocator, first, owner);
+    }
+    if (self.element_nodes.count() == 0) return;
+    for (self.planned.items) |stmt| {
+        const owner = self.element_nodes.get(self.indexes.nodeOf(stmt).?) orelse continue;
+        try self.element_starts.putNoClobber(self.allocator, @backingInt(stmt), owner);
+    }
+}
+
+/// Whether a node from `first` up to `last`, a later node of its block, can
+/// reach the host.
+fn reachesHostBetween(self: *const Self, stack: *const StackPlan, first: u32, last: u32) bool {
+    const Bound = struct {
+        stack: *const StackPlan,
+        position: u32,
+        fn order(bound: @This(), node: u32) std.math.Order {
+            return std.math.order(bound.position, bound.stack.nodePosition(node));
+        }
+    };
+    const at = std.sort.lowerBound(u32, self.host_nodes.items, Bound{ .stack = stack, .position = stack.nodePosition(first) }, Bound.order);
+    return at < self.host_nodes.items.len and stack.nodePosition(self.host_nodes.items[at]) < stack.nodePosition(last);
+}
+
+/// The node that first writes the bytes of `owner`'s storage group, when
+/// every access of the group is in `last`'s straight-line block and no later
+/// than `last`, and none of its members is live on entry to its own first
+/// access.
+fn groupStartBefore(self: *const Self, stack: *const StackPlan, accesses: []const StackPlan.Access, owner: LocalId, last: u32) ?u32 {
+    const block = stack.nodeBlock(last);
+    var first = last;
+    var members = self.storageGroup(owner);
+    while (members.next()) |local| {
+        const index = stack.localIndex(local).?;
+        const span = self.value_accesses.items[index];
+        const run = accesses[span.start..span.end];
+        // A block's nodes have consecutive positions, so the first and last
+        // accesses bound every one between them.
+        const head = run[0].node;
+        const tail = run[run.len - 1].node;
+        if (stack.nodeBlock(head) != block or stack.nodeBlock(tail) != block) return null;
+        if (stack.nodePosition(tail) > stack.nodePosition(last)) return null;
+        if (stack.liveIn(index, run, head)) return null;
+        if (stack.nodePosition(head) < stack.nodePosition(first)) first = head;
+    }
+    return first;
 }
 
 /// Define each returned local in the caller's result storage, and leave in
@@ -1346,7 +1511,7 @@ fn placeParts(self: *Self, store: *const LirStore, stack: *StackPlan, ops: anyty
         try self.group_next.resize(self.allocator, local_count);
         try self.group_tail.resize(self.allocator, local_count);
     }
-    if (self.part_candidates.items.len == 0 and self.carry_candidates.items.len == 0) return;
+    if (self.part_candidates.items.len == 0 and self.carry_candidates.items.len == 0 and self.element_candidates.items.len == 0) return;
     for (self.inventory.items) |local| {
         self.group_next.items[@backingInt(local)] = no_member;
         self.group_tail.items[@backingInt(local)] = @backingInt(local);
@@ -1390,6 +1555,7 @@ fn placePart(self: *Self, stack: *StackPlan, target: LocalId, part: LocalId, off
         .parameter, .view => return,
         .carried => unreachable, // values are carried after every part is placed
         .result => unreachable, // results are placed after every part
+        .element => unreachable, // elements are placed last
     }
     if (!self.singleDefinitionMemory(stack, part) or !self.singleDefinitionMemory(stack, target)) return;
     const root = self.storageRoot(target);
@@ -1425,7 +1591,7 @@ fn placePart(self: *Self, stack: *StackPlan, target: LocalId, part: LocalId, off
             .slot => .{ .part = .{ .source = root, .offset = base } },
             .view => |view| .{ .view = .{ .source = root, .offset = base + view.offset } },
             .part => |view| .{ .part = .{ .source = root, .offset = base + view.offset } },
-            .parameter, .result, .carried => unreachable, // a part's group holds only its slot, views and parts; results and carried values are placed after every part
+            .parameter, .result, .carried, .element => unreachable, // a part's group holds only its slot, views and parts; results, carried values and elements are placed after every part
         };
     }
     self.appendMember(root, part);
@@ -1473,6 +1639,7 @@ fn placeCarry(self: *Self, stack: *StackPlan, entry: u32, target: LocalId, value
         .slot, .carried => {},
         .parameter, .view, .part => return,
         .result => unreachable, // every definition of a result is returned right after it, never a whole-value write like this one
+        .element => unreachable, // elements are placed last
     }
     const root = self.storageRoot(target);
     if (root == value) return;
@@ -1493,7 +1660,7 @@ fn placeCarry(self: *Self, stack: *StackPlan, entry: u32, target: LocalId, value
             .view => |view| .{ .view = .{ .source = root, .offset = view.offset } },
             .part => |view| .{ .part = .{ .source = root, .offset = view.offset } },
             .carried => |view| .{ .carried = .{ .source = root, .offset = view.offset } },
-            .parameter, .result => unreachable, // the value is a slot of its own, shared only by its views, parts and values carried into it
+            .parameter, .result, .element => unreachable, // the value is a slot of its own, shared only by its views, parts and values carried into it
         };
     }
     self.appendMember(root, value);
@@ -1543,7 +1710,7 @@ fn placeResultParts(self: *Self, stack: *StackPlan, entry: u32, ops: anytype) vo
                 .view => |view| .{ .view = .{ .source = target, .offset = start + view.offset } },
                 .part => |view| .{ .part = .{ .source = target, .offset = start + view.offset } },
                 .carried => |view| .{ .carried = .{ .source = target, .offset = start + view.offset } },
-                .parameter, .result => unreachable, // the owner is a slot, shared only by its views, parts and values carried into it
+                .parameter, .result, .element => unreachable, // the owner is a slot, shared only by its views, parts and values carried into it
             };
         }
         self.appendMember(target, owner);
@@ -1564,7 +1731,7 @@ fn resultWritesInterfere(self: *const Self, stack: *const StackPlan, accesses: [
             switch (self.place(local)) {
                 .result, .part, .carried => {},
                 .view => continue,
-                .slot, .parameter => unreachable, // a result's group holds the result, its views, and what is placed inside it
+                .slot, .parameter, .element => unreachable, // a result's group holds the result, its views, and what is placed inside it
             }
             const offset = self.storageOffset(local);
             if (offset >= end or start >= offset + ops.slotSize(local)) continue;
@@ -1593,7 +1760,7 @@ fn ownerWritesInterfere(self: *const Self, stack: *const StackPlan, accesses: []
         switch (self.place(local)) {
             .slot, .part, .carried => {},
             .view => continue,
-            .parameter, .result => unreachable, // the owner is a slot, shared only by its views, parts and values carried into it
+            .parameter, .result, .element => unreachable, // the owner is a slot, shared only by its views, parts and values carried into it
         }
         const write_start = start + self.storageOffset(local);
         const write_end = write_start + ops.slotSize(local);
@@ -1654,6 +1821,7 @@ fn groupsInterfere(self: *const Self, stack: *const StackPlan, accesses: []const
         switch (self.place(local)) {
             .slot, .parameter, .part, .carried => {},
             .view => continue,
+            .element => unreachable, // elements are placed last
             .result => unreachable, // a carry joins the groups of a whole-value write's target and value, and neither is a result's
         }
         const span = self.value_accesses.items[stack.localIndex(local).?];
@@ -1928,6 +2096,14 @@ const TestOps = struct {
         return 8;
     }
 
+    pub fn reachesHost(self: TestOps, stmt: CFStmtId) bool {
+        return self.store.getCFStmt(stmt) == .debug;
+    }
+
+    pub fn storesElement(self: TestOps, _: LocalId, local: LocalId) bool {
+        return self.parts and !self.isCandidate(local);
+    }
+
     pub fn callAccess(_: TestOps, _: @FieldType(lir.LIR.CFStmt, "assign_call"), _: CallOperand) Access {
         return .value;
     }
@@ -2125,6 +2301,12 @@ test "a local live into a shared continuation from two arms merges there" {
         pub fn slotSize(self: @This(), local: LocalId) u32 {
             return self.inner.slotSize(local);
         }
+        pub fn reachesHost(self: @This(), stmt: CFStmtId) bool {
+            return self.inner.reachesHost(stmt);
+        }
+        pub fn storesElement(self: @This(), list: LocalId, local: LocalId) bool {
+            return self.inner.storesElement(list, local);
+        }
         pub fn callAccess(self: @This(), call: @FieldType(lir.LIR.CFStmt, "assign_call"), operand: CallOperand) Access {
             return self.inner.callAccess(call, operand);
         }
@@ -2232,6 +2414,158 @@ test "issue 12819 single-definition join views are refreshed on each loop iterat
     try value_plan.plan(&store, try store.addLocalSpan(&.{ input, done }), try store.addLocalSpan(&.{ joined, alias, chained }), body, TestOps{ .store = &store, .local_alias_views = true });
     try std.testing.expectEqual(joined, value_plan.place(alias).view.source);
     try std.testing.expectEqual(joined, value_plan.place(chained).view.source);
+}
+
+/// A store with string locals, each defined by a call, for list literal tests.
+const ListFixture = struct {
+    store: LirStore,
+    input: LocalId,
+    callee: lir.LIR.LirProcSpecId,
+    frame: std.ArrayList(LocalId) = .empty,
+
+    fn init(gpa: Allocator) Allocator.Error!ListFixture {
+        var store = LirStore.init(gpa);
+        errdefer store.deinit();
+        const input = try store.addLocal(.{ .layout_idx = .str });
+        const param = try store.addLocal(.{ .layout_idx = .str });
+        const callee = try store.addProcSpec(.{ .name = .fromRaw(1), .identity = lir.LIR.ProcIdentity.forTest(1), .args = try store.addLocalSpan(&.{param}), .ret_layout = .str }, .none);
+        return .{ .store = store, .input = input, .callee = callee };
+    }
+
+    fn deinit(self: *ListFixture) void {
+        self.frame.deinit(std.testing.allocator);
+        self.store.deinit();
+    }
+
+    fn local(self: *ListFixture) Allocator.Error!LocalId {
+        const added = try self.store.addLocal(.{ .layout_idx = .str });
+        try self.frame.append(std.testing.allocator, added);
+        return added;
+    }
+
+    fn call(self: *ListFixture, target: LocalId, next: CFStmtId) Allocator.Error!CFStmtId {
+        return self.store.addCFStmt(.{ .assign_call = .{ .target = target, .proc = self.callee, .args = try self.store.addLocalSpan(&.{self.input}), .next = next } }, .test_fixture);
+    }
+
+    fn list(self: *ListFixture, target: LocalId, elems: []const LocalId, next: CFStmtId) Allocator.Error!CFStmtId {
+        return self.store.addCFStmt(.{ .assign_list = .{ .target = target, .elems = try self.store.addLocalSpan(elems), .next = next } }, .test_fixture);
+    }
+
+    fn ret(self: *ListFixture, value: LocalId) Allocator.Error!CFStmtId {
+        return self.store.addCFStmt(.{ .ret = .{ .value = value } }, .test_fixture);
+    }
+
+    fn plan(self: *ListFixture, body: CFStmtId) Allocator.Error!Self {
+        var value_plan = Self.init(std.testing.allocator);
+        errdefer value_plan.deinit();
+        try value_plan.plan(&self.store, try self.store.addLocalSpan(&.{self.input}), try self.store.addLocalSpan(self.frame.items), body, TestOps{ .store = &self.store, .parts = true });
+        return value_plan;
+    }
+};
+
+test "list literal elements are defined in place in the list's allocation" {
+    var fixture = try ListFixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    const first = try fixture.local();
+    const inner = try fixture.local();
+    const second = try fixture.local();
+    const result = try fixture.local();
+    const build = try fixture.list(result, &.{ first, second }, try fixture.ret(result));
+    // `second` is a construction, whose own operand starts its bytes.
+    const wrap = try fixture.store.addCFStmt(.{ .assign_struct = .{ .target = second, .fields = try fixture.store.addLocalSpan(&.{inner}), .next = build } }, .test_fixture);
+    const make_inner = try fixture.call(inner, wrap);
+    const make_first = try fixture.call(first, make_inner);
+    var value_plan = try fixture.plan(make_first);
+    defer value_plan.deinit();
+    try std.testing.expectEqual(ListElement{ .list = build, .index = 0 }, value_plan.place(first).element);
+    try std.testing.expectEqual(ListElement{ .list = build, .index = 1 }, value_plan.place(second).element);
+    try std.testing.expectEqual(View{ .source = second, .offset = 0 }, value_plan.place(inner).part);
+    try std.testing.expect(value_plan.isListElement(second, .{ .list = build, .index = 1 }));
+    try std.testing.expect(!value_plan.isListElement(second, .{ .list = build, .index = 0 }));
+    try std.testing.expectEqual(first, value_plan.elementStart(make_first).?);
+    try std.testing.expectEqual(second, value_plan.elementStart(make_inner).?);
+    try std.testing.expectEqual(null, value_plan.elementStart(wrap));
+    var group = value_plan.storageGroup(second);
+    try std.testing.expectEqual(second, group.next().?);
+    try std.testing.expectEqual(inner, group.next().?);
+    try std.testing.expectEqual(null, group.next());
+}
+
+test "a list literal's own list is defined in place in the literal that holds it" {
+    var fixture = try ListFixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    const item = try fixture.local();
+    const row = try fixture.local();
+    const result = try fixture.local();
+    const build = try fixture.list(result, &.{row}, try fixture.ret(result));
+    const build_row = try fixture.list(row, &.{item}, build);
+    const make_item = try fixture.call(item, build_row);
+    var value_plan = try fixture.plan(make_item);
+    defer value_plan.deinit();
+    try std.testing.expectEqual(ListElement{ .list = build_row, .index = 0 }, value_plan.place(item).element);
+    try std.testing.expectEqual(ListElement{ .list = build, .index = 0 }, value_plan.place(row).element);
+    try std.testing.expectEqual(row, value_plan.elementStart(build_row).?);
+}
+
+test "a list literal copies an element it holds twice and one read after it" {
+    var fixture = try ListFixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    const twice = try fixture.local();
+    const kept = try fixture.local();
+    const result = try fixture.local();
+    const after = try fixture.local();
+    const read_after = try fixture.store.addCFStmt(.{ .assign_call = .{ .target = after, .proc = fixture.callee, .args = try fixture.store.addLocalSpan(&.{kept}), .next = try fixture.ret(result) } }, .test_fixture);
+    const build = try fixture.list(result, &.{ twice, kept, twice }, read_after);
+    const make_kept = try fixture.call(kept, build);
+    const make_twice = try fixture.call(twice, make_kept);
+    var value_plan = try fixture.plan(make_twice);
+    defer value_plan.deinit();
+    try std.testing.expect(value_plan.isListElement(twice, .{ .list = build, .index = 0 }));
+    try std.testing.expect(!value_plan.isListElement(twice, .{ .list = build, .index = 2 }));
+    try std.testing.expect(value_plan.place(kept) == .slot);
+    try std.testing.expectEqual(null, value_plan.elementStart(make_kept));
+}
+
+test "a list literal copies an element computed before a statement that can reach the host" {
+    var fixture = try ListFixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    const early = try fixture.local();
+    const late = try fixture.local();
+    const result = try fixture.local();
+    const build = try fixture.list(result, &.{ early, late }, try fixture.ret(result));
+    const make_late = try fixture.call(late, build);
+    const debug = try fixture.store.addCFStmt(.{ .debug = .{ .message = fixture.input, .next = make_late } }, .test_fixture);
+    var value_plan = try fixture.plan(try fixture.call(early, debug));
+    defer value_plan.deinit();
+
+    try std.testing.expect(value_plan.place(early) == .slot);
+    try std.testing.expectEqual(ListElement{ .list = build, .index = 1 }, value_plan.place(late).element);
+    try std.testing.expectEqual(late, value_plan.elementStart(make_late).?);
+}
+
+test "a list literal copies an element computed in an earlier block" {
+    var fixture = try ListFixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    const cond = try fixture.store.addLocal(.{ .layout_idx = .u64 });
+    try fixture.frame.append(std.testing.allocator, cond);
+    const early = try fixture.local();
+    const late = try fixture.local();
+    const result = try fixture.local();
+    const build = try fixture.list(result, &.{ early, late }, try fixture.ret(result));
+    const make_late = try fixture.call(late, build);
+    // The other branch returns without building the list.
+    const leave = try fixture.ret(early);
+    const branch = try fixture.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = cond,
+        .branches = try fixture.store.addCFSwitchBranches(&.{.{ .value = 0, .body = leave }}),
+        .default_branch = make_late,
+    } }, .test_fixture);
+    const make_early = try fixture.call(early, branch);
+    const make_cond = try fixture.store.addCFStmt(.{ .assign_literal = .{ .target = cond, .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } }, .next = make_early } }, .test_fixture);
+    var value_plan = try fixture.plan(make_cond);
+    defer value_plan.deinit();
+    try std.testing.expect(value_plan.place(early) == .slot);
+    try std.testing.expectEqual(ListElement{ .list = build, .index = 1 }, value_plan.place(late).element);
 }
 
 test "construction operands are defined in place inside the aggregate that stores them" {
