@@ -2348,6 +2348,13 @@ pub const ExpectDiagramDemand = union(enum) {
     }
 };
 
+/// What a build does once the platform's root module is checked. The module
+/// is lent for the call, which the coordinator's thread makes.
+pub const PlatformCheckedObserver = struct {
+    context: *anyopaque,
+    observe: *const fn (context: *anyopaque, platform: *const check.CheckedArtifact.CheckedModuleArtifact) void,
+};
+
 /// Coordinator manages all compilation state and coordinates workers
 pub const Coordinator = struct {
     gpa: Allocator,
@@ -2518,6 +2525,9 @@ pub const Coordinator = struct {
     /// checking, so platform existence comes from explicit registration data
     /// rather than probing names or canonicalization progress.
     platform_root_package_name: ?[]const u8 = null,
+    /// Shown the platform's root module as soon as it is checked, before the
+    /// app is.
+    platform_checked_observer: ?PlatformCheckedObserver = null,
 
     /// Timing accumulators
     total_parse_ns: u64,
@@ -6025,7 +6035,10 @@ pub const Coordinator = struct {
         }
         try self.wakeExternalDependents(mod);
         // Apps wait only for the platform root (`appShouldWaitForPlatformRequirements`).
-        if (self.moduleIsPlatformRoot(mod)) try self.wakeAppsWaitingOnPlatformRequirements();
+        if (self.moduleIsPlatformRoot(mod)) {
+            if (self.platform_checked_observer) |observer| if (mod.checkedArtifact()) |platform| observer.observe(observer.context, platform);
+            try self.wakeAppsWaitingOnPlatformRequirements();
+        }
     }
 
     /// Resolve nested public selections exactly once, before any dependent can
@@ -9661,6 +9674,64 @@ test "warm build reloads the immutable platform without checking or republishing
     try std.testing.expectEqualSlices(u8, &cold.artifact_key, &warm.artifact_key);
     try std.testing.expectEqualSlices(u8, cold.executable_root_bytes, warm.executable_root_bytes);
     try std.testing.expectEqualSlices(u8, cold.app_root_bytes, warm.app_root_bytes);
+}
+
+test "the platform is observed once, before the app is checked, whether checked or cached" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "cache");
+    const cache_dir = try tmp.dir.realPathFileAlloc(std.testing.io, "cache", allocator);
+    defer allocator.free(cache_dir);
+    try writeCacheKeyPurityFixture(&tmp, "observed");
+    const app_path = try tmp.dir.realPathFileAlloc(std.testing.io, "observed/app/main.roc", allocator);
+    defer allocator.free(app_path);
+
+    const Observed = struct {
+        coord: *Coordinator,
+        count: u32 = 0,
+        app_pending: bool = false,
+        procedures: usize = 0,
+
+        fn observe(context: *anyopaque, platform: *const CheckedArtifact.CheckedModuleArtifact) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.count += 1;
+            const app = self.coord.packages.get(self.coord.app_package_name.?).?;
+            self.app_pending = app.getModule(app.root_module_id.?).?.completion == .pending;
+            for (platform.provided_exports.exports.items()) |provided| {
+                if (provided == .procedure) self.procedures += 1;
+            }
+        }
+    };
+    for ([_]u32{ 1, 0 }) |published| {
+        var cache_manager = CacheManager.init(allocator, .{ .enabled = true, .cache_dir = cache_dir }, CoreCtx.os(allocator, allocator, std.testing.io));
+        defer cache_manager.deinit();
+        var coord = try Coordinator.init(
+            allocator,
+            .single_threaded,
+            1,
+            roc_target.RocTarget.detectNative(),
+            try sharedBuiltinModules(),
+            compiler_identity.compiler_compatibility_id,
+            &cache_manager,
+            CoreCtx.os(allocator, allocator, std.testing.io),
+            .lss,
+        );
+        defer coord.deinit();
+        coord.enable_hosted_transform = true;
+        var observed: Observed = .{ .coord = &coord };
+        coord.platform_checked_observer = .{ .context = &observed, .observe = Observed.observe };
+        var arena_impl = base.SingleThreadArena.init(allocator);
+        defer arena_impl.deinit();
+        try coord.start();
+        try coord.discoverAppFromPath(arena_impl.allocator(), .{ .entry_path = app_path });
+        try coord.coordinatorLoop();
+        try coord.finishCheckedProgram(.none);
+        try std.testing.expectEqual(published, coord.platform_root_publish_count);
+        try std.testing.expectEqual(@as(u32, 1), observed.count);
+        try std.testing.expect(observed.app_pending);
+        try std.testing.expectEqual(@as(usize, 1), observed.procedures);
+    }
 }
 
 test "issue 11389 invalid pairing cache recomposes from immutable modules" {

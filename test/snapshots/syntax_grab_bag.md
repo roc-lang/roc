@@ -269,7 +269,7 @@ DOES NOT EXIST - syntax_grab_bag.md:190:2:190:14
 DOES NOT EXIST - syntax_grab_bag.md:191:2:191:14
 TYPE MISMATCH - syntax_grab_bag.md:70:5:70:8
 TYPE MISMATCH - syntax_grab_bag.md:99:3:99:8
-TYPE MISMATCH - syntax_grab_bag.md:99:3:99:8
+TYPE MISMATCH - syntax_grab_bag.md:101:3:101:8
 TYPE MISMATCH - syntax_grab_bag.md:84:2:84:2
 TOO FEW ARGS - syntax_grab_bag.md:155:2:157:3
 TYPE MISMATCH - syntax_grab_bag.md:167:3:167:3
@@ -1027,11 +1027,11 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
-		(region (start 99 3) (end 99 8))
+		(region (start 101 3) (end 101 8))
 		(headline
 			(reflow "This string literal is being used where a non-string type is needed."))
 		(document
-			(source-region (file "syntax_grab_bag.md") (start 99 3) (end 99 8) (annotation error) (line-text "\t\t\"foo\" => # After arrow comment"))
+			(source-region (file "syntax_grab_bag.md") (start 101 3) (end 101 8) (annotation error) (line-text "\t\t\"foo\" | \"bar\" => 200"))
 			(line-break)
 			(reflow "Other code expects this to have the type:")
 			(line-break)

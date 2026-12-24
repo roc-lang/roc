@@ -596,8 +596,8 @@ const BorrowChildEdge = struct { local: u32, next: OptionalU32 };
 
 /// A tag union whose stored units may be taken through one payload view. Any
 /// occurrence of the root other than its definition, a discriminant read, a
-/// borrowed pure alias, the view itself, or an operand-position whole use
-/// disqualifies it.
+/// payload read holding no refcounted data, a borrowed pure alias, the view
+/// itself, or an operand-position whole use disqualifies it.
 const UnionRoot = struct {
     /// The latest definition, present once `def_count` is nonzero.
     def_stmt: collections.OptionalId(LIR.CFStmtId) = .none,
@@ -2979,6 +2979,15 @@ fn classifyStatement(
                     try analysis.noteDef(stmt.target, current);
                 },
                 .tag_payload, .tag_payload_struct => {
+                    // A payload holding no refcounted data is read from the
+                    // union's inline bytes, which outlive every take, so it
+                    // observes none of a union root's slots: the `Err`
+                    // payload `?` reads on its error edge leaves the `Ok`
+                    // record's fields free to leave the dying result.
+                    if (!analysis.rc_local[@backingInt(stmt.target)] and analysis.unionRootOf(stmt.op.source) != null) {
+                        try analysis.noteDef(stmt.target, current);
+                        return;
+                    }
                     const target_index = @backingInt(stmt.target);
                     const representative_index = analysis.projected_container[target_index].get() orelse target_index;
                     if (representative_index != target_index) {
