@@ -2001,6 +2001,13 @@ checker recovery. The recovery rules:
   `match`; the branch patterns after it are checked for their own errors but
   not related to the scrutinee. A branch pattern never binds a `var`
   (canonicalization rejects one), so the pattern's class is its own.
+- A `match` owns the relation between the names its alternatives bind the
+  same way. Once an alternative is related to the scrutinee, its names share
+  the scrutinee's class, so relating two alternatives' names poisons neither.
+  A rejected alternative binds nothing, so its names are related to no other
+  alternative's. When two valid alternatives give one name conflicting types,
+  the conflict is reported and retires the `match`, and no later pattern is
+  related to the scrutinee.
 - A pattern can also be rejected by a judgment made after its check: a
   literal pattern whose conversion fails, or a record-destructure binder that
   the kind-directed judgment cannot relate to its field (a closed nested

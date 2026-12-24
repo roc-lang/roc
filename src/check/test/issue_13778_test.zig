@@ -3,7 +3,9 @@
 //! A list pattern whose elements have incompatible types is rejected, so it is
 //! never related to the value matched against it. That value keeps its own type,
 //! and the report about the elements is not withdrawn as a consequence of the
-//! value being erroneous.
+//! value being erroneous. The same holds for the names that alternatives share:
+//! neither a rejected alternative's names nor a conflict between two valid
+//! alternatives' names makes the matched value erroneous.
 const TestEnv = @import("TestEnv.zig");
 
 fn expectTypeErrorTitles(source: []const u8, expected: []const []const u8) TestEnv.TestEnvError!void {
@@ -85,6 +87,81 @@ test "issue 13778: a value matched by a rejected list pattern keeps its type for
         \\        _ => 1.I64
         \\    }
         \\    (Str.concat(s, ""), List.len(s), v)
+        \\}
+    , &.{ "Type Mismatch", "Type Mismatch" });
+}
+
+test "issue 13778: a rejected first alternative's name is not related to a valid alternative's" {
+    try expectTypeErrorTitles(
+        \\g = |r| {
+        \\    s = r.items
+        \\    match s {
+        \\        [A, {}, x] | [x, ..] => x
+        \\        _ => A
+        \\    }
+        \\}
+    , &.{"Type Mismatch"});
+}
+
+test "issue 13778: a rejected later alternative's name is not related to a valid alternative's" {
+    try expectTypeErrorTitles(
+        \\g = |r| {
+        \\    s = r.items
+        \\    match s {
+        \\        [x, ..] | [A, {}, x] => x
+        \\        _ => A
+        \\    }
+        \\}
+    , &.{"Type Mismatch"});
+}
+
+test "issue 13778: names of the valid alternatives after a rejected one are still related" {
+    try expectTypeErrorTitles(
+        \\g = |r| {
+        \\    s = r.items
+        \\    match s {
+        \\        ([A, {}], x, _) | (_, x, {}) | (_, 1.U8, x) => 0.I64
+        \\        _ => 1.I64
+        \\    }
+        \\}
+    , &.{ "Type Mismatch", "Type Mismatch" });
+}
+
+test "issue 13778: a rejected nominal alternative's name is not related to a valid alternative's" {
+    try expectTypeErrorTitles(
+        \\Color := [Red(U64), Blue]
+        \\
+        \\g = |r| {
+        \\    s = r.items
+        \\    match s {
+        \\        (Color.Green(x), _) | (_, x) => x
+        \\        _ => 1.U64
+        \\    }
+        \\}
+    , &.{"Invalid Nominal Tag"});
+}
+
+test "issue 13778: two valid alternatives that give one name conflicting types are reported" {
+    try expectTypeErrorTitles(
+        \\g = |r| {
+        \\    s = r.items
+        \\    match s {
+        \\        (1.U8, x) | (x, {}) => 0.I64
+        \\        _ => 1.I64
+        \\    }
+        \\}
+    , &.{"Type Mismatch"});
+}
+
+test "issue 13778: a value matched by conflicting alternatives keeps its type for later uses" {
+    try expectTypeErrorTitles(
+        \\g = |r| {
+        \\    s = r.items
+        \\    v = match s {
+        \\        (1.U8, x) | (x, {}) => 0.I64
+        \\        _ => 1.I64
+        \\    }
+        \\    (v, Str.concat(s, ""))
         \\}
     , &.{ "Type Mismatch", "Type Mismatch" });
 }

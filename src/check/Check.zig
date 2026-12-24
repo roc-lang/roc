@@ -1867,6 +1867,9 @@ literal_defaulting_joined_receivers: collections.DenseMap(Var, void),
 alt_pattern_baseline: std.AutoHashMap(u32, MatchAltBaselineEntry),
 alt_pattern_bindings: std.ArrayList(PatternBinding) = .empty,
 alt_pattern_current: std.AutoHashMap(u32, CIR.Pattern.Idx),
+/// Whether each alternative of the match branch being checked passed its own
+/// check, in order.
+alt_pattern_valid: std.ArrayList(bool) = .empty,
 // Scrutinee analysis scratch (front-loaded; cleared at each use).
 collected_constructed_tags: std.ArrayList(Ident.Idx) = .empty,
 tested_payload_vars: std.ArrayList(Var) = .empty,
@@ -2447,6 +2450,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .alt_pattern_baseline = .scratch,
     .alt_pattern_bindings = .scratch,
     .alt_pattern_current = .scratch,
+    .alt_pattern_valid = .scratch,
     .collected_constructed_tags = .scratch,
     .tested_payload_vars = .scratch,
     .checked_lambda_params = .keyed,
@@ -33773,7 +33777,7 @@ fn stepPatternCheck(
                         } });
                         // A failed element relation rejects the pattern: the
                         // element type is now `.err`, and a list type built
-                        // from it must never be related to the scrutinee.
+                        // from it must never be related to the matched value.
                         // The remaining elements are still checked, without
                         // comparing them to the element type, so their own
                         // errors are reported.
@@ -34316,7 +34320,10 @@ const PatternBinding = struct {
     pattern_idx: CIR.Pattern.Idx,
 };
 
-const MatchAltBaselineEntry = struct { pattern_idx: CIR.Pattern.Idx, pattern_index: u32 };
+/// The binder the other alternatives' binders of one name are related to: the
+/// name's binder in the first valid alternative reached so far, or in the
+/// first alternative while no valid one has been reached.
+const MatchAltBaselineEntry = struct { pattern_idx: CIR.Pattern.Idx, pattern_index: u32, valid: bool };
 
 fn collectPatternBindings(
     self: *const Self,
@@ -34352,15 +34359,24 @@ fn collectPatternBindings(
     }
 }
 
+/// Require a branch's alternatives to bind the same names, each with one type.
+/// A name's binder shares its class with the scrutinee once its alternative is
+/// related to it, so nothing here poisons a binder: a rejected alternative
+/// binds nothing and its binders, whose classes are `.err`, are related to
+/// nothing, and a conflict between two binders retires the match. That rejected
+/// relation may have written part of the scrutinee's type, so no later binder
+/// or pattern is judged against it.
 fn unifyMatchAltPatternBindings(
     self: *Self,
+    state: *MatchCheck,
     branch_ptrn_idxs: []const CIR.Expr.Match.BranchPattern.Idx,
     branch_index: u32,
     num_branches: u32,
     match_expr: CIR.Expr.Idx,
     env: *Env,
-) std.mem.Allocator.Error!bool {
-    if (branch_ptrn_idxs.len <= 1) return false;
+) std.mem.Allocator.Error!void {
+    if (branch_ptrn_idxs.len <= 1) return;
+    std.debug.assert(self.alt_pattern_valid.items.len == branch_ptrn_idxs.len);
 
     self.alt_pattern_baseline.clearRetainingCapacity();
     self.alt_pattern_bindings.clearRetainingCapacity();
@@ -34372,11 +34388,12 @@ fn unifyMatchAltPatternBindings(
             try self.alt_pattern_baseline.put(@as(u32, @bitCast(binding.ident)), .{
                 .pattern_idx = binding.pattern_idx,
                 .pattern_index = 0,
+                .valid = self.alt_pattern_valid.items[0],
             });
         }
     }
 
-    var had_type_error = false;
+    var binder_relation_rejected = false;
 
     for (branch_ptrn_idxs[1..], 1..) |branch_ptrn_idx, pattern_index| {
         self.alt_pattern_bindings.clearRetainingCapacity();
@@ -34388,7 +34405,7 @@ fn unifyMatchAltPatternBindings(
         for (self.alt_pattern_bindings.items) |binding| {
             const key: u32 = @bitCast(binding.ident);
             try self.alt_pattern_current.put(key, binding.pattern_idx);
-            const first = self.alt_pattern_baseline.get(key) orelse {
+            const first = self.alt_pattern_baseline.getPtr(key) orelse {
                 const first_branch_pattern = self.cir.store.getMatchBranchPattern(branch_ptrn_idxs[0]);
                 _ = try self.problems.appendProblem(.{ .match_alt_binder_missing = .{
                     .match_expr = match_expr,
@@ -34398,24 +34415,33 @@ fn unifyMatchAltPatternBindings(
                     .bound_pattern_index = @intCast(pattern_index),
                     .missing_pattern_index = 0,
                 } });
-                had_type_error = true;
+                state.had_type_error = true;
                 continue;
             };
-            const result = try self.unifyInContext(
-                ModuleEnv.varFrom(first.pattern_idx),
-                ModuleEnv.varFrom(binding.pattern_idx),
-                env,
-                .{ .match_alt_binder = .{
-                    .branch_index = branch_index,
-                    .first_pattern_index = first.pattern_index,
-                    .pattern_index = @intCast(pattern_index),
-                    .num_branches = num_branches,
-                    .num_patterns = @intCast(branch_ptrn_idxs.len),
-                    .binder_ident = binding.ident,
-                    .match_expr = match_expr,
-                } },
-            );
-            if (!result.isEstablished()) had_type_error = true;
+            if (!self.alt_pattern_valid.items[pattern_index]) continue;
+            if (!first.valid) {
+                first.* = .{ .pattern_idx = binding.pattern_idx, .pattern_index = @intCast(pattern_index), .valid = true };
+                continue;
+            }
+            if (binder_relation_rejected) continue;
+            const first_var = ModuleEnv.varFrom(first.pattern_idx);
+            const binding_var = ModuleEnv.varFrom(binding.pattern_idx);
+            const ctx: problem.Context = .{ .match_alt_binder = .{
+                .branch_index = branch_index,
+                .first_pattern_index = first.pattern_index,
+                .pattern_index = @intCast(pattern_index),
+                .num_branches = num_branches,
+                .num_patterns = @intCast(branch_ptrn_idxs.len),
+                .binder_ident = binding.ident,
+                .match_expr = match_expr,
+            } };
+            const result = try self.runUnify(first_var, binding_var, env, &unifyOptionsForContext(ctx, .write_no_report));
+            if (result.isEstablished()) continue;
+            state.had_type_error = true;
+            if (result.isAccepted()) continue;
+            binder_relation_rejected = true;
+            state.pattern_relation_rejected = true;
+            _ = try self.appendTypeMismatch(first_var, binding_var, self.mismatchContext(ctx, binding_var));
         }
 
         var baseline_iter = self.alt_pattern_baseline.iterator();
@@ -34430,11 +34456,9 @@ fn unifyMatchAltPatternBindings(
                 .bound_pattern_index = entry.value_ptr.pattern_index,
                 .missing_pattern_index = @intCast(pattern_index),
             } });
-            had_type_error = true;
+            state.had_type_error = true;
         }
     }
-
-    return had_type_error;
 }
 
 // expr //
@@ -41006,9 +41030,10 @@ const MatchCheck = struct {
     /// it and every name a branch pattern introduces is erroneous.
     scrutinee_erroneous: bool = false,
     has_invalid_try: bool = false,
-    /// A branch pattern's relation to the scrutinee was rejected. The match
-    /// is retired, and later patterns are checked for their own errors but
-    /// never related to the scrutinee.
+    /// A branch pattern's relation to the scrutinee, or the relation between
+    /// two alternatives' binders of one name, was rejected. The match is
+    /// retired, and later patterns are checked for their own errors but never
+    /// related to the scrutinee.
     pattern_relation_rejected: bool = false,
     ptrn_target_var: Var = undefined,
     val_var: Var = undefined,
@@ -41615,6 +41640,7 @@ fn beginMatchBranch(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
 
     // Check each of the branch's patterns and relate it to the condition
     // type.
+    self.alt_pattern_valid.clearRetainingCapacity();
     for (branch_ptrn_idxs, 0..) |branch_ptrn_idx, cur_ptrn_index| {
         const branch_ptrn = self.cir.store.getMatchBranchPattern(branch_ptrn_idx);
         var member_tail: ?Var = null;
@@ -41625,6 +41651,7 @@ fn beginMatchBranch(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
             .literals = .settled_by_owner,
             .match_alternative = matchAlternative(match, state, expr_idx, branch_cur_index, cur_ptrn_index),
         }, env);
+        try self.alt_pattern_valid.append(self.gpa, valid_pattern);
         if (!valid_pattern) state.had_type_error = true;
         // Matching an erroneous value binds nothing.
         if (state.scrutinee_erroneous) try self.markPatternBindingsErroneous(branch_ptrn.pattern);
@@ -41644,9 +41671,7 @@ fn beginMatchBranch(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
         try self.settlePendingPatternLiterals(env);
     }
 
-    if (try self.unifyMatchAltPatternBindings(branch_ptrn_idxs, @intCast(branch_cur_index), @intCast(match.branches.span.len), expr_idx, env)) {
-        state.had_type_error = true;
-    }
+    try self.unifyMatchAltPatternBindings(state, branch_ptrn_idxs, @intCast(branch_cur_index), @intCast(match.branches.span.len), expr_idx, env);
 
     if (branch_cur_index == 0 and !state.had_type_error) {
         try self.recordHoistSingleBranchMatchPatternProvenance(match, branch, branch_ptrn_idxs, child_expected.hoist_position);
