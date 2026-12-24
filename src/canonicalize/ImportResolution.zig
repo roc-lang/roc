@@ -41,6 +41,10 @@ pub const ResolvedImport = struct {
         /// Import resolution rejected this import: it names no module at all.
         /// Every use of it is checked-error data.
         rejected,
+        /// The import names a module whose source file does not exist. Import
+        /// resolution reports it at the import, and that is the only report:
+        /// every use of it is checked-error data that restates nothing.
+        source_not_found,
         /// The import names a public type its package's header exposes, but
         /// the module that header selects it from defines no such type. The
         /// import statement reports it, and every use of it is checked-error
@@ -250,7 +254,7 @@ const Resolver = struct {
                     try by_name.put(import.import_name, import.resolution);
                     switch (import.resolution) {
                         .available => |available| try self.registerEnv(available.module_env),
-                        .rejected, .missing_public_type => {},
+                        .rejected, .source_not_found, .missing_public_type => {},
                     }
                 }
                 for (self.outcomes, 0..) |*outcome, idx| {
@@ -317,7 +321,7 @@ const Resolver = struct {
             const outcome = self.outcomeFor(import_idx) orelse continue;
             const available = switch (outcome) {
                 .available => |available| available,
-                .rejected, .missing_public_type => continue,
+                .rejected, .source_not_found, .missing_public_type => continue,
             };
             const hash = available.module_env.contentIdentityHash() orelse continue;
             const display = try self.env.insertIdent(Ident.for_text(available.module_env.module_name));
@@ -550,9 +554,10 @@ const Resolver = struct {
             return;
         }
 
-        const available = switch (outcome orelse return self.failMissingModule(entry)) {
+        const available = switch (outcome orelse return self.failMissingModule(entry, .reported)) {
             .available => |available| available,
-            .rejected, .missing_public_type => return self.failMissingModule(entry),
+            .rejected, .missing_public_type => return self.failMissingModule(entry, .reported),
+            .source_not_found => return self.failMissingModule(entry, .reported_at_import),
         };
 
         const prefix = importPrefix(available);
@@ -986,7 +991,7 @@ const Resolver = struct {
             .file_import_io_error => .{ .file_import_io_error = .{ .path = path, .region = region } },
             .file_import_not_utf8 => .{ .file_import_not_utf8 = .{ .path = path, .region = region } },
         };
-        try self.env.settleDeferredExprAsRuntimeError(expr_idx, diagnostic);
+        self.env.settleDeferredExprAsRuntimeError(expr_idx, try self.env.addDiagnostic(diagnostic));
     }
 
     /// Settle a platform `hosted` entry against the module its mapping names.
@@ -1091,10 +1096,13 @@ const Resolver = struct {
 
     /// The import names no module, so every reference through it is
     /// checked-error data.
-    fn failMissingModule(self: *Resolver, entry: DeferredImportRef) std.mem.Allocator.Error!void {
+    fn failMissingModule(self: *Resolver, entry: DeferredImportRef, reporting: FailureReporting) std.mem.Allocator.Error!void {
         switch (entry.kind) {
             .hosted_entry => {
-                self.env.hosted_entries.items()[entry.node_idx].target_status = .missing_module;
+                self.env.hosted_entries.items()[entry.node_idx].target_status = switch (reporting) {
+                    .reported => .missing_module,
+                    .reported_at_import => .source_not_found,
+                };
             },
             // The import statement owns the diagnostic for a name that denotes
             // no module, so its exposed items do not restate it.
@@ -1106,14 +1114,32 @@ const Resolver = struct {
             .type_anno_lookup,
             .type_anno_apply,
             .file_import,
-            => try self.failEntry(entry, entry.missing_module_failure),
+            => try self.settleFailedEntry(entry, entry.missing_module_failure, reporting),
         }
     }
+
+    /// Who reports a reference that resolves to nothing.
+    const FailureReporting = enum {
+        /// The reference's own diagnostic is one of the module's reports.
+        reported,
+        /// The import the reference goes through is already reported, so the
+        /// reference's diagnostic is only its node's recovery reason.
+        reported_at_import,
+    };
 
     fn failEntry(
         self: *Resolver,
         entry: DeferredImportRef,
         failure: ModuleEnv.DeferredRefFailure,
+    ) std.mem.Allocator.Error!void {
+        return self.settleFailedEntry(entry, failure, .reported);
+    }
+
+    fn settleFailedEntry(
+        self: *Resolver,
+        entry: DeferredImportRef,
+        failure: ModuleEnv.DeferredRefFailure,
+        reporting: FailureReporting,
     ) std.mem.Allocator.Error!void {
         const region = self.regionOf(entry);
         const diagnostic: Diagnostic = switch (failure) {
@@ -1166,18 +1192,19 @@ const Resolver = struct {
 
         switch (entry.kind) {
             .expr_value, .expr_nominal => {
-                try self.env.settleDeferredExprAsRuntimeError(@fromBackingInt(@intCast(entry.node_idx)), diagnostic);
+                const diagnostic_idx = try self.recordFailure(diagnostic, reporting);
+                self.env.settleDeferredExprAsRuntimeError(@fromBackingInt(@intCast(entry.node_idx)), diagnostic_idx);
             },
             .pattern_nominal => {
-                const diagnostic_idx = try self.env.addDiagnostic(diagnostic);
+                const diagnostic_idx = try self.recordFailure(diagnostic, reporting);
                 try self.env.store.settleDeferredPatternAsRuntimeError(@fromBackingInt(@intCast(entry.node_idx)), diagnostic_idx);
             },
             .numeric_suffix => {
-                _ = try self.env.addDiagnostic(diagnostic);
+                if (reporting == .reported) try self.env.pushDiagnostic(diagnostic);
                 try self.env.recordNumericSuffixTarget(@fromBackingInt(@intCast(entry.node_idx)), .invalid);
             },
             .type_anno_lookup, .type_anno_apply => {
-                const diagnostic_idx = try self.env.addDiagnostic(diagnostic);
+                const diagnostic_idx = try self.recordFailure(diagnostic, reporting);
                 self.env.store.replaceTypeAnnoWithRuntimeError(@fromBackingInt(@intCast(entry.node_idx)), diagnostic_idx);
             },
             // A method registration has no node of its own: the receiver type
@@ -1185,6 +1212,13 @@ const Resolver = struct {
             // statement's own diagnostic is pushed directly.
             .import_statement, .exposed_item, .hosted_entry, .file_import, .header_exposure => {},
         }
+    }
+
+    fn recordFailure(self: *Resolver, diagnostic: Diagnostic, reporting: FailureReporting) std.mem.Allocator.Error!Diagnostic.Idx {
+        return switch (reporting) {
+            .reported => self.env.addDiagnostic(diagnostic),
+            .reported_at_import => self.env.addUnreportedDiagnostic(diagnostic),
+        };
     }
 
     fn regionOf(self: *const Resolver, entry: DeferredImportRef) Region {

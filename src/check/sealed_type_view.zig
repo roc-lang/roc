@@ -2,9 +2,9 @@
 //! type store.
 //!
 //! Checking canonicalizes the store before sealing it
-//! (`types.Store.canonicalizeAndSealReached`), so every child a descriptor
-//! names is its class's checked representative and every record and tag
-//! union row the view can reach is flat. A checked type id of a source type is that representative's bit
+//! (`types.Store.canonicalizeAndSeal`), so every child a descriptor names is
+//! its class's checked representative and every record and tag union row is
+//! flat. A checked type id of a source type is that representative's bit
 //! pattern, and the view renders it as a `CheckedTypePayload` without
 //! allocating: child ids alias the store's own variable pools, and record
 //! fields, tags and constraints are handles that read the store's rows one at
@@ -957,7 +957,7 @@ const ReachWalker = struct {
 /// Check `source` against the builtin module, publish it, and render every
 /// source type publication reached through the sealed type view, asserting
 /// that each child is a reached checked representative and each row is flat.
-const ViewTestError = @import("test/TestEnv.zig").TestEnvError || error{ CorruptArtifact, CorruptBuiltinArtifact, BuiltinArtifactVersionMismatch };
+const ViewTestError = @import("test/TestEnv.zig").TestEnvError || error{CorruptArtifact};
 
 fn expectViewRendersPublishedTypes(source: []const u8) ViewTestError!void {
     return expectViewRendersPublishedTypesAfterErrors(source, &.{});
@@ -980,7 +980,7 @@ fn expectViewRendersPublishedTypesAfterErrors(source: []const u8, expected_type_
     }
     try std.testing.expect(test_env.module_env.types.isSealed());
 
-    var builtin_artifact = try CheckedModuleArtifact.viewStaticBuiltin(compiled_builtins.builtin_artifact_bin, allocator, .{ .static_builtin = test_env.builtin_module.env });
+    var builtin_artifact = CheckedModuleArtifact.viewStaticBuiltin(compiled_builtins.builtin_artifact_bin, allocator, .{ .static_builtin = test_env.builtin_module.env });
     try builtin_artifact.attachSealedTypes(allocator, std.testing.io);
     defer builtin_artifact.deinitRetainingModuleEnv(allocator);
 
