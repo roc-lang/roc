@@ -1079,8 +1079,6 @@ pub const Program = struct {
     /// The program-local source file of each module, by module index.
     source_files: []u32 = &.{},
     lowering_module_ids: []LIR.LoweringModuleId = &.{},
-    /// Modules by the checker's `module_idx`.
-    by_module_idx: std.AutoHashMapUnmanaged(u32, ModuleIndex) = .empty,
     /// The constant store plans and stored types of the compile-time roots
     /// this lowering evaluates (`ConstSchema`).
     const_schema: ConstSchema = .{},
@@ -1928,7 +1926,6 @@ pub const Program = struct {
         self.scope_conversions.types.deinit(self.allocator);
         if (self.list_methods) |*methods| methods.deinit(self.allocator);
         self.list_item_slots.deinit(self.allocator);
-        self.by_module_idx.deinit(self.allocator);
         self.exported_bindings.deinit(self.allocator);
         self.callable_eval_by_pattern.deinit(self.allocator);
         self.platform_identities.deinit(self.allocator);
@@ -2024,11 +2021,6 @@ pub const Program = struct {
         const root = self.module(binding.module).view.callable_eval_templates.templates[@backingInt(binding.template)].root;
         return self.wrapper_by_root.get(.{ .module = binding.module, .root = root }) orelse
             invariant("a callable-eval binding's root has no entry wrapper");
-    }
-
-    pub fn moduleByIdx(self: *const Program, idx: u32) *const types.ModuleView {
-        const index = self.by_module_idx.get(idx) orelse invariant("a checked target named a module index outside this lowering");
-        return self.modules.get(index);
     }
 
     pub fn sourceLoc(self: *const Program, index: ModuleIndex, region: base.Region) base.SourceLoc {
@@ -5654,7 +5646,6 @@ pub fn addSchemaModules(program: *Program, views: []const checked.ImportedModule
 fn indexModules(program: *Program, first: usize) Allocator.Error!void {
     const allocator = program.allocator;
     for (program.modules.views.items[first..]) |view| {
-        try program.by_module_idx.put(allocator, view.view.module_identity.module_idx, view.index);
         for (view.view.exported_procedure_bindings.bindings) |*binding| {
             try program.exported_bindings.put(allocator, .{ .module = view.index, .def = binding.binding.def, .pattern = binding.binding.pattern }, binding);
         }

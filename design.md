@@ -9752,14 +9752,15 @@ another module resolves it at its own instantiation of the scheme, and its
 evidence selects methods of the type, which are local procedures of the
 declaring module. Method lookup across checked views therefore returns a
 local procedure target of an imported module like any other target
-(`lookupCheckedMethodTarget`); the target names its declaring module
-(`MethodTarget.module_idx`), and both backends build the procedure in that
-module, from the declaration context of the call instance of the declaring
+(`lookupCheckedMethodTarget`); the target names its declaring module by
+checked digest (`LocalProcedureMethodTarget.module`), since a `module_idx`
+means nothing outside the checking environment that assigned it, and both
+backends build the procedure in that module, from the declaration context of the call instance of the declaring
 function whose dictionaries the caller is building, or of the instance a
 scheme handing the requirement on instantiates it at (Sealed Result Rows),
 while reading the
 dispatch's evidence and substitution in the caller's view. Monotype resolves
-the target's view by that module index (`moduleForModuleIdx`); Boxy lowers
+the target's view by that digest (`moduleForDigest`); Boxy lowers
 the procedure's value with its declaring module's view and switches back to
 the caller's view to read the evidence (`localMethodValue`,
 `localProcInstanceValue`). The instantiated context arguments give the
@@ -11696,10 +11697,11 @@ each contract once rather than once per contract above it. Each type encodes as 
 key followed by the joint first-visit numbers of its variables in key order, so
 cross-root sharing is part of the digest. Methods encode by name. A procedure
 target encodes by its owning checked module's refs, a local procedure target by
-its lexical site within the recording checked module, and a structural target by
+its lexical site within its declaring checked module together with the recording
+checked module, whose uses build its function value, and a structural target by
 its kind, which with the edge's dispatcher fixes its implementation. A target's
-module index, definition index, and callable type are relative to whichever
-checked module registered it, so the encoding writes none of them.
+definition index and callable type are relative to whichever checked module
+registered it, so the encoding writes neither of them.
 Structural evidence that names a contract identifies it by this digest instead
 of by the module that recorded the edge. A generic codec function that callers
 in several modules use at one record type is therefore one specialization. A

@@ -17945,7 +17945,7 @@ const EvidencePass = struct {
             if (self.import_views.viewForKey(target_key)) |view| {
                 return .{ .table = view.checked_procedure_templates, .template = view.checked_procedure_templates.get(procedure.template.template) };
             }
-            if (target.module_idx != self.module.moduleIndex()) {
+            if (!target_key.eql(self.import_views.current_owner)) {
                 checkedArtifactInvariant("procedure evidence target artifact was unavailable during checked publication", .{});
             }
             break :imported self.templates;
@@ -23449,7 +23449,7 @@ const ResolvedDispatchCallableSpecializer = struct {
     /// this module owns the target, else its projection.
     fn projectTargetCallable(self: *ResolvedDispatchCallableSpecializer, target: static_dispatch.MethodTarget) Allocator.Error!CheckedTypeId {
         const target_key = switch (target.kind) {
-            .local_proc => return target.callable_ty,
+            .local_proc => |local| local.module,
             .callable_binding => |binding| binding.module,
             .structural => checkedArtifactInvariant("structural method registry result was published as a direct callable target", .{}),
             .procedure => |procedure| procedure.template.artifact,
@@ -24419,7 +24419,6 @@ fn publishLiteralArgumentRoots(
         top_level_procedure_bindings: *const TopLevelProcedureBindingTable,
         import_views: CheckedImportViews,
         owner: canonical.ArtifactRef,
-        module_idx: u32,
         edges: *std.ArrayListUnmanaged(EdgeRec),
         keys: *std.AutoHashMapUnmanaged(LiteralEdge, u32),
         /// The templates whose bodies hold each edge: a hoisted root's
@@ -24504,10 +24503,10 @@ fn publishLiteralArgumentRoots(
                     // of the local by name does.
                     .local_proc => |local| if (local.dispatch_scope) |scope_id| try self.add(.{
                         .key = .{ .node = id },
-                        .callee = if (self.importedModuleKey(node.target.module_idx)) |artifact|
-                            .{ .imported_scope = .{ .artifact = artifact, .id = scope_id } }
+                        .callee = if (local.module.eql(self.owner))
+                            .{ .scope = scope_id }
                         else
-                            .{ .scope = scope_id },
+                            .{ .imported_scope = .{ .artifact = local.module, .id = scope_id } },
                         .subst = self.plans.site_substitutions.items()[node.subst.start..][0..node.subst.len],
                         .scope = scope,
                         .owner_expr = owner_expr,
@@ -24520,15 +24519,6 @@ fn publishLiteralArgumentRoots(
                     .from_callable => {},
                 }
             }
-        }
-
-        /// The checked module at `module_idx`, or null when it is this one.
-        fn importedModuleKey(self: *const @This(), module_idx: u32) ?canonical.ArtifactRef {
-            if (module_idx == self.module_idx) return null;
-            for (self.import_views.index.entries) |entry| {
-                if (entry.view.module_identity.module_idx == module_idx) return entry.key;
-            }
-            checkedArtifactInvariant("a dispatch selects a method of a module publication has no view of", .{});
         }
 
         fn entries(self: *@This(), evidence: []const static_dispatch.CheckedEvidence) Allocator.Error!void {
@@ -24878,7 +24868,6 @@ fn publishLiteralArgumentRoots(
         .top_level_procedure_bindings = top_level_procedure_bindings,
         .import_views = import_views,
         .owner = owner_artifact,
-        .module_idx = module.moduleIndex(),
         .edges = &edges,
         .keys = &edge_keys,
         .edge_templates = &edge_templates,
@@ -39882,6 +39871,7 @@ const MethodBindingTargets = struct {
         if (!self.module_index.reachesStatement(statement)) return null;
         return .{ .target = .{
             .kind = .{ .local_proc = .{
+                .module = self.artifact_key.digest(),
                 .binder = local.binder,
                 .expr = local.expr,
                 .context_anchor = statement,
@@ -42681,15 +42671,14 @@ test "closed direct evidence excludes specialization-dependent nested recipes" {
         .{ .dispatcher_ty = callable_ty, .resolution = .{ .direct = evidence_1 } },
     };
     const procedure_target = static_dispatch.StoredMethodTarget{
-        .module_idx = 0,
         .def_idx = def_0,
         .kind = .{ .procedure = .{ .proc = undefined, .template = undefined } },
         .callable_ty = callable_ty,
     };
     const local_target = static_dispatch.StoredMethodTarget{
-        .module_idx = 0,
         .def_idx = def_1,
         .kind = .{ .local_proc = .{
+            .module = .{},
             .binder = local_binder,
             .expr = local_expr,
             .context_anchor = context_anchor,
@@ -42739,7 +42728,6 @@ test "template dispatch classification separates direct calls from graph relatio
     var evidence_nodes = [_]static_dispatch.StoredEvidenceNode{
         .{
             .target = .{
-                .module_idx = 0,
                 .def_idx = def_0,
                 .kind = .{ .procedure = .{
                     .proc = undefined,
@@ -42752,9 +42740,9 @@ test "template dispatch classification separates direct calls from graph relatio
         },
         .{
             .target = .{
-                .module_idx = 0,
                 .def_idx = def_1,
                 .kind = .{ .local_proc = .{
+                    .module = .{},
                     .binder = local_binder,
                     .expr = local_expr,
                     .context_anchor = context_anchor,
@@ -42765,7 +42753,6 @@ test "template dispatch classification separates direct calls from graph relatio
         },
         .{
             .target = .{
-                .module_idx = 0,
                 .def_idx = def_2,
                 .kind = .{ .procedure = .{
                     .proc = undefined,

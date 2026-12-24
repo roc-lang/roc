@@ -599,7 +599,7 @@ const DeferredLiterals = union(enum) {
 /// when the instance or a procedure first reads it; a procedure reading a
 /// slot still being built (the dictionary that captures the procedure)
 /// captures its reserved recipe there, which is filled once the slot is built.
-const Declaration = struct {
+pub const Declaration = struct {
     worker: WorkerId,
     /// The types of the callee's variables (`Worker.scheme_vars`), in this
     /// body's variables.
@@ -719,8 +719,10 @@ const UnenteredScopes = collections.DenseMapUnmanaged(checked.DispatchScopeId, *
 const EnclosingLocal = collections.OptionalId(checked.DispatchScopeId);
 
 /// A generated codec constructor being composed: its family at the types
-/// `bound` of the family's variables.
-pub const CodecComposition = struct { family: u32, bound: []const TypeId, recipe: Tables.RecipeId, declaration: ?*Declaration };
+/// `bound` of the family's variables, and the declaration context each local
+/// procedure it captures is built from (`localMethodDeclaration`), in
+/// `Family.locals` order.
+pub const CodecComposition = struct { family: u32, bound: []const TypeId, declarations: []const ?*Declaration, recipe: Tables.RecipeId };
 
 /// The scope a local procedure's function value is built in: the worker
 /// declaring it, the procedure's worker there, and the declaring worker's
@@ -5749,7 +5751,7 @@ pub const Builder = struct {
                     },
                     // A method of a type declared in a function body.
                     .local_proc => |local| {
-                        const declaring = self.program.moduleByIdx(node.target.module_idx);
+                        const declaring = self.program.moduleByKey(local.module);
                         const scope_id = local.dispatch_scope orelse invariant("a literal argument's edge selects a local procedure without a scheme");
                         return try self.enterLocalScopeFrame(declaring, scope_id, .{
                             .subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len],
@@ -6761,7 +6763,7 @@ pub const Builder = struct {
         const node = self.view.view.static_dispatch_plans.evidenceNode(node_id);
         const method = try self.localMethod(node);
         const site = self.view;
-        const declaring = self.program.moduleByIdx(node.target.module_idx);
+        const declaring = self.program.moduleByKey(method.module);
         self.enterSiteView(declaring);
         defer self.leaveSiteView(site.index, site);
         return try self.localProcInstanceValue(method.local, fn_ty, method.evidence, .{ .node = node_id }, method.subst, site);
@@ -6772,21 +6774,32 @@ pub const Builder = struct {
         const node = self.view.view.static_dispatch_plans.evidenceNode(node_id);
         const method = try self.localMethod(node);
         const site = self.view;
-        const declaring = self.program.moduleByIdx(node.target.module_idx);
+        const declaring = self.program.moduleByKey(method.module);
         self.enterSiteView(declaring);
         defer self.leaveSiteView(site.index, site);
         return try self.localProcWord(method.local, fn_ty, method.evidence, .{ .node = node_id }, method.subst, site);
     }
 
-    /// The local procedure a dispatch edge `node` selected, and the edge's
-    /// evidence and substitution of its scheme.
-    fn localMethod(self: *Builder, node: static_dispatch.EvidenceNode) Allocator.Error!struct { local: checked.LocalProcedureBinding, evidence: ?[]const static_dispatch.CheckedEvidence, subst: []const checked.CheckedTypeId } {
+    /// The declaration context the local procedure dispatch edge `node_id`
+    /// selected is built from here (`localProcDeclaration`).
+    pub fn localMethodDeclaration(self: *Builder, node_id: static_dispatch.EvidenceNodeId) Allocator.Error!?*Declaration {
+        const method = try self.localMethod(self.view.view.static_dispatch_plans.evidenceNode(node_id));
+        const site = self.view;
+        self.enterSiteView(self.program.moduleByKey(method.module));
+        defer self.leaveSiteView(site.index, site);
+        return try self.localProcDeclaration(self.localProcLambda(method.local.expr));
+    }
+
+    /// The local procedure a dispatch edge `node` selected, the module that
+    /// declares it, and the edge's evidence and substitution of its scheme.
+    fn localMethod(self: *Builder, node: static_dispatch.EvidenceNode) Allocator.Error!struct { module: checked.ModuleId, local: checked.LocalProcedureBinding, evidence: ?[]const static_dispatch.CheckedEvidence, subst: []const checked.CheckedTypeId } {
         const target = switch (node.target.kind) {
             .local_proc => |target| target,
             .procedure, .structural, .callable_binding => invariant("a local method value names a procedure that is not local"),
         };
         const table = self.view.view.static_dispatch_plans;
         return .{
+            .module = target.module,
             .local = .{ .binder = target.binder, .expr = target.expr, .dispatch_scope = target.dispatch_scope },
             .evidence = switch (node.nested) {
                 .resolved => table.nestedEvidence(node),
@@ -6884,7 +6897,9 @@ pub const Builder = struct {
     /// scope, and from there outward, so its codec is built by a caller of
     /// that scheme: the instance is then the one reached by entering, from
     /// the slot being built, each edge that handed the requirement on
-    /// (`forwardedDeclaration`).
+    /// (`forwardedDeclaration`). A slot of a local procedure's use is built
+    /// inside the slot the use stands in, whose requirement is followed
+    /// when the use's own reaches no instance.
     fn reachedScope(self: *Builder, owner: TemplateKey, enclosing: EnclosingLocal) Allocator.Error!?LexicalScope {
         var chain = self.worker_id;
         while (true) {
@@ -6899,11 +6914,17 @@ pub const Builder = struct {
         while (next) |declaration| : (next = declaration.outer) {
             if (try self.isDeclarationOf(declaration, owner, enclosing)) return .{ .declaration = declaration };
         }
-        var current = innermost;
-        while (try self.forwardedDeclaration(current)) |forwarded| : (current = forwarded) {
-            if (try self.isDeclarationOf(forwarded, owner, enclosing)) return .{ .declaration = forwarded };
+        var slot = innermost;
+        while (true) {
+            var current = slot;
+            while (try self.forwardedDeclaration(current)) |forwarded| : (current = forwarded) {
+                if (try self.isDeclarationOf(forwarded, owner, enclosing)) return .{ .declaration = forwarded };
+            }
+            slot = switch (slot.source) {
+                .local_use => slot.outer orelse return null,
+                .call, .frame, .restored, .forwarded => return null,
+            };
         }
-        return null;
     }
 
     /// Whether worker `id` is template `owner`'s, or for an `enclosing`
@@ -9995,16 +10016,20 @@ pub const Builder = struct {
     }
 
     /// Reserve the constructor before following its local-method capture edges.
-    /// Re-entry names that same node only in the same declaration instance.
-    pub fn beginCodecComposition(self: *Builder, family: u32, bound: []const TypeId, actual: TypeId) Allocator.Error!union(enum) { composing: u32, back_edge: Word } {
+    /// Re-entry names that same node only where the local procedures it
+    /// captures are built from the same declaration instances. A method whose
+    /// own requirement is the codec calling it re-enters from the context of
+    /// its use (`localSchemeDictionaries`), not from the one the composition
+    /// began in.
+    pub fn beginCodecComposition(self: *Builder, family: u32, bound: []const TypeId, declarations: []const ?*Declaration, actual: TypeId) Allocator.Error!union(enum) { composing: u32, back_edge: Word } {
         for (self.codec_compositions.items) |composition| {
-            if (composition.family != family or composition.declaration != self.declaration or !std.mem.eql(TypeId, composition.bound, bound)) continue;
+            if (composition.family != family or !std.mem.eql(TypeId, composition.bound, bound) or !std.mem.eql(?*Declaration, composition.declarations, declarations)) continue;
             const formal = try self.program.substitute(self.allocator, self.program.codec.families.items[family].constructor_fn, bound);
             return .{ .back_edge = try self.adaptDictionary(.{ .recipe = composition.recipe }, formal, actual) };
         }
         const index: u32 = @intCast(self.codec_compositions.items.len);
         const recipe = try self.recipes.reserve();
-        try self.codec_compositions.append(self.allocator, .{ .family = family, .bound = bound, .recipe = recipe, .declaration = self.declaration });
+        try self.codec_compositions.append(self.allocator, .{ .family = family, .bound = bound, .declarations = declarations, .recipe = recipe });
         return .{ .composing = index };
     }
 

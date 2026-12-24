@@ -1668,7 +1668,7 @@ const LocalProcMethodIndex = struct {
     /// original registry order.
     by_anchor: []const AnchorEntry = &.{},
     /// Sorted, deduplicated binders of `.local_proc` entries whose
-    /// `target.module_idx` matches this module's `module_idx`.
+    /// `module` is this module.
     own_binders: []const BinderId = &.{},
 
     const empty: LocalProcMethodIndex = .{};
@@ -1690,16 +1690,16 @@ const LocalProcMethodIndex = struct {
     fn build(
         allocator: Allocator,
         method_registry: *const static_dispatch.MethodRegistry,
-        own_module_idx: u32,
+        own_module: names.CheckedModuleDigest,
     ) Allocator.Error!LocalProcMethodIndex {
         var anchor_count: usize = 0;
         var own_count: usize = 0;
         for (method_registry.entries.items()) |entry| {
             const target = entry.target orelse continue;
             switch (target.kind) {
-                .local_proc => {
+                .local_proc => |local| {
                     anchor_count += 1;
-                    if (target.module_idx == own_module_idx) own_count += 1;
+                    if (local.module.eql(own_module)) own_count += 1;
                 },
                 .procedure, .structural, .callable_binding => {},
             }
@@ -1724,7 +1724,7 @@ const LocalProcMethodIndex = struct {
                         .expr = local.expr,
                     };
                     ai += 1;
-                    if (target.module_idx == own_module_idx) {
+                    if (local.module.eql(own_module)) {
                         own_binders_buf[oi] = local.binder;
                         oi += 1;
                     }
@@ -2822,7 +2822,6 @@ fn hashSpecEvidenceShallow(hasher: *std.hash.Wyhash, entry: SpecEvidence) void {
         .target => |target| {
             hasher.update(&target.view.key.bytes);
             const identity = [_]u32{
-                target.target.module_idx,
                 @backingInt(target.target.def_idx),
                 if (target.local_proc_context) |context| @backingInt(context) else 0,
                 @intFromBool(target.local_proc_context != null),
@@ -4748,8 +4747,7 @@ fn specStructuralEvidenceEql(left: SpecStructuralEvidence, right: SpecStructural
 }
 
 fn specMethodTargetEql(left: *const SpecEvidenceTarget, right: *const SpecEvidenceTarget) Allocator.Error!bool {
-    return left.target.module_idx == right.target.module_idx and
-        left.target.def_idx == right.target.def_idx and
+    return left.target.def_idx == right.target.def_idx and
         Ast.valueEql(left.target.kind, right.target.kind) and
         Ast.valueEql(
             try left.view.types.rootKey(left.target.callable_ty),
@@ -7236,7 +7234,7 @@ const Builder = struct {
         }
         for (self.module_views) |*view| {
             view.lowering_module = self.loweringModuleId(view.key);
-            view.local_proc_methods = try LocalProcMethodIndex.build(self.allocator, view.method_registry, view.module_identity.module_idx);
+            view.local_proc_methods = try LocalProcMethodIndex.build(self.allocator, view.method_registry, view.key);
             view.resolved_ref_index = try ModuleExprTable.build(self.allocator, view.resolved_refs, view.static_dispatch_plans, view.module_env, view.bodies);
         }
     }
@@ -13453,18 +13451,6 @@ const Builder = struct {
             self.module_index.putAssumeCapacity(imported.key.bytes, .{ .import = @intCast(index) });
         }
         self.module_index.putAssumeCapacity(self.root_view.key.bytes, .root);
-    }
-
-    /// The view of the module declaring a local procedure method target,
-    /// which names it by module index: `site`, the view whose evidence
-    /// selected the target, when that is the declaring module, and otherwise
-    /// the module of that index an importing module reaches it in.
-    fn localProcTargetView(self: *Builder, site: ModuleView, module_idx: u32) ModuleView {
-        if (site.module_identity.module_idx == module_idx) return site;
-        for (self.moduleViews()) |*view| {
-            if (view.module_identity.module_idx == module_idx) return view;
-        }
-        Common.invariant("a checked method target named a module that is not in the lowering input");
     }
 
     /// The module view whose content identity matches `origin_hash`, or null
@@ -58980,7 +58966,7 @@ const BodyContext = struct {
                 .target = node.target,
             },
             .callable_binding => |binding| .{ .view = self.builder.moduleForDigest(binding.module), .target = node.target },
-            .local_proc => .{ .view = self.builder.localProcTargetView(site_view, node.target.module_idx), .target = node.target },
+            .local_proc => |local| .{ .view = self.builder.moduleForDigest(local.module), .target = node.target },
             .structural => Common.invariant("structural method target reached callable checked evidence"),
         };
         const lookup = try self.methodLookupForEvidencePurpose(base_lookup, purpose);
@@ -60377,8 +60363,8 @@ const BodyContext = struct {
             // A method of a type declared in a function body belongs to the
             // module declaring that body, which an importing module reaches
             // through a requirement its scheme carries.
-            .local_proc => .{
-                .view = self.builder.localProcTargetView(self.view, target.module_idx),
+            .local_proc => |local| .{
+                .view = self.builder.moduleForDigest(local.module),
                 .target = target,
             },
             .callable_binding => |binding| .{
@@ -74796,7 +74782,6 @@ test "frozen codec format index resolves equivalent TypeIds only for agreeing ro
     // tables. Keep the identities explicit instead of manufacturing dummy
     // table entries unrelated to the format-index behavior under test.
     const target: static_dispatch.MethodTarget = .{
-        .module_idx = 0,
         .def_idx = @fromBackingInt(@intCast(1)),
         .kind = .{ .procedure = .{
             .proc = .{ .proc_base = @fromBackingInt(@intCast(2)) },
@@ -75140,7 +75125,6 @@ test "specialization evidence equality includes exact target instantiation" {
     other_instantiation_view.types = checked_types.view();
 
     const method: static_dispatch.MethodTarget = .{
-        .module_idx = 5,
         .def_idx = @fromBackingInt(@intCast(6)),
         .kind = .{ .procedure = .{
             .proc = .{ .proc_base = @fromBackingInt(@intCast(7)) },
@@ -75189,9 +75173,9 @@ test "specialization evidence equality includes exact target instantiation" {
     try std.testing.expect(try specEvidenceEql(std.testing.allocator, .{ .target = &monomorphic }, .{ .target = &monomorphic_other_caller }));
 
     const local_method: static_dispatch.MethodTarget = .{
-        .module_idx = 5,
         .def_idx = @fromBackingInt(@intCast(6)),
         .kind = .{ .local_proc = .{
+            .module = .{},
             .binder = @fromBackingInt(@intCast(7)),
             .expr = @fromBackingInt(@intCast(8)),
             .context_anchor = @fromBackingInt(@intCast(9)),
@@ -79592,8 +79576,10 @@ test "local proc method index filters own binders and preserves anchor order" {
     const allocator = std.testing.allocator;
     var registry: static_dispatch.MethodRegistry = .{};
     defer registry.entries.deinit(allocator);
+    const own_module: names.CheckedModuleDigest = .{ .bytes = @splat(7) };
+    const other_module: names.CheckedModuleDigest = .{ .bytes = @splat(9) };
 
-    var empty_index = try LocalProcMethodIndex.build(allocator, &registry, 7);
+    var empty_index = try LocalProcMethodIndex.build(allocator, &registry, own_module);
     defer empty_index.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 0), empty_index.by_anchor.len);
     try std.testing.expectEqual(@as(usize, 0), empty_index.own_binders.len);
@@ -79611,32 +79597,29 @@ test "local proc method index filters own binders and preserves anchor order" {
     _ = try registry.entries.append(allocator, .{
         .key = dummy_key,
         .target = .{
-            .module_idx = 7,
             .def_idx = @fromBackingInt(@as(u32, 0)),
-            .kind = .{ .local_proc = .{ .binder = binder_1, .expr = @fromBackingInt(@as(u32, 101)), .context_anchor = anchor_a } },
+            .kind = .{ .local_proc = .{ .module = own_module, .binder = binder_1, .expr = @fromBackingInt(@as(u32, 101)), .context_anchor = anchor_a } },
             .callable_ty = @fromBackingInt(@as(u32, 0)),
         },
     });
     _ = try registry.entries.append(allocator, .{
         .key = dummy_key,
         .target = .{
-            .module_idx = 9,
             .def_idx = @fromBackingInt(@as(u32, 1)),
-            .kind = .{ .local_proc = .{ .binder = binder_other_mod, .expr = @fromBackingInt(@as(u32, 102)), .context_anchor = anchor_b } },
+            .kind = .{ .local_proc = .{ .module = other_module, .binder = binder_other_mod, .expr = @fromBackingInt(@as(u32, 102)), .context_anchor = anchor_b } },
             .callable_ty = @fromBackingInt(@as(u32, 0)),
         },
     });
     _ = try registry.entries.append(allocator, .{
         .key = dummy_key,
         .target = .{
-            .module_idx = 7,
             .def_idx = @fromBackingInt(@as(u32, 2)),
-            .kind = .{ .local_proc = .{ .binder = binder_2, .expr = @fromBackingInt(@as(u32, 103)), .context_anchor = anchor_a } },
+            .kind = .{ .local_proc = .{ .module = own_module, .binder = binder_2, .expr = @fromBackingInt(@as(u32, 103)), .context_anchor = anchor_a } },
             .callable_ty = @fromBackingInt(@as(u32, 0)),
         },
     });
 
-    var index = try LocalProcMethodIndex.build(allocator, &registry, 7);
+    var index = try LocalProcMethodIndex.build(allocator, &registry, own_module);
     defer index.deinit(allocator);
 
     const hits_a = index.forAnchor(anchor_a);
