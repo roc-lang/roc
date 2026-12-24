@@ -799,24 +799,16 @@ const HashCtx = struct {
     const Eval = structural.HashEval(HashCtx);
     pub const Pending = PendingFrames(Eval.Frame);
 
-    /// Inline, so that hashing a run of simple values stays in one loop.
-    pub inline fn hashLeaf(self: HashCtx, value: Value, hasher: u64) ?u64 {
-        return switch (value.desc.kind) {
-            .zst => hasher,
-            .scalar => hashScalar(value.desc.scalar, value.ptr, hasher, self.ops),
-            .str => blk: {
-                const bytes = value.rocStr().asSlice();
-                break :blk hash_mod.hasher_write_bytes(hasher, @backingInt(hash_mod.HasherDomain.str), bytes.ptr, bytes.len);
-            },
-            .bool => hash_mod.hasher_write_u64(hasher, @backingInt(hash_mod.HasherDomain.bool), value.ptr[0], 1),
-            .list, .box, .recursive_box, .record, .tuple, .tag_union, .erased_callable, .nominal => null,
-        };
-    }
-
     pub fn hashStep(self: HashCtx, value: Value, hasher: u64) WalkError!Eval.Step {
         const d = value.desc;
         return switch (d.kind) {
-            .zst, .scalar, .str, .bool => .{ .done = self.hashLeaf(value, hasher).? },
+            .zst => .nothing,
+            .scalar => .{ .done = hashScalar(d.scalar, value.ptr, hasher, self.ops) },
+            .str => blk: {
+                const bytes = value.rocStr().asSlice();
+                break :blk .{ .done = hash_mod.hasher_write_bytes(hasher, @backingInt(hash_mod.HasherDomain.str), bytes.ptr, bytes.len) };
+            },
+            .bool => .{ .done = hash_mod.hasher_write_u64(hasher, @backingInt(hash_mod.HasherDomain.bool), value.ptr[0], 1) },
             .list => .{ .list = .{ .list = value.rocList().*, .elem = d.child.? } },
             .box, .recursive_box => if (d.child.?.size == 0) .nothing else .{ .retarget = value.boxPayload() },
             .record, .tuple => .{ .components = value },

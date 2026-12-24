@@ -895,7 +895,6 @@ pub fn HashVariant(comptime Operand: type) type {
 /// ```
 /// Operand, Hasher, WalkError, Aggregate, TagUnion, List, Entries
 /// hashStep(value, hasher) WalkError!Step
-/// hashLeaf(value, hasher) ?Hasher   // what `hashStep` hashes a value without parts to, null for any other
 /// componentCount(Aggregate) u32
 /// componentOperand(Aggregate, index) WalkError!?Operand   // null: padding
 /// variant(TagUnion) WalkError!HashVariant
@@ -984,55 +983,30 @@ pub fn HashEval(comptime Ctx: type) type {
             }
         }
 
-        /// The next part of the innermost unfinished value that has parts of
-        /// its own. The value leaves `pending` with its last part. `hasher`
-        /// holds what the last part hashed to, and is left holding what the
-        /// next one is fed.
+        /// The next part of the innermost unfinished value, which leaves
+        /// `pending` with its last part. `hasher` holds what the last part
+        /// hashed to, and is left holding what the next one is fed.
         fn nextValue(ctx: Ctx, pending: *Ctx.Pending, hasher: *Hasher) Error!?Operand {
             while (pending.last()) |frame| switch (frame.*) {
                 .components => |*state| {
                     const aggregate = state.aggregate;
-                    const count = state.count;
-                    var index = state.index;
-                    while (index != count) {
-                        const component = try ctx.componentOperand(aggregate, index);
-                        index += 1;
-                        const value = component orelse continue;
-                        hasher.* = ctx.hashLeaf(value, hasher.*) orelse {
-                            if (index == count) pending.drop() else state.index = index;
-                            return value;
-                        };
-                    }
-                    pending.drop();
+                    const index = state.index;
+                    state.index += 1;
+                    if (state.index == state.count) pending.drop();
+                    if (try ctx.componentOperand(aggregate, index)) |value| return value;
                 },
                 .payloads => |*state| {
-                    const tag_union = state.tag_union;
-                    const discriminant = state.discriminant;
-                    const count = state.count;
-                    var index = state.index;
-                    while (index != count) {
-                        const value = try ctx.payloadOperand(tag_union, discriminant, index);
-                        index += 1;
-                        hasher.* = ctx.hashLeaf(value, hasher.*) orelse {
-                            if (index == count) pending.drop() else state.index = index;
-                            return value;
-                        };
-                    }
-                    pending.drop();
+                    const now = state.*;
+                    state.index += 1;
+                    if (state.index == state.count) pending.drop();
+                    return try ctx.payloadOperand(now.tag_union, now.discriminant, now.index);
                 },
                 .items => |*state| {
                     const list = state.list;
-                    const len = state.len;
-                    var index = state.index;
-                    while (index != len) {
-                        const value = try ctx.itemOperand(list, index);
-                        index += 1;
-                        hasher.* = ctx.hashLeaf(value, hasher.*) orelse {
-                            if (index == len) pending.drop() else state.index = index;
-                            return value;
-                        };
-                    }
-                    pending.drop();
+                    const index = state.index;
+                    state.index += 1;
+                    if (state.index == state.len) pending.drop();
+                    return try ctx.itemOperand(list, index);
                 },
                 .entries => |*state| {
                     if (state.index != 0) state.combined ^= ctx.finish(hasher.*);
