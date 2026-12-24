@@ -193,6 +193,10 @@ pub const LirLoweringOptions = struct {
     /// the way a linked output does.
     include_internal_static_data: bool = false,
     list_in_place_map: bool = false,
+    /// Run the LIR passes optimized builds (`--opt=speed`, `--opt=size`)
+    /// enable: ARC mode specialization, scoped GVN, pure sinking, tag
+    /// reachability, thread-confined counts and immortal string literals.
+    optimized_lir: bool = false,
     /// Include backend symbol identities, which the compact LIR printer omits.
     dump_proc_identities: bool = false,
     prove_ranges: bool = false,
@@ -1273,6 +1277,12 @@ fn loweringTarget(opts: LirLoweringOptions) lir.CheckedPipeline.TargetConfig {
         .inline_mode = opts.inline_mode,
         .spec_constr_clone_inlining = opts.spec_constr_clone_inlining,
         .prove_uniqueness = true,
+        .specialize_arc_modes = opts.optimized_lir,
+        .scoped_gvn = opts.optimized_lir,
+        .sink_pure = opts.optimized_lir,
+        .tag_reachability = opts.optimized_lir,
+        .thread_confined_rc = opts.optimized_lir,
+        .immortal_string_literals = opts.optimized_lir,
         .consume_dead_boxes = opts.consume_dead_boxes,
         .list_in_place_map = opts.list_in_place_map,
         .prove_ranges = opts.prove_ranges,
@@ -1354,9 +1364,9 @@ fn lowerAppPathToLir(
     // These scheduler fixtures explicitly exercise checked procedure-use roots;
     // ordinary host compilation selects only provided exports.
     const lir_roots = if (opts.parallel_procedure_root_fixture or opts.prepared_direct_call_root_fixture)
-        try gpa.dupe(check.CheckedArtifact.RootRequest, root.root_requests.runtime_requests.items())
+        try root.root_requests.runtimeRequests().toOwnedSlice(gpa)
     else
-        try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root.root_requests.runtime_requests.items());
+        try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root.root_requests.runtimeRequests());
     defer gpa.free(lir_roots);
     if (opts.parallel_procedure_root_fixture) {
         var procedure_use_roots: usize = 0;

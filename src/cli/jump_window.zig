@@ -18,6 +18,14 @@ const UnitImage = backend.dev.UnitImage;
 /// The bytes of one veneer.
 pub const veneer_size: u64 = 12;
 
+/// The most bytes a link may lay the host and the app's code and data over:
+/// within it, every PC-relative reference between them reaches. On arm64
+/// that is the 4 GiB of an `ADRP`'s pages; on x86_64 it is the 2 GiB a
+/// `rel32` displacement reaches backward and, less one, forward.
+pub fn maxSpan(arm64: bool) u64 {
+    return if (arm64) 1 << 32 else 1 << 31;
+}
+
 /// Whether a `B` or `BL` at `site` reaches `target`.
 pub fn branchReaches(site: u64, target: u64) bool {
     const delta = @as(i64, @intCast(target)) - @as(i64, @intCast(site));
@@ -90,4 +98,21 @@ test "a veneer and a procedure window jump to their targets" {
     try std.testing.expectEqual(@as(u8, 0xe9), window[0]);
     try std.testing.expectEqual(@as(i32, 0x1_0000 - 0x2000 - 5), std.mem.readInt(i32, window[1..5], .little));
     try std.testing.expectEqual(@as(u8, 0xcc), window[5]);
+}
+
+test "a jump or veneer reaches across the widest span either way" {
+    var window: [16]u8 = undefined;
+    // x86_64: from the span's last window to its first byte, and from its
+    // first window to its last byte.
+    const low: u64 = 0x1_0000_0000;
+    const x86_span = maxSpan(false);
+    writeJump(false, &window, low + x86_span - 16, low);
+    try std.testing.expectEqual(@as(i64, -@as(i64, @intCast(x86_span - 16 + 5))), std.mem.readInt(i32, window[1..5], .little));
+    writeJump(false, &window, low, low + x86_span - 1);
+    try std.testing.expectEqual(@as(i64, @intCast(x86_span - 1 - 5)), std.mem.readInt(i32, window[1..5], .little));
+    // arm64: the same, a page apart from each end.
+    const arm_span = maxSpan(true);
+    var veneer: [veneer_size]u8 = undefined;
+    try std.testing.expect(writeVeneer(&veneer, low + arm_span - 0x1000, low));
+    try std.testing.expect(writeVeneer(&veneer, low, low + arm_span - 0x1000));
 }
