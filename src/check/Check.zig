@@ -1045,6 +1045,11 @@ implicit_parse_mode: ImplicitParseMode = .validate,
 /// Implicit parser relations a queueing drain resolved whose derived-parser
 /// validation the owning walk has not run yet, stacked by drain.
 implicit_parse_requests: std.ArrayListUnmanaged(ImplicitParseRequest) = .empty,
+/// Binders checking retires every use of: a lookup of one becomes a
+/// runtime error, so a closure's capture of one reads nothing
+/// (`removeRetiredClosureCaptures`). Judged once, after the last erroneous-use
+/// sweep, because each sweep can still retire the uses of more binders.
+retired_use_binders: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty,
 /// Tracks bindings whose defining expression is known erroneous and whose
 /// subsequent local lookups must therefore become explicit runtime errors.
 erroneous_value_patterns: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty,
@@ -1728,6 +1733,10 @@ deciding_plain_rank: ?Rank = null,
 /// Whether a method call on a plain record or tag union is waiting for its
 /// definition's boundary (`deciding_plain_rank`).
 plain_decisions_waiting: bool = false,
+/// Counts the events that can decide such a call without changing any type it
+/// waits on: a boundary starting to decide the methods its definition's plain
+/// records and tag unions have, and a boundary quantifying their tails.
+plain_decision_epoch: u64 = 0,
 /// The walk `waitsForPlainDecision` runs over a compared value's data.
 plain_wait_pending: std.ArrayListUnmanaged(Var) = .empty,
 plain_wait_seen: collections.DenseMapUnmanaged(Var, void) = .empty,
@@ -2196,6 +2205,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .active_codec_owner_region = .lexical,
     .implicit_parse_mode = .lexical,
     .implicit_parse_requests = .frame_partitioned,
+    .retired_use_binders = .settled,
     .erroneous_value_patterns = .settled,
     .erroneous_patterns_swept = .settled,
     .binder_source_exprs = .keyed,
@@ -2406,6 +2416,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .reporting_annotated_row_value = .lexical,
     .deciding_plain_rank = .lexical,
     .plain_decisions_waiting = .settled,
+    .plain_decision_epoch = .keyed,
     .plain_wait_pending = .scratch,
     .plain_wait_seen = .scratch,
     .reachable_pending = .scratch,
@@ -6517,6 +6528,7 @@ fn generalizeRank(self: *Self, env: *Env, roots: []const Var) Allocator.Error!vo
             committed = true;
         }
     }
+    self.plain_decision_epoch += 1;
     try self.generalizer.quantify(&env.var_pool, env.rank(), committed);
 }
 
@@ -9224,12 +9236,18 @@ const Env = struct {
     /// env's clean prefix has accounted for.
     clean_log_cursor: usize = 0,
     clean_generation: u64 = 0,
-    /// A prefix left in place while its receivers are still flexible and
-    /// its already-linked, settled uses still own the same callables.
-    flex_len: usize = 0,
-    flex_generation: u64 = 0,
-    flex_use_changes: u64 = 0,
-    flex_settled_count: usize = 0,
+    /// A prefix left in place while each entry still waits for its receiver:
+    /// the receiver is flexible, or its methods wait for a definition's
+    /// boundary (`waitsForPlainDecision`), and any uses owning its callables
+    /// are linked, settled and still own them.
+    parked_len: usize = 0,
+    parked_generation: u64 = 0,
+    parked_use_changes: u64 = 0,
+    parked_settled_count: usize = 0,
+    /// How many leading parked entries have a flexible receiver, and the
+    /// `plain_decision_epoch` the rest were parked under.
+    parked_flex_len: usize = 0,
+    parked_plain_epoch: u64 = 0,
     /// Clean-prefix positions by the triggers that may change their entries:
     /// `clean_index` holds the first link of each trigger's chain through
     /// `clean_links`, so forgetting the prefix clears two flat tables rather
@@ -9276,7 +9294,12 @@ const Env = struct {
     /// Entries at `len` and beyond moved or left the queue.
     fn truncateClean(self: *Env, len: usize) void {
         if (len < self.clean_len) self.clean_len = len;
-        self.flex_len = @min(self.flex_len, len);
+        self.truncateParked(len);
+    }
+
+    fn truncateParked(self: *Env, len: usize) void {
+        self.parked_len = @min(self.parked_len, len);
+        self.parked_flex_len = @min(self.parked_flex_len, len);
     }
 
     /// Resets internal state of env and set rank to generalized
@@ -9289,7 +9312,7 @@ const Env = struct {
         try self.var_pool.ensureRanksThrough(to);
         self.deferred_static_dispatch_constraints.clearRetainingCapacity();
         self.clearClean();
-        self.flex_len = 0;
+        self.truncateParked(0);
     }
 
     fn rank(self: *const Env) Rank {
@@ -18210,7 +18233,26 @@ fn finalizeTopLevelDemandDependencies(self: *Self) Allocator.Error!void {
     try self.retireParamsOfRejectedDispatches();
     try self.poisonErroneousValueUses();
     try self.poisonErroneousValueExprs();
+    try self.removeRetiredClosureCaptures();
 }
+
+/// A closure's capture of a binder checking retires every use of is a use of
+/// it too: the closure's body no longer reads the binder, so constructing the
+/// closure must not read it either. Runs once, after the last erroneous-use
+/// sweep, so the published captures name only binders a procedure can read.
+fn removeRetiredClosureCaptures(self: *Self) Allocator.Error!void {
+    if (self.retired_use_binders.count() == 0) return;
+    try self.cir.store.removeRetiredClosureCaptures(RetiredUseBinders{ .binders = &self.retired_use_binders });
+}
+
+/// The capture filter `removeRetiredClosureCaptures` hands the node store.
+const RetiredUseBinders = struct {
+    binders: *const collections.DenseMapUnmanaged(CIR.Pattern.Idx, void),
+
+    pub fn retiresCapture(self: RetiredUseBinders, pattern: CIR.Pattern.Idx) bool {
+        return self.binders.contains(pattern);
+    }
+};
 
 /// Resolves the foreign functions a module's lookups name to their owners'
 /// invoking records.
@@ -33366,6 +33408,20 @@ const Expected = struct {
         };
     }
 
+    /// The expectation of an expression whose annotation is erroneous, which
+    /// declares no type: everything but the annotation.
+    fn withoutAnnotation(self: Expected) Expected {
+        return .{
+            .annotation = null,
+            .expected_type = self.expected_type,
+            .contextual_type = self.contextual_type,
+            .branch_result = self.branch_result,
+            .branch_target = self.branch_target,
+            .comptime_condition_warnings = self.comptime_condition_warnings,
+            .hoist_position = self.hoist_position,
+        };
+    }
+
     fn withMaterializedAnnotation(self: Expected, expected_type: ExpectedType) Expected {
         return .{
             .annotation = null,
@@ -35363,14 +35419,6 @@ const ExprCheckFrame = struct {
                 .annotation = self.annotation,
                 .binding_pattern = self.binding_pattern,
             });
-            // An erroneous annotation declares no type, so the definition's
-            // right-hand side becomes the runtime error even when the
-            // relation never met the annotation's error (design.md "Every
-            // Rejection Is Explicit Recovery").
-            const annotation_erroneous = if (self.annotation) |annotation_idx|
-                checker.cir.store.getAnnotation(annotation_idx).erroneous
-            else
-                false;
             // An annotation-only or hosted declaration has no body, whatever
             // its annotation says, so it has no executable value to retire:
             // every reference to one with an erroneous annotation is already
@@ -35378,9 +35426,14 @@ const ExprCheckFrame = struct {
             // declaration the platform's hosted section maps.
             const expr_kind = checker.cir.store.exprKind(self.expr_idx);
             const names_value = expr_kind != .e_anno_only and expr_kind != .e_hosted_lambda;
-            if (names_value and (!annotation_result.isEstablished() or annotation_erroneous)) {
-                // Suppression by an erroneous annotation does not establish
-                // the relation either; its executable value must be retired.
+            // An erroneous annotation of a value is never related to it
+            // (`beginExprCheckFrame`).
+            std.debug.assert(!names_value or self.annotation == null or
+                !checker.cir.store.getAnnotation(self.annotation.?).erroneous);
+            if (names_value and !annotation_result.isEstablished()) {
+                // Suppression by an error in the expected type does not
+                // establish the relation either; the executable value must be
+                // retired.
                 // The diagnostic belongs to checking, but later stages need an
                 // explicit executable value. End-of-check poisoning replaces this
                 // expression with a runtime error while the binding retains the
@@ -35399,12 +35452,10 @@ const ExprCheckFrame = struct {
                 // child. The kept wrapper's checked type is the annotation's, so
                 // this requires an annotation that itself declares a function; a
                 // wrapper whose function shape came only from a `_` hole filled by
-                // the erroneous body has no declared callable type, and neither
-                // does an annotation that is itself erroneous (for example, one
-                // naming an undeclared type). Other annotated values are the
-                // executable boundary and must themselves become the runtime error.
-                const is_method_callable = !annotation_erroneous and
-                    isFunctionDef(&checker.cir.store, self.expr_idx) and
+                // the erroneous body has no declared callable type. Other
+                // annotated values are the executable boundary and must
+                // themselves become the runtime error.
+                const is_method_callable = isFunctionDef(&checker.cir.store, self.expr_idx) and
                     checker.varIsFunctionType(anno_vars.anno_var_backup) and
                     checker.exprDefinesMethod(self.expr_idx);
                 if (names_value and !is_method_callable) {
@@ -35419,10 +35470,9 @@ const ExprCheckFrame = struct {
                 _ = try checker.unify(self.expr_var_raw, backup, env);
             } else {
                 // The expression is error-free, so a suppressed relation means
-                // the annotation itself is erroneous (for example, it names a
-                // recursive alias or an undeclared type). The annotation gives
-                // the expression no instantiable type, so the expression must
-                // itself become the runtime error.
+                // the expected type is erroneous. It gives the expression no
+                // instantiable type, so the expression must itself become the
+                // runtime error.
                 if (names_value and annotation_result == .suppressed_by_error) {
                     try checker.markErroneousValueExpr(self.expr_idx);
                 }
@@ -35434,6 +35484,15 @@ const ExprCheckFrame = struct {
         }
 
         if (self.mb_anno_vars == null) {
+            if (self.annotation) |annotation_idx| {
+                // The annotation is erroneous and declares no type. The body
+                // was checked without it, so nothing the body solved is
+                // related to it; the expression itself is the runtime error,
+                // whose checked type is the annotation's.
+                std.debug.assert(checker.cir.store.getAnnotation(annotation_idx).erroneous);
+                try checker.markErroneousValueExpr(self.expr_idx);
+                _ = try checker.unify(self.expr_var_raw, ModuleEnv.varFrom(annotation_idx), env);
+            }
             if (try checker.varReachesError(self.expr_var)) {
                 try checker.markErroneousValueExpr(self.expr_idx);
                 checker.call_operand_type_error_exprs.items[nodeSlot(self.expr_idx)] = true;
@@ -35642,11 +35701,17 @@ fn beginExprCheckFrame(
 
     // Materialize an annotation once at the expression frame that owns it.
     // `mb_anno_vars` and `nested_expected` already hold the values for an
-    // expression with neither an annotation nor an expected type.
-    if (expr == .e_closure) {
-        frame.expr_var = expr_var_raw;
-    } else if (expected.annotation) |annotation_idx| {
-        const took_over = try self.takeOverRetainedAnnotation(annotation_idx, env);
+    // expression with neither an annotation nor an expected type. An
+    // annotation whose generated type is erroneous declares no type, so its
+    // body is checked as if unannotated and nothing the body solves is
+    // related to the annotation (design.md "Every Rejection Is Explicit
+    // Recovery"); the frame retires the expression once it is checked, and
+    // only the retired expression takes the annotation's type. An
+    // annotation-only or hosted declaration has no body to check apart from
+    // its annotation and no value to retire, so it keeps the annotation.
+    var took_over = false;
+    const materialized_annotation: ?CIR.Annotation.Idx = if (expr == .e_closure) null else if (expected.annotation) |annotation_idx| blk: {
+        took_over = try self.takeOverRetainedAnnotation(annotation_idx, env);
         if (!took_over) try self.generateAnnotationType(annotation_idx, env);
         if (self.bounding_annotation == annotation_idx) {
             self.bounding_annotation = null;
@@ -35654,6 +35719,16 @@ fn beginExprCheckFrame(
         }
         try self.recordPredeclaredBodySlots(annotation_idx);
         frame.annotation = annotation_idx;
+        if (!self.cir.store.getAnnotation(annotation_idx).erroneous or
+            expr == .e_anno_only or expr == .e_hosted_lambda) break :blk annotation_idx;
+        frame.nested_expected = expected.withoutAnnotation();
+        break :blk null;
+    } else null;
+    if (expr == .e_closure) {
+        frame.expr_var = expr_var_raw;
+    } else if (frame.annotation != null and materialized_annotation == null) {
+        frame.expr_var = try self.fresh(env, expr_region);
+    } else if (materialized_annotation) |annotation_idx| {
         const anno_var = ModuleEnv.varFrom(annotation_idx);
         const anno_backup = if (took_over)
             self.retainedAnnotationBackup(annotation_idx) orelse try self.expectedTypeBackup(anno_var, env)
@@ -35670,7 +35745,7 @@ fn beginExprCheckFrame(
             .var_ = anno_var,
             .context = .type_annotation,
         }).withBranchResult(anno_var, .annotated);
-    } else if (expected.expected_type) |expected_type| {
+    } else if (frame.nested_expected.expected_type) |expected_type| {
         const expected_backup = try self.expectedTypeBackup(expected_type.var_, env);
         frame.expr_var = try self.fresh(env, expr_region);
         frame.mb_anno_vars = AnnoVars{
@@ -35679,7 +35754,7 @@ fn beginExprCheckFrame(
             .backup_shared = expected_backup.shared,
             .context = expected_type.context,
         };
-        frame.nested_expected = expected.withBranchResult(expected_type.var_, .inferred);
+        frame.nested_expected = frame.nested_expected.withBranchResult(expected_type.var_, .inferred);
     } else {
         frame.expr_var = expr_var_raw;
     }
@@ -36327,6 +36402,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                     },
                     .erroneous_annotation => {
                         try self.noteLocalLookupForLocalProcedures(lookup.pattern_idx);
+                        try self.retired_use_binders.put(self.gpa, lookup.pattern_idx, {});
                         try self.markErroneousNameUse(expr_idx, expr_var);
                         break :blk;
                     },
@@ -36338,6 +36414,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                 try self.binderIsErroneous(lookup.pattern_idx))
             {
                 try self.noteLocalLookupForLocalProcedures(lookup.pattern_idx);
+                try self.retired_use_binders.put(self.gpa, lookup.pattern_idx, {});
                 try self.markErroneousNameUse(expr_idx, expr_var);
                 break :blk;
             }
@@ -47419,6 +47496,7 @@ fn poisonErroneousValueUses(self: *Self) Allocator.Error!void {
         }
 
         const ident = self.getPatternIdent(entry.pattern_idx) orelse continue;
+        try self.retired_use_binders.put(self.gpa, entry.pattern_idx, {});
         const diagnostic_idx = try self.cir.addDiagnostic(.{ .erroneous_value_use = .{
             .ident = ident,
             .region = self.cir.store.getExprRegion(entry.expr_idx),
@@ -49942,6 +50020,7 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
     // their defaulted types. Lift any widened source whose copy lifted during
     // defaulting/tuple access before plain-row dispatch decisions run.
     try self.liftPendingWidenedSources(env, self.first_pending_widened_lift, .boundary_open);
+    self.plain_decision_epoch += 1;
     self.deciding_plain_rank = .outermost;
     if (self.plain_decisions_waiting) {
         self.plain_decisions_waiting = false;
@@ -53406,7 +53485,7 @@ fn dischargedDispatchRelationCount(
 /// `checkStaticDispatchConstraints` pass can make progress (it re-defers only
 /// still-flex receivers; every other receiver is consumed: fired or errored).
 fn anyDeferredDispatchReceiverResolved(self: *Self, env: *Env) Allocator.Error!bool {
-    for (env.deferred_static_dispatch_constraints.items()[self.unchangedFlexPrefix(env)..]) |deferred| {
+    for (env.deferred_static_dispatch_constraints.items()[self.unchangedParkedPrefix(env)..]) |deferred| {
         if (self.types.resolveVar(deferred.var_).desc.content == .flex) continue;
         if (deferred.waiting_on_target_def or deferred.waiting_on_repeated_state) continue;
         if (deferred.waiting_on_plain_decision and try self.waitsForPlainDecision(deferred.constraints, deferred.var_)) continue;
@@ -60864,10 +60943,10 @@ test "issue 13308: a retained flex dispatch wakes for its own receiver or callab
         .constraints = range,
     }, .current_group);
     try checker.checkStaticDispatchConstraintsFrom(&env, false, 0);
-    try std.testing.expectEqual(1, checker.unchangedFlexPrefix(&env));
+    try std.testing.expectEqual(1, checker.unchangedParkedPrefix(&env));
     // Quantifying a receiver does not itself select a method.
     try checker.types.setDescRank(checker.types.resolveDescIdx(receiver), .generalized);
-    try std.testing.expectEqual(1, checker.unchangedFlexPrefix(&env));
+    try std.testing.expectEqual(1, checker.unchangedParkedPrefix(&env));
 
     // A discarded probe must not leave a stale answer in either direction.
     const shape = try checker.types.freshFromContent(.{ .structure = .empty_record });
@@ -60879,7 +60958,7 @@ test "issue 13308: a retained flex dispatch wakes for its own receiver or callab
     checker.types.endProbeNo(&mark);
     try std.testing.expect(!try checker.anyDeferredDispatchReceiverResolved(&env));
     try checker.checkStaticDispatchConstraintsFrom(&env, false, 0);
-    try std.testing.expectEqual(1, checker.unchangedFlexPrefix(&env));
+    try std.testing.expectEqual(1, checker.unchangedParkedPrefix(&env));
 
     // A newly owning use must run its own replay/link checks before another
     // flex wait can be skipped. No receiver changed this time.
@@ -60887,54 +60966,134 @@ test "issue 13308: a retained flex dispatch wakes for its own receiver or callab
     next_use.state = .pending;
     try checker.use_instances.append(checker.gpa, next_use);
     try checker.setUseOwner(fn_var, use_idx + 1);
-    try std.testing.expectEqual(0, checker.unchangedFlexPrefix(&env));
-    try checker.extendFlexPrefix(&env);
-    try std.testing.expectEqual(0, checker.unchangedFlexPrefix(&env));
+    try std.testing.expectEqual(0, checker.unchangedParkedPrefix(&env));
+    try checker.extendParkedPrefix(&env);
+    try std.testing.expectEqual(0, checker.unchangedParkedPrefix(&env));
 
     // Settling the same callable in a sibling entry consumes this entry,
     // even though its receiver never left the flex class.
     checker.use_instances.items[use_idx + 1].state = .settled;
-    try checker.extendFlexPrefix(&env);
-    try std.testing.expectEqual(1, checker.unchangedFlexPrefix(&env));
+    try checker.extendParkedPrefix(&env);
+    try std.testing.expectEqual(1, checker.unchangedParkedPrefix(&env));
     try checker.settled_static_dispatch_failure_exprs.put(checker.gpa, fn_var, .none);
     try checker.checkStaticDispatchConstraintsFrom(&env, false, 0);
     try std.testing.expectEqual(0, env.deferred_static_dispatch_constraints.items().len);
 }
 
+test "a method call on an undecided record wakes for its tail, its data and its definition's boundary" {
+    const TestEnv = @import("test/TestEnv.zig");
+    var module = try TestEnv.initOpen("Parked", "value = {}");
+    defer module.deinit();
+    const checker = &module.checker;
+    checker.deciding_plain_rank = null;
+    var env = try Env.init(checker.gpa, .outermost);
+    defer env.deinit(checker.gpa);
+    const Queued = struct {
+        fn compare(check: *Self, check_env: *Env, receiver: Var) Allocator.Error!void {
+            const range = try check.types.appendStaticDispatchConstraints(&.{.{
+                .fn_var = try check.fresh(check_env, Region.zero()),
+                .fn_name = check.cir.idents.is_eq,
+                .origin = .method_call,
+            }});
+            try check.enqueueDeferredDispatchConstraint(check_env, .{ .var_ = receiver, .constraints = range }, .current_group);
+            try check.checkStaticDispatchConstraintsFrom(check_env, false, 0);
+        }
+    };
+
+    const tail = try checker.freshFromContent(.{ .structure = .empty_tag_union }, &env, Region.zero());
+    try checker.types.markUncommittedTagTail(tail);
+    const row = try checker.freshFromContent(.{ .structure = .{ .tag_union = .{
+        .tags = try checker.types.appendTags(&.{}),
+        .ext = tail,
+    } } }, &env, Region.zero());
+    try Queued.compare(checker, &env, try checker.freshFromContent(.{ .structure = .{ .tuple = .{
+        .elems = try checker.types.appendVars(&.{ row, row }),
+    } } }, &env, Region.zero()));
+    try std.testing.expectEqual(1, env.deferred_static_dispatch_constraints.items().len);
+    try std.testing.expectEqual(1, checker.unchangedParkedPrefix(&env));
+    // The receiver is known, so only a pass that decides methods may skip it.
+    try std.testing.expectEqual(0, checker.unchangedFlexPrefix(&env));
+    try std.testing.expect(!try checker.anyDeferredDispatchReceiverResolved(&env));
+
+    // A boundary that starts deciding methods wakes it, and a pass that finds
+    // it waiting for an enclosing definition parks it again.
+    checker.plain_decision_epoch += 1;
+    try std.testing.expectEqual(0, checker.unchangedParkedPrefix(&env));
+    try checker.checkStaticDispatchConstraintsFrom(&env, false, 0);
+    try std.testing.expectEqual(1, checker.unchangedParkedPrefix(&env));
+
+    // Committing the tail changes no type's kind, but decides the call.
+    try checker.types.commitUncommittedTagTail(tail);
+    try std.testing.expectEqual(0, checker.unchangedParkedPrefix(&env));
+}
+
+/// How many leading deferred entries still wait exactly as the pass that
+/// parked them left them.
+fn unchangedParkedPrefix(self: *const Self, env: *const Env) usize {
+    if (env.parked_generation != self.types.watchedClassGeneration() or
+        env.parked_use_changes != self.use_owner_changes or
+        env.parked_settled_count != self.settled_static_dispatch_failure_exprs.count()) return 0;
+    return if (env.parked_plain_epoch == self.plain_decision_epoch) env.parked_len else env.parked_flex_len;
+}
+
+/// How many leading deferred entries are parked on a still-flexible receiver.
 fn unchangedFlexPrefix(self: *const Self, env: *const Env) usize {
-    return if (env.flex_generation == self.types.watchedClassGeneration() and
-        env.flex_use_changes == self.use_owner_changes and
-        env.flex_settled_count == self.settled_static_dispatch_failure_exprs.count())
-        env.flex_len
-    else
-        0;
+    return @min(self.unchangedParkedPrefix(env), env.parked_flex_len);
 }
 
 /// A stable prefix must need no use linking, whole-use settling or dispatch.
 /// Every indexed relation still has its exact position and ownership, so all
 /// other queue consumers (including failure attribution) see the live queue.
-fn extendFlexPrefix(self: *Self, env: *Env) Allocator.Error!void {
+fn extendParkedPrefix(self: *Self, env: *Env) Allocator.Error!void {
     if (self.settling_use != null or self.probe_depth != 0) return;
-    env.flex_len = self.unchangedFlexPrefix(env);
-    env.flex_generation = self.types.watchedClassGeneration();
-    env.flex_use_changes = self.use_owner_changes;
-    env.flex_settled_count = self.settled_static_dispatch_failure_exprs.count();
-    for (env.deferred_static_dispatch_constraints.items()[env.flex_len..]) |entry| {
-        if (entry.retained != .flex or entry.waiting_on_target_def) break;
+    env.truncateParked(self.unchangedParkedPrefix(env));
+    env.parked_generation = self.types.watchedClassGeneration();
+    env.parked_use_changes = self.use_owner_changes;
+    env.parked_settled_count = self.settled_static_dispatch_failure_exprs.count();
+    env.parked_plain_epoch = self.plain_decision_epoch;
+    for (env.deferred_static_dispatch_constraints.items()[env.parked_len..]) |entry| {
+        if (entry.waiting_on_target_def) break;
+        const waits_on_flex = switch (entry.retained) {
+            .none, .unchanged_target => break,
+            .flex => true,
+            // A type the wait was read from has changed since.
+            .plain_decision => |generation| if (generation == env.parked_generation) false else break,
+        };
         const receiver = self.types.resolveVarWord(entry.var_);
-        if (receiver.word.kind != .flex) break;
-        var owner: ?u32 = null;
-        for (self.types.sliceStaticDispatchConstraints(entry.constraints)) |constraint| {
-            if (self.settled_static_dispatch_failure_exprs.contains(constraint.fn_var)) return;
-            const idx = self.use_instance_by_fn_var.get(constraint.fn_var) orelse return;
-            if (owner != null and owner != idx) return;
-            owner = idx;
+        if (waits_on_flex and receiver.word.kind != .flex) break;
+        if (!self.entryNeedsNoUseWork(entry)) break;
+        if (waits_on_flex) {
+            try self.types.watchClassKind(receiver.desc_idx);
+            if (env.parked_flex_len == env.parked_len) env.parked_flex_len += 1;
         }
-        const use = self.use_instances.items[owner.?];
-        if (use.state != .settled or !use.deferred_linked) break;
-        try self.types.watchClassKind(receiver.desc_idx);
-        env.flex_len += 1;
+        env.parked_len += 1;
     }
+}
+
+/// Debug-only: processing any of the first `parked` entries would put it back
+/// as it is.
+fn assertParkedEntriesWait(self: *Self, env: *const Env, parked: usize) Allocator.Error!void {
+    for (env.deferred_static_dispatch_constraints.items()[0..parked]) |entry| {
+        const receiver = self.types.resolveThroughAliases(entry.var_);
+        const waits = receiver.desc.content == .flex or
+            (self.annotatedOpenRowOf(entry.var_) == null and try self.waitsForPlainDecision(entry.constraints, receiver.var_));
+        if (!waits or !self.entryNeedsNoUseWork(entry)) base.invariant("a parked method call no longer waits", .{});
+    }
+}
+
+/// Whether processing `entry` has nothing to do for the uses owning its
+/// callables: no use owns any of them, or one linked and settled use owns all
+/// of them. No relation of the entry has settled elsewhere.
+fn entryNeedsNoUseWork(self: *const Self, entry: DeferredConstraintCheck) bool {
+    var owner: ?u32 = null;
+    for (self.types.sliceStaticDispatchConstraints(entry.constraints), 0..) |constraint, index| {
+        if (self.settled_static_dispatch_failure_exprs.contains(constraint.fn_var)) return false;
+        const use = self.use_instance_by_fn_var.get(constraint.fn_var);
+        if (index != 0 and owner != use) return false;
+        owner = use;
+    }
+    const use = self.use_instances.items[owner orelse return true];
+    return use.state == .settled and use.deferred_linked;
 }
 
 fn beginStaticDispatchDrain(self: *Self, is_numeric_default_pass: bool, start: usize) StaticDispatchDrain {
@@ -60980,13 +61139,14 @@ fn resumeStaticDispatchDrain(
     var initial_owner: problem.RelationOwner = .none;
     if (drain.index == drain.start and drain.stopped_children == null and !self.commit_probe_active) {
         self.syncCleanDeferredPrefix(env);
-        const flex = if (self.settling_use == null and self.probe_depth == 0 and self.use_settled_entries.count() == 0) self.unchangedFlexPrefix(env) else 0;
-        const clean = @max(flex, env.clean_len);
+        const parked = if (self.settling_use == null and self.probe_depth == 0 and self.use_settled_entries.count() == 0) self.unchangedParkedPrefix(env) else 0;
+        const clean = @max(parked, env.clean_len);
+        if (std.debug.runtime_safety) try self.assertParkedEntriesWait(env, parked);
         if (drain.start < clean) {
             // Linking or replaying the first actual entry occurs before it
-            // takes over the relation. Preserve the last skipped flex wait's
+            // takes over the relation. Preserve the last skipped parked wait's
             // attribution just as processing it would.
-            if (flex > env.clean_len) initial_owner = env.deferred_static_dispatch_constraints.items()[flex - 1].relation_owner;
+            if (parked > env.clean_len) initial_owner = env.deferred_static_dispatch_constraints.items()[parked - 1].relation_owner;
             drain.start = clean;
             drain.index = clean;
         }
@@ -61099,7 +61259,7 @@ fn resumeStaticDispatchDrain(
     self.scratch_deferred_static_dispatch_constraints.clearFrom(scratch_deferred_top);
     if (!self.commit_probe_active) {
         try self.extendCleanDeferredPrefix(env, start);
-        try self.extendFlexPrefix(env);
+        try self.extendParkedPrefix(env);
     }
 
     // A discarded instantiating probe must leave checker side tables untouched
@@ -61295,6 +61455,7 @@ inline fn processDeferredDispatchEntryRelations(
         self.plain_decisions_waiting = true;
         var waiting = deferred_constraint;
         waiting.waiting_on_plain_decision = true;
+        waiting.retained = .{ .plain_decision = try self.watchPlainDecision(deferred_constraint.var_, dispatcher_resolved.desc_idx) };
         try self.scratch_deferred_static_dispatch_constraints.append(waiting);
         return .next;
     }
@@ -63675,6 +63836,8 @@ fn waitsForPlainDecision(self: *Self, constraints_range: StaticDispatchConstrain
             other = true;
         }
     }
+    const seen = &self.plain_wait_seen;
+    seen.clearRetainingCapacity();
     switch (resolved.desc.content.structure) {
         .record, .tag_union => if (other) {
             if (self.rowFinalExt(resolved.var_)) |ext| {
@@ -63684,8 +63847,6 @@ fn waitsForPlainDecision(self: *Self, constraints_range: StaticDispatchConstrain
         .empty_record, .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => {},
     }
     if (!compares) return false;
-    const seen = &self.plain_wait_seen;
-    seen.clearRetainingCapacity();
     const pending = &self.plain_wait_pending;
     pending.clearRetainingCapacity();
     try pending.append(self.gpa, resolved.var_);
@@ -63714,6 +63875,20 @@ fn waitsForPlainDecision(self: *Self, constraints_range: StaticDispatchConstrain
     return false;
 }
 
+/// Watch every type that just made `waitsForPlainDecision` wait, for the
+/// receiver `var_` whose class is `receiver`: until one of them changes, or
+/// `plain_decision_epoch` does, the relation waits exactly as it does now.
+/// Returns the generation the watches belong to. They are the receiver, the
+/// row it ends in, which also decides whether an annotation answers it
+/// (`annotatedOpenRowOf`), and the types the walk over its data reached.
+fn watchPlainDecision(self: *Self, var_: Var, receiver: types_mod.DescStoreIdx) Allocator.Error!u64 {
+    try self.types.watchClassKind(receiver);
+    if (self.rowFinalExt(var_)) |ext| try self.types.watchClassKind(self.types.resolveVar(ext).desc_idx);
+    var reached = self.plain_wait_seen.keyIterator();
+    while (reached.next()) |reached_var| try self.types.watchClassKind(self.types.resolveVar(reached_var.*).desc_idx);
+    return self.types.watchedClassGeneration();
+}
+
 /// Whether `var_` is an uncommitted record or tag tail whose definition has
 /// not yet decided the methods called on its record or tag union
 /// (`deciding_plain_rank`).
@@ -63734,6 +63909,7 @@ fn plainTailUndecided(self: *Self, var_: Var) bool {
 fn decidePlainMethodsAtBoundary(self: *Self, env: *Env) Allocator.Error!void {
     if (!self.plain_decisions_waiting) return;
     self.plain_decisions_waiting = false;
+    self.plain_decision_epoch += 1;
     const previous = self.deciding_plain_rank;
     self.deciding_plain_rank = env.rank();
     defer self.deciding_plain_rank = previous;
