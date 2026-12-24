@@ -766,6 +766,41 @@ test "hoist context matrix selects roots in unguarded eligible positions" {
     }
 }
 
+test "a constant call of the generic function around it is no compile-time condition" {
+    // The call runs at the enclosing function's type, which decides how `0`
+    // prints, so the condition differs between its instances.
+    const cases = [_][]const u8{
+        \\go = |x, b| {
+        \\    if b {
+        \\        if go(0, Bool.False) == "0" { "whole" } else { "other" }
+        \\    } else {
+        \\        Str.inspect(x + 1)
+        \\    }
+        \\}
+        ,
+        \\Test := [Test].{
+        \\    go = |_, x, b| {
+        \\        if b {
+        \\            if make({}).go(0, Bool.False) == "0" { "whole" } else { "other" }
+        \\        } else {
+        \\            Str.inspect(x + 1)
+        \\        }
+        \\    }
+        \\}
+        \\
+        \\make : {} -> Test
+        \\make = |_| Test.Test
+        ,
+    };
+    for (cases) |source| {
+        var test_env = try TestEnv.init("Test", source);
+        defer test_env.deinit();
+
+        try test_env.assertNoErrors();
+        try std.testing.expectEqual(@as(usize, 0), countExprRootsByTag(&test_env, .e_call));
+    }
+}
+
 test "hoist context matrix marks guarded positions and suppresses default-suppressed positions" {
     const cases = [_]struct {
         name: []const u8,

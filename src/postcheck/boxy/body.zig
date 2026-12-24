@@ -6503,8 +6503,10 @@ pub const Builder = struct {
     /// own), and what a use at function type `use_ty` relates each to. A
     /// declaring variable the use's type does not reach, like the type of a
     /// numeral only the body's methods fix, takes its declaring type, and
-    /// the scope's requirements relate what they determine. Caller frees
-    /// `related`.
+    /// the scope's requirements relate what they determine. A method
+    /// annotated with its own type quantifies that type's context variables,
+    /// which are the declaring scope's: each takes the type of the declaring
+    /// one. Caller frees `related`.
     fn localSchemeRelation(self: *Builder, scheme: lower.LocalScheme, lambda_expr: ExprId, vars: []const checked.CheckedTypeId, outer_bound: []const TypeId, use_ty: TypeId) Allocator.Error!struct { generic_fn: TypeId, related: []lower.Related } {
         const generic_bound = try self.allocator.alloc(TypeId, vars.len);
         defer self.allocator.free(generic_bound);
@@ -6514,6 +6516,9 @@ pub const Builder = struct {
         errdefer self.allocator.free(related);
         for (related[0..outer_bound.len], outer_bound) |*slot, ty| {
             if (slot.* == .none) slot.* = .some(ty);
+        }
+        for (related[outer_bound.len..], vars[outer_bound.len..]) |*slot, variable| {
+            if (std.mem.findScalar(checked.CheckedTypeId, vars[0..outer_bound.len], variable)) |declaring| slot.* = related[declaring];
         }
         try self.program.relateThroughRequirements(self.module, vars, scheme.params, related);
         return .{ .generic_fn = generic_fn, .related = related };

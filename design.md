@@ -9789,18 +9789,21 @@ bindings reaches, as the method registry resolves it.
 
 Conditional diagnostics treat a dispatch as a reference to everything it
 selects. Only a module that declares a method in a function body can select a
-local procedure, so elsewhere a dispatch records nothing. A lookup that shares
-type variables with its binding records a proof of its own, unavailable when
-the enclosing function's requirements reach it. In a module with such a method,
-a receiver already of nominal type whose method binding is a local procedure
-records the promotion dependency a lookup of that procedure's binding would.
-Every other dispatch, including a lookup's instantiated scheme requirement,
-records a dispatch proof keyed by its constraint callable. Once targets and
-promotion settle, the proof is unavailable exactly when that dispatch, or a
-dispatch derived from it, selects an unpromoted local procedure. Derivation
-follows each selected target's parent, recorded derivation edges, and the
-component edges that link each component dispatch of a structural comparison or
-hash to that operation's constraint callable.
+local procedure, and only one that declares a method whose type its body
+decides can share the variables of a method being inferred, so elsewhere a
+dispatch records nothing. A lookup that shares type variables with its binding
+records a proof of its own, unavailable when the enclosing function's
+requirements reach it. In a module with either kind of method, a receiver
+already of nominal type whose method binding is a local procedure records the
+promotion dependency a lookup of that procedure's binding would. Every other
+dispatch, including a lookup's instantiated scheme requirement, records a
+dispatch proof keyed by its constraint callable. Once targets and promotion
+settle, the proof is unavailable exactly when that dispatch, or a dispatch
+derived from it, selects an unpromoted local procedure or shares variables
+whose requirements the enclosing function receives. Derivation follows each
+selected target's parent, recorded derivation edges, and the component edges
+that link each component dispatch of a structural comparison or hash to that
+operation's constraint callable.
 
 ### Methods Never Capture
 

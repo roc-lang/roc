@@ -617,3 +617,27 @@ test "local associated values: a method calls an unannotated sibling on a type t
         \\main! = |_args| if (poly("a"), poly(2.U8)) == (("size same", 1, True), ("size same", 1, True)) { Ok({}) } else { Err(Exit(1)) }
     );
 }
+
+test "local associated values: comparing and hashing a value that holds a type of the generic function around it calls the type's methods" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\poly : a, a -> List(Bool) where [a.is_eq : a, a -> Bool, a.to_hash : a, Hasher -> Hasher]
+        \\poly = |x, y| {
+        \\    T := { id : a, note : U8 }.{
+        \\        is_eq : T, T -> Bool
+        \\        is_eq = |p, q| p.id == q.id
+        \\
+        \\        to_hash : T, Hasher -> Hasher
+        \\        to_hash = |t, hasher| t.id.to_hash(hasher)
+        \\    }
+        \\    p = T.{ id: x, note: 1 }
+        \\    q = T.{ id: x, note: 2 }
+        \\    r = T.{ id: y, note: 1 }
+        \\    seen = Set.from_list([(p, 1.U8), (q, 1), (r, 1)])
+        \\    [(p, 1.U8) == (q, 1), { v: p } == { v: r }, [Ok(p)] == [Ok(q), Err(1.U8)], Set.len(seen) == 2]
+        \\}
+        \\
+        \\main! = |_args| {
+        \\    if (poly("a", "b"), poly(2.U8, 3)) == ([True, False, False, True], [True, False, False, True]) { Ok({}) } else { Err(Exit(1)) }
+        \\}
+    );
+}

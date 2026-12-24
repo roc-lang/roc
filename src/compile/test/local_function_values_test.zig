@@ -191,13 +191,13 @@ test "local function values: one that depends on the function around it through 
 test "local function values: a constant call of the generic function around it runs at that function's types" {
     try harness.expectAppSucceedsUnderEveryStrategy(
         \\f = |x, b| {
-        \\    r = if f([], Bool.False) == 7.U8 { f([], Bool.False) } else { 2 }
+        \\    r = if b { if f([], Bool.False) == 7.U8 { f([], Bool.False) } else { 2 } } else { 3 }
         \\    if x == x and b { r + 1 } else { 7 }
         \\}
         \\
         \\Foo := [Foo].{
         \\    go = |_, x, b| {
-        \\        r = if foo({}).go([], Bool.False) == 7.U8 { foo({}).go([], Bool.False) } else { 2 }
+        \\        r = if b { if foo({}).go([], Bool.False) == 7.U8 { foo({}).go([], Bool.False) } else { 2 } } else { 3 }
         \\        if x == x and b { r + 1 } else { 7 }
         \\    }
         \\}

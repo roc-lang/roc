@@ -1629,6 +1629,12 @@ module_declares_local_methods: ?bool = null,
 /// Whether this module declares a method that converts a literal, collected
 /// with `module_declares_local_methods`.
 module_declares_literal_conversion: bool = false,
+/// Whether this module declares a method whose type its body decides, at the
+/// top level or in a function body: one without an annotation, or whose
+/// annotation has a `_`. Only a dispatch to such a method can share the
+/// variables of a type still being inferred. Collected with
+/// `module_declares_local_methods`.
+module_declares_inferred_method: bool = false,
 /// The definition of each associated value a type declared in a function body
 /// declares, by the block statement binding it, collected with
 /// `module_declares_local_methods`.
@@ -1637,8 +1643,8 @@ local_associated_defs: collections.DenseMapUnmanaged(CIR.Statement.Idx, CIR.Def.
 /// with `module_declares_local_methods`.
 local_method_names: std.ArrayListUnmanaged(Ident.Idx) = .empty,
 /// The candidate stack where each dispatch constraint was created, keyed by
-/// its constraint callable. Recorded only in a module that declares a method
-/// in a function body, as the sites a promotion dependency is read from.
+/// its constraint callable: the sites a promotion dependency or a shared use
+/// is read from. Recorded only in a module that declares a method.
 dispatch_candidate_frames: collections.DenseMapUnmanaged(Var, CandidateFrames) = .empty,
 candidate_frame_patterns: std.ArrayListUnmanaged(CIR.Pattern.Idx) = .empty,
 /// For each type declared in a function body whose annotation names a type
@@ -2428,6 +2434,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .component_derivation_by_child_fn_var = .keyed,
     .module_declares_local_methods = .keyed,
     .module_declares_literal_conversion = .keyed,
+    .module_declares_inferred_method = .keyed,
     .local_method_names = .keyed,
     .local_associated_defs = .keyed,
     .dispatch_candidate_frames = .keyed,
@@ -8054,13 +8061,16 @@ fn noteHoistProcedureDependency(self: *Self, pattern: CIR.Pattern.Idx, candidate
 /// a receiver whose type is already a nominal with a local procedure method
 /// records what a lookup of that procedure's binding would; every other
 /// dispatch records a proof keyed by its constraint callable, read once
-/// targets and promotion settle.
+/// targets and promotion settle. So does every dispatch in a module with a
+/// method whose type its body decides, since one that selects it while it is
+/// still being inferred shares its variables.
 fn noteHoistDispatchDependency(self: *Self, receiver_var: Var, method_name: Ident.Idx, constraint_fn_var: Var) Allocator.Error!void {
     try self.recordDispatchCandidateFrames(constraint_fn_var);
     if (self.hoist_frames.items.len == 0) return;
     if (!self.hoist_frames.items[self.hoist_frames.items.len - 1].eligible()) return;
-    if (!try self.moduleDeclaresLocalMethods()) return;
-    if (try self.receiverLocalProcedureMethod(receiver_var, method_name)) |pattern| {
+    const declares_local_methods = try self.moduleDeclaresLocalMethods();
+    if (!declares_local_methods and !self.module_declares_inferred_method) return;
+    if (if (declares_local_methods) try self.receiverLocalProcedureMethod(receiver_var, method_name) else null) |pattern| {
         if (self.local_procedure_candidates.getPtr(pattern)) |candidate| {
             if (candidate.kind == .function and !candidate.contextual) {
                 try self.noteHoistProcedureDependency(pattern, candidate);
@@ -8078,12 +8088,11 @@ fn noteHoistDispatchDependency(self: *Self, receiver_var: Var, method_name: Iden
 }
 
 /// A literal conversion dispatches like any other constraint, and selects a
-/// local procedure only when this module declares a conversion method of that
-/// name in a function body, so only then does it record a proof. It can share
-/// a conversion method's variables only when this module declares one.
+/// method of this module only when the module declares a conversion method, so
+/// only then does it record a proof.
 fn noteLiteralDispatchSite(self: *Self, receiver_var: Var, method_name: Ident.Idx, constraint_fn_var: Var) Allocator.Error!void {
-    if (try self.moduleDeclaresLocalMethodNamed(method_name)) return self.noteHoistDispatchDependency(receiver_var, method_name, constraint_fn_var);
-    if (self.module_declares_literal_conversion) try self.recordDispatchCandidateFrames(constraint_fn_var);
+    _ = try self.moduleDeclaresLocalMethods();
+    if (self.module_declares_literal_conversion) try self.noteHoistDispatchDependency(receiver_var, method_name, constraint_fn_var);
 }
 
 /// Record the candidates enclosing a dispatch constraint's creation. Once
@@ -8209,6 +8218,8 @@ fn moduleDeclaresLocalMethods(self: *Self) Allocator.Error!bool {
         if (method.eql(idents.from_numeral) or method.eql(idents.from_quote) or method.eql(idents.from_interpolation)) {
             self.module_declares_literal_conversion = true;
         }
+        const annotation = self.cir.store.getDef(entry.value.def_idx).annotation;
+        if (annotation == null or self.cir.store.getAnnotation(annotation.?).contains_underscore) self.module_declares_inferred_method = true;
         if (self.cir.store.nodes.get(entry.value.type_node_idx).tag != .statement_decl) continue;
         const statement: CIR.Statement.Idx = @fromBackingInt(@intCast(@backingInt(entry.value.type_node_idx)));
         try self.local_associated_defs.put(self.gpa, statement, entry.value.def_idx);
