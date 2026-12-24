@@ -1,0 +1,141 @@
+//! The types a module's importers read while they check: a self-contained copy
+//! of every type the module's checking interface publishes, with the names
+//! those types refer to. Importers reach a published type by the source node
+//! that owns it, and never read the module's own solver store.
+
+const std = @import("std");
+const base = @import("base");
+const collections = @import("collections");
+const types_mod = @import("types");
+
+const Allocator = std.mem.Allocator;
+const CompactWriter = collections.CompactWriter;
+const Ident = base.Ident;
+const Var = types_mod.Var;
+const CodecRequirement = @import("ModuleEnv.zig").BindingSchemeCodecRequirement;
+
+const Self = @This();
+
+/// The published type of one source node.
+pub const Root = extern struct {
+    node: u32,
+    type_var: u32,
+
+    pub const SafeList = collections.SafeList(@This());
+
+    pub fn lessThan(_: void, a: Root, b: Root) bool {
+        return a.node < b.node;
+    }
+};
+
+/// Where one platform requirement's identity variables lie in
+/// `requirement_identities`.
+pub const IdentityRange = extern struct {
+    start: u32,
+    len: u32,
+
+    pub const SafeList = collections.SafeList(@This());
+};
+
+types: types_mod.Store,
+idents: Ident.Store,
+identities: base.SerialStringInterner,
+/// One display identifier per identity. Diagnostics only.
+identity_displays: collections.SafeList(Ident.Idx),
+self_identity: collections.OptionalId(base.ModuleIdentity.Idx),
+/// Sorted by node, one entry per node.
+roots: Root.SafeList,
+/// The generated-codec relations of the published binding schemes, grouped by
+/// node in ascending order. Their variables and constraints belong to `types`.
+codec_requirements: CodecRequirement.SafeList,
+/// Each platform requirement's identity variables in canonical slot order, one
+/// range per entry of the module's `requires_types`.
+requirement_identities: collections.SafeList(Var),
+requirement_identity_ranges: IdentityRange.SafeList,
+
+pub fn deinit(self: *Self, gpa: Allocator) void {
+    self.types.deinit();
+    self.idents.deinit(gpa);
+    self.identities.deinit(gpa);
+    self.identity_displays.deinit(gpa);
+    self.roots.deinit(gpa);
+    self.codec_requirements.deinit(gpa);
+    self.requirement_identities.deinit(gpa);
+    self.requirement_identity_ranges.deinit(gpa);
+}
+
+/// The content identity hash of an identity index in this interface's table.
+pub fn identityHash(self: *const Self, identity: base.ModuleIdentity.Idx) *const base.ModuleIdentity.Hash {
+    const bytes = self.identities.getText(@backingInt(identity));
+    std.debug.assert(bytes.len == @sizeOf(base.ModuleIdentity.Hash));
+    return @ptrCast(bytes.ptr);
+}
+
+/// The identity variables of the platform requirement at `index`.
+pub fn requirementIdentities(self: *const Self, index: usize) []const Var {
+    const range = self.requirement_identity_ranges.items()[index];
+    return self.requirement_identities.items()[range.start..][0..range.len];
+}
+
+/// The variable in `types` that holds the published type of `node`. Asking for
+/// a node the producer did not publish is a compiler bug.
+pub fn varOf(self: *const Self, node: u32) Var {
+    const roots = self.roots.items();
+    const index = std.sort.binarySearch(Root, roots, node, struct {
+        fn order(wanted: u32, root: Root) std.math.Order {
+            return std.math.order(wanted, root.node);
+        }
+    }.order) orelse base.invariant("an importer read the type of node {d}, which its producer did not publish", .{node});
+    return @fromBackingInt(roots[index].type_var);
+}
+
+/// The codec relations of the published scheme at `node`.
+pub fn codecRequirementsOf(self: *const Self, node: u32) []const CodecRequirement {
+    const range = std.sort.equalRange(CodecRequirement, self.codec_requirements.items(), node, struct {
+        fn order(wanted: u32, requirement: CodecRequirement) std.math.Order {
+            return std.math.order(wanted, requirement.node_idx);
+        }
+    }.order);
+    return self.codec_requirements.items()[range[0]..range[1]];
+}
+
+/// Persisted form, relocated in place inside a cache entry.
+pub const Serialized = extern struct {
+    types: types_mod.Store.Serialized,
+    idents: Ident.Store.Serialized,
+    identities: base.SerialStringInterner.Serialized,
+    identity_displays: collections.SafeList(Ident.Idx).Serialized,
+    roots: Root.SafeList.Serialized,
+    codec_requirements: CodecRequirement.SafeList.Serialized,
+    requirement_identities: collections.SafeList(Var).Serialized,
+    requirement_identity_ranges: IdentityRange.SafeList.Serialized,
+    self_identity: u32,
+    _padding: u32 = 0,
+
+    pub fn serialize(self: *Serialized, value: *const Self, allocator: Allocator, writer: *CompactWriter) Allocator.Error!void {
+        try self.types.serialize(&value.types, allocator, writer);
+        try self.idents.serialize(&value.idents, allocator, writer);
+        try self.identities.serialize(&value.identities, allocator, writer);
+        try self.identity_displays.serialize(&value.identity_displays, allocator, writer);
+        try self.roots.serialize(&value.roots, allocator, writer);
+        try self.codec_requirements.serialize(&value.codec_requirements, allocator, writer);
+        try self.requirement_identities.serialize(&value.requirement_identities, allocator, writer);
+        try self.requirement_identity_ranges.serialize(&value.requirement_identity_ranges, allocator, writer);
+        self.self_identity = @backingInt(value.self_identity);
+        self._padding = 0;
+    }
+
+    pub fn deserializeInto(self: *const Serialized, address: usize, gpa: Allocator, access: types_mod.LoadedAccess) Self {
+        return .{
+            .types = self.types.deserializeInto(address, gpa, access),
+            .idents = self.idents.deserializeInto(address),
+            .identities = self.identities.deserialize(address),
+            .identity_displays = self.identity_displays.deserializeInto(address),
+            .roots = self.roots.deserializeInto(address),
+            .codec_requirements = self.codec_requirements.deserializeInto(address),
+            .requirement_identities = self.requirement_identities.deserializeInto(address),
+            .requirement_identity_ranges = self.requirement_identity_ranges.deserializeInto(address),
+            .self_identity = @fromBackingInt(self.self_identity),
+        };
+    }
+};

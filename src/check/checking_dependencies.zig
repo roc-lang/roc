@@ -91,6 +91,24 @@ pub const Scope = struct {
     }
 };
 
+/// An identity table with every owner replaced and every index unchanged.
+fn reboundIdentities(
+    gpa: Allocator,
+    original: *const base.SerialStringInterner,
+    replacements: *const std.AutoHashMapUnmanaged(Hash, Hash),
+) Allocator.Error!base.SerialStringInterner {
+    var identities = try base.SerialStringInterner.initCapacity(gpa, original.count());
+    errdefer identities.deinit(gpa);
+    for (0..original.count()) |i| {
+        const old: *const Hash = @ptrCast(original.getText(@intCast(i)).ptr);
+        const replacement = replacements.get(old.*) orelse
+            base.invariant("cached source owners were published in its explicit owner-binding scope", .{});
+        const rebound = try identities.insert(gpa, &replacement);
+        if (rebound != i) base.invariant("typing cache admission preserved distinct nominal owners", .{});
+    }
+    return identities;
+}
+
 /// Bind a solved environment whose admission already established the same
 /// checking scope and declaration-reference contract. Store-local owner ids
 /// stay unchanged; each now resolves to the corresponding current content
@@ -110,14 +128,12 @@ pub fn bindOwners(env: *ModuleEnv, current: *const Scope) Allocator.Error!void {
         entry.value_ptr.* = new;
     }
 
-    var identities = try base.SerialStringInterner.initCapacity(env.gpa, env.module_identities.count());
+    var identities = try reboundIdentities(env.gpa, &env.module_identities, &replacements);
     errdefer identities.deinit(env.gpa);
-    for (0..env.module_identities.count()) |i| {
-        const old = env.moduleIdentityHash(@fromBackingInt(@as(u32, @intCast(i))));
-        const replacement = replacements.get(old.*) orelse
-            base.invariant("cached source owners were published in its explicit owner-binding scope", .{});
-        const rebound = try identities.insert(env.gpa, &replacement);
-        if (rebound != i) base.invariant("typing cache admission preserved distinct nominal owners", .{});
+    if (env.checking_dependency.interface) |*interface| {
+        const interface_identities = try reboundIdentities(env.gpa, &interface.identities, &replacements);
+        interface.identities.deinit(env.gpa);
+        interface.identities = interface_identities;
     }
     var owners = try current.copyOwners(env.gpa);
     errdefer owners.deinit(env.gpa);

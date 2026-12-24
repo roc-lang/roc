@@ -18,6 +18,7 @@ const NodeStore = @import("NodeStore.zig");
 const CIR = @import("CIR.zig");
 const HoistRoots = @import("hoist_roots.zig");
 const DependencyGraph = @import("DependencyGraph.zig");
+const InterfaceTypes = @import("InterfaceTypes.zig");
 
 const TypeWriter = types_mod.TypeWriter;
 const CompactWriter = collections.CompactWriter;
@@ -1130,8 +1131,12 @@ pub const CheckingDependency = struct {
     /// Producer-owned interface slot to current source node.
     references: collections.SafeList(u32) = .{},
     published: bool = false,
+    /// The types importers read. Builtin has none: it is complete before any
+    /// module that imports it is checked, so importers read its own store.
+    interface: ?InterfaceTypes = null,
 
     pub fn deinit(self: *CheckingDependency, allocator: Allocator) void {
+        if (self.interface) |*interface| interface.deinit(allocator);
         self.owners.deinit(allocator);
         self.references.deinit(allocator);
     }
@@ -1141,16 +1146,30 @@ pub const CheckingDependency = struct {
         owners: collections.SafeList(base.ModuleIdentity.Hash).Serialized,
         references: collections.SafeList(u32).Serialized,
         published: u64,
+        interface: InterfaceTypes.Serialized,
+        has_interface: u64,
 
         pub fn serialize(self: *@This(), value: *const CheckingDependency, allocator: Allocator, writer: *CompactWriter) Allocator.Error!void {
             self.digest = value.digest;
             self.published = @intFromBool(value.published);
             try self.owners.serialize(&value.owners, allocator, writer);
             try self.references.serialize(&value.references, allocator, writer);
+            self.has_interface = @intFromBool(value.interface != null);
+            if (value.interface) |*interface| {
+                try self.interface.serialize(interface, allocator, writer);
+            } else {
+                self.interface = std.mem.zeroes(InterfaceTypes.Serialized);
+            }
         }
 
-        pub fn deserializeInto(self: *const @This(), address: usize) CheckingDependency {
-            return .{ .digest = self.digest, .owners = self.owners.deserializeInto(address), .references = self.references.deserializeInto(address), .published = self.published != 0 };
+        pub fn deserializeInto(self: *const @This(), address: usize, gpa: Allocator, access: types_mod.LoadedAccess) CheckingDependency {
+            return .{
+                .digest = self.digest,
+                .owners = self.owners.deserializeInto(address),
+                .references = self.references.deserializeInto(address),
+                .published = self.published != 0,
+                .interface = if (self.has_interface != 0) self.interface.deserializeInto(address, gpa, access) else null,
+            };
         }
     };
 };
@@ -4807,7 +4826,7 @@ pub const Serialized = extern struct {
             .invoking_defs = self.invoking_defs.deserializeInto(base_addr),
             .callable_checking_facts = self.callable_checking_facts.deserializeInto(base_addr),
             .top_level_def_owners = self.top_level_def_owners.deserializeInto(base_addr),
-            .checking_dependency = self.checking_dependency.deserializeInto(base_addr),
+            .checking_dependency = self.checking_dependency.deserializeInto(base_addr, gpa, access),
             .runtime_prepared = self.runtime_prepared,
             .idents = self.idents,
             .import_mapping = types_mod.import_mapping.ImportMapping.init(gpa),

@@ -57,7 +57,16 @@ pub const SourceNames = struct {
         };
     }
 
-    fn identityHash(self: SourceNames, identity: base.ModuleIdentity.Idx) *const base.ModuleIdentity.Hash {
+    pub fn ofInterface(interface: *const can.InterfaceTypes) SourceNames {
+        return .{
+            .idents = &interface.idents,
+            .identities = &interface.identities,
+            .identity_displays = interface.identity_displays.items(),
+            .self_identity = interface.self_identity,
+        };
+    }
+
+    pub fn identityHash(self: SourceNames, identity: base.ModuleIdentity.Idx) *const base.ModuleIdentity.Hash {
         const bytes = self.identities.getText(@backingInt(identity));
         std.debug.assert(bytes.len == @sizeOf(base.ModuleIdentity.Hash));
         return @ptrCast(bytes.ptr);

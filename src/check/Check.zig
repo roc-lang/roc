@@ -9909,7 +9909,7 @@ fn nominalStrConversion(
             self.cir,
             try @constCast(self.cir).insertIdent(base.Ident.for_text(method.text())),
         ) orelse continue;
-        methods.method_vars.set(method, ModuleEnv.varFrom(lookup.binding.type_node_idx));
+        methods.method_vars.set(method, self.typesOf(lookup.env).varOf(lookup.binding.type_node_idx));
         method_env = lookup.env;
     }
     // A type's methods are all declared in its own module.
@@ -9976,7 +9976,8 @@ fn strMethodsConversion(
 /// take that value alone and return the builtin `Str`, or a builtin `Try`
 /// whose `Ok` type is the builtin `Str`.
 fn strMethodResult(self: *const Self, method_env: *const ModuleEnv, owner_decl: ?u32, method_var: Var) StrMethodResult {
-    const method_types: *const types_mod.Store = if (method_env == self.cir) self.types else &method_env.types;
+    const method_module = self.typesOf(method_env);
+    const method_types = method_module.store();
     const func = switch (method_types.resolveThroughAliases(method_var).desc.content) {
         .structure => |flat| switch (flat) {
             .fn_pure, .fn_effectful, .fn_unbound => |func| func,
@@ -9988,7 +9989,7 @@ fn strMethodResult(self: *const Self, method_env: *const ModuleEnv, owner_decl: 
     switch (method_types.resolveThroughAliases(method_types.sliceVars(func.args)[0]).desc.content) {
         .flex, .rigid => {},
         .structure => |flat| switch (flat) {
-            .nominal_type => |receiver| if (receiver.origin_module != method_env.selfModuleIdentity() or
+            .nominal_type => |receiver| if (method_module.names().self_identity.get() != receiver.origin_module or
                 receiver.sourceDeclOptional() != owner_decl) return .unusable,
             .record, .tuple, .tag_union, .empty_record, .empty_tag_union, .fn_pure, .fn_effectful, .fn_unbound => return .unusable,
         },
@@ -18007,7 +18008,7 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
     try self.recordCheckingOutputs();
     var checking_scope = try checking_interface.makeScope(self.gpa, self.cir, self.builtin_ctx.builtin_module, self.imported_modules, self.owner_modules);
     defer checking_scope.deinit();
-    try checking_interface.publish(self.cir, &checking_scope, defReference);
+    try checking_interface.publish(self.cir, &checking_scope, ownDefReference);
 
     self.debugAssertNominalDeclTableComplete();
     self.debugAssertFramesBalanced();
@@ -24196,11 +24197,13 @@ fn processAppPlatformRequirements(self: *Self, env: *Env) std.mem.Allocator.Erro
         try alias_source_substitutions.put(binding.platform_alias_source, app_type_var);
     }
 
+    const platform = ModuleTypes.imported(input.env);
     for (input.env.requires_types.items(), 0..) |required_type, requires_idx| {
         const required_ident = try self.copyPlatformIdent(input.env, required_type.ident);
         const instantiated = try self.instantiatePlatformRequiredType(
             input,
             required_type,
+            requires_idx,
             env,
             &alias_var_substitutions,
             &alias_source_substitutions,
@@ -24244,7 +24247,7 @@ fn processAppPlatformRequirements(self: *Self, env: *Env) std.mem.Allocator.Erro
                 .expected_var = instantiated.expected_var,
                 .required_ident = required_ident,
                 .platform_region = required_type.region,
-                .is_function = input.env.types.varResolvesToFunction(ModuleEnv.varFrom(required_type.type_anno)),
+                .is_function = platform.store().varResolvesToFunction(platform.varOf(ModuleEnv.nodeIdxFrom(required_type.type_anno))),
             };
         }
 
@@ -24252,7 +24255,7 @@ fn processAppPlatformRequirements(self: *Self, env: *Env) std.mem.Allocator.Erro
             .requires_idx = @intCast(requires_idx),
             .def = def_idx,
             .solved_var = instantiated.expected_var,
-            .is_function = input.env.types.varResolvesToFunction(ModuleEnv.varFrom(required_type.type_anno)),
+            .is_function = platform.store().varResolvesToFunction(platform.varOf(ModuleEnv.nodeIdxFrom(required_type.type_anno))),
             .identity_vars = instantiated.identity_vars,
         });
         identity_vars_owned = false;
@@ -24320,6 +24323,7 @@ fn instantiatePlatformRequiredType(
     self: *Self,
     input: PlatformRequirementInput,
     required_type: ModuleEnv.RequiredType,
+    requires_idx: usize,
     env: *Env,
     alias_var_substitutions: *const collections.DenseMap(Var, Var),
     alias_source_substitutions: *const std.AutoHashMap(copy_import.AliasSource, Var),
@@ -24327,16 +24331,11 @@ fn instantiatePlatformRequiredType(
     // Enumerate the requirement type's identity variables (flex/rigid) in the
     // platform's store, in canonical slot order—the same first-encounter
     // order the platform's published requirement payload assigns them.
-    const platform_identity_vars = try canonical_type_keys.identityVarsFromVar(
-        self.gpa,
-        &input.env.types,
-        input.env,
-        ModuleEnv.varFrom(required_type.type_anno),
-    );
-    defer self.gpa.free(platform_identity_vars);
+    const platform = ModuleTypes.imported(input.env);
+    const platform_identity_vars = platform.interface.?.requirementIdentities(requires_idx);
 
     const copied = try self.copyVarWithSourceSubstitutions(
-        ModuleEnv.varFrom(required_type.type_anno),
+        platform.varOf(ModuleEnv.nodeIdxFrom(required_type.type_anno)),
         input.env,
         required_type.region,
         alias_var_substitutions,
@@ -24412,6 +24411,7 @@ fn collectForClauseAliasBindings(
     bindings: *std.ArrayListUnmanaged(ForClauseAliasBinding),
 ) std.mem.Allocator.Error!void {
     std.debug.assert(env.rank() == .outermost);
+    const platform = ModuleTypes.imported(input.env);
     for (input.env.requires_types.items()) |required_type| {
         const aliases = input.env.for_clause_aliases.sliceRange(required_type.type_aliases);
         for (aliases) |alias| {
@@ -24421,7 +24421,7 @@ fn collectForClauseAliasBindings(
                 base.invariant("platform requirement for-clause alias referenced a non-alias statement", .{});
             }
             const alias_anno = alias_statement.?.anno;
-            const platform_alias_resolved = input.env.types.resolveVar(ModuleEnv.varFrom(alias.alias_stmt_idx));
+            const platform_alias_resolved = platform.store().resolveVar(platform.varOf(ModuleEnv.nodeIdxFrom(alias.alias_stmt_idx)));
             const platform_alias_content = platform_alias_resolved.desc.content;
             if (platform_alias_content != .alias) {
                 base.invariant("platform requirement for-clause alias statement had no alias type", .{});
@@ -24433,7 +24433,7 @@ fn collectForClauseAliasBindings(
                     base.invariant("platform requirement for-clause alias had no source declaration", .{});
                 },
             };
-            const platform_identity_var = input.env.types.resolveVar(ModuleEnv.varFrom(alias_anno)).var_;
+            const platform_identity_var = platform.store().resolveVar(platform.varOf(ModuleEnv.nodeIdxFrom(alias_anno))).var_;
             const app_type_var = try self.fresh(env, self.appModuleRegion());
             try bindings.append(self.gpa, .{
                 .platform_alias_stmt_idx = alias.alias_stmt_idx,
@@ -36625,7 +36625,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
             else
                 null;
             if (mb_referenced_def) |referenced_def| {
-                switch (defReference(self.cir, referenced_def)) {
+                switch (defReference(.own(self.cir), referenced_def)) {
                     .derived_method => |derived| {
                         try self.checkDerivedMethodReference(expr_idx, expr_var, self.cir, true, derived, expr_region, env);
                         break :blk;
@@ -36987,7 +36987,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                 // generated method marker or an annotation-only declaration.
                 const target_is_def = ext_ref.other_cir.store.nodes.fieldItem(.tag, ext_ref.other_cir_node_idx) == .def;
                 const reference: DefReference = if (target_is_def)
-                    defReference(ext_ref.other_cir, ext_ref.other_cir.store.getDef(target_def))
+                    defReference(.imported(ext_ref.other_cir), ext_ref.other_cir.store.getDef(target_def))
                 else
                     .value;
                 if (reference == .derived_method) {
@@ -37098,7 +37098,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
             // This is similar to e_anno_only - the implementation is provided by the host.
             if (expected.annotation) |annotation_idx| {
                 const annotation_var = ModuleEnv.varFrom(annotation_idx);
-                if (!hostedAnnotationIsEffectful(self.cir, annotation_idx)) {
+                if (!hostedAnnotationIsEffectful(.own(self.cir), annotation_idx)) {
                     _ = try self.problems.appendProblem(.{ .hosted_function_not_effectful = .{
                         .region = self.cir.store.getAnnotationRegion(annotation_idx),
                     } });
@@ -42332,7 +42332,7 @@ fn rejectValuelessMethodDispatch(
     env: *Env,
     failure_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!bool {
-    if (hostedDeclarationIsNotEffectful(lookup.env, lookup.binding.def_idx) or
+    if (hostedDeclarationIsNotEffectful(self.typesOf(lookup.env), lookup.binding.def_idx) or
         methodAnnotationErroneous(lookup))
     {
         try self.poisonConstraintFailure(dispatcher_var, constraint, env, failure_expr);
@@ -42557,6 +42557,11 @@ fn annotationOnlyValueDef(module_env: *const ModuleEnv, def_idx: CIR.Def.Idx) bo
         !can.BuiltinLowLevel.isIntrinsicAnnotation(module_env, expr.ident);
 }
 
+/// The types of `env`, which is this module or one it imports.
+fn typesOf(self: *const Self, env: *const ModuleEnv) ModuleTypes {
+    return if (env == self.cir) .own(env) else .imported(env);
+}
+
 /// A hosted declaration whose declared type is not an effectful function.
 /// Every function the host provides is effectful, so checking reports such a
 /// declaration where it is written, and every use of it is erroneous and
@@ -42565,11 +42570,12 @@ fn annotationOnlyValueDef(module_env: *const ModuleEnv, def_idx: CIR.Def.Idx) bo
 ///
 /// Definitions are checked in dependency order and a hosted declaration has
 /// no dependencies, so its annotation type is final wherever it is referenced.
-fn hostedDeclarationIsNotEffectful(module_env: *const ModuleEnv, def_idx: CIR.Def.Idx) bool {
+fn hostedDeclarationIsNotEffectful(module: ModuleTypes, def_idx: CIR.Def.Idx) bool {
+    const module_env = module.env;
     const def = module_env.store.getDef(def_idx);
     if (module_env.store.exprKind(def.expr) != .e_hosted_lambda) return false;
     const annotation_idx = def.annotation orelse return false;
-    return !hostedAnnotationIsEffectful(module_env, annotation_idx);
+    return !hostedAnnotationIsEffectful(module, annotation_idx);
 }
 
 /// What a reference to a def reaches when it is not an ordinary value, by the
@@ -42578,9 +42584,54 @@ fn hostedDeclarationIsNotEffectful(module_env: *const ModuleEnv, def_idx: CIR.De
 /// expression kind, so the def's expression is decoded only when it has one
 /// of those kinds.
 const checking_interface = @import("checking_interface.zig");
+
+/// One module's types as this check reads them: its own store, or for an import
+/// the interface that module published. Builtin publishes no interface and is
+/// read from its store. A check never reads the solver store of any other
+/// module it imports.
+const ModuleTypes = struct {
+    env: *const ModuleEnv,
+    /// Null when the module's own store is read.
+    interface: ?*const can.InterfaceTypes,
+
+    fn own(env: *const ModuleEnv) ModuleTypes {
+        return .{ .env = env, .interface = null };
+    }
+
+    fn imported(env: *const ModuleEnv) ModuleTypes {
+        if (env.module_role == .builtin) return own(env);
+        return .{ .env = env, .interface = if (env.checking_dependency.interface) |*interface|
+            interface
+        else
+            base.invariant("checking reads an import only after its checking interface is published", .{}) };
+    }
+
+    fn store(self: ModuleTypes) *const types_mod.Store {
+        return if (self.interface) |interface| &interface.types else &self.env.types;
+    }
+
+    fn names(self: ModuleTypes) copy_import.SourceNames {
+        return if (self.interface) |interface| .ofInterface(interface) else .of(self.env);
+    }
+
+    /// The variable in `store` holding the type of one of the module's nodes.
+    fn varOf(self: ModuleTypes, node_idx: CIR.Node.Idx) Var {
+        return if (self.interface) |interface| interface.varOf(@backingInt(node_idx)) else ModuleEnv.varFrom(node_idx);
+    }
+
+    fn codecRequirements(self: ModuleTypes, node_idx: CIR.Node.Idx) []const ModuleEnv.BindingSchemeCodecRequirement {
+        return if (self.interface) |interface| interface.codecRequirementsOf(@backingInt(node_idx)) else self.env.bindingSchemeCodecRequirementsForNode(node_idx);
+    }
+};
+
 const DefReference = checking_interface.Definition;
 
-fn defReference(module_env: *const ModuleEnv, def: CIR.Def) DefReference {
+fn ownDefReference(module_env: *const ModuleEnv, def: CIR.Def) DefReference {
+    return defReference(.own(module_env), def);
+}
+
+fn defReference(module: ModuleTypes, def: CIR.Def) DefReference {
+    const module_env = module.env;
     const tag = module_env.store.nodes.fieldItem(.tag, ModuleEnv.nodeIdxFrom(def.expr));
     if (tag == .expr_derived_method) {
         return .{ .derived_method = module_env.store.exprView(def.expr).e_derived_method.decode() };
@@ -42593,7 +42644,7 @@ fn defReference(module_env: *const ModuleEnv, def: CIR.Def) DefReference {
     }
     if (tag == .expr_hosted_lambda) {
         const annotation_idx = def.annotation orelse return .value;
-        if (!hostedAnnotationIsEffectful(module_env, annotation_idx)) return .non_effectful_hosted;
+        if (!hostedAnnotationIsEffectful(module, annotation_idx)) return .non_effectful_hosted;
     }
     // An erroneous annotation declares no type, so a use relates nothing to
     // it (design.md "Every Rejection Is Explicit Recovery").
@@ -42604,8 +42655,8 @@ fn defReference(module_env: *const ModuleEnv, def: CIR.Def) DefReference {
 /// Whether a hosted declaration's annotation is an effectful function type.
 /// An annotation that failed to resolve has already been reported, so it
 /// counts as effectful here rather than adding a second report.
-fn hostedAnnotationIsEffectful(module_env: *const ModuleEnv, annotation_idx: CIR.Annotation.Idx) bool {
-    return switch (module_env.types.resolveThroughAliases(ModuleEnv.varFrom(annotation_idx)).desc.content) {
+fn hostedAnnotationIsEffectful(module: ModuleTypes, annotation_idx: CIR.Annotation.Idx) bool {
+    return switch (module.store().resolveThroughAliases(module.varOf(ModuleEnv.nodeIdxFrom(annotation_idx))).desc.content) {
         .alias => unreachable, // resolveThroughAliases follows alias backings until the content is not an alias
         .err => true,
         .structure => |flat| flat == .fn_effectful,
@@ -44651,7 +44702,7 @@ fn classifyOperatorMethodSignature(
     else signature: {
         // Read the declaration's type where it is declared first, so only a
         // qualifying method is copied into this module here.
-        if (!varIsClosedNominalFunction(&method_lookup.env.types, ModuleEnv.varFrom(method_lookup.binding.type_node_idx), 2)) {
+        if (!varIsClosedNominalFunction(ModuleTypes.imported(method_lookup.env).store(), ModuleTypes.imported(method_lookup.env).varOf(method_lookup.binding.type_node_idx), 2)) {
             return .open;
         }
         break :signature try self.importedMethodScheme(method_lookup);
@@ -44679,7 +44730,7 @@ fn classifyOperatorMethodSignature(
         self.types.varDefaultDecided(lhs_var) or
         staticDispatchBindingIsDerivedMarker(method_lookup) or
         methodAnnotationErroneous(method_lookup) or
-        hostedDeclarationIsNotEffectful(method_lookup.env, def_idx) or
+        hostedDeclarationIsNotEffectful(self.typesOf(method_lookup.env), def_idx) or
         annotationOnlyValueDef(method_lookup.env, def_idx))
     {
         return .open;
@@ -44768,14 +44819,14 @@ fn closedMethodCall(
     const def_idx = method_lookup.binding.def_idx;
     if (staticDispatchBindingIsDerivedMarker(method_lookup) or
         methodAnnotationErroneous(method_lookup) or
-        hostedDeclarationIsNotEffectful(method_lookup.env, def_idx) or
+        hostedDeclarationIsNotEffectful(self.typesOf(method_lookup.env), def_idx) or
         annotationOnlyValueDef(method_lookup.env, def_idx))
     {
         return null;
     }
     // Read the declaration's type where it is declared first, so only a
     // qualifying method is copied into this module here.
-    if (!varIsClosedNominalFunction(&method_lookup.env.types, ModuleEnv.varFrom(method_lookup.binding.type_node_idx), arg_count + 1)) {
+    if (!varIsClosedNominalFunction(ModuleTypes.imported(method_lookup.env).store(), ModuleTypes.imported(method_lookup.env).varOf(method_lookup.binding.type_node_idx), arg_count + 1)) {
         return null;
     }
 
@@ -45795,43 +45846,44 @@ fn copyImportedBindingSchemeCodecRequirements(
     source_node: CIR.Node.Idx,
     copied_scheme_root: Var,
 ) Allocator.Error!void {
-    const source_requirements = source_env.bindingSchemeCodecRequirementsForNode(source_node);
+    const source = ModuleTypes.imported(source_env);
+    const source_requirements = source.codecRequirements(source_node);
     if (source_requirements.len == 0) return;
 
     const scheme_idx = try self.ensureTypeScheme(copied_scheme_root, .generalized);
     const first_new_var: usize = @intCast(self.types.len());
     for (source_requirements) |source_requirement| {
-        const source_constraint = source_env.types.getStaticDispatchConstraintAt(source_requirement.constraint_index);
+        const source_constraint = source.store().getStaticDispatchConstraintAt(source_requirement.constraint_index);
 
         // Generated codec requirements cannot carry any metadata shape; each
         // belongs to another method family and would require its own
         // source-node/value-pool rebasing rules at this boundary.
-        std.debug.assert(source_env.types.derivedMapPlan(source_constraint.fn_var) == null);
+        std.debug.assert(source.store().derivedMapPlan(source_constraint.fn_var) == null);
         std.debug.assert(source_constraint.interpolationIdx() == .none);
         std.debug.assert(source_constraint.numeralIdx() == .none);
 
         const receiver_var = try copy_import.copyVar(
-            &source_env.types,
+            source.store(),
             self.types,
             @fromBackingInt(@intCast(source_requirement.receiver_var)),
             &self.var_map,
             null,
-            .of(source_env),
+            source.names(),
             self.cir,
             self.gpa,
         );
         var constraint = source_constraint;
         constraint.fn_var = try copy_import.copyVar(
-            &source_env.types,
+            source.store(),
             self.types,
             source_constraint.fn_var,
             &self.var_map,
             null,
-            .of(source_env),
+            source.names(),
             self.cir,
             self.gpa,
         );
-        const method_text = source_env.getIdentStoreConst().getText(source_constraint.fn_name);
+        const method_text = source.names().idents.getText(source_constraint.fn_name);
         constraint.fn_name = try self.cir.insertIdent(Ident.for_text(method_text));
         // Source expression indices are module-local. Every instantiated copy
         // records its destination use expression separately as `failure_expr`.
@@ -46115,7 +46167,7 @@ fn checkResolvedAssociatedTarget(
     env: *Env,
 ) Allocator.Error!void {
     const target_def = target_env.store.getDef(target_def_idx);
-    switch (defReference(target_env, target_def)) {
+    switch (defReference(self.typesOf(target_env), target_def)) {
         .derived_method => |derived| {
             try self.checkDerivedMethodReference(expr_idx, expr_var, target_env, is_this_module, derived, region, env);
             return;
@@ -46260,6 +46312,8 @@ fn copyVarWithSourceSubstitutions(
     const trace = tracy.trace(@src());
     defer trace.end();
 
+    const source = ModuleTypes.imported(other_module_env);
+
     // First, reset state
     self.var_map.clearRetainingCapacity();
     if (source_var_substitutions) |substitutions| {
@@ -46272,12 +46326,12 @@ fn copyVarWithSourceSubstitutions(
     // Copy the var from the dest type store into this type store
     const first_new_var: usize = @intCast(self.types.len());
     const copied_var = try copy_import.copyVar(
-        &other_module_env.*.types,
+        source.store(),
         self.types,
         other_module_var,
         &self.var_map,
         source_alias_substitutions,
-        .of(other_module_env),
+        source.names(),
         self.cir,
         self.gpa,
     );
@@ -56347,35 +56401,37 @@ fn importedOwnerContextSubstitutions(
     owner_statement: u32,
     substitutions: *collections.DenseMap(Var, Var),
 ) Allocator.Error!void {
-    const source_origin = source_env.selfModuleIdentity();
-    const source_decl_idx = source_env.types.lookupNominalDeclByKey(source_origin, owner_statement) orelse return;
-    const source_decl = source_env.types.getNominalDecl(source_decl_idx);
+    const source = ModuleTypes.imported(source_env);
+    const source_store = source.store();
+    const source_origin = source.names().self_identity.get() orelse return;
+    const source_decl_idx = source_store.lookupNominalDeclByKey(source_origin, owner_statement) orelse return;
+    const source_decl = source_store.getNominalDecl(source_decl_idx);
     if (source_decl.flags.context_len == 0) return;
 
     self.var_map.clearRetainingCapacity();
     const first_new_var: usize = @intCast(self.types.len());
     try copy_import.ensureNominalDeclsForStatements(
-        &source_env.types,
+        source_store,
         self.types,
         &.{owner_statement},
         &self.var_map,
-        .of(source_env),
+        source.names(),
         self.cir,
         self.gpa,
     );
     try self.postProcessCopiedVars(first_new_var, Region.zero());
 
-    const translated_origin = self.cir.lookupModuleIdentity(source_env.moduleIdentityHash(source_origin)) orelse
+    const translated_origin = self.cir.lookupModuleIdentity(source.names().identityHash(source_origin)) orelse
         base.invariant("type checker invariant violated: the module declaring an imported method has no identity in the importing module", .{});
     const dest_decl_idx = self.types.lookupNominalDeclByKey(translated_origin, owner_statement) orelse
         base.invariant("type checker invariant violated: an imported body-local type's declaration was not copied", .{});
     const dest_decl = self.types.getNominalDecl(dest_decl_idx);
     const declared = source_decl.declaredFormalCount();
-    const source_formals = source_env.types.sliceVars(source_decl.formals);
+    const source_formals = source_store.sliceVars(source_decl.formals);
     const dest_formals = self.types.sliceVars(dest_decl.formals);
     std.debug.assert(source_formals.len == dest_formals.len);
     for (source_formals[declared..], dest_formals[declared..]) |source_formal, dest_formal| {
-        try substitutions.put(source_env.types.resolveVar(source_formal).var_, dest_formal);
+        try substitutions.put(source_store.resolveVar(source_formal).var_, dest_formal);
     }
 }
 
@@ -56399,7 +56455,7 @@ fn importedSchemeFromSourceOwnedBy(
     // The cached graph is the generalized import scheme, not a use. Keep it
     // source-owned and regionless; each fresh instantiation below receives its
     // own use-site region and can be unified or rejected independently.
-    const source_var = ModuleEnv.varFrom(type_node_idx);
+    const source_var = ModuleTypes.imported(source_env).varOf(type_node_idx);
     var owner_context = collections.DenseMap(Var, Var).init(self.gpa);
     defer owner_context.deinit();
     if (owner_statement) |statement| try self.importedOwnerContextSubstitutions(source_env, statement, &owner_context);

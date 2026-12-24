@@ -322,4 +322,25 @@ pub fn source(env: *ModuleEnv, mapper: anytype) @TypeOf(mapper.*).Error!void {
         }
     }
     try env.types.rebindSourceReferences(mapper);
+    if (env.checking_dependency.interface) |*interface| {
+        var interface_mapper = InterfaceMapper(@TypeOf(mapper)){ .mapper = mapper, .env = env, .interface = interface };
+        try interface.types.rebindSourceReferences(&interface_mapper);
+    }
+}
+
+/// Names an owner of the module's interface types by the module's own identity
+/// table, which `mapper` reads.
+fn InterfaceMapper(comptime Mapper: type) type {
+    return struct {
+        pub const Error = @typeInfo(Mapper).pointer.child.Error;
+        mapper: Mapper,
+        env: *const ModuleEnv,
+        interface: *const can.InterfaceTypes,
+
+        pub fn node(self: *@This(), owner: base.ModuleIdentity.Idx, raw: u32) Error!u32 {
+            const identity = self.env.lookupModuleIdentity(self.interface.identityHash(owner)) orelse
+                base.invariant("interface types name only modules their own module names", .{});
+            return self.mapper.node(identity, raw);
+        }
+    };
 }
