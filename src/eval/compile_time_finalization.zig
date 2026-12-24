@@ -5595,7 +5595,7 @@ const EmbeddedReport = enum {
 fn reportEmbeddedFailure(
     maybe_problem_store: ?*check.problem.Store,
     module: *const checked.CheckedModuleArtifact,
-    root_region: base.Region,
+    root_source: RootSource,
     owners: *const ModuleOwners,
     lir_result: *const lir.Program.Result,
     failed_at: FailedAt,
@@ -5632,7 +5632,7 @@ fn reportEmbeddedFailure(
         // failure, so the report stays with that result, which a later
         // compilation restores without converting the literal again.
         if (!artifactMatches(loweredModuleOfKey(lir_result, failed_at.meaning.?.literal_rejection.module), module.key)) {
-            return try reportForeignLiteralRejection(maybe_problem_store, module, root_region, owners, site, message);
+            return try reportForeignLiteralRejection(maybe_problem_store, module, root_source.body, owners, site, message);
         }
         if (!owners.report_sites) return .reported_elsewhere;
         try reportLiteralRejection(owners, site, message);
@@ -5642,7 +5642,7 @@ fn reportEmbeddedFailure(
     // The literal root's failure is decided again by every compilation that
     // makes the root, not by this module alone.
     store.unreproducible_reports = true;
-    const site = comptimeFailureSiteFromLoc(module, &lir_result.store, root_region, embedded.region, embedded.loc);
+    const site = comptimeFailureSiteFromLoc(module, &lir_result.store, root_source, embedded.region, embedded.loc);
     if (embedded.kind) |kind| {
         if (literalRejectionReported(store, kind, site.region)) return .reported;
         const message_idx = try store.putExtraString(embedded.message);
@@ -5688,7 +5688,7 @@ fn reportForeignLiteralRejection(
         display_ident.eql(env.display_module_name_idx)
     else
         false;
-    const failure_site: ComptimeFailureSite = .{ .region = root_region, .root_region = root_region, .foreign = .{
+    const failure_site: ComptimeFailureSite = .{ .region = root_region, .root = .single(root_region), .foreign = .{
         .module_name = if (bare_name_collides) literal_env.qualifiedModuleName() else literal_env.module_name,
         .qualified = bare_name_collides,
         .line = info.start_line_idx + 1,
@@ -5896,7 +5896,7 @@ fn reportLiteralRootFailure(
     while (targets.nextTarget()) |owner| {
         const store = owner.problem_store orelse continue;
         const literal_region = literalSourceRegion(owner.module, plan.site.node);
-        const site = comptimeFailureSiteFromLoc(owner.module, &lowered.lir_result.store, literal_region, failure.region, failure.loc);
+        const site = comptimeFailureSiteFromLoc(owner.module, &lowered.lir_result.store, .single(literal_region), failure.region, failure.loc);
         const message_idx = try store.putExtraString(failure.message);
         _ = try store.appendProblem(.{ .comptime_crash = .{
             .message = message_idx,
@@ -5919,7 +5919,7 @@ fn reportLiteralRootExpectFailure(
     while (targets.nextTarget()) |owner| {
         const store = owner.problem_store orelse continue;
         const literal_region = literalSourceRegion(owner.module, plan.site.node);
-        const site = comptimeFailureSiteFromLoc(owner.module, &lowered.lir_result.store, literal_region, region, loc);
+        const site = comptimeFailureSiteFromLoc(owner.module, &lowered.lir_result.store, .single(literal_region), region, loc);
         const message_idx = try store.putExtraString(message);
         _ = try store.appendProblem(.{ .comptime_expect_failed = .{
             .message = message_idx,
@@ -7674,6 +7674,37 @@ fn rootBodySourceRegion(
     };
 }
 
+/// The source a compile-time root evaluates, in its module.
+const RootSource = struct {
+    /// The root's `rootBodySourceRegion`, where a failure without a place in
+    /// this module's source is reported.
+    body: base.Region,
+    /// The expression the root evaluates. For a hoisted pattern root this is
+    /// the expression its pattern matches, which lies outside `body`.
+    evaluated: base.Region,
+
+    fn of(module: *const checked.CheckedModuleArtifact, root: checked.CompileTimeRoot) RootSource {
+        const body = rootBodySourceRegion(module, root);
+        const hoisted_body = root.hoisted_body orelse return .single(body);
+        return switch (hoisted_body) {
+            .expr, .valueless_binding, .pattern_error => .single(body),
+            .pattern_extraction, .pattern_validation => .{
+                .body = body,
+                .evaluated = module.moduleEnvConst().store.getExprRegion(root.rootExpr()),
+            },
+        };
+    }
+
+    /// A root whose whole source is `region`.
+    fn single(region: base.Region) RootSource {
+        return .{ .body = region, .evaluated = region };
+    }
+
+    fn contains(self: RootSource, region: base.Region) bool {
+        return regionWithin(region, self.body) or regionWithin(region, self.evaluated);
+    }
+};
+
 /// The source region of a literal's CIR node: an expression, or a custom
 /// literal pattern.
 fn literalSourceRegion(module: *const checked.CheckedModuleArtifact, node: u32) base.Region {
@@ -7739,8 +7770,8 @@ fn devCrashedRootPayload(
     had_problem: *bool,
 ) FinalizeError!checked.CompileTimeRootPayload {
     const lir_store = &lir_result.store;
-    const root_region = rootBodySourceRegion(module, root);
-    switch (try reportEmbeddedFailure(problem_store, module, root_region, owners, lir_result, failed_at, message)) {
+    const root_source = RootSource.of(module, root);
+    switch (try reportEmbeddedFailure(problem_store, module, root_source, owners, lir_result, failed_at, message)) {
         .reported => {
             had_problem.* = true;
             return try failedRootPayload(module, root, message, RootFailure.of(failed_at.meaning));
@@ -7756,7 +7787,7 @@ fn devCrashedRootPayload(
         finalizationInvariant("compile-time root crashed without a checking problem store");
     };
     const message_idx = try store.putExtraString(message);
-    const site = comptimeFailureSiteFromLoc(module, lir_store, root_region, failed_at.region, failed_at.loc);
+    const site = comptimeFailureSiteFromLoc(module, lir_store, root_source, failed_at.region, failed_at.loc);
     _ = try store.appendProblem(.{ .comptime_crash = .{
         .message = message_idx,
         .region = site.definitionRegion(),
@@ -7779,7 +7810,7 @@ fn reportDevHostEvents(
 ) FinalizeError!bool {
     var had_problem = false;
     if (!reportsObservations(root)) return false;
-    const root_region = rootBodySourceRegion(module, root);
+    const root_source = RootSource.of(module, root);
     for (events) |event| {
         switch (event) {
             .dbg => |msg| try reportDebugMessage(allocator, options, module.key.digest(), root, msg),
@@ -7789,7 +7820,7 @@ fn reportDevHostEvents(
                 const site = comptimeFailureSiteFromLoc(
                     module,
                     lir_store,
-                    root_region,
+                    root_source,
                     failed_at.region,
                     failed_at.loc,
                 );
@@ -7876,7 +7907,7 @@ fn reportLiteralRejection(
         const store = owner.problem_store orelse continue;
         const region = literalSourceRegion(owner.module, site.node);
         if (literalRejectionReported(store, site.kind, region)) continue;
-        const failure_site = comptimeFailureSiteFrom(owner.module, region, null, null, null);
+        const failure_site = comptimeFailureSiteFrom(owner.module, .single(region), null, null, null);
         const message_idx = try store.putExtraString(message);
         switch (site.kind) {
             .numeral => _ = try store.appendProblem(.{ .comptime_invalid_numeral = .{
@@ -7960,13 +7991,13 @@ fn reportCompileTimeExpectFailures(
     if (failures.len == 0) return false;
     if (!reportsObservations(root)) return false;
     const problem_store = maybe_problem_store orelse return false;
-    const root_region = rootBodySourceRegion(module, root);
+    const root_source = RootSource.of(module, root);
     for (failures) |failure| {
         const message_idx = try problem_store.putExtraString(failure.message);
         const site = comptimeFailureSiteFromLoc(
             module,
             lir_store,
-            root_region,
+            root_source,
             failure.region,
             failure.loc,
         );
@@ -8201,8 +8232,8 @@ fn reportCompileTimeCrash(
     lir_result: *const lir.Program.Result,
     message: []const u8,
 ) FinalizeError!checked.CompileTimeRootPayload {
-    const root_region = rootBodySourceRegion(module, root);
-    switch (try reportEmbeddedFailure(maybe_problem_store, module, root_region, owners, lir_result, failed_at, message)) {
+    const root_source = RootSource.of(module, root);
+    switch (try reportEmbeddedFailure(maybe_problem_store, module, root_source, owners, lir_result, failed_at, message)) {
         .reported, .reported_elsewhere => return try failedRootPayload(module, root, message, RootFailure.of(failed_at.meaning)),
         .none => {},
     }
@@ -8211,7 +8242,7 @@ fn reportCompileTimeCrash(
         finalizationInvariant("compile-time root crashed without a checking problem store");
     };
     const message_idx = try problem_store.putExtraString(message);
-    const site = comptimeFailureSiteFromLoc(module, &lir_result.store, root_region, failed_at.region, failed_at.loc);
+    const site = comptimeFailureSiteFromLoc(module, &lir_result.store, root_source, failed_at.region, failed_at.loc);
     _ = try problem_store.appendProblem(.{ .comptime_crash = .{
         .message = message_idx,
         .region = site.definitionRegion(),
@@ -8304,9 +8335,9 @@ const ComptimeFailureSite = struct {
     /// A region in the finalized module's source: the failed statement when
     /// it belongs to this module, otherwise the consuming compile-time root.
     region: base.Region,
-    /// The consuming compile-time root's region: the definition whose
+    /// The source of the consuming compile-time root: the definition whose
     /// evaluation failed.
-    root_region: base.Region,
+    root: RootSource,
     /// The failed statement's declaring module when it is not the finalized
     /// module (source inlined across modules, e.g. a `??` field default
     /// materialized per specialization).
@@ -8323,7 +8354,7 @@ const ComptimeFailureSite = struct {
     /// statement when it lies inside the definition's source, otherwise the
     /// definition.
     fn definitionRegion(self: ComptimeFailureSite) base.Region {
-        return if (self.failureRegion() == null) self.region else self.root_region;
+        return if (self.failureRegion() == null) self.region else self.root.evaluated;
     }
 
     /// The failed statement's region when it is in this module but outside
@@ -8331,7 +8362,7 @@ const ComptimeFailureSite = struct {
     /// which the report shows after the definition.
     fn failureRegion(self: ComptimeFailureSite) ?base.Region {
         if (self.foreign != null) return null;
-        if (regionWithin(self.region, self.root_region)) return null;
+        if (self.root.contains(self.region)) return null;
         return self.region;
     }
 };
@@ -8360,20 +8391,20 @@ fn fileIsModule(file: base.SourceFileEntry, module: *const checked.CheckedModule
 
 fn comptimeFailureSiteFrom(
     module: *const checked.CheckedModuleArtifact,
-    root_region: base.Region,
+    root: RootSource,
     failed_region: ?base.Region,
     failed_loc: ?base.SourceLoc,
     failed_file: ?base.SourceFileEntry,
 ) ComptimeFailureSite {
-    const loc = failed_loc orelse return .{ .region = root_region, .root_region = root_region, .foreign = null };
-    const file = failed_file orelse return .{ .region = root_region, .root_region = root_region, .foreign = null };
+    const loc = failed_loc orelse return .{ .region = root.body, .root = root, .foreign = null };
+    const file = failed_file orelse return .{ .region = root.body, .root = root, .foreign = null };
     const env = module.moduleEnvConst();
-    if (fileIsModule(file, module)) return .{ .region = failed_region orelse root_region, .root_region = root_region, .foreign = null };
+    if (fileIsModule(file, module)) return .{ .region = failed_region orelse root.body, .root = root, .foreign = null };
     const bare_name_collides = if (env.common.idents.lookup(base.Ident.for_text(file.name))) |display_ident|
         display_ident.eql(env.display_module_name_idx)
     else
         false;
-    return .{ .region = root_region, .root_region = root_region, .foreign = .{
+    return .{ .region = root.body, .root = root, .foreign = .{
         .module_name = if (bare_name_collides) file.qualified_name else file.name,
         .qualified = bare_name_collides,
         .line = loc.line,
@@ -8386,7 +8417,7 @@ fn comptimeFailureSiteFrom(
 fn comptimeFailureSiteFromLoc(
     module: *const checked.CheckedModuleArtifact,
     lir_store: *const lir.LirStore,
-    root_region: base.Region,
+    root: RootSource,
     failed_region: ?base.Region,
     failed_loc: ?base.SourceLoc,
 ) ComptimeFailureSite {
@@ -8398,7 +8429,7 @@ fn comptimeFailureSiteFromLoc(
         } else null)
     else
         null;
-    return comptimeFailureSiteFrom(module, root_region, failed_region, failed_loc, failed_file);
+    return comptimeFailureSiteFrom(module, root, failed_region, failed_loc, failed_file);
 }
 
 fn comptimeFailureOrigin(
