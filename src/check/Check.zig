@@ -37836,7 +37836,7 @@ fn resumeBlockCheck(self: *Self, task: *ExprTask, slot: *?*BlockCheck, env: *Env
                 try self.setVarRank(ModuleEnv.varFrom(decl_idx), env);
                 _ = try self.checkPattern(decl.pattern, .{ .row_openness = .closed, .failure_owner = ModuleEnv.nodeIdxFrom(decl_idx) }, env);
                 state.phase = .capture_value;
-                state.saved_call_position = self.scopeChildCallPosition(frame.is_call_arg, frame.is_immediate_callee, true);
+                state.saved_call_position = self.scopeChildCallPosition(frame.is_call_arg, frame.is_immediate_callee, false);
                 child_request.* = .{ .expr = decl.expr, .expected = nested_expected.* };
                 return .child;
             }
