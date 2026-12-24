@@ -27,6 +27,7 @@ pub const unbundleFiles = unbundle.unbundle;
 pub const unbundleStream = unbundle.unbundleStream;
 pub const validateBase58Hash = unbundle.validateBase58Hash;
 pub const pathHasUnbundleErr = unbundle.pathHasUnbundleErr;
+pub const linkTargetUnbundleErr = unbundle.linkTargetUnbundleErr;
 pub const isPortableFileName = unbundle.isPortableFileName;
 
 // Re-export error types

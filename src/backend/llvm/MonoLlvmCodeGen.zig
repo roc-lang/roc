@@ -4540,7 +4540,7 @@ pub const MonoLlvmCodeGen = struct {
                     // A dictionary's entry is called through the address
                     // its composition takes.
                     .dyn => |dyn_stmt| switch (self.store.stmtRow(dyn_stmt.data)) {
-                        .frame_alloc, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
+                        .frame_alloc, .erased_slot, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
                     },
                     .init_uninitialized, .assign_ref, .assign_call_erased, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
                 }
@@ -4931,7 +4931,7 @@ pub const MonoLlvmCodeGen = struct {
 
     fn lowLevelEmitsCall(self: *const MonoLlvmCodeGen, assign: @FieldType(lir.LIR.CFStmt, "assign_low_level")) bool {
         const extra = self.store.stmtRowOrDefault(assign.extra);
-        if (extra.dyn_elem_desc) return true;
+        if (extra.dyn_elem_desc or self.localDyn(assign.target) != null) return true;
         return switch (low_level_call_kind[@backingInt(assign.op)]) {
             .inline_only => false,
             .runtime_call => true,
@@ -5313,6 +5313,9 @@ pub const MonoLlvmCodeGen = struct {
             },
             .assign_low_level => |assign| if (self.store.stmtRowOrDefault(assign.extra).dyn_elem_desc) {
                 try self.emitDynElemLowLevel(assign.target, assign.op, assign.args, self.store.stmtRowOrDefault(assign.extra));
+                try work.append(wa, .{ .node = assign.next });
+            } else if (self.localDyn(assign.target) != null) {
+                try self.emitDynCaptureLoad(assign.target, assign.op, assign.args);
                 try work.append(wa, .{ .node = assign.next });
             } else {
                 try self.emitLowLevel(assign.target, assign.op, assign.args, self.store.stmtRowOrDefault(assign.extra).unique_args, self.store.stmtRowOrDefault(assign.extra).interchangeable, self.store.stmtRowOrDefault(assign.extra).simd_concat_count);
@@ -10280,7 +10283,7 @@ pub const MonoLlvmCodeGen = struct {
         if (capture.pending_rc_count != 0 and capture.pending_rc_atomicity != atomicity) return error.CompilationFailed;
         capture.pending_rc_count = std.math.add(u32, capture.pending_rc_count, count) catch return error.OutOfMemory;
         capture.pending_rc_atomicity = atomicity;
-        self.deferred_str_captures.putAssumeCapacity(local, capture);
+        self.deferred_str_captures.putInReservedPage(local, capture);
     }
 
     fn offsetPtrValue(self: *MonoLlvmCodeGen, ptr: LlvmBuilder.Value, offset: LlvmBuilder.Value) Error!LlvmBuilder.Value {
@@ -13567,6 +13570,23 @@ pub const MonoLlvmCodeGen = struct {
         const ptr_ty = try self.ptrType();
         switch (op) {
             .frame_alloc => unreachable, // handled above
+            .erased_slot => |step_slot| {
+                // The 16-byte prefix ending in the refcount word, then the
+                // payload. Generated code reserves no hot-reload header.
+                const prefix: u32 = builtins.erased_callable.payload_alignment;
+                const storage = try self.allocEntryBlockSlot(
+                    .i8,
+                    @intCast(prefix + builtins.erased_callable.payloadSizeFor(self.targetWordSize(), step_slot.capacity)),
+                    LlvmBuilder.Alignment.fromByteUnits(builtins.erased_callable.payload_alignment),
+                    "step_slot",
+                );
+                const data = try self.offsetPtr(storage, prefix);
+                try self.callBuiltinVoid(.erased_callable_slot_init, &.{ ptr_ty, self.ptrSizedIntType() }, &.{
+                    data,
+                    builder.intValue(self.ptrSizedIntType(), step_slot.capacity) catch return error.OutOfMemory,
+                });
+                try self.bindWord(target, data);
+            },
             .table_entry => |entry| {
                 const table = try self.wordValue(entry.table);
                 const word_ptr = try self.offsetPtr(table, lir.LIR.tableEntryOffset(entry.index, self.targetWordSize()));
@@ -13730,6 +13750,18 @@ pub const MonoLlvmCodeGen = struct {
                         try self.nullPtr(),
                         try self.nullPtr(),
                     }));
+                } else if (c.frame != null and c.heap_if_refcounted) {
+                    // Placed by the runtime from the capture record's
+                    // descriptor.
+                    try self.bindWord(target, try self.callBoxyRuntime("roc_desc_closure_frame_or_heap", ptr_ty, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty }, &.{
+                        worker.toValue(builder),
+                        try self.bytesAddress(c.capture),
+                        try self.dynAddress(c.frame.?),
+                        try self.nullPtr(),
+                        try self.nullPtr(),
+                        try self.nullPtr(),
+                        try self.nullPtr(),
+                    }));
                 } else if (c.frame) |frame| {
                     try self.bindWord(target, try self.callBoxyRuntime("roc_desc_closure_frame", ptr_ty, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty }, &.{
                         worker.toValue(builder),
@@ -13755,6 +13787,28 @@ pub const MonoLlvmCodeGen = struct {
                 try self.bytesAddress(a.src),
             }),
         }
+    }
+
+    /// An erased worker's dynamic capture record loaded into its frame
+    /// storage, borrowed or taken (`roc_desc_capture_load`); the only
+    /// low-level operation with a dynamic target and no element descriptor.
+    fn emitDynCaptureLoad(self: *MonoLlvmCodeGen, target: LocalId, op: lir.LowLevel, args_span: LocalSpan) Error!void {
+        if (op != .erased_capture_load_borrowed and op != .erased_capture_take) {
+            llvmInvariantFmt("{s} has a dynamic target", .{@tagName(op)});
+        }
+        const take = op == .erased_capture_take;
+        const args = self.store.getLocalSpan(args_span);
+        try self.materializeLocalSpanIfDeferred(args);
+        const ptr_ty = try self.ptrType();
+        // Generated code reserves no hot-reload header before an erased
+        // callable's captures.
+        _ = try self.callBoxyRuntime("roc_desc_capture_load", .void, &.{ ptr_ty, ptr_ty, ptr_ty, .i8, .i8 }, &.{
+            try self.targetAddress(target),
+            try self.wordValue(GuardedList.at(args, 0)),
+            try self.wordValue(GuardedList.at(args, 1)),
+            try self.intValue(.i8, @intFromBool(take)),
+            try self.intValue(.i8, 0),
+        });
     }
 
     /// The runtime list operation a list low-level a `.boxy` generic body
@@ -14022,9 +14076,12 @@ pub const MonoLlvmCodeGen = struct {
         // hot iteration. Copying into a per-function scratch slot at the call
         // site keeps those stores next to the (usually cold) call, and the
         // helpers only read through the pointer. This holds for a value of
-        // any size, such as an iterator's whole step result.
+        // any size, such as an iterator's whole step result. The copy takes
+        // the value's data bytes alone: a tag union a call returned through
+        // its result pointer leaves the padding after its discriminant
+        // unwritten, and a helper reads nothing past the discriminant.
         const rc_ptr = try self.rcArgScratch(slot_v.size);
-        try self.copyBytes(rc_ptr, slot_v.ptr, slot_v.size, slot_v.alignment);
+        try self.copyBytes(rc_ptr, slot_v.ptr, self.layoutDataSize(slot_v.layout_idx), slot_v.alignment);
 
         const builder = self.builder orelse return error.CompilationFailed;
         const count_value = if (helper_key.op == .incref)

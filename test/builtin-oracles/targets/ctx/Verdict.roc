@@ -1,6 +1,7 @@
 import pf.Fuzz
 import pf.Star
 import Ctx
+import OraclePolicy
 
 ## Storage shapes, contract verdicts, goals and named examples shared by the
 ## delivery-context targets.
@@ -42,22 +43,41 @@ Verdict :: {}.{
 	## statement, and the whole route's allocations. A copy forced by an alias
 	## the route keeps also leaves the live count off after the statement, so
 	## the operation's own allocations are judged first.
-	judge : Observed -> Report
-	judge = |o| {
+	judge_case : Observed -> Report
+	judge_case = |o| {
 		ceiling = o.limit.own + (if (o.limit.in_place) 0 else o.limit.copy)
+		# A removal can free more allocations than a copy costs.
+		# Check the copy itself, not just the net live-count change.
+		over = o.op.allocs + o.op.reallocs > ceiling
 		if !o.correct {
 			Wrong
-		} else if o.op.allocs + o.op.reallocs > ceiling or (o.limit.in_place and o.op.exit_live_allocs > o.op.entry_live_allocs) {
+		} else if OraclePolicy.lss_violated(over)
+			or (o.limit.in_place and (over or o.op.exit_live_allocs + OraclePolicy.when_boxy(1, 0) > o.op.entry_live_allocs)) {
 			Copied
 		} else if o.strays != 0 {
 			Late
 		} else if !o.settled {
 			Unsettled
-		} else if o.context.allocs + o.context.reallocs > o.limit.scaffold + ceiling {
+		} else if OraclePolicy.lss_violated(o.context.allocs + o.context.reallocs > o.limit.scaffold + ceiling) {
 			OverBudget
 		} else {
 			Correct
 		}
+	}
+
+	is_settled : U64, U64, Star.Stats -> Bool
+	is_settled = |base, after, op| {
+		exact = after + op.entry_live_allocs == base + op.exit_live_allocs
+		with_closure = after + op.entry_live_allocs == base + op.exit_live_allocs + 1
+		OraclePolicy.when_boxy(exact or with_closure, exact)
+	}
+
+	check_late! : ({} => Report) => {}
+	check_late! = |probe!| {
+		if probe!({}) != Late {
+			crash "a temporary released one statement late went undetected"
+		}
+		Star.mark!("mutant:late drop")
 	}
 
 	require : Report => {}
@@ -101,6 +121,9 @@ Verdict :: {}.{
 			.concat(Ctx.statics.map(|name| "static:${name}"))
 			.concat(shapes.map(shape_name))
 			.concat(["depth 4"])
+
+	mutant_goals : List(Str)
+	mutant_goals = ["mutant:leaked alias", "mutant:alias write", "mutant:skipped op", "mutant:late drop"]
 
 	## Generate the plan bytes, static selector, operation, shape, knob and
 	## the subject's description.
