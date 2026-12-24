@@ -36,3 +36,96 @@ test "issue 14024: derived to_hash missing on a nested nominal names the nested 
         return error.TestUnexpectedResult;
     }
 }
+
+fn expectContains(rendered: []const u8, expected: []const u8) !void {
+    if (std.mem.find(u8, rendered, expected) == null) {
+        std.debug.print("expected the report to contain:\n{s}\nbut it was:\n{s}\n", .{ expected, rendered });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "issue 14024: derived is_eq missing on a nested nominal names the nested type" {
+    const source =
+        \\Digit := U8
+        \\
+        \\Button := [Push(Digit)].{
+        \\    is_eq : _
+        \\}
+        \\
+        \\b : Button
+        \\b = Push(Digit.(1))
+        \\
+        \\same : Bool
+        \\same = b == b
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    const rendered = try test_env.allocOneTypeProblemMsg("Type Does Not Support Equality");
+    defer test_env.gpa.free(rendered);
+
+    try expectContains(rendered, "`Button` gets its `is_eq` method by combining the `is_eq` methods of the types it contains, but it contains this type, which does not have a method named `is_eq`:");
+    try expectContains(rendered, "\n    Digit\n");
+}
+
+test "issue 14024: derived to_hash blocked by a function component names the function type" {
+    const source =
+        \\Button := [Push(I64 -> I64)].{
+        \\    to_hash : _
+        \\}
+        \\
+        \\b : Button
+        \\b = Push(|x| x)
+        \\
+        \\hashed : U64
+        \\hashed = b.to_hash()
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    const rendered = try test_env.allocOneTypeProblemMsg("Missing Method");
+    defer test_env.gpa.free(rendered);
+
+    try expectContains(rendered, "`Button` gets its `to_hash` method by combining the `to_hash` methods of the types it contains, but it contains this function type, and functions can't be hashed:");
+    try expectContains(rendered, "\n    I64 -> I64\n");
+}
+
+test "issue 14024: hashing an anonymous record names the nested nominal missing to_hash" {
+    const source =
+        \\Digit := U8.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\paths : Dict({ d : Digit }, U8)
+        \\paths = [({ d: Digit.(1) }, 1.U8)] |> Dict.from_list
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    const rendered = try test_env.allocOneTypeProblemMsg("Missing Method");
+    defer test_env.gpa.free(rendered);
+
+    try expectContains(rendered, "This type gets its `to_hash` method by combining the `to_hash` methods of the types it contains, but it contains this type, which does not have a method named `to_hash`:");
+    try expectContains(rendered, "\n    Digit\n");
+    try expectContains(rendered, "For this to work, `Digit` would need to have a method named `to_hash` associated with it in its type's declaration.");
+}
+
+test "issue 14024: comparing an anonymous record names the nested nominal missing is_eq" {
+    const source =
+        \\Digit := U8
+        \\
+        \\r : { d : Digit }
+        \\r = { d: Digit.(1) }
+        \\
+        \\same : Bool
+        \\same = r == r
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    const rendered = try test_env.allocOneTypeProblemMsg("Type Does Not Support Equality");
+    defer test_env.gpa.free(rendered);
+
+    try expectContains(rendered, "This type gets its `is_eq` method by combining the `is_eq` methods of the types it contains, but it contains this type, which does not have a method named `is_eq`:");
+    try expectContains(rendered, "\n    Digit\n");
+}
