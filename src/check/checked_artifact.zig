@@ -15760,7 +15760,6 @@ const EvidencePass = struct {
                 .checked_error => continue,
                 .success => {},
             }
-            if (!solution.is_function) continue;
 
             if (solution.scheme_use) |record| {
                 self.current_chain = &.{};
@@ -15772,7 +15771,9 @@ const EvidencePass = struct {
             }
             params.clearRetainingCapacity();
             // A use without a record shares the binding's own variables and
-            // has no evidence: each variable stands for itself.
+            // has no evidence: each variable stands for itself. A value
+            // requirement's binding is always such a use: the requirement
+            // types the binding itself.
             try self.enumerateParams(ModuleEnv.varFrom(solution.def), &params);
             if (params.items.len != 0) {
                 checkedArtifactInvariant("platform invocation omitted its scheme-use evidence record", .{});
@@ -24899,33 +24900,42 @@ fn publishLiteralArgumentRoots(
         try collector.nodes(node, null, module.def(target.def_idx).expr.idx);
     }
 
-    // The platform's invocation of each app procedure that satisfies a
-    // requirement instantiates the procedure's scheme at the types checking
+    // The platform's invocation of each app binding that satisfies a
+    // requirement instantiates the binding's scheme at the types checking
     // solved for it.
     for (requirement_solutions, requirement_root_substs) |solution, subst| {
-        if (solution.outcome != .success or !solution.is_function) continue;
+        if (solution.outcome != .success) continue;
         const top_level = top_level_values.lookupByDef(solution.def) orelse continue;
-        const binding = switch (top_level.value) {
-            .procedure_binding => |binding| binding,
-            .const_ref => continue,
-        };
-        const body = top_level_procedure_bindings.get(binding).body;
-        const template = switch (body) {
-            .direct_template => |direct| switch (direct.template) {
-                .checked => |template| template,
-                .lifted, .synthetic => continue,
+        const Invocation = struct { template: canonical.ProcedureTemplateRef, invokes: PlatformRequirementEdge.Invoked };
+        const invocation: Invocation = switch (top_level.value) {
+            .procedure_binding => |binding| switch (top_level_procedure_bindings.get(binding).body) {
+                .direct_template => |direct| switch (direct.template) {
+                    .checked => |template| .{ .template = template, .invokes = .procedure },
+                    .lifted, .synthetic => continue,
+                },
+                // A binding that is not itself a procedure (`main! = run!`)
+                // is invoked through its entry wrapper, whose scheme is the
+                // binding's.
+                .callable_eval_template => |id| .{ .template = (wrappers.lookupByRoot(callable_eval_templates.get(id).root) orelse continue).template, .invokes = .entry_wrapper },
+                .checked_error => continue,
             },
-            // A binding that is not itself a procedure (`main! = run!`) is
-            // invoked through its entry wrapper, whose scheme is the
-            // binding's.
-            .callable_eval_template => |id| (wrappers.lookupByRoot(callable_eval_templates.get(id).root) orelse continue).template,
-            .checked_error => continue,
+            // A constant is read through its entry wrapper, whose scheme is
+            // the constant's: the literals its value converts are the
+            // wrapper's literal requirements.
+            .const_ref => |const_ref| blk: {
+                const root = switch (const_ref.owner) {
+                    .hoisted_root => |hoisted| hoisted.root,
+                    .top_level_binding => |binding| roots.lookupIdByPattern(binding.pattern) orelse continue,
+                };
+                break :blk .{ .template = (wrappers.lookupByRoot(root) orelse continue).template, .invokes = .entry_wrapper };
+            },
         };
+        const template = invocation.template;
         try collector.add(.{
             .key = .{ .requirement = .{
                 .requires_idx = solution.requires_idx,
                 .template = template.template,
-                .invokes = if (body == .callable_eval_template) .entry_wrapper else .procedure,
+                .invokes = invocation.invokes,
             } },
             .callee = .{ .template = template },
             .subst = plans.site_substitutions.items()[subst.start..][0..subst.len],
