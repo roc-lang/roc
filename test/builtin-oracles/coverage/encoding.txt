@@ -27,12 +27,17 @@ Encoding.Json.append_json_quoted_string heJsonDoc,heJsonScalars,jsonToStr
 Encoding.Json.append_json_string_byte heJsonDoc,heJsonScalars,jsonToStr
 Encoding.Json.append_json_string_bytes heJsonDoc,heJsonScalars,jsonToStr
 Encoding.Json.append_json_unicode_escape heJsonDoc,heJsonScalars,jsonToStr
+Encoding.Json.close_json_container heJsonDoc
+Encoding.Json.close_json_tag_object heJsonDoc
 Encoding.Json.consume_empty_json_object heJsonDoc
 Encoding.Json.dec_from_json_exponent_parts jsonToDec,jsonNumberPrefix
 Encoding.Json.dec_from_json_number jsonToDec,jsonNumberPrefix
 Encoding.Json.encode_bool - one-line delegate to JsonEncoding.encode_bool with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_bool is covered by heJsonDoc
 Encoding.Json.encode_dec - one-line delegate to JsonEncoding.encode_dec with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_dec is covered by heJsonScalars
-Encoding.Json.encode_dict - one-line delegate to JsonEncoding.encode_dict with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_dict is covered by heJsonDoc
+Encoding.Json.encode_dict_after_key - one-line delegate to JsonEncoding.encode_dict_after_key with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_dict_after_key is covered by heJsonDoc
+Encoding.Json.encode_dict_end - one-line delegate to JsonEncoding.encode_dict_end with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_dict_end is covered by heJsonDoc
+Encoding.Json.encode_dict_entry - one-line delegate to JsonEncoding.encode_dict_entry with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_dict_entry is covered by heJsonDoc
+Encoding.Json.encode_dict_start - one-line delegate to JsonEncoding.encode_dict_start with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_dict_start is covered by heJsonDoc
 Encoding.Json.encode_f32 - one-line delegate to JsonEncoding.encode_f32 with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_f32 is covered by heJsonScalars,jsonNumberPrefix
 Encoding.Json.encode_f64 - one-line delegate to JsonEncoding.encode_f64 with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_f64 is covered by heJsonScalars,jsonNumberPrefix
 Encoding.Json.encode_i128 - one-line delegate to JsonEncoding.encode_i128 with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_i128 is covered by heJsonDoc,heJsonScalars
@@ -41,20 +46,25 @@ Encoding.Json.encode_i32 - one-line delegate to JsonEncoding.encode_i32 with ide
 Encoding.Json.encode_i64 - one-line delegate to JsonEncoding.encode_i64 with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_i64 is covered by heJsonDoc,heJsonScalars
 Encoding.Json.encode_i8 - one-line delegate to JsonEncoding.encode_i8 with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_i8 is covered by heJsonDoc,heJsonScalars
 Encoding.Json.encode_json_number heJsonDoc,heJsonScalars
-Encoding.Json.encode_list - one-line delegate to JsonEncoding.encode_list with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_list is covered by heJsonDoc
+Encoding.Json.encode_list_end - one-line delegate to JsonEncoding.encode_list_end with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_list_end is covered by heJsonDoc
+Encoding.Json.encode_list_item - one-line delegate to JsonEncoding.encode_list_item with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_list_item is covered by heJsonDoc
+Encoding.Json.encode_list_start - one-line delegate to JsonEncoding.encode_list_start with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_list_start is covered by heJsonDoc
 Encoding.Json.encode_null - one-line delegate to JsonEncoding.encode_null with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_null is covered by heJsonDoc
-Encoding.Json.encode_record - one-line delegate to JsonEncoding.encode_record with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_record is covered by heJsonDoc
+Encoding.Json.encode_record_end - one-line delegate to JsonEncoding.encode_record_end with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_record_end is covered by heJsonDoc
+Encoding.Json.encode_record_field - one-line delegate to JsonEncoding.encode_record_field with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_record_field is covered by heJsonDoc
+Encoding.Json.encode_record_start - one-line delegate to JsonEncoding.encode_record_start with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_record_start is covered by heJsonDoc
 Encoding.Json.encode_str - one-line delegate to JsonEncoding.encode_str with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_str is covered by heJsonDoc,heJsonScalars,jsonToStr
-Encoding.Json.encode_tag - one-line delegate to JsonEncoding.encode_tag with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_tag is covered by heJsonDoc
-Encoding.Json.encode_tuple - one-line delegate to JsonEncoding.encode_tuple with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_tuple is covered by heJsonDoc
+Encoding.Json.encode_tag_end - one-line delegate to JsonEncoding.encode_tag_end with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_tag_end is covered by heJsonDoc
+Encoding.Json.encode_tag_payload - one-line delegate to JsonEncoding.encode_tag_payload with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_tag_payload is covered by heJsonDoc
+Encoding.Json.encode_tag_start - one-line delegate to JsonEncoding.encode_tag_start with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_tag_start is covered by heJsonDoc
+Encoding.Json.encode_tuple_end - one-line delegate to JsonEncoding.encode_tuple_end with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_tuple_end is covered by heJsonDoc
+Encoding.Json.encode_tuple_item - one-line delegate to JsonEncoding.encode_tuple_item with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_tuple_item is covered by heJsonDoc
+Encoding.Json.encode_tuple_start - one-line delegate to JsonEncoding.encode_tuple_start with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_tuple_start is covered by heJsonDoc
 Encoding.Json.encode_u128 - one-line delegate to JsonEncoding.encode_u128 with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_u128 is covered by heJsonDoc,heJsonScalars
 Encoding.Json.encode_u16 - one-line delegate to JsonEncoding.encode_u16 with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_u16 is covered by heJsonDoc,heJsonScalars
 Encoding.Json.encode_u32 - one-line delegate to JsonEncoding.encode_u32 with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_u32 is covered by heJsonDoc,heJsonScalars
 Encoding.Json.encode_u64 - one-line delegate to JsonEncoding.encode_u64 with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_u64 is covered by heJsonScalars
 Encoding.Json.encode_u8 - one-line delegate to JsonEncoding.encode_u8 with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.encode_u8 is covered by heJsonDoc,heJsonScalars
-Encoding.Json.finish_object_tag_payloads heJsonDoc
-Encoding.Json.finish_string_tag_payloads heJsonDoc,heJsonScalars,jsonToStr
-Encoding.Json.finish_tag_payload heJsonDoc
 Encoding.Json.hex_digit_byte heJsonDoc,heJsonScalars,jsonToStr
 Encoding.Json.invalid_json heJsonDoc
 Encoding.Json.is_json_digit heJsonDoc,heJsonScalars,jsonNumberPrefix,jsonToU64
@@ -70,9 +80,9 @@ Encoding.Json.json_dec_digits_are_zero jsonToDec,jsonNumberPrefix
 Encoding.Json.json_item_count heJsonDoc
 Encoding.Json.json_kind_description heJsonDoc,heJsonScalars,jsonNumberPrefix,jsonToU64
 Encoding.Json.json_value_kind heJsonDoc,heJsonScalars,jsonNumberPrefix,jsonToU64
-Encoding.Json.next_object_tag_payload heJsonDoc
-Encoding.Json.next_string_tag_payload heJsonDoc,heJsonScalars,jsonToStr
+Encoding.Json.next_json_part heJsonDoc
 Encoding.Json.normalize_json_dec_digits jsonToDec,jsonNumberPrefix
+Encoding.Json.open_json_container heJsonDoc
 Encoding.Json.parse heJsonDoc,heJsonScalars,jsonToDec,jsonToStr,jsonToU64,jsonNumberPrefix
 Encoding.Json.parse_bool - one-line delegate to JsonEncoding.parse_bool with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.parse_bool is covered by heJsonDoc
 Encoding.Json.parse_dec - one-line delegate to JsonEncoding.parse_dec with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.parse_dec is covered by jsonToDec,jsonNumberPrefix
@@ -102,7 +112,7 @@ Encoding.Json.parse_record_after_field_from_json heJsonDoc
 Encoding.Json.parse_record_field_from_json heJsonDoc
 Encoding.Json.parse_record_start_from_json heJsonDoc
 Encoding.Json.parse_str - one-line delegate to JsonEncoding.parse_str with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.parse_str is covered by heJsonDoc,heJsonScalars,jsonToStr
-Encoding.Json.parse_tag_union_from_json heJsonDoc
+Encoding.Json.parse_tag_start_from_json heJsonDoc
 Encoding.Json.parse_trailing_commas heJsonDoc
 Encoding.Json.parse_tuple_end - one-line delegate to JsonEncoding.parse_tuple_end with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.parse_tuple_end is covered by heJsonDoc
 Encoding.Json.parse_tuple_end_from_json heJsonDoc
@@ -116,26 +126,21 @@ Encoding.Json.parse_u32 - one-line delegate to JsonEncoding.parse_u32 with ident
 Encoding.Json.parse_u64 - one-line delegate to JsonEncoding.parse_u64 with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.parse_u64 is covered by jsonNumberPrefix,jsonToU64
 Encoding.Json.parse_u8 - one-line delegate to JsonEncoding.parse_u8 with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.parse_u8 is covered by heJsonDoc,jsonNumberPrefix
 Encoding.Json.parser_camel heJsonDoc
+Encoding.Json.separate_json_part heJsonDoc
 Encoding.Json.skip_json_object_key heJsonDoc
 Encoding.Json.skip_json_value heJsonDoc
 Encoding.Json.snake_to_camel heJsonDoc,heJsonScalars
 Encoding.Json.split_json_number_exponent jsonToDec,jsonNumberPrefix
 Encoding.Json.split_json_scalar_tail heJsonDoc,jsonNumberPrefix,jsonToU64
 Encoding.Json.split_json_string_tail heJsonDoc,heJsonScalars,jsonToStr
-Encoding.Json.start_object_tag_payloads heJsonDoc
-Encoding.Json.start_string_tag_payloads heJsonDoc,heJsonScalars,jsonToStr
 Encoding.Json.take_json_key heJsonScalars
 Encoding.Json.to_str heJsonDoc,heJsonScalars,jsonToStr
 Encoding.Json.to_str_try heJsonScalars,jsonNumberPrefix
 Encoding.Json.trim_json_dec_leading_zeros jsonToDec,jsonNumberPrefix
 Encoding.Json.upper_first_ascii heJsonDoc,heJsonScalars
-Encoding.Json.write_dict_entry heJsonDoc
-Encoding.Json.write_record_field heJsonDoc
-Encoding.Json.write_sequence_item heJsonDoc
 Encoding.Json.wrong_item_count heJsonDoc
 Encoding.Json.wrong_kind heJsonDoc,heJsonScalars
 Encoding.Json.wrong_number heJsonDoc,heJsonScalars,jsonNumberPrefix,jsonToU64
-Encoding.ParseTagUnionSpec.parse heJsonDoc
 F32.decode heCodecDispatch
 F32.encode heCodecDispatch
 F32.encoder_for heJsonScalars,jsonNumberPrefix
@@ -211,7 +216,10 @@ U8.parser_for heJsonDoc,heJsonScalars,jsonNumberPrefix
 # Encoding.JsonEncoding.allows_trailing_commas heJsonDoc
 # Encoding.JsonEncoding.encode_bool heJsonDoc
 # Encoding.JsonEncoding.encode_dec heJsonScalars
-# Encoding.JsonEncoding.encode_dict heJsonDoc
+# Encoding.JsonEncoding.encode_dict_after_key heJsonDoc
+# Encoding.JsonEncoding.encode_dict_end heJsonDoc
+# Encoding.JsonEncoding.encode_dict_entry heJsonDoc
+# Encoding.JsonEncoding.encode_dict_start heJsonDoc
 # Encoding.JsonEncoding.encode_f32 heJsonScalars,jsonNumberPrefix
 # Encoding.JsonEncoding.encode_f64 heJsonScalars,jsonNumberPrefix
 # Encoding.JsonEncoding.encode_i128 heJsonDoc,heJsonScalars
@@ -234,12 +242,20 @@ U8.parser_for heJsonDoc,heJsonScalars,jsonNumberPrefix
 # Encoding.JsonEncoding.encode_key_u32 heJsonScalars
 # Encoding.JsonEncoding.encode_key_u64 heJsonScalars
 # Encoding.JsonEncoding.encode_key_u8 heJsonScalars
-# Encoding.JsonEncoding.encode_list heJsonDoc
+# Encoding.JsonEncoding.encode_list_end heJsonDoc
+# Encoding.JsonEncoding.encode_list_item heJsonDoc
+# Encoding.JsonEncoding.encode_list_start heJsonDoc
 # Encoding.JsonEncoding.encode_null heJsonDoc
-# Encoding.JsonEncoding.encode_record heJsonDoc
+# Encoding.JsonEncoding.encode_record_end heJsonDoc
+# Encoding.JsonEncoding.encode_record_field heJsonDoc
+# Encoding.JsonEncoding.encode_record_start heJsonDoc
 # Encoding.JsonEncoding.encode_str heJsonDoc,heJsonScalars,jsonToStr
-# Encoding.JsonEncoding.encode_tag heJsonDoc
-# Encoding.JsonEncoding.encode_tuple heJsonDoc
+# Encoding.JsonEncoding.encode_tag_end heJsonDoc
+# Encoding.JsonEncoding.encode_tag_payload heJsonDoc
+# Encoding.JsonEncoding.encode_tag_start heJsonDoc
+# Encoding.JsonEncoding.encode_tuple_end heJsonDoc
+# Encoding.JsonEncoding.encode_tuple_item heJsonDoc
+# Encoding.JsonEncoding.encode_tuple_start heJsonDoc
 # Encoding.JsonEncoding.encode_u128 heJsonDoc,heJsonScalars
 # Encoding.JsonEncoding.encode_u16 heJsonDoc,heJsonScalars
 # Encoding.JsonEncoding.encode_u32 heJsonDoc,heJsonScalars
@@ -283,7 +299,9 @@ U8.parser_for heJsonDoc,heJsonScalars,jsonNumberPrefix
 # Encoding.JsonEncoding.parse_record_field heJsonDoc
 # Encoding.JsonEncoding.parse_record_start heJsonDoc
 # Encoding.JsonEncoding.parse_str heJsonDoc,heJsonScalars,jsonToStr
-# Encoding.JsonEncoding.parse_tag_union heJsonDoc
+# Encoding.JsonEncoding.parse_tag_end heJsonDoc
+# Encoding.JsonEncoding.parse_tag_payload heJsonDoc
+# Encoding.JsonEncoding.parse_tag_start heJsonDoc
 # Encoding.JsonEncoding.parse_tuple_end heJsonDoc
 # Encoding.JsonEncoding.parse_tuple_next heJsonDoc
 # Encoding.JsonEncoding.parse_tuple_start heJsonDoc
@@ -294,3 +312,4 @@ U8.parser_for heJsonDoc,heJsonScalars,jsonNumberPrefix
 # Encoding.JsonEncoding.parse_u8 heJsonDoc,jsonNumberPrefix
 # Encoding.JsonEncoding.rename_field heJsonDoc
 # Encoding.JsonEncoding.skip_record_field heJsonDoc
+# Encoding.JsonEncoding.unknown_tag heJsonDoc
