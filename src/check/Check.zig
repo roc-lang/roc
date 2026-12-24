@@ -57007,17 +57007,18 @@ fn methodNameMints(self: *Self, name: MethodNameId) Allocator.Error!?[]const Met
             },
         };
         self.scratch_method_mint_requirements.clearRetainingCapacity();
-        for (env.bindingSchemeCodecRequirementsForNode(binding.type_node_idx)) |requirement| {
+        const module = ModuleTypes.imported(env);
+        for (module.codecRequirements(binding.type_node_idx)) |requirement| {
             try self.scratch_method_mint_requirements.append(self.gpa, .{
                 .receiver = @fromBackingInt(@intCast(requirement.receiver_var)),
-                .constraint = env.types.getStaticDispatchConstraintAt(requirement.constraint_index),
+                .constraint = module.store().getStaticDispatchConstraintAt(requirement.constraint_index),
                 .requires_instantiation = false,
             });
         }
         try self.appendSchemeMintNames(
-            env,
-            &env.types,
-            ModuleEnv.varFrom(binding.type_node_idx),
+            module.names().idents,
+            module.store(),
+            module.varOf(binding.type_node_idx),
             self.scratch_method_mint_requirements.items,
             &binding_names,
         );
@@ -57145,7 +57146,7 @@ fn appendLocalSchemeMintNames(
             });
         }
     }
-    try self.appendSchemeMintNames(self.cir, self.types, root, self.scratch_method_mint_requirements.items, out);
+    try self.appendSchemeMintNames(self.cir.getIdentStoreConst(), self.types, root, self.scratch_method_mint_requirements.items, out);
 }
 
 /// Append the name of every constraint that instantiating the scheme rooted
@@ -57155,7 +57156,7 @@ fn appendLocalSchemeMintNames(
 /// receiver. Names are interned in the shared reachability identity domain.
 fn appendSchemeMintNames(
     self: *Self,
-    env: *const ModuleEnv,
+    idents: *const Ident.Store,
     store: *const types_mod.Store,
     root: Var,
     requirements: []const dispatch_evidence.SchemeRequirement,
@@ -57180,7 +57181,7 @@ fn appendSchemeMintNames(
         );
     }
     for (self.scratch_method_mint_params.items) |param| {
-        try out.append(self.gpa, try self.method_mint_names.internMethodIdent(env.getIdentStoreConst(), param.constraint.fn_name));
+        try out.append(self.gpa, try self.method_mint_names.internMethodIdent(idents, param.constraint.fn_name));
     }
 }
 
@@ -58158,8 +58159,8 @@ fn localValueMethodBinding(self: *Self, method_lookup: StaticDispatchMethodBindi
             .e_lookup_external, .e_lookup_associated_resolved => {
                 const def = self.hoistedCallableDefForExpr(self.cir, expr) orelse return true;
                 const def_pattern = def.module.store.getDef(def.def).pattern;
-                const def_types: *const types_mod.Store = if (def.module == self.cir) self.types else &def.module.types;
-                return def_types.resolveThroughAliases(ModuleEnv.varFrom(def_pattern)).desc.content.unwrapFunc() == null;
+                const def_types = self.typesOf(def.module);
+                return def_types.store().resolveThroughAliases(def_types.varOf(ModuleEnv.nodeIdxFrom(def_pattern))).desc.content.unwrapFunc() == null;
             },
             .e_lookup_associated_local, .e_lookup_associated, .e_lookup_required, .e_deferred_import_ref, .e_num, .e_frac_f32, .e_frac_f64, .e_dec, .e_dec_small, .e_num_from_numeral, .e_typed_int, .e_typed_frac, .e_typed_num_from_numeral, .e_str_segment, .e_str, .e_bytes_literal, .e_list, .e_empty_list, .e_tuple, .e_match, .e_if, .e_record, .e_empty_record, .e_block, .e_tag, .e_nominal, .e_nominal_external, .e_zero_argument_tag, .e_call, .e_binop, .e_unary_minus, .e_field_access, .e_method_call, .e_dispatch_call, .e_interpolation, .e_structural_eq, .e_structural_hash, .e_method_eq, .e_type_method_call, .e_type_dispatch_call, .e_tuple_access, .e_crash, .e_dbg, .e_expect_err, .e_expect, .e_ellipsis, .e_return, .e_break, .e_for, .e_run_low_level => return true,
         }
