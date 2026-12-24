@@ -21595,7 +21595,8 @@ record's descriptor as its `frame` operand: `frame_alloc` places that
 storage in the dynamic frame region beside the `frame` locals, sized by the
 descriptor, and the runtime's `roc_desc_closure_frame` builds the callable
 there. A record of variable type may hold reference-counted data, so its
-release is always placed.
+release is always placed. A later segment of an activation on a frame stack
+(Heap Frames) places no region, so its dynamic closures stay heap callables.
 
 Whether a dynamic record holds reference-counted data is known only at run
 time, from its descriptor's `contains_refcounted` flag, so a dynamic closure
