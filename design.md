@@ -35878,7 +35878,9 @@ slot. Consumers read the kind; they never derive it from the capture's binder,
 whose index is relative to the root's module rather than the storing module.
 A stored function does not store a lambda set,
 callable-set descriptor, call specialization id, erased ABI, capture layout,
-runtime tag, or LIR proc id.
+runtime tag, or LIR proc id. `shared_member` records the one fact about its
+evaluated callable set that a restore needs (Stored Functions Of Recursive
+Callable Sets).
 
 During compile-time evaluation, the direct LIR builder also produces temporary
 function result-store data. Storing a function result is scoped by `FnSet`
@@ -36020,6 +36022,50 @@ runtime program again whenever the evaluation's program had a compile-time root,
 and a procedure's identity renders its capture slots and those of every
 lambda-set member its signature names, so a cached procedure is never spliced
 into the program kind it was not built for.
+
+#### Stored Functions Of Recursive Callable Sets
+
+A function can hold earlier functions made by its own lambda:
+
+```roc
+or_else : Handler, Handler -> Handler
+or_else = |a, b| {
+	matches: |path| (b.matches)(path) or (a.matches)(path),
+	run: |path| if (b.matches)(path) (b.run)(path) else (a.run)(path),
+}
+```
+
+Where a program folds a list of handlers with `or_else`, the accumulator has
+one type, so the callable set of `matches` holds the lambda whose captured
+handler has that same set. The set is recursive, and its values hold boxes. If
+every stored function restored as a function of its own, a folded constant would
+instead have a type that spells out each step inside the next: twice as large
+for every step, since each step holds the one before it twice.
+
+So a constant's functions have the type they were evaluated at. A stored
+function records the member of the callable set it was read from
+(`ConstFn.shared_member`): the first function stored from the same member of
+the same set of the same root. The writer records it for the sets whose type is
+recursive, and for every set one of those reaches, since their types are part
+of it; it finds them in the root's const plans, whose cycles through a callable
+set are exactly those sets (`Writer.findSharedSets`). A root's recursive binding
+is not an edge of that graph, since it fills no slot of a restored function. A
+function of any other set records none, and restores as a function of its own,
+with its own captures' types.
+
+Monotype restores the functions of one shared member as one function: the
+member takes the place of the stored function in the restored context key, and
+the function is marked (`NestedFn.shared_member`). One function alone does not
+make one type, since each reference to a finished binding group is solved at an
+instantiation of its own. Lambda Solving therefore solves every reference to a
+shared member's group that one binding group makes at one instantiation
+(`Solver.sharedInstantiation`). The operands of all those references then meet
+the same capture slots, which closes the recursion. Two binding groups that
+restore one constant keep separate instantiations, as two references to any
+other function do.
+
+A call through such a value selects its function by discriminant and reads its
+captures through a box, exactly as when the program built the value at run time.
 
 Materialization records an active `(module, ConstNodeId, representation)` before
 descending into that node. The first exact graph back-edge reserves and uses a
