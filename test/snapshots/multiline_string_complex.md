@@ -269,6 +269,7 @@ value5 = {
 	],
 	d: (
 		0 - \\
+		,
 	),
 	e: !\\
 }
@@ -296,7 +297,7 @@ x = {
 				(p-assign (ident "#interp_0"))
 				(e-lookup-local
 					(p-assign (ident "value1"))))
-			(e-interpolation (constraint-fn-var 276) (dispatcher-var 16)
+			(e-interpolation (constraint-fn-var 271) (dispatcher-var 16)
 				(first
 					(e-literal (string "This is a string
 With multiple lines
@@ -312,7 +313,7 @@ With multiple lines
 				(p-assign (ident "#interp_1"))
 				(e-lookup-local
 					(p-assign (ident "value2"))))
-			(e-interpolation (constraint-fn-var 301) (dispatcher-var 26)
+			(e-interpolation (constraint-fn-var 294) (dispatcher-var 26)
 				(first
 					(e-literal (string "This is a string
 With multiple lines
@@ -341,14 +342,14 @@ With multiple lines
 							(e-string
 								(e-literal (string "multiline"))))))
 				(field (name "d")
-					(e-dispatch-call (method "minus") (constraint-fn-var 307)
+					(e-dispatch-call (method "minus") (constraint-fn-var 300)
 						(receiver
 							(e-runtime-error (tag "erroneous_value_expr")))
 						(args
 							(e-runtime-error (tag "erroneous_value_expr")))))
 				(field (name "e")
-					(e-call (constraint-fn-var 318)
-						(e-lookup-associated-resolved (source "Bool.not") (builtin) (target-node "20193") (target-def "20193"))
+					(e-call (constraint-fn-var 308)
+						(e-lookup-associated-resolved (source "Bool.not") (builtin))
 						(e-runtime-error (tag "erroneous_value_expr")))))))
 	(d-let
 		(p-assign (ident "x"))

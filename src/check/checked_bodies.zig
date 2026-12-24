@@ -965,8 +965,9 @@ pub const CheckedBodies = struct {
     pub fn quoteIsCustom(self: *const CheckedBodies, raw_node: u32) bool {
         const plan = self.env.quoteDispatchPlanForNode(@fromBackingInt(@intCast(raw_node))) orelse return false;
         return switch (plan.dispatchResolution()) {
-            .builtin_direct, .checked_error => false,
+            .builtin_direct => false,
             .custom_dispatch, .specialization_dispatch => true,
+            .checked_error => invariant("a checked-error quote literal reached a checked body"),
             .unresolved => invariant("an unresolved quote literal reached a checked body"),
         };
     }

@@ -1085,7 +1085,7 @@ pub fn encodeMetadata(retained: *Retained, result: *LirProgram.Result, compiled:
     program.result = result.*;
     defer result.* = program.result;
     const allocator = program.allocator;
-    var encoder = Encoder{ .allocator = allocator, .program = program, .link_names = true };
+    var encoder = Encoder{ .allocator = allocator, .program = program, .link_names = true, .link_templates = .exported };
     defer encoder.deinit();
     // Encoding copies these graph roots and edges into its owned result.
     var scratch = std.heap.ArenaAllocator.init(allocator);
@@ -1243,6 +1243,13 @@ const Encoder = struct {
     /// they do until its lowering finishes: a template's identity is then
     /// read from its procedure rather than hashed again.
     proc_identities: bool = false,
+    /// For a link's encoding that a unit exports (a needs list in an
+    /// export record, its function metadata) or encodes to find the
+    /// templates its object records (`recordExportedLinkTemplates`): every
+    /// template it names is noted as it is written
+    /// (`Program.noteLinkTemplate`), so the unit's records are exactly what
+    /// its encodings name.
+    link_templates: ?lower.LinkTemplateUse = null,
     bytes: std.ArrayList(u8) = .empty,
 
     fn deinit(self: *Encoder) void {
@@ -1309,6 +1316,7 @@ const Encoder = struct {
         try self.module(module_index);
         if (self.link_names) {
             const bytes = identity orelse self.program.templateIdentity(module_index, template, binding).bytes;
+            if (self.link_templates) |use| try self.program.noteLinkTemplate(module_index, template, .{ .bytes = bytes }, use);
             try self.bytes.appendSlice(self.allocator, &bytes);
             return;
         }
@@ -2349,12 +2357,37 @@ test "function unit metadata reads its callables, and Debug builds reject trunca
     try std.testing.expectError(error.InvalidMetadata, MetadataView.init(bytes.items));
 }
 
+/// Note every template of `program`'s unit that a link's encoding of one of
+/// the workers it exports names (`Program.noteLinkTemplate`), by encoding
+/// each as one is encoded and discarding the bytes. Every worker another
+/// unit imports is one of these, so another unit's encoding naming one of
+/// this unit's templates names it through such an encoding.
+pub fn recordExportedLinkTemplates(program: *Program) Allocator.Error!void {
+    var encoder = Encoder{ .allocator = program.allocator, .program = program, .link_names = true, .proc_identities = true, .link_templates = .collected };
+    defer encoder.deinit();
+    var index: usize = 0;
+    while (index < program.workers.items.len) : (index += 1) {
+        const record = program.workers.items[index];
+        if (record.imported or !record.lowered or !Program.exportableKind(record.key)) continue;
+        if (std.debug.runtime_safety and !program.result.store.getProcSpecImmediate(record.proc).exported) invariant("an exportable worker the unit lowered is not exported");
+        encoder.bytes.clearRetainingCapacity();
+        try encoder.worker(@fromBackingInt(@intCast(index)));
+    }
+}
+
+/// What an encoded needs list is for: an export record another unit reads,
+/// or a comparison of two lists within one lowering.
+pub const NeedsUse = enum { exported, compared };
+
 /// A worker's needs list (`tables.Needs`) as bytes another unit reads, in
 /// the encoding of a stored function's recipe: its types and workers named
 /// by module link identities, never by this lowering's ids or a checked
 /// snapshot that can change while the native object stays reusable. Caller frees.
-pub fn encodeNeeds(allocator: Allocator, program: *Program, needs: Tables.Needs) Allocator.Error![]const u8 {
-    var encoder = Encoder{ .allocator = allocator, .program = program, .link_names = true, .proc_identities = true };
+pub fn encodeNeeds(allocator: Allocator, program: *Program, needs: Tables.Needs, use: NeedsUse) Allocator.Error![]const u8 {
+    var encoder = Encoder{ .allocator = allocator, .program = program, .link_names = true, .proc_identities = true, .link_templates = switch (use) {
+        .exported => .exported,
+        .compared => null,
+    } };
     defer encoder.deinit();
     try encoder.word(needs.input_count);
     try encoder.word(@intCast(needs.recipes.len));
