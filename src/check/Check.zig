@@ -33383,6 +33383,20 @@ const Expected = struct {
         };
     }
 
+    /// The expectation of an expression whose annotation is erroneous, which
+    /// declares no type: everything but the annotation.
+    fn withoutAnnotation(self: Expected) Expected {
+        return .{
+            .annotation = null,
+            .expected_type = self.expected_type,
+            .contextual_type = self.contextual_type,
+            .branch_result = self.branch_result,
+            .branch_target = self.branch_target,
+            .comptime_condition_warnings = self.comptime_condition_warnings,
+            .hoist_position = self.hoist_position,
+        };
+    }
+
     fn withMaterializedAnnotation(self: Expected, expected_type: ExpectedType) Expected {
         return .{
             .annotation = null,
@@ -35380,14 +35394,6 @@ const ExprCheckFrame = struct {
                 .annotation = self.annotation,
                 .binding_pattern = self.binding_pattern,
             });
-            // An erroneous annotation declares no type, so the definition's
-            // right-hand side becomes the runtime error even when the
-            // relation never met the annotation's error (design.md "Every
-            // Rejection Is Explicit Recovery").
-            const annotation_erroneous = if (self.annotation) |annotation_idx|
-                checker.cir.store.getAnnotation(annotation_idx).erroneous
-            else
-                false;
             // An annotation-only or hosted declaration has no body, whatever
             // its annotation says, so it has no executable value to retire:
             // every reference to one with an erroneous annotation is already
@@ -35395,9 +35401,14 @@ const ExprCheckFrame = struct {
             // declaration the platform's hosted section maps.
             const expr_kind = checker.cir.store.exprKind(self.expr_idx);
             const names_value = expr_kind != .e_anno_only and expr_kind != .e_hosted_lambda;
-            if (names_value and (!annotation_result.isEstablished() or annotation_erroneous)) {
-                // Suppression by an erroneous annotation does not establish
-                // the relation either; its executable value must be retired.
+            // An erroneous annotation of a value is never related to it
+            // (`beginExprCheckFrame`).
+            std.debug.assert(!names_value or self.annotation == null or
+                !checker.cir.store.getAnnotation(self.annotation.?).erroneous);
+            if (names_value and !annotation_result.isEstablished()) {
+                // Suppression by an error in the expected type does not
+                // establish the relation either; the executable value must be
+                // retired.
                 // The diagnostic belongs to checking, but later stages need an
                 // explicit executable value. End-of-check poisoning replaces this
                 // expression with a runtime error while the binding retains the
@@ -35416,12 +35427,10 @@ const ExprCheckFrame = struct {
                 // child. The kept wrapper's checked type is the annotation's, so
                 // this requires an annotation that itself declares a function; a
                 // wrapper whose function shape came only from a `_` hole filled by
-                // the erroneous body has no declared callable type, and neither
-                // does an annotation that is itself erroneous (for example, one
-                // naming an undeclared type). Other annotated values are the
-                // executable boundary and must themselves become the runtime error.
-                const is_method_callable = !annotation_erroneous and
-                    isFunctionDef(&checker.cir.store, self.expr_idx) and
+                // the erroneous body has no declared callable type. Other
+                // annotated values are the executable boundary and must
+                // themselves become the runtime error.
+                const is_method_callable = isFunctionDef(&checker.cir.store, self.expr_idx) and
                     checker.varIsFunctionType(anno_vars.anno_var_backup) and
                     checker.exprDefinesMethod(self.expr_idx);
                 if (names_value and !is_method_callable) {
@@ -35436,10 +35445,9 @@ const ExprCheckFrame = struct {
                 _ = try checker.unify(self.expr_var_raw, backup, env);
             } else {
                 // The expression is error-free, so a suppressed relation means
-                // the annotation itself is erroneous (for example, it names a
-                // recursive alias or an undeclared type). The annotation gives
-                // the expression no instantiable type, so the expression must
-                // itself become the runtime error.
+                // the expected type is erroneous. It gives the expression no
+                // instantiable type, so the expression must itself become the
+                // runtime error.
                 if (names_value and annotation_result == .suppressed_by_error) {
                     try checker.markErroneousValueExpr(self.expr_idx);
                 }
@@ -35451,6 +35459,15 @@ const ExprCheckFrame = struct {
         }
 
         if (self.mb_anno_vars == null) {
+            if (self.annotation) |annotation_idx| {
+                // The annotation is erroneous and declares no type. The body
+                // was checked without it, so nothing the body solved is
+                // related to it; the expression itself is the runtime error,
+                // whose checked type is the annotation's.
+                std.debug.assert(checker.cir.store.getAnnotation(annotation_idx).erroneous);
+                try checker.markErroneousValueExpr(self.expr_idx);
+                _ = try checker.unify(self.expr_var_raw, ModuleEnv.varFrom(annotation_idx), env);
+            }
             if (try checker.varReachesError(self.expr_var)) {
                 try checker.markErroneousValueExpr(self.expr_idx);
                 checker.call_operand_type_error_exprs.items[nodeSlot(self.expr_idx)] = true;
@@ -35659,11 +35676,17 @@ fn beginExprCheckFrame(
 
     // Materialize an annotation once at the expression frame that owns it.
     // `mb_anno_vars` and `nested_expected` already hold the values for an
-    // expression with neither an annotation nor an expected type.
-    if (expr == .e_closure) {
-        frame.expr_var = expr_var_raw;
-    } else if (expected.annotation) |annotation_idx| {
-        const took_over = try self.takeOverRetainedAnnotation(annotation_idx, env);
+    // expression with neither an annotation nor an expected type. An
+    // annotation whose generated type is erroneous declares no type, so its
+    // body is checked as if unannotated and nothing the body solves is
+    // related to the annotation (design.md "Every Rejection Is Explicit
+    // Recovery"); the frame retires the expression once it is checked, and
+    // only the retired expression takes the annotation's type. An
+    // annotation-only or hosted declaration has no body to check apart from
+    // its annotation and no value to retire, so it keeps the annotation.
+    var took_over = false;
+    const materialized_annotation: ?CIR.Annotation.Idx = if (expr == .e_closure) null else if (expected.annotation) |annotation_idx| blk: {
+        took_over = try self.takeOverRetainedAnnotation(annotation_idx, env);
         if (!took_over) try self.generateAnnotationType(annotation_idx, env);
         if (self.bounding_annotation == annotation_idx) {
             self.bounding_annotation = null;
@@ -35671,6 +35694,16 @@ fn beginExprCheckFrame(
         }
         try self.recordPredeclaredBodySlots(annotation_idx);
         frame.annotation = annotation_idx;
+        if (!self.cir.store.getAnnotation(annotation_idx).erroneous or
+            expr == .e_anno_only or expr == .e_hosted_lambda) break :blk annotation_idx;
+        frame.nested_expected = expected.withoutAnnotation();
+        break :blk null;
+    } else null;
+    if (expr == .e_closure) {
+        frame.expr_var = expr_var_raw;
+    } else if (frame.annotation != null and materialized_annotation == null) {
+        frame.expr_var = try self.fresh(env, expr_region);
+    } else if (materialized_annotation) |annotation_idx| {
         const anno_var = ModuleEnv.varFrom(annotation_idx);
         const anno_backup = if (took_over)
             self.retainedAnnotationBackup(annotation_idx) orelse try self.expectedTypeBackup(anno_var, env)
@@ -35687,7 +35720,7 @@ fn beginExprCheckFrame(
             .var_ = anno_var,
             .context = .type_annotation,
         }).withBranchResult(anno_var, .annotated);
-    } else if (expected.expected_type) |expected_type| {
+    } else if (frame.nested_expected.expected_type) |expected_type| {
         const expected_backup = try self.expectedTypeBackup(expected_type.var_, env);
         frame.expr_var = try self.fresh(env, expr_region);
         frame.mb_anno_vars = AnnoVars{
@@ -35696,7 +35729,7 @@ fn beginExprCheckFrame(
             .backup_shared = expected_backup.shared,
             .context = expected_type.context,
         };
-        frame.nested_expected = expected.withBranchResult(expected_type.var_, .inferred);
+        frame.nested_expected = frame.nested_expected.withBranchResult(expected_type.var_, .inferred);
     } else {
         frame.expr_var = expr_var_raw;
     }
