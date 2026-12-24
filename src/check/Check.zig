@@ -6111,7 +6111,10 @@ const SharedVariableSearch = struct {
             // A dispatch inside `owner` has a candidate around it.
             if (checker.dispatchSiteCandidates(instantiation.constraint_fn_var)) |site| {
                 const frames = checker.candidate_frame_patterns.items[site.start..][0..site.len];
-                if (std.mem.findScalar(CIR.Pattern.Idx, frames, owner) != null) continue;
+                const inside = for (frames) |frame| {
+                    if (frame == owner) break true;
+                } else false;
+                if (inside) continue;
             }
             try reached.put(checker.gpa, method, {});
         }
