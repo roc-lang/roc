@@ -30049,7 +30049,11 @@ generates constraints per statement:
   operation's `may_runtime_uniqueness_check_args` and its `consume_args` (a
   count query only reads a count, so a borrow held across it adds no holder),
   or an owned argument at a position of
-  a direct callee whose signature's `checked_params` names it. A procedure's
+  a direct callee whose signature's `checked_params` names it. An operation
+  solved through its borrowed-result variant (`list_sublist`, which
+  `List.drop_last` and its relatives become) checks its list only as the
+  consuming form, so its list is a checked consume exactly when its result is
+  demanded; the masks are solved again after every round of demands. A procedure's
   `checked_params` is the least fixpoint of its parameters whose unit reaches,
   through pure same-value aliases, a checked operand of its body or a checked
   argument position of a direct callee; an external procedure's mask is the

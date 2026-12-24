@@ -17755,6 +17755,9 @@ const MutationCrossingFixture = struct {
 
     const Consume = union(enum) {
         reserve,
+        /// `list_sublist`, whose returned result is owned, so the slice
+        /// consumes the list at its runtime uniqueness check.
+        sublist,
         call: LIR.LirProcSpecId,
     };
 
@@ -17780,6 +17783,13 @@ const MutationCrossingFixture = struct {
                 .target = grown,
                 .op = .list_reserve,
                 .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_reserve.rcEffect()),
+                .args = try f.span(&.{ list, spare }),
+                .next = use_elem,
+            } }, .test_fixture),
+            .sublist => try f.store.addCFStmt(.{ .assign_low_level = .{
+                .target = grown,
+                .op = .list_sublist,
+                .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_sublist.rcEffect()),
                 .args = try f.span(&.{ list, spare }),
                 .next = use_elem,
             } }, .test_fixture),
@@ -17828,6 +17838,45 @@ test "RC item borrow stays borrowed when its list is read after the checked cons
     try f.run();
     try f.expectRc(fixture.list, 1, 1, 0);
     try f.expectRc(fixture.elem, 0, 0, 0);
+}
+
+test "RC item borrow read after an owned slice of its list retains the item" {
+    // A slice runs as its borrowing variant unless its result is owned; the
+    // returned slice is, so it consumes the list at its uniqueness check,
+    // where a live item borrow would make it copy.
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const fixture, _ = try MutationCrossingFixture.build(&f, .sublist, false);
+    try f.run();
+    try testing.expectEqual(LIR.LowLevel.list_sublist, f.reachableLowLevelAssign(fixture.grown).op);
+    try f.expectRc(fixture.list, 0, 0, 0);
+    try f.expectRc(fixture.elem, 1, 1, 0);
+}
+
+test "RC item borrow read after a call whose callee returns a slice of its list retains the item" {
+    // The callee returns a slice of its parameter, as a call to
+    // `List.drop_last` does, so the slice consumes the parameter at its
+    // uniqueness check and the callee's signature marks it checked.
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const param = try f.local(f.list_str);
+    const range = try f.local(.i64);
+    const slice = try f.local(f.list_str);
+    const callee_ret = try f.ret(slice);
+    const sublist = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = slice,
+        .op = .list_sublist,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_sublist.rcEffect()),
+        .args = try f.span(&.{ param, range }),
+        .next = callee_ret,
+    } }, .test_fixture);
+    const callee_body = try f.assignI64(range, 0, sublist);
+    const callee = try f.addProc(&.{param}, callee_body, f.list_str);
+    const fixture, const caller = try MutationCrossingFixture.build(&f, .{ .call = callee }, false);
+    _ = try insert(&f.store, &f.layouts, .{ .roots = &.{caller} });
+    try testing.expectEqual(@as(u16, 1), f.store.getProcSpecImmediate(callee).rc_checked_params);
+    try f.expectRc(fixture.list, 0, 0, 0);
+    try f.expectRc(fixture.elem, 1, 1, 0);
 }
 
 test "RC item borrow stays borrowed across a consume that checks no count" {
