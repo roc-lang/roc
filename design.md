@@ -9822,10 +9822,11 @@ context variables (`NominalDecl.formals`, the last `flags.context_len` of
 them), and its template application, built when the declaration is
 generated, lists the context variables themselves after its header's. An
 instance of a body-local declaration's template shares the context variables
-rather than copying them (`typeDeclTemplateContext`), and so does the scheme predeclared from a local function's annotation that
-names the type (`collectEnclosingRigidVars`), so every application
-inside the body means the body's own variables, and an application inside the
-declaration's own backing lists them too. Opening an application's backing
+rather than copying them (`typeDeclTemplateContext`), and so does the scheme
+predeclared from a local function's annotation that names the type
+(`collectEnclosingRigidVars`), so every application inside the body means the
+body's own variables, and an application inside the declaration's own backing
+lists them too. Opening an application's backing
 substitutes its trailing arguments for the context formals by variable, as it
 substitutes its declared arguments for the declared formals, and so does
 instantiating a method of the declaration for a dispatch on an application,
@@ -9887,8 +9888,8 @@ evidence selects methods of the type, which are local procedures of the
 declaring module. Method lookup across checked views therefore returns a
 local procedure target of an imported module like any other target
 (`lookupCheckedMethodTarget`); the target names its declaring module by
-checked-module digest (`LocalProcedureMethodTarget.module`), and both backends build the procedure in that
-module, from the declaration context of the call instance of the declaring
+checked-module digest (`LocalProcedureMethodTarget.module`), and both backends
+build the procedure in that module, from the declaration context of the call instance of the declaring
 function whose dictionaries the caller is building, or of the instance a
 scheme handing the requirement on instantiates it at (Sealed Result Rows),
 while reading the

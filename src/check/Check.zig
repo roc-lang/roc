@@ -775,9 +775,9 @@ retainable_generation_shared_roots: std.ArrayListUnmanaged(Var) = .empty,
 /// scheme's identity slots, in `appendPredeclaredUseFreshVars` layout. Reclaimed
 /// once no pending or waiting use remains.
 predeclared_use_fresh_vars: std.ArrayListUnmanaged(Var) = .empty,
-/// Dispatch uses of an annotated method whose body has not generated its
-/// annotation yet. Each is recorded against the method's own scheme when that
-/// body generates its annotation (`recordPredeclaredBodySlots`).
+/// Uses of an annotated method whose body has not generated its annotation
+/// yet. Each is recorded against the method's own scheme when that body
+/// generates its annotation (`recordPredeclaredBodySlots`).
 waiting_predeclared_uses: std.ArrayListUnmanaged(WaitingPredeclaredUse) = .empty,
 /// Uses of a predeclared scheme whose binding has not published its own
 /// scheme yet. Each is related to the published scheme by the boundary that
@@ -790,8 +790,8 @@ predeclared_relation_vars: std.ArrayListUnmanaged(Var) = .empty,
 /// The block-local (`s_decl`) analogue of `predeclared_scheme_vars`, keyed by
 /// pattern and live from the local def's predeclaration until its statement
 /// finishes: a method of a body-local type is predeclared when its block is
-/// entered, any other function when its own statement is reached. The value is the def's annotation,
-/// whose `predeclared_slots` entry holds the scheme.
+/// entered, any other function when its own statement is reached. The value is
+/// the def's annotation, whose `predeclared_slots` entry holds the scheme.
 predeclared_local_annotations: collections.DenseMapUnmanaged(CIR.Pattern.Idx, CIR.Annotation.Idx) = .empty,
 /// Methods of the types declared in the blocks being checked whose own
 /// statements are not checked yet, by pattern. A method checked earlier can
