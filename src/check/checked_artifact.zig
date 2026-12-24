@@ -23955,9 +23955,9 @@ fn literalRequirementTypeIdentity(
 /// The part of an open literal requirement type's identity its fields and row
 /// variables do not say: which of the module's own records and tag unions it
 /// holds. A requirement forwarded out of a scope keeps each of them that the
-/// instantiation does not change (`SubstitutionReach`). Two row nodes of one scope can have the same labels and the same row
-/// variable, and a use of the scope gives each a type of its own (design.md
-/// "Methods On Open Rows").
+/// instantiation does not change (`SubstitutionReach`). Two row nodes of one
+/// scope can have the same labels and the same row variable, and a use of the
+/// scope gives each a type of its own (design.md "Methods On Open Rows").
 const RequirementRows = struct {
     allocator: Allocator,
     store: *const CheckedTypeStore,
@@ -43059,8 +43059,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0x1C, 0xB2, 0x31, 0x39, 0x19, 0xBE, 0xC0, 0xC1, 0xBE, 0xDD, 0xD5, 0x63, 0x6F, 0x88, 0x7D, 0xA3,
-        0x1C, 0x1C, 0x0E, 0x13, 0xCE, 0x92, 0xEA, 0x33, 0xB2, 0xD1, 0x2B, 0x24, 0x6D, 0xAD, 0xFF, 0x1F,
+        0x9C, 0xAF, 0x82, 0x85, 0xB6, 0xDE, 0xB3, 0x82, 0xDF, 0xE7, 0xB9, 0xBA, 0x90, 0xEF, 0xC8, 0x09,
+        0x27, 0xD8, 0xE5, 0x17, 0x3E, 0x9D, 0x07, 0xDB, 0x21, 0xBD, 0xC5, 0x90, 0xE8, 0x1D, 0xE6, 0x26,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }

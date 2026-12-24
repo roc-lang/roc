@@ -1129,7 +1129,7 @@ pub const Program = struct {
     /// `frameScheme` of each scheme asked about, and `workerRowNodes` of each
     /// worker.
     frame_schemes: std.AutoHashMapUnmanaged(FrameSchemeKey, *const FrameScheme) = .empty,
-    worker_row_nodes: std.AutoHashMapUnmanaged(WorkerId, []const CheckedRowNode) = .empty,
+    worker_row_nodes: collections.DenseMapUnmanaged(WorkerId, []const CheckedRowNode) = .empty,
     /// `Builder.convert`'s conversions under one worker scope environment.
     scope_conversions: ScopeConversions = .{},
     /// The Builtin module, found on first use (`builtinModule`).
