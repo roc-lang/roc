@@ -419,7 +419,7 @@ pub const Constants = struct {
     ///      recording whether a kept root reads their binding, and checked
     ///      artifacts listing the value-form expressions their bodies keep.
     /// 194: procedure templates record whether their scheme holds an
-    ///      uncommitted tag tail and list their signature's closed row nodes,
+    ///      uncommitted tag tail and list their signature's named row nodes,
     ///      and generalized local scopes record whether their scheme holds an
     ///      uncommitted tag tail.
     /// 199: combines the 198 entry with the 194 entry above.

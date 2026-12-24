@@ -421,6 +421,17 @@ const padded_record_function_values_stdout =
     \\
 ;
 
+const polymorphic_value_nominal_instances_stdout =
+    \\2 4 7
+    \\2 <pad 2> 4 <pad 4> 7 { w: 7, z: "z" }
+    \\1pad2 3pad4
+    \\((<pad 2>, 2), 2) ((<pad 4>, 4), 4) (({ w: 7, z: "z" }, 7), 7)
+    \\red <color> other Green
+    \\(2, "<pad 2>")
+    \\2<pad 2> 4<pad 4> 5{ w: 5, z: 1 }
+    \\
+;
+
 const local_scheme_row_nodes_stdout =
     \\<color> Red <id> { id: 3 }
     \\1pad2 3pad43pad4 1pad2 3pad4 1pad2 3pad43pad4
@@ -2137,6 +2148,14 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "echo platform: a local function's uses give its records whole types (dev, --specialize=yes)", .backend = .dev, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_scheme_row_nodes.roc", .stdout_exact = local_scheme_row_nodes_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a local function's uses give its records whole types (size, --specialize=yes)", .backend = .size, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_scheme_row_nodes.roc", .stdout_exact = local_scheme_row_nodes_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a local function's uses give its records whole types (speed, --specialize=yes)", .backend = .speed, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_scheme_row_nodes.roc", .stdout_exact = local_scheme_row_nodes_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a polymorphic value's instance keeps the nominal type of its use (interpreter, --specialize=no)", .backend = .interpreter, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/polymorphic_value_nominal_instances.roc", .stdout_exact = polymorphic_value_nominal_instances_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a polymorphic value's instance keeps the nominal type of its use (dev, --specialize=no)", .backend = .dev, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/polymorphic_value_nominal_instances.roc", .stdout_exact = polymorphic_value_nominal_instances_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a polymorphic value's instance keeps the nominal type of its use (size, --specialize=no)", .backend = .size, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/polymorphic_value_nominal_instances.roc", .stdout_exact = polymorphic_value_nominal_instances_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a polymorphic value's instance keeps the nominal type of its use (speed, --specialize=no)", .backend = .speed, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/polymorphic_value_nominal_instances.roc", .stdout_exact = polymorphic_value_nominal_instances_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a polymorphic value's instance keeps the nominal type of its use (interpreter, --specialize=yes)", .backend = .interpreter, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/polymorphic_value_nominal_instances.roc", .stdout_exact = polymorphic_value_nominal_instances_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a polymorphic value's instance keeps the nominal type of its use (dev, --specialize=yes)", .backend = .dev, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/polymorphic_value_nominal_instances.roc", .stdout_exact = polymorphic_value_nominal_instances_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a polymorphic value's instance keeps the nominal type of its use (size, --specialize=yes)", .backend = .size, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/polymorphic_value_nominal_instances.roc", .stdout_exact = polymorphic_value_nominal_instances_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a polymorphic value's instance keeps the nominal type of its use (speed, --specialize=yes)", .backend = .speed, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/polymorphic_value_nominal_instances.roc", .stdout_exact = polymorphic_value_nominal_instances_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a padded nominal keeps its declared order (interpreter, --specialize=yes)", .backend = .interpreter, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/boxy_padded_records/main.roc", .stdout_exact = boxy_padded_records_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a padded nominal keeps its declared order (size, --specialize=yes)", .backend = .size, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/boxy_padded_records/main.roc", .stdout_exact = boxy_padded_records_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a padded nominal keeps its declared order (speed, --specialize=yes)", .backend = .speed, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/boxy_padded_records/main.roc", .stdout_exact = boxy_padded_records_stdout } } },

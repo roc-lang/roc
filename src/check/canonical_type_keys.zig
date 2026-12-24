@@ -392,10 +392,16 @@ pub const TypeWriter = struct {
     /// Enumerate a callable and its explicit relations under one fresh
     /// numbering, retaining only scratch capacity between schemes. The walk
     /// also notes whether it reached an uncommitted tag tail
-    /// (`lastSchemeHeldUncommittedTagTail`).
+    /// (`lastSchemeHeldUncommittedTagTail`) and two rows ending in one
+    /// variable (`lastSchemeRepeatedRowTail`).
     pub fn identityVarsFromScheme(self: *TypeWriter, root: Var, relation_roots: []const Var) Allocator.Error![]Var {
         self.inspector.resetDigest();
-        self.inspector.adapter.saw_uncommitted_tag_tail = false;
+        const adapter = &self.inspector.adapter;
+        adapter.saw_uncommitted_tag_tail = false;
+        adapter.saw_repeated_row_tail = false;
+        adapter.row_tails.clearRetainingCapacity();
+        adapter.note_row_tails = true;
+        defer adapter.note_row_tails = false;
         try self.inspector.writeVar(root);
         for (relation_roots) |relation_root| try self.inspector.writeVar(relation_root);
         return self.inspector.allocator.dupe(Var, self.inspector.identity_variables.items);
@@ -405,6 +411,13 @@ pub const TypeWriter = struct {
     /// tag tail a scheme quantifies (design.md "Uncommitted Tag Tails").
     pub fn lastSchemeHeldUncommittedTagTail(self: *const TypeWriter) bool {
         return self.inspector.adapter.saw_uncommitted_tag_tail;
+    }
+
+    /// Whether the last `identityVarsFromScheme` walk reached two records or
+    /// tag unions whose rows end in one variable (design.md "Methods On Open
+    /// Rows").
+    pub fn lastSchemeRepeatedRowTail(self: *const TypeWriter) bool {
+        return self.inspector.adapter.saw_repeated_row_tail;
     }
 
     /// Enumerate ordinary structure without following identity constraints.
@@ -560,6 +573,12 @@ const SourceAdapter = struct {
     /// tail a scheme quantifies (`SealedTypeView.uncommittedTagTail`), which
     /// a scheme walk reports (`TypeWriter.identityVarsFromScheme`).
     saw_uncommitted_tag_tail: bool = false,
+    /// Whether the walk notes the variables rows end in, as a scheme walk
+    /// does: `row_tails` holds those it reached, and `saw_repeated_row_tail`
+    /// is whether it reached one at two rows.
+    note_row_tails: bool = false,
+    row_tails: std.ArrayList(Var) = .empty,
+    saw_repeated_row_tail: bool = false,
     rank_scratch: base.TextRankCache,
     text_ranks: []const u32 = &.{},
     fields: std.ArrayList(RecordFieldForKey) = .empty,
@@ -587,6 +606,7 @@ const SourceAdapter = struct {
 
     fn deinit(self: *SourceAdapter) void {
         self.rank_scratch.deinit();
+        self.row_tails.deinit(self.allocator);
         self.fields.deinit(self.allocator);
         self.tags.deinit(self.allocator);
         self.field_sort_scratch.deinit(self.allocator);
@@ -800,6 +820,17 @@ const SourceAdapter = struct {
         return tail;
     }
 
+    /// Note that a row ends in the variable `tail_var`, for a scheme walk.
+    fn noteRowTail(self: *SourceAdapter, tail_var: Var) Allocator.Error!void {
+        if (!self.note_row_tails or self.saw_repeated_row_tail) return;
+        const tail = self.store.resolveVar(tail_var).var_;
+        if (std.mem.findScalar(Var, self.row_tails.items, tail) != null) {
+            self.saw_repeated_row_tail = true;
+        } else {
+            try self.row_tails.append(self.allocator, tail);
+        }
+    }
+
     fn appendRecordFields(self: *SourceAdapter, range: types.RecordField.SafeMultiList.Range) Allocator.Error!void {
         const slice = self.store.getRecordFieldsSlice(range);
         for (slice.items(.name), slice.items(.presence)) |name, presence| {
@@ -898,6 +929,7 @@ const SourceAdapter = struct {
             try self.child(sink, type_var);
         }
         if (tail) |tail_var| {
+            try self.noteRowTail(tail_var);
             try self.child(sink, tail_var);
         } else {
             try tag(sink, .empty_record);
@@ -936,6 +968,7 @@ const SourceAdapter = struct {
             for (args) |arg| try self.child(sink, arg);
         }
         if (tail) |tail_var| {
+            try self.noteRowTail(tail_var);
             try self.child(sink, tail_var);
         } else {
             try tag(sink, .empty_tag_union);

@@ -953,7 +953,7 @@ fn nodeParamInfo(
                 errdefer allocator.free(bound);
                 for (subst, bound) |checked_ty, *ty| ty.* = try convertIn(program, env, checked_ty);
                 const root = program.module(local_module).bodies().exprType(local.expr);
-                const at = try program.schemeAtUse(local_module, vars, templates.scopeClosedRowNodes(&scope), root, params, bound, try nodeCallable(program, env, node, call_fn));
+                const at = try program.schemeAtUse(local_module, vars, templates.scopeNamedRowNodes(&scope), root, params, bound, try nodeCallable(program, env, node, call_fn));
                 return .{
                     .module = local_module,
                     .params = params,
@@ -969,7 +969,7 @@ fn nodeParamInfo(
             const alias_module = program.moduleByKey(alias.module).index;
             const alias_scope: struct {
                 vars: []const checked.CheckedTypeId,
-                closed_row_nodes: []const checked.CheckedTypeId,
+                named_row_nodes: []const checked.CheckedTypeId,
                 root: checked.CheckedTypeId,
                 params: []const static_dispatch.EvidenceParamRecord,
             } = switch (alias.binding) {
@@ -985,7 +985,7 @@ fn nodeParamInfo(
                     const wrapper_template = templates.templates.items()[@backingInt(wrapper.template)];
                     break :blk .{
                         .vars = lower.poolSlice(checked.CheckedTypeId, templates.scheme_vars_pool.items(), wrapper_template.scheme_vars),
-                        .closed_row_nodes = templates.templateClosedRowNodes(&wrapper_template),
+                        .named_row_nodes = templates.templateNamedRowNodes(&wrapper_template),
                         .root = template.checked_fn_root,
                         .params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), wrapper_template.evidence_params),
                     };
@@ -996,7 +996,7 @@ fn nodeParamInfo(
                     const scope = templates.dispatch_scopes.items()[@backingInt(scope_id)];
                     break :blk .{
                         .vars = lower.poolSlice(checked.CheckedTypeId, templates.scheme_vars_pool.items(), scope.scheme_vars),
-                        .closed_row_nodes = templates.scopeClosedRowNodes(&scope),
+                        .named_row_nodes = templates.scopeNamedRowNodes(&scope),
                         .root = program.module(alias_module).bodies().exprType(local.lookup),
                         .params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), scope.evidence_params),
                     };
@@ -1007,7 +1007,7 @@ fn nodeParamInfo(
             const bound = try allocator.alloc(TypeId, subst.len);
             errdefer allocator.free(bound);
             for (subst, bound) |checked_ty, *ty| ty.* = try convertIn(program, env, checked_ty);
-            const at = try program.schemeAtUse(alias_module, alias_scope.vars, alias_scope.closed_row_nodes, alias_scope.root, alias_scope.params, bound, try nodeCallable(program, env, node, call_fn));
+            const at = try program.schemeAtUse(alias_module, alias_scope.vars, alias_scope.named_row_nodes, alias_scope.root, alias_scope.params, bound, try nodeCallable(program, env, node, call_fn));
             return .{
                 .module = alias_module,
                 .params = alias_scope.params,

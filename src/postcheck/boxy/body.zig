@@ -682,8 +682,8 @@ const AliasStep = struct {
     module: ModuleIndex,
     lookup: ExprId,
     vars: []const checked.CheckedTypeId,
-    /// The closed row nodes of the alias's scheme.
-    closed_row_nodes: []const checked.CheckedTypeId = &.{},
+    /// The named row nodes of the alias's scheme.
+    named_row_nodes: []const checked.CheckedTypeId = &.{},
     params: []const static_dispatch.EvidenceParamRecord,
     literal_requirements: []const checked.LiteralRequirement = &.{},
     /// The alias's function type over `vars`, which relates them to a use
@@ -6213,7 +6213,7 @@ pub const Builder = struct {
         const scheme = try self.localScheme(scope_id);
         const declared: lower.DeclaredScheme = .{
             .scheme = scheme,
-            .scope = try self.program.rowScope(self.module, self.env.vars, scheme.scheme_vars, scheme.closed_row_nodes, self.bodies().exprType(local.expr), scheme.params),
+            .scope = try self.program.rowScope(self.module, self.env.vars, scheme.scheme_vars, scheme.named_row_nodes, self.bodies().exprType(local.expr), scheme.params),
         };
         const instance = try self.instantiateLocal(&declared, .{ .vars = self.env.vars, .bound = self.env.bound }, .{ .use_ty = use_ty, .subst = self.siteSubstitution(expr_id) });
         const evidence = self.view.view.static_dispatch_plans.siteEvidence(expr_id) orelse &.{};
@@ -6859,7 +6859,7 @@ pub const Builder = struct {
         const scheme = try self.localScheme(scope_id);
         const declared: lower.DeclaredScheme = .{
             .scheme = scheme,
-            .scope = try self.program.rowScope(self.module, outer.vars, scheme.scheme_vars, scheme.closed_row_nodes, self.bodies().exprType(lambda_expr), scheme.params),
+            .scope = try self.program.rowScope(self.module, outer.vars, scheme.scheme_vars, scheme.named_row_nodes, self.bodies().exprType(lambda_expr), scheme.params),
         };
         const context = self.localParamContext(scheme, try self.instantiateLocal(&declared, outer, .{ .use_ty = use_ty, .subst = self.siteSubstitution(use), .through_requirements = true }));
         const dicts = try self.localSchemeDictionaries(scheme, context, evidence, null);
@@ -9113,7 +9113,7 @@ pub const Builder = struct {
             .module = module,
             .lookup = lookup,
             .vars = lower.poolSlice(checked.CheckedTypeId, templates.scheme_vars_pool.items(), scope.scheme_vars),
-            .closed_row_nodes = templates.scopeClosedRowNodes(&scope),
+            .named_row_nodes = templates.scopeNamedRowNodes(&scope),
             .params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), scope.evidence_params),
             .literal_requirements = templates.scopeLiteralRequirements(&scope),
         };
@@ -9134,7 +9134,7 @@ pub const Builder = struct {
             .module = module_index,
             .lookup = template.forwarded_lookup.get() orelse invariant("a method's alias binding is not an exact procedure alias"),
             .vars = lower.poolSlice(checked.CheckedTypeId, templates.scheme_vars_pool.items(), wrapper_template.scheme_vars),
-            .closed_row_nodes = templates.templateClosedRowNodes(&wrapper_template),
+            .named_row_nodes = templates.templateNamedRowNodes(&wrapper_template),
             .params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), wrapper_template.evidence_params),
             .literal_requirements = templates.templateLiteralRequirements(&wrapper_template),
             .fn_ty = template.checked_fn_root,
@@ -9184,7 +9184,7 @@ pub const Builder = struct {
     /// scheme takes the whole type at its position there.
     fn aliasParamContext(self: *Builder, alias_step: AliasStep, bound: []const TypeId, call_fn: TypeId) Allocator.Error!ParamContext {
         const root = alias_step.fn_ty orelse self.program.module(alias_step.module).bodies().exprType(alias_step.lookup);
-        const at = try self.program.schemeAtUse(alias_step.module, alias_step.vars, alias_step.closed_row_nodes, root, alias_step.params, bound, call_fn);
+        const at = try self.program.schemeAtUse(alias_step.module, alias_step.vars, alias_step.named_row_nodes, root, alias_step.params, bound, call_fn);
         return .{ .module = alias_step.module, .params = alias_step.params, .env = at.env, .row_nodes = at.row_nodes };
     }
 

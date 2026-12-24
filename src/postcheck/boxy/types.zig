@@ -872,8 +872,8 @@ pub const Store = struct {
 
     /// A memoized conversion, and whether the type reaches a record or tag
     /// union whose row ends in an uncommitted tail, which a scope can name as
-    /// a closed row node (`Converter.pushFrame`). Such a type
-    /// converts the same only in scopes that name no record or tag union.
+    /// a row node (`Converter.pushFrame`). Such a type converts the same only
+    /// in scopes that name no record or tag union.
     const ClosedMemo = struct { ty: TypeId, reaches_row_node: bool };
 
     /// A checked type under an environment that carries `Env.positions`.
@@ -1340,9 +1340,8 @@ pub const Store = struct {
         return id;
     }
 
-    /// The scheme position `ty` is a row node at, when it is a closed record
-    /// or tag union whose row ends in a quantified uncommitted tail of the
-    /// scope it was converted in (`tail_node_of`).
+    /// The scheme position `ty` is a row node at, when it is a named one of
+    /// the scope it was converted in (`tail_node_of`).
     pub fn tailNode(self: *const Store, ty: TypeId) ?u32 {
         return self.tail_node_of.get(ty);
     }
@@ -1596,10 +1595,10 @@ pub const Converter = struct {
         const results = &scratch.results;
         const pending = &scratch.pending;
         // Whether each converted child reaches a record or tag union a scope
-        // can name as a closed row node, parallel to `results`.
+        // can name as a named row node, parallel to `results`.
         const reaches = &scratch.reaches;
 
-        // A scope that names closed row nodes converts a type holding one to
+        // A scope that names named row nodes converts a type holding one to
         // the node's marked type or to the use's whole value, so a type
         // reaching one is shared only between scopes that name none.
         var shared: ?bool = null;
@@ -1634,7 +1633,7 @@ pub const Converter = struct {
             reaches.shrinkRetainingCapacity(frame.results_start);
             pending.shrinkRetainingCapacity(frame.pending_start);
             // A type with no identity variables converts the same under
-            // every environment that names no closed row node it reaches.
+            // every environment that names no named row node it reaches.
             const memo: Store.ClosedMemo = .{ .ty = built, .reaches_row_node = built_reaches };
             if (frame.identity_variables == false and (!built_reaches or try self.namesNoRow(env, &shared))) {
                 try self.store.closed_memo.put(allocator, .{ .module = frame.module, .ty = frame.ty }, memo);
@@ -1670,7 +1669,7 @@ pub const Converter = struct {
 
     /// Whether `env` names no record or tag union, so it converts every
     /// identity-free type as every other such environment does, decided on
-    /// first need into `shared`. A scope's closed row nodes are the only
+    /// first need into `shared`. A scope's named row nodes are the only
     /// records and tag unions an environment names (`tailNodeAt`), bound to
     /// a `variable` node in the scope itself and to the use's whole value in
     /// an instantiation.
@@ -1686,12 +1685,11 @@ pub const Converter = struct {
         return names_none;
     }
 
-    /// The position of the closed row node `env` binds at `index`, if it
+    /// The position of the named row node `env` binds at `index`, if it
     /// binds one: a scheme position holding the checked record or tag union
-    /// whose row ends in a quantified uncommitted tail
-    /// (`Program.templateScope`), bound to a `variable` node, the one the
-    /// converting scope names that position by. Such a record or tag union
-    /// converts to its closed type marked with that position
+    /// itself (`Program.templateScope`), bound to a `variable` node, the one
+    /// the converting scope names that position by. Such a record or tag
+    /// union converts to its own type marked with that position
     /// (`Store.tailNode`). An instantiation binds the position to the use's
     /// whole value, which the record or tag union converts to.
     fn tailNodeAt(self: Converter, env: Env, index: usize) ?u32 {
@@ -1705,7 +1703,7 @@ pub const Converter = struct {
         };
     }
 
-    /// The position `ty` is a closed row node at in `env`'s scope, if it is
+    /// The position `ty` is a named row node at in `env`'s scope, if it is
     /// one (`tailNodeAt`).
     fn tailNodeOf(self: Converter, module: ModuleIndex, ty: checked.CheckedTypeId, env: Env) ?u32 {
         const index = env.lookupIndex(module, ty) orelse return null;
@@ -1722,13 +1720,13 @@ pub const Converter = struct {
 
     /// The node for `ty` when it needs no children converted first.
     /// `reaches` says whether the node reaches a record or tag union a
-    /// scope can name as a closed row node (`ClosedMemo`).
+    /// scope can name as a named row node (`ClosedMemo`).
     fn leaf(self: Converter, module: ModuleIndex, ty: checked.CheckedTypeId, env: Env, shared: *?bool, reaches: *bool) Allocator.Error!Leaf {
         reaches.* = false;
         if (env.lookupIndex(module, ty)) |index| {
-            // A closed row node of the scope converts as its own structure.
+            // A named row node of the scope converts as its own structure.
             if (self.tailNodeAt(env, index) == null) {
-                // A closed row node an instantiation binds to the use's
+                // A named row node an instantiation binds to the use's
                 // whole value: the scope names the record or tag union.
                 reaches.* = switch (self.modules.get(env.module).types().payload(env.vars[index])) {
                     .record, .tag_union => true,
@@ -1848,16 +1846,22 @@ pub const Converter = struct {
     }
 
     /// A variable the converting scope does not bind: it seals to its row
-    /// default or its numeric default (`CheckedTypePayload.variableSealsToRowDefault`).
+    /// default or its numeric default (`CheckedTypePayload.variableSealsToRowDefault`),
+    /// or, for a row tail its requirements leave no default, to the empty row
+    /// of its kind (`checked.RowTail`).
     fn sealVariable(self: Converter, variable: checked.CheckedTypeVariable) Allocator.Error!TypeId {
         if (try self.sealNumericDefault(variable)) |numeric| return numeric;
         if (variable.row_default) |row_default| return switch (row_default) {
             .empty_record => try self.store.emptyRecord(),
             .empty_tag_union => try self.store.emptyTagUnion(),
         };
-        // An unconstrained variable no scope binds has no values reachable at
-        // it; its type is the empty tag union, as every other strategy gives it.
-        return try self.store.emptyTagUnion();
+        return switch (variable.row_tail) {
+            .held_record, .uncommitted_record => try self.store.emptyRecord(),
+            // An unconstrained variable no scope binds has no values reachable
+            // at it; its type is the empty tag union, as every other strategy
+            // gives it.
+            .ordinary, .bounded, .held_tag_union => try self.store.emptyTagUnion(),
+        };
     }
 
     fn pushFrame(self: Converter, frames: *std.ArrayList(Frame), pending: *std.ArrayList(Child), results_start: usize, module: ModuleIndex, ty: checked.CheckedTypeId, composite: @FieldType(Leaf, "composite")) Allocator.Error!void {

@@ -350,30 +350,32 @@ pub const SealedTypeView = struct {
             .flex => {
                 const flex = type_store.flexAt(desc_idx);
                 const variable_facts = checked_artifact.flexVariableFacts(env, flex, flags.bounded_row_ext);
+                const row_default = self.rowDefault(var_, .{ .flex = flex });
                 return .{ .flex = .{
                     .name = if (flex.name) |name| checked_artifact.checkedVariableNameText(env, name) else null,
                     .constraints = .{ .sealed = .{ .constraints = type_store.sliceStaticDispatchConstraints(flex.constraints), .names = self.sealedNames() } },
                     .numeric_default_phase = variable_facts.numeric_default_phase,
-                    .row_default = self.rowDefault(var_, .{ .flex = flex }),
+                    .row_default = row_default,
                     .row_default_discharges_constraints = variable_facts.row_default_discharges_constraints,
                     .row_tail = if (variable_facts.bounded_row_ext)
                         .bounded
                     else if (flags.uncommitted_record_tail)
                         .uncommitted_record
                     else
-                        .ordinary,
+                        self.heldRowTail(var_, row_default),
                 } };
             },
             .rigid => {
                 const rigid = type_store.rigidAt(desc_idx);
                 const variable_facts = checked_artifact.rigidVariableFacts(env, rigid);
+                const row_default = self.rowDefault(var_, .{ .rigid = rigid });
                 return .{ .rigid = .{
                     .name = checked_artifact.checkedVariableNameText(env, rigid.name),
                     .constraints = .{ .sealed = .{ .constraints = type_store.sliceStaticDispatchConstraints(rigid.constraints), .names = self.sealedNames() } },
                     .numeric_default_phase = variable_facts.numeric_default_phase,
-                    .row_default = self.rowDefault(var_, .{ .rigid = rigid }),
+                    .row_default = row_default,
                     .row_default_discharges_constraints = variable_facts.row_default_discharges_constraints,
-                    .row_tail = if (variable_facts.bounded_row_ext) .bounded else .ordinary,
+                    .row_tail = if (variable_facts.bounded_row_ext) .bounded else self.heldRowTail(var_, row_default),
                 } };
             },
             .alias => {
@@ -444,9 +446,23 @@ pub const SealedTypeView = struct {
     /// The row default of the variable `var_` whose content is `content`,
     /// from the row-tail positions publication reached it through.
     fn rowDefault(self: SealedTypeView, var_: Var, content: types.Content) ?RowDefault {
+        return checked_artifact.checkedRowDefaultForContent(self.env, content, self.rowTailCandidate(var_));
+    }
+
+    /// The row default the positions publication reached `var_` through offer.
+    fn rowTailCandidate(self: SealedTypeView, var_: Var) ?RowDefault {
         const var_facts = self.facts(var_);
-        const candidate: ?RowDefault = if (var_facts.record_tail) .empty_record else if (var_facts.tag_tail) .empty_tag_union else null;
-        return checked_artifact.checkedRowDefaultForContent(self.env, content, candidate);
+        return if (var_facts.record_tail) .empty_record else if (var_facts.tag_tail) .empty_tag_union else null;
+    }
+
+    /// The kind of row tail the variable `var_` is when it is neither bounded
+    /// nor uncommitted, whose row default is `row_default`.
+    fn heldRowTail(self: SealedTypeView, var_: Var, row_default: ?RowDefault) checked_artifact.RowTail {
+        if (row_default != null) return .ordinary;
+        return switch (self.rowTailCandidate(var_) orelse return .ordinary) {
+            .empty_record => .held_record,
+            .empty_tag_union => .held_tag_union,
+        };
     }
 };
 

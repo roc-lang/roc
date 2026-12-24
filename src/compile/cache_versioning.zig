@@ -74,7 +74,7 @@ const checked_reports_layout: [32]u8 = check.rootLayoutVersionHash(check.Checked
 /// evidence parameters recording the edge that hands a captured codec
 /// requirement on, an alias-bound dispatch edge's among them, private codec
 /// instances whose copies of a template's variables the ambiguity rule does
-/// not judge, procedure templates' closed row nodes, and compile-time roots
+/// not judge, procedure templates' named row nodes, and compile-time roots
 /// the checked-value writer completes when they read only constants it
 /// completes. It rejects every earlier format, including the independent
 /// version 19 through 51 formats.
@@ -118,7 +118,11 @@ const checked_reports_layout: [32]u8 = check.rootLayoutVersionHash(check.Checked
 /// tuple through nominal wrappers inline, with its own recursive slots boxed.
 /// Version 71 stores a separate base lookup per pattern root and preserves
 /// the payload scheme of a destructuring alias across field-kind judgment.
-const checked_envelope_version: u32 = 71;
+/// Version 72 lists the named row nodes of generalized local scopes as of
+/// procedure templates, open ones with another's labels and row variable
+/// among them; marks a row tail that holds method requirements; and types a
+/// polymorphic constant's instance at the nominal types its use has.
+const checked_envelope_version: u32 = 72;
 
 /// Version of the canonicalized-module envelope: its magic, header layout, and
 /// body order and alignment. Version 5 rejects builtin-conflicting import

@@ -1236,6 +1236,14 @@ pub const EvidenceTargetInstantiation = union(enum(u8)) {
     /// unpinned dispatcher. The node carries no substitution; specialization
     /// relates the target's scheme to this callable.
     derived_from_callable: CheckedTypeId,
+
+    /// The target's function type at the edge, where the edge instantiates it.
+    pub fn callableType(self: EvidenceTargetInstantiation) ?CheckedTypeId {
+        return switch (self) {
+            .monomorphic => null,
+            .callable, .alias, .derived_from_callable => |ty| ty,
+        };
+    }
 };
 
 /// Producer-authored source of a target's own evidence vector.

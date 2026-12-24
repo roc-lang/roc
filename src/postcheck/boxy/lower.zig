@@ -673,11 +673,11 @@ pub const Worker = struct {
     /// scheme position of the hidden descriptor that describes it as a
     /// whole, as the instantiation has it (a nominal type a caller supplied,
     /// or the plain record or tag union): design.md "Methods On Open Rows".
-    /// A template worker's positions are the last of `scheme_vars`. A closed row node's
-    /// checked entry is the record or tag union itself, which the worker's
-    /// scope converts to its closed type marked with the position
-    /// (`Store.tailNode`); an open one's is its row variable's, so
-    /// conversion never names it. Only descriptors read either.
+    /// A template worker's positions are the last of `scheme_vars`. A named
+    /// row node's checked entry is the record or tag union itself, which the
+    /// worker's scope converts to its own type marked with the position
+    /// (`Store.tailNode`); any other's is its row variable's, so conversion
+    /// never names it. Only descriptors read either.
     ///
     /// A lambda worker's are its creator's, then its own scheme's
     /// (`LocalScheme.row_nodes`), whose positions are the last its own scheme
@@ -900,8 +900,8 @@ pub const SchemeKinds = struct {
 /// its runtime evidence-parameter indices.
 pub const LocalScheme = struct {
     scheme_vars: []const checked.CheckedTypeId,
-    /// The scope's closed row nodes (`DispatchRefScope.closed_row_nodes`).
-    closed_row_nodes: []const checked.CheckedTypeId = &.{},
+    /// The scope's named row nodes (`DispatchRefScope.named_row_nodes`).
+    named_row_nodes: []const checked.CheckedTypeId = &.{},
     dictionaries: []const u32,
     /// The scope's evidence-parameter records, by parameter index.
     params: []const static_dispatch.EvidenceParamRecord = &.{},
@@ -917,7 +917,7 @@ pub const LocalScheme = struct {
     /// and stored like a monomorphic one, though it stays a link of the
     /// evidence chain (`Program.lambdaWorker`).
     pub fn isEmpty(self: *const LocalScheme) bool {
-        return self.scheme_vars.len == 0 and self.closed_row_nodes.len == 0 and self.dictionaries.len == 0 and self.literal_requirements.len == 0;
+        return self.scheme_vars.len == 0 and self.named_row_nodes.len == 0 and self.dictionaries.len == 0 and self.literal_requirements.len == 0;
     }
 };
 
@@ -2170,16 +2170,16 @@ pub const Program = struct {
             if (sealed_dispatcher) continue;
             try dictionary_params.append(self.arena.allocator(), @intCast(index));
         }
-        // Each closed row node of the signature (design.md "Methods On Open
+        // Each named row node of the signature (design.md "Methods On Open
         // Rows"), which checking publishes
-        // (`CheckedProcedureTemplate.closed_row_nodes`), takes a scheme
+        // (`CheckedProcedureTemplate.named_row_nodes`), takes a scheme
         // position after the variables, holding the checked record or tag
-        // union itself, so it converts to its closed type marked with that
+        // union itself, so it converts to its own type marked with that
         // position. An importing unit reads the same list.
         const real_count = scheme_vars.items.len;
-        const closed_row_nodes = templates.templateClosedRowNodes(&template);
-        if (std.debug.runtime_safety) try self.assertClosedRowNodes(module_index, template.checked_fn_root, evidence_params, checked_scheme_vars, sealed_slots, closed_row_nodes);
-        try scheme_vars.appendSlice(self.arena.allocator(), closed_row_nodes);
+        const named_row_nodes = templates.templateNamedRowNodes(&template);
+        if (std.debug.runtime_safety) try self.assertNamedRowNodes(module_index, template.checked_fn_root, evidence_params, checked_scheme_vars, sealed_slots, named_row_nodes);
+        try scheme_vars.appendSlice(self.arena.allocator(), named_row_nodes);
         const bound = try self.arena.allocator().alloc(TypeId, scheme_vars.items.len);
         for (bound, 0..) |*slot, index| slot.* = try self.store.variable(@intCast(index));
         const env: types.Env = .{ .module = module_index, .vars = scheme_vars.items, .bound = bound };
@@ -2196,7 +2196,7 @@ pub const Program = struct {
             kind_roots[1 + 2 * index] = try self.converter().convert(module_index, param.callable_ty, env);
             kind_roots[2 + 2 * index] = try self.converter().convert(module_index, param.dispatcher_ty, env);
         }
-        const row_nodes = try self.collectRowNodes(kind_roots, .{ .variables = 0, .closed = @intCast(real_count), .open = @intCast(scheme_vars.items.len) });
+        const row_nodes = try self.collectRowNodes(kind_roots, .{ .variables = 0, .named = @intCast(real_count), .open = @intCast(scheme_vars.items.len) });
         for (row_nodes) |node| {
             if (self.store.tailNode(node.ty) != null) continue;
             const row = self.rowVariableOf(node.ty);
@@ -2412,14 +2412,14 @@ pub const Program = struct {
     }
 
     /// Where a scope's own positions are: its variables from `variables` up
-    /// to `closed`, its closed row nodes from there up to `open`, and its
-    /// open ones after them. Positions before `variables` are its creator's.
-    const ScopePositions = struct { variables: u32, closed: u32, open: u32 };
+    /// to `named`, its named row nodes from there up to `open`, and its
+    /// other ones after them. Positions before `variables` are its creator's.
+    const ScopePositions = struct { variables: u32, named: u32, open: u32 };
 
     /// The row nodes of the scope at `positions` that `roots` reach: the
     /// records and tag unions whose rows end in one of its variables, in the
     /// order a walk first reaches them, each given the next position from
-    /// `positions.open`, and its closed row nodes at the positions they are
+    /// `positions.open`, and its named row nodes at the positions they are
     /// marked with (`Store.tailNode`, `Worker.row_nodes`).
     fn collectRowNodes(self: *Program, roots: []const TypeId, positions: ScopePositions) Allocator.Error![]const RowNode {
         var found: std.ArrayList(RowNode) = .empty;
@@ -2436,19 +2436,20 @@ pub const Program = struct {
         while (pending.pop()) |ty| {
             if ((try seen.getOrPut(self.allocator, ty)).found_existing) continue;
             const start = pending.items.len;
-            if (self.store.tailNode(ty)) |position| {
-                if (position >= positions.closed) try found.append(self.arena.allocator(), .{ .index = position, .ty = ty });
+            const named_position = self.store.tailNode(ty);
+            if (named_position) |position| {
+                if (position >= positions.named) try found.append(self.arena.allocator(), .{ .index = position, .ty = ty });
             }
             switch (self.store.get(ty)) {
                 .record => |record| {
-                    if (record.ext.get()) |ext| if (self.rowVariableIn(ext, positions)) {
+                    if (record.ext.get()) |ext| if (named_position == null and self.rowVariableIn(ext, positions)) {
                         try found.append(self.arena.allocator(), .{ .index = positions.open + open, .ty = ty });
                         open += 1;
                     };
                     for (self.store.fieldSpan(record.fields)) |field| try pending.append(self.allocator, field.ty);
                 },
                 .tag_union => |tag_union| {
-                    if (tag_union.ext) |ext| if (self.rowVariableIn(ext, positions)) {
+                    if (tag_union.ext) |ext| if (named_position == null and self.rowVariableIn(ext, positions)) {
                         try found.append(self.arena.allocator(), .{ .index = positions.open + open, .ty = ty });
                         open += 1;
                     };
@@ -2472,7 +2473,7 @@ pub const Program = struct {
     /// Whether the row tail `ext` is a variable of the scope at `positions`.
     fn rowVariableIn(self: *const Program, ext: TypeId, positions: ScopePositions) bool {
         return switch (self.store.get(ext)) {
-            .variable => |index| index >= positions.variables and index < positions.closed,
+            .variable => |index| index >= positions.variables and index < positions.named,
             .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .function => false,
         };
     }
@@ -2491,23 +2492,23 @@ pub const Program = struct {
         const scope = view.view.checked_procedure_templates.dispatch_scopes.items()[@backingInt(scope_id)];
         const scheme = try self.localScheme(module_index, scope_id);
         const root = view.bodies().exprType(scope.checked_expr);
-        if (std.debug.runtime_safety) try self.assertClosedRowNodes(module_index, root, scheme.params, scheme.scheme_vars, &.{}, scheme.closed_row_nodes);
+        if (std.debug.runtime_safety) try self.assertNamedRowNodes(module_index, root, scheme.params, scheme.scheme_vars, &.{}, scheme.named_row_nodes);
 
         const declared = try self.arena.allocator().create(DeclaredScheme);
-        declared.* = .{ .scheme = scheme, .scope = try self.rowScope(module_index, creator_worker.scheme_vars, scheme.scheme_vars, scheme.closed_row_nodes, root, scheme.params) };
+        declared.* = .{ .scheme = scheme, .scope = try self.rowScope(module_index, creator_worker.scheme_vars, scheme.scheme_vars, scheme.named_row_nodes, root, scheme.params) };
         try self.declared_schemes.put(self.allocator, key, declared);
         return declared;
     }
 
     /// The scheme of root type `root` with the variables `own_vars`, closed
-    /// row nodes `closed_row_nodes` and evidence parameters `params`, as a
+    /// row nodes `named_row_nodes` and evidence parameters `params`, as a
     /// scope inside the one whose positions are `creator_vars`.
     pub fn rowScope(
         self: *Program,
         module_index: ModuleIndex,
         creator_vars: []const checked.CheckedTypeId,
         own_vars: []const checked.CheckedTypeId,
-        closed_row_nodes: []const checked.CheckedTypeId,
+        named_row_nodes: []const checked.CheckedTypeId,
         root: checked.CheckedTypeId,
         params: []const static_dispatch.EvidenceParamRecord,
     ) Allocator.Error!RowScope {
@@ -2515,10 +2516,10 @@ pub const Program = struct {
         defer scope_vars.deinit(self.allocator);
         try scope_vars.appendSlice(self.allocator, creator_vars);
         try scope_vars.appendSlice(self.allocator, own_vars);
-        const closed: u32 = @intCast(scope_vars.items.len);
+        const named: u32 = @intCast(scope_vars.items.len);
         // A record or tag union the creator's signature shares is the
         // creator's row node, which this scope names it by.
-        for (closed_row_nodes) |node| {
+        for (named_row_nodes) |node| {
             if (std.mem.findScalar(checked.CheckedTypeId, creator_vars, node) == null) try scope_vars.append(self.allocator, node);
         }
         const generic = try self.genericBound(scope_vars.items.len);
@@ -2531,7 +2532,7 @@ pub const Program = struct {
             roots[1 + 2 * index] = try self.converter().convert(module_index, param.callable_ty, env);
             roots[2 + 2 * index] = try self.converter().convert(module_index, param.dispatcher_ty, env);
         }
-        const row_nodes = try self.collectRowNodes(roots, .{ .variables = @intCast(creator_vars.len), .closed = closed, .open = @intCast(scope_vars.items.len) });
+        const row_nodes = try self.collectRowNodes(roots, .{ .variables = @intCast(creator_vars.len), .named = named, .open = @intCast(scope_vars.items.len) });
         for (row_nodes) |node| {
             if (self.store.tailNode(node.ty) != null) continue;
             const row = self.rowVariableOf(node.ty);
@@ -2557,7 +2558,7 @@ pub const Program = struct {
         self: *Program,
         module_index: ModuleIndex,
         vars: []const checked.CheckedTypeId,
-        closed_row_nodes: []const checked.CheckedTypeId,
+        named_row_nodes: []const checked.CheckedTypeId,
         root: checked.CheckedTypeId,
         params: []const static_dispatch.EvidenceParamRecord,
         bound: []const TypeId,
@@ -2565,7 +2566,7 @@ pub const Program = struct {
     ) Allocator.Error!UseEnv {
         const plain: UseEnv = .{ .env = .{ .module = module_index, .vars = vars, .bound = bound }, .row_nodes = &.{} };
         if (params.len == 0) return plain;
-        const scope = try self.rowScope(module_index, &.{}, vars, closed_row_nodes, root, params);
+        const scope = try self.rowScope(module_index, &.{}, vars, named_row_nodes, root, params);
         if (scope.row_nodes.len == 0) return plain;
         const captured = try self.allocator.alloc(Related, scope.row_nodes.len);
         defer self.allocator.free(captured);
@@ -2579,7 +2580,7 @@ pub const Program = struct {
     }
 
     /// The own scheme of generalized-local scope `scope_id` of
-    /// `module_index`: its quantified variables, closed row nodes and runtime
+    /// `module_index`: its quantified variables, named row nodes and runtime
     /// evidence parameters.
     pub fn localScheme(self: *Program, module_index: ModuleIndex, scope_id: checked.DispatchScopeId) Allocator.Error!LocalScheme {
         const templates = self.module(module_index).view.checked_procedure_templates;
@@ -2589,7 +2590,7 @@ pub const Program = struct {
         for (dictionaries, 0..) |*dictionary, index| dictionary.* = @intCast(index);
         return .{
             .scheme_vars = templates.scopeSchemeVars(&scope),
-            .closed_row_nodes = templates.scopeClosedRowNodes(&scope),
+            .named_row_nodes = templates.scopeNamedRowNodes(&scope),
             .dictionaries = dictionaries,
             .params = evidence_params,
             .literal_requirements = templates.scopeLiteralRequirements(&scope),
@@ -2605,10 +2606,10 @@ pub const Program = struct {
         return generic;
     }
 
-    /// Debug check that the closed row nodes checking published for the
+    /// Debug check that the named row nodes checking published for the
     /// signature `root` with `evidence_params` are those a walk of it finds
-    /// (`checked.ClosedRowNodeWalk`).
-    fn assertClosedRowNodes(
+    /// (`checked.NamedRowNodeWalk`).
+    fn assertNamedRowNodes(
         self: *Program,
         module_index: ModuleIndex,
         root: checked.CheckedTypeId,
@@ -2617,7 +2618,7 @@ pub const Program = struct {
         sealed_slots: []const u32,
         published: []const checked.CheckedTypeId,
     ) Allocator.Error!void {
-        var walk: checked.ClosedRowNodeWalk = .{ .allocator = self.allocator, .types = self.module(module_index).types().* };
+        var walk: checked.NamedRowNodeWalk = .{ .allocator = self.allocator, .types = self.module(module_index).types().* };
         defer walk.deinit();
         var found: std.ArrayList(checked.CheckedTypeId) = .empty;
         defer found.deinit(self.allocator);
@@ -3694,7 +3695,7 @@ pub const Program = struct {
         return try self.rewriteTypeWithRowNodes(self.allocator, ty, .{ .dense = bound }, null, &.{}, .strip);
     }
 
-    /// Whether a rewritten closed row node keeps its position
+    /// Whether a rewritten named row node keeps its position
     /// (`Store.tailNode`).
     const TailNodes = enum { keep, strip };
 
@@ -4903,7 +4904,7 @@ pub const Program = struct {
                 // it is read: it is the compile-time root of the constant at
                 // the instance's closed type.
                 if (requirement.site.kind == .constant_instance) {
-                    const ty = try self.converter().convert(target_worker.module, requirement.ty, .{ .module = target_worker.module, .vars = target_worker.scheme_vars, .bound = bound });
+                    const ty = try self.typeAtUse(target_worker.module, requirement.ty, .{ .module = target_worker.module, .vars = target_worker.scheme_vars, .bound = bound }, target_worker.generic_row_nodes);
                     const instance = try self.constantInstance(requirement.site, ty) orelse
                         invariant("a polymorphic constant is read at a closed instance no compile-time root evaluates");
                     return try self.rootThunkEntry(instance.module, instance.root, ty);

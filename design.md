@@ -7692,13 +7692,16 @@ the result (`CheckedProcedureTemplate.uncommitted_tag_tail`,
 its own (an entry wrapper of an expression, statement, hoisted or literal
 root) records that instead (`TemplateTagTail.no_scheme`), since no scheme
 walk speaks for its signature. A template that holds one, that has no
-scheme of its own, or that seals an uncommitted record tail (Sealed Result
-Rows), has its signature walked once more at publication for its closed row
-nodes, in the order Boxy gives them scheme positions
-(`CheckedProcedureTemplate.closed_row_nodes`, by `ClosedRowNodeWalk`); no
+scheme of its own, that seals an uncommitted record tail (Sealed Result
+Rows), or two of whose rows end in one variable (which the same walk notes,
+`CheckedProcedureTemplate.repeats_row_tail`), has its signature walked once
+more at publication for its named row nodes (Methods On Open Rows), in the
+order Boxy gives them scheme positions
+(`CheckedProcedureTemplate.named_row_nodes`, by `NamedRowNodeWalk`); no
 other template's signature is walked for them. A generalized local scope
-that holds one has its closed row nodes published by the same walk
-(`DispatchRefScope.closed_row_nodes`); an uncommitted record tail of its
+that holds one, or two of whose rows end in one variable, has its named row
+nodes published by the same walk
+(`DispatchRefScope.named_row_nodes`); an uncommitted record tail of its
 scheme is one of its variables, so a record ending in one is an open row
 there. Boxy reads the list, and an
 importing unit reads the imported artifact's list, so both derive a worker's
@@ -8152,6 +8155,19 @@ whatever arguments the inspected value has, in generic code too, where
 caller, so no checked edge can name the instance at a closed type. The
 binding's body computes at the call the value an instance root at that type
 would store, and a `dbg` or `expect` in it runs there too.
+A record or tag union of the constant's type that a nominal type stands for at
+a use (`rec = { f: |p| p.w }`, used as `(rec.f)(pad)` for a nominal `pad`) is
+that nominal type in the instance's type, so the instance's functions read its
+declared field order and select its methods and inspect override. The use's
+substitution gives the scheme's variables alone, which spell the plain record,
+so the edge also relates the scheme's type to the type checking recorded for
+the use, and instantiates each record or tag union of a forwarded instance's
+type at the type the use has there (`RowInstanceRelation`). Where a generic
+function forwards the instance, that type is a row node of the function's own
+signature (Methods On Open Rows), so the function's callers give it their whole
+types in turn, and two row nodes with the same fields forward two instances
+(`literalRequirementRowsIdentity`). Uses at a nominal type and at the plain
+record of its fields are two instances.
 No global mutable state and no adapter or re-tagging wrapper exists. Each
 instance's stored functions are built at that closed instance, so their type
 descriptors are that instance's.
@@ -17089,16 +17105,27 @@ whole value as the use has it: the nominal type a caller supplied, or the
 plain record or tag union. The last two are closed rows, so they are row nodes
 whatever the body does with them: a worker's hidden inputs stay a function of
 its checked signature alone, which importing and defining units read alike,
-and no analysis of a body decides them. Checking publishes each template's
-closed row nodes in the order they take positions
-(`CheckedProcedureTemplate.closed_row_nodes`), and Boxy reads that list
+and no analysis of a body decides them.
+
+A row node is told from the worker's other types by its structure, except
+where its structure does not say which node it is. Those nodes are *named*:
+every closed one, which has no row variable to tell it from any other type
+with its fields, and each open one that has the same fields or tags and the
+same row variable as another. In `both : { w : U16, ..r }, { w : U16, ..r } ->
+Str`, a use can make one argument a nominal type with its own field order and
+the other a plain record, so each argument is read through its own descriptor.
+Checking publishes each template's named row nodes in the order they take
+positions, the closed ones first
+(`CheckedProcedureTemplate.named_row_nodes`), and Boxy reads that list
 rather than searching the signature; a generalized local scope's are published
-the same way (`DispatchRefScope.closed_row_nodes`). A closed row node stores its values
-exactly as the plain record or tag union does: its scheme position holds the
-checked record or tag union itself, which the worker's scope converts to its
-closed type marked with the position (`Store.tailNode`, a distinct type only
-for descriptors), and an instantiation's scope converts to the use's whole
-value. A call fills it with the type at that position of
+the same way (`DispatchRefScope.named_row_nodes`). A named row node's scheme
+position holds the checked record or tag union itself, which the worker's scope
+converts to its own type marked with the position (`Store.tailNode`, a distinct
+type only for descriptors), and an instantiation's scope converts to the use's
+whole value. A closed row node stores its values exactly as the plain record or
+tag union does.
+
+A call fills a row node with the type at its position of
 its actual function type (Bool, primitive or builtin nominal, as
 `[False, True]` for a tag union, whose tags the body builds by position). A
 use through an exact procedure alias has one too: an alias has the type of
@@ -17121,11 +17148,11 @@ tag positions are those of its closed type, which a nominal it lifts into
 shares, so they stay immediates. The body's own types keep an open node's
 written fields and row variable, whose descriptor stays an input for types
 the body writes over the row variable alone. The nodes' scheme positions are
-hidden inputs after the worker's variables, the closed ones first; lambdas
+hidden inputs after the worker's variables, the named ones first; lambdas
 and generalized local functions of the worker share them. A generalized local
 function's own signature has row nodes in the same way: each record or tag
 union in it whose row ends in one of the scheme's own variables, and each of
-its closed row nodes that is not already its creator's, takes a position
+its named row nodes that is not already its creator's, takes a position
 after the scheme's variables (`Program.declaredScheme`,
 `DeclaredScheme.scope`). Every use fills them with the whole types at their
 positions of the use's function type (`Builder.instantiateLocal`): a call, a
@@ -17147,7 +17174,7 @@ dictionary of `l.name()` at a nominal `Tag` is `Tag -> Str`, whose value has
 `Tag`'s declared field order. An erased entry of a worker, and an adapter
 between two function types of its scope, describe the values they move by the
 same row nodes. A worker whose only
-hidden inputs are closed row nodes takes a type table like any other: a root
+hidden inputs are row nodes takes a type table like any other: a root
 reaches it through its root wrapper, which supplies the plain values' static
 descriptors.
 
@@ -20041,7 +20068,7 @@ A worker's hidden inputs are, in order:
 - one descriptor per quantified variable of its scheme, in the scheme's
   checked `scheme_vars` order (a field kind variable's describes the field's
   slot, Field Kinds), then one per row node of its signature (Methods On
-  Open Rows), the closed ones first in the checked `closed_row_nodes` order,
+  Open Rows), the named ones first in the checked `named_row_nodes` order,
   each describing the whole value of a record or tag union as the use has
   it;
 - one dictionary per evidence parameter of its scheme, in the checked
@@ -20052,7 +20079,7 @@ A worker's hidden inputs are, in order:
 They are the first words of its type table, which a worker with any hidden
 input takes as one hidden argument after its explicit checked parameters
 ("Type Tables"). A generalized local function (a dispatch scope with its own
-`scheme_vars`, `closed_row_nodes` and `evidence_params`) is a worker with its
+`scheme_vars`, `named_row_nodes` and `evidence_params`) is a worker with its
 own hidden inputs in the same way. A nested lambda that is not generalized has no scheme of its own: the
 descriptors and dictionaries its body mentions belong to the enclosing worker,
 and it reads them through the enclosing worker's table, which its own table
@@ -20205,8 +20232,8 @@ sealed worker does, wherever the tail sits in the worker's interface, and no
 use converts a value crossing the worker's boundary. Sealing the tail leaves
 its record a row node of the worker's signature (Methods On Open Rows): the
 record's descriptor, not the tail's, is the hidden input. Checking lists
-that record among the template's closed row nodes
-(`CheckedProcedureTemplate.closed_row_nodes`, Uncommitted Tag Tails).
+that record among the template's named row nodes
+(`CheckedProcedureTemplate.named_row_nodes`, Uncommitted Tag Tails).
 
 Checked-module output computes all of a template's sealed slots together. It first
 collects the bounded candidates, then traverses its current immutable checked
@@ -25197,7 +25224,8 @@ type's argument stands where the declaration's backing places the matching
 formal: an argument the backing extends a row with is a row extension, one the
 backing holds only as a `List` item or `Box` payload (or not at all) is held in
 a container, and one under a function or a representation-deciding builtin is
-an exact mention. Each declaration's reach of its formals is computed once per
+an exact mention. An unnamed field's type decides the declaration's layout as a
+named field's does, so it is read with the backing. Each declaration's reach of its formals is computed once per
 module, the first time a type names it, as the least fixed point over the
 declarations whose backings name one another. Builtin nominals keep their
 fixed argument rules, which state the same things about their backings: an
@@ -28238,8 +28266,9 @@ item for a list, in a loop that builds a new list of the target's layout. The
 loop runs only where the two layouts differ.
 
 An unnamed field instantiates with its nominal and terminates as a backing does:
-Monotype registers a placeholder for it, keyed by declaration and arguments,
-before expanding it, and the checker's nominal argument growth rule walks unnamed
+Monotype instantiates the declaration's own padding type with the declaration's
+formals bound to the instance's arguments, and registers a placeholder for it,
+keyed by declaration and arguments, before expanding it, and the checker's nominal argument growth rule walks unnamed
 fields along with the backing.
 
 A function value stored inside data whose signature differs by a padded record's
