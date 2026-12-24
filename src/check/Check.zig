@@ -1388,6 +1388,7 @@ dispatch_replay_trees: std.ArrayListUnmanaged(u8) = .empty,
 scratch_freeze_map: collections.DenseMapUnmanaged(Var, Var) = .empty,
 scratch_freeze_order: std.ArrayListUnmanaged(Var) = .empty,
 scratch_freeze_vars: std.ArrayListUnmanaged(Var) = .empty,
+scratch_freeze_walk: std.ArrayListUnmanaged(FreezeStep) = .empty,
 /// Bindings one of whose eligible edges has settled to a ground instance.
 /// Only their edges encode a replay shape.
 dispatch_replay_bindings: std.AutoHashMapUnmanaged(DispatchReplayBinding, void) = .empty,
@@ -2291,6 +2292,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scratch_freeze_map = .scratch,
     .scratch_freeze_order = .scratch,
     .scratch_freeze_vars = .scratch,
+    .scratch_freeze_walk = .scratch,
     .dispatch_replay_bindings = .keyed,
     .pending_replay_shape_edge = .lexical,
     .pending_replay_shape = .lexical,
@@ -10461,6 +10463,31 @@ test "a default-decided class merged into a frozen class renders its pre-default
     try std.testing.expect(restored.content == .structure and restored.content.structure == .empty_record);
 }
 
+test "a type graph with a cycle is not frozen" {
+    // Replay freezes only a ground instance it can share as the type the
+    // source settled to. A cycle the freeze walk reaches is an infinite type,
+    // which the settled infinite-type check later poisons, so it is refused.
+    const TestEnv = @import("test/TestEnv.zig");
+    var test_env = try TestEnv.initExprOpen("FrozenCycle", "1.U64");
+    defer test_env.deinit();
+    const checker = &test_env.checker;
+    const store = checker.types;
+    const element = try store.fresh();
+    const cyclic = try store.freshFromContent(.{ .structure = .{ .tuple = .{
+        .elems = try store.appendVars(&.{ element, element }),
+    } } });
+    try store.union_(element, cyclic, store.resolveVar(cyclic).desc);
+    try std.testing.expectEqual(@as(?Var, null), try checker.freezeTypeGraph(cyclic));
+
+    // A class shared by two positions is not a cycle.
+    const leaf = try store.freshFromContent(.{ .structure = .empty_record });
+    const shared = try store.freshFromContent(.{ .structure = .{ .tuple = .{
+        .elems = try store.appendVars(&.{ leaf, leaf }),
+    } } });
+    _ = (try checker.freezeTypeGraph(shared)).?;
+    defer store.thawFrozenClasses() catch unreachable; // no probe is open at scope exit, so thawing logs nothing and allocates nothing
+}
+
 test "a frozen copy carries exactly the flags an instantiated copy carries" {
     // Replay shares a frozen copy of a settled instance among later uses in
     // place of a fresh instance. The copy keeps the flags that describe the
@@ -10491,6 +10518,28 @@ test "a frozen copy carries exactly the flags an instantiated copy carries" {
     try std.testing.expectEqual(expected, store.resolveVar(copy).desc.flags);
     try std.testing.expect(!store.varDefaultDecided(copy));
     try std.testing.expectEqual(original_flags, store.resolveVar(original).desc.flags);
+}
+
+test "a frozen copy is an unlisted-tags tail exactly when its original is" {
+    // The mark lives beside the descriptor rather than in its flags, and it
+    // decides whether a match on the frozen type is exhaustive.
+    const TestEnv = @import("test/TestEnv.zig");
+    var test_env = try TestEnv.initExprOpen("FrozenTail", "1.U64");
+    defer test_env.deinit();
+    const checker = &test_env.checker;
+    const store = checker.types;
+    const marked = try store.freshFromContent(.{ .structure = .empty_tag_union });
+    try store.markUnlistedTagsTail(marked);
+    const unmarked = try store.freshFromContent(.{ .structure = .empty_tag_union });
+    const pair = try store.freshFromContent(.{ .structure = .{ .tuple = .{
+        .elems = try store.appendVars(&.{ marked, unmarked }),
+    } } });
+
+    const copy = (try checker.freezeTypeGraph(pair)).?;
+    defer store.thawFrozenClasses() catch unreachable; // no probe is open at scope exit, so thawing logs nothing and allocates nothing
+    const elems = store.sliceVars(store.resolveVar(copy).desc.content.structure.tuple.elems);
+    try std.testing.expect(store.isUnlistedTagsTail(elems[0]));
+    try std.testing.expect(!store.isUnlistedTagsTail(elems[1]));
 }
 
 test "an expected type a default chose reuses its pristine backup" {
@@ -58284,8 +58333,9 @@ noinline fn recordDispatchReplaySource(self: *Self, fn_var: Var) Allocator.Error
 /// Freeze a copy of a settled source's ground instance for replayed edges to
 /// share (design.md "Concrete dispatch replay"), and name that copy in the
 /// source's scheme-use substitution. Null when the instance holds a row that
-/// is not closed directly, or the substitution names a variable that is
-/// neither in the instance nor one of the source's own nested requirements.
+/// is not closed directly or a cycle, or the substitution names a variable
+/// that is neither in the instance nor one of the source's own nested
+/// requirements.
 fn freezeDispatchReplaySource(
     self: *Self,
     instantiation: DispatchTargetInstantiation,
@@ -58320,7 +58370,7 @@ fn freezeDispatchReplaySource(
 
 /// Copy the ground type graph at `root` into fresh outermost-rank classes and
 /// freeze them; `scratch_freeze_map` maps each original class to its copy.
-/// Null when the graph holds a row that is not closed directly.
+/// Null when the graph holds a row that is not closed directly or a cycle.
 fn freezeTypeGraph(self: *Self, root: Var) Allocator.Error!?Var {
     if (!try self.freezeTypeGraphRoots(&.{root}, .ground)) return null;
     return self.scratch_freeze_map.get(self.types.resolveVar(root).var_).?;
@@ -58335,33 +58385,60 @@ const FreezeFunctions = enum {
     unbound_effects,
 };
 
+/// One step of the freeze walk: entering a class, or leaving it once every
+/// class it reaches has been walked.
+const FreezeStep = struct { var_: Var, leave: bool };
+
 /// Copy the type graph reachable from `roots` into fresh outermost-rank
 /// classes and freeze them; `scratch_freeze_map` maps each original class to
 /// its copy. False when the graph holds a variable, a row that is not closed
-/// directly, or a function whose effect is open where `functions` rules it
-/// out.
+/// directly, a function whose effect is open where `functions` rules it out,
+/// or a cycle. Nominal types are walked through their arguments only, so a
+/// cycle is an infinite or anonymously recursive type, which the settled
+/// infinite-type check rejects and poisons (design.md "Concrete dispatch
+/// replay"): it is not the ground type it will settle to.
 fn freezeTypeGraphRoots(self: *Self, roots: []const Var, functions: FreezeFunctions) Allocator.Error!bool {
     self.scratch_freeze_map.clearRetainingCapacity();
     self.scratch_freeze_order.clearRetainingCapacity();
-    const stack = &self.scratch_ground_vars;
-    stack.clearRetainingCapacity();
-    try stack.appendSlice(self.gpa, roots);
-    while (stack.pop()) |next| {
-        const resolved = self.types.resolveVar(next);
+    const walk = &self.scratch_freeze_walk;
+    walk.clearRetainingCapacity();
+    for (roots) |root| try walk.append(self.gpa, .{ .var_ = root, .leave = false });
+    while (walk.pop()) |step| {
+        if (step.leave) {
+            // Every class this one reaches has its copy, so its own copy
+            // takes its content now. The copy stands for a fresh instance of
+            // the original's type, so it keeps exactly the flags an
+            // instantiated copy keeps; it is frozen below.
+            const original = self.types.resolveVar(step.var_).desc;
+            const content = try self.frozenContent(&self.scratch_freeze_map, original.content);
+            const copy = self.scratch_freeze_map.get(step.var_).?;
+            try self.types.dangerousSetVarDesc(copy, .{ .content = content, .rank = .outermost, .flags = original.flags.copied() });
+            if (self.types.isUnlistedTagsTail(step.var_)) try self.types.markUnlistedTagsTail(copy);
+            continue;
+        }
+        const resolved = self.types.resolveVar(step.var_);
         const entry = try self.scratch_freeze_map.getOrPut(self.gpa, resolved.var_);
-        if (entry.found_existing) continue;
+        if (entry.found_existing) {
+            // A copy is still the placeholder exactly while the walk is
+            // inside its class, since no frozen content is a flex: reaching
+            // it again closes a cycle.
+            if (self.types.resolveVar(entry.value_ptr.*).desc.content == .flex) return false;
+            continue;
+        }
         // A frozen copy has its original's region and joins no solver
-        // environment, so no generalization boundary ever reaches it.
+        // environment, so no generalization boundary ever reaches it. It is
+        // a placeholder flex until the walk leaves its class.
         const frozen_var = try self.types.freshFromContentWithRank(.{ .flex = types_mod.Flex.init() }, .outermost);
         try self.setVarRegion(frozen_var, self.getRegionAt(resolved.var_));
         entry.value_ptr.* = frozen_var;
         try self.scratch_freeze_order.append(self.gpa, resolved.var_);
+        try walk.append(self.gpa, .{ .var_ = resolved.var_, .leave = true });
         switch (resolved.desc.content) {
             .flex, .rigid, .err => return false,
             .field_presence => {},
             .alias => |alias| {
-                try stack.append(self.gpa, self.types.getAliasBackingVar(alias));
-                try stack.appendSlice(self.gpa, self.types.sliceAliasAllArgs(alias));
+                try self.appendFreezeSteps(&.{self.types.getAliasBackingVar(alias)});
+                try self.appendFreezeSteps(self.types.sliceAliasAllArgs(alias));
             },
             .structure => |flat| switch (flat) {
                 .empty_record, .empty_tag_union => {},
@@ -58370,52 +58447,44 @@ fn freezeTypeGraphRoots(self: *Self, roots: []const Var, functions: FreezeFuncti
                         .ground => return false,
                         .unbound_effects => {},
                     }
-                    try stack.append(self.gpa, func.ret);
-                    try stack.appendSlice(self.gpa, self.types.sliceVars(func.args));
-                    try stack.appendSlice(self.gpa, self.types.sliceVars(func.effect_deps));
+                    try self.appendFreezeSteps(&.{func.ret});
+                    try self.appendFreezeSteps(self.types.sliceVars(func.args));
+                    try self.appendFreezeSteps(self.types.sliceVars(func.effect_deps));
                 },
                 .fn_pure, .fn_effectful => |func| {
-                    try stack.append(self.gpa, func.ret);
-                    try stack.appendSlice(self.gpa, self.types.sliceVars(func.args));
-                    try stack.appendSlice(self.gpa, self.types.sliceVars(func.effect_deps));
+                    try self.appendFreezeSteps(&.{func.ret});
+                    try self.appendFreezeSteps(self.types.sliceVars(func.args));
+                    try self.appendFreezeSteps(self.types.sliceVars(func.effect_deps));
                 },
-                .tuple => |tuple| try stack.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
-                .nominal_type => |nominal| try stack.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal)),
+                .tuple => |tuple| try self.appendFreezeSteps(self.types.sliceVars(tuple.elems)),
+                .nominal_type => |nominal| try self.appendFreezeSteps(self.types.sliceNominalArgs(nominal)),
                 .record => |record| {
                     if (!self.varIsStructure(record.ext, .empty_record)) return false;
-                    try stack.append(self.gpa, record.ext);
+                    try self.appendFreezeSteps(&.{record.ext});
                     const fields = self.types.getRecordFieldsSlice(record.fields);
                     for (fields.items(.presence)) |presence| switch (presence.decode()) {
-                        .required => |field_var| try stack.append(self.gpa, field_var),
-                        .unknown => |unknown| {
-                            try stack.append(self.gpa, unknown.var_);
-                            try stack.append(self.gpa, unknown.presence);
-                        },
+                        .required => |field_var| try self.appendFreezeSteps(&.{field_var}),
+                        .unknown => |unknown| try self.appendFreezeSteps(&.{ unknown.var_, unknown.presence }),
                     };
                 },
                 .tag_union => |tag_union| {
                     if (!self.varIsStructure(tag_union.ext, .empty_tag_union)) return false;
-                    try stack.append(self.gpa, tag_union.ext);
+                    try self.appendFreezeSteps(&.{tag_union.ext});
                     const tags = self.types.getTagsSlice(tag_union.tags);
-                    for (tags.items(.args)) |args| try stack.appendSlice(self.gpa, self.types.sliceVars(args));
+                    for (tags.items(.args)) |args| try self.appendFreezeSteps(self.types.sliceVars(args));
                 },
             },
         }
     }
     for (self.scratch_freeze_order.items) |original| {
-        const content = try self.frozenContent(&self.scratch_freeze_map, self.types.resolveVar(original).desc.content);
-        // The copy stands for a fresh instance of the original's type, so it
-        // keeps exactly the flags an instantiated copy keeps; it is frozen
-        // below.
-        const flags = self.types.resolveVar(original).desc.flags.copied();
-        const copy = self.scratch_freeze_map.get(original).?;
-        try self.types.dangerousSetVarDesc(copy, .{ .content = content, .rank = .outermost, .flags = flags });
-        if (self.types.isUnlistedTagsTail(original)) try self.types.markUnlistedTagsTail(copy);
-    }
-    for (self.scratch_freeze_order.items) |original| {
         try self.types.freezeClass(self.scratch_freeze_map.get(original).?);
     }
     return true;
+}
+
+fn appendFreezeSteps(self: *Self, vars: []const Var) Allocator.Error!void {
+    try self.scratch_freeze_walk.ensureUnusedCapacity(self.gpa, vars.len);
+    for (vars) |var_| self.scratch_freeze_walk.appendAssumeCapacity(.{ .var_ = var_, .leave = false });
 }
 
 fn varIsStructure(self: *const Self, var_: Var, comptime tag: std.meta.Tag(types_mod.FlatType)) bool {
@@ -72156,7 +72225,9 @@ fn markStaticDispatchFnRejected(self: *Self, fn_var: Var) Allocator.Error!void {
 /// Find the source region of the string literal whose `from_quote` or
 /// `from_interpolation` constraint resolved into `dispatcher_var`, for error
 /// reporting. A `from_quote` constraint carries no region, but the literal's
-/// dispatch plan records its source node; an interpolation carries its own.
+/// dispatch plan records its source node and the constraint's own callable,
+/// which tells it apart from every other literal sharing its receiver; an
+/// interpolation carries its own region.
 fn stringLiteralRegionForDispatcher(self: *Self, constraint: StaticDispatchConstraint, dispatcher_var: Var) ?Region {
     switch (constraint.origin.literalKind() orelse return null) {
         .numeral => return null,
@@ -72164,16 +72235,29 @@ fn stringLiteralRegionForDispatcher(self: *Self, constraint: StaticDispatchConst
         .quote => {},
     }
     const dispatcher_root = self.types.resolveVar(dispatcher_var).var_;
-    const plan = self.matchingLiteralDispatchPlan(
+    const plan = self.constraintLiteralDispatchPlan(
         self.cir.store.literalDispatchPlans(),
-        .quote,
+        constraint,
         dispatcher_root,
-    ) orelse self.matchingLiteralDispatchPlan(
+    ) orelse self.constraintLiteralDispatchPlan(
         self.retired_literal_dispatch_plans.items,
-        .quote,
+        constraint,
         dispatcher_root,
     ) orelse return null;
     return self.cir.store.getNodeRegion(@fromBackingInt(@intCast(plan.node_idx)));
+}
+
+/// The dispatch plan of the literal occurrence whose conversion is `constraint`.
+fn constraintLiteralDispatchPlan(
+    self: *Self,
+    plans: []const LiteralDispatchPlan,
+    constraint: StaticDispatchConstraint,
+    dispatcher_root: Var,
+) ?LiteralDispatchPlan {
+    for (plans) |plan| {
+        if (self.literalDispatchPlanMatchesConstraint(plan, constraint, dispatcher_root)) return plan;
+    }
+    return null;
 }
 
 const ReportedConstraintError = struct {
