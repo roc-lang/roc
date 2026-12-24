@@ -20718,7 +20718,7 @@ test "RC specialization: a record lent beside a borrow of its other field still 
     const pair_assign = try f.assignStruct(pair, &.{ first, second }, lent_read);
     const second_assign = try f.assignList(second, &.{}, pair_assign);
     const caller_body = try f.assignList(first, &.{}, second_assign);
-    _ = try f.addProc(&.{}, caller_body, .i64);
+    const caller = try f.addProc(&.{}, caller_body, .i64);
 
     const base_proc_count = f.store.procSpecCount();
     _ = try insert(&f.store, &f.layouts, .{ .specialize = true });
@@ -20728,7 +20728,8 @@ test "RC specialization: a record lent beside a borrow of its other field still 
     // outlives the borrow and that every field is released exactly once.
     try testing.expectEqual(base_proc_count + 1, f.store.procSpecCount());
     try testing.expectEqual(@as(usize, 0), f.countRc(pair, .incref));
-    try testing.expectEqual(@as(u32, 1), try suppliedFieldRetainedBeforeCall(&f, caller_body));
+    const emitted = f.store.getProcSpecImmediate(caller).body.get() orelse return error.MissingProcBody;
+    try testing.expectEqual(@as(u32, 1), try suppliedFieldRetainedBeforeCall(&f, emitted));
 }
 
 test "RC specialization: owned-only field takes from different parameters into one join parameter" {
