@@ -42,6 +42,24 @@ pub const VariantInput = struct {
     payloads: []const *const TypeDesc,
 };
 
+/// The labels of a `Dict`'s backing.
+const dict_names = struct {
+    const HashMap = label("HashMap");
+    const buckets = label("buckets");
+    const entries = label("entries");
+    const max_entries_before_grow = label("max_entries_before_grow");
+    const shifts = label("shifts");
+    const dist_and_fingerprint = label("dist_and_fingerprint");
+    const entry_index = label("entry_index");
+
+    fn label(comptime text: []const u8) Name {
+        // The id is a SHA-256 digest; computing one at compile time takes far
+        // more branches than the default quota allows.
+        @setEvalBranchQuota(200_000);
+        return .{ .id = desc_mod.labelId(text), .len = text.len, .bytes = text.ptr };
+    }
+};
+
 /// Builds descriptors in memory that lives as long as the builder.
 pub const Builder = struct {
     arena: std.heap.ArenaAllocator,
@@ -323,17 +341,21 @@ pub const Builder = struct {
         });
     }
 
-    /// A `Dict(key, value)`: a tag union of one variant whose record holds the
-    /// entries, a field named `entries_name`, beside one named `buckets`, which
-    /// sorts before it.
-    pub fn dict(self: *Builder, variant: *const Name, buckets: *const Name, entries_name: *const Name, key: *const TypeDesc, value: *const TypeDesc) *const TypeDesc {
-        const record_desc = self.record(&.{
-            .{ .name = entries_name, .desc = self.list(self.tuple(&.{ key, value })) },
-            .{ .name = buckets, .desc = desc_mod.scalarDesc(.u8) },
+    /// A `Dict(key, value)`.
+    pub fn dict(self: *Builder, key: *const TypeDesc, value: *const TypeDesc) *const TypeDesc {
+        const word = desc_mod.scalarDesc(.u32);
+        const bucket = self.record(&.{
+            .{ .name = &dict_names.dist_and_fingerprint, .desc = word },
+            .{ .name = &dict_names.entry_index, .desc = word },
         });
-        var built = self.nominal(self.tagUnion(&.{.{ .name = variant, .payloads = &.{record_desc} }}), null, true).*;
+        const record_desc = self.record(&.{
+            .{ .name = &dict_names.entries, .desc = self.list(self.tuple(&.{ key, value })) },
+            .{ .name = &dict_names.buckets, .desc = self.list(bucket) },
+            .{ .name = &dict_names.max_entries_before_grow, .desc = desc_mod.scalarDesc(.u64) },
+            .{ .name = &dict_names.shifts, .desc = desc_mod.scalarDesc(.u8) },
+        });
+        var built = self.nominal(self.tagUnion(&.{.{ .name = &dict_names.HashMap, .payloads = &.{record_desc} }}), null, true).*;
         built.flags.collection = .dict;
-        built.count = 1;
         return self.one(built);
     }
 

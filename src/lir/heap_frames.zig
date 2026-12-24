@@ -2085,7 +2085,7 @@ fn expectAssignedBeforeRead(f: *const Fixture, arena: Allocator, proc: ProcId) (
         for (next.items) |successor| {
             var assigned = Assigned.init(arena);
             var keys = path.assigned.constKeyIterator();
-            while (keys.next()) |local| try assigned.put(local.*, {});
+            while (keys.next()) |local| try assigned.put(local, {});
             try paths.append(arena, .{ .stmt = successor, .assigned = assigned });
         }
     }

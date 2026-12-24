@@ -644,12 +644,55 @@ test "nominal inspection uses the override, hides opaque structure, or shows the
     erased_callable.decref(custom, ops);
 }
 
-/// Write the entries of a `Dict(I64, I64)` or `Set(I64)` as `(key, value)`
-/// pairs; a set's values are zero-sized and are not written.
-fn writeEntries(dict_desc: *const TypeDesc, slot: *Slot, entries: []const [2]i64, ops: *RocOps) void {
-    const record = dict_desc.child.?.variants()[0].payload;
-    const list_field = record.fieldBySemanticIndex(dict_desc.count);
-    const pair = list_field.desc.child.?;
+/// `Dict` shifts that give 2^`bits` buckets and hash keys with zero.
+fn zeroSeedShifts(bits: u6) u8 {
+    return 64 - @as(u8, bits);
+}
+
+/// `Dict` shifts that give 2^`bits` buckets and hash keys with the runtime's
+/// seed.
+fn runtimeSeedShifts(bits: u6) u8 {
+    return zeroSeedShifts(bits) | 1 << 7;
+}
+
+fn dictRecord(dict_desc: *const TypeDesc) *const TypeDesc {
+    return dict_desc.child.?.variants()[0].payload;
+}
+
+fn dictField(dict_desc: *const TypeDesc, which: desc_mod.DictField) *const desc_mod.Field {
+    return dictRecord(dict_desc).fieldBySemanticIndex(@backingInt(which));
+}
+
+/// Make `slot` the `Dict` whose entries are `list`, as Builtin's inserts would.
+fn writeDict(dict_desc: *const TypeDesc, slot: *Slot, list: RocList, shifts: u8, ops: *RocOps) void {
+    const pair = dictField(dict_desc, .entries).desc.child.?;
+    const key = pair.fieldBySemanticIndex(0);
+    const Bucket = extern struct { dist_and_fingerprint: u32, entry_index: u32 };
+    const count = @as(usize, 1) << @intCast(64 - (shifts & 0x7f));
+    const buckets = RocList.list_allocate(@alignOf(Bucket), count, @sizeOf(Bucket), false, ops);
+    const all = @as([*]Bucket, @ptrCast(@alignCast(buckets.bytes.?)))[0..count];
+    @memset(all, .{ .dist_and_fingerprint = 0, .entry_index = 0 });
+    const seed = if (shifts & 0x80 != 0) builtins.utils.dictPseudoSeed() else 0;
+    for (0..list.len()) |index| {
+        const hashed = hash_mod.hasher_finish(walk.hash(key.desc, seed, list.bytes.? + index * pair.size + key.offset, ops));
+        var carried: Bucket = .{ .dist_and_fingerprint = @as(u32, @truncate(hashed & 0xff)) | 0x100, .entry_index = @intCast(index) };
+        var at: usize = @intCast(hashed >> @intCast(shifts & 0x7f));
+        while (carried.dist_and_fingerprint != 0) {
+            if (carried.dist_and_fingerprint > all[at].dist_and_fingerprint) std.mem.swap(Bucket, &carried, &all[at]);
+            if (carried.dist_and_fingerprint != 0) carried.dist_and_fingerprint += 0x100;
+            at = (at + 1) % count;
+        }
+    }
+    slot.write(dictField(dict_desc, .entries).offset, RocList, list);
+    slot.write(dictField(dict_desc, .buckets).offset, RocList, buckets);
+    slot.write(dictField(dict_desc, .max_entries_before_grow).offset, u64, count * 4 / 5);
+    slot.write(dictField(dict_desc, .shifts).offset, u8, shifts);
+}
+
+/// Make `slot` a `Dict` of `entries`, each a key and value of eight bytes; a
+/// value of a type without bytes is not written.
+fn writeEntries(dict_desc: *const TypeDesc, slot: *Slot, entries: []const [2]i64, shifts: u8, ops: *RocOps) void {
+    const pair = dictField(dict_desc, .entries).desc.child.?;
     const list = RocList.list_allocate(pair.alignment, entries.len, pair.size, false, ops);
     for (entries, 0..) |entry, index| {
         for (entry, 0..) |part, element| {
@@ -658,7 +701,7 @@ fn writeEntries(dict_desc: *const TypeDesc, slot: *Slot, entries: []const [2]i64
             @as(*align(1) i64, @ptrCast(list.bytes.? + index * pair.size + field.offset)).* = part;
         }
     }
-    slot.write(list_field.offset, RocList, list);
+    writeDict(dict_desc, slot, list, shifts, ops);
 }
 
 test "a Dict or Set compares, hashes and inspects by its entries" {
@@ -666,8 +709,8 @@ test "a Dict or Set compares, hashes and inspects by its entries" {
     defer env.deinit();
     const ops = env.ops();
     const int = desc_mod.scalarDesc(.i64);
-    const dict = env.descs.dict(&name_ok, &name_a, &name_b, int, int);
-    const items = env.descs.dict(&name_ok, &name_a, &name_b, int, env.descs.record(&.{}));
+    const dict = env.descs.dict(int, int);
+    const items = env.descs.dict(int, env.descs.record(&.{}));
     const set = env.descs.set(items);
 
     const Case = struct { entries: []const [2]i64, same: bool };
@@ -682,37 +725,81 @@ test "a Dict or Set compares, hashes and inspects by its entries" {
     }) |case| {
         var lhs: Slot = .{};
         var rhs: Slot = .{};
-        writeEntries(dict, &lhs, base, ops);
-        writeEntries(dict, &rhs, case.entries, ops);
-        const baseline = env.allocations();
+        writeEntries(dict, &lhs, base, runtimeSeedShifts(3), ops);
+        writeEntries(dict, &rhs, case.entries, zeroSeedShifts(4), ops);
+        const allocated = env.test_env.total_allocations;
         try testing.expectEqual(case.same, walk.eq(dict, lhs.ptr(), rhs.ptr(), ops));
         try testing.expectEqual(case.same, walk.eq(dict, rhs.ptr(), lhs.ptr(), ops));
         try testing.expectEqual(case.same, walk.hash(dict, 7, lhs.ptr(), ops) == walk.hash(dict, 7, rhs.ptr(), ops));
-
-        // A comparison that looked keys up releases its table.
-        try testing.expectEqual(baseline, env.allocations());
+        try testing.expectEqual(allocated, env.test_env.total_allocations);
         walk.decref(dict, lhs.ptr(), ops);
         walk.decref(dict, rhs.ptr(), ops);
     }
 
     var slot: Slot = .{};
-    writeEntries(dict, &slot, base[0..2], ops);
+    writeEntries(dict, &slot, base[0..2], zeroSeedShifts(3), ops);
     try expectInspect(&env, dict, slot.ptr(), "Dict.from_list([(1, 10), (2, 20)])");
     walk.decref(dict, slot.ptr(), ops);
 
     var one: Slot = .{};
     var other: Slot = .{};
-    writeEntries(items, &one, base, ops);
-    writeEntries(items, &other, &.{ .{ 3, 0 }, .{ 1, 0 }, .{ 2, 0 }, .{ 4, 0 } }, ops);
+    writeEntries(items, &one, base, zeroSeedShifts(3), ops);
+    writeEntries(items, &other, &.{ .{ 3, 0 }, .{ 1, 0 }, .{ 2, 0 }, .{ 4, 0 } }, zeroSeedShifts(3), ops);
     try testing.expect(walk.eq(set, one.ptr(), other.ptr(), ops));
     try testing.expectEqual(walk.hash(set, 7, one.ptr(), ops), walk.hash(set, 7, other.ptr(), ops));
     try expectInspect(&env, set, other.ptr(), "Set.from_list([3, 1, 2, 4])");
     walk.decref(set, one.ptr(), ops);
     walk.decref(set, other.ptr(), ops);
     var none: Slot = .{};
-    writeEntries(items, &none, &.{}, ops);
+    writeEntries(items, &none, &.{}, zeroSeedShifts(3), ops);
     try expectInspect(&env, set, none.ptr(), "Set.from_list([])");
     walk.decref(set, none.ptr(), ops);
+}
+
+test "a full Dict finds every key past the buckets of others" {
+    var env = Env.init();
+    defer env.deinit();
+    const ops = env.ops();
+    const int = desc_mod.scalarDesc(.i64);
+    const dict = env.descs.dict(int, int);
+
+    // Four fifths of the buckets are taken, as many as Builtin lets be.
+    var entries: [819][2]i64 = undefined;
+    for (&entries, 0..) |*entry, index| entry.* = .{ @intCast(index * 3), @intCast(index) };
+    var lhs: Slot = .{};
+    var rhs: Slot = .{};
+    writeEntries(dict, &lhs, &entries, runtimeSeedShifts(10), ops);
+    std.mem.reverse([2]i64, &entries);
+    writeEntries(dict, &rhs, &entries, runtimeSeedShifts(10), ops);
+    try testing.expect(walk.eq(dict, lhs.ptr(), rhs.ptr(), ops));
+    walk.decref(dict, rhs.ptr(), ops);
+
+    entries[400][0] += 1;
+    writeEntries(dict, &rhs, &entries, runtimeSeedShifts(10), ops);
+    try testing.expect(!walk.eq(dict, lhs.ptr(), rhs.ptr(), ops));
+    try testing.expect(!walk.eq(dict, rhs.ptr(), lhs.ptr(), ops));
+    walk.decref(dict, lhs.ptr(), ops);
+    walk.decref(dict, rhs.ptr(), ops);
+}
+
+test "a Dict key equal to one that hashes otherwise is not found" {
+    var env = Env.init();
+    defer env.deinit();
+    const ops = env.ops();
+    const int = desc_mod.scalarDesc(.i64);
+    const always = erased_callable.allocate(&Overrides.alwaysEqual, null, 0, ops);
+    defer erased_callable.decref(always, ops);
+    const methods: desc_mod.Methods = .{ .is_eq = always, .to_hash = null, .to_inspect = null };
+    const dict = env.descs.dict(env.descs.nominal(int, &methods, false), int);
+    var lhs: Slot = .{};
+    var same: Slot = .{};
+    var rhs: Slot = .{};
+    writeEntries(dict, &lhs, &.{.{ 1, 10 }}, zeroSeedShifts(3), ops);
+    writeEntries(dict, &same, &.{.{ 1, 10 }}, zeroSeedShifts(3), ops);
+    writeEntries(dict, &rhs, &.{.{ 2, 10 }}, zeroSeedShifts(3), ops);
+    try testing.expect(walk.eq(dict, lhs.ptr(), same.ptr(), ops));
+    try testing.expect(!walk.eq(dict, lhs.ptr(), rhs.ptr(), ops));
+    for ([_]*Slot{ &lhs, &same, &rhs }) |slot| walk.decref(dict, slot.ptr(), ops);
 }
 
 test "a Dict keyed by Dicts finds each key among the others" {
@@ -720,10 +807,9 @@ test "a Dict keyed by Dicts finds each key among the others" {
     defer env.deinit();
     const ops = env.ops();
     const int = desc_mod.scalarDesc(.i64);
-    const inner = env.descs.dict(&name_ok, &name_a, &name_b, int, int);
-    const outer = env.descs.dict(&name_ok, &name_a, &name_b, inner, int);
-    const record = outer.child.?.variants()[0].payload;
-    const list_field = record.fieldBySemanticIndex(outer.count);
+    const inner = env.descs.dict(int, int);
+    const outer = env.descs.dict(inner, int);
+    const list_field = dictField(outer, .entries);
     const pair = list_field.desc.child.?;
 
     // The same three keys, each with its entries and its place reversed.
@@ -735,12 +821,12 @@ test "a Dict keyed by Dicts finds each key among the others" {
             var inner_slot: Slot = .{};
             const first: [2]i64 = .{ key, 1 };
             const second: [2]i64 = .{ key + 100, 2 };
-            writeEntries(inner, &inner_slot, if (which == 0) &.{ first, second } else &.{ second, first }, ops);
+            writeEntries(inner, &inner_slot, if (which == 0) &.{ first, second } else &.{ second, first }, runtimeSeedShifts(3), ops);
             const at = list.bytes.? + index * pair.size;
             walk.copy(inner, at + pair.fieldBySemanticIndex(0).offset, inner_slot.ptr());
             @as(*align(1) i64, @ptrCast(at + pair.fieldBySemanticIndex(1).offset)).* = key * 7;
         }
-        side.write(list_field.offset, RocList, list);
+        writeDict(outer, side, list, runtimeSeedShifts(3), ops);
     }
     try testing.expect(walk.eq(outer, sides[0].ptr(), sides[1].ptr(), ops));
     try testing.expectEqual(walk.hash(outer, 7, sides[0].ptr(), ops), walk.hash(outer, 7, sides[1].ptr(), ops));

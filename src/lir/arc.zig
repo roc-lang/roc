@@ -1089,8 +1089,7 @@ const ShardFill = struct {
     fn fillOne(self: *ShardFill, emission_owner: *EmissionOwner) void {
         self.store.fillReservedBodyShard(emission_owner.reserved.?);
         emission_owner.reserved = null;
-        emission_owner.shard.?.deinit();
-        emission_owner.shard = null;
+        emission_owner.releaseShard();
     }
 
     /// Fill every shard that is reserved and not yet filled, on the calling
@@ -1859,11 +1858,16 @@ const EmissionOwner = struct {
     completed: bool = false,
 
     fn deinit(self: *EmissionOwner) void {
-        if (self.shard) |*shard| {
-            self.callees.deinit(shard.allocator);
-            shard.deinit();
-        }
+        if (self.shard != null) self.releaseShard();
         self.releasePlan();
+    }
+
+    fn releaseShard(self: *EmissionOwner) void {
+        const shard = &self.shard.?;
+        self.callees.deinit(shard.allocator);
+        self.callees = .empty;
+        shard.deinit();
+        self.shard = null;
     }
 
     /// Free the plan and every other emission state once the shard is

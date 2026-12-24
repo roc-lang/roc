@@ -22,6 +22,7 @@
 const std = @import("std");
 const collections = @import("collections");
 const base = @import("base");
+const builtin = @import("builtin");
 const builtins = @import("builtins");
 const layout = @import("layout");
 const lir_core = @import("lir_core");
@@ -775,9 +776,8 @@ pub const StaticDescs = struct {
         defer variants.deinit(self.allocator);
         const record = try self.shapeOf(variants.tag_union.variants[0].payload);
         defer record.deinit(self.allocator);
-        const entries_index = self.dictEntriesField(backing.ty);
         const entries = for (record.record) |field| {
-            if (field.field_index == entries_index) break field.key;
+            if (field.field_index == @backingInt(desc_format.DictField.entries)) break field.key;
         } else types.invariant("a Dict's record shape lacks its entries field");
         const list = try self.shapeOf(entries);
         defer list.deinit(self.allocator);
@@ -1346,7 +1346,7 @@ pub const StaticDescs = struct {
                     flags.inspect_opaque = nominal.is_opaque;
                     flags.collection = collectionOf(nominal);
                     const backing = try self.layouts.converter.backing(ty);
-                    if (flags.collection == .dict) count = self.dictEntriesField(backing);
+                    if (flags.collection == .dict) self.assertDictFields(backing);
                     const backing_node = (try self.reserveDescriptor(.{ .ty = backing, .recursive_box = false, .scope = try self.restrictScope(scope_id, backing) })).node;
                     try pointers.append(self.allocator, .{ .offset = desc_layout.of(.child), .target = backing_node });
                 }
@@ -1372,14 +1372,21 @@ pub const StaticDescs = struct {
         return .none;
     }
 
-    /// The index, among the fields of the record a `Dict`'s backing holds, of
-    /// its entries.
-    fn dictEntriesField(self: *StaticDescs, backing: TypeId) u32 {
-        const payload = self.store.span(self.store.tagSpan(self.store.get(backing).tag_union.tags)[0].payloads)[0];
-        for (self.store.fieldSpan(self.store.get(payload).record.fields), 0..) |field, index| {
-            if (std.mem.eql(u8, self.store.nameText(field.name), "entries")) return @intCast(index);
-        }
-        types.invariant("Builtin's Dict has no entries field");
+    /// The record a `Dict`'s backing holds, and its buckets, have the fields the
+    /// walkers read by index.
+    fn assertDictFields(self: *StaticDescs, backing: TypeId) void {
+        if (builtin.mode != .debug) return;
+        const record = self.store.span(self.store.tagSpan(self.store.get(backing).tag_union.tags)[0].payloads)[0];
+        const buckets = self.assertFields(desc_format.DictField, record)[@backingInt(desc_format.DictField.buckets)];
+        _ = self.assertFields(desc_format.DictBucketField, self.store.get(buckets.ty).list);
+    }
+
+    fn assertFields(self: *StaticDescs, comptime Expected: type, record: TypeId) []const types.Field {
+        const fields = self.store.fieldSpan(self.store.get(record).record.fields);
+        const names = comptime std.meta.fieldNames(Expected);
+        std.debug.assert(fields.len == names.len);
+        for (fields, names) |field, name| std.debug.assert(std.mem.eql(u8, self.store.nameText(field.name), name));
+        return fields;
     }
 
     /// The components of a record, tuple, or argument record, by storage

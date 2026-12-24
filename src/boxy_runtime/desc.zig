@@ -113,12 +113,25 @@ pub const Flags = packed struct(u8) {
 pub const Collection = enum(u2) {
     none,
     /// `Dict(k, v)`. `child` is a tag union whose one variant holds one
-    /// record, and `count` is the semantic index of the record's field that
-    /// is the `List((k, v))` of entries.
+    /// record, whose fields are `DictField`s.
     dict,
     /// `Set(item)`. `child` is a `Dict(item, {})`.
     set,
 };
+
+/// The fields of the record a `Dict` holds, by semantic index.
+pub const DictField = enum(u32) {
+    /// `List` of a record whose fields are `DictBucketField`s.
+    buckets,
+    /// `List((k, v))`, in insertion order.
+    entries,
+    max_entries_before_grow,
+    /// `U8`.
+    shifts,
+};
+
+/// The fields of a `Dict`'s bucket, by semantic index; each is a `U32`.
+pub const DictBucketField = enum(u32) { dist_and_fingerprint, entry_index };
 
 /// A field label or tag name, which a names block holds (`Names`). Static
 /// and immortal.
@@ -217,8 +230,7 @@ pub const TypeDesc = extern struct {
     /// The layout `SortKey`'s backing integer.
     sort_key: u8,
     flags: Flags,
-    /// The number of fields (record, tuple) or variants (tag union), or where
-    /// a `Dict` keeps its entries (`Collection.dict`).
+    /// The number of fields (record, tuple) or variants (tag union).
     count: u32,
     /// Tag union only.
     discriminant_offset: u32,

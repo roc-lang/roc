@@ -65,15 +65,23 @@ pub const Value = struct {
         return .{ .desc = payload, .ptr = if (data == 0) zeroSizedPtr() else @ptrFromInt(data) };
     }
 
-    /// The entries of a `Dict` or `Set`: a list of key and value pairs.
-    fn entries(self: Value) WalkedEntries {
+    /// The record a `Dict` or `Set` holds, whose fields are `desc.DictField`s.
+    fn dictRecord(self: Value) Value {
         const dict: Value = switch (self.desc.flags.collection) {
             .none => unreachable, // only an unordered collection has entries
             .dict => self,
             .set => .at(self.desc.child.?, self.ptr),
         };
-        const record: Value = .at(dict.desc.child.?.variants()[0].payload, dict.ptr);
-        const list = record.field(record.desc.fieldBySemanticIndex(dict.desc.count));
+        return .at(dict.desc.child.?.variants()[0].payload, dict.ptr);
+    }
+
+    fn dictField(self: Value, which: desc_mod.DictField) Value {
+        return self.field(self.desc.fieldBySemanticIndex(@backingInt(which)));
+    }
+
+    /// The entries of a `Dict` or `Set`: a list of key and value pairs.
+    fn entries(self: Value) WalkedEntries {
+        const list = self.dictRecord().dictField(.entries);
         return .{ .list = list.rocList().*, .pair = list.desc.child.? };
     }
 
@@ -561,7 +569,7 @@ const EqCtx = struct {
     pub const TagUnion = structural.OperandPair(Value);
     pub const List = struct { lhs: RocList, rhs: RocList, elem: *const TypeDesc };
     pub const Entries = struct { lhs: [*]u8, rhs: [*]u8, desc: *const TypeDesc };
-    pub const Lookup = *EntryLookup;
+    pub const Lookup = KeySearch;
 
     const Eval = structural.EqEval(EqCtx);
     pub const Pending = PendingFrames(Eval.Frame);
@@ -636,7 +644,7 @@ const EqCtx = struct {
 
     pub fn keyOperands(_: EqCtx, both: Entries, lhs_index: u64, rhs_index: u64) Pair {
         const lhs, const rhs = sidesOf(both);
-        return .{ .lhs = lhs.key(lhs_index), .rhs = rhs.key(rhs_index) };
+        return .{ .lhs = rhs.key(rhs_index), .rhs = lhs.key(lhs_index) };
     }
 
     pub fn valueOperands(_: EqCtx, both: Entries, lhs_index: u64, rhs_index: u64) Pair {
@@ -644,77 +652,60 @@ const EqCtx = struct {
         return .{ .lhs = lhs.value(lhs_index), .rhs = rhs.value(rhs_index) };
     }
 
-    pub fn startLookup(self: EqCtx, both: Entries) *EntryLookup {
-        return EntryLookup.init(sidesOf(both)[1], self.ops);
+    pub fn startLookup(self: EqCtx, both: Entries, lhs_index: u64) KeySearch {
+        const lhs: Value = .at(both.desc, both.lhs);
+        const rhs: Value = .at(both.desc, both.rhs);
+        return KeySearch.start(rhs.dictRecord(), lhs.entries().key(lhs_index), self.ops);
     }
 
-    pub fn firstCandidate(self: EqCtx, both: Entries, lookup: *EntryLookup, lhs_index: u64) ?u64 {
-        lookup.hash = EntryLookup.keyHash(sidesOf(both)[0], lhs_index, self.ops);
-        lookup.probe = lookup.hash;
-        return lookup.next();
-    }
-
-    pub fn nextCandidate(_: EqCtx, lookup: *EntryLookup) ?u64 {
-        return lookup.next();
-    }
-
-    pub fn endLookup(self: EqCtx, lookup: *EntryLookup) void {
-        self.ops.dealloc(@ptrCast(lookup), @alignOf(EntryLookup));
+    pub fn nextCandidate(_: EqCtx, both: Entries, search: *KeySearch) ?u32 {
+        return search.next(Value.at(both.desc, both.rhs).dictRecord().dictField(.buckets));
     }
 };
 
-/// Finds the entries of a collection whose key has a given hash: a table of
-/// every key's hash, searched by linear probing.
-const EntryLookup = struct {
-    /// The number of slots less one, which is a power of two less one.
-    mask: u64,
-    /// The hash being looked for.
-    hash: u64,
-    /// The next slot to read, before masking.
-    probe: u64,
+/// A search of a `Dict`'s buckets for a key, which reads the buckets Builtin's
+/// `Dict.get` reads (`dict_find`), in its order.
+const KeySearch = struct {
+    /// The next bucket to read. A `Dict` has at most 2^32.
+    bucket: u32,
+    /// What that bucket holds if it is the key's.
+    dist_and_fingerprint: u32,
 
-    /// `entry` is one more than the entry's index, and 0 in an empty slot.
-    const Slot = struct { hash: u64, entry: u64 };
+    /// Builtin's `dict_dist_inc`: a bucket keeps the low bits of its key's hash
+    /// below this one, and one more than its distance from the key's first
+    /// bucket above.
+    const dist_inc: u32 = 1 << 8;
+    /// Builtin's `dict_runtime_seed_bit`: set in the shifts of a `Dict` whose
+    /// keys are hashed with the runtime's seed, and clear in one whose keys are
+    /// hashed with zero.
+    const runtime_seed_bit: u8 = 1 << 7;
 
-    comptime {
-        std.debug.assert(@alignOf(EntryLookup) == @alignOf(Slot) and @sizeOf(EntryLookup) % @alignOf(Slot) == 0);
+    fn start(record: Value, key: Value, ops: *RocOps) KeySearch {
+        const shifts = record.dictField(.shifts).ptr[0];
+        const seed = if (shifts & runtime_seed_bit != 0) utils.dictPseudoSeed() else 0;
+        const hashed = hash_mod.hasher_finish(hash(key.desc, seed, key.ptr, ops));
+        return .{
+            .bucket = @intCast(hashed >> @intCast(shifts & ~runtime_seed_bit)),
+            .dist_and_fingerprint = (@as(u32, @truncate(hashed)) & (dist_inc - 1)) | dist_inc,
+        };
     }
 
-    fn slots(self: *EntryLookup) [*]Slot {
-        const first: [*]EntryLookup = @ptrCast(self);
-        return @ptrCast(first + 1);
-    }
-
-    fn init(entries: WalkedEntries, ops: *RocOps) *EntryLookup {
-        const len = entries.list.len();
-        // At most half the slots are taken, so every search ends.
-        const slot_count = std.math.ceilPowerOfTwoAssert(usize, utils.checkedByteCount(len, 2, ops));
-        const bytes = utils.checkedByteCount(slot_count, @sizeOf(Slot), ops) + @sizeOf(EntryLookup);
-        const self: *EntryLookup = @ptrCast(@alignCast(ops.allocRaw(bytes, @alignOf(EntryLookup))));
-        self.* = .{ .mask = slot_count - 1, .hash = 0, .probe = 0 };
-        const table = self.slots()[0..slot_count];
-        @memset(table, .{ .hash = 0, .entry = 0 });
-        for (0..len) |index| {
-            const hashed = keyHash(entries, index, ops);
-            var probe = hashed;
-            while (table[@intCast(probe & self.mask)].entry != 0) probe +%= 1;
-            table[@intCast(probe & self.mask)] = .{ .hash = hashed, .entry = index + 1 };
-        }
-        return self;
-    }
-
-    fn keyHash(entries: WalkedEntries, index: u64, ops: *RocOps) u64 {
-        const key = entries.key(index);
-        return hash_mod.hasher_finish(hash(key.desc, 0, key.ptr, ops));
-    }
-
-    fn next(self: *EntryLookup) ?u64 {
+    fn next(self: *KeySearch, buckets: Value) ?u32 {
+        const list = buckets.rocList().*;
         while (true) {
-            const slot = self.slots()[@intCast(self.probe & self.mask)];
-            if (slot.entry == 0) return null;
-            self.probe +%= 1;
-            if (slot.hash == self.hash) return slot.entry - 1;
+            const bucket = listItem(list, buckets.desc.child.?, self.bucket);
+            const held = bucketField(bucket, .dist_and_fingerprint);
+            // The key would have displaced a bucket nearer its first choice.
+            if (self.dist_and_fingerprint > held) return null;
+            const found = self.dist_and_fingerprint == held;
+            self.bucket = if (@as(usize, self.bucket) + 1 == list.len()) 0 else self.bucket + 1;
+            self.dist_and_fingerprint += dist_inc;
+            if (found) return bucketField(bucket, .entry_index);
         }
+    }
+
+    fn bucketField(bucket: Value, which: desc_mod.DictBucketField) u32 {
+        return readScalar(u32, bucket.field(bucket.desc.fieldBySemanticIndex(@backingInt(which))).ptr);
     }
 };
 
@@ -962,7 +953,7 @@ const Named = struct {
             self;
         const variants: Named = .at(dict.value.desc.child.?, dict.value.ptr, dict.childNames());
         const record: Named = .at(variants.value.desc.variants()[0].payload, dict.value.ptr, variants.entryNames(0));
-        const list = record.value.desc.fieldBySemanticIndex(dict.value.desc.count);
+        const list = record.value.desc.fieldBySemanticIndex(@backingInt(desc_mod.DictField.entries));
         return Named.at(list.desc, record.value.ptr, record.entryNames(record.slotOf(list))).childNames();
     }
 

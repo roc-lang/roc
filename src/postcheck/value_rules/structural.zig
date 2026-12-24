@@ -677,12 +677,10 @@ pub fn VariantPair(comptime Operand: type) type {
 /// listLens(List) [2]u64
 /// itemOperands(List, index) WalkError!OperandPair
 /// entryCounts(Entries) [2]u64
-/// keyOperands(Entries, lhs_index, rhs_index) OperandPair
+/// startLookup(Entries, lhs_index) Lookup       // a search of the right entries for the left one's key
+/// nextCandidate(Entries, *Lookup) ?u32         // the next right entry whose key may be it
+/// keyOperands(Entries, lhs_index, rhs_index) OperandPair   // the right key, then the left
 /// valueOperands(Entries, lhs_index, rhs_index) OperandPair
-/// startLookup(Entries) Lookup          // finds right entries by their key's hash
-/// firstCandidate(Entries, Lookup, lhs_index) ?u64   // a right entry whose key may equal the left one's
-/// nextCandidate(Lookup) ?u64           // another, for the same left entry
-/// endLookup(Lookup) void
 /// Pending   // a stack of `EqEval(Ctx).Frame`: push(Frame), last() ?*Frame, drop()
 /// ```
 ///
@@ -721,12 +719,10 @@ pub fn EqEval(comptime Ctx: type) type {
             entries: Ctx.Entries,
             index: u64,
             len: u64,
+            /// The search for the key of left entry `index`.
+            lookup: Ctx.Lookup = undefined,
             /// The right entry being compared with left entry `index`.
-            candidate: u64 = 0,
-            /// Set once some entry is not where its equal is on the left.
-            /// Collections built alike have their entries in one order, and
-            /// comparing them never hashes a key.
-            lookup: ?Ctx.Lookup = null,
+            candidate: u32 = undefined,
             comparing: enum { nothing, key, value } = .nothing,
         };
 
@@ -776,7 +772,7 @@ pub fn EqEval(comptime Ctx: type) type {
                         break :blk counts[0] == counts[1];
                     },
                 };
-                pair = switch (if (equal) try afterEqual(ctx, pending) else try afterUnequal(ctx, pending)) {
+                pair = switch (if (equal) try afterEqual(ctx, pending) else afterUnequal(ctx, pending)) {
                     .pair => |next| next,
                     .finished => |answer| return answer,
                 };
@@ -814,13 +810,14 @@ pub fn EqEval(comptime Ctx: type) type {
                         return .{ .pair = ctx.valueOperands(state.entries, state.index, state.candidate) };
                     }
                     if (state.comparing == .value) state.index += 1;
-                    state.comparing = .nothing;
                     if (state.index == state.len) {
-                        dropEntries(ctx, pending, state);
+                        pending.drop();
                         continue;
                     }
-                    const candidate = if (state.lookup) |lookup| ctx.firstCandidate(state.entries, lookup, state.index) else state.index;
-                    return .{ .pair = compareKeys(ctx, state, candidate) orelse return try afterUnequal(ctx, pending) };
+                    state.lookup = ctx.startLookup(state.entries, state.index);
+                    if (nextKey(ctx, state)) |pair| return .{ .pair = pair };
+                    pending.drop();
+                    return afterUnequal(ctx, pending);
                 },
             };
             return .{ .finished = true };
@@ -829,35 +826,25 @@ pub fn EqEval(comptime Ctx: type) type {
         /// What follows an unequal comparison: an unequal key has other
         /// candidates, and every other unequal part makes the value holding it
         /// unequal.
-        fn afterUnequal(ctx: Ctx, pending: *Ctx.Pending) Error!Next {
+        fn afterUnequal(ctx: Ctx, pending: *Ctx.Pending) Next {
             while (pending.last()) |frame| switch (frame.*) {
                 .components, .payloads, .items => pending.drop(),
                 .entries => |*state| {
                     if (state.comparing == .key) {
-                        const candidate = if (state.lookup) |lookup| ctx.nextCandidate(lookup) else blk: {
-                            const lookup = ctx.startLookup(state.entries);
-                            state.lookup = lookup;
-                            break :blk ctx.firstCandidate(state.entries, lookup, state.index);
-                        };
-                        if (compareKeys(ctx, state, candidate)) |pair| return .{ .pair = pair };
+                        if (nextKey(ctx, state)) |pair| return .{ .pair = pair };
                     }
-                    dropEntries(ctx, pending, state);
+                    pending.drop();
                 },
             };
             return .{ .finished = false };
         }
 
-        /// The keys of left entry `state.index` and right entry `candidate`,
-        /// which are compared next.
-        fn compareKeys(ctx: Ctx, state: *EntriesFrame, candidate: ?u64) ?Pair {
-            state.candidate = candidate orelse return null;
+        /// The key of the next right entry that may be left entry
+        /// `state.index`'s, to compare with it.
+        fn nextKey(ctx: Ctx, state: *EntriesFrame) ?Pair {
+            state.candidate = ctx.nextCandidate(state.entries, &state.lookup) orelse return null;
             state.comparing = .key;
             return ctx.keyOperands(state.entries, state.index, state.candidate);
-        }
-
-        fn dropEntries(ctx: Ctx, pending: *Ctx.Pending, state: *EntriesFrame) void {
-            if (state.lookup) |lookup| ctx.endLookup(lookup);
-            pending.drop();
         }
     };
 }

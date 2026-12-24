@@ -10,7 +10,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const stack_guard = @import("stack_guard.zig");
 
-pub const RocOps = @import("host_abi.zig").RocOps;
+const host_abi = @import("host_abi.zig");
+pub const RocOps = host_abi.RocOps;
 
 inline fn debugPrint(comptime fmt: []const u8, args: anytype) void {
     if (comptime builtin.os.tag != .freestanding) {
@@ -1107,23 +1108,31 @@ pub const UpdateMode = enum(u8) {
 pub const DictSeedMode = enum { runtime, comptime_zero };
 
 /// Generates a pseudo-random seed for dictionary hashing.
-/// Uses the memory address of this function as the seed value, with the high
-/// bit set as the internal runtime-seed marker. This:
+/// Uses the memory address of a function as the seed value, with the high
+/// bit set as the internal runtime-seed marker. In a platform build that is the
+/// host's `roc_alloc`: the program and the Boxy runtime each link their own copy
+/// of the builtins, and must agree on the seed to look a key up in the same
+/// dictionary. This:
 /// - Changes between program runs on most OSes due to ASLR
 /// - Prevents all dictionaries from using a predictable seed (avoiding DoS attacks)
 /// - Provides more security than a fixed seed but less than true randomness
 /// - Remains constant within a single program run
 ///
 /// Note: On most operating systems, this will be affected by ASLR and different each run.
-/// In WebAssembly, the value will be constant for the entire build.
+/// WebAssembly has no addresses to randomize, so its seed is a constant.
 pub fn dictPseudoSeed() callconv(.c) u64 {
-    const runtime_marker = @as(u64, 1) << 63;
-    return @as(u64, @intCast(@intFromPtr(&dictPseudoSeed))) | runtime_marker;
+    if (comptime builtin.cpu.arch.isWasm()) return dict_runtime_seed_marker;
+    const address = switch (comptime host_abi.host_role) {
+        .platform => @intFromPtr(host_abi.extern_host.roc_alloc),
+        .in_process => @intFromPtr(&dictPseudoSeed),
+    };
+    return @as(u64, @intCast(address)) | dict_runtime_seed_marker;
 }
 
+const dict_runtime_seed_marker = @as(u64, 1) << 63;
+
 test "Dict runtime seed carries its internal marker" {
-    const runtime_marker = @as(u64, 1) << 63;
-    try std.testing.expect(dictPseudoSeed() & runtime_marker != 0);
+    try std.testing.expect(dictPseudoSeed() & dict_runtime_seed_marker != 0);
 }
 
 /// Whether refcount operations report to `DebugRefcountTracker`. Release

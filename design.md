@@ -32836,8 +32836,12 @@ and hashes as its tag union. A `Dict` or `Set` is marked in its descriptor
 (`desc.Collection`), and the shared value rules define its equality and hash
 over its entries: two are equal when they have as many entries and each entry
 of one has an entry of the other with an equal key and an equal value. The
-walk compares entries place by place, which is all it takes for two that were
-built alike; from the first key that differs it finds candidates by hash.
+walk finds that entry in the other's buckets, reading the buckets
+`Dict.get` reads in the order it reads them, so the two agree on every pair
+of values, including one whose key type breaks the rule that equal keys hash
+equally. The Boxy runtime is an object of its own with its own copy of the
+builtins, so the runtime `Dict` seed is the address of a function they share,
+the host's `roc_alloc` (`builtins.utils.dictPseudoSeed`).
 
 ### Queued Teardown
 
