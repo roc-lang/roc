@@ -1183,6 +1183,9 @@ pub const Program = struct {
     /// worker.
     frame_schemes: std.AutoHashMapUnmanaged(FrameSchemeKey, *const FrameScheme) = .empty,
     worker_row_nodes: collections.DenseMapUnmanaged(WorkerId, []const CheckedRowNode) = .empty,
+    /// The row nodes of each worker a type has been read in
+    /// (`rowNodesAsVariables`), by type.
+    row_node_indexes: collections.DenseMapUnmanaged(WorkerId, RowNodeIndex) = .empty,
     /// `Builder.convert`'s conversions under one worker scope environment.
     scope_conversions: ScopeConversions = .{},
     /// The Builtin module, found on first use (`builtinModule`).
@@ -2031,6 +2034,7 @@ pub const Program = struct {
         self.declared_schemes.deinit(self.allocator);
         self.frame_schemes.deinit(self.allocator);
         self.worker_row_nodes.deinit(self.allocator);
+        self.row_node_indexes.deinit(self.allocator);
         self.scope_conversions.types.deinit(self.allocator);
         if (self.list_methods) |*methods| methods.deinit(self.allocator);
         self.list_item_slots.deinit(self.allocator);
@@ -2947,10 +2951,9 @@ pub const Program = struct {
         if (target.row_nodes.len == 0) return ty;
         const key: RowNodeRead = .{ .worker = id, .ty = ty };
         if (self.row_node_reads.get(key)) |known| return known;
-        const identity = try self.allocator.alloc(TypeId, target.scheme_vars.len);
-        defer self.allocator.free(identity);
-        for (identity, 0..) |*slot, index| slot.* = try self.store.variable(@intCast(index));
-        const read = try self.rewriteTypeWithRowNodes(self.allocator, ty, .{ .dense = identity }, null, target.row_nodes, .keep);
+        const by_type = try self.row_node_indexes.getOrPut(self.allocator, id);
+        if (!by_type.found_existing) by_type.value_ptr.* = try RowNodeIndex.init(self.arena.allocator(), target.row_nodes);
+        const read = try self.rewriteTypeWithRowNodes(self.allocator, ty, null, null, by_type.value_ptr, .keep);
         try self.row_node_reads.put(self.allocator, key, read);
         return read;
     }
@@ -2972,9 +2975,9 @@ pub const Program = struct {
     /// use gives them, each of `row_nodes` in it at its position's.
     pub fn wholeTypeAt(self: *Program, ty: TypeId, row_nodes: []const RowNode, bound: []const TypeId) Allocator.Error!TypeId {
         if (row_nodes.len == 0) return try self.substitute(self.allocator, ty, bound);
-        const generic = try self.genericBound(bound.len);
-        defer self.allocator.free(generic);
-        const read = try self.rewriteTypeWithRowNodes(self.allocator, ty, .{ .dense = generic }, null, row_nodes, .keep);
+        var by_type = try RowNodeIndex.init(self.allocator, row_nodes);
+        defer by_type.deinit(self.allocator);
+        const read = try self.rewriteTypeWithRowNodes(self.allocator, ty, null, null, &by_type, .keep);
         return try self.substitute(self.allocator, read, bound);
     }
 
@@ -3969,7 +3972,7 @@ pub const Program = struct {
     }
 
     fn rewriteType(self: *Program, allocator: Allocator, root: TypeId, bound: Bindings, function_as: ?TypeId) Allocator.Error!TypeId {
-        return try self.rewriteTypeWithRowNodes(allocator, root, bound, function_as, &.{}, .keep);
+        return try self.rewriteTypeWithRowNodes(allocator, root, bound, function_as, &.{ .row_nodes = &.{} }, .keep);
     }
 
     /// `ty` of worker `id`'s scope at the instantiation `bound`, each named
@@ -3977,15 +3980,16 @@ pub const Program = struct {
     /// (`Store.tailNode`): the whole value of a use that relates nothing to
     /// the node.
     pub fn plainValue(self: *Program, ty: TypeId, bound: []const TypeId) Allocator.Error!TypeId {
-        return try self.rewriteTypeWithRowNodes(self.allocator, ty, .{ .dense = bound }, null, &.{}, .strip);
+        return try self.rewriteTypeWithRowNodes(self.allocator, ty, .{ .dense = bound }, null, &.{ .row_nodes = &.{} }, .strip);
     }
 
     /// Whether a rewritten named row node keeps its position
     /// (`Store.tailNode`).
     const TailNodes = enum { keep, strip };
 
-    /// `rewriteType`, reading each of `row_nodes` as its variable.
-    fn rewriteTypeWithRowNodes(self: *Program, allocator: Allocator, root: TypeId, bound: Bindings, function_as: ?TypeId, row_nodes: []const RowNode, tail_nodes: TailNodes) Allocator.Error!TypeId {
+    /// `rewriteType`, reading each of `row_nodes` as its variable. A null
+    /// `bound` leaves every other variable itself.
+    fn rewriteTypeWithRowNodes(self: *Program, allocator: Allocator, root: TypeId, bound: ?Bindings, function_as: ?TypeId, row_nodes: *const RowNodeIndex, tail_nodes: TailNodes) Allocator.Error!TypeId {
         // Nothing below calls back into the program, so one scratch serves
         // every rewrite.
         const scratch = &self.rewrite_scratch;
@@ -3995,15 +3999,13 @@ pub const Program = struct {
         const stack = &scratch.stack;
         const ids = &scratch.ids;
         const gpa = self.allocator;
-        var by_type = try RowNodeIndex.init(gpa, row_nodes);
-        defer by_type.deinit(gpa);
         try stack.append(gpa, .{ .ty = root, .expanded = false });
         while (stack.pop()) |frame| {
             if (done.contains(frame.ty)) continue;
             const node = self.store.get(frame.ty);
             if (!frame.expanded) {
-                if (by_type.first(frame.ty)) |position| {
-                    try done.put(gpa, frame.ty, try self.store.variable(row_nodes[position].index));
+                if (row_nodes.first(frame.ty)) |position| {
+                    try done.put(gpa, frame.ty, try self.store.variable(row_nodes.row_nodes[position].index));
                     continue;
                 }
                 try stack.append(gpa, .{ .ty = frame.ty, .expanded = true });
@@ -4031,7 +4033,7 @@ pub const Program = struct {
             }
             const result: TypeId = switch (node) {
                 .primitive, .empty_record => frame.ty,
-                .variable => |index| bound.get(index) orelse invariant("a substituted type names a variable past its bindings"),
+                .variable => |index| if (bound) |bindings| bindings.get(index) orelse invariant("a substituted type names a variable past its bindings") else frame.ty,
                 .list => |elem| try self.store.intern(.{ .list = done.get(elem).? }),
                 .box => |payload| try self.store.intern(.{ .box = done.get(payload).? }),
                 .tuple => |items| blk: {
@@ -4056,8 +4058,8 @@ pub const Program = struct {
                     fields.clearRetainingCapacity();
                     for (self.store.fieldSpan(record.fields)) |field| {
                         const ty = done.get(field.ty).?;
-                        if (field.kind == .variable_slot) {
-                            const slot_ty = bound.get(field.slot_variable) orelse invariant("a substituted field kind names a variable past its bindings");
+                        if (field.kind == .variable_slot and bound != null) {
+                            const slot_ty = bound.?.get(field.slot_variable) orelse invariant("a substituted field kind names a variable past its bindings");
                             try fields.append(gpa, self.store.instantiatedField(field.name, ty, slot_ty));
                         } else {
                             var substituted = field;
