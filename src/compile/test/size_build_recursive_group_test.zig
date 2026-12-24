@@ -98,7 +98,7 @@ const app_body =
 const group = [_][]const u8{ "skip_value", "skip_list", "skip_record" };
 
 fn expectOneCopyOfEachMember(store: *const lir.LirStore, _: *const layout.Store) harness.LowerToLirHarnessError!void {
-    var copies = [_]usize{0} ** group.len;
+    var copies: [group.len]usize = @splat(0);
     for (0..store.procSpecCount()) |index| {
         const proc_id: lir.LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
         const name = store.procDebugName(proc_id) orelse continue;
