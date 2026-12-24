@@ -1054,11 +1054,6 @@ implicit_parse_mode: ImplicitParseMode = .validate,
 /// Implicit parser relations a queueing drain resolved whose derived-parser
 /// validation the owning walk has not run yet, stacked by drain.
 implicit_parse_requests: std.ArrayListUnmanaged(ImplicitParseRequest) = .empty,
-/// Binders checking retires every use of: a lookup of one becomes a
-/// runtime error, so a closure's capture of one reads nothing
-/// (`removeRetiredClosureCaptures`). Judged once, after the last erroneous-use
-/// sweep, because each sweep can still retire the uses of more binders.
-retired_use_binders: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty,
 /// Tracks bindings whose defining expression is known erroneous and whose
 /// subsequent local lookups must therefore become explicit runtime errors.
 erroneous_value_patterns: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty,
@@ -1612,6 +1607,10 @@ captured_scheme_owners: std.AutoHashMapUnmanaged(Var, void) = .empty,
 /// Whether this module declares a method in a function body. Only such a
 /// method can be a local procedure, so no dispatch selects one otherwise.
 module_declares_local_methods: ?bool = null,
+/// The definition of each associated value a type declared in a function body
+/// declares, by the block statement binding it, collected with
+/// `module_declares_local_methods`.
+local_associated_defs: collections.DenseMapUnmanaged(CIR.Statement.Idx, CIR.Def.Idx) = .empty,
 /// Names of the methods this module declares in function bodies, gathered
 /// with `module_declares_local_methods`.
 local_method_names: std.ArrayListUnmanaged(Ident.Idx) = .empty,
@@ -2226,7 +2225,6 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .active_codec_owner_region = .lexical,
     .implicit_parse_mode = .lexical,
     .implicit_parse_requests = .frame_partitioned,
-    .retired_use_binders = .settled,
     .erroneous_value_patterns = .settled,
     .erroneous_patterns_swept = .settled,
     .binder_source_exprs = .keyed,
@@ -2403,6 +2401,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .component_derivation_by_child_fn_var = .keyed,
     .module_declares_local_methods = .keyed,
     .local_method_names = .keyed,
+    .local_associated_defs = .keyed,
     .dispatch_candidate_frames = .keyed,
     .dispatch_candidate_frame_patterns = .keyed,
     .local_type_context_depths = .keyed,
@@ -7672,6 +7671,8 @@ fn moduleDeclaresLocalMethods(self: *Self) Allocator.Error!bool {
     if (self.module_declares_local_methods) |declares| return declares;
     for (self.cir.method_defs.entries.items()) |entry| {
         if (self.cir.store.nodes.get(entry.value.type_node_idx).tag != .statement_decl) continue;
+        const statement: CIR.Statement.Idx = @fromBackingInt(@intCast(@backingInt(entry.value.type_node_idx)));
+        try self.local_associated_defs.put(self.gpa, statement, entry.value.def_idx);
         const name = entry.key.methodIdent();
         for (self.local_method_names.items) |existing| {
             if (existing.eql(name)) break;
@@ -18366,26 +18367,7 @@ fn finalizeTopLevelDemandDependencies(self: *Self) Allocator.Error!void {
     try self.retireParamsOfRejectedDispatches();
     try self.poisonErroneousValueUses();
     try self.poisonErroneousValueExprs();
-    try self.removeRetiredClosureCaptures();
 }
-
-/// A closure's capture of a binder checking retires every use of is a use of
-/// it too: the closure's body no longer reads the binder, so constructing the
-/// closure must not read it either. Runs once, after the last erroneous-use
-/// sweep, so the published captures name only binders a procedure can read.
-fn removeRetiredClosureCaptures(self: *Self) Allocator.Error!void {
-    if (self.retired_use_binders.count() == 0) return;
-    try self.cir.store.removeRetiredClosureCaptures(RetiredUseBinders{ .binders = &self.retired_use_binders });
-}
-
-/// The capture filter `removeRetiredClosureCaptures` hands the node store.
-const RetiredUseBinders = struct {
-    binders: *const collections.DenseMapUnmanaged(CIR.Pattern.Idx, void),
-
-    pub fn retiresCapture(self: RetiredUseBinders, pattern: CIR.Pattern.Idx) bool {
-        return self.binders.contains(pattern);
-    }
-};
 
 /// Resolves the foreign functions a module's lookups name to their owners'
 /// invoking records.
@@ -25104,7 +25086,7 @@ fn setupCheckOrder(self: *Self) std.mem.Allocator.Error!void {
     if (self.check_order != null) return;
     const associated_targets: DependencyGraph.AssociatedLocalTargets = .{
         .context = self,
-        .top_level_def = associatedLocalTopLevelDef,
+        .def = associatedLocalTopLevelDef,
     };
     self.check_order = try DependencyGraph.computeCheckOrder(self.cir, self.cir.all_defs, associated_targets, self.gpa);
     // A rejected definition no longer references anything, so the groups
@@ -36640,7 +36622,6 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                     },
                     .erroneous_annotation => {
                         try self.noteLocalLookupForLocalProcedures(lookup.pattern_idx);
-                        try self.retired_use_binders.put(self.gpa, lookup.pattern_idx, {});
                         try self.markErroneousNameUse(expr_idx, expr_var);
                         break :blk;
                     },
@@ -36652,7 +36633,6 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                 try self.binderIsErroneous(lookup.pattern_idx))
             {
                 try self.noteLocalLookupForLocalProcedures(lookup.pattern_idx);
-                try self.retired_use_binders.put(self.gpa, lookup.pattern_idx, {});
                 try self.markErroneousNameUse(expr_idx, expr_var);
                 break :blk;
             }
@@ -38103,6 +38083,79 @@ fn resumeNominalCheck(self: *Self, task: *ExprTask, state: *NominalCheck, env: *
 
 // block //
 
+/// Put the associated values of the types a block declares in the order they
+/// depend on each other, before the block's first statement is checked
+/// (design.md "Associated Values Of Body-Local Types"), and reject the ones
+/// whose values depend on themselves. Canonicalization adds an associated
+/// block's bindings, `expect`s and nested type declarations to the block, in
+/// source order, directly after the type's own declaration. Each run of such
+/// statements is ordered as a whole, since the values of a type and those of
+/// the types nested in it may name each other. Its type declarations evaluate
+/// nothing, so they go first.
+fn orderLocalAssociatedStatements(self: *Self, span: CIR.Statement.Span) Allocator.Error!void {
+    if (!try self.moduleDeclaresLocalMethods()) return;
+    const statements = self.cir.store.sliceStatements(span);
+    var associated: std.ArrayListUnmanaged(DependencyGraph.LocalAssociatedStatement) = .empty;
+    defer associated.deinit(self.gpa);
+    var ordered: std.ArrayListUnmanaged(CIR.Statement.Idx) = .empty;
+    defer ordered.deinit(self.gpa);
+    var evaluated: std.ArrayListUnmanaged(CIR.Statement.Idx) = .empty;
+    defer evaluated.deinit(self.gpa);
+    var next: usize = 0;
+    while (next < statements.len) {
+        const start = next;
+        next += 1;
+        if (self.cir.store.statementKind(statements[start]) != .s_nominal_decl) continue;
+        associated.clearRetainingCapacity();
+        ordered.clearRetainingCapacity();
+        evaluated.clearRetainingCapacity();
+        try ordered.append(self.gpa, statements[start]);
+        run: while (next < statements.len) : (next += 1) {
+            const statement = statements[next];
+            switch (self.cir.store.statementKind(statement)) {
+                .s_nominal_decl, .s_alias_decl, .s_where_alias_decl => try ordered.append(self.gpa, statement),
+                .s_decl => {
+                    const def_idx = self.local_associated_defs.get(statement) orelse break :run;
+                    const expr = self.cir.store.statementView(statement).s_decl.get(.expr);
+                    try associated.append(self.gpa, .{ .expr = expr, .def = def_idx, .is_function = isFunctionDef(&self.cir.store, expr) });
+                    try evaluated.append(self.gpa, statement);
+                },
+                .s_expect => {
+                    try associated.append(self.gpa, .{ .expr = self.cir.store.statementView(statement).s_expect.get(.body), .def = null, .is_function = false });
+                    try evaluated.append(self.gpa, statement);
+                },
+                .s_var,
+                .s_var_uninitialized,
+                .s_reassign,
+                .s_crash,
+                .s_dbg,
+                .s_expr,
+                .s_for,
+                .s_while,
+                .s_infinite_loop,
+                .s_breakable_loop,
+                .s_break,
+                .s_return,
+                .s_import,
+                .s_type_anno,
+                .s_type_var_alias,
+                .s_runtime_error,
+                => break :run,
+            }
+        }
+        if (associated.items.len == 0) continue;
+
+        var order = try DependencyGraph.orderLocalAssociatedStatements(self.cir, associated.items, .{
+            .context = self,
+            .def = associatedLocalBodyDef,
+        }, self.gpa);
+        defer order.deinit(self.gpa);
+        for (order.positions) |position| try ordered.append(self.gpa, evaluated.items[position]);
+        @memcpy(statements[start..next], ordered.items);
+        if (order.value_cycles) |*cycles| _ = try self.rejectStrictValueCycles(cycles, .before_checking);
+    }
+}
+
 const BlockCheck = struct {
     phase: enum { start, capture_value, statements, final_expr } = .start,
     hoist_scope: HoistLexicalScope = undefined,
@@ -38126,6 +38179,7 @@ fn resumeBlockCheck(self: *Self, task: *ExprTask, slot: *?*BlockCheck, env: *Env
 
     switch (state.phase) {
         .start => {
+            try self.orderLocalAssociatedStatements(block.stmts);
             state.hoist_scope = try self.beginHoistLexicalScope();
             state.statements.init(&nested_expected.forStatement());
             if (self.cir.blockIsExpectValueCapture(frame.expr_idx)) {
@@ -45958,10 +46012,31 @@ fn associatedLocalTopLevelDef(
     lookup: @FieldType(CIR.Expr, "e_lookup_associated_local"),
 ) Allocator.Error!?CIR.Def.Idx {
     const self: *Self = @ptrCast(@alignCast(context));
+    return self.associatedLocalDef(lookup, .def);
+}
+
+/// The associated value of a type declared in a function body that an
+/// associated lookup through a local type declaration names, for the order of
+/// that type's associated statements (`orderLocalAssociatedStatements`).
+fn associatedLocalBodyDef(
+    context: *anyopaque,
+    lookup: @FieldType(CIR.Expr, "e_lookup_associated_local"),
+) Allocator.Error!?CIR.Def.Idx {
+    const self: *Self = @ptrCast(@alignCast(context));
+    return self.associatedLocalDef(lookup, .statement_decl);
+}
+
+/// The def of this module an associated lookup through a local type
+/// declaration names, when `binding_tag` is the kind of node that binds it.
+fn associatedLocalDef(
+    self: *Self,
+    lookup: @FieldType(CIR.Expr, "e_lookup_associated_local"),
+    binding_tag: CIR.Node.Tag,
+) Allocator.Error!?CIR.Def.Idx {
     const owner_var: Var = @fromBackingInt(@intCast(lookup.type_node_idx));
     const resolution = (try self.resolveAssociatedLookup(owner_var, lookup.item_ident)) orelse return null;
     if (!resolution.target.is_this_module) return null;
-    if (self.cir.store.nodes.get(resolution.target.binding.type_node_idx).tag != .def) return null;
+    if (self.cir.store.nodes.get(resolution.target.binding.type_node_idx).tag != binding_tag) return null;
     return resolution.target.binding.def_idx;
 }
 
@@ -47755,7 +47830,6 @@ fn poisonErroneousValueUses(self: *Self) Allocator.Error!void {
         }
 
         const ident = self.getPatternIdent(entry.pattern_idx) orelse continue;
-        try self.retired_use_binders.put(self.gpa, entry.pattern_idx, {});
         const diagnostic_idx = try self.cir.addDiagnostic(.{ .erroneous_value_use = .{
             .ident = ident,
             .region = self.cir.store.getExprRegion(entry.expr_idx),

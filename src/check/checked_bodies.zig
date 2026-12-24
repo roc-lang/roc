@@ -196,7 +196,6 @@ pub const ExprData = union(enum) {
     },
     closure: struct {
         lambda: ExprId,
-        captures: []const CIR.Expr.Capture.Idx,
         tag_name: Ident.Idx,
     },
     lambda: struct {
@@ -384,13 +383,6 @@ pub const FieldAccessSegment = struct {
     success_ty: CheckedTypeId,
     source_region: Region,
     mode: checked_artifact.CheckedFieldAccessMode,
-};
-
-/// One capture of a closure and its canonical capture identity.
-pub const Capture = struct {
-    pattern: PatternId,
-    scope_depth: u32,
-    capture_id: checked_artifact.CaptureId,
 };
 
 /// How a record destructure binds one field.
@@ -907,14 +899,7 @@ pub const CheckedBodies = struct {
             .e_tag => .{ .name = view.get(.name), .args = node_store.sliceExpr(view.get(.args)) },
             .e_nominal, .e_nominal_external => .{ .backing_expr = view.get(.backing_expr), .backing_type = view.get(.backing_type) },
             .e_zero_argument_tag => .{ .closure_name = view.get(.closure_name), .name = view.get(.name) },
-            .e_closure => blk: {
-                const closure = view.decode();
-                break :blk .{
-                    .lambda = closure.lambda_idx,
-                    .captures = node_store.sliceCaptures(closure.captures),
-                    .tag_name = closure.tag_name,
-                };
-            },
+            .e_closure => .{ .lambda = view.get(.lambda_idx), .tag_name = view.get(.tag_name) },
             .e_lambda => .{ .args = node_store.slicePatterns(view.get(.args)), .body = view.get(.body) },
             .e_binop => .{ .op = view.get(.op), .lhs = view.get(.lhs), .rhs = view.get(.rhs) },
             .e_unary_minus => view.get(.expr),
@@ -1331,15 +1316,6 @@ pub const CheckedBodies = struct {
                 .required => .required,
                 .optional => .optional,
             },
-        };
-    }
-
-    pub fn capture(self: *const CheckedBodies, id: CIR.Expr.Capture.Idx) Capture {
-        const source = self.store().getCapture(id);
-        return .{
-            .pattern = source.pattern_idx,
-            .scope_depth = source.scope_depth,
-            .capture_id = checked_artifact.CaptureId.fromBinder(source.pattern_idx),
         };
     }
 

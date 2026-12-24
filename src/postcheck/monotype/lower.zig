@@ -30671,7 +30671,7 @@ const BodyContext = struct {
                         // snapshot at the declaration
                         // (`snapshotReassignableCaptures`), which the
                         // requesting body's current local no longer holds.
-                        if (requesting != local and self.localProcSnapshotsBinder(context.declaration.expr, binder)) {
+                        if (requesting != local and try self.localProcSnapshotsBinder(context.owner_template, context.declaration.expr, binder)) {
                             try self.binders.put(binder, local);
                             installed.replaced[installed.replaced_count] = .{ .binder = binder, .local = requesting };
                             installed.replaced_count += 1;
@@ -32836,9 +32836,6 @@ const BodyContext = struct {
                 break :blk switch (root.data) {
                     .lambda => |lambda| try self.lowerLambdaTemplateAtNode(ExprSite.read(root_expr), lambda, fn_node),
                     .closure => |closure| closure_blk: {
-                        if (closure.captures.len != 0) {
-                            Common.invariant("checked procedure template root closure had captures");
-                        }
                         const lambda_expr = checkedExpr(self.view, ExprSite.read(closure.lambda));
                         if (lambda_expr.data != .lambda) Common.invariant("checked procedure template root closure did not point at a lambda");
                         break :closure_blk try self.lowerLambdaTemplateAtNode(ExprSite.read(closure.lambda), lambda_expr.data.lambda, fn_node);
@@ -35645,12 +35642,10 @@ const BodyContext = struct {
     const NestedFnTask = struct {
         expr_id: ExprSite,
         request_fn_node: NodeId,
-        closure: ?@FieldType(ExprData, "closure") = null,
         /// A value lowers the function expression; a draft only makes its
         /// specialization exist at the request node.
         purpose: enum { value, draft } = .value,
         stage: enum { start, body } = .start,
-        capture_span: DraftSpan(DraftFnDefCapture) = undefined,
         draft: ?DraftNestedLowering = null,
         lambda: ?LambdaLowering = null,
     };
@@ -35671,26 +35666,18 @@ const BodyContext = struct {
             .start => blk: {
                 const expr_id = task.expr_id;
                 const request_fn_node = task.request_fn_node;
-                const source_fn_ty = switch (task.purpose) {
-                    .draft => switch (checkedExpr(self.view, expr_id).data) {
-                        .lambda => ty: {
-                            self.builder.countBodyDiagnostic("nested_lambdas_prepared");
-                            break :ty checkedExpr(self.view, expr_id).ty;
-                        },
-                        .closure => |closure| ty: {
-                            self.builder.countBodyDiagnostic("nested_closures_prepared");
-                            const lambda = checkedExpr(self.view, ExprSite.read(closure.lambda));
-                            if (lambda.data != .lambda) Common.invariant("checked closure did not point at a lambda expression");
-                            break :ty lambda.ty;
-                        },
-                        .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => Common.invariant("nested callable draft named a non-callable expression"),
+                const source_fn_ty = switch (checkedExpr(self.view, expr_id).data) {
+                    .lambda => ty: {
+                        if (task.purpose == .draft) self.builder.countBodyDiagnostic("nested_lambdas_prepared");
+                        break :ty checkedExpr(self.view, expr_id).ty;
                     },
-                    .value => if (task.closure) |closure| ty: {
-                        task.capture_span = try self.lowerClosureCaptureExprSpan(closure.captures);
+                    .closure => |closure| ty: {
+                        if (task.purpose == .draft) self.builder.countBodyDiagnostic("nested_closures_prepared");
                         const lambda = checkedExpr(self.view, ExprSite.read(closure.lambda));
                         if (lambda.data != .lambda) Common.invariant("checked closure did not point at a lambda expression");
                         break :ty lambda.ty;
-                    } else checkedExpr(self.view, expr_id).ty,
+                    },
+                    .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => Common.invariant("nested callable draft named a non-callable expression"),
                 };
                 const nested = try self.builder.nestedFnForExpr(
                     self.view,
@@ -35753,10 +35740,7 @@ const BodyContext = struct {
         const fn_node = try self.draftFnSlotTypeNode(.{ .local = fn_id });
         return loweredExprStep(try self.addExprWithTypeCell(
             DraftTypeCell.fromGraphNode(fn_node),
-            .{ .fn_def = if (task.closure != null) .{
-                .fn_id = fn_id,
-                .captures = task.capture_span,
-            } else .{ .fn_id = fn_id } },
+            .{ .fn_def = .{ .fn_id = fn_id } },
         ));
     }
 
@@ -41145,7 +41129,7 @@ const BodyContext = struct {
             .lookup_local => |lookup| return try self.lookupExprAtNodeStep(checked_expr, lookup.resolved, expected_node),
             .lookup_external, .lookup_required => |resolved| return try self.lookupExprAtNodeStep(checked_expr, resolved, expected_node),
             .lambda => return requestLowerTask(self, .{ .nested_fn = try self.boxLowerTask(NestedFnTask, .{ .expr_id = checked_expr, .request_fn_node = expected_node }) }),
-            .closure => |closure| return requestLowerTask(self, .{ .nested_fn = try self.boxLowerTask(NestedFnTask, .{ .expr_id = checked_expr, .request_fn_node = expected_node, .closure = closure }) }),
+            .closure => return requestLowerTask(self, .{ .nested_fn = try self.boxLowerTask(NestedFnTask, .{ .expr_id = checked_expr, .request_fn_node = expected_node }) }),
             .field_access => return requestLowerTask(self, .{ .field_access = .{ .expr = checked_expr, .target = .{ .node = expected_node } } }),
             .tag => |tag| return try constructorStep(self, .{ .kind = .{ .tag = tag.name }, .node = expected_node, .children = tag.args }),
             .zero_argument_tag => |tag| return loweredExprStep(try self.addConstructorExprAtNode(expected_node, .{ .tag = .{
@@ -41736,7 +41720,7 @@ const BodyContext = struct {
                 }
                 return requestLowerChild(self, ExprSite.read(nominal.backing_expr), .{ .sealed = backing_ty });
             },
-            .closure => |closure| return requestLowerTask(self, .{ .nested_fn = try self.boxLowerTask(NestedFnTask, .{ .expr_id = expr_id, .request_fn_node = try self.activeNodeFromType(ty), .closure = closure }) }),
+            .closure => return requestLowerTask(self, .{ .nested_fn = try self.boxLowerTask(NestedFnTask, .{ .expr_id = expr_id, .request_fn_node = try self.activeNodeFromType(ty) }) }),
             .lambda => return requestLowerTask(self, .{ .nested_fn = try self.boxLowerTask(NestedFnTask, .{ .expr_id = expr_id, .request_fn_node = try self.activeNodeFromType(ty) }) }),
             .call => Common.invariant("call expression reached ordinary expression lowering after call-site lowering"),
             .dispatch_call,
@@ -51172,8 +51156,8 @@ const BodyContext = struct {
         var bindings = try std.ArrayList(CaptureBinding).initCapacity(self.allocator, captures.len);
         errdefer bindings.deinit(self.allocator);
         for (captures) |capture| {
-            const entry = switch (runtimeCaptureKind(view, capture.pattern)) {
-                .scheme_alias, .destructured_alias, .promoted_proc, .local_method => continue,
+            const entry = switch (runtimeCaptureKind(view, capture)) {
+                .scheme_alias, .destructured_alias, .promoted_proc, .local_method, .snapshotting_proc => continue,
                 .hoisted_constant => declarationContextEntry(context.entries, capture.pattern) orelse continue,
                 .frame_value => declarationContextEntry(context.entries, capture.pattern) orelse {
                     if (self.restoredConstFnOmitsCapture(view, capture.pattern)) continue;
@@ -51228,13 +51212,20 @@ const BodyContext = struct {
     /// local procedure refers to it, and owns no value either: a promoted one
     /// is a top-level procedure, and each use of an unpromoted one lowers the
     /// procedure from its declaration context, whose runtime captures the
-    /// referring site already lists through that selection. A hoisted
+    /// referring site already lists through that selection. A local procedure
+    /// that snapshots a reassignable binder owns no value for the same
+    /// reason: its declaration context holds the snapshot. A hoisted
     /// constant's binder is a frame local only while its own root lowers;
     /// every other read goes through the ConstStore, so it adds nothing the
     /// enclosing frame decides.
-    const RuntimeCaptureKind = enum { frame_value, scheme_alias, destructured_alias, promoted_proc, local_method, hoisted_constant };
+    const RuntimeCaptureKind = enum { frame_value, scheme_alias, destructured_alias, promoted_proc, local_method, snapshotting_proc, hoisted_constant };
 
-    fn runtimeCaptureKind(view: ModuleView, binder: BinderId) RuntimeCaptureKind {
+    fn runtimeCaptureKind(view: ModuleView, capture: checked.CheckedCapture) RuntimeCaptureKind {
+        switch (capture.kind) {
+            .snapshotting_proc => return .snapshotting_proc,
+            .value => {},
+        }
+        const binder = capture.pattern;
         const facts = view.bodies.binder(binder);
         if (facts.is_scheme_alias) return .scheme_alias;
         if (facts.destructured_alias != null) return .destructured_alias;
@@ -56816,35 +56807,6 @@ const BodyContext = struct {
         );
     }
 
-    fn lowerClosureCaptureExprSpan(self: *BodyContext, captures: []const CIR.Expr.Capture.Idx) Allocator.Error!DraftSpan(DraftFnDefCapture) {
-        if (captures.len == 0) return DraftSpan(DraftFnDefCapture).empty();
-
-        var capture_values = std.ArrayList(DraftFnDefCapture).empty;
-        defer capture_values.deinit(self.allocator);
-
-        for (captures) |capture_idx| {
-            const binder = self.view.bodies.capture(capture_idx).pattern;
-            const local = switch (runtimeCaptureKind(self.view, binder)) {
-                .scheme_alias, .destructured_alias, .promoted_proc, .local_method => continue,
-                .hoisted_constant => self.binders.get(binder) orelse continue,
-                .frame_value => self.binders.get(binder) orelse {
-                    if (self.restoredConstFnOmitsCapture(self.view, binder)) continue;
-                    Common.invariant("closure capture was not bound where the closure is built");
-                },
-            };
-            try self.markActiveConstBinderUsed(binder);
-            const cell = self.localTypeCell(local);
-            try self.constrainCheckedInterfaceToCell(checkedBinderType(self.view, binder), cell);
-            const value = try self.addExprWithTypeCell(
-                cell,
-                .{ .local = local },
-            );
-            try capture_values.append(self.allocator, .{ .id = self.view.bodies.capture(capture_idx).capture_id, .value = value });
-        }
-
-        return try self.addFnDefCaptureSpan(capture_values.items);
-    }
-
     fn closureFunctionType(self: *BodyContext, closure: anytype) Allocator.Error!Type.TypeId {
         return try self.activeTypeFromNode(try self.closureFunctionNode(closure));
     }
@@ -56887,8 +56849,8 @@ const BodyContext = struct {
         var bindings = try std.ArrayList(CaptureBinding).initCapacity(self.allocator, captures.len);
         defer bindings.deinit(self.allocator);
         for (captures) |capture| {
-            const local = switch (runtimeCaptureKind(self.view, capture.pattern)) {
-                .scheme_alias, .destructured_alias, .promoted_proc, .local_method => continue,
+            const local = switch (runtimeCaptureKind(self.view, capture)) {
+                .scheme_alias, .destructured_alias, .promoted_proc, .local_method, .snapshotting_proc => continue,
                 .hoisted_constant => self.binders.get(capture.pattern) orelse continue,
                 .frame_value => self.binders.get(capture.pattern) orelse {
                     if (self.restoredConstFnOmitsCapture(self.view, capture.pattern)) continue;
@@ -72547,21 +72509,20 @@ const BodyContext = struct {
         }
     }
 
-    /// Whether the declared closure `expr` captures the reassignable
-    /// `binder`, whose declaration-time value it then reads from a snapshot.
-    fn localProcSnapshotsBinder(self: *BodyContext, expr: CIR.Expr.Idx, binder: BinderId) bool {
+    /// Whether the local procedure `expr`, declared in `owner_template`,
+    /// captures the reassignable `binder`, whose declaration-time value it
+    /// then reads from a snapshot.
+    fn localProcSnapshotsBinder(self: *BodyContext, owner_template: names.ProcTemplate, expr: CIR.Expr.Idx, binder: BinderId) Allocator.Error!bool {
         if (!self.view.bodies.binder(binder).reassignable) return false;
-        const captures = switch (checkedExpr(self.view, ExprSite.read(expr)).data) {
-            .closure => |closure| closure.captures,
-            .lambda, .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level, .row_coerce => return false,
-        };
-        for (captures) |capture_idx| {
-            if (self.view.bodies.capture(capture_idx).pattern == binder) return true;
+        const site = try self.builder.nestedSiteForExpr(self.view, owner_template, expr, self.in_default_expr);
+        const table = self.view.nested_proc_sites;
+        for (table.runtimeCaptures(table.sites.items()[@backingInt(site)])) |capture| {
+            if (capture.pattern == binder) return true;
         }
         return false;
     }
 
-    /// Point each of `entries` whose binder the declared closure `expr`
+    /// Point each of `entries` whose binder the declared procedure `expr`
     /// captures and that is reassignable at a snapshot local bound to the
     /// binder's current value, appending that binding to `snapshots`. A
     /// declaration lowered again reuses the snapshot locals its first
@@ -72576,7 +72537,7 @@ const BodyContext = struct {
         for (entries, 0..) |*entry, index| {
             if (entry.kind != 0) continue;
             const binder: BinderId = @fromBackingInt(entry.binder);
-            if (!self.localProcSnapshotsBinder(expr, binder)) continue;
+            if (!try self.localProcSnapshotsBinder(self.owner_template, expr, binder)) continue;
 
             const current: DraftLocalId = @fromBackingInt(entry.local);
             const cell = self.localTypeCell(current);

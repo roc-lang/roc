@@ -446,4 +446,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_14164_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14168_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14335_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14373_test.zig"));
+    std.testing.refAllDecls(@import("test/local_associated_values_test.zig"));
+    std.testing.refAllDecls(@import("test/captured_var_test.zig"));
 }

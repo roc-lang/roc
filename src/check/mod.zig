@@ -264,6 +264,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/issue_13006_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13011_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13104_test.zig"));
+    std.testing.refAllDecls(@import("test/local_associated_values_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13105_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13113_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13197_test.zig"));

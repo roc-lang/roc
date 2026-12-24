@@ -374,10 +374,6 @@ alias_cycle_scopes: collections.DenseMap(AST.DeclIndex.ScopeIdx, void),
 assoc_value_patterns: std.AutoHashMapUnmanaged(AST.DeclIndex.AssocValue, Pattern.Idx) = .{},
 /// Qualified associated value references created before their definitions.
 assoc_forward_references: std.AutoHashMapUnmanaged(AST.DeclIndex.AssocValue, Scope.ForwardReference) = .{},
-/// Reverse lookup from associated forward-reference patterns to their parser key.
-assoc_forward_pattern_keys: collections.DenseMap(Pattern.Idx, AST.DeclIndex.AssocValue),
-/// Local associated value statements parked before a later definition fills them.
-assoc_local_statement_placeholders: std.AutoHashMapUnmanaged(AST.DeclIndex.AssocValue, Statement.Idx) = .{},
 /// Parser structural owner path for each canonical type-declaration statement.
 type_decl_paths: collections.DenseMap(Statement.Idx, AST.DeclIndex.TypePathIdx),
 /// Interned identifier cache for parser type paths.
@@ -566,8 +562,6 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .alias_cycle_scopes = .keyed,
     .assoc_value_patterns = .keyed,
     .assoc_forward_references = .boundary,
-    .assoc_forward_pattern_keys = .keyed,
-    .assoc_local_statement_placeholders = .boundary,
     .type_decl_paths = .keyed,
     .type_path_names = .keyed,
     .type_anno_owner_path_stack = .frame_stack,
@@ -1013,8 +1007,6 @@ pub fn deinit(
     self.alias_cycle_scopes.deinit();
     self.assoc_value_patterns.deinit(gpa);
     self.assoc_forward_references.deinit(gpa);
-    self.assoc_forward_pattern_keys.deinit();
-    self.assoc_local_statement_placeholders.deinit(gpa);
     self.type_decl_paths.deinit();
     self.type_path_names.deinit(gpa);
     self.type_anno_owner_path_stack.deinit(gpa);
@@ -1114,8 +1106,6 @@ fn initInternal(
         .value_forward_references = std.AutoHashMapUnmanaged(ValueForwardKey, Scope.ForwardReference){},
         .assoc_value_patterns = std.AutoHashMapUnmanaged(AST.DeclIndex.AssocValue, Pattern.Idx){},
         .assoc_forward_references = std.AutoHashMapUnmanaged(AST.DeclIndex.AssocValue, Scope.ForwardReference){},
-        .assoc_forward_pattern_keys = .init(gpa),
-        .assoc_local_statement_placeholders = std.AutoHashMapUnmanaged(AST.DeclIndex.AssocValue, Statement.Idx){},
         .type_decl_paths = .init(gpa),
         .scratch_vars = try base.Scratch(TypeVar).init(gpa),
         .scratch_idents = try base.Scratch(Ident.Idx).init(gpa),
@@ -2392,7 +2382,6 @@ fn getOrCreateAssocForwardPattern(
     if (globally_resolvable) {
         try self.markGloballyResolvablePattern(pattern_idx);
     }
-    try self.assoc_forward_pattern_keys.put(pattern_idx, key);
     try self.used_patterns.put(pattern_idx, {});
     return pattern_idx;
 }
@@ -4246,44 +4235,6 @@ fn localAssociatedContext(
     return block_context orelse base.invariant("local associated value invariant violated: missing enclosing block context", .{});
 }
 
-fn propagateBlockStatementFreeVars(
-    self: *Self,
-    context: BlockStatementContext,
-    free_vars: DataSpan,
-) std.mem.Allocator.Error!void {
-    const stmt_free_vars_slice = self.scratch_free_vars.sliceFromSpan(free_vars);
-    for (stmt_free_vars_slice) |fv| {
-        try self.appendPropagatedFreeVarExcludingBound(context.captures_top, context.bound_vars_top, fv);
-    }
-}
-
-fn ensureLocalAssociatedForwardPlaceholders(
-    self: *Self,
-    free_vars: DataSpan,
-    block_context: ?BlockStatementContext,
-) std.mem.Allocator.Error!void {
-    const context = self.localAssociatedContext(block_context);
-    const free_vars_slice = self.scratch_free_vars.sliceFromSpan(free_vars);
-    for (free_vars_slice) |pattern_idx| {
-        const key = self.assoc_forward_pattern_keys.get(pattern_idx) orelse continue;
-        if (!self.assoc_forward_references.contains(key)) continue;
-        if (self.assoc_local_statement_placeholders.contains(key)) continue;
-
-        const region = self.env.store.getPatternRegion(pattern_idx);
-        const expr_idx = try self.env.addExpr(Expr{ .e_ellipsis = .{} }, region);
-        const stmt_idx = try self.env.addStatement(Statement{ .s_decl = .{
-            .pattern = pattern_idx,
-            .expr = expr_idx,
-            .anno = null,
-        } }, region);
-        try self.addBlockStatement(
-            context,
-            CanonicalizedStatement{ .idx = stmt_idx, .free_vars = DataSpan.empty(), .diverges = false },
-        );
-        try self.assoc_local_statement_placeholders.put(self.env.gpa, key, stmt_idx);
-    }
-}
-
 const AssociatedValueDef = struct {
     def_idx: CIR.Def.Idx,
     free_vars: DataSpan,
@@ -4330,31 +4281,17 @@ fn recordAssociatedValue(
         };
     }
 
-    try self.ensureLocalAssociatedForwardPlaceholders(associated_def.free_vars, block_context);
-
     const region = self.env.store.getNodeRegion(@fromBackingInt(@intCast(@backingInt(def_idx))));
     const stmt = Statement{ .s_decl = .{
         .pattern = def.pattern,
         .expr = def.expr,
         .anno = def.annotation,
     } };
-    const stmt_idx = blk: {
-        if (self.assoc_forward_pattern_keys.get(def.pattern)) |key| {
-            if (self.assoc_local_statement_placeholders.fetchRemove(key)) |placeholder| {
-                try self.env.store.setStatementNode(placeholder.value, stmt);
-                self.env.store.setRegionAt(ModuleEnv.nodeIdxFrom(placeholder.value), region);
-                try self.propagateBlockStatementFreeVars(self.localAssociatedContext(block_context), associated_def.free_vars);
-                break :blk placeholder.value;
-            }
-        }
-
-        const new_stmt_idx = try self.env.addStatement(stmt, region);
-        try self.addBlockStatement(
-            self.localAssociatedContext(block_context),
-            CanonicalizedStatement{ .idx = new_stmt_idx, .free_vars = associated_def.free_vars, .diverges = false },
-        );
-        break :blk new_stmt_idx;
-    };
+    const stmt_idx = try self.env.addStatement(stmt, region);
+    try self.addBlockStatement(
+        self.localAssociatedContext(block_context),
+        CanonicalizedStatement{ .idx = stmt_idx, .free_vars = associated_def.free_vars, .diverges = false },
+    );
     return .{
         .type_node_idx = ModuleEnv.nodeIdxFrom(stmt_idx),
         .def_idx = def_idx,
@@ -10778,6 +10715,9 @@ fn finishBlockState(
 
     const block_captures_start = self.scratch_free_vars.top();
     for (captures_slice) |ptrn_idx| {
+        // An associated value of a local type may be named ahead of the
+        // statement that binds it.
+        if (self.scratch_bound_vars.containsFrom(block.bound_vars_top, ptrn_idx)) continue;
         try self.scratch_free_vars.append(ptrn_idx);
     }
     const block_free_vars = self.scratch_free_vars.spanFrom(block_captures_start);
@@ -22126,7 +22066,9 @@ fn addBlockStatement(
         => {},
     }
 
-    try self.propagateBlockStatementFreeVars(context, statement.free_vars);
+    for (self.scratch_free_vars.sliceFromSpan(statement.free_vars)) |fv| {
+        try self.appendPropagatedFreeVarExcludingBound(context.captures_top, context.bound_vars_top, fv);
+    }
 }
 
 // A canonicalized statement

@@ -737,11 +737,7 @@ pub const ModuleIndex = struct {
                 .e_nominal_external => try self.mark(.{ .expr = store.exprView(expr_idx).e_nominal_external.get(.backing_expr) }, id),
                 .e_closure => {
                     try self.closure_exprs.append(self.allocator, expr_idx);
-                    const closure = store.exprView(expr_idx).e_closure.decode();
-                    try self.mark(.{ .expr = closure.lambda_idx }, id);
-                    for (store.sliceCaptures(closure.captures)) |capture_idx| {
-                        try self.mark(.{ .pattern = store.getCapture(capture_idx).pattern_idx }, id);
-                    }
+                    try self.mark(.{ .expr = store.exprView(expr_idx).e_closure.get(.lambda_idx) }, id);
                 },
                 .e_lambda => {
                     try self.lambda_exprs.append(self.allocator, expr_idx);
@@ -2622,11 +2618,7 @@ const DiagnosticScan = struct {
             },
             .tag => try self.pushExprs(bodies.exprDataOf(id, .tag).args),
             .nominal => try self.pushExpr(bodies.exprDataOf(id, .nominal).backing_expr),
-            .closure => {
-                const closure = bodies.exprDataOf(id, .closure);
-                try self.pushExpr(closure.lambda);
-                for (closure.captures) |capture| try self.pushPattern(bodies.capture(capture).pattern);
-            },
+            .closure => try self.pushExpr(bodies.exprDataOf(id, .closure).lambda),
             .lambda => {
                 const lambda = bodies.exprDataOf(id, .lambda);
                 try self.pushPatterns(lambda.args);

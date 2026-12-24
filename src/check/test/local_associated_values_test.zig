@@ -1,0 +1,86 @@
+//! Values in the associated block of a type declared in a function body may read
+//! one another in any order, so long as no value needs itself to be computed.
+const TestEnv = @import("TestEnv.zig");
+
+const circular = "Circular Value Definition";
+
+fn expectTitles(source: []const u8, expected: []const []const u8) TestEnv.TestEnvError!void {
+    var env = try TestEnv.init("Test", source);
+    defer env.deinit();
+    try env.assertTypeErrorTitles(expected);
+}
+
+test "local associated values: two values reading each other are circular" {
+    try expectTitles(
+        \\offset = |m| {
+        \\    C := [C(U64)].{
+        \\        a = C.b + m
+        \\        b = C.a + m
+        \\    }
+        \\    C.a
+        \\}
+    , &.{ circular, circular });
+}
+
+test "local associated values: two values reading each other through an alias are circular" {
+    try expectTitles(
+        \\offset = |m| {
+        \\    C := [C(U64)].{
+        \\        Self : C
+        \\        a = Self.b + m
+        \\        b = Self.a + m
+        \\    }
+        \\    C.a
+        \\}
+    , &.{ circular, circular });
+}
+
+test "local associated values: a value reading itself through an alias is circular" {
+    try expectTitles(
+        \\offset = |m| {
+        \\    C := [C(U64)].{
+        \\        Self : C
+        \\        a = Self.a + m
+        \\    }
+        \\    C.a
+        \\}
+    , &.{circular});
+}
+
+test "local associated values: two values naming each other as functions are circular" {
+    try expectTitles(
+        \\offset = |_m| {
+        \\    C := [C(U64)].{
+        \\        f = C.g
+        \\        g = C.f
+        \\    }
+        \\    C.f
+        \\}
+    , &.{ circular, circular });
+}
+
+test "local associated values: two values whose functions call each other are circular" {
+    try expectTitles(
+        \\offset = |m| {
+        \\    C := [C(U64)].{
+        \\        a = { f: |n| if n == 0 { m } else { (C.b.f)(n - 1) } }
+        \\        b = { f: |n| if n == 0 { m } else { (C.a.f)(n - 1) } }
+        \\    }
+        \\    (C.a.f)(3)
+        \\}
+    , &.{ circular, circular });
+}
+
+test "local associated values: a value whose function calls that value is accepted" {
+    var env = try TestEnv.init("Test",
+        \\offset = |m| {
+        \\    C := [C(U64)].{
+        \\        Self : C
+        \\        a = { f: |n| if n == 0 { m } else { (Self.a.f)(n - 1) } }
+        \\    }
+        \\    (C.a.f)(3)
+        \\}
+    );
+    defer env.deinit();
+    try env.assertNoErrors();
+}

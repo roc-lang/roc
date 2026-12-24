@@ -1814,13 +1814,11 @@ checker recovery. The recovery rules:
   `match`, so its name is erroneous too. A lambda parameter binds from no
   value at its definition; the call that supplies an erroneous argument is
   retired instead (Erroneous Call Operand Retirement).
-- A closure's capture of a binder whose every use checking retires (a name
-  that binds nothing, or one whose own type is erroneous) is a use too, and is
-  removed from the closure's captures once the last erroneous-use sweep has
-  run (`Check.removeRetiredClosureCaptures`). The closure's body no longer
-  reads the binder, so constructing the closure reads nothing for it, and no
-  procedure that encloses the closure lists a binder its own body declares
-  as a value it needs from outside.
+- A binder whose every use checking retires (a name that binds nothing, or one
+  whose own type is erroneous) is captured by no closure. The checked module's
+  captures are the binders a checked body still reads
+  (`NestedProcSite.runtime_captures`), so constructing a closure reads nothing
+  for a retired use.
 - A value's rejection can be decided after the names bound from it were
   checked: a literal's conversion is a dispatch on the literal's own type,
   which only a later relation determines (`"abc"?` relates the literal to
@@ -2469,7 +2467,10 @@ a name reference to that def, so it contributes an edge to the name-reference
 graph that orders binding groups. Type declarations are generated before the
 check order is computed, so the graph's reference collection asks the checker
 for the lookup's target (`DependencyGraph.AssociatedLocalTargets`) during its
-one walk; the dependency graph never interprets a type declaration itself.
+one walk; the dependency graph never interprets a type declaration itself. A
+lookup that selects an associated value of a type declared in a function body
+contributes the same way to the order of that type's associated values
+(Associated Values Of Body-Local Types).
 
 Every other method lookup on a type follows the same rule. An alias
 declaration owns no methods (an alias cannot have an associated block), so a
@@ -6943,6 +6944,40 @@ with the constant. Pinned by `src/compile/test/issue_13760_test.zig`. The
 younger-child rule is pinned by `src/check/test/issue_13011_test.zig`, the rank tests
 in `src/check/test/unify_test.zig`, and `test/cli/Issue13011StoreWrites.roc`.
 
+### Associated Values Of Body-Local Types
+
+The associated values of a type may name each other whatever order they are
+written in, whether the type is declared at the top level or in a function
+body. Canonicalization adds the associated values, `expect`s and nested type
+declarations of a type declared in a function body to the enclosing block as
+statements, in source order, directly after the type's declaration; it does not
+order them, because
+which of them a lookup through an alias names is the checker's answer
+(Associated Item Lookup Through Aliases). When checking enters a block, before
+its first statement, it puts each such run of statements in dependency order
+in place (`Check.orderLocalAssociatedStatements`,
+`DependencyGraph.orderLocalAssociatedStatements`): a depth-first walk in source
+order that emits each statement after the ones it names, so statements keep
+their source order except that a value another one names moves ahead of it. The
+type declarations of a run evaluate nothing and go first. A run covers the
+values of nested types too, since they and the outer type's values may name each
+other. Types declared one after the other share a run, which changes nothing:
+a declaration is in scope only after it, so an earlier type's values never name
+a later type's.
+References are the ones the top-level check order counts, lambda bodies
+included. A block's statements are checked, evaluated and lowered in that one
+order, so no later stage meets a statement that names an associated value ahead
+of its binding.
+
+Functions may name each other in a cycle. Associated values that are not
+functions may not, and each value in such a cycle is reported as a circular
+value definition, like a top-level one. Unlike at the top level, a reference
+from inside a lambda counts: the value holding that lambda captures the other
+value, so neither could be built first. A value read by a function it holds
+itself is no cycle unless it is also read outside every lambda. A cycle that
+passes through a function needs a method that names a value of the body, which
+Methods Never Capture rejects.
+
 ### Type Store Pools
 
 A type store keeps the variables, record fields and tags its descriptors
@@ -9602,8 +9637,9 @@ local type through the type is a lookup of the method's binding, and a
 dispatch is a reference to the local procedure it selects: once targets
 settle, each lineage selecting one adds that reference for the candidates
 enclosing the lineage's outermost dispatch site, recorded when the site's
-constraint was created. The capture list is not that proof: canonicalization omits
-local functions and globally resolvable patterns from captures. A
+constraint was created. The captures canonicalization lists are not that proof:
+they omit local functions and globally resolvable patterns, and a value named
+through an alias. A
 declaration is a local function by the parser's declaration form: its body is
 a lambda, with grouping parentheses transparent, so `f = (|x| x)` is one. This
 is the same classification the checked local-procedure role makes from the
@@ -24039,10 +24075,19 @@ that relating the binders in the nested context would have; the relations
 themselves are not rebuilt per nested context.
 
 The nested-site walk records each site's runtime captures: the binders of
-enclosing frames whose values the site needs, which are its source captures
-plus the runtime captures of every local procedure its body selects (a lookup
-resolved to a local procedure; methods never capture, so a dispatch adds none),
-less the binders the site itself binds. A site's needs propagate to its lexical
+enclosing frames whose values the site needs, which are the binders its checked
+body reads plus the runtime captures of every local procedure its body selects
+(a lookup resolved to a local procedure; methods never capture, so a dispatch
+adds none), less the binders the site itself binds. The walk reads them from
+the checked body's resolved lookups, after checking has resolved every lookup
+through an alias and retired every use of an erroneous value. The captures
+canonicalization lists on a closure predate both, and no stage after checking
+reads them. An ordinary local function is not a binder read: a use of it
+constructs the function from its declaration. The exception is a local function
+that captures a reassignable binder, which keeps the value the binder had at its
+declaration. A site outside that function's body that selects it also lists the
+function's own binder (`CheckedCapture.Kind.snapshotting_proc`), because the
+binder's value in the enclosing frame may have changed since. A site's needs propagate to its lexical
 parent the same way, and the walk records which site binds each binder so the
 subtraction is exact. Recursive selections make this a least fixpoint, solved
 after the walk over the recorded selections.
@@ -24056,13 +24101,15 @@ procedure's captures do, and a local procedure does not differ on in-scope
 binders it never reads. Only a frame value in the list is read from the
 enclosing frame. A scheme alias contributes none: its uses lower the callable
 it names. Neither does a method of a body-declared type, which a local
-procedure referring to it lists as a source capture (canonicalization leaves
-only a block's own local functions out of capture lists): a promoted method is
-a top-level procedure, and the uses of an unpromoted one (the checked method
+procedure referring to it lists when it is a local procedure itself: a promoted
+method is a top-level procedure, and the uses of an unpromoted one (the checked method
 registry's `.local_proc` target) lower the procedure from its declaration
 context, its own runtime captures already in the referring site's list through
-that selection. Boxy reads the same list and builds an unpromoted sibling
-method's capture as that procedure's function value. A hoisted constant's
+that selection. A function listed as `snapshotting_proc` contributes none for
+the same reason: its declaration context holds the snapshot. Boxy reads the same
+list, builds an unpromoted sibling method's capture as that procedure's function
+value, and captures the function value a `snapshotting_proc` declaration bound.
+A hoisted constant's
 binder contributes none either: it is a frame local only while its own root
 lowers and is otherwise read through the ConstStore.
 A stored function's captures are the lifted capture slots of the specialization

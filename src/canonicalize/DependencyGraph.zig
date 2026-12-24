@@ -2227,23 +2227,26 @@ pub fn computeSCCs(
 /// declarations, for `collectNameReferences`.
 pub const AssociatedLocalTargets = struct {
     context: *anyopaque,
-    top_level_def: *const fn (
+    /// The def the lookup names among those the caller orders, or null when
+    /// it names anything else or nothing.
+    def: *const fn (
         context: *anyopaque,
         lookup: @FieldType(CIR.Expr, "e_lookup_associated_local"),
     ) std.mem.Allocator.Error!?CIR.Def.Idx,
-
-    /// The top-level def of this module the lookup names, or null when it
-    /// names anything else or nothing.
-    fn topLevelDef(
-        self: AssociatedLocalTargets,
-        lookup: @FieldType(CIR.Expr, "e_lookup_associated_local"),
-    ) std.mem.Allocator.Error!?CIR.Def.Idx {
-        return self.top_level_def(self.context, lookup);
-    }
 };
 
-/// Collect every top-level def referenced anywhere in `root_expr`'s expression
-/// tree—including nested lambda bodies and blocks—into `out` (deduplicated).
+/// Which name references of an expression `collectNameReferences` collects.
+const NameReferenceScope = enum {
+    /// Every reference in the expression's tree.
+    all,
+    /// Those outside every lambda body, which evaluating the expression reads
+    /// whether or not anything calls a function it builds.
+    outside_lambdas,
+};
+
+/// Collect every def of `pattern_to_def` referenced anywhere in `root_expr`'s
+/// expression tree—including nested blocks and, for `.all`, lambda
+/// bodies—into `out` (deduplicated).
 ///
 /// This is the *name-reference* relation used to order type checking, not the
 /// demand relation used to order compile-time constant evaluation: a reference
@@ -2279,6 +2282,7 @@ pub fn collectNameReferences(
     pattern_to_def: *const collections.DenseMap(CIR.Pattern.Idx, CIR.Def.Idx),
     associated_targets: AssociatedLocalTargets,
     root_expr: CIR.Expr.Idx,
+    scope: NameReferenceScope,
     out: *collections.DenseMap(CIR.Def.Idx, void),
     scratch_stack: *std.ArrayList(CIR.Expr.Idx),
     scratch_seen_defaults: *collections.DenseMap(CIR.Expr.Idx, void),
@@ -2316,17 +2320,12 @@ pub fn collectNameReferences(
                 }
                 for (cir.store.sliceExpr(call.args)) |arg| try scratch_stack.append(allocator, arg);
             },
-            .e_lambda => try scratch_stack.append(allocator, cir.store.exprView(expr_idx).e_lambda.get(.body)),
-            .e_closure => {
-                const closure = cir.store.exprView(expr_idx).e_closure.decode();
-                try scratch_stack.append(allocator, closure.lambda_idx);
-                for (cir.store.sliceCaptures(closure.captures)) |capture_idx| {
-                    const capture = cir.store.getCapture(capture_idx);
-                    if (pattern_to_def.get(capture.pattern_idx)) |def_idx| {
-                        try out.put(def_idx, {});
-                    }
-                }
+            .e_lambda => switch (scope) {
+                .all => try scratch_stack.append(allocator, cir.store.exprView(expr_idx).e_lambda.get(.body)),
+                .outside_lambdas => {},
             },
+            // A captured binder is one the closure's body names.
+            .e_closure => try scratch_stack.append(allocator, cir.store.exprView(expr_idx).e_closure.get(.lambda_idx)),
             .e_call => {
                 const call = cir.store.exprView(expr_idx).e_call.decode();
                 try scratch_stack.append(allocator, call.func);
@@ -2504,13 +2503,160 @@ pub fn collectNameReferences(
             => {},
             .e_lookup_associated_local => {
                 const lookup = cir.store.exprView(expr_idx).e_lookup_associated_local.decode();
-                if (try associated_targets.topLevelDef(lookup)) |def_idx| {
+                if (try associated_targets.def(associated_targets.context, lookup)) |def_idx| {
                     try out.put(def_idx, {});
                 }
             },
             .e_runtime_error => try scratch_stack.appendSlice(allocator, cir.store.sliceExpr(cir.store.exprView(expr_idx).e_runtime_error.get(.evaluated))),
         }
     }
+}
+
+/// One statement a body-local type declaration's associated block adds to the
+/// block declaring the type: the binding of an associated value, or an
+/// `expect`, which nothing names.
+pub const LocalAssociatedStatement = struct {
+    expr: CIR.Expr.Idx,
+    def: ?CIR.Def.Idx,
+    /// The statement binds a function, which may be recursive.
+    is_function: bool,
+};
+
+/// The order of a body-local type's associated statements, and the value
+/// definitions among them that depend on each other.
+pub const LocalAssociatedOrder = struct {
+    /// Positions of the given statements, in the order to check and evaluate
+    /// them.
+    positions: []u32,
+    /// The value definitions' dependencies on each other, when following
+    /// references came back to a statement still being ordered.
+    value_cycles: ?EvaluationOrder,
+
+    pub fn deinit(self: *LocalAssociatedOrder, allocator: std.mem.Allocator) void {
+        allocator.free(self.positions);
+        if (self.value_cycles) |*cycles| cycles.deinit();
+    }
+};
+
+/// Order a body-local type's associated statements so that each follows the
+/// associated values it names. The associated values of a type may name each
+/// other whatever order they are written in, and a block evaluates its
+/// statements in sequence. Statements keep their source order except that a
+/// value another one names moves ahead of it.
+///
+/// Functions may name each other in a cycle, and then keep their source
+/// order. A value may not: it cannot be built before a value it is built from,
+/// even when only a function it holds reads that value. The one exception is
+/// a value read by a function it holds itself.
+pub fn orderLocalAssociatedStatements(
+    cir: *const ModuleEnv,
+    statements: []const LocalAssociatedStatement,
+    associated_targets: AssociatedLocalTargets,
+    allocator: std.mem.Allocator,
+) std.mem.Allocator.Error!LocalAssociatedOrder {
+    const count: u32 = @intCast(statements.len);
+    var pattern_to_def = collections.DenseMap(CIR.Pattern.Idx, CIR.Def.Idx).init(allocator);
+    defer pattern_to_def.deinit();
+    var position_of = collections.DenseMap(CIR.Def.Idx, u32).init(allocator);
+    defer position_of.deinit();
+    for (statements, 0..) |statement, position| {
+        const def_idx = statement.def orelse continue;
+        // Every associated value binds one name.
+        try pattern_to_def.put(cir.store.getDef(def_idx).pattern, def_idx);
+        try position_of.put(def_idx, @intCast(position));
+    }
+
+    var refs = collections.DenseMap(CIR.Def.Idx, void).init(allocator);
+    defer refs.deinit();
+    var scratch_stack: std.ArrayList(CIR.Expr.Idx) = .empty;
+    defer scratch_stack.deinit(allocator);
+    var scratch_seen_defaults = collections.DenseMap(CIR.Expr.Idx, void).init(allocator);
+    defer scratch_seen_defaults.deinit();
+
+    // The statements each one names, in source order:
+    // `named[named_starts[i]..named_starts[i + 1]]`.
+    const named_starts = try allocator.alloc(u32, count + 1);
+    defer allocator.free(named_starts);
+    var named: std.ArrayList(u32) = .empty;
+    defer named.deinit(allocator);
+    for (statements, 0..) |statement, position| {
+        named_starts[position] = @intCast(named.items.len);
+        refs.clearRetainingCapacity();
+        try collectNameReferences(cir, &pattern_to_def, associated_targets, statement.expr, .all, &refs, &scratch_stack, &scratch_seen_defaults, allocator);
+        var ref_iter = refs.keyIterator();
+        while (ref_iter.next()) |def_idx| {
+            // A reference can name a def of another type.
+            try named.append(allocator, position_of.get(def_idx.*) orelse continue);
+        }
+        std.mem.sort(u32, named.items[named_starts[position]..], {}, std.sort.asc(u32));
+    }
+    named_starts[count] = @intCast(named.items.len);
+
+    // Emit each statement after the ones it names, depth first.
+    var positions = try std.ArrayList(u32).initCapacity(allocator, count);
+    errdefer positions.deinit(allocator);
+    const Progress = enum { unvisited, open, emitted };
+    const progress = try allocator.alloc(Progress, count);
+    defer allocator.free(progress);
+    @memset(progress, .unvisited);
+    const Frame = struct { position: u32, next: u32 };
+    var frames: std.ArrayList(Frame) = .empty;
+    defer frames.deinit(allocator);
+    var cyclic = false;
+    for (0..count) |root| {
+        if (progress[root] != .unvisited) continue;
+        progress[root] = .open;
+        try frames.append(allocator, .{ .position = @intCast(root), .next = named_starts[root] });
+        while (frames.items.len > 0) {
+            const frame = &frames.items[frames.items.len - 1];
+            if (frame.next == named_starts[frame.position + 1]) {
+                progress[frame.position] = .emitted;
+                positions.appendAssumeCapacity(frame.position);
+                _ = frames.pop();
+                continue;
+            }
+            const next = named.items[frame.next];
+            frame.next += 1;
+            switch (progress[next]) {
+                .unvisited => {
+                    progress[next] = .open;
+                    try frames.append(allocator, .{ .position = next, .next = named_starts[next] });
+                },
+                .open => cyclic = true,
+                .emitted => {},
+            }
+        }
+    }
+
+    var value_cycles: ?EvaluationOrder = null;
+    if (cyclic) {
+        var values: std.ArrayList(CIR.Def.Idx) = .empty;
+        defer values.deinit(allocator);
+        for (statements) |statement| {
+            const def_idx = statement.def orelse continue;
+            if (!statement.is_function) try values.append(allocator, def_idx);
+        }
+        var graph = try DependencyGraph.init(allocator, values.items);
+        defer graph.deinit();
+        for (values.items) |def_idx| {
+            const position = position_of.get(def_idx).?;
+            for (named.items[named_starts[position]..named_starts[position + 1]]) |named_position| {
+                const other = statements[named_position];
+                if (other.is_function) continue;
+                if (named_position == position) {
+                    refs.clearRetainingCapacity();
+                    try collectNameReferences(cir, &pattern_to_def, associated_targets, other.expr, .outside_lambdas, &refs, &scratch_stack, &scratch_seen_defaults, allocator);
+                    if (!refs.contains(def_idx)) continue;
+                }
+                try graph.addEdge(def_idx, other.def.?);
+            }
+        }
+        try graph.finish();
+        value_cycles = try computeSCCs(&graph, allocator);
+    }
+    errdefer if (value_cycles) |*cycles| cycles.deinit();
+
+    return .{ .positions = try positions.toOwnedSlice(allocator), .value_cycles = value_cycles };
 }
 
 /// Compute the order in which type checking processes top-level defs: the SCC
@@ -2562,7 +2708,7 @@ pub fn computeCheckOrder(
     for (defs_slice) |def_idx| {
         refs.clearRetainingCapacity();
         const def = cir.store.getDef(def_idx);
-        try collectNameReferences(cir, &pattern_to_def, associated_targets, def.expr, &refs, &scratch_stack, &scratch_seen_defaults, allocator);
+        try collectNameReferences(cir, &pattern_to_def, associated_targets, def.expr, .all, &refs, &scratch_stack, &scratch_seen_defaults, allocator);
         var ref_iter = refs.keyIterator();
         while (ref_iter.next()) |ref_def_idx| {
             try graph.addEdge(def_idx, ref_def_idx.*);
