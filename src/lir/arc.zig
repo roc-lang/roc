@@ -1177,6 +1177,7 @@ fn recordProcedureFacts(store: *LirStore, layouts: *const layout_mod.Store, solu
         const spec = store.getProcSpecPtr(proc);
         spec.rc_param_unread_slots = unread_slots;
         spec.rc_read_only_params = sig.read_only_params;
+        spec.rc_checked_params = sig.checked_params;
         spec.rc_ret_unique = sig.ret_unique;
         spec.rc_ret_unique_fields = sig.ret_unique_fields;
         spec.rc_ret_conditions = conditions;
@@ -2121,6 +2122,7 @@ const VariantTable = struct {
             .may_leave_pending = source_spec.may_leave_pending,
             .tail_carry = source_spec.tail_carry,
             .rc_read_only_params = source_spec.rc_read_only_params,
+            .rc_checked_params = source_spec.rc_checked_params,
             .rc_ret_unique = source_spec.rc_ret_unique,
             .rc_ret_unique_fields = source_spec.rc_ret_unique_fields,
             .rc_ret_conditions = source_spec.rc_ret_conditions,
@@ -17820,6 +17822,208 @@ test "RC borrow keeps the lender alive past a consuming use of the lender" {
     try f.expectRc(pair, 0, 0, 0);
     try f.expectRc(field, 0, 0, 0);
     try testing.expectEqual(@as(usize, 2), f.countAllRc());
+}
+
+/// Builds `list = ["s"]; elem = list_get_unsafe(list, 0)`, then `consume`
+/// over `list`, then a read of `elem`, then `after`, returning `grown`.
+const MutationCrossingFixture = struct {
+    list: LIR.LocalId,
+    elem: LIR.LocalId,
+    grown: LIR.LocalId,
+
+    const Consume = union(enum) {
+        reserve,
+        call: LIR.LirProcSpecId,
+    };
+
+    fn build(f: *ArcTest, consume: Consume, read_list_after: bool) Allocator.Error!struct { MutationCrossingFixture, LIR.LirProcSpecId } {
+        const s = try f.local(.str);
+        const list = try f.local(f.list_str);
+        const index = try f.local(.i64);
+        const elem = try f.local(.str);
+        const spare = try f.local(.i64);
+        const grown = try f.local(f.list_str);
+        const len = try f.local(.i64);
+        const ret = try f.ret(grown);
+        const after = if (read_list_after) try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = len,
+            .op = .list_len,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_len.rcEffect()),
+            .args = try f.span(&.{list}),
+            .next = ret,
+        } }, .test_fixture) else ret;
+        const use_elem = try f.expectStmt(elem, after);
+        const consuming = switch (consume) {
+            .reserve => try f.store.addCFStmt(.{ .assign_low_level = .{
+                .target = grown,
+                .op = .list_reserve,
+                .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_reserve.rcEffect()),
+                .args = try f.span(&.{ list, spare }),
+                .next = use_elem,
+            } }, .test_fixture),
+            .call => |callee| try f.store.addCFStmt(.{ .assign_call = .{
+                .target = grown,
+                .proc = callee,
+                .args = try f.span(&.{list}),
+                .next = use_elem,
+            } }, .test_fixture),
+        };
+        const spare_assign = try f.assignI64(spare, 1, consuming);
+        const get = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = elem,
+            .op = .list_get_unsafe,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_get_unsafe.rcEffect()),
+            .args = try f.span(&.{ list, index }),
+            .next = spare_assign,
+        } }, .test_fixture);
+        const index_assign = try f.assignI64(index, 0, get);
+        const list_assign = try f.assignList(list, &.{s}, index_assign);
+        const body = try f.assignFreshStr(s, list_assign);
+        const proc = try f.addProc(&.{}, body, f.list_str);
+        return .{ .{ .list = list, .elem = elem, .grown = grown }, proc };
+    }
+};
+
+test "RC item borrow read after a uniqueness-checked consume of its list retains the item" {
+    // The borrow would keep the list live, and so shared, across the
+    // check, which would then copy. Owning the item retains only the
+    // element, and the list reaches the check with its single unit.
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const fixture, _ = try MutationCrossingFixture.build(&f, .reserve, false);
+    try f.run();
+    try f.expectRc(fixture.list, 0, 0, 0);
+    try f.expectRc(fixture.elem, 1, 1, 0);
+}
+
+test "RC item borrow stays borrowed when its list is read after the checked consume" {
+    // The list itself is live after the check, so the check sees it shared
+    // whatever the item does; retaining the item would only add a
+    // pair of count updates.
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const fixture, _ = try MutationCrossingFixture.build(&f, .reserve, true);
+    try f.run();
+    try f.expectRc(fixture.list, 1, 1, 0);
+    try f.expectRc(fixture.elem, 0, 0, 0);
+}
+
+test "RC item borrow stays borrowed across a consume that checks no count" {
+    // The callee's signature names no parameter that reaches a uniqueness
+    // check, so keeping the list live costs the same one pair of count
+    // updates as retaining the item, and the borrow stays.
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const callee = try f.addBodylessProc(f.list_str);
+    const fixture, _ = try MutationCrossingFixture.build(&f, .{ .call = callee }, false);
+    try f.run();
+    try f.expectRc(fixture.list, 1, 1, 0);
+    try f.expectRc(fixture.elem, 0, 0, 0);
+}
+
+test "RC item borrow read after a call whose callee checks its list retains the item" {
+    // The callee consumes its parameter, through a pure alias, at a runtime
+    // uniqueness check, so its signature marks the parameter checked and
+    // the caller detaches the item borrow as it would around the check
+    // itself.
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const param = try f.local(f.list_str);
+    const alias = try f.local(f.list_str);
+    const spare = try f.local(.i64);
+    const reserved = try f.local(f.list_str);
+    const callee_ret = try f.ret(reserved);
+    const reserve = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = reserved,
+        .op = .list_reserve,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_reserve.rcEffect()),
+        .args = try f.span(&.{ alias, spare }),
+        .next = callee_ret,
+    } }, .test_fixture);
+    const spare_assign = try f.assignI64(spare, 1, reserve);
+    const callee_body = try f.assignRefLocal(alias, param, spare_assign);
+    const callee = try f.addProc(&.{param}, callee_body, f.list_str);
+    const fixture, const caller = try MutationCrossingFixture.build(&f, .{ .call = callee }, false);
+    _ = try insert(&f.store, &f.layouts, .{ .roots = &.{caller} });
+    try testing.expectEqual(@as(u16, 1), f.store.getProcSpecImmediate(callee).rc_checked_params);
+    try f.expectRc(fixture.list, 0, 0, 0);
+    try f.expectRc(fixture.elem, 1, 1, 0);
+}
+
+test "ARC solution gives a local first bound as an alias and then rebound no alias source" {
+    // `rebound` first names the parameter's value and is then bound to a
+    // fresh list, so no single definition names its value: it is its own
+    // alias root, and its unit is never the parameter's.
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const param = try f.local(f.list_str);
+    const rebound = try f.local(f.list_str);
+    const len = try f.local(.i64);
+    const ret = try f.ret(rebound);
+    const fresh = try f.assignList(rebound, &.{}, ret);
+    const read_alias = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = len,
+        .op = .list_len,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_len.rcEffect()),
+        .args = try f.span(&.{rebound}),
+        .next = fresh,
+    } }, .test_fixture);
+    const body = try f.assignRefLocal(rebound, param, read_alias);
+    _ = try f.addProc(&.{param}, body, f.list_str);
+
+    const rc = try arc_solve.computeLocalContainsRefcounted(testing.allocator, &f.store, &f.layouts);
+    defer testing.allocator.free(rc);
+    var solution = try arc_solve.solve(testing.allocator, &f.store, &f.layouts, rc, &.{}, true);
+    defer solution.deinit();
+    try testing.expectEqual(rebound, solution.aliasRootOf(rebound));
+    try testing.expectEqual(rebound, solution.unitLocalOf(rebound));
+}
+
+test "RC checked consume of a rebound alias does not mark the alias's first source checked" {
+    // `r` is first bound as a pure alias of the parameter and then rebound
+    // to a fresh list, so the unit the check consumes is never the
+    // parameter's: the parameter stays borrowed and its signature names no
+    // checked position.
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const param = try f.local(f.list_str);
+    const rebound = try f.local(f.list_str);
+    const spare = try f.local(.i64);
+    const reserved = try f.local(f.list_str);
+    const len = try f.local(.i64);
+    const callee_ret = try f.ret(reserved);
+    const reserve = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = reserved,
+        .op = .list_reserve,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_reserve.rcEffect()),
+        .args = try f.span(&.{ rebound, spare }),
+        .next = callee_ret,
+    } }, .test_fixture);
+    const spare_assign = try f.assignI64(spare, 1, reserve);
+    const fresh = try f.assignList(rebound, &.{}, spare_assign);
+    const read_alias = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = len,
+        .op = .list_len,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_len.rcEffect()),
+        .args = try f.span(&.{rebound}),
+        .next = fresh,
+    } }, .test_fixture);
+    const callee_body = try f.assignRefLocal(rebound, param, read_alias);
+    const callee = try f.addProc(&.{param}, callee_body, f.list_str);
+    const list = try f.local(f.list_str);
+    const result = try f.local(f.list_str);
+    const caller_ret = try f.ret(result);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = callee,
+        .args = try f.span(&.{list}),
+        .next = caller_ret,
+    } }, .test_fixture);
+    const caller_body = try f.assignList(list, &.{}, call);
+    const caller = try f.addProc(&.{}, caller_body, f.list_str);
+    _ = try insert(&f.store, &f.layouts, .{ .roots = &.{caller} });
+    try testing.expectEqual(@as(u16, 0), f.store.getProcSpecImmediate(callee).rc_checked_params);
+    try testing.expectEqual(@as(u64, 1), f.store.getProcSpecImmediate(callee).rc_borrowed_params);
 }
 
 test "RC borrow: reassigned lender forces the read to stay owned" {
