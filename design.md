@@ -475,8 +475,12 @@ source-store mutations. Type digest writers may retain allocation capacity
 while a source store changes, but no digest, type content, identity slot, or cycle
 slot survives between requests: each request traverses the current graph.
 
-Record and tag row ordering uses exact lexicographic name ranks, rebuilt lazily
-when an append-only interner grows. Large name sets use bytewise radix ordering,
+Record and tag row ordering uses exact lexicographic name ranks. A name added
+to an append-only interner may sort between two earlier names, but it never
+changes which of those two comes first. Ranks are only compared with one
+another, so an identifier store's ranks keep ordering the names they cover while
+the store grows. A later name has no rank, so a row with one compares texts, and
+the store is ranked again once it has doubled (`Ident.Store.leadingTextRanks`). Large name sets use bytewise radix ordering,
 with an explicit end-of-name bucket; small sets use comparison sorting.
 Row sorting compares those ranks for small rows and uses at most four bytewise
 distribution passes for large rows. Ordered and reversed runs need no scratch.
@@ -1785,7 +1789,9 @@ checker recovery. The recovery rules:
   type the annotation generates, so one that names an undeclared type, or a
   builtin type internal to its module (`Encoding.JsonEncoding`), makes the
   annotation erroneous too. The
-  definition's right-hand side becomes the runtime error, a method included.
+  definition's right-hand side is checked as if unannotated, so none of its
+  types, nor any requirement it places on a captured value, is related to the
+  erroneous type, and it becomes the runtime error, a method included.
   Every use of the definition, in its own module or an importing one, by name
   or as an associated item, is erroneous at the use (`defReference` classifies
   it `.erroneous_annotation`; see the use rule below), so a call of it is
@@ -11871,7 +11877,8 @@ entry—and emits a call to that reserved helper definition. Structural support
 checks (`codec_support_path`) and precomputed-plan walks likewise key visited
 sets and paths by checked cursor modulo transparent aliases, terminating on
 recursive cycles while keeping distinct cursors at equal sealed shapes
-independent.
+independent. A parser's optional field slot and the value it holds are at one
+checked cursor, so these walks unwrap the slot before they record the cursor.
 
 Backed named applications keep independent main union-find classes so each
 request retains its own representation witness. An explicit checked/request or
@@ -12491,7 +12498,12 @@ it replaces each call node with simultaneous argument transfer followed by a
 loop jump. It never splices a predecessor, overwrites a shared return terminal,
 duplicates a continuation, or consults TRMC's constructor candidate limits.
 All actual arguments, including hidden captures and dictionaries, participate
-in the transfer. The transfer scheduler indexes destinations once per procedure
+in the transfer, except a parameter every site passes back unchanged, itself
+or through a local bound to it once by `ref.local`: the loop's join declares
+only the parameters some site changes, and the others stay the plain
+procedure arguments they are, bound once by the call. A join parameter
+carries an ownership unit of its own into every iteration, so declaring an
+unchanged parameter would force it owned where it could stay borrowed. The transfer scheduler indexes destinations once per procedure
 and reuses its arrays across sites and procedures; the destination map remains
 local to each procedure so unrelated local IDs do not widen its storage. It emits
 writes only after their destinations have no remaining readers, then breaks each
@@ -21762,6 +21774,10 @@ allocation and free operations.
   its first position in the scope. A lambda whose scope adds no variable shares
   its creator's environment. Conversions are remembered per checked type and
   environment, so a nest of lambdas converts each type once.
+  A type that reaches no identity variable converts the same in every
+  environment, and an undetermined field kind counts as an identity variable,
+  so such a type is remembered once for the whole program, including for the
+  generated codecs whose conversions commit undetermined kinds.
 - Lowering is iterative under the Stack Safety rules: explicit frames and work
   stacks, no recursion over source structure.
 - The lowerer emits no conversions between representations of one type, no
@@ -31469,11 +31485,11 @@ A container qualifies for dismantling when all of the following hold:
 - its committed layout or explicit descriptor-backed product shape contains at least one refcounted field
 - its binding is owned and bound exactly once, or is a join parameter whose
   definitions are explicit `initialize_join_param` writes. A procedure
-  parameter that a self-tail loop's join also declares and that no
-  statement writes (the loop's self call passed it along unchanged, so TCE
-  omitted the identity write) is bound exactly once, by the call; the field
-  flow follows the back edge, so a take on a path that loops again is a
-  take of a field that may already be gone. Lowering gives
+  parameter that every self tail call passes back unchanged is no join
+  parameter of the loop TCE makes (see "Tail Return Continuations") and is
+  bound exactly once, by the call; the field flow follows the back edge, so
+  a take on a path that loops again is a take of a field that may already
+  be gone. Lowering gives
   every `if`/`match` value join whose result is a struct holding refcounted
   fields this form, and so the value join of a call through a function
   value, whose branches are the calls of the callable's variants: each
@@ -31663,15 +31679,23 @@ the caller's takes are solved, so takes are solved one call-graph component at
 a time, callees first, and each component outputs its parameter benefits
 (its parameter containers, projected containers rooted at its parameters,
 complete field and tag payload reads of its parameters, and forwarding to beneficial callee
-positions) before any caller is solved. Procedures sharing statements form one
+positions) before any caller is solved. A forward passes a benefit on only at
+its argument's last use: the call must be the last use of the parameter's
+ownership place on every path, by the same place-use definition ARC's variant
+admission applies (`stmtPlaceUses`, shared by both), and no other operand of
+the call may name that place. Where the place is used again, an owned caller
+emission retains it at the call and hands the callee a shared unit, so the
+caller's owned variant would differ from its base only in where it releases
+the parameter. Procedures sharing statements form one
 node of that graph. A benefit once recorded keeps classifying its positions
 as consuming operands. A recursive component whose own new benefits make a
 further refcounted argument a consuming operand retracts its committed plans
 and solves again; the consuming operands only grow, so this terminates, and a
 non-recursive component solves once.
 Admission of those mandatory owned variants uses the same definition-sensitive
-ownership-place query as complete payload transfers: scalar shell reads and
-uses after an explicit rebind do not retain the argument's old stored units.
+ownership-place query as complete payload transfers: scalar shell reads,
+representation-only list field reads, and uses after an explicit rebind do not
+retain the argument's old stored units.
 A terminal crash or failed expectation observes only its explicit message
 operand; it does not implicitly use every live ownership place. A string
 match likewise uses only its source:
@@ -32085,8 +32109,13 @@ field and the container keeps its own. A field of the container's unit that
 nothing observes after that statement is dead there, but left to the
 container's ordinary release it stays shared until the container's last read,
 and the receiver copies a list only it uses: `a2 = push_a(s, 3)` followed by a
-read of `s.b` appends to a copy of `s.a`. Each such statement is a whole-move
-site, and its mask is the container's fields with no later observation on any
+read of `s.b` appends to a copy of `s.a`. A borrowed call position whose
+callee's owned variant takes a field receives the container the same way in
+that variant: where a site there commits, ARC demands the owned variant at the
+call, retains the container whole for it, and releases the masked fields
+first. Such a site commits only where its mask feeds the variant's take (see
+below), since otherwise the variant would gain nothing. Each such statement is
+a whole-move site, and its mask is the container's fields with no later observation on any
 path: no field read, no mention of a borrowed read's forest or of a lent
 result, no other whole use. The mask also leaves out every field another
 operand of the same statement reads through such a borrow: `build(s, s.a, 0)`
@@ -32104,11 +32133,19 @@ field, and a container whose pieces fill the mask treats every site as read
 again. Sites are solved for struct containers, held views and projected
 containers alike. A tag union's payload view has none. A container nothing
 takes from commits a plan for its sites alone only when it holds its unit in
-every emission: a borrowed parameter would otherwise earn an owned variant
-whose one difference is where a retained unit is released. The sites of an
-owned-only container, which also takes, apply only in the emissions that bind
-its root owned; in any other the operand keeps its ordinary whole retain, as
-the container keeps its whole release. A fresh struct
+every emission, or when one of its sites feeds a take: a borrowed parameter
+would otherwise earn an owned variant whose one difference is where a
+retained unit is released. The sites of an owned-only container apply only in
+the emissions that bind its root owned; in any other the operand keeps its
+ordinary whole retain, or its borrow at a borrowed position, as the container
+keeps its whole release. Each parameter position records the slots of its
+layout whose units an emission owning it takes: the pieces its own plan
+takes, the pieces its sites release early into a callee position that takes
+them, and, through a whole forward at the parameter's last use, what that
+callee position takes. A site feeds a take when the callee is solved in an
+earlier component and some piece its mask releases overlaps those slots of
+the receiving position; the receiver then holds the only unit of a field it
+takes, which is what the owned variant exists for. A fresh struct
 that stores the container whole is a site too, at the field holding it: the
 aggregate owns what it stores, so the field is an owned position, whether
 lowering stores the container itself or an owned binding of it. Low-level
@@ -32299,13 +32336,17 @@ or source names:
   unchanged
 - a whole move, whole release, call argument, aggregate insertion, or return
   requires `R(a) = F(a)`; it removes the aggregate resource exactly as before
+- a borrowed direct-call position whose callee publishes read slots `S`
+  (see "Borrowed Read Slots") requires only `S intersect F(a) subseteq R(a)`
+  and leaves `R(a)` unchanged
 - a retained whole move at a committed whole-move site with mask `D` requires
   `R(a) = F(a)`, gives the receiver a retained unit of every field, dismantles
   `D` before the receiver runs, and leaves `R'(a) = F(a) - D`
 - releasing the fields `D` of a committed field-death point emits one field
   read and release for every `f in D ∩ R(a)` and leaves `R'(a) = R(a) - D`
 - dismantling a residual `S` emits one field read and release for every
-  `f in S`, then leaves `R'(a) = empty`
+  `f in S`, then leaves `R'(a) = empty`; a struct with `S = F(a)` still holds
+  every stored unit, so its release is the one whole release of `a`
 - rebinding a name first settles its exact residual state; it cannot silently
   replace a nonempty `R(a)`
 
@@ -32428,6 +32469,80 @@ through a payload view claims the view's struct, and the view claims the
 union's one unit; a fully claimed view therefore spends the union, which is
 sound because control reaches that spend only when the container holds that
 variant.
+
+#### Borrowed Read Slots
+
+A step function that updates one field of a record and then passes the
+record to a helper that borrows it would copy that field on every step if
+the call observed every field: the take that lets the update run in place
+has to run before the call. When the helper never reads that field, the call
+observes nothing the take gave away, so the caller can take it first and lend
+the helper the rest.
+
+Dismantling solves, for each borrowed parameter of a procedure whose
+signature is not pinned, whose layout is a plain struct with refcounted
+fields and at most 64 ownership slots, the ownership slots its body may read
+(`arc_read_slots.zig`). It reads them off the candidate its one
+classification scan builds for the parameter, which already records each of
+its field reads with its slots, each whole use, each result lent from it, and
+any occurrence that disqualifies it, so no further walk over any body runs:
+
+- a field read of the parameter, or of a borrowed same-layout `ref.local`
+  alias of it, reads the slots of that field, except that a
+  representation-only list field read copies only the saved descriptor and
+  reads none;
+- passing it at a borrowed position of a direct call reads that position's
+  read slots, when the callee has a row for it, the parameter's layout is
+  the callee parameter's, and the callee does not lend that position back
+  through a borrowed return;
+- any other use, a lent result included, reads every slot.
+
+Dismantling may still turn borrowed positions owned while it solves
+call-graph components, callees first (owned-only benefits of exported
+procedures and module workers, and parameters every return forwards whole).
+A forward is only exact once its callee's signature is final, so the rows of
+a component are solved right after that component publishes its signatures:
+a forward into an earlier component takes the callee's published row, a
+forward to a position its final signature owns or lends back reads every
+slot, and forwards within the component are the least fixed point of those
+equations, so a recursive helper that only forwards the parameter reads only
+what its non-recursive paths read. While a component is being solved, a call
+to one of its own procedures reads every slot. A procedure records a row only for a position
+that reads fewer than all of its refcounted slots, in its signature table
+(`SigTable.read_slot_spans`); a position without a row reads every slot.
+Ownership variants share their source's body, and with it its rows. Pinned
+procedures (roots, hosted, erased-callable, external, and stable-signature
+procedures) publish none, since a caller compiled against one body could
+otherwise be paired with another.
+
+Field-take dismantling uses the rows at a whole use of a container by a
+direct call that passes it only at borrowed positions: the call observes the
+container pieces holding the read slots, and the inline representation,
+instead of every piece. A take of another field may then run before the
+call. A frame-replacing call observes every piece, because it moves its
+arguments out of the frame it replaces, and so does a call at a position
+whose callee's owned variant takes a field: that variant is the mandatory
+schedule for a dying container, which it receives whole. Emission never turns such a borrowed
+position into an owned transfer (an owned variant for a field take, a
+borrowed return, a unique seed) while the container's residual lacks a field:
+the shell holds no unit of the fields it gave away.
+
+The certifier checks both halves independently. For every procedure it
+recomputes its parameters' reads from the emitted body and rejects a row
+that omits a refcounted slot the body reads, using the callees' rows for
+forwarded positions, so the rows hold by induction over the call graph. It
+follows each list read out of a field through its descriptor copies, and
+charges the field's slots at every use that needs more than the descriptor. At
+every borrowed call position it rejects a taken slot of the argument's
+container that the callee's row (or every slot, without a row) names. A
+position whose row names none of an inline aggregate argument's refcounted
+slots reads only the argument's inline bytes, like a scalar field read, so it
+needs the argument's representation rather than a live unit: the container
+may have given every stored unit away. The
+debug interpreter validates a borrowed parameter's value without the slots
+its procedure never reads (`LirProcSpec.rc_param_unread_slots`), which may
+hold stale bytes of a field its caller gave away; ARC names the same slots
+on the residual shell of a borrowed same-layout alias of that parameter.
 
 ### Debug Borrow Certifier
 
@@ -33016,7 +33131,7 @@ definition emitted its metadata.
 
 A loop whose list parameter is also a procedure argument (the loop plain TCE
 makes of a tail-recursive procedure, whose join parameters are the
-procedure's own arguments) is entered by jumps that write nothing, since the
+procedure's own arguments that some tail call changes) is entered by jumps that write nothing, since the
 argument already holds the incoming list. Promotion gives each such entry
 jump the same entry write as any outside list: the argument's unit is
 acquired through `list_map_prepare_reuse`, measured, and written back into
@@ -36552,8 +36667,9 @@ the `roc_*` symbols. LLVM's code generator lowers some operations to calls
 after optimization: block copies and fills to `memcpy`, `memmove` and
 `memset` (`bzero` for a zero fill on Darwin), a float remainder to `fmod`,
 rounding on a CPU without rounding instructions to `floor` and its siblings,
-and a stack frame larger than a page on Windows to `__chkstk` or
-`___chkstk_ms`. Every such object therefore links a private runtime,
+a 128-bit shift by a runtime amount to `__ashlti3`, `__lshrti3` or `__ashrti3`
+when optimizing for size, and a stack frame larger than a page on Windows to
+`__chkstk` or `___chkstk_ms`. Every such object therefore links a private runtime,
 src/builtins/llvm_private_runtime.zig (Zig's compiler-rt, plus `bzero` on
 Darwin), compiled to bitcode for the lowest CPU of each target
 `RocTarget.llvmPrivateRuntimeTarget` names. The backend links it after the
@@ -36566,9 +36682,9 @@ rest of the runtime is internal before linking and remains only where a
 routine uses it. An x64 MSVC object that uses floating point defines
 `_fltused` the same way, but as a global symbol: LLVM's x86 assembly printer
 always declares it global, so the object supplies the CRT's marker instead of
-asking for it. The CLI test "roc build --opt=speed objects call only private
-runtime routines" builds test/cli/LlvmPrivateRuntimeRoutines.roc for every
-native target and checks that the program's own code calls each routine, that
+asking for it. The CLI test "roc build --opt=speed and --opt=size objects
+call only private runtime routines" builds
+test/cli/LlvmPrivateRuntimeRoutines.roc for every native target and checks that the program's own code calls each routine, that
 the object defines it locally, and that nothing but `roc_*` is left
 undefined.
 
