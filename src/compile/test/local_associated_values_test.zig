@@ -596,3 +596,24 @@ test "local associated values: methods depend on the generic function around the
         \\main! = |_args| if (f([1.U8], Bool.True), f(["a"], Bool.True)) == (["[1]", "2"], ["[\"a\"]", "2"]) { Ok({}) } else { Err(Exit(1)) }
     );
 }
+
+test "local associated values: a method calls an unannotated sibling on a type that holds the function's type variable" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\poly : a -> (Str, U64, Bool) where [a.is_eq : a, a -> Bool]
+        \\poly = |x| {
+        \\    T := [T(a)].{
+        \\        is_eq : T, T -> Bool
+        \\        is_eq = |T(p), T(q)| p == q
+        \\
+        \\        size : T -> Str
+        \\        size = |t| "size ${t.show(1)}"
+        \\
+        \\        show = |t, n| if n == 0.U8 { "done" } else { if t == t { "same" } else { "different" } }
+        \\    }
+        \\    t = T.T(x)
+        \\    (t.size(), List.len([t]), t == t)
+        \\}
+        \\
+        \\main! = |_args| if (poly("a"), poly(2.U8)) == (("size same", 1, True), ("size same", 1, True)) { Ok({}) } else { Err(Exit(1)) }
+    );
+}

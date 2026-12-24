@@ -5864,11 +5864,10 @@ fn localNominalDecl(self_module: base.ModuleIdentity.Idx, content: types_mod.Con
 /// of a checked local function's scheme shares the variables an enclosing
 /// function gave its type. So a shared variable that ends up quantified
 /// belongs to a function around both: the binding itself, when the use is in
-/// its body, or one enclosing it. A candidate
-/// between that function and the use whose own type reaches the variable
-/// quantifies it like any other, and each of its uses supplies it. One whose
-/// type does not reach it can only take it from the enclosing function's
-/// instance.
+/// its body, or one enclosing it. A candidate between that function and the
+/// use whose own type reaches the variable quantifies it like any other, and
+/// each of its uses supplies it. One whose type does not reach it can only
+/// take it from the enclosing function's instance.
 ///
 /// A function that code outside the enclosing one can reach has no such
 /// instance there, so it stays independent, and the variable it holds is one

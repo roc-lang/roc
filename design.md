@@ -7000,14 +7000,13 @@ nothing, and a value may dispatch to a method without naming it, so every
 method is declared before any value is evaluated. Within each part, a
 depth-first walk in source order emits each statement after the ones it names,
 so statements keep their source order except that one another names moves ahead
-of it. A run covers the
-values of nested types too, since they and the outer type's values may name
-each other. Types declared one after the other share a run, which changes
-nothing: a declaration is in scope only after it, so an earlier type's values
-never name a later type's. References are the ones the top-level check order
-counts, lambda bodies included. A block's statements are checked, evaluated and
-lowered in that one order, so no later stage meets a statement that names an
-associated value ahead of its binding.
+of it. A run covers the values of nested types too, since they and the outer
+type's values may name each other. Types declared one after the other share a
+run, which changes nothing: a declaration is in scope only after it, so an
+earlier type's values never name a later type's. References are the ones the
+top-level check order counts, lambda bodies included. A block's statements are
+checked, evaluated and lowered in that one order, so no later stage meets a
+statement that names an associated value ahead of its binding.
 
 A method can still be checked before one it refers to: methods may name each
 other in a cycle, and a dispatch names no method for the order to follow. Such
@@ -9719,12 +9718,12 @@ shares the variables its type has from an enclosing function
 (`Check.localFunctionOuterVars`). Checking records each such use with the
 candidates enclosing it (`Check.shared_type_uses`,
 `Check.shared_dispatch_uses`). When a variable it shares ends up quantified, a
-function around those candidates quantifies it. A candidate between that function and the use whose
-own type reaches the variable, as a part of it or through a requirement on one
-of its variables, quantifies it like any other: each of its uses supplies the
-variable and the requirements on it. A candidate whose own type does not reach
-it can only take it from the enclosing function's instance, so it is contextual
-(`markCandidatesSharingVariables`). In
+function around those candidates quantifies it. A candidate between that
+function and the use whose own type reaches the variable, as a part of it or
+through a requirement on one of its variables, quantifies it like any other:
+each of its uses supplies the variable and the requirements on it. A candidate
+whose own type does not reach it can only take it from the enclosing function's
+instance, so it is contextual (`markCandidatesSharingVariables`). In
 
 ```roc
 f = |x, k| {
@@ -9792,16 +9791,16 @@ Conditional diagnostics treat a dispatch as a reference to everything it
 selects. Only a module that declares a method in a function body can select a
 local procedure, so elsewhere a dispatch records nothing. A lookup that shares
 type variables with its binding records a proof of its own, unavailable when
-the enclosing function's requirements reach it. In a module with such a method, a
-receiver already of nominal type whose method binding is a local procedure
+the enclosing function's requirements reach it. In a module with such a method,
+a receiver already of nominal type whose method binding is a local procedure
 records the promotion dependency a lookup of that procedure's binding would.
 Every other dispatch, including a lookup's instantiated scheme requirement,
 records a dispatch proof keyed by its constraint callable. Once targets and
 promotion settle, the proof is unavailable exactly when that dispatch, or a
 dispatch derived from it, selects an unpromoted local procedure. Derivation
 follows each selected target's parent, recorded derivation edges, and the
-component edges that link each component dispatch of a structural
-comparison or hash to that operation's constraint callable.
+component edges that link each component dispatch of a structural comparison or
+hash to that operation's constraint callable.
 
 ### Methods Never Capture
 
