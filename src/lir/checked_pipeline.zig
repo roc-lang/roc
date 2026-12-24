@@ -948,9 +948,11 @@ pub const PassStep = enum {
     scoped_gvn,
     /// Sinking `PureTotal` chains into single switch arms before ARC.
     sink_pure,
+    /// Keeping the waiting activations of compiler-written recursion on the
+    /// heap.
+    heap_frames,
     /// Solving which function parameters never outlive their call, and
     /// building the callables passed only to them in their frames.
-    heap_frames,
     frame_callables,
     tail_drive,
     /// Dropping procedures and data nothing references, after ARC.

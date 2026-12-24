@@ -8755,9 +8755,8 @@ pub const Interpreter = struct {
     }
 
     /// Place every `frame`-storage dynamic local of the running procedure in
-    /// one region of the frame stack, released when the activation ends.
-    /// Place the procedure's dynamic frame region on the frame stack
-    /// `frames`, or in the activation's own storage, and return its start.
+    /// one region, on the frame stack `frames` or in the activation's own
+    /// storage, and return its start.
     fn dynFrameAlloc(self: *LirInterpreter, frame: *Frame, frames: ?*frame_stack.FrameStack) Error![*]u8 {
         var size: usize = 0;
         var alignment: u32 = 1;
