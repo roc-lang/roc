@@ -6943,7 +6943,7 @@ fn reportSelfReferences(self: *Self) Allocator.Error!void {
         if (reference.definition) |definition| {
             try self.collectLexicalScope(definition.expr, &scope);
             called = self.scopeCalls(&scope, reference.expr);
-            if (!definition.performs_effects and !self.scopeReturnsFromOutside(&scope)) wrapping = .{
+            if (!definition.performs_effects and !try self.scopeReturnsFromOutside(&scope)) wrapping = .{
                 .name = self.cir.store.getPatternRegion(reference.pattern),
                 .definition = self.cir.store.getExprRegion(definition.expr),
                 .arity = arity,
@@ -6969,15 +6969,20 @@ fn scopeCalls(self: *const Self, scope: *const LexicalScope, callee: CIR.Expr.Id
 }
 
 /// Whether evaluating `scope` can return from a function around it.
-fn scopeReturnsFromOutside(self: *const Self, scope: *const LexicalScope) bool {
+fn scopeReturnsFromOutside(self: *const Self, scope: *const LexicalScope) Allocator.Error!bool {
     const store = &self.cir.store;
+    // The scope lists a lambda before anything in its body.
+    var lambdas: collections.DenseMapUnmanaged(CIR.Expr.Idx, void) = .empty;
+    defer lambdas.deinit(self.gpa);
     for (scope.order.items) |expr| {
-        if (store.exprAs(expr, .e_return)) |ret| {
-            if (std.mem.findScalar(CIR.Expr.Idx, scope.order.items, ret.lambda) == null) return true;
+        if (self.exprNodeTag(expr) == .expr_lambda) {
+            try lambdas.put(self.gpa, expr, {});
+        } else if (store.exprAs(expr, .e_return)) |ret| {
+            if (!lambdas.contains(ret.lambda)) return true;
         } else if (store.exprAs(expr, .e_block)) |block| {
             for (store.sliceStatements(block.stmts)) |stmt_idx| {
                 const ret = store.statementAs(stmt_idx, .s_return) orelse continue;
-                if (std.mem.findScalar(CIR.Expr.Idx, scope.order.items, ret.lambda) == null) return true;
+                if (!lambdas.contains(ret.lambda)) return true;
             }
         }
     }
@@ -6987,10 +6992,9 @@ fn scopeReturnsFromOutside(self: *const Self, scope: *const LexicalScope) bool {
 /// Whether `expr` is written as a name applied to arguments, `f(x)`.
 fn isCallOfName(self: *const Self, expr: CIR.Expr.Idx) bool {
     const call = self.cir.store.exprAs(expr, .e_call) orelse return false;
-    return switch (self.cir.store.exprKind(call.func)) {
-        .e_lookup_local, .e_lookup_external => self.cir.store.getExprRegion(call.func).start.offset == self.cir.store.getExprRegion(expr).start.offset,
-        else => false,
-    };
+    const callee_kind = self.cir.store.exprKind(call.func);
+    if (callee_kind != .e_lookup_local and callee_kind != .e_lookup_external) return false;
+    return self.cir.store.getExprRegion(call.func).start.offset == self.cir.store.getExprRegion(expr).start.offset;
 }
 
 /// The binding a local lookup reads, or null for any other expression.

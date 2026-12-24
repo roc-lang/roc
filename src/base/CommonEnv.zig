@@ -158,6 +158,24 @@ pub fn findIdentFrom(self: *const CommonEnv, source: *const CommonEnv, source_id
     return self.findIdent(source.getIdent(source_idx));
 }
 
+/// Appends `count` comma-separated names that are not identifiers of this
+/// module: `stem` alone for a single name, or `stem` numbered from 1.
+pub fn appendUnusedIdents(self: *const CommonEnv, gpa: std.mem.Allocator, out: *std.ArrayList(u8), stem: []const u8, count: u32) std.mem.Allocator.Error!void {
+    var name: std.ArrayList(u8) = .empty;
+    defer name.deinit(gpa);
+    var appended: u32 = 0;
+    var number: u32 = if (count == 1) 0 else 1;
+    while (appended < count) : (number += 1) {
+        name.clearRetainingCapacity();
+        try name.appendSlice(gpa, stem);
+        if (number != 0) try name.print(gpa, "{d}", .{number});
+        if (self.findIdent(name.items) != null) continue;
+        if (appended != 0) try out.appendSlice(gpa, ", ");
+        try out.appendSlice(gpa, name.items);
+        appended += 1;
+    }
+}
+
 /// Retrieves the text of an identifier by its index.
 pub fn getIdent(self: *const CommonEnv, idx: Ident.Idx) []const u8 {
     return self.idents.getText(idx);

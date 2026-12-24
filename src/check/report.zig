@@ -4543,13 +4543,14 @@ pub const ReportBuilder = struct {
         if (data.wrapping) |wrapping| {
             const definition = self.source[wrapping.definition.start.offset..wrapping.definition.end.offset];
             // A definition of several lines is named rather than repeated.
-            const elided = std.mem.findScalar(u8, definition, '\n') != null;
+            const definition_lines = self.module_env.calcRegionInfo(wrapping.definition);
+            const elided = definition_lines.start_line_idx != definition_lines.end_line_idx;
 
             var example: std.ArrayList(u8) = .empty;
             defer example.deinit(self.gpa);
             var arguments: std.ArrayList(u8) = .empty;
             defer arguments.deinit(self.gpa);
-            try self.appendUnusedArgumentNames(&arguments, wrapping.arity);
+            try self.can_ir.common.appendUnusedIdents(self.gpa, &arguments, "arg", wrapping.arity);
             const parenthesized = elided or wrapping.parenthesize;
             try example.print(self.gpa, "{s} = |{s}| {s}{s}{s}({s})", .{
                 self.source[wrapping.name.start.offset..wrapping.name.end.offset],
@@ -4578,21 +4579,6 @@ pub const ReportBuilder = struct {
         }
 
         return report;
-    }
-
-    /// Appends `count` comma-separated argument names the module uses nowhere.
-    fn appendUnusedArgumentNames(self: *const Self, out: *std.ArrayList(u8), count: u32) Allocator.Error!void {
-        var name_buf: [16]u8 = undefined;
-        var appended: u32 = 0;
-        // Several arguments are numbered from 1; a lone one needs no number.
-        var number: u32 = if (count == 1) 0 else 1;
-        while (appended < count) : (number += 1) {
-            const name = if (number == 0) "arg" else std.fmt.bufPrint(&name_buf, "arg{d}", .{number}) catch unreachable; // `arg` and a u32 fit in 16 bytes
-            if (self.can_ir.common.findIdent(name) != null) continue;
-            if (appended != 0) try out.appendSlice(self.gpa, ", ");
-            try out.appendSlice(self.gpa, name);
-            appended += 1;
-        }
     }
 
     fn buildRecursiveValueReport(self: *Self, data: RecursiveValue) Allocator.Error!Report {
