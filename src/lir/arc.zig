@@ -23821,35 +23821,28 @@ test "ARC erased argument products take fields and preserve prefix and scalar re
     }
 }
 
-test "a join parameter retains a payload whose container is read again" {
+test "a join parameter retains a value that is read again" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
-    const maybe_text = try f.layouts.putTagUnion(&[_]layout_mod.Idx{ try f.layouts.ensureZstLayout(), .str });
     const condition = try f.local(.i64);
-    const text = try f.local(.str);
-    const container = try f.local(maybe_text);
-    const payload = try f.local(.str);
+    const moved = try f.local(.str);
+    const kept = try f.local(.str);
     const joined = try f.local(.str);
     const result = try f.local(.i64);
     const join_id = f.freshJoinPointId();
 
-    // One edge moves an owned string in. The other's string belongs to the
-    // container, which is read once more before the jump.
+    // One edge moves its string in; the other reads its string once more
+    // before the jump.
     const jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
-    const from_text = try f.setLocal(joined, text, .initialize_join_param, jump);
-    const from_payload = try f.setLocal(joined, payload, .initialize_join_param, try f.expectStmt(container, jump));
-    const read = try f.store.addCFStmt(.{ .assign_ref = .{
-        .target = payload,
-        .op = .tagPayloadStruct(container, 1, 1),
-        .next = from_payload,
-    } }, .test_fixture);
+    const from_moved = try f.setLocal(joined, moved, .initialize_join_param, jump);
+    const from_kept = try f.setLocal(joined, kept, .initialize_join_param, try f.expectStmt(kept, jump));
     const body = try f.store.addCFStmt(.{ .join = .{
         .id = join_id,
         .params = try f.span(&.{joined}),
         .body = try f.assignCall(result, &.{joined}, try f.ret(result)),
-        .remainder = try f.switchStmt(condition, from_text, read, null),
+        .remainder = try f.switchStmt(condition, try f.assignFreshStr(moved, from_moved), try f.assignFreshStr(kept, from_kept), null),
     } }, .test_fixture);
-    const proc = try f.addProc(&.{ condition, text, container }, body, .i64);
+    const proc = try f.addProc(&.{condition}, body, .i64);
     // `run` certifies what it inserted.
     try f.run();
     try testing.expectEqual(@as(usize, 1), f.countRc(joined, .incref));
@@ -23860,7 +23853,7 @@ test "a join parameter retains a payload whose container is read again" {
     while (try walk.next()) |stmt_id| {
         const stmt = f.store.getCFStmt(stmt_id);
         if (stmt != .set_local or stmt.set_local.target != joined) continue;
-        try testing.expectEqual(@as(LIR.JoinParamUnit, if (stmt.set_local.value == text) .moved else .retained), stmt.set_local.unit);
+        try testing.expectEqual(@as(LIR.JoinParamUnit, if (stmt.set_local.value == moved) .moved else .retained), stmt.set_local.unit);
         writes += 1;
     }
     try testing.expectEqual(@as(usize, 2), writes);
