@@ -5849,7 +5849,14 @@ pub const DeferredConstraintCheck = struct {
     waiting_epoch: u32 = 0,
     /// Evidence from the last drain that put the entry back without relating
     /// any types. Either wait may start a skippable prefix of the queue.
-    retained: enum { none, unchanged_target, flex } = .none,
+    retained: union(enum) {
+        none,
+        unchanged_target,
+        flex,
+        /// The watch generation (`types.Store.watchedClassGeneration`) of the
+        /// types `waiting_on_plain_decision` was read from.
+        plain_decision: u64,
+    } = .none,
     /// Set on an obligation waiting for the boundary of the definition that
     /// built the plain record or tag union it calls a method on.
     waiting_on_plain_decision: bool = false,
