@@ -92,14 +92,14 @@ test "local function values: one that calls the generic function around it at a 
 
 test "local function values: one that calls another member of its function's recursive group" {
     try harness.expectAppSucceedsUnderEveryStrategy(
-        \\f = |x, k| {
-        \\    g = |y| h(y, 0)
-        \\    if k == 0 { [x] } else { g(x) }
+        \\f = |x, k, n| {
+        \\    g = |y| h(y, n)
+        \\    if k == n { [x] } else { g(x) }
         \\}
         \\
-        \\h = |x, k| if k == 1 { f(x, 0) } else { [x, x] }
+        \\h = |x, n| if n == n { f(x, n, n) } else { [x, x] }
         \\
-        \\main! = |_args| if (f("a", 1.U8), f(2.U8, 1.U8), h("b", 1), h(3.U8, 1)) == (["a", "a"], [2, 2], ["b"], [3]) { Ok({}) } else { Err(Exit(1)) }
+        \\main! = |_args| if (f("a", 1.U8, 2), f(2.U8, 1.U8, 2), h("b", 1.U8), h(3.U8, 1.U64)) == (["a"], [2], ["b"], [3]) { Ok({}) } else { Err(Exit(1)) }
     );
 }
 
@@ -131,5 +131,47 @@ test "local function values: one that dispatches to the generic method around it
         \\foo = |_| Foo.Foo
         \\
         \\main! = |_args| if (Foo.Foo.go("a", 1.U8), Foo.Foo.go(2.U8, 1.U8)) == (["a"], [2]) { Ok({}) } else { Err(Exit(1)) }
+    );
+}
+
+test "local function values: one whose literal has the type of the function around it, called by a sibling" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\f = |x, k| {
+        \\    g = |j| if j == j { Str.inspect([k, 7]) } else { "" }
+        \\    h = |z| if z == z { g(2.U8) } else { "" }
+        \\    if x == x { h("q") } else { "" }
+        \\}
+        \\
+        \\main! = |_args| if (f([1.U8], 1.U8), f("a", 5.U8), f("b", 2.U64)) == ("[1, 7]", "[5, 7]", "[2, 7]") { Ok({}) } else { Err(Exit(1)) }
+    );
+}
+
+test "local function values: one whose literal has the type of the function around it, called through a name in nested functions" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\f = |x, k| {
+        \\    g = |j| if j == j { Str.inspect([k, 7]) } else { "" }
+        \\    a = g
+        \\    h = |z| if z == z {
+        \\        i = |v| if v == v { a(v) } else { g(z) }
+        \\        i(3.U8).concat(i("n"))
+        \\    } else { "" }
+        \\    if x == x { h("q") } else { "" }
+        \\}
+        \\
+        \\main! = |_args| if (f([1.U8], 1.U8), f("b", 2.U64)) == ("[1, 7][1, 7]", "[2, 7][2, 7]") { Ok({}) } else { Err(Exit(1)) }
+    );
+}
+
+test "local function values: one whose own type names every variable it shares" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\f = |x, b| {
+        \\    g = |y| f(y, Bool.False)
+        \\    h = |y| k(y)
+        \\    if x == x and b { g(x).concat(h(x)) } else { [x] }
+        \\}
+        \\
+        \\k = |x| f(x, Bool.False)
+        \\
+        \\main! = |_args| if (f("a", Bool.True), f(2.U8, Bool.True), k("q")) == (["a", "a"], [2, 2], ["q"]) { Ok({}) } else { Err(Exit(1)) }
     );
 }

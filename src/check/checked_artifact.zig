@@ -18916,41 +18916,62 @@ const EvidencePass = struct {
             if (scope.checked_expr != local.expr) {
                 checkedArtifactInvariant("local procedure use evidence scope belonged to a different checked expression", .{});
             }
-            const params = try self.paramsForScope(scope_id, scope.scheme_var);
+            try self.emitSharedInstanceSiteEvidence(site_key, scope.scheme_var, chain);
+            return;
+        }
 
-            self.current_chain = chain;
-            defer self.current_chain = &.{};
-            var entries = std.ArrayListUnmanaged(static_dispatch.CheckedEvidence).empty;
-            defer entries.deinit(self.allocator);
-            try entries.ensureTotalCapacity(self.allocator, params.len);
-            for (params) |param| {
-                const evidence = (try self.evidenceForVar(
-                    param,
-                    param.dispatcher_var,
-                    param.constraint.fn_var,
-                    .commit,
-                )) orelse checkedArtifactInvariant(
-                    "monomorphic local procedure evidence remained unresolved after checking",
-                    .{},
-                );
-                entries.appendAssumeCapacity(evidence);
-            }
-            const span = try self.appendEvidenceRefs(entries.items);
-            const subst = try self.appendSiteSubstitution(scope.scheme_var, &.{}, &.{});
-            try self.site_seen.put(site_key, {});
-            try self.site_evidence.append(self.allocator, .{
-                .key = site_key,
-                .start = span.start,
-                .len = span.len,
-                .subst_start = subst.start,
-                .subst_len = subst.len,
-            });
+        // Nor does a use of a promoted local procedure whose variables the
+        // body using it was still deciding, which the enclosing function's
+        // scheme then quantified with the procedure's own. The procedure's
+        // template requires a finished vector like any other, and each of
+        // its variables is the enclosing scheme's.
+        if (rec.ref == .promoted_top_level_proc) {
+            const lookup = self.module.expr(rec.expr).data.e_lookup_local;
+            const scheme_var = ModuleEnv.varFrom(lookup.pattern_idx);
+            if ((try self.identityVarsForSchemeRoot(scheme_var)).len == 0) return;
+            try self.emitSharedInstanceSiteEvidence(site_key, scheme_var, chain);
+            return;
         }
 
         // References that do not become specialization edges intentionally
         // have no site evidence. Shared recursive uses are explicit records
         // and therefore returned through the branch above.
         return;
+    }
+
+    /// Publish the evidence of a use that shares the variables of the scheme
+    /// at `scheme_var` instead of instantiating it: each obligation resolves
+    /// at the scheme's own variables, and the substitution maps each of them
+    /// to itself.
+    fn emitSharedInstanceSiteEvidence(self: *EvidencePass, site_key: u32, scheme_var: Var, chain: []const ChainLevel) Allocator.Error!void {
+        const params = (try self.schemeSchema(scheme_var)).params;
+        self.current_chain = chain;
+        defer self.current_chain = &.{};
+        var entries = std.ArrayListUnmanaged(static_dispatch.CheckedEvidence).empty;
+        defer entries.deinit(self.allocator);
+        try entries.ensureTotalCapacity(self.allocator, params.len);
+        for (params) |param| {
+            const evidence = (try self.evidenceForVar(
+                param,
+                param.dispatcher_var,
+                param.constraint.fn_var,
+                .commit,
+            )) orelse checkedArtifactInvariant(
+                "monomorphic local procedure evidence remained unresolved after checking",
+                .{},
+            );
+            entries.appendAssumeCapacity(evidence);
+        }
+        const span = try self.appendEvidenceRefs(entries.items);
+        const subst = try self.appendSiteSubstitution(scheme_var, &.{}, &.{});
+        try self.site_seen.put(site_key, {});
+        try self.site_evidence.append(self.allocator, .{
+            .key = site_key,
+            .start = span.start,
+            .len = span.len,
+            .subst_start = subst.start,
+            .subst_len = subst.len,
+        });
     }
 
     /// One obligation of a function stored as data (`UnpinnedRecordEvidence.from_callable`).
@@ -24407,10 +24428,22 @@ fn publishLiteralArgumentRoots(
                         }),
                         .monomorphic, .alias, .derived_from_callable => {},
                     },
-                    // A method declared in a function body is called through
-                    // its function value, whose scheme its construction or
-                    // use instantiates.
-                    .local_proc, .structural => {},
+                    // A method declared in a function body that stays a local
+                    // procedure: the dispatch instantiates its own scope's
+                    // scheme, as a use naming it does. Evidence derived from
+                    // the callable carries no substitution, and another
+                    // module's scope is that module's to instantiate, so
+                    // lowering derives those arguments from the types.
+                    .local_proc => |local| if (local.dispatch_scope) |scope_id| {
+                        if (node.nested == .resolved and local.module.eql(self.owner)) try self.add(.{
+                            .key = .{ .node = id },
+                            .callee = .{ .scope = scope_id },
+                            .subst = self.plans.site_substitutions.items()[node.subst.start..][0..node.subst.len],
+                            .scope = scope,
+                            .owner_expr = owner_expr,
+                        });
+                    },
+                    .structural => {},
                 }
                 switch (node.nested) {
                     .resolved => try self.entries(self.plans.nestedEvidence(node)),

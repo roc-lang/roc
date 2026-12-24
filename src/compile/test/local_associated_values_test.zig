@@ -525,3 +525,59 @@ test "local associated values: a dispatch to an unannotated method declared late
         \\main! = |_args| if (describe("a"), describe(2.U8)) == (("[\"x\"]", "\"a\""), ("[\"x\"]", "2")) { Ok({}) } else { Err(Exit(1)) }
     );
 }
+
+test "local associated values: a method converts a literal at its function's type variable" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\f : a -> (List(a), List(a)) where [a.from_numeral : Numeral -> Try(a, [InvalidNumeral(Str)])]
+        \\f = |x| {
+        \\    T := [T].{
+        \\        h : T, b, a -> (List(a), b) where [b.from_numeral : Numeral -> Try(b, [InvalidNumeral(Str)])]
+        \\        h = |_, y, z| ([z, 0], y)
+        \\        i : T, b, a -> (List(a), List(b)) where [b.from_numeral : Numeral -> Try(b, [InvalidNumeral(Str)])]
+        \\        i = |t, y, z| {
+        \\            (l, r) = t.h(y, z)
+        \\            (l, [r, 1])
+        \\        }
+        \\    }
+        \\    (l, _) = T.T.i(2.I8, x)
+        \\    (_, m) = T.T.i(x, x)
+        \\    (l, m)
+        \\}
+        \\
+        \\main! = |_args| if (f(1.U8), f(2.U64)) == (([1, 0], [1, 1]), ([2, 0], [2, 1])) { Ok({}) } else { Err(Exit(1)) }
+    );
+}
+
+test "local associated values: a method passes the generic function around it a literal" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\f = |x, k| {
+        \\    T := [T].{
+        \\        g = |y| f(y, 0)
+        \\        h = |_, y| f(y, 0)
+        \\        run = |t, y| t.h(y)
+        \\    }
+        \\    if k == 0 { [x] } else if k == 1 { T.g(x) } else if k == 2 { T.T.h(x) } else { T.T.run(x) }
+        \\}
+        \\
+        \\main! = |_args| if (f("a", 1.U8), f(2.U8, 2.U64), f(3.U8, 3.I8)) == (["a"], [2], [3]) { Ok({}) } else { Err(Exit(1)) }
+    );
+}
+
+test "local associated values: a method that calls the generic function around it is called on the type that function returns" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\f = |x, k| {
+        \\    T := [T].{
+        \\        g = |_, y| if is_same(y) { [y, 0] } else { f(y, 0.U8).b }
+        \\    }
+        \\    { a: T.T, b: if k == 0.U8 { [x] } else { T.T.g(x) } }
+        \\}
+        \\
+        \\is_same = |y| y == y
+        \\
+        \\main! = |_args| {
+        \\    r = f(3.U8, 1)
+        \\    s = f(3.I8, 1)
+        \\    if (r.b, s.b, r.a.g(4.U16)) == ([3, 0], [3, 0], [4, 0]) { Ok({}) } else { Err(Exit(1)) }
+        \\}
+    );
+}

@@ -9716,9 +9716,13 @@ group, one whose annotation has holes, or an unannotated method of a body-local
 type whose statement is not checked yet (Associated Values Of Body-Local
 Types). Checking records each such use with the candidates enclosing it
 (`Check.shared_type_uses`, `Check.shared_dispatch_uses`). When the type it
-shares ends up holding a quantified variable, a function enclosing those
-candidates quantifies it, so each of them is contextual, and so is the binding
-itself when the use is outside it (`markCandidatesSharingVariables`). In
+shares ends up holding a quantified variable, a function around those
+candidates quantifies it. A candidate between that function and the use whose
+own type reaches the variable, as a part of it or through a requirement on one
+of its variables, quantifies it like any other: each of its uses supplies the
+variable and the requirements on it. A candidate whose own type does not reach
+it can only take it from the enclosing function's instance, so it is contextual
+(`markCandidatesSharingVariables`). In
 
 ```roc
 f = |x, k| {
@@ -9727,8 +9731,25 @@ f = |x, k| {
 }
 ```
 
-`g` calls `f` at `f`'s own types, so it holds the variables `f` quantifies and
-the requirements on them, and stays a local procedure of `f`.
+`g` calls `f` at `f`'s own types, and its own type names the first argument's
+variable but not `k`'s, which it needs to convert `0`, so it stays a local
+procedure of `f`. With `f(y, k)` in place of `f(y, 0)` it would capture `k`,
+and with `g = |y, z| f(y, z)` it names both variables and is promoted.
+
+A use of a promoted procedure in the function whose variables it shares is no
+instantiation of its scheme, so checking records none; publication gives that
+use a finished evidence vector and substitution in which each of the
+procedure's variables is the enclosing scheme's own
+(`emitSharedInstanceSiteEvidence`), as it does for a local procedure's.
+
+A method can be reached from outside the function that declares its type, by a
+dispatch on a value of the type that left it. No instance of the function
+exists there to take a variable from, so a method reachable that way, and every
+local function it refers to, is not contextual for lacking one: a method whose
+type a top-level definition's type holds, or one that a dispatch outside the
+enclosing local function selects. The variable is then one that no use of the
+method determines, as it is in a top-level function of a recursive group whose
+own type does not reach a variable the group shares.
 
 The captures canonicalization lists are not the proof of promotion:
 they omit local functions and globally resolvable patterns, and a value named
@@ -9933,10 +9954,7 @@ favor of the escape's report.
 Once every body is checked, `finalizeLocalTypeContexts` makes each candidate
 enclosing a recorded reference to a type with a context contextual from the
 shallowest of its variables, and records the binding that owns each context
-variable of a nominal declaration (`local_type_context_owners`). A function
-whose type holds such a type that nothing in it names, because another
-method's use decided its parameter types, shares that type's context variables
-and is contextual for that reason (`markCandidatesSharingVariables`).
+variable of a nominal declaration (`local_type_context_owners`).
 
 Checked output reads the arguments as they are. A nominal use of such a
 declaration lists, after its own arguments, its context arguments, and its
@@ -21385,18 +21403,19 @@ is filed per strategy only because of its stored images, Stored Images).
   a value such as `main! = run!`, or a required value at a type that is not
   a function's ("Platform-Required Values"), the edge instantiates the
   binding's entry wrapper, and `PlatformRequirementEdge.invokes` says
-  which), a
-  generalized local function's use or construction; a use of a local
-  function whose scope quantifies only the enclosing scheme's variables
-  instantiates nothing, and checking publishes its substitution with each
-  variable its own instance, so `inner = |x| [other, (holder.run)(x)]`,
-  whose read of the polymorphic constant `holder` names only the enclosing
-  function's variable, forwards that read's requirement to the enclosing
-  scheme at each call of `inner`), recording the type after the edge's
-  substitution, the edge, and the callee's literal requirement index. Literal requirements are
-  computed to a fixpoint over the module's schemes and deduplicated by
-  literal, type key, and the type's variables, so a recursive call at the same
-  types adds nothing, however many roots its instantiations produce.
+  which), a generalized local function's use or construction, a dispatch that
+  selects a method declared in a function body that is still a local procedure
+  (its evidence node, like any other); a use of a local function whose scope
+  quantifies only the enclosing scheme's variables instantiates nothing, and
+  checking publishes its substitution with each variable its own instance, so
+  `inner = |x| [other, (holder.run)(x)]`, whose read of the polymorphic
+  constant `holder` names only the enclosing function's variable, forwards
+  that read's requirement to the enclosing scheme at each call of `inner`),
+  recording the type after the edge's substitution, the edge, and the callee's
+  literal requirement index. Literal requirements are computed to a fixpoint
+  over the module's schemes and deduplicated by literal, type key, and the
+  type's variables, so a recursive call at the same types
+  adds nothing, however many roots its instantiations produce.
 - Each edge's *literal arguments* (`literalEdgeArgs`): for every literal requirement
   of the instantiated scheme, where the body gets the value from. An
   instantiation at a closed type is a `literal_argument` compile-time root

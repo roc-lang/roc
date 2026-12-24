@@ -5666,7 +5666,7 @@ fn finalizePromotedLocalProcedures(self: *Self) Allocator.Error!void {
     try self.appendLocalProcedureDispatchRefs(&dispatch_refs);
 
     try self.finalizeLocalTypeContexts();
-    try self.markCandidatesSharingVariables();
+    try self.markCandidatesSharingVariables(dispatch_refs.items);
 
     var candidates = self.local_procedure_candidates.constIterator();
     while (candidates.next()) |entry| {
@@ -5786,72 +5786,254 @@ fn finalizeLocalTypeContexts(self: *Self) Allocator.Error!void {
     }
 }
 
-/// Make each candidate that shares a type variable of an enclosing function
-/// contextual. A use of a binding whose type is still being inferred shares
-/// the binding's variables rather than taking an instance of its scheme, so a
-/// variable the type ends up quantifying belongs to a function around both:
-/// the binding itself, when the use is in its body, or one enclosing it. Every
-/// candidate between that function and the use holds the variable, and so does
-/// the binding when the use is outside it.
-fn markCandidatesSharingVariables(self: *Self) Allocator.Error!void {
-    var search: QuantifiedVariableSearch = .{ .checker = self };
+/// Make each candidate that holds a type variable its own type does not reach
+/// contextual, when it shares the variable with an enclosing function. A use
+/// of a binding whose type is still being inferred shares the binding's
+/// variables rather than taking an instance of its scheme, so a variable the
+/// type ends up quantifying belongs to a function around both: the binding
+/// itself, when the use is in its body, or one enclosing it. A candidate
+/// between that function and the use whose own type reaches the variable
+/// quantifies it like any other, and each of its uses supplies it. One whose
+/// type does not reach it can only take it from the enclosing function's
+/// instance.
+///
+/// A function that code outside the enclosing one can reach has no such
+/// instance there, so it stays independent, and the variable it holds is one
+/// no use of it determines.
+fn markCandidatesSharingVariables(self: *Self, dispatch_refs: []const LocalProcedureOuterRef) Allocator.Error!void {
+    var search: SharedVariableSearch = .{ .checker = self };
     defer search.deinit();
     for (self.shared_type_uses.items) |use| {
-        try self.markCandidatesOfSharedUse(use.candidates, use.binding, use.shared, &search);
+        try search.addUse(use.candidates, use.binding, use.shared);
     }
     for (self.shared_dispatch_uses.items) |use| {
-        const candidates = self.dispatchSiteCandidates(use.constraint_fn_var) orelse CandidateFrames{ .start = 0, .len = 0 };
-        try self.markCandidatesOfSharedUse(candidates, use.binding, use.shared, &search);
+        const candidates = self.dispatchSiteCandidates(use.constraint_fn_var) orelse continue;
+        try search.addUse(candidates, use.binding, use.shared);
     }
+    try search.markContextual(dispatch_refs);
 }
 
-/// `markCandidatesSharingVariables` for one use, whose site `site` encloses.
-fn markCandidatesOfSharedUse(self: *Self, site: CandidateFrames, binding: CIR.Pattern.Idx, shared: Var, search: *QuantifiedVariableSearch) Allocator.Error!void {
-    const quantifies = if (self.holeSharedVars(shared)) |holes| for (holes) |hole| {
-        if (try search.holds(hole)) break true;
-    } else false else try search.holds(shared);
-    if (!quantifies) return;
-    const depth = @min(self.local_pattern_candidate_depths.get(binding) orelse 0, site.len);
-    var inside_binding = false;
-    for (self.candidate_frame_patterns.items[site.start + depth .. site.start + site.len]) |candidate| {
-        if (candidate == binding) {
-            inside_binding = true;
-        } else {
-            self.local_procedure_candidates.getPtr(candidate).?.contextual = true;
-        }
-    }
-    if (inside_binding) return;
-    if (self.local_procedure_candidates.getPtr(binding)) |candidate| candidate.contextual = true;
-}
-
-/// Whether types hold a quantified type variable. One search judges many
-/// types without clearing its map between them.
-const QuantifiedVariableSearch = struct {
+/// Finds the candidates that hold a type variable of an enclosing function
+/// their own types do not reach, for `markCandidatesSharingVariables`.
+const SharedVariableSearch = struct {
     checker: *Self,
     stack: std.ArrayList(Var) = .empty,
-    /// The judgment that last visited each type node.
+    /// The walk that last visited each type node, so one map serves many
+    /// walks without being cleared between them.
     visited_by: collections.DenseMapUnmanaged(Var, u32) = .empty,
-    judgments: u32 = 0,
+    walks: u32 = 0,
+    /// The quantified variables of the use being judged.
+    quantified: std.ArrayList(Var) = .empty,
+    judged: std.AutoHashMapUnmanaged(JudgedUse, void) = .empty,
+    /// The candidates found, by the function whose instance holds the
+    /// variable each lacks.
+    dependents: std.AutoArrayHashMapUnmanaged(Owner, std.AutoArrayHashMapUnmanaged(CIR.Pattern.Idx, void)) = .empty,
 
-    fn deinit(search: *QuantifiedVariableSearch) void {
-        search.stack.deinit(search.checker.gpa);
-        search.visited_by.deinit(search.checker.gpa);
+    /// Uses of one binding from one place share the same variables.
+    const JudgedUse = struct { frames_start: u32, frames_len: u32, binding: CIR.Pattern.Idx, shared: Var };
+
+    const Owner = union(enum) {
+        /// The top-level definition enclosing the candidate.
+        top_level,
+        /// The innermost candidate the variable's function can be.
+        candidate: CIR.Pattern.Idx,
+    };
+
+    fn deinit(search: *SharedVariableSearch) void {
+        const gpa = search.checker.gpa;
+        search.stack.deinit(gpa);
+        search.visited_by.deinit(gpa);
+        search.quantified.deinit(gpa);
+        search.judged.deinit(gpa);
+        for (search.dependents.values()) |*candidates| candidates.deinit(gpa);
+        search.dependents.deinit(gpa);
     }
 
-    fn holds(search: *QuantifiedVariableSearch, root: Var) Allocator.Error!bool {
+    /// Judge one use, whose site the candidates `site` enclose.
+    fn addUse(search: *SharedVariableSearch, site: CandidateFrames, binding: CIR.Pattern.Idx, shared: Var) Allocator.Error!void {
         const checker = search.checker;
-        search.judgments += 1;
+        const gpa = checker.gpa;
+        const depth = checker.local_pattern_candidate_depths.get(binding) orelse 0;
+        if (depth >= site.len) return;
+        const judged = try search.judged.getOrPut(gpa, .{ .frames_start = site.start, .frames_len = site.len, .binding = binding, .shared = shared });
+        if (judged.found_existing) return;
+
+        search.quantified.clearRetainingCapacity();
+        search.beginWalk();
+        if (checker.holeSharedVars(shared)) |holes| {
+            for (holes) |hole| try search.collectQuantified(hole);
+        } else try search.collectQuantified(shared);
+        if (search.quantified.items.len == 0) return;
+
+        const frames = checker.candidate_frame_patterns.items[site.start..][0..site.len];
+        const owner: Owner = if (frames[depth] == binding)
+            .{ .candidate = binding }
+        else if (depth > 0)
+            .{ .candidate = frames[depth - 1] }
+        else
+            .top_level;
+        for (frames[depth..]) |candidate| {
+            // A binding's own type reaches every variable a use of it shares.
+            if (candidate == binding) continue;
+            if (try search.reachesQuantified(ModuleEnv.varFrom(candidate))) continue;
+            const found = try search.dependents.getOrPut(gpa, owner);
+            if (!found.found_existing) found.value_ptr.* = .empty;
+            try found.value_ptr.put(gpa, candidate, {});
+        }
+    }
+
+    fn beginWalk(search: *SharedVariableSearch) void {
+        search.walks += 1;
         search.stack.clearRetainingCapacity();
+    }
+
+    /// Whether this is the current walk's first visit of a type node.
+    fn firstVisit(search: *SharedVariableSearch, root: Var) Allocator.Error!bool {
+        const visit = try search.visited_by.getOrPut(search.checker.gpa, root);
+        if (visit.found_existing and visit.value_ptr.* == search.walks) return false;
+        visit.value_ptr.* = search.walks;
+        return true;
+    }
+
+    /// Add the quantified variables a type is built from to `quantified`.
+    fn collectQuantified(search: *SharedVariableSearch, root: Var) Allocator.Error!void {
+        const checker = search.checker;
         try search.stack.append(checker.gpa, root);
         while (search.stack.pop()) |pending| {
             const resolved = checker.types.resolveVar(pending);
-            const visit = try search.visited_by.getOrPut(checker.gpa, resolved.var_);
-            if (visit.found_existing and visit.value_ptr.* == search.judgments) continue;
-            visit.value_ptr.* = search.judgments;
-            if (resolved.desc.rank == .generalized and canonical_type_keys.isIdentityVariable(resolved.desc)) return true;
+            if (!try search.firstVisit(resolved.var_)) continue;
+            if (resolved.desc.rank == .generalized and canonical_type_keys.isIdentityVariable(resolved.desc)) {
+                try search.quantified.append(checker.gpa, resolved.var_);
+            }
             try checker.appendTypeChildren(resolved.desc.content, &search.stack);
         }
-        return false;
+    }
+
+    /// Whether a type's scheme quantifies every variable in `quantified`: each
+    /// is part of the type, or of a requirement on one of its variables.
+    fn reachesQuantified(search: *SharedVariableSearch, root: Var) Allocator.Error!bool {
+        const checker = search.checker;
+        search.beginWalk();
+        try search.stack.append(checker.gpa, root);
+        while (search.stack.pop()) |pending| {
+            const resolved = checker.types.resolveVar(pending);
+            if (!try search.firstVisit(resolved.var_)) continue;
+            const requirements = switch (resolved.desc.content) {
+                .flex => |flex| flex.constraints,
+                .rigid => |rigid| rigid.constraints,
+                .alias, .structure, .field_presence, .err => null,
+            };
+            if (requirements) |range| {
+                for (checker.types.sliceStaticDispatchConstraints(range)) |constraint| {
+                    try search.stack.append(checker.gpa, constraint.fn_var);
+                }
+            }
+            try checker.appendTypeChildren(resolved.desc.content, &search.stack);
+        }
+        for (search.quantified.items) |variable| {
+            if (search.visited_by.get(variable) != search.walks) return false;
+        }
+        return true;
+    }
+
+    /// Mark the candidates found contextual, except those that code outside
+    /// the function each depends on can reach.
+    fn markContextual(search: *SharedVariableSearch, dispatch_refs: []const LocalProcedureOuterRef) Allocator.Error!void {
+        const checker = search.checker;
+        const gpa = checker.gpa;
+        if (search.dependents.count() == 0) return;
+
+        // Only a method can be reached from outside the function body that
+        // declares it: by a dispatch on a value of its type.
+        var exposed: std.AutoArrayHashMapUnmanaged(CIR.Pattern.Idx, void) = .empty;
+        defer exposed.deinit(gpa);
+        const has_methods = try checker.moduleDeclaresLocalMethods();
+        if (has_methods) try search.appendExposedMethods(&exposed);
+
+        var reached: std.AutoArrayHashMapUnmanaged(CIR.Pattern.Idx, void) = .empty;
+        defer reached.deinit(gpa);
+        for (search.dependents.keys(), search.dependents.values()) |owner, candidates| {
+            reached.clearRetainingCapacity();
+            if (has_methods) {
+                for (exposed.keys()) |method| try reached.put(gpa, method, {});
+                switch (owner) {
+                    .top_level => {},
+                    .candidate => |pattern| try search.appendMethodsDispatchedOutside(pattern, &reached),
+                }
+                try search.closeOverReferences(dispatch_refs, &reached);
+            }
+            for (candidates.keys()) |candidate| {
+                if (reached.contains(candidate)) continue;
+                checker.local_procedure_candidates.getPtr(candidate).?.contextual = true;
+            }
+        }
+    }
+
+    /// Add the methods of every type declared in a function body that a
+    /// top-level definition's type holds, directly or inside another such
+    /// type: any module can dispatch to them.
+    fn appendExposedMethods(search: *SharedVariableSearch, exposed: *std.AutoArrayHashMapUnmanaged(CIR.Pattern.Idx, void)) Allocator.Error!void {
+        const checker = search.checker;
+        const gpa = checker.gpa;
+        const self_module = checker.cir.selfModuleIdentity();
+        search.beginWalk();
+        for (0..checker.cir.all_defs.span.len) |def_offset| {
+            const def = checker.cir.store.getDef(checker.cir.store.defAt(checker.cir.all_defs, def_offset));
+            try search.stack.append(gpa, ModuleEnv.varFrom(def.pattern));
+        }
+        var seen: collections.DenseMapUnmanaged(CIR.Statement.Idx, void) = .empty;
+        defer seen.deinit(gpa);
+        while (search.stack.pop()) |pending| {
+            const resolved = checker.types.resolveVar(pending);
+            if (!try search.firstVisit(resolved.var_)) continue;
+            try checker.appendTypeChildren(resolved.desc.content, &search.stack);
+            if (resolved.desc.content != .structure or resolved.desc.content.structure != .nominal_type) continue;
+            const nominal = resolved.desc.content.structure.nominal_type;
+            if (nominal.origin_module != self_module) continue;
+            const decl: CIR.Statement.Idx = @fromBackingInt(nominal.sourceDeclOptional() orelse continue);
+            if (try checker.isModuleTypeDecl(decl)) continue;
+            if ((try seen.getOrPut(gpa, decl)).found_existing) continue;
+            if (checker.types.lookupNominalDecl(nominal)) |decl_idx| {
+                try search.stack.append(gpa, checker.types.getNominalDecl(decl_idx).backing);
+            }
+            for (checker.cir.method_defs.entries.items()) |entry| {
+                if (entry.key.owner != decl) continue;
+                const method = (try checker.localProcedureTargetPattern(checker.cir, entry.value)) orelse continue;
+                try exposed.put(gpa, method, {});
+                try search.stack.append(gpa, ModuleEnv.varFrom(method));
+            }
+        }
+    }
+
+    /// Add the methods some dispatch outside `owner`'s right-hand side
+    /// selects.
+    fn appendMethodsDispatchedOutside(search: *SharedVariableSearch, owner: CIR.Pattern.Idx, reached: *std.AutoArrayHashMapUnmanaged(CIR.Pattern.Idx, void)) Allocator.Error!void {
+        const checker = search.checker;
+        for (checker.dispatch_target_instantiations.items) |instantiation| {
+            const method = (try checker.localProcedureTargetPattern(instantiation.target_env, instantiation.target_binding)) orelse continue;
+            // A dispatch inside `owner` has a candidate around it.
+            if (checker.dispatchSiteCandidates(instantiation.constraint_fn_var)) |site| {
+                const frames = checker.candidate_frame_patterns.items[site.start..][0..site.len];
+                if (std.mem.indexOfScalar(CIR.Pattern.Idx, frames, owner) != null) continue;
+            }
+            try reached.put(checker.gpa, method, {});
+        }
+    }
+
+    /// Add every local procedure the ones in `reached` refer to.
+    fn closeOverReferences(search: *SharedVariableSearch, dispatch_refs: []const LocalProcedureOuterRef, reached: *std.AutoArrayHashMapUnmanaged(CIR.Pattern.Idx, void)) Allocator.Error!void {
+        const checker = search.checker;
+        var changed = reached.count() > 0;
+        while (changed) {
+            changed = false;
+            for ([_][]const LocalProcedureOuterRef{ checker.local_procedure_outer_refs.items, dispatch_refs }) |refs| {
+                for (refs) |ref| {
+                    if (!reached.contains(ref.candidate) or reached.contains(ref.referenced)) continue;
+                    try reached.put(checker.gpa, ref.referenced, {});
+                    changed = true;
+                }
+            }
+        }
     }
 };
 

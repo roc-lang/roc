@@ -397,6 +397,9 @@ const AliasScope = struct {
     /// and for the scope an edge handing a captured requirement on is read
     /// in: its dictionaries are the context's (`frameDictionary`).
     declaration: ?*Declaration = null,
+    /// The generalized local scope the frame of a literal chain instantiates;
+    /// null for every other scope.
+    local_scope: ?checked.DispatchScopeId = null,
     saved_env: types.Env,
 };
 
@@ -405,21 +408,27 @@ const AliasScope = struct {
 /// appends, and leaving drops the newest entry. The scopes in reach are the
 /// chain of enclosing scopes from `innermost`, so reading in the scope that
 /// holds a literal chain frame's edge (`viewBelow`) only moves `innermost`,
-/// leaving the frames above it where they are. A position is an entry's
-/// index; a count of scopes is a chain's height.
+/// leaving the frames above it where they are. A scope is enclosed by the
+/// one its declaration is in, which evidence depths count, and is entered
+/// from the one its use is in: a generalized local function used by its
+/// sibling is entered from the sibling's scope and enclosed by the scope
+/// declaring both. A position is an entry's index; a count of scopes is a
+/// chain's height.
 const AliasScopes = struct {
     entries: std.ArrayList(Entered) = .empty,
     innermost: ?u32 = null,
 
     const Entered = struct {
         scope: AliasScope,
-        /// The innermost scope when this one was entered.
+        /// The scope this one's declaration is in.
         enclosing: ?u32,
+        /// The innermost scope when this one was entered.
+        entered_from: ?u32,
         /// The scopes on its chain, itself included.
         height: u32,
-        /// The lowest position from which every entry up to this one was
-        /// entered directly over the entry before it, so a lookup through
-        /// those entries is an index subtraction (`ancestor`).
+        /// The lowest position from which every entry up to this one is
+        /// enclosed by the entry before it, so a lookup through those
+        /// entries is an index subtraction (`ancestor`).
         run_floor: u32,
     };
 
@@ -440,22 +449,44 @@ const AliasScopes = struct {
         return .{ .len = @intCast(self.entries.items.len), .innermost = self.innermost };
     }
 
-    /// Enter `scope` inside the innermost scope.
+    /// Enter `scope`, declared in the innermost scope.
     fn enter(self: *AliasScopes, gpa: Allocator, scope: AliasScope) Allocator.Error!void {
+        try self.enterEnclosedBy(gpa, scope, self.innermost);
+    }
+
+    /// Enter `scope`, declared in the scope at `enclosing`, from the
+    /// innermost scope.
+    fn enterEnclosedBy(self: *AliasScopes, gpa: Allocator, scope: AliasScope, enclosing: ?u32) Allocator.Error!void {
         const position: u32 = @intCast(self.entries.items.len);
-        const run_floor = if (self.innermost) |innermost|
-            (if (innermost + 1 == position) self.entries.items[innermost].run_floor else position)
+        const run_floor = if (enclosing) |outer|
+            (if (outer + 1 == position) self.entries.items[outer].run_floor else position)
         else
             position;
-        try self.entries.append(gpa, .{ .scope = scope, .enclosing = self.innermost, .height = @intCast(self.count() + 1), .run_floor = run_floor });
+        const outer_height = if (enclosing) |outer| self.entries.items[outer].height else 0;
+        try self.entries.append(gpa, .{ .scope = scope, .enclosing = enclosing, .entered_from = self.innermost, .height = outer_height + 1, .run_floor = run_floor });
         self.innermost = position;
+    }
+
+    /// Where a generalized local scope declared in `parent` (null for its
+    /// template's own scope) is enclosed when used in the innermost scope:
+    /// the scope of `parent` on the innermost scope's chain, or, where the
+    /// chain holds only the scopes entered above height `floor` and `parent`
+    /// is none of them, the scope at that height.
+    fn declaringScope(self: *const AliasScopes, parent: ?checked.DispatchScopeId, floor: usize) ?u32 {
+        var at = self.innermost;
+        while (at) |position| {
+            const entered = self.entries.items[position];
+            if (entered.height <= floor or entered.scope.local_scope == parent) break;
+            at = entered.enclosing;
+        }
+        return at;
     }
 
     /// Leave the innermost scope, the newest entered.
     fn leave(self: *AliasScopes) AliasScope {
         const left = self.entries.pop().?;
         std.debug.assert(self.innermost.? == self.entries.items.len);
-        self.innermost = left.enclosing;
+        self.innermost = left.entered_from;
         return left.scope;
     }
 
@@ -469,16 +500,17 @@ const AliasScopes = struct {
         return self.entries.items[position].scope;
     }
 
-    /// The position of the scope `position` was entered inside.
-    fn enclosingOf(self: *const AliasScopes, position: usize) ?usize {
-        const enclosing = self.entries.items[position].enclosing orelse return null;
-        return enclosing;
+    /// The position of the scope `position` was entered from.
+    fn enteredFrom(self: *const AliasScopes, position: usize) ?usize {
+        const from = self.entries.items[position].entered_from orelse return null;
+        return from;
     }
 
     /// The scopes that were in reach where the scope at `position` was
     /// entered.
     fn below(self: *const AliasScopes, position: usize) usize {
-        return self.entries.items[position].height - 1;
+        const from = self.entries.items[position].entered_from orelse return 0;
+        return self.entries.items[from].height;
     }
 
     /// The position of the scope `depth` scopes out from the one at
@@ -505,7 +537,7 @@ const AliasScopes = struct {
     /// entered, until `restoreView` with the result.
     fn viewBelow(self: *AliasScopes, position: usize) ?u32 {
         const saved = self.innermost;
-        self.innermost = self.entries.items[position].enclosing;
+        self.innermost = self.entries.items[position].entered_from;
         return saved;
     }
 
@@ -5201,7 +5233,7 @@ pub const Builder = struct {
             .root, .unbound => return null,
         };
         if (self.alias_scopes.below(position) <= (self.foreign_scopes orelse 0)) return null;
-        return .{ .position = self.alias_scopes.enclosingOf(position).?, .index = forwarded };
+        return .{ .position = self.alias_scopes.enteredFrom(position).?, .index = forwarded };
     }
 
     /// Literal argument `index` of `scope`, the frame at `position`, in the
@@ -5676,7 +5708,15 @@ pub const Builder = struct {
                         const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
                         return try self.enterSubstitutedWorkerFrame(callee, subst, table.nestedEvidence(node), edge, .{ .value = callable });
                     },
-                    .local_proc, .structural => invariant("a literal argument's edge instantiates no procedure template"),
+                    .local_proc => |local| return try self.enterLocalScopeFrame(
+                        local.dispatch_scope orelse invariant("a literal argument's edge selects a method without a scheme"),
+                        .{
+                            .subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len],
+                            .evidence = table.nestedEvidence(node),
+                            .edge = edge,
+                        },
+                    ),
+                    .structural => invariant("a literal argument's edge instantiates no scheme"),
                 };
                 const callee = try self.program.templateRefScope(procedure.template);
                 const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
@@ -5744,7 +5784,7 @@ pub const Builder = struct {
                     switch (record.ref) {
                         .local_proc => |local| {
                             const scope_id = local.dispatch_scope orelse invariant("a literal argument's edge uses a local procedure without a scheme");
-                            return try self.enterLocalScopeFrame(scope_id, expr);
+                            return try self.enterLocalScopeFrame(scope_id, self.localScopeSite(expr));
                         },
                         inline .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc, .platform_required_proc => |ref, tag| {
                             const use = if (tag == .platform_required_proc) ref.procedure else ref;
@@ -5780,7 +5820,7 @@ pub const Builder = struct {
                 // A generalized local function's construction: the scope
                 // the function owns.
                 for (self.view.view.checked_procedure_templates.dispatch_scopes.items(), 0..) |scope, scope_index| {
-                    if (scope.checked_expr == expr) return try self.enterLocalScopeFrame(@fromBackingInt(@intCast(scope_index)), expr);
+                    if (scope.checked_expr == expr) return try self.enterLocalScopeFrame(@fromBackingInt(@intCast(scope_index)), self.localScopeSite(expr));
                 }
                 invariant("a literal argument's edge is neither a use nor a construction");
             },
@@ -5891,32 +5931,51 @@ pub const Builder = struct {
         return alias_step.literal_requirements;
     }
 
+    /// What checking recorded where a generalized local scope is
+    /// instantiated: at a use or construction of its function, or at a
+    /// dispatch that selects it.
+    const LocalScopeSite = struct {
+        subst: []const checked.CheckedTypeId,
+        evidence: []const static_dispatch.CheckedEvidence,
+        edge: checked.LiteralEdge,
+    };
+
+    fn localScopeSite(self: *const Builder, expr: ExprId) LocalScopeSite {
+        return .{
+            .subst = self.siteSubstitution(expr),
+            .evidence = self.view.view.static_dispatch_plans.siteEvidence(expr) orelse &.{},
+            .edge = .{ .use = expr },
+        };
+    }
+
     /// Enter the frame of the generalized local scope `scope_id` of this
-    /// body's module as the site `site` instantiates it.
-    fn enterLocalScopeFrame(self: *Builder, scope_id: checked.DispatchScopeId, site: ExprId) Allocator.Error![]const checked.LiteralRequirement {
+    /// body's module as `site` instantiates it.
+    fn enterLocalScopeFrame(self: *Builder, scope_id: checked.DispatchScopeId, site: LocalScopeSite) Allocator.Error![]const checked.LiteralRequirement {
         const arena = self.program.arena.allocator();
         const scheme = try self.localScheme(scope_id);
-        const subst = self.siteSubstitution(site);
+        const floor = self.foreign_scopes orelse 0;
+        const declaring = self.alias_scopes.declaringScope(self.view.view.checked_procedure_templates.dispatch_scopes.items()[@backingInt(scope_id)].parent.get(), floor);
+        const outer_env = if (declaring) |position| (if (self.alias_scopes.entries.items[position].height > floor) self.alias_scopes.get(position).requirements.env else self.env) else self.env;
         const context: ParamContext = .{
             .module = self.module,
             .params = self.scopeParams(scope_id),
-            .env = try types.LazySubstitution.init(arena, self.module, scheme.scheme_vars, subst, self.module, self.env, self.env),
+            .env = try types.LazySubstitution.init(arena, self.module, scheme.scheme_vars, site.subst, self.module, self.env, outer_env),
         };
-        const evidence = self.view.view.static_dispatch_plans.siteEvidence(site) orelse &.{};
-        const deferred_dicts = try self.deferredDictionaries(evidence, context, scheme.dictionaries.len);
-        const args = self.view.view.checked_procedure_templates.literalEdgeArgs(self.useEdge(site));
+        const deferred_dicts = try self.deferredDictionaries(site.evidence, context, scheme.dictionaries.len);
+        const args = self.edgeArgs(site.edge);
         if (args.len != scheme.literal_requirements.len) invariant("a local scope's site has no literal arguments for its literal_requirements");
         const deferred: DeferredLiterals = .{ .edge = .{ .args = args, .module = self.module, .view = self.view, .env = self.env } };
         self.env = context.env;
-        try self.alias_scopes.enter(self.allocator, .{
+        try self.alias_scopes.enterEnclosedBy(self.allocator, .{
             .params = scheme.dictionaries,
             .requirements = context,
             .dicts = &.{},
             .literal_requirements = scheme.literal_requirements,
             .deferred = deferred,
             .deferred_dicts = deferred_dicts,
+            .local_scope = scope_id,
             .saved_env = self.env,
-        });
+        }, declaring);
         return scheme.literal_requirements;
     }
 
@@ -5938,6 +5997,10 @@ pub const Builder = struct {
             .literal_requirements = literal_requirements,
             .deferred = .{ .thunks = .{ .owner = owner, .bound = bound } },
             .deferred_dicts = try self.deferredDictionaries(&.{}, requirements, params.len),
+            .local_scope = switch (worker.key) {
+                .lambda => |lambda| try self.program.localScope(lambda.module, lambda.expr),
+                .template, .adapter, .default, .method_entry, .literal_thunk, .root_slot, .root_restore, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .callable_eval_entry => null,
+            },
             .saved_env = self.env,
         });
     }
@@ -6407,11 +6470,15 @@ pub const Builder = struct {
         // declaring scope's.
         const literals = try arena.alloc(Word, scheme.literal_requirements.len);
         if (edge) |use_edge| {
+            const declaring_module = self.module;
+            const declaring_view = self.view;
+            self.enterSiteView(site);
+            defer self.leaveSiteView(declaring_module, declaring_view);
             try self.fillLiteralArgs(null, use_edge, literals);
         } else {
             const bound_all = try std.mem.concat(self.allocator, TypeId, &.{ scope.bound, own_types });
             defer self.allocator.free(bound_all);
-            try self.derivedLiteralArgs(callee, bound_all, literals);
+            for (literals, 0..) |*literal, index| literal.* = try self.composeDictionary(try self.program.literalThunkWorker(callee, bound_all, @intCast(index)), &.{});
         }
         const inputs = try self.lambdaInputs(callee, scope.table, try std.mem.concat(arena, Word, &.{ own_descs, dicts, literals }));
         // The procedure's type at this use, in this worker's variables.
@@ -6493,32 +6560,36 @@ pub const Builder = struct {
         return dicts;
     }
 
-    /// The function value of the local procedure a dispatch edge `node`
+    /// The function value of the local procedure a dispatch edge `node_id`
     /// selected, at the function type `fn_ty`. A method of a type declared
     /// in a function body is a local procedure of that body, which this
     /// body is, or is nested in.
-    pub fn localMethodValue(self: *Builder, node: static_dispatch.EvidenceNode, fn_ty: TypeId) Allocator.Error!LocalId {
-        const method = try self.localMethod(node);
+    pub fn localMethodValue(self: *Builder, node_id: static_dispatch.EvidenceNodeId, fn_ty: TypeId) Allocator.Error!LocalId {
+        const method = try self.localMethod(node_id);
         const site = self.view;
         const declaring = self.program.moduleByKey(method.module);
         self.enterSiteView(declaring);
         defer self.leaveSiteView(site.index, site);
-        return try self.localProcInstanceValue(method.local, fn_ty, method.evidence, null, method.subst, site);
+        return try self.localProcInstanceValue(method.local, fn_ty, method.evidence, method.edge, method.subst, site);
     }
 
     /// `localMethodValue` as an immortal callable, which a dictionary holds.
-    pub fn localMethodWord(self: *Builder, node: static_dispatch.EvidenceNode, fn_ty: TypeId) Allocator.Error!Word {
-        const method = try self.localMethod(node);
+    pub fn localMethodWord(self: *Builder, node_id: static_dispatch.EvidenceNodeId, fn_ty: TypeId) Allocator.Error!Word {
+        const method = try self.localMethod(node_id);
         const site = self.view;
         const declaring = self.program.moduleByKey(method.module);
         self.enterSiteView(declaring);
         defer self.leaveSiteView(site.index, site);
-        return try self.localProcWord(method.local, fn_ty, method.evidence, null, method.subst, site);
+        return try self.localProcWord(method.local, fn_ty, method.evidence, method.edge, method.subst, site);
     }
 
-    /// The local procedure a dispatch edge `node` selected, the module that
+    /// The local procedure a dispatch edge `node_id` selected, the module that
     /// declares it, and the edge's evidence and substitution of its scheme.
-    fn localMethod(self: *Builder, node: static_dispatch.EvidenceNode) Allocator.Error!struct { module: checked.ModuleId, local: checked.LocalProcedureBinding, evidence: ?[]const static_dispatch.CheckedEvidence, subst: []const checked.CheckedTypeId } {
+    /// `edge` is null where checking recorded no literal edge: at a dispatch
+    /// that selects another module's method, or whose evidence is its
+    /// callable's.
+    fn localMethod(self: *Builder, node_id: static_dispatch.EvidenceNodeId) Allocator.Error!struct { module: checked.ModuleId, local: checked.LocalProcedureBinding, evidence: ?[]const static_dispatch.CheckedEvidence, edge: ?checked.LiteralEdge, subst: []const checked.CheckedTypeId } {
+        const node = self.view.view.static_dispatch_plans.evidenceNode(node_id);
         const target = switch (node.target.kind) {
             .local_proc => |target| target,
             .procedure, .structural, .callable_binding => invariant("a local method value names a procedure that is not local"),
@@ -6532,6 +6603,7 @@ pub const Builder = struct {
                 .from_callable => null,
                 .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
             },
+            .edge = if (node.nested == .resolved and target.module.eql(self.view.key)) .{ .node = node_id } else null,
             .subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len],
         };
     }
@@ -8519,7 +8591,7 @@ pub const Builder = struct {
                 const node = table.evidenceNode(node_id);
                 if (node.target.kind == .local_proc) {
                     const fn_ty = (try self.instantiationCallable(node.instantiation)) orelse try self.convert(node.target.callable_ty);
-                    return try self.localMethodWord(node, fn_ty);
+                    return try self.localMethodWord(node_id, fn_ty);
                 }
                 if (node.target.kind == .callable_binding) {
                     // The entry restores the value when called, so the
@@ -9610,7 +9682,7 @@ pub const Builder = struct {
         if (deferred.foreign_scopes) |first| {
             if (index.depth >= below - first) invariant("a literal chain read evidence of a scope it never entered");
         } else if (index.depth >= below) return null;
-        return .{ .position = self.alias_scopes.ancestor(self.alias_scopes.enclosingOf(position).?, index.depth), .param = index.index };
+        return .{ .position = self.alias_scopes.ancestor(self.alias_scopes.enteredFrom(position).?, index.depth), .param = index.index };
     }
 
     /// Compose dictionary `slot` (parameter `param`) of the literal chain
@@ -10007,7 +10079,7 @@ pub const Builder = struct {
                     // A method declared in a function body is a call of
                     // its local procedure's function value.
                     const fn_ty = try self.dispatchCallable(call_plan.resolution, call_plan.callable_ty);
-                    const value = try self.localMethodValue(node, fn_ty);
+                    const value = try self.localMethodValue(direct.evidence, fn_ty);
                     switch (call_plan.result_mode) {
                         .value, .parser_for, .encoder_for, .hash, .map, .map_effectful => {},
                         .equality => |equality| if (equality.negated) {
@@ -12311,7 +12383,7 @@ pub const Builder = struct {
                 const node = table.evidenceNode(direct.evidence);
                 if (node.target.kind == .local_proc) {
                     const fn_ty = try self.dispatchCallable(resolution, callable_ty);
-                    return try self.emitErasedCall(try self.localMethodValue(node, fn_ty), fn_ty, args, result_ty);
+                    return try self.emitErasedCall(try self.localMethodValue(direct.evidence, fn_ty), fn_ty, args, result_ty);
                 }
                 if (node.target.kind == .callable_binding) {
                     const fn_ty = try self.dispatchCallable(resolution, callable_ty);

@@ -1618,7 +1618,7 @@ fn constructorAt(b: *Builder, family: u32, use_id: DerivationId, actual: TypeId)
             value.* = switch (local.source) {
                 .local_proc => |node| local: {
                     if (fam_.module != b.module) invariant("a generated codec calling local procedures is used outside the module declaring them");
-                    break :local try b.localMethodWord(table.evidenceNode(node), fn_ty);
+                    break :local try b.localMethodWord(node, fn_ty);
                 },
                 // The use's own evidence for the call's type variable.
                 .forwarded => |position| try b.dictionaryOfRef(use_refs[position], table.evidence_refs.items()[use_refs[position]], fn_ty),

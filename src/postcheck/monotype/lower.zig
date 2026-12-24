@@ -3318,15 +3318,6 @@ const EvidenceChain = struct {
         return null;
     }
 
-    /// Whether `other` is this frame's instance of its scope: the same
-    /// substitution of the scope's scheme and the same evidence vector, so
-    /// the two frames bind the scope's variables identically.
-    fn sameInstance(self: EvidenceChain, other: EvidenceChain) bool {
-        return EvidenceScope.eql(self.scope, other.scope) and
-            self.subst.ptr == other.subst.ptr and self.subst.len == other.subst.len and
-            self.vector.ptr == other.vector.ptr and self.vector.len == other.vector.len;
-    }
-
     fn at(self: *const EvidenceChain, ref: static_dispatch.EvidenceChainIndex) ?SpecEvidence {
         var chain: *const EvidenceChain = self;
         var depth = ref.depth;
