@@ -481,7 +481,6 @@ fn builtinOwner(builtin: ?checked.CheckedBuiltinNominal) ?static_dispatch.Builti
         .box => .box,
         .dict => .dict,
         .set => .set,
-        .parse_tag_union_spec => .parse_tag_union_spec,
         .fields => .fields,
         .field => .field,
         .try_ => null,

@@ -845,8 +845,6 @@ fn typeHoldsFunction(
                 // store: its formals are walked as the arguments above.
                 switch (nominal.representation) {
                     .builtin => |builtin_nominal| switch (checked.builtinRuntimeEncoding(builtin_nominal)) {
-                        // A tag-union parse spec is encoded as a function.
-                        .parse_tag_union_spec => return true,
                         .primitive, .bool_tag_union, .try_nominal, .list, .box, .fields, .field => {},
                         .declared_backing => {
                             const declaration = item.types.builtinNominalDeclaration(builtin_nominal) orelse

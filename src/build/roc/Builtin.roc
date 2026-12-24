@@ -49,10 +49,44 @@ Builtin :: [].{
 	# parse_dict_after_key between a key and its value, and
 	# parse_dict_after_entry.
 	#
-	# Every fallible operation, including custom nested parsers and tag
-	# payload callbacks, uses the same format-owned err type. A required
-	# field that was not read calls missing_field : encoding, Str -> err.
-	# Optional and defaulted fields retain their absent-field values.
+	# A tag union's tag selects its payloads, so the format reads the tag's
+	# name first. It returns the name with a container of its own choosing that
+	# says how the payloads are held, which it receives back in the later
+	# steps:
+	#
+	#     parse_tag_start   : encoding, state
+	#         -> Try({ tag : Str, container : c, rest : state }, err)
+	#     parse_tag_payload : encoding, c, state, U64, U64 -> Try(state, err)
+	#     parse_tag_end     : encoding, c, state, U64 -> Try(state, err)
+	#
+	# parse_tag_payload runs before every payload, the first one included, and
+	# receives that payload's zero-based index along with how many the tag has.
+	# parse_tag_end receives the count too, which is the only one a tag with no
+	# payloads gets.
+	#
+	# Every fallible operation, including custom nested parsers, uses the same
+	# format-owned err type. A required field that was not read calls
+	# missing_field : encoding, Str -> err. Optional and defaulted fields retain
+	# their absent-field values. A tag name the union does not have calls
+	# unknown_tag : encoding, Str -> err.
+	#
+	# A format writes a container one step at a time as well, between the
+	# parts the derived encoder writes. Its start method receives how many
+	# parts there are and returns a container of the format's own choosing,
+	# which each later step receives and returns:
+	#
+	#     encode_list_start : state, U64 -> Try({ container : c, rest : state }, err)
+	#     encode_list_item  : c, state -> Try({ container : c, rest : state }, err)
+	#     encode_list_end   : c, state -> Try(state, err)
+	#
+	# encode_list_item runs before every item. Tuples use encode_tuple_start,
+	# encode_tuple_item, and encode_tuple_end in the same way. Records use
+	# encode_record_start, encode_record_field, and encode_record_end, whose
+	# field step also receives the field's name. Tags use encode_tag_start,
+	# which receives the tag's name before the payload count, then
+	# encode_tag_payload and encode_tag_end. Dicts use encode_dict_start,
+	# encode_dict_entry before a key, encode_dict_after_key between a key and
+	# its value, and encode_dict_end.
 	#
 	# A dict key that the format renders as a key string—a Str, a Bool, a
 	# number, or a tag union whose tags all lack payloads—is read and written
@@ -81,27 +115,8 @@ Builtin :: [].{
 			name : FieldName(_shape) -> Str
 		}
 
-		ParseTagUnionSpec(_shape, _encoding, _state, _err) :: {}.{
-
-			## After a format reads the tag name, the generated parser calls
-			## start_payloads once, next_payload before each payload after the
-			## first (with its zero-based index and the total count), and
-			## finish_payloads once after the final payload.
-			parse : ParseTagUnionSpec(_shape, _encoding, _state, _err),
-			{
-				tag : Str,
-				encoding : _encoding,
-				state : _state,
-				start_payloads : _state, U64 -> Try(_state, _err),
-				next_payload : _state, U64, U64 -> Try(_state, _err),
-				finish_payloads : _state, U64 -> Try(_state, _err),
-				missing : _err,
-			} -> Try({ value : _shape, rest : _state }, _err)
-		}
-
 		JsonState :: [Input(Str)]
 		JsonEncodeState :: { output : List(U8) }
-		JsonContainerEncodeState :: { output : List(U8), needs_comma : Bool }
 
 		Json :: {}.{
 			parse_str : JsonEncoding, JsonState -> Try({ value : Str, rest : JsonState }, [InvalidJson(Str)])
@@ -218,21 +233,53 @@ Builtin :: [].{
 			encode_null : JsonEncoding, JsonEncodeState -> Try(JsonEncodeState, _never_fails)
 			encode_null = |_, state| JsonEncoding.encode_null(state)
 
-			## write_payloads supplies each tag payload in source order.
-			encode_tag : JsonEncoding, JsonEncodeState, Str, U64, (JsonContainerEncodeState, (JsonContainerEncodeState, (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonEncodeState, err)
-			encode_tag = |_, state, tag, count, write_payloads| JsonEncoding.encode_tag(state, tag, count, write_payloads)
+			encode_tag_start : JsonEncoding, JsonEncodeState, Str, U64 -> Try({ container : { count : U64, needs_comma : Bool }, rest : JsonEncodeState }, _never_fails)
+			encode_tag_start = |_, state, tag, count| JsonEncoding.encode_tag_start(state, tag, count)
 
-			encode_record : JsonEncoding, JsonEncodeState, U64, (JsonContainerEncodeState, (JsonContainerEncodeState, Str, (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonEncodeState, err)
-			encode_record = |_, state, count, write_fields| JsonEncoding.encode_record(state, count, write_fields)
+			encode_tag_payload : JsonEncoding, { count : U64, needs_comma : Bool }, JsonEncodeState -> Try({ container : { count : U64, needs_comma : Bool }, rest : JsonEncodeState }, _never_fails)
+			encode_tag_payload = |_, container, state| JsonEncoding.encode_tag_payload(container, state)
 
-			encode_tuple : JsonEncoding, JsonEncodeState, U64, (JsonContainerEncodeState, (JsonContainerEncodeState, (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonEncodeState, err)
-			encode_tuple = |_, state, count, write_items| JsonEncoding.encode_tuple(state, count, write_items)
+			encode_tag_end : JsonEncoding, { count : U64, needs_comma : Bool }, JsonEncodeState -> Try(JsonEncodeState, _never_fails)
+			encode_tag_end = |_, container, state| JsonEncoding.encode_tag_end(container, state)
 
-			encode_list : JsonEncoding, JsonEncodeState, U64, (JsonContainerEncodeState, (JsonContainerEncodeState, (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonEncodeState, err)
-			encode_list = |_, state, count, write_items| JsonEncoding.encode_list(state, count, write_items)
+			encode_record_start : JsonEncoding, JsonEncodeState, U64 -> Try({ container : { needs_comma : Bool }, rest : JsonEncodeState }, _never_fails)
+			encode_record_start = |_, state, count| JsonEncoding.encode_record_start(state, count)
 
-			encode_dict : JsonEncoding, JsonEncodeState, U64, (JsonContainerEncodeState, (JsonContainerEncodeState, (JsonEncodeState -> Try(JsonEncodeState, err)), (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonEncodeState, err)
-			encode_dict = |_, state, count, write_entries| JsonEncoding.encode_dict(state, count, write_entries)
+			encode_record_field : JsonEncoding, { needs_comma : Bool }, JsonEncodeState, Str -> Try({ container : { needs_comma : Bool }, rest : JsonEncodeState }, _never_fails)
+			encode_record_field = |_, container, state, field| JsonEncoding.encode_record_field(container, state, field)
+
+			encode_record_end : JsonEncoding, { needs_comma : Bool }, JsonEncodeState -> Try(JsonEncodeState, _never_fails)
+			encode_record_end = |_, container, state| JsonEncoding.encode_record_end(container, state)
+
+			encode_tuple_start : JsonEncoding, JsonEncodeState, U64 -> Try({ container : { needs_comma : Bool }, rest : JsonEncodeState }, _never_fails)
+			encode_tuple_start = |_, state, count| JsonEncoding.encode_tuple_start(state, count)
+
+			encode_tuple_item : JsonEncoding, { needs_comma : Bool }, JsonEncodeState -> Try({ container : { needs_comma : Bool }, rest : JsonEncodeState }, _never_fails)
+			encode_tuple_item = |_, container, state| JsonEncoding.encode_tuple_item(container, state)
+
+			encode_tuple_end : JsonEncoding, { needs_comma : Bool }, JsonEncodeState -> Try(JsonEncodeState, _never_fails)
+			encode_tuple_end = |_, container, state| JsonEncoding.encode_tuple_end(container, state)
+
+			encode_list_start : JsonEncoding, JsonEncodeState, U64 -> Try({ container : { needs_comma : Bool }, rest : JsonEncodeState }, _never_fails)
+			encode_list_start = |_, state, count| JsonEncoding.encode_list_start(state, count)
+
+			encode_list_item : JsonEncoding, { needs_comma : Bool }, JsonEncodeState -> Try({ container : { needs_comma : Bool }, rest : JsonEncodeState }, _never_fails)
+			encode_list_item = |_, container, state| JsonEncoding.encode_list_item(container, state)
+
+			encode_list_end : JsonEncoding, { needs_comma : Bool }, JsonEncodeState -> Try(JsonEncodeState, _never_fails)
+			encode_list_end = |_, container, state| JsonEncoding.encode_list_end(container, state)
+
+			encode_dict_start : JsonEncoding, JsonEncodeState, U64 -> Try({ container : { needs_comma : Bool }, rest : JsonEncodeState }, _never_fails)
+			encode_dict_start = |_, state, count| JsonEncoding.encode_dict_start(state, count)
+
+			encode_dict_entry : JsonEncoding, { needs_comma : Bool }, JsonEncodeState -> Try({ container : { needs_comma : Bool }, rest : JsonEncodeState }, _never_fails)
+			encode_dict_entry = |_, container, state| JsonEncoding.encode_dict_entry(container, state)
+
+			encode_dict_after_key : JsonEncoding, { needs_comma : Bool }, JsonEncodeState -> Try({ container : { needs_comma : Bool }, rest : JsonEncodeState }, _never_fails)
+			encode_dict_after_key = |_, container, state| JsonEncoding.encode_dict_after_key(container, state)
+
+			encode_dict_end : JsonEncoding, { needs_comma : Bool }, JsonEncodeState -> Try(JsonEncodeState, _never_fails)
+			encode_dict_end = |_, container, state| JsonEncoding.encode_dict_end(container, state)
 
 			## Names the requirement that a value can be written as JSON, so a
 			## signature can say "JSON-encodable" without naming the encoder's
@@ -824,58 +871,28 @@ Builtin :: [].{
 					},
 				)
 
-			write_record_field : JsonContainerEncodeState, Str, (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)
-			write_record_field = |state, field, write_value| {
-				with_comma = if state.needs_comma {
-					u8_append(state.output, 44)
+			## Open a JSON array or object with its opening byte.
+			open_json_container : JsonEncodeState, U8 -> Try({ container : { needs_comma : Bool }, rest : JsonEncodeState }, _never_fails)
+			open_json_container = |state, opening_byte|
+				Ok({ container: { needs_comma: False }, rest: JsonEncodeState.{ output: u8_append(state.output, opening_byte) } })
+
+			## Close a JSON array or object with its closing byte.
+			close_json_container : JsonEncodeState, U8 -> Try(JsonEncodeState, _never_fails)
+			close_json_container = |state, closing_byte|
+				Ok(JsonEncodeState.{ output: u8_append(state.output, closing_byte) })
+
+			## Move to a JSON array's next item, or a JSON object's next key.
+			next_json_part : { needs_comma : Bool }, JsonEncodeState -> Try({ container : { needs_comma : Bool }, rest : JsonEncodeState }, _never_fails)
+			next_json_part = |container, state|
+				Ok({ container: { needs_comma: True }, rest: JsonEncodeState.{ output: Json.separate_json_part(state.output, container.needs_comma) } })
+
+			separate_json_part : List(U8), Bool -> List(U8)
+			separate_json_part = |output, needs_comma|
+				if needs_comma {
+					u8_append(output, 44)
 				} else {
-					state.output
+					output
 				}
-				output = u8_append(Json.append_json_quoted_string(with_comma, field), 58)
-
-				encoded = write_value(JsonEncodeState.{ output })?
-				Ok(
-					JsonContainerEncodeState.{
-						output: encoded.output,
-						needs_comma: True,
-					},
-				)
-			}
-
-			write_dict_entry : JsonContainerEncodeState, (JsonEncodeState -> Try(JsonEncodeState, err)), (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)
-			write_dict_entry = |state, write_key, write_value| {
-				with_comma = if state.needs_comma {
-					u8_append(state.output, 44)
-				} else {
-					state.output
-				}
-
-				keyed = write_key(JsonEncodeState.{ output: with_comma })?
-				encoded = write_value(JsonEncodeState.{ output: u8_append(keyed.output, 58) })?
-				Ok(
-					JsonContainerEncodeState.{
-						output: encoded.output,
-						needs_comma: True,
-					},
-				)
-			}
-
-			write_sequence_item : JsonContainerEncodeState, (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)
-			write_sequence_item = |state, write_value| {
-				output = if state.needs_comma {
-					u8_append(state.output, 44)
-				} else {
-					state.output
-				}
-
-				encoded = write_value(JsonEncodeState.{ output })?
-				Ok(
-					JsonContainerEncodeState.{
-						output: encoded.output,
-						needs_comma: True,
-					},
-				)
-			}
 
 			append_json_string_bytes : List(U8), Str -> List(U8)
 			append_json_string_bytes = |out, value| {
@@ -1194,25 +1211,16 @@ Builtin :: [].{
 				Ok(json_whitespace_end(s, colon + 1))
 			}
 
-			parse_tag_union_from_json : Str, JsonEncoding, ParseTagUnionSpec(a, JsonEncoding, JsonState, [InvalidJson(Str)]) -> Try({ value : a, rest : JsonState }, [InvalidJson(Str)])
-			parse_tag_union_from_json = |raw, encoding, spec| {
+			## A tag with no payloads is written as its name, and any other tag as
+			## an object whose one field is the tag's name.
+			parse_tag_start_from_json : Str, JsonEncoding -> Try({ tag : Str, container : [Name, Object], rest : JsonState }, [InvalidJson(Str)])
+			parse_tag_start_from_json = |raw, encoding| {
 				remaining = json_trim_start(raw)
 
 				if Str.starts_with(remaining, "\"") {
-					key_split = Json.split_json_string_tail(Str.drop_prefix(remaining, "\""))?
+					name = Json.split_json_string_tail(Str.drop_prefix(remaining, "\""))?
 
-					return ParseTagUnionSpec.parse(
-						spec,
-						{
-							tag: key_split.value,
-							encoding,
-							state: JsonState.Input(key_split.after),
-							start_payloads: Json.start_string_tag_payloads,
-							next_payload: Json.next_string_tag_payload,
-							finish_payloads: Json.finish_string_tag_payloads,
-							missing: Json.invalid_json({}),
-						},
-					)
+					return Ok({ tag: name.value, container: Name, rest: JsonState.Input(name.after) })
 				}
 
 				if !Str.starts_with(remaining, "{") {
@@ -1225,18 +1233,15 @@ Builtin :: [].{
 					return Err(Json.invalid_json({}))
 				}
 
-				key_split = Json.split_json_string_tail(Str.drop_prefix(after_open, "\""))
+				match Json.split_json_string_tail(Str.drop_prefix(after_open, "\"")) {
+					Ok(name) => {
+						after_name = json_trim_start(name.after)
 
-				match key_split {
-					Ok(key_parts) => {
-						tag_name = key_parts.value
-						after_key = json_trim_start(key_parts.after)
-
-						if !Str.starts_with(after_key, ":") {
+						if !Str.starts_with(after_name, ":") {
 							return Err(Json.invalid_json({}))
 						}
 
-						payload = json_trim_start(Str.drop_prefix(after_key, ":"))
+						payload = json_trim_start(Str.drop_prefix(after_name, ":"))
 
 						if Str.starts_with(payload, "}") {
 							return Err(Json.invalid_json({}))
@@ -1246,80 +1251,19 @@ Builtin :: [].{
 							return Err(Json.invalid_json({}))
 						}
 
-						parsed = ParseTagUnionSpec.parse(
-							spec,
-							{
-								tag: tag_name,
-								encoding,
-								state: JsonState.Input(payload),
-								start_payloads: |state, count| Json.start_object_tag_payloads(encoding, state, count),
-								next_payload: |state, index, count| Json.next_object_tag_payload(encoding, state, index, count),
-								finish_payloads: |state, count| Json.finish_object_tag_payloads(encoding, state, count),
-								missing: Json.invalid_json({}),
-							},
-						)?
-
-						match parsed.rest {
-							Input(after_payload) => Json.finish_tag_payload(encoding, parsed.value, after_payload)
-						}
+						Ok({ tag: name.value, container: Object, rest: JsonState.Input(payload) })
 					}
 					Err(_) => Err(Json.invalid_json({}))
 				}
 			}
 
-			start_string_tag_payloads : JsonState, U64 -> Try(JsonState, [InvalidJson(Str)])
-			start_string_tag_payloads = |state, count|
-				if (count == 0) Ok(state) else Err(Json.invalid_json({}))
-
-			next_string_tag_payload : JsonState, U64, U64 -> Try(JsonState, [InvalidJson(Str)])
-			next_string_tag_payload = |_, _, _| Err(Json.invalid_json({}))
-
-			finish_string_tag_payloads : JsonState, U64 -> Try(JsonState, [InvalidJson(Str)])
-			finish_string_tag_payloads = |state, count|
-				if (count == 0) Ok(state) else Err(Json.invalid_json({}))
-
-			## A multi-payload tag writes its payloads as a JSON array, which is
-			## a fixed-arity sequence, so it reads back through the tuple
-			## methods. A single payload is written bare, and a payload-free tag
-			## is written as an empty object.
-			start_object_tag_payloads : JsonEncoding, JsonState, U64 -> Try(JsonState, [InvalidJson(Str)])
-			start_object_tag_payloads = |encoding, state, count|
-				if count == 0 {
-					match state {
-						Input(raw) => {
-							empty = Json.consume_empty_json_object(raw)?
-							Ok(JsonState.Input(json_trim_start(empty.after)))
-						}
-					}
-				} else if count == 1 {
-					Ok(state)
-				} else {
-					JsonEncoding.parse_tuple_start(encoding, state, count)
-				}
-
-			next_object_tag_payload : JsonEncoding, JsonState, U64, U64 -> Try(JsonState, [InvalidJson(Str)])
-			next_object_tag_payload = |encoding, state, index, count|
-				if count <= 1 {
-					Err(Json.invalid_json({}))
-				} else {
-					JsonEncoding.parse_tuple_next(encoding, state, index, count)
-				}
-
-			finish_object_tag_payloads : JsonEncoding, JsonState, U64 -> Try(JsonState, [InvalidJson(Str)])
-			finish_object_tag_payloads = |encoding, state, count|
-				if count <= 1 {
-					Ok(state)
-				} else {
-					JsonEncoding.parse_tuple_end(encoding, state, count)
-				}
-
-			finish_tag_payload : JsonEncoding, a, Str -> Try({ value : a, rest : JsonState }, [InvalidJson(Str)])
-			finish_tag_payload = |encoding, value, raw| {
+			## Close the object that holds a tag, once its field's value was read.
+			close_json_tag_object : JsonEncoding, Str -> Try(JsonState, [InvalidJson(Str)])
+			close_json_tag_object = |encoding, raw| {
 				remaining = json_trim_start(raw)
 
 				if Str.starts_with(remaining, "}") {
-					after_close = json_trim_start(Str.drop_prefix(remaining, "}"))
-					return Ok({ value, rest: JsonState.Input(after_close) })
+					return Ok(JsonState.Input(json_trim_start(Str.drop_prefix(remaining, "}"))))
 				}
 
 				if Str.starts_with(remaining, ",") {
@@ -1327,12 +1271,9 @@ Builtin :: [].{
 
 					if JsonEncoding.allows_trailing_commas(encoding) {
 						if Str.starts_with(after_comma, "}") {
-							after_close = json_trim_start(Str.drop_prefix(after_comma, "}"))
-							return Ok({ value, rest: JsonState.Input(after_close) })
+							return Ok(JsonState.Input(json_trim_start(Str.drop_prefix(after_comma, "}"))))
 						}
 					}
-
-					return Err(Json.invalid_json({}))
 				}
 
 				Err(Json.invalid_json({}))
@@ -1826,66 +1767,132 @@ Builtin :: [].{
 			missing_field : JsonEncoding, Str -> [InvalidJson(Str)]
 			missing_field = |_, name| InvalidJson("Missing field: ${name}")
 
-			parse_tag_union : JsonEncoding, ParseTagUnionSpec(a, JsonEncoding, JsonState, [InvalidJson(Str)]), JsonState -> Try({ value : a, rest : JsonState }, [InvalidJson(Str)])
-			parse_tag_union = |encoding, spec, state|
+			unknown_tag : JsonEncoding, Str -> [InvalidJson(Str)]
+			unknown_tag = |_, _| Json.invalid_json({})
+
+			parse_tag_start : JsonEncoding, JsonState -> Try({ tag : Str, container : [Name, Object], rest : JsonState }, [InvalidJson(Str)])
+			parse_tag_start = |encoding, state|
 				match state {
-					Input(value) => Json.parse_tag_union_from_json(value, encoding, spec)
+					Input(raw) => Json.parse_tag_start_from_json(raw, encoding)
 				}
 
-			encode_tag : JsonEncodeState, Str, U64, (JsonContainerEncodeState, (JsonContainerEncodeState, (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonEncodeState, err)
-			encode_tag = |state, tag, count, write_payloads|
-				if count == 0 {
-					JsonEncoding.encode_str(tag, state)
+			## A multi-payload tag writes its payloads as a JSON array, which is
+			## a fixed-arity sequence, so it reads back through the tuple
+			## methods. A single payload is written bare, and a tag with no
+			## payloads that is not just its name holds an empty object.
+			parse_tag_payload : JsonEncoding, [Name, Object], JsonState, U64, U64 -> Try(JsonState, [InvalidJson(Str)])
+			parse_tag_payload = |encoding, container, state, index, count|
+				match container {
+					Name => Err(Json.invalid_json({}))
+					Object =>
+						if count == 1 {
+							Ok(state)
+						} else if index == 0 {
+							JsonEncoding.parse_tuple_start(encoding, state, count)
+						} else {
+							JsonEncoding.parse_tuple_next(encoding, state, index, count)
+						}
+				}
+
+			parse_tag_end : JsonEncoding, [Name, Object], JsonState, U64 -> Try(JsonState, [InvalidJson(Str)])
+			parse_tag_end = |encoding, container, state, count|
+				match container {
+					Name => Ok(state)
+					Object => {
+						held = if count > 1 {
+							JsonEncoding.parse_tuple_end(encoding, state, count)?
+						} else {
+							state
+						}
+
+						match held {
+							Input(raw) =>
+								if count == 0 {
+									Json.close_json_tag_object(encoding, Json.consume_empty_json_object(raw)?.after)
+								} else {
+									Json.close_json_tag_object(encoding, raw)
+								}
+						}
+					}
+				}
+
+			encode_tag_start : JsonEncodeState, Str, U64 -> Try({ container : { count : U64, needs_comma : Bool }, rest : JsonEncodeState }, _never_fails)
+			encode_tag_start = |state, tag, count| {
+				output = if count == 0 {
+					Json.append_json_quoted_string(state.output, tag)
 				} else {
-					JsonEncoding.encode_record(
-						state,
-						1,
-						|record_state, write_field|
-							write_field(
-								record_state,
-								tag,
-								|payload_state|
-									if count == 1 {
-										finished = write_payloads(
-											JsonContainerEncodeState.{ output: payload_state.output, needs_comma: False },
-											|item_state, write_value| {
-												encoded = write_value(JsonEncodeState.{ output: item_state.output })?
-												Ok(JsonContainerEncodeState.{ output: encoded.output, needs_comma: True })
-											},
-										)?
-										Ok(JsonEncodeState.{ output: finished.output })
-									} else {
-										JsonEncoding.encode_tuple(payload_state, count, write_payloads)
-									},
-							),
-					)
+					named = u8_append(Json.append_json_quoted_string(u8_append(state.output, 123), tag), 58)
+
+					if count == 1 {
+						named
+					} else {
+						u8_append(named, 91)
+					}
 				}
 
-			encode_record : JsonEncodeState, U64, (JsonContainerEncodeState, (JsonContainerEncodeState, Str, (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonEncodeState, err)
-			encode_record = |state, _, write_fields| {
-				started = JsonContainerEncodeState.{ output: u8_append(state.output, 123), needs_comma: False }
-				finished = write_fields(started, Json.write_record_field)?
-				Ok(JsonEncodeState.{ output: u8_append(finished.output, 125) })
+				Ok({ container: { count, needs_comma: False }, rest: JsonEncodeState.{ output } })
 			}
 
-			encode_tuple : JsonEncodeState, U64, (JsonContainerEncodeState, (JsonContainerEncodeState, (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonEncodeState, err)
-			encode_tuple = |state, _, write_items| {
-				started = JsonContainerEncodeState.{ output: u8_append(state.output, 91), needs_comma: False }
-				finished = write_items(started, Json.write_sequence_item)?
-				Ok(JsonEncodeState.{ output: u8_append(finished.output, 93) })
+			encode_tag_payload : { count : U64, needs_comma : Bool }, JsonEncodeState -> Try({ container : { count : U64, needs_comma : Bool }, rest : JsonEncodeState }, _never_fails)
+			encode_tag_payload = |{ count, needs_comma }, state|
+				Ok({ container: { count, needs_comma: True }, rest: JsonEncodeState.{ output: Json.separate_json_part(state.output, needs_comma) } })
+
+			encode_tag_end : { count : U64, needs_comma : Bool }, JsonEncodeState -> Try(JsonEncodeState, _never_fails)
+			encode_tag_end = |{ count, needs_comma: _ }, state|
+				if count == 0 {
+					Ok(state)
+				} else if count == 1 {
+					Json.close_json_container(state, 125)
+				} else {
+					Ok(JsonEncodeState.{ output: u8_append(u8_append(state.output, 93), 125) })
+				}
+
+			encode_record_start : JsonEncodeState, U64 -> Try({ container : { needs_comma : Bool }, rest : JsonEncodeState }, _never_fails)
+			encode_record_start = |state, _| Json.open_json_container(state, 123)
+
+			encode_record_field : { needs_comma : Bool }, JsonEncodeState, Str -> Try({ container : { needs_comma : Bool }, rest : JsonEncodeState }, _never_fails)
+			encode_record_field = |container, state, field| {
+				separated = Json.separate_json_part(state.output, container.needs_comma)
+				output = u8_append(Json.append_json_quoted_string(separated, field), 58)
+
+				Ok({ container: { needs_comma: True }, rest: JsonEncodeState.{ output } })
 			}
 
-			encode_list : JsonEncodeState, U64, (JsonContainerEncodeState, (JsonContainerEncodeState, (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonEncodeState, err)
-			encode_list = |state, count, write_items| JsonEncoding.encode_tuple(state, count, write_items)
+			encode_record_end : { needs_comma : Bool }, JsonEncodeState -> Try(JsonEncodeState, _never_fails)
+			encode_record_end = |_, state| Json.close_json_container(state, 125)
 
-			## A dict writes as a JSON object. The key is written by its own
-			## thunk, which the key encoders always render as a quoted string.
-			encode_dict : JsonEncodeState, U64, (JsonContainerEncodeState, (JsonContainerEncodeState, (JsonEncodeState -> Try(JsonEncodeState, err)), (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonEncodeState, err)
-			encode_dict = |state, _, write_entries| {
-				started = JsonContainerEncodeState.{ output: u8_append(state.output, 123), needs_comma: False }
-				finished = write_entries(started, Json.write_dict_entry)?
-				Ok(JsonEncodeState.{ output: u8_append(finished.output, 125) })
-			}
+			encode_tuple_start : JsonEncodeState, U64 -> Try({ container : { needs_comma : Bool }, rest : JsonEncodeState }, _never_fails)
+			encode_tuple_start = |state, _| Json.open_json_container(state, 91)
+
+			encode_tuple_item : { needs_comma : Bool }, JsonEncodeState -> Try({ container : { needs_comma : Bool }, rest : JsonEncodeState }, _never_fails)
+			encode_tuple_item = |container, state| Json.next_json_part(container, state)
+
+			encode_tuple_end : { needs_comma : Bool }, JsonEncodeState -> Try(JsonEncodeState, _never_fails)
+			encode_tuple_end = |_, state| Json.close_json_container(state, 93)
+
+			encode_list_start : JsonEncodeState, U64 -> Try({ container : { needs_comma : Bool }, rest : JsonEncodeState }, _never_fails)
+			encode_list_start = |state, _| Json.open_json_container(state, 91)
+
+			encode_list_item : { needs_comma : Bool }, JsonEncodeState -> Try({ container : { needs_comma : Bool }, rest : JsonEncodeState }, _never_fails)
+			encode_list_item = |container, state| Json.next_json_part(container, state)
+
+			encode_list_end : { needs_comma : Bool }, JsonEncodeState -> Try(JsonEncodeState, _never_fails)
+			encode_list_end = |_, state| Json.close_json_container(state, 93)
+
+			## A dict writes as a JSON object, whose keys the key encoders always
+			## render as quoted strings.
+			encode_dict_start : JsonEncodeState, U64 -> Try({ container : { needs_comma : Bool }, rest : JsonEncodeState }, _never_fails)
+			encode_dict_start = |state, _| Json.open_json_container(state, 123)
+
+			encode_dict_entry : { needs_comma : Bool }, JsonEncodeState -> Try({ container : { needs_comma : Bool }, rest : JsonEncodeState }, _never_fails)
+			encode_dict_entry = |container, state| Json.next_json_part(container, state)
+
+			encode_dict_after_key : { needs_comma : Bool }, JsonEncodeState -> Try({ container : { needs_comma : Bool }, rest : JsonEncodeState }, _never_fails)
+			encode_dict_after_key = |container, state|
+				Ok({ container, rest: JsonEncodeState.{ output: u8_append(state.output, 58) } })
+
+			encode_dict_end : { needs_comma : Bool }, JsonEncodeState -> Try(JsonEncodeState, _never_fails)
+			encode_dict_end = |_, state| Json.close_json_container(state, 125)
 
 			encode_str : Str, JsonEncodeState -> Try(JsonEncodeState, _never_fails)
 			encode_str = |value, state|
@@ -6178,11 +6185,13 @@ Builtin :: [].{
 					Err(ListWasEmpty)
 			}
 
-		## Build an encoder for a list using a format that provides a list encoding method.
+		## Build an encoder for a list using a format that provides list encoding methods.
 		encoder_for : encoding -> (List(item), state -> Try(state, err))
 			where [
 				item.encoder_for : encoding -> (item, state -> Try(state, err)),
-				encoding.encode_list : state, U64, (container_state, (container_state, (state -> Try(state, err)) -> Try(container_state, err)) -> Try(container_state, err)) -> Try(state, err),
+				encoding.encode_list_start : state, U64 -> Try({ container : container, rest : state }, err),
+				encoding.encode_list_item : container, state -> Try({ container : container, rest : state }, err),
+				encoding.encode_list_end : container, state -> Try(state, err),
 			]
 		encoder_for = |encoding| {
 			Encoding : encoding
@@ -6190,22 +6199,20 @@ Builtin :: [].{
 			encode_item = Item.encoder_for(encoding)
 
 			|self, state| {
-				Encoding.encode_list(
-					state,
-					List.len(self),
-					|current, write_item|
-						List.fold(
-							self,
-							Ok(current),
-							|state_result, item|
-								match state_result {
-									Ok(item_state) =>
-										write_item(item_state, |value_state| encode_item(item, value_state))
+				length = List.len(self)
+				started = Encoding.encode_list_start(state, length)?
+				var $container = started.container
+				var $state = started.rest
+				var $index = 0
 
-									Err(err) => Err(err)
-								},
-						),
-				)
+				while $index < length {
+					reached = Encoding.encode_list_item($container, $state)?
+					$container = reached.container
+					$state = encode_item(list_get_unsafe(self, $index), reached.rest)?
+					$index = $index + 1
+				}
+
+				Encoding.encode_list_end($container, $state)
 			}
 		}
 

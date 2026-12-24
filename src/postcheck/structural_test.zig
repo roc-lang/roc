@@ -1405,7 +1405,7 @@ test "Monotype encoding intrinsics consume producer-owned identity and result to
         .argument => |index| try std.testing.expectEqual(@as(u8, 0), index),
         .declared_return => return error.TestUnexpectedResult,
     }
-    try std.testing.expect(check.CheckedArtifact.IntrinsicId.parse_tag_union.requestResultSource() == .declared_return);
+    try std.testing.expect(check.CheckedArtifact.IntrinsicId.field_name.requestResultSource() == .declared_return);
 }
 
 test "Monotype evidence chains retain checker-recorded lexical scope topology" {

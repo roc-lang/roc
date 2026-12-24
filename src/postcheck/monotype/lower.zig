@@ -8135,7 +8135,6 @@ const Builder = struct {
                             .bool_tag_union,
                             .try_nominal,
                             .declared_backing,
-                            .parse_tag_union_spec,
                             .fields,
                             .field,
                             => .args,
@@ -12865,7 +12864,6 @@ const Builder = struct {
                         .bool_tag_union,
                         .try_nominal,
                         .declared_backing,
-                        .parse_tag_union_spec,
                         .fields,
                         .field,
                         => {},
@@ -12911,7 +12909,6 @@ const Builder = struct {
                         .bool_tag_union,
                         .try_nominal,
                         .declared_backing,
-                        .parse_tag_union_spec,
                         .fields,
                         .field,
                         => {},
@@ -13056,11 +13053,6 @@ const Builder = struct {
             .fields => try ctx.generatedFieldNamesBackingNode(
                 (try graph.codecShapeRecordFields(arg_nodes[0], .open)).?.len,
                 try ctx.instCodecFieldNameNode(source.view, arg_nodes),
-            ),
-            .parse_tag_union_spec => try ctx.generatedParseTagUnionSpecBackingNode(
-                (try graph.codecShapeTagRow(arg_nodes[0], .open)).?,
-                arg_nodes,
-                .{ .declaration = source.view },
             ),
         } else try ctx.instNominalDeclarationBackingNode(source, arg_nodes);
         try self.materializePendingCodecViews(&body_draft, graph);
@@ -15172,10 +15164,10 @@ const Builder = struct {
     }
 
     /// Give each codec type whose shape became a decided or freeze-closing
-    /// record (`FieldNames`, `FieldName`) or tag union (`ParseTagUnionSpec`)
-    /// after it was instantiated its generated representation, as instantiation
-    /// gives one whose shape already was (design.md "Codec Representations"):
-    /// the representation is built from the shape and joins the type's class.
+    /// record after it was instantiated its generated representation, as
+    /// instantiation gives one whose shape already was (design.md "Codec
+    /// Representations"): the representation is built from the shape and joins
+    /// the type's class.
     fn materializePendingCodecViews(self: *Builder, body_draft: *BodyDraftStore, graph: *InstGraph) Allocator.Error!void {
         var index: usize = 0;
         while (index < body_draft.pending_codec_views.items.len) : (index += 1) {
@@ -15190,17 +15182,7 @@ const Builder = struct {
             if (backing.authority == .generated_private) continue;
             // A shape still open here only through a row extension or a
             // defaulting variable closes at freezeRelations (`at_freeze`).
-            const spec_tags: ?[]const InstTag = switch (pending.kind) {
-                .field, .fields => null,
-                .parse_tag_union_spec => try graph.codecShapeTagRow(named.args[0], .at_freeze),
-            };
-            const field_count: usize = switch (pending.kind) {
-                .field, .fields => (try graph.codecShapeRecordFields(named.args[0], .at_freeze) orelse continue).len,
-                .parse_tag_union_spec => blk: {
-                    if (spec_tags == null) continue;
-                    break :blk 0;
-                },
-            };
+            const field_count = (try graph.codecShapeRecordFields(named.args[0], .at_freeze) orelse continue).len;
             var ctx = try BodyContext.init(self.allocator, self, pending.builtin_view, .{
                 .proc_base = undefined, // type-only context; building a representation reads no owner template
                 .template = undefined, // type-only context; building a representation reads no owner template
@@ -15210,7 +15192,6 @@ const Builder = struct {
             const generated_backing = switch (pending.kind) {
                 .field => backing.node,
                 .fields => try ctx.generatedFieldNamesBackingNode(field_count, try ctx.instCodecFieldNameNode(pending.builtin_view, args)),
-                .parse_tag_union_spec => try ctx.generatedParseTagUnionSpecBackingNode(spec_tags.?, args, .{ .declaration = pending.builtin_view }),
             };
             const generated = try ctx.cloneGraphNamedWithGeneratedBacking(pending.node, args, generated_backing);
             try relateRequestComponent(graph, pending.node, generated);
@@ -15495,14 +15476,6 @@ const Builder = struct {
         );
     }
 
-    /// Relation production for a deferred call-site intrinsic. Only
-    /// `parse_tag_union` generates parser bodies whose format method calls
-    /// and error-row tags must exist as graph relations before the freeze;
-    /// the FieldNames/Field intrinsics only reshape already-related values.
-    /// The intrinsic's callable is `(spec, options) -> Try({value, rest}, e)`;
-    /// a synthetic `(encoding) -> (state) -> Try` constructor node over the
-    /// options' own component cells lets the structural-parser preparation
-    /// helpers run unchanged.
     /// Sequence the draft's function bodies before they are sealed: a body is
     /// the whole of its scope, so the statements it carries become a block
     /// (design.md "Operand Sequencing"). A reservation filled with an
@@ -19171,9 +19144,8 @@ const CodecKind = enum {
     encoder,
 };
 
-/// Whether a callee needs the enclosing generated-codec contract to lower
-/// intrinsics such as `ParseTagUnionSpec.parse`. Ordinary calls inherit their
-/// lexical contract; format methods using ordinary values and writer arguments
+/// Which generated-codec contract a callee's body lowers under. Ordinary calls
+/// inherit their lexical contract; format methods take ordinary values and
 /// specialize only by their own interface and evidence.
 const CodecContractSelection = union(enum) {
     inherit,
@@ -20623,9 +20595,8 @@ comptime {
     std.debug.assert(@sizeOf(StoredCaptureWitness) == 12);
 }
 
-/// A codec type instantiated while its shape was not yet a decided record
-/// (`FieldNames`, `FieldName`) or tag union (`ParseTagUnionSpec`): its node,
-/// which codec type it is, and the module declaring it.
+/// A codec type instantiated while its shape was not yet a decided record: its
+/// node, which codec type it is, and the module declaring it.
 const PendingCodecView = struct {
     node: NodeId,
     kind: CodecRepresentationKind,
@@ -24711,9 +24682,6 @@ const BodyContext = struct {
     owner_fn_node: ?NodeId = null,
     current_fn_key: names.TypeDigest,
     comptime_exhaustiveness_context: ExhaustivenessContext.Context,
-    generated_codec_source_fn_ty: ?checked.CheckedTypeId,
-    generated_codec_source_expr: ?CIR.Expr.Idx,
-    generated_codec_lambda_index: u64,
     binders: BinderMap,
     typed_binders: TypedBinders,
     local_proc_contexts: LocalProcContexts,
@@ -25901,9 +25869,6 @@ const BodyContext = struct {
             .owner_context_fn_key = .{},
             .current_fn_key = .{},
             .comptime_exhaustiveness_context = .{},
-            .generated_codec_source_fn_ty = null,
-            .generated_codec_source_expr = null,
-            .generated_codec_lambda_index = 0,
             .binders = binders,
             .typed_binders = TypedBinders.init(allocator),
             .local_proc_contexts = LocalProcContexts.init(allocator),
@@ -29471,9 +29436,6 @@ const BodyContext = struct {
             .owner_fn_node = self.owner_fn_node,
             .current_fn_key = current_fn_key,
             .comptime_exhaustiveness_context = self.comptime_exhaustiveness_context,
-            .generated_codec_source_fn_ty = self.generated_codec_source_fn_ty,
-            .generated_codec_source_expr = self.generated_codec_source_expr,
-            .generated_codec_lambda_index = self.generated_codec_lambda_index,
             .binders = self.binders.fork(),
             .typed_binders = self.typed_binders.fork(),
             .local_proc_contexts = self.local_proc_contexts.fork(),
@@ -31346,7 +31308,7 @@ const BodyContext = struct {
                             task.next = if (checked.builtinRuntimeEncoding(nominal.representation.builtin) == .list) .list_elem else .box_elem;
                             return instNodeStep(nominal.args[0]);
                         },
-                        .bool_tag_union, .try_nominal, .declared_backing, .parse_tag_union_spec, .fields, .field => {},
+                        .bool_tag_union, .try_nominal, .declared_backing, .fields, .field => {},
                     };
                     task.next = .nominal;
                     return .{ .call = .{ .nominal = try self.boxInstTask(InstNominalTask, .{ .checked_ty = task.checked_ty, .nominal = nominal }) } };
@@ -31604,7 +31566,6 @@ const BodyContext = struct {
                         .bool_tag_union => {},
                         .try_nominal,
                         .declared_backing,
-                        .parse_tag_union_spec,
                         .fields,
                         .field,
                         => {},
@@ -31636,21 +31597,6 @@ const BodyContext = struct {
                                     .args = task.args,
                                     .root = true,
                                 }) } },
-                                // Its backing is built from the shape's tags
-                                // and the other arguments, none of which this
-                                // nominal's declaration supplies.
-                                .parse_tag_union_spec => {
-                                    task.backing = .{
-                                        .node = try self.generatedParseTagUnionSpecBackingNode(
-                                            (try self.graph.codecShapeTagRow(task.args[0], .open)).?,
-                                            task.args,
-                                            .{ .declaration = source.view },
-                                        ),
-                                        .use = if (nominal.is_opaque) .runtime_layout_only else .inspectable,
-                                        .authority = .generated_private,
-                                    };
-                                    return self.instNominalDeclaredOrder(frame, task);
-                                },
                             }
                         };
                         return .{ .call = .{ .decl_backing = try self.boxInstTask(InstDeclBackingTask, .{ .source = source, .args = task.args }) } };
@@ -31667,7 +31613,6 @@ const BodyContext = struct {
                             (try self.graph.codecShapeRecordFields(task.args[0], .open)).?.len,
                             input.?.get(.node),
                         ),
-                        .parse_tag_union_spec => unreachable, // the args cursor builds a spec's backing itself
                     },
                     .use = use,
                     .authority = .generated_private,
@@ -32178,7 +32123,6 @@ const BodyContext = struct {
                 return switch (wrapper.intrinsic) {
                     .str_inspect => try self.lowerStrInspectIntrinsicAtNode(fn_nodes, ret_cell),
                     .structural_eq => try self.lowerStructuralEqIntrinsicAtNode(fn_nodes, ret_cell),
-                    .parse_tag_union,
                     .field_names_rename_fields,
                     .field_names_shortest_name,
                     .field_names_longest_name,
@@ -36967,7 +36911,7 @@ const BodyContext = struct {
         /// A deferred intrinsic emitted once the body's graph is sealed,
         /// with the arguments its call site lowered, if any.
         deferred_body: ?struct { pre_lowered_args: ?DraftSpan(DraftExprId) } = null,
-        stage: enum { start, codec_subject, deferred_prepared, deferred_args, args } = .start,
+        stage: enum { start, codec_subject, args } = .start,
         /// The checked arguments. Owned.
         args: []CIR.Expr.Idx = &.{},
         arg_tys: [checked.IntrinsicId.max_callsite_arity]Type.TypeId = undefined,
@@ -42865,9 +42809,7 @@ const BodyContext = struct {
     /// (`.map(Encoding.FieldName.name)`), whose wrapper procedure is then
     /// specialized like any other: the body a checked call generates in
     /// place, over the specialization's parameters. The specialization's
-    /// request is the callable request, so the body defers as a call's does;
-    /// `ParseTagUnionSpec.parse` reads its payload parsers from the spec
-    /// value, so it lowers the same with or without a codec contract.
+    /// request is the callable request, so the body defers as a call's does.
     fn lowerCallsiteIntrinsicWrapperAtNode(
         self: *BodyContext,
         intrinsic: checked.IntrinsicId,
@@ -42941,22 +42883,7 @@ const BodyContext = struct {
                             break;
                         }
                     };
-                    if (task.intrinsic == .parse_tag_union) {
-                        // Its operands are lowered and related now, and its
-                        // body is emitted once the graph is frozen, when the
-                        // spec's type holds its final representation (design.md
-                        // "Codec Representations"), whether or not this
-                        // request happens to be resolved yet. A wrapper body's
-                        // parameters sit at the request's own cells, so they
-                        // have no checked operands to relate and prepare.
-                        if (wrapper_params) |params| return loweredExprStep(try self.deferCallsiteIntrinsic(task, params));
-                        task.stage = .deferred_prepared;
-                        return requestLowerTask(self, try self.hostedEvidenceTask(.{ .prepare_span = .{
-                            .checked_exprs = task.args,
-                            .nodes = callable.args,
-                        } }));
-                    }
-                    // Other intrinsics defer only while their request still
+                    // An intrinsic defers only while its request still
                     // owns live row defaults such as an open
                     // `FieldName(shape)` row. A wrapper body's operands are
                     // its parameters, already lowered.
@@ -42996,12 +42923,6 @@ const BodyContext = struct {
                 task.index = 1;
                 return try self.nextCallsiteIntrinsicArg(task);
             },
-            .deferred_prepared => {
-                task.stage = .deferred_args;
-                const callable = try self.graph.functionNodes(task.callable_node);
-                return requestLowerTask(self, .{ .prepared_span = .{ .exprs = task.args, .nodes = callable.args } });
-            },
-            .deferred_args => return loweredExprStep(try self.deferCallsiteIntrinsic(task, input.?.spanValue())),
             .args => {
                 task.lowered_args[task.index] = input.?.exprValue();
                 task.index += 1;
@@ -43015,7 +42936,7 @@ const BodyContext = struct {
     fn intrinsicReadsFieldNames(intrinsic: checked.IntrinsicId) bool {
         return switch (intrinsic) {
             .field_names_rename_fields, .field_names_shortest_name, .field_names_longest_name, .field_names_iter, .field_names_for_size => true,
-            .str_inspect, .structural_eq, .parse_tag_union, .field_name => false,
+            .str_inspect, .structural_eq, .field_name => false,
         };
     }
 
@@ -43097,7 +43018,6 @@ const BodyContext = struct {
         const lowered_args = task.lowered_args[0..arity];
         const ret_ty = task.ret_ty;
         const lowered = switch (task.intrinsic) {
-            .parse_tag_union => try self.lowerParseTagUnionDecode(arg_tys, ret_ty, lowered_args),
             .field_names_rename_fields => try self.lowerFieldNamesRenameFieldNames(arg_tys, ret_ty, lowered_args),
             .field_names_shortest_name => try self.lowerFieldNamesNameBound(arg_tys, ret_ty, .shortest, lowered_args),
             .field_names_longest_name => try self.lowerFieldNamesNameBound(arg_tys, ret_ty, .longest, lowered_args),
@@ -43117,10 +43037,7 @@ const BodyContext = struct {
         return loweredExprStep(lowered);
     }
 
-    /// Synthetic `(encoding) -> (state) -> Try` constructor node over a
-    /// `ParseTagUnionSpec.parse` request's own component cells, letting the
-    /// structural-parser relation helpers treat the intrinsic like a derived
-    /// `parser_for` boundary.
+    /// Lower one argument of a call-site intrinsic at its request type.
     fn callsiteIntrinsicArgStep(
         self: *BodyContext,
         checked_arg: ExprSite,
@@ -44525,16 +44442,6 @@ const BodyContext = struct {
         return info.item_fields;
     }
 
-    /// The payload parser fields of a generated tag-union spec backing, which
-    /// is empty when no tag has a payload.
-    fn generatedParseTagUnionSpecPayloadFields(self: *BodyContext, spec_backing_ty: Type.TypeId) TypeFieldSpanBorrow {
-        return switch (shapeContent(self.typeStore(), spec_backing_ty)) {
-            .record => |span| self.typeStore().fieldSpan(span),
-            .zst => self.typeStore().fieldSpan(.empty()),
-            .primitive, .named, .tuple, .tag_union, .list, .box, .func, .erased, .hole => Common.invariant("generated tag-union spec backing was not a record"),
-        };
-    }
-
     /// The checker's names for the fields and tags of the public iterator
     /// representation, interned in this program's name store.
     const IteratorRepresentationNames = struct {
@@ -45572,100 +45479,6 @@ const BodyContext = struct {
         return try self.nameStoreMut().internRecordFieldLabel(label);
     }
 
-    /// The generated tag-union spec a derived parser hands its format's
-    /// `parse_tag_union`: one payload parser per backing field, each parsing
-    /// its payload with the derived parser's own codec calls and renamed field
-    /// names, so `ParseTagUnionSpec.parse` reads them from the value and needs
-    /// no codec contract of its own.
-    fn lowerParseTagUnionSpecValue(
-        self: *BodyContext,
-        union_shape_ty: Type.TypeId,
-        union_cursor: CheckedCodecCursor,
-        spec_ty: Type.TypeId,
-        spec_backing_ty: Type.TypeId,
-        encoding_ty: Type.TypeId,
-        state_ty: Type.TypeId,
-        plan: *const ParserPrecomputedPlan,
-    ) Allocator.Error!DraftExprId {
-        const value_name = try self.nameStoreMut().internRecordFieldLabel("value");
-        const str_ty = try self.primitiveType(.str);
-
-        var field_cursors = collections.DenseMap(names.RecordFieldNameId, CheckedCodecCursor).init(self.allocator);
-        defer field_cursors.deinit();
-        switch (shapeContent(self.typeStore(), union_shape_ty)) {
-            .tag_union => |tag_span| {
-                const union_tags = self.typeStore().tagSpan(tag_span);
-                for (0..GuardedList.borrowLen(union_tags)) |tag_idx| {
-                    const union_tag = GuardedList.at(union_tags, tag_idx);
-                    for (0..union_tag.payloads.len) |payload_index| {
-                        const field_name = try self.parseTagUnionSpecPayloadField(union_tag.name, payload_index);
-                        try field_cursors.put(field_name, self.stepCursorTagPayload(union_cursor, union_tag.name, payload_index));
-                    }
-                }
-            },
-            .primitive, .named, .record, .tuple, .list, .box, .func, .erased, .zst, .hole => Common.invariant("generated tag-union spec value requested for a non-tag-union shape"),
-        }
-
-        const backing_fields = try GuardedList.dupe(self.allocator, Type.Field, self.generatedParseTagUnionSpecPayloadFields(spec_backing_ty));
-        defer self.allocator.free(backing_fields);
-        const values = try self.allocator.alloc(DraftFieldExpr, backing_fields.len);
-        defer self.allocator.free(values);
-        for (backing_fields, values) |backing_field, *value| {
-            const parser_fn = functionShape(self.typeStore(), backing_field.ty, "generated tag-union spec payload parser was not a function");
-            const parser_arg_tys = self.typeStore().span(parser_fn.args);
-            if (parser_arg_tys.len != 2) Common.invariant("generated tag-union spec payload parser had an unexpected arity");
-            self.assertSameType(GuardedList.at(parser_arg_tys, 0), state_ty, "generated tag-union spec payload parser state type differed from the parser's state type");
-            self.assertSameType(GuardedList.at(parser_arg_tys, 1), encoding_ty, "generated tag-union spec payload parser encoding type differed from the parser's encoding type");
-            const payload_ty = self.recordFieldType(self.tryInfo(parser_fn.ret).ok_ty, value_name);
-            const payload_cursor = field_cursors.get(backing_field.name) orelse
-                Common.invariant("generated tag-union spec field was missing its checked payload cursor");
-
-            const state_local = try self.addLocal(self.builder.symbols.fresh(), state_ty);
-            const encoding_local = try self.addLocal(self.builder.symbols.fresh(), encoding_ty);
-            var plan_inputs = try self.serializationPlanInputs(.parser, payload_ty, payload_cursor, false, plan);
-            defer plan_inputs.deinit(self.allocator);
-            const capture_tys = try self.allocator.alloc(Type.TypeId, plan_inputs.locals.items.len);
-            defer self.allocator.free(capture_tys);
-            @memset(capture_tys, str_ty);
-            const body = blk: {
-                const demand_scope = try self.enterCallableBodyDemandScope(&.{ state_ty, encoding_ty }, capture_tys);
-                defer demand_scope.leave();
-                break :blk try self.lowerParseShapeHelperCall(
-                    payload_ty,
-                    payload_cursor,
-                    false,
-                    try self.localExpr(encoding_local, encoding_ty),
-                    encoding_ty,
-                    try self.localExpr(state_local, state_ty),
-                    state_ty,
-                    parser_fn.ret,
-                    plan,
-                );
-            };
-            value.* = .{
-                .name = backing_field.name,
-                .value = try self.lowerGeneratedCodecCallbackLambda(
-                    .parser,
-                    backing_field.ty,
-                    &.{
-                        .{ .local = state_local, .ty = state_ty },
-                        .{ .local = encoding_local, .ty = encoding_ty },
-                    },
-                    body,
-                ),
-            };
-        }
-
-        const backing_expr = try self.addExpr(.{
-            .ty = spec_backing_ty,
-            .data = .{ .record = try self.addFieldExprSpan(values) },
-        });
-        return try self.addExpr(.{
-            .ty = spec_ty,
-            .data = .{ .nominal = backing_expr },
-        });
-    }
-
     fn lowerParseShapeFromState(
         self: *BodyContext,
         shape_ty: Type.TypeId,
@@ -45695,61 +45508,256 @@ const BodyContext = struct {
             );
         }
 
-        const method_name: []const u8 =
-            if (Ident.textEql(selected.tag_text, "TagUnion"))
-                "parse_tag_union"
-            else
-                selected.tag_text;
-
-        const prepared = try self.frozenFormatCodecCall(.parser, method_name, cursor);
-        const parse_lookup = prepared.lookup;
-        const parse_mono_ty = prepared.callable_ty;
-        const parse_fn = functionShape(self.typeStore(), parse_mono_ty, "parser target method was not a function");
-        const parse_arg_tys = self.typeStore().span(parse_fn.args);
-        if (!Ident.textEql(selected.tag_text, "TagUnion")) {
-            if (parse_arg_tys.len != 2) Common.invariant("parser target scalar method had an unexpected arity");
-            self.assertSameType(GuardedList.at(parse_arg_tys, 0), encoding_ty, "parser target encoding type differed from input encoding type");
-            self.assertSameType(GuardedList.at(parse_arg_tys, 1), state_ty, "parser target state type differed from input state type");
-
-            const parse_args = [_]DraftExprId{ encoding_expr, state_expr };
-            const result = try self.addExpr(.{
-                .ty = parse_fn.ret,
-                .data = .{ .call_proc = .{
-                    .callee = try self.draftProcCalleeForSlot(prepared.callee),
-                    .args = try self.addExprSpan(&parse_args),
-                    .captures = try self.methodTargetCaptureSpan(parse_lookup),
-                } },
-            });
-            return self.checkedParserResult(result, parse_fn.ret, ret_ty);
+        if (Ident.textEql(selected.tag_text, "TagUnion")) {
+            return try self.lowerParseTagUnionFromState(
+                shape_ty,
+                cursor,
+                encoding_expr,
+                encoding_ty,
+                state_expr,
+                state_ty,
+                ret_ty,
+                precomputed_plan,
+            );
         }
-        if (parse_arg_tys.len != 3) Common.invariant("parser target tag-union method had an unexpected arity");
-        self.assertSameType(GuardedList.at(parse_arg_tys, 0), encoding_ty, "parser target tag-union encoding type differed from input encoding type");
-        self.assertSameType(GuardedList.at(parse_arg_tys, 2), state_ty, "parser target tag-union state type differed from input state type");
 
-        const callable_mono_ty = parse_mono_ty;
-        const callable_fn = functionShape(self.typeStore(), callable_mono_ty, "parser target tag-union method was not a function");
-        const callable_arg_tys = self.typeStore().span(callable_fn.args);
-        if (callable_arg_tys.len != 3) Common.invariant("parser target tag-union method had an unexpected arity");
-        const spec_ty = GuardedList.at(callable_arg_tys, 1);
-        self.assertSameType(GuardedList.at(callable_arg_tys, 0), encoding_ty, "parser target tag-union encoding type differed from generated input encoding type");
-        self.assertSameType(GuardedList.at(callable_arg_tys, 1), spec_ty, "parser target tag-union spec type differed from generated spec type");
-        self.assertSameType(GuardedList.at(callable_arg_tys, 2), state_ty, "parser target tag-union state type differed from generated input state type");
+        const prepared = try self.frozenFormatCodecCall(.parser, selected.tag_text, cursor);
+        const parse_fn = functionShape(self.typeStore(), prepared.callable_ty, "parser target method was not a function");
+        const parse_arg_tys = self.typeStore().span(parse_fn.args);
+        if (parse_arg_tys.len != 2) Common.invariant("parser target scalar method had an unexpected arity");
+        self.assertSameType(GuardedList.at(parse_arg_tys, 0), encoding_ty, "parser target encoding type differed from input encoding type");
+        self.assertSameType(GuardedList.at(parse_arg_tys, 1), state_ty, "parser target state type differed from input state type");
 
-        const final_spec_expr = blk: {
-            const plan = precomputed_plan orelse Common.invariant("generated tag-union spec requested without a precomputed plan");
-            const spec_backing_ty = namedBackingType(self.typeStore(), spec_ty) orelse
-                Common.invariant("generated tag-union spec had no backing type");
-            break :blk try self.lowerParseTagUnionSpecValue(shape_ty, cursor, spec_ty, spec_backing_ty, encoding_ty, state_ty, plan);
-        };
+        const parse_args = [_]DraftExprId{ encoding_expr, state_expr };
         const result = try self.addExpr(.{
-            .ty = callable_fn.ret,
+            .ty = parse_fn.ret,
             .data = .{ .call_proc = .{
                 .callee = try self.draftProcCalleeForSlot(prepared.callee),
-                .args = try self.addExprSpan(&[_]DraftExprId{ encoding_expr, final_spec_expr, state_expr }),
-                .captures = try self.methodTargetCaptureSpan(parse_lookup),
+                .args = try self.addExprSpan(&parse_args),
+                .captures = try self.methodTargetCaptureSpan(prepared.lookup),
             } },
         });
-        return self.checkedParserResult(result, callable_fn.ret, ret_ty);
+        return self.checkedParserResult(result, parse_fn.ret, ret_ty);
+    }
+
+    /// Read a tag union. The format reads the tag's name and says how its
+    /// payloads are held; the name selects the tag, each of whose payloads the
+    /// format moves to before it is read, and the format then ends the value.
+    fn lowerParseTagUnionFromState(
+        self: *BodyContext,
+        union_ty: Type.TypeId,
+        cursor: CheckedCodecCursor,
+        encoding_expr: DraftExprId,
+        encoding_ty: Type.TypeId,
+        state_expr: DraftExprId,
+        state_ty: Type.TypeId,
+        ret_ty: Type.TypeId,
+        precomputed_plan: ?*const ParserPrecomputedPlan,
+    ) Allocator.Error!DraftExprId {
+        const str_ty = try self.primitiveType(.str);
+        const prepared = try self.frozenFormatCodecCall(.parser, codec_protocol.parse_tag_start, cursor);
+        const start_try_ty = functionShape(self.typeStore(), prepared.callable_ty, "parse_tag_start target was not a function").ret;
+        const started_ty = self.tryInfo(start_try_ty).ok_ty;
+        const tag_name = try self.nameStoreMut().internRecordFieldLabel("tag");
+        const container_name = try self.nameStoreMut().internRecordFieldLabel("container");
+        const rest_name = try self.nameStoreMut().internRecordFieldLabel("rest");
+        const container_ty = self.recordFieldType(started_ty, container_name);
+        self.assertSameType(self.recordFieldType(started_ty, tag_name), str_ty, "parse_tag_start tag name was not Str");
+        self.assertSameType(self.recordFieldType(started_ty, rest_name), state_ty, "parse_tag_start rest differed from the parser's state type");
+        const position = ParseTagPosition{
+            .cursor = cursor,
+            .encoding_expr = encoding_expr,
+            .encoding_ty = encoding_ty,
+            .container = .{ .local = try self.addLocal(self.builder.symbols.fresh(), container_ty), .ty = container_ty },
+            .state = .{ .local = try self.addLocal(self.builder.symbols.fresh(), state_ty), .ty = state_ty },
+            .state_try_ty = try self.tryTypeLike(ret_ty, state_ty, self.tryInfo(ret_ty).err_ty),
+            .ret_ty = ret_ty,
+            .precomputed_plan = precomputed_plan,
+        };
+        const tag_local = try self.addLocal(self.builder.symbols.fresh(), str_ty);
+
+        const tags = switch (shapeContent(self.typeStore(), union_ty)) {
+            .tag_union => |span| try GuardedList.dupe(self.allocator, Type.Tag, self.typeStore().tagSpan(span)),
+            .primitive, .named, .record, .tuple, .list, .box, .func, .erased, .zst, .hole => Common.invariant("tag-union parser requested for another shape"),
+        };
+        defer self.allocator.free(tags);
+        if (@import("builtin").mode == .debug) {
+            const has_payloads = for (tags) |tag| {
+                if (tag.payloads.len != 0) break true;
+            } else false;
+            if (!has_payloads) try self.debugMarkSkippedFormatCall(.parser, codec_protocol.parse_tag_payload, cursor);
+            if (tags.len == 0) try self.debugMarkSkippedFormatCall(.parser, codec_protocol.parse_tag_end, cursor);
+        }
+
+        var body = try self.tryErr(ret_ty, try self.unknownTagError(
+            cursor,
+            encoding_expr,
+            try self.localExpr(tag_local, str_ty),
+            self.tryInfo(ret_ty).err_ty,
+        ));
+        var index = tags.len;
+        while (index > 0) {
+            index -= 1;
+            const matched = try self.lowerParseSelectedTag(union_ty, tags[index], position);
+            body = try self.ifExpr(try self.parseTagExactMatch(tag_local, str_ty, tags[index]), matched, body, ret_ty);
+        }
+
+        const started_local = try self.addLocal(self.builder.symbols.fresh(), started_ty);
+        const fields = [_]DraftRecordDestruct{
+            .{ .name = container_name, .pattern = try self.bindPat(position.container.local, container_ty) },
+            .{ .name = rest_name, .pattern = try self.bindPat(position.state.local, state_ty) },
+            .{ .name = tag_name, .pattern = try self.bindPat(tag_local, str_ty) },
+        };
+        body = try self.addExpr(.{ .ty = ret_ty, .data = .{ .let_ = .{
+            .bind = try self.addPat(.{ .ty = started_ty, .data = .{ .record = try self.addRecordDestructSpan(&fields) } }),
+            .value = try self.localExpr(started_local, started_ty),
+            .rest = body,
+        } } });
+        const start_try = try self.lowerParsePreparedFormatCall(
+            prepared,
+            &.{ encoding_expr, state_expr },
+            &.{ encoding_ty, state_ty },
+            start_try_ty,
+        );
+        return try self.sequenceTry(start_try, start_try_ty, started_local, body, ret_ty);
+    }
+
+    /// What reading a selected tag's payloads needs: the container and state
+    /// the format's `parse_tag_start` returned, and the enclosing parser's
+    /// encoding, result, and plan.
+    const ParseTagPosition = struct {
+        cursor: CheckedCodecCursor,
+        encoding_expr: DraftExprId,
+        encoding_ty: Type.TypeId,
+        container: BodyTypedLocal,
+        state: BodyTypedLocal,
+        state_try_ty: Type.TypeId,
+        ret_ty: Type.TypeId,
+        precomputed_plan: ?*const ParserPrecomputedPlan,
+    };
+
+    /// Read the payloads of `tag`, whose name was read, and end the value. The
+    /// expression nests each step in the one before it, so it is built from the
+    /// last step outwards.
+    fn lowerParseSelectedTag(
+        self: *BodyContext,
+        union_ty: Type.TypeId,
+        tag: Type.Tag,
+        position: ParseTagPosition,
+    ) Allocator.Error!DraftExprId {
+        const ret_ty = position.ret_ty;
+        const state_ty = position.state.ty;
+        const u64_ty = try self.primitiveType(.u64);
+        const value_name = try self.nameStoreMut().internRecordFieldLabel("value");
+        const rest_name = try self.nameStoreMut().internRecordFieldLabel("rest");
+        const payload_tys = try GuardedList.dupe(self.allocator, Type.TypeId, self.typeStore().span(tag.payloads));
+        defer self.allocator.free(payload_tys);
+        const payload_locals = try self.allocator.alloc(DraftLocalId, payload_tys.len);
+        defer self.allocator.free(payload_locals);
+        const payload_exprs = try self.allocator.alloc(DraftExprId, payload_tys.len);
+        defer self.allocator.free(payload_exprs);
+        // `states[i]` is the state payload `i` starts from, and the last one is
+        // the state the value ends from.
+        const states = try self.allocator.alloc(DraftLocalId, payload_tys.len + 1);
+        defer self.allocator.free(states);
+        states[0] = position.state.local;
+        for (payload_tys, payload_locals, payload_exprs, states[1..]) |payload_ty, *local, *expr, *state| {
+            local.* = try self.addLocal(self.builder.symbols.fresh(), payload_ty);
+            expr.* = try self.localExpr(local.*, payload_ty);
+            state.* = try self.addLocal(self.builder.symbols.fresh(), state_ty);
+        }
+
+        const ended_local = try self.addLocal(self.builder.symbols.fresh(), state_ty);
+        const end_try = try self.lowerParseFormatMethod(
+            codec_protocol.parse_tag_end,
+            &.{
+                position.encoding_expr,
+                try self.localExpr(position.container.local, position.container.ty),
+                try self.localExpr(states[payload_tys.len], state_ty),
+                try self.intLiteralExpr(@intCast(payload_tys.len), u64_ty),
+            },
+            &.{ position.encoding_ty, position.container.ty, state_ty, u64_ty },
+            position.cursor,
+            position.cursor,
+            position.state_try_ty,
+        );
+        const parsed = try self.parseResultOk(
+            ret_ty,
+            try self.tagUnionValue(union_ty, tag, payload_exprs),
+            try self.localExpr(ended_local, state_ty),
+            state_ty,
+        );
+        var body = try self.sequenceTry(end_try, position.state_try_ty, ended_local, parsed, ret_ty);
+
+        var index = payload_tys.len;
+        while (index > 0) {
+            index -= 1;
+            const payload_try_ty = try self.tryTypeLike(
+                ret_ty,
+                try self.parseResultOkType(payload_tys[index], state_ty),
+                self.tryInfo(ret_ty).err_ty,
+            );
+            const reached_local = try self.addLocal(self.builder.symbols.fresh(), state_ty);
+            const payload_try = try self.lowerParseShapeHelperCall(
+                payload_tys[index],
+                self.stepCursorTagPayload(position.cursor, tag.name, index),
+                false,
+                position.encoding_expr,
+                position.encoding_ty,
+                try self.localExpr(reached_local, state_ty),
+                state_ty,
+                payload_try_ty,
+                position.precomputed_plan,
+            );
+            body = try self.sequenceTryRecord(
+                payload_try,
+                payload_try_ty,
+                payload_locals[index],
+                value_name,
+                states[index + 1],
+                rest_name,
+                body,
+                ret_ty,
+            );
+            const reach_try = try self.lowerParseFormatMethod(
+                codec_protocol.parse_tag_payload,
+                &.{
+                    position.encoding_expr,
+                    try self.localExpr(position.container.local, position.container.ty),
+                    try self.localExpr(states[index], state_ty),
+                    try self.intLiteralExpr(@intCast(index), u64_ty),
+                    try self.intLiteralExpr(@intCast(payload_tys.len), u64_ty),
+                },
+                &.{ position.encoding_ty, position.container.ty, state_ty, u64_ty, u64_ty },
+                position.cursor,
+                position.cursor,
+                position.state_try_ty,
+            );
+            body = try self.sequenceTry(reach_try, position.state_try_ty, reached_local, body, ret_ty);
+        }
+        return body;
+    }
+
+    /// The format's error for a tag name the parsed union does not have.
+    fn unknownTagError(
+        self: *BodyContext,
+        contract_cursor: CheckedCodecCursor,
+        encoding_expr: DraftExprId,
+        tag_name_expr: DraftExprId,
+        err_ty: Type.TypeId,
+    ) Allocator.Error!DraftExprId {
+        const prepared = try self.frozenFormatCodecCallSubjectFree(.parser, codec_protocol.unknown_tag, contract_cursor);
+        const method = functionShape(self.typeStore(), prepared.callable_ty, "unknown_tag target was not a function");
+        self.assertSameType(method.ret, err_ty, "unknown_tag returned a different format error");
+        return try self.addExpr(.{
+            .ty = err_ty,
+            .data = .{ .call_proc = .{
+                .callee = try self.draftProcCalleeForSlot(prepared.callee),
+                .args = try self.addExprSpan(&.{ encoding_expr, tag_name_expr }),
+                .captures = try self.methodTargetCaptureSpan(prepared.lookup),
+                .is_cold = true,
+            } },
+        });
     }
 
     fn lowerParseRecordFromState(
@@ -48930,332 +48938,6 @@ const BodyContext = struct {
         };
     }
 
-    fn lowerParseTagUnionDecode(
-        self: *BodyContext,
-        arg_tys: []const Type.TypeId,
-        ret_ty: Type.TypeId,
-        lowered_args: []const DraftExprId,
-    ) Allocator.Error!DraftExprId {
-        if (arg_tys.len != 2 or lowered_args.len != 2) Common.invariant("ParseTagUnionSpec.parse reached Monotype with an unexpected arity");
-        const ret_info = self.tryInfo(ret_ty);
-
-        const value_name = try self.nameStoreMut().internRecordFieldLabel("value");
-        const value_ty = self.recordFieldType(ret_info.ok_ty, value_name);
-        const tag_span = switch (shapeContent(self.typeStore(), value_ty)) {
-            .tag_union => |span| span,
-            // Derived parsers build a spec only over a tag union, so no spec
-            // over any other shape exists.
-            .primitive, .named, .record, .tuple, .list, .box, .func, .erased, .zst, .hole => return try self.zeroBranchMatchAtTypeCell(lowered_args[0], .{ .sealed = ret_ty }),
-        };
-        const spec_ty = arg_tys[0];
-        const spec_value = lowered_args[0];
-        const options_value = lowered_args[1];
-        const options_ty = arg_tys[1];
-        const key_ty = self.recordFieldType(options_ty, try self.nameStoreMut().internRecordFieldLabel("tag"));
-        const encoding_ty = self.recordFieldType(options_ty, try self.nameStoreMut().internRecordFieldLabel("encoding"));
-        const state_ty = self.recordFieldType(options_ty, try self.nameStoreMut().internRecordFieldLabel("state"));
-        const start_payloads_ty = self.recordFieldType(options_ty, try self.nameStoreMut().internRecordFieldLabel("start_payloads"));
-        const next_payload_ty = self.recordFieldType(options_ty, try self.nameStoreMut().internRecordFieldLabel("next_payload"));
-        const finish_payloads_ty = self.recordFieldType(options_ty, try self.nameStoreMut().internRecordFieldLabel("finish_payloads"));
-        const missing_ty = self.recordFieldType(options_ty, try self.nameStoreMut().internRecordFieldLabel("missing"));
-
-        const options_local = try self.addLocal(self.builder.symbols.fresh(), options_ty);
-        const key_value = try self.recordPayloadFieldAccess(options_local, options_ty, "tag");
-        const encoding_value = try self.recordPayloadFieldAccess(options_local, options_ty, "encoding");
-        const slot_value = try self.recordPayloadFieldAccess(options_local, options_ty, "state");
-        const start_payloads_value = try self.recordPayloadFieldAccess(options_local, options_ty, "start_payloads");
-        const next_payload_value = try self.recordPayloadFieldAccess(options_local, options_ty, "next_payload");
-        const finish_payloads_value = try self.recordPayloadFieldAccess(options_local, options_ty, "finish_payloads");
-        const missing_value = try self.recordPayloadFieldAccess(options_local, options_ty, "missing");
-
-        const key_local = try self.addLocal(self.builder.symbols.fresh(), key_ty);
-        const encoding_local = try self.addLocal(self.builder.symbols.fresh(), encoding_ty);
-        const slot_local = try self.addLocal(self.builder.symbols.fresh(), state_ty);
-        const start_payloads_local = try self.addLocal(self.builder.symbols.fresh(), start_payloads_ty);
-        const next_payload_local = try self.addLocal(self.builder.symbols.fresh(), next_payload_ty);
-        const finish_payloads_local = try self.addLocal(self.builder.symbols.fresh(), finish_payloads_ty);
-        const missing_local = try self.addLocal(self.builder.symbols.fresh(), missing_ty);
-        const tags = try GuardedList.dupe(self.allocator, Type.Tag, self.typeStore().tagSpan(tag_span));
-        defer self.allocator.free(tags);
-
-        // A spec over a tag union with a payload is the generated
-        // representation, whose fields hold the payload parsers.
-        const has_payloads = for (tags) |tag| {
-            if (self.typeStore().span(tag.payloads).len != 0) break true;
-        } else false;
-        const spec_backing: ?BodyTypedLocal = if (has_payloads) blk: {
-            const named = switch (self.typeStore().get(spec_ty)) {
-                .named => |named| named,
-                .primitive, .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst, .hole => Common.invariant("ParseTagUnionSpec.parse spec was not a named type"),
-            };
-            const backing = named.backing.get() orelse Common.invariant("ParseTagUnionSpec.parse spec had no backing");
-            if (backing.authority != .generated_private) Common.invariant("ParseTagUnionSpec.parse spec over a closed tag union was not the generated representation");
-            break :blk .{ .local = try self.addLocal(self.builder.symbols.fresh(), backing.ty), .ty = backing.ty };
-        } else null;
-        var body = try self.unknownDecodedTagErr(ret_ty, missing_local, missing_ty);
-        var index = tags.len;
-        while (index > 0) {
-            index -= 1;
-            const tag_expr = try self.decodedTagUnionValue(
-                tags[index],
-                value_ty,
-                ret_ty,
-                encoding_local,
-                encoding_ty,
-                slot_local,
-                state_ty,
-                start_payloads_local,
-                start_payloads_ty,
-                next_payload_local,
-                next_payload_ty,
-                finish_payloads_local,
-                finish_payloads_ty,
-                spec_backing,
-            );
-            const cond = try self.parseTagExactMatch(key_local, key_ty, tags[index]);
-            body = try self.ifExpr(cond, tag_expr, body, ret_ty);
-        }
-
-        body = try self.wrapLet(missing_local, missing_ty, missing_value, body, ret_ty);
-        body = try self.wrapLet(finish_payloads_local, finish_payloads_ty, finish_payloads_value, body, ret_ty);
-        body = try self.wrapLet(next_payload_local, next_payload_ty, next_payload_value, body, ret_ty);
-        body = try self.wrapLet(start_payloads_local, start_payloads_ty, start_payloads_value, body, ret_ty);
-        body = try self.wrapLet(slot_local, state_ty, slot_value, body, ret_ty);
-        body = try self.wrapLet(encoding_local, encoding_ty, encoding_value, body, ret_ty);
-        body = try self.wrapLet(key_local, key_ty, key_value, body, ret_ty);
-        body = try self.wrapLet(options_local, options_ty, options_value, body, ret_ty);
-        if (spec_backing) |backing| {
-            const spec_local = try self.addLocal(self.builder.symbols.fresh(), spec_ty);
-            const spec_pat = try self.addPat(.{
-                .ty = spec_ty,
-                .data = .{ .nominal = try self.bindPat(backing.local, backing.ty) },
-            });
-            const branch = DraftBranch{ .pat = spec_pat, .body = body };
-            const matched = try self.addExpr(.{ .ty = ret_ty, .data = .{ .match_ = .{
-                .scrutinee = try self.localExpr(spec_local, spec_ty),
-                .branches = try self.addBranchSpan(&[_]DraftBranch{branch}),
-            } } });
-            return try self.wrapLet(spec_local, spec_ty, spec_value, matched, ret_ty);
-        }
-        return try self.wrapWildcardLet(arg_tys[0], spec_value, body, ret_ty);
-    }
-
-    fn decodedTagUnionValue(
-        self: *BodyContext,
-        tag: Type.Tag,
-        union_ty: Type.TypeId,
-        ret_ty: Type.TypeId,
-        encoding_local: DraftLocalId,
-        encoding_ty: Type.TypeId,
-        slot_local: DraftLocalId,
-        slot_ty: Type.TypeId,
-        start_payloads_local: DraftLocalId,
-        start_payloads_ty: Type.TypeId,
-        next_payload_local: DraftLocalId,
-        next_payload_ty: Type.TypeId,
-        finish_payloads_local: DraftLocalId,
-        finish_payloads_ty: Type.TypeId,
-        spec_backing: ?BodyTypedLocal,
-    ) Allocator.Error!DraftExprId {
-        const ret_info = self.tryInfo(ret_ty);
-        const payload_tys = try GuardedList.dupe(self.allocator, Type.TypeId, self.typeStore().span(tag.payloads));
-        defer self.allocator.free(payload_tys);
-        const payload_locals = try self.allocator.alloc(DraftLocalId, payload_tys.len);
-        defer self.allocator.free(payload_locals);
-        for (payload_tys, 0..) |payload_ty, index| {
-            payload_locals[index] = try self.addLocal(self.builder.symbols.fresh(), payload_ty);
-        }
-        const boundary_try_ty = try self.tryTypeLike(ret_ty, slot_ty, ret_info.err_ty);
-        const u64_ty = try self.primitiveType(.u64);
-        const count_expr = try self.intLiteralExpr(@intCast(payload_tys.len), u64_ty);
-        self.assertTagPayloadBoundaryType(start_payloads_ty, &.{ slot_ty, u64_ty }, boundary_try_ty);
-        self.assertTagPayloadBoundaryType(next_payload_ty, &.{ slot_ty, u64_ty, u64_ty }, boundary_try_ty);
-        self.assertTagPayloadBoundaryType(finish_payloads_ty, &.{ slot_ty, u64_ty }, boundary_try_ty);
-
-        const started_try = try self.addExpr(.{
-            .ty = boundary_try_ty,
-            .data = .{ .call_value = .{
-                .callee = try self.localExpr(start_payloads_local, start_payloads_ty),
-                .args = try self.addExprSpan(&[_]DraftExprId{
-                    try self.localExpr(slot_local, slot_ty),
-                    count_expr,
-                }),
-            } },
-        });
-        const started_local = try self.addLocal(self.builder.symbols.fresh(), slot_ty);
-        const body = try self.decodedTagPayloadsFromState(
-            tag,
-            union_ty,
-            ret_ty,
-            encoding_local,
-            encoding_ty,
-            try self.localExpr(started_local, slot_ty),
-            slot_ty,
-            payload_tys,
-            payload_locals,
-            0,
-            next_payload_local,
-            next_payload_ty,
-            finish_payloads_local,
-            finish_payloads_ty,
-            count_expr,
-            boundary_try_ty,
-            spec_backing,
-        );
-        return try self.sequenceTry(started_try, boundary_try_ty, started_local, body, ret_ty);
-    }
-
-    fn assertTagPayloadBoundaryType(
-        self: *BodyContext,
-        fn_ty: Type.TypeId,
-        expected_args: []const Type.TypeId,
-        expected_ret: Type.TypeId,
-    ) void {
-        const fn_shape = functionShape(self.typeStore(), fn_ty, "tag payload boundary was not a function");
-        const args = self.typeStore().span(fn_shape.args);
-        if (args.len != expected_args.len) Common.invariant("tag payload boundary had an unexpected arity");
-        for (expected_args, 0..) |expected, index| {
-            self.assertSameType(GuardedList.at(args, index), expected, "tag payload boundary argument type differed from expected type");
-        }
-        self.assertSameType(fn_shape.ret, expected_ret, "tag payload boundary return type differed from expected type");
-    }
-
-    fn decodedTagPayloadsFromState(
-        self: *BodyContext,
-        tag: Type.Tag,
-        union_ty: Type.TypeId,
-        ret_ty: Type.TypeId,
-        encoding_local: DraftLocalId,
-        encoding_ty: Type.TypeId,
-        state_expr: DraftExprId,
-        state_ty: Type.TypeId,
-        payload_tys: []const Type.TypeId,
-        payload_locals: []const DraftLocalId,
-        payload_index: usize,
-        next_payload_local: DraftLocalId,
-        next_payload_ty: Type.TypeId,
-        finish_payloads_local: DraftLocalId,
-        finish_payloads_ty: Type.TypeId,
-        count_expr: DraftExprId,
-        boundary_try_ty: Type.TypeId,
-        spec_backing: ?BodyTypedLocal,
-    ) Allocator.Error!DraftExprId {
-        if (payload_index == payload_tys.len) {
-            const payloads = try self.allocator.alloc(DraftExprId, payload_tys.len);
-            defer self.allocator.free(payloads);
-            for (payload_tys, 0..) |payload_ty, index| {
-                payloads[index] = try self.localExpr(payload_locals[index], payload_ty);
-            }
-            const tag_expr = try self.tagUnionValue(union_ty, tag, payloads);
-            const finished_try = try self.addExpr(.{
-                .ty = boundary_try_ty,
-                .data = .{ .call_value = .{
-                    .callee = try self.localExpr(finish_payloads_local, finish_payloads_ty),
-                    .args = try self.addExprSpan(&[_]DraftExprId{ state_expr, count_expr }),
-                } },
-            });
-            const finished_local = try self.addLocal(self.builder.symbols.fresh(), state_ty);
-            const finished = try self.parseResultOk(ret_ty, tag_expr, try self.localExpr(finished_local, state_ty), state_ty);
-            return try self.sequenceTry(finished_try, boundary_try_ty, finished_local, finished, ret_ty);
-        }
-
-        const ret_info = self.tryInfo(ret_ty);
-        const payload_ty = payload_tys[payload_index];
-        const payload_ok_ty = try self.parseResultOkType(payload_ty, state_ty);
-        const payload_try_ty = try self.tryTypeLike(ret_ty, payload_ok_ty, ret_info.err_ty);
-        // The spec's own payload parser parses the payload.
-        const backing = spec_backing orelse Common.invariant("tag payload decoding had no spec backing");
-        const parser_field = try self.parseTagUnionSpecPayloadField(tag.name, payload_index);
-        const parser_ty = self.recordFieldType(backing.ty, parser_field);
-        self.assertSameType(
-            functionShape(self.typeStore(), parser_ty, "generated tag-union spec payload parser was not a function").ret,
-            payload_try_ty,
-            "generated tag-union spec payload parser result differed from the decoded payload result",
-        );
-        const payload_parser = try self.addFieldAccessExpr(
-            try self.localExpr(backing.local, backing.ty),
-            parser_field,
-            parser_ty,
-        );
-        const payload_try = try self.addExpr(.{
-            .ty = payload_try_ty,
-            .data = .{ .call_value = .{
-                .callee = payload_parser,
-                .args = try self.addExprSpan(&[_]DraftExprId{
-                    state_expr,
-                    try self.localExpr(encoding_local, encoding_ty),
-                }),
-            } },
-        });
-        const rest_local = try self.addLocal(self.builder.symbols.fresh(), state_ty);
-        const rest_expr = try self.localExpr(rest_local, state_ty);
-        const next_body = if (payload_index + 1 < payload_tys.len) blk: {
-            const u64_ty = try self.primitiveType(.u64);
-            const next_try = try self.addExpr(.{
-                .ty = boundary_try_ty,
-                .data = .{ .call_value = .{
-                    .callee = try self.localExpr(next_payload_local, next_payload_ty),
-                    .args = try self.addExprSpan(&[_]DraftExprId{
-                        rest_expr,
-                        try self.intLiteralExpr(@intCast(payload_index + 1), u64_ty),
-                        count_expr,
-                    }),
-                } },
-            });
-            const next_local = try self.addLocal(self.builder.symbols.fresh(), state_ty);
-            const body = try self.decodedTagPayloadsFromState(
-                tag,
-                union_ty,
-                ret_ty,
-                encoding_local,
-                encoding_ty,
-                try self.localExpr(next_local, state_ty),
-                state_ty,
-                payload_tys,
-                payload_locals,
-                payload_index + 1,
-                next_payload_local,
-                next_payload_ty,
-                finish_payloads_local,
-                finish_payloads_ty,
-                count_expr,
-                boundary_try_ty,
-                spec_backing,
-            );
-            break :blk try self.sequenceTry(next_try, boundary_try_ty, next_local, body, ret_ty);
-        } else try self.decodedTagPayloadsFromState(
-            tag,
-            union_ty,
-            ret_ty,
-            encoding_local,
-            encoding_ty,
-            rest_expr,
-            state_ty,
-            payload_tys,
-            payload_locals,
-            payload_index + 1,
-            next_payload_local,
-            next_payload_ty,
-            finish_payloads_local,
-            finish_payloads_ty,
-            count_expr,
-            boundary_try_ty,
-            spec_backing,
-        );
-        const value_name = try self.nameStoreMut().internRecordFieldLabel("value");
-        const rest_name = try self.nameStoreMut().internRecordFieldLabel("rest");
-        return try self.sequenceTryRecord(
-            payload_try,
-            payload_try_ty,
-            payload_locals[payload_index],
-            value_name,
-            rest_local,
-            rest_name,
-            next_body,
-            ret_ty,
-        );
-    }
-
     fn tagUnionValue(
         self: *BodyContext,
         ret_ty: Type.TypeId,
@@ -49278,22 +48960,13 @@ const BodyContext = struct {
         });
     }
 
-    fn unknownDecodedTagErr(
-        self: *BodyContext,
-        ret_ty: Type.TypeId,
-        missing_local: DraftLocalId,
-        missing_ty: Type.TypeId,
-    ) Allocator.Error!DraftExprId {
-        return try self.tryErr(ret_ty, try self.localExpr(missing_local, missing_ty));
-    }
-
     fn parseTagExactMatch(
         self: *BodyContext,
         key_local: DraftLocalId,
         key_ty: Type.TypeId,
         tag: Type.Tag,
     ) Allocator.Error!DraftExprId {
-        if (!self.typeHasBuiltinOwner(key_ty, .str)) Common.invariant("ParseTagUnionSpec.parse key was not Str");
+        if (!self.typeHasBuiltinOwner(key_ty, .str)) Common.invariant("a parsed tag name was not Str");
         const tag_text = self.nameStore().tagLabelText(tag.name);
         const tag_expr = try self.stringExpr(tag_text, key_ty);
         const key_expr = try self.localExpr(key_local, key_ty);
@@ -53720,18 +53393,6 @@ const BodyContext = struct {
             true,
             str_ty,
         );
-
-        const saved_codec_source_fn_ty = self.generated_codec_source_fn_ty;
-        const saved_codec_source_expr = self.generated_codec_source_expr;
-        const saved_codec_lambda_index = self.generated_codec_lambda_index;
-        self.generated_codec_source_fn_ty = boundary.fn_value.source_fn_ty;
-        self.generated_codec_source_expr = runtime.expr;
-        self.generated_codec_lambda_index = 0;
-        defer {
-            self.generated_codec_source_fn_ty = saved_codec_source_fn_ty;
-            self.generated_codec_source_expr = saved_codec_source_expr;
-            self.generated_codec_lambda_index = saved_codec_lambda_index;
-        }
 
         const body = blk: {
             var capture_tys = std.ArrayList(Type.TypeId).empty;
@@ -61670,18 +61331,6 @@ const BodyContext = struct {
             str_ty,
         );
 
-        const saved_codec_source_fn_ty = self.generated_codec_source_fn_ty;
-        const saved_codec_source_expr = self.generated_codec_source_expr;
-        const saved_codec_lambda_index = self.generated_codec_lambda_index;
-        self.generated_codec_source_fn_ty = plan.callable_ty;
-        self.generated_codec_source_expr = dispatchPlanExpr(plan);
-        self.generated_codec_lambda_index = 0;
-        defer {
-            self.generated_codec_source_fn_ty = saved_codec_source_fn_ty;
-            self.generated_codec_source_expr = saved_codec_source_expr;
-            self.generated_codec_lambda_index = saved_codec_lambda_index;
-        }
-
         const parsed = blk: {
             var capture_tys = std.ArrayList(Type.TypeId).empty;
             defer capture_tys.deinit(self.allocator);
@@ -61781,19 +61430,8 @@ const BodyContext = struct {
 
         const runtime_source_fn_key = generatedCodecRuntimeKey("roc.generated_structural_encoder_for_runtime", self.current_fn_key, dispatchPlanExpr(plan));
         const saved_current_fn_key = self.current_fn_key;
-        const saved_codec_source_fn_ty = self.generated_codec_source_fn_ty;
-        const saved_codec_source_expr = self.generated_codec_source_expr;
-        const saved_codec_lambda_index = self.generated_codec_lambda_index;
         self.current_fn_key = runtime_source_fn_key;
-        self.generated_codec_source_fn_ty = plan.callable_ty;
-        self.generated_codec_source_expr = dispatchPlanExpr(plan);
-        self.generated_codec_lambda_index = 0;
-        defer {
-            self.current_fn_key = saved_current_fn_key;
-            self.generated_codec_source_fn_ty = saved_codec_source_fn_ty;
-            self.generated_codec_source_expr = saved_codec_source_expr;
-            self.generated_codec_lambda_index = saved_codec_lambda_index;
-        }
+        defer self.current_fn_key = saved_current_fn_key;
 
         const encoded = blk: {
             var capture_tys = std.ArrayList(Type.TypeId).empty;
@@ -63167,40 +62805,6 @@ const BodyContext = struct {
         } });
     }
 
-    /// A lambda a generated parser or encoder body builds and hands to a
-    /// format method: an encoder's element, field, and payload callbacks, and a
-    /// tag-union spec's payload parsers. It belongs to the codec runtime whose
-    /// body is being generated.
-    fn lowerGeneratedCodecCallbackLambda(
-        self: *BodyContext,
-        kind: CodecKind,
-        lambda_ty: Type.TypeId,
-        args: []const BodyTypedLocal,
-        body: DraftExprId,
-    ) Allocator.Error!DraftExprId {
-        const source_fn_ty = self.generated_codec_source_fn_ty orelse
-            Common.invariant("generated codec callback requested outside generated codec lowering");
-        const source_expr = self.generated_codec_source_expr orelse
-            Common.invariant("generated codec callback source expression was missing");
-        const lambda_index = self.generated_codec_lambda_index;
-        self.generated_codec_lambda_index += 1;
-        const fn_id = try self.addFn(.{
-            .fn_def = switch (kind) {
-                .parser => .{ .parser_runtime = .{ .owner = self.owner_template, .expr = source_expr } },
-                .encoder => .{ .encoder_for_runtime = .{ .owner = self.owner_template, .expr = source_expr } },
-            },
-            .source_fn_ty = source_fn_ty,
-            .source_fn_key = generatedCodecCallbackKey(kind, self.current_fn_key, source_expr, lambda_index),
-            .mono_fn_ty = lambda_ty,
-            .evidence_digest = Ast.fnEvidenceDigest(.{}, &.{}, null),
-        });
-        return try self.addExpr(.{ .ty = lambda_ty, .data = .{ .lambda = .{
-            .fn_id = .{ .draft = fn_id },
-            .args = try self.addTypedLocalSpan(args),
-            .body = body,
-        } } });
-    }
-
     fn lowerEncodeUnitTagDictKeyToString(
         self: *BodyContext,
         tags_span: Type.Span,
@@ -64061,6 +63665,17 @@ const BodyContext = struct {
         }
     }
 
+    /// Note that nothing may call the format method `method_name` at `cursor`.
+    fn debugMarkSkippedFormatCall(
+        self: *BodyContext,
+        kind: CodecKind,
+        method_name: []const u8,
+        cursor: CheckedCodecCursor,
+    ) Allocator.Error!void {
+        const prepared_calls = self.frozen_codec_calls orelse return;
+        _ = try prepared_calls.formatCall(self.allocator, kind, method_name, cursor.contract_view, cursor.contract_derivation, cursor, .skip);
+    }
+
     fn debugMarkSkippedEncoderTagPayloads(
         self: *BodyContext,
         union_cursor: CheckedCodecCursor,
@@ -64340,10 +63955,6 @@ const BodyContext = struct {
         return added;
     }
 
-    /// `ParseTagUnionSpec.parse` decodes only the selected tag's payloads; the
-    /// enclosing format method has already consumed the tag name. Preparing a
-    /// full tag-union parser here would re-enter the same format method before
-    /// the current synthetic parser is registered.
     fn sealedPreparedCodecCallsForBoundary(
         self: *BodyContext,
         boundary_expr: DraftExprId,
@@ -65654,74 +65265,6 @@ const BodyContext = struct {
         }
     }
 
-    /// Where a spec backing's payload parser results find the builtin `Try`:
-    /// a `Try` node to copy, or the module declaring `Try` and
-    /// `ParseTagUnionSpec`, whose declaration the first result instantiates.
-    const CodecTrySource = union(enum) {
-        template: NodeId,
-        declaration: ModuleView,
-    };
-
-    /// The generated backing of `ParseTagUnionSpec(shape, encoding, state,
-    /// err)` over the shape's closed tag row `tags`: one payload parser per
-    /// payload of each tag, of type `state, encoding -> Try({ value : payload,
-    /// rest : state }, err)`, labelled by `parseTagUnionSpecPayloadField`. It
-    /// is a function of the arguments alone.
-    fn generatedParseTagUnionSpecBackingNode(
-        self: *BodyContext,
-        tags: []const InstTag,
-        args: []const NodeId,
-        try_source: CodecTrySource,
-    ) Allocator.Error!NodeId {
-        if (args.len != 4) Common.invariant("ParseTagUnionSpec did not have four arguments");
-        const encoding_node = args[1];
-        const state_node = args[2];
-        const err_node = args[3];
-        const value_name = try self.nameStoreMut().internRecordFieldLabel("value");
-        const rest_name = try self.nameStoreMut().internRecordFieldLabel("rest");
-        var source = try_source;
-        var fields = std.ArrayList(InstField).empty;
-        defer fields.deinit(self.allocator);
-        for (tags) |tag| {
-            for (tag.payloads, 0..) |payload, index| {
-                const ok_node = try self.graphClosedRecord(&.{
-                    .{ .name = rest_name, .ty = state_node, .default = .none },
-                    .{ .name = value_name, .ty = payload, .default = .none },
-                });
-                const try_node = switch (source) {
-                    .template => |template| try self.graphTryLike(template, ok_node, err_node),
-                    .declaration => |builtin_view| blk: {
-                        const instantiated = (try self.runInst(.{ .decl_backing = try self.boxInstTask(InstDeclBackingTask, .{
-                            .source = .{
-                                .view = builtin_view,
-                                .declaration = builtin_view.types.builtinNominalDeclaration(.try_) orelse
-                                    Common.invariant("the module declaring ParseTagUnionSpec declared no Try"),
-                            },
-                            .args = try self.graph.arena().dupe(NodeId, &.{ ok_node, err_node }),
-                            .root = true,
-                        }) })).get(.node);
-                        source = .{ .template = instantiated };
-                        break :blk instantiated;
-                    },
-                };
-                try fields.append(self.allocator, .{
-                    .name = try self.parseTagUnionSpecPayloadField(tag.name, index),
-                    .ty = try self.graphFunctionNode(&.{ state_node, encoding_node }, try_node),
-                    .default = .none,
-                });
-            }
-        }
-        return try self.graphClosedRecord(fields.items);
-    }
-
-    /// The label of the spec backing field holding the parser of payload
-    /// `index` of tag `tag`. The fixed-width index keeps every label distinct.
-    fn parseTagUnionSpecPayloadField(self: *BodyContext, tag: names.TagNameId, index: usize) Allocator.Error!names.RecordFieldNameId {
-        const label = try std.fmt.allocPrint(self.allocator, "payload_{s}_{d:0>20}", .{ self.nameStore().tagLabelText(tag), index });
-        defer self.allocator.free(label);
-        return try self.nameStoreMut().internRecordFieldLabel(label);
-    }
-
     fn cloneGraphNamedWithBackingAuthority(
         self: *BodyContext,
         template_node: NodeId,
@@ -65938,7 +65481,8 @@ const BodyContext = struct {
         return true;
     }
 
-    fn prepareParseTagUnionCodecCall(
+    /// Request the format methods that read a tag union.
+    fn prepareParseTagFormatCodecCalls(
         self: *BodyContext,
         boundary_expr: DraftExprId,
         shape_node: NodeId,
@@ -65946,56 +65490,53 @@ const BodyContext = struct {
         boundary_callable_node: NodeId,
     ) Allocator.Error!bool {
         const encoding_node, const state_node, const outer_result = try self.parserBoundaryNodes(boundary_callable_node);
+        const rest_name = try self.nameStoreMut().internRecordFieldLabel("rest");
+        var added = false;
 
-        const exact = try self.requiredGeneratedCodecTarget("parse_tag_union", subject_cursor);
-        const lookup = exact.lookup;
-        if (self.preparedRequiredCodecCallExists(boundary_expr, .parser, exact)) return false;
-
-        const target_node = exact.callable_node;
-        const target = try self.graph.functionNodes(target_node);
-        if (target.args.len != 3) Common.invariant("parse_tag_union target did not have three arguments");
-        try relateRequestComponent(self.graph, target.args[0], encoding_node);
-        try relateRequestComponent(self.graph, target.args[2], state_node);
-        const target_result = try self.graphParserResultNodes(target.ret);
-        try relateRequestComponent(self.graph, target_result.value, shape_node);
-        try relateRequestComponent(self.graph, target_result.rest, outer_result.rest);
-        try relateRequestComponent(self.graph, target_result.err, outer_result.err);
-
-        const spec_args = [_]NodeId{ target_result.value, encoding_node, state_node, target_result.err };
-        const private_spec = try self.cloneGraphNamedWithGeneratedBacking(
-            target.args[1],
-            &spec_args,
-            try self.generatedParseTagUnionSpecBackingNode(
-                (try self.graph.codecShapeTagRow(target_result.value, .open)) orelse
-                    Common.invariant("a derived parser's tag-union subject was not a closed tag union"),
-                &spec_args,
-                .{ .template = target.ret },
-            ),
+        const start = try self.requiredGeneratedCodecTarget(codec_protocol.parse_tag_start, subject_cursor);
+        const start_fn = try self.graph.functionNodes(start.callable_node);
+        if (start_fn.args.len != 2) Common.invariant("parse_tag_start target did not have two arguments");
+        try relateRequestComponent(self.graph, start_fn.args[0], encoding_node);
+        try relateRequestComponent(self.graph, start_fn.args[1], state_node);
+        const started = try self.graphTryPayloads(start_fn.ret);
+        try self.relateParserErrorInjection(started.err, outer_result.err);
+        try relateRequestComponent(self.graph, try self.graph.recordFieldNode(started.ok, rest_name), state_node);
+        const container_node = try self.graph.recordFieldNode(
+            started.ok,
+            try self.nameStoreMut().internRecordFieldLabel("container"),
         );
-        const request_node = try functionRequestNode(
-            self.graph,
-            target_node,
-            &.{ encoding_node, private_spec, state_node },
-            target.ret,
-        );
-        const callee = try self.methodTargetCalleeAtNodeForCodec(lookup, request_node, exact.evidence_source, exact.anchor);
-        try self.draft.prepared_codec_calls.append(self.allocator, .{
-            .boundary_expr = boundary_expr,
-            .kind = .parser,
-            .method_name = exact.method_name,
-            .method_role = exact.method_role,
-            .subject_bearing = exact.subject_bearing,
-            .contract_module_view = exact.anchor.view,
-            .contract_view = exact.anchor.view.key.bytes,
-            .contract_derivation = exact.anchor.derivation,
-            .checked_subject_ty = exact.checked_subject_ty,
-            .dict_key_route = exact.dict_key_route,
-            .shape_node = shape_node,
-            .lookup = lookup,
-            .callable_node = request_node,
-            .callee = try self.preparedCallee(callee),
-        });
-        return true;
+        if (!self.preparedRequiredCodecCallExists(boundary_expr, .parser, start)) {
+            try self.appendPreparedRequiredCodecCall(boundary_expr, .parser, shape_node, start);
+            added = true;
+        }
+
+        const u64_node = try self.graph.newNode(.{ .primitive = .u64 });
+        for ([_][]const u8{ codec_protocol.parse_tag_payload, codec_protocol.parse_tag_end }) |method_name| {
+            const exact = try self.requiredGeneratedCodecTarget(method_name, subject_cursor);
+            const target = try self.graph.functionNodes(exact.callable_node);
+            if (target.args.len < 4) Common.invariant("a tag payload format target had too few arguments");
+            try relateRequestComponent(self.graph, target.args[0], encoding_node);
+            try relateRequestComponent(self.graph, target.args[1], container_node);
+            try relateRequestComponent(self.graph, target.args[2], state_node);
+            for (target.args[3..]) |count_arg| try relateRequestComponent(self.graph, count_arg, u64_node);
+            const reached = try self.graphTryPayloads(target.ret);
+            try self.relateParserErrorInjection(reached.err, outer_result.err);
+            try relateRequestComponent(self.graph, reached.ok, state_node);
+            if (self.preparedRequiredCodecCallExists(boundary_expr, .parser, exact)) continue;
+            try self.appendPreparedRequiredCodecCall(boundary_expr, .parser, shape_node, exact);
+            added = true;
+        }
+
+        const unknown = try self.requiredGeneratedCodecTarget(codec_protocol.unknown_tag, null);
+        if (!self.preparedRequiredCodecCallExists(boundary_expr, .parser, unknown)) {
+            const target = try self.graph.functionNodes(unknown.callable_node);
+            if (target.args.len != 2) Common.invariant("unknown_tag target did not have two arguments");
+            try relateRequestComponent(self.graph, target.args[0], encoding_node);
+            try relateRequestComponent(self.graph, target.ret, outer_result.err);
+            try self.appendPreparedRequiredCodecCall(boundary_expr, .parser, shape_node, unknown);
+            added = true;
+        }
+        return added;
     }
 
     fn graphErrorIsExactUnitTag(
@@ -66164,7 +65705,7 @@ const BodyContext = struct {
             .f32 => prefix ++ "f32",
             .f64 => prefix ++ "f64",
             .dec => prefix ++ "dec",
-            .list, .box, .dict, .set, .fields, .field, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .parse_tag_union_spec, .crypto_sha256_digest, .crypto_sha256_hasher, .crypto_blake3_digest, .crypto_blake3_hasher, .iter, .stream => null,
+            .list, .box, .dict, .set, .fields, .field, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .crypto_sha256_digest, .crypto_sha256_hasher, .crypto_blake3_digest, .crypto_blake3_hasher, .iter, .stream => null,
         };
     }
 
@@ -66796,7 +66337,7 @@ const BodyContext = struct {
                     added = try self.prepareCustomCodecCallsAtNode(boundary_expr, kind, named.args[1], value_cursor, false, boundary_callable_node, seen) or added;
                     return added;
                 },
-                .list, .box, .fields, .field, .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .parse_tag_union_spec, .crypto_sha256_digest, .crypto_sha256_hasher, .crypto_blake3_digest, .crypto_blake3_hasher, .iter, .stream => {},
+                .list, .box, .fields, .field, .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .crypto_sha256_digest, .crypto_sha256_hasher, .crypto_blake3_digest, .crypto_blake3_hasher, .iter, .stream => {},
             },
             .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .func, .tag_union, .record, .empty_tag_union, .empty_record, .erased, .zst, .hole => {},
         }
@@ -66910,7 +66451,7 @@ const BodyContext = struct {
             },
             .tag_union => {
                 added = switch (kind) {
-                    .parser => try self.prepareParseTagUnionCodecCall(
+                    .parser => try self.prepareParseTagFormatCodecCalls(
                         boundary_expr,
                         structural_node,
                         cursor,
@@ -75666,25 +75207,6 @@ fn generatedCodecRuntimeKey(
     return .{ .bytes = hasher.finalResult() };
 }
 
-fn generatedCodecCallbackKey(
-    kind: CodecKind,
-    current_fn_key: names.TypeDigest,
-    source_expr_id: CIR.Expr.Idx,
-    index: u64,
-) names.TypeDigest {
-    var hasher = TypeDigestHasher.init();
-    hasher.update(switch (kind) {
-        .parser => "roc.generated_structural_parser_callback",
-        .encoder => "roc.generated_structural_encoder_callback",
-    });
-    hasher.update(&current_fn_key.bytes);
-    var source_expr_bytes = std.mem.nativeToLittle(u32, @backingInt(source_expr_id));
-    hasher.update(std.mem.asBytes(&source_expr_bytes));
-    var index_bytes = std.mem.nativeToLittle(u64, index);
-    hasher.update(std.mem.asBytes(&index_bytes));
-    return .{ .bytes = hasher.finalResult() };
-}
-
 fn restoredConstFnContextKey(
     module_key: checked.ModuleId,
     fn_id: checked.ConstFnId,
@@ -76190,14 +75712,13 @@ fn nominalHasDeclarationBacking(nominal: checked.CheckedNominalType) bool {
 
 /// The codec types whose closed instances lower as their generated
 /// representation (design.md "Codec Representations").
-const CodecRepresentationKind = enum { field, fields, parse_tag_union_spec };
+const CodecRepresentationKind = enum { field, fields };
 
 fn codecRepresentationKind(nominal: *const checked.CheckedNominalType) ?CodecRepresentationKind {
     return switch (nominal.representation) {
         .builtin => |builtin| switch (checked.builtinRuntimeEncoding(builtin)) {
             .fields => .fields,
             .field => .field,
-            .parse_tag_union_spec => .parse_tag_union_spec,
             .primitive, .list, .box, .bool_tag_union, .try_nominal, .declared_backing => null,
         },
         .local_declaration, .imported_declaration, .local_box_payload_capability, .imported_box_payload_capability, .opaque_without_backing => null,
@@ -76205,13 +75726,11 @@ fn codecRepresentationKind(nominal: *const checked.CheckedNominalType) ?CodecRep
 }
 
 /// Whether a codec type over `shape` is its generated representation, which
-/// is a function of the shape alone once the shape is decided: a closed record
-/// for `FieldNames` and `FieldName`, a closed tag union for
-/// `ParseTagUnionSpec` (design.md "Codec Representations").
+/// is a function of the shape alone once the shape is decided to be a closed
+/// record (design.md "Codec Representations").
 fn codecRepresentationDecided(graph: *InstGraph, kind: CodecRepresentationKind, shape: NodeId) Allocator.Error!bool {
     return switch (kind) {
         .field, .fields => try graph.codecShapeRecordFields(shape, .open) != null,
-        .parse_tag_union_spec => try graph.codecShapeTagRow(shape, .open) != null,
     };
 }
 
@@ -76244,7 +75763,6 @@ fn builtinOwner(builtin: ?checked.CheckedBuiltinNominal) ?static_dispatch.Builti
         .box => .box,
         .dict => .dict,
         .set => .set,
-        .parse_tag_union_spec => .parse_tag_union_spec,
         .fields => .fields,
         .field => .field,
         .try_ => null,

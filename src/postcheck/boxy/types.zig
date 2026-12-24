@@ -1766,7 +1766,7 @@ pub const Converter = struct {
             .nominal => |nominal| switch (nominal.representation) {
                 .builtin => |builtin_nominal| switch (checked.builtinRuntimeEncoding(builtin_nominal)) {
                     .primitive => |prim| try self.store.primitive(prim),
-                    .bool_tag_union, .try_nominal, .list, .box, .declared_backing, .parse_tag_union_spec, .fields, .field => null,
+                    .bool_tag_union, .try_nominal, .list, .box, .declared_backing, .fields, .field => null,
                 },
                 .local_declaration, .imported_declaration, .local_box_payload_capability, .imported_box_payload_capability, .opaque_without_backing => null,
             },
@@ -2079,7 +2079,7 @@ pub const Converter = struct {
             .nominal => |nominal| {
                 if (nominal.representation == .builtin) switch (checked.builtinRuntimeEncoding(nominal.representation.builtin)) {
                     .primitive => |prim| return try self.store.primitive(prim),
-                    .bool_tag_union, .try_nominal, .list, .box, .declared_backing, .parse_tag_union_spec, .fields, .field => {},
+                    .bool_tag_union, .try_nominal, .list, .box, .declared_backing, .fields, .field => {},
                 };
                 return try self.nominalNode(module, nominal, args);
             },
@@ -2098,19 +2098,11 @@ pub const Converter = struct {
                         .box => return try self.store.intern(.{ .box = children[0] }),
                         .primitive => unreachable, // `leaf` answers primitive builtins
                         // Generated codecs' serialization evidence: a field
-                        // set is the list of its field handles, and a
-                        // tag-union spec is the callable that parses its
-                        // union. A field set or handle holds no argument
-                        // (`nominalHoldsArguments`), so it has no children.
+                        // set is the list of its field handles. Neither holds
+                        // an argument (`nominalHoldsArguments`), so it has no
+                        // children.
                         .fields => return try self.store.intern(.{ .list = try self.fieldHandle() }),
                         .field => return try self.fieldHandle(),
-                        .parse_tag_union_spec => {
-                            if (children.len != 4) invariant("a tag-union spec must carry shape, encoding, state, and error");
-                            // The spec uses the erased-callable representation.
-                            // Preserve its whole semantic contract here; codec
-                            // lowering supplies the options-record call signature.
-                            return try self.store.intern(.{ .function = .{ .args = children[1..], .ret = children[0], .effectful = false } });
-                        },
                         .bool_tag_union, .try_nominal, .declared_backing => {},
                     },
                     .local_declaration, .imported_declaration, .local_box_payload_capability, .imported_box_payload_capability, .opaque_without_backing => {},
@@ -3070,6 +3062,6 @@ pub fn nominalHoldsArguments(nominal: @FieldType(checked.CheckedTypePayload, "no
     };
     return switch (checked.builtinRuntimeEncoding(builtin_nominal)) {
         .fields, .field => false,
-        .primitive, .bool_tag_union, .try_nominal, .list, .box, .declared_backing, .parse_tag_union_spec => true,
+        .primitive, .bool_tag_union, .try_nominal, .list, .box, .declared_backing => true,
     };
 }

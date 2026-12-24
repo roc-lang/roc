@@ -32,6 +32,7 @@ const output_type_roots = @import("output_type_roots.zig");
 const dispatch_evidence = @import("dispatch_evidence.zig");
 const static_dispatch = @import("static_dispatch_registry.zig");
 const body_analyses = @import("body_analyses.zig");
+const codec_protocol = @import("codec_protocol.zig");
 
 const CIR = can.CIR;
 const ModuleEnv = can.ModuleEnv;
@@ -15723,7 +15724,6 @@ const BuiltinParseSpecDecl = enum {
     record_start,
     record_field,
     record_after_field,
-    tag_union,
 };
 
 fn builtinOriginModule(self: *const Self) base.ModuleIdentity.Idx {
@@ -15829,37 +15829,6 @@ fn sourceDeclForBuiltinNominal(self: *const Self, decl: BuiltinNominalDecl) u32 
 
     const stmt_idx = self.findLocalTypeDeclByName(self.builtinNominalIdent(decl)) orelse {
         base.invariant("type checker invariant violated: Builtin.{s} declaration not found while checking Builtin", .{builtinNominalLabel(decl)});
-    };
-    self.debugAssertSourceDeclKind(@backingInt(stmt_idx), .nominal);
-    return @backingInt(stmt_idx);
-}
-
-fn sourceDeclForBuiltinParseSpec(self: *const Self, decl: BuiltinParseSpecDecl) u32 {
-    if (!self.isCheckingBuiltinModuleDirectly() and self.builtin_ctx.builtin_indices != null) {
-        const indices = self.builtin_ctx.builtin_indices.?;
-        const stmt_idx = switch (decl) {
-            .tag_union => indices.parse_tag_union_spec_type,
-            .bool, .str, .null, .list_start, .list_next, .list_after_item, .tuple_start, .tuple_next, .tuple_end, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .f32, .f64, .record_start, .record_field, .record_after_field => {
-                base.invariant("type checker invariant violated: this parse method does not have a builtin parse spec declaration", .{});
-            },
-        };
-        const owner_env = self.builtin_ctx.builtin_module orelse self.cir;
-        debugAssertSourceDeclKindInEnv(owner_env, @backingInt(stmt_idx), .nominal);
-        return @backingInt(stmt_idx);
-    }
-
-    if (!self.isCheckingBuiltinModuleDirectly() and self.builtin_ctx.builtin_module != null) {
-        base.invariant("type checker invariant violated: builtin module env present without builtin indices", .{});
-    }
-
-    const ident = switch (decl) {
-        .tag_union => self.cir.idents.builtin_encoding_parse_tag_union_spec,
-        .bool, .str, .null, .list_start, .list_next, .list_after_item, .tuple_start, .tuple_next, .tuple_end, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .f32, .f64, .record_start, .record_field, .record_after_field => {
-            base.invariant("type checker invariant violated: this parse method does not have a builtin parse spec declaration", .{});
-        },
-    };
-    const stmt_idx = self.findLocalTypeDeclByName(ident) orelse {
-        base.invariant("type checker invariant violated: Builtin parse spec declaration not found while checking Builtin", .{});
     };
     self.debugAssertSourceDeclKind(@backingInt(stmt_idx), .nominal);
     return @backingInt(stmt_idx);
@@ -17031,25 +17000,6 @@ fn makeFieldMissingTag(self: *Self, env: *Env, region: Region) Allocator.Error!V
     const err_ext_var = try self.freshFromContent(.{ .structure = .empty_tag_union }, env, region);
     const err_type = try self.types.mkTagUnion(&.{missing_field_tag}, err_ext_var);
     return try self.freshFromContent(err_type, env, region);
-}
-
-fn mkParseSpecVar(
-    self: *Self,
-    decl: BuiltinParseSpecDecl,
-    shape_var: Var,
-    encoding_var: Var,
-    state_var: Var,
-    err_var: Var,
-    env: *Env,
-    region: Region,
-) Allocator.Error!Var {
-    const ident_idx = switch (decl) {
-        .tag_union => self.cir.idents.builtin_encoding_parse_tag_union_spec,
-        .bool, .str, .null, .list_start, .list_next, .list_after_item, .tuple_start, .tuple_next, .tuple_end, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .f32, .f64, .record_start, .record_field, .record_after_field => {
-            base.invariant("type checker invariant violated: this parse method does not have a builtin parse spec declaration", .{});
-        },
-    };
-    return try self.freshFromContent(try self.mkBuiltinNominalContent(ident_idx, &.{ shape_var, encoding_var, state_var, err_var }, self.sourceDeclForBuiltinParseSpec(decl)), env, region);
 }
 
 fn mkFieldsVar(
@@ -18878,11 +18828,10 @@ fn hoistedConstTypeComponents(
                 switch (backing) {
                     .args_only, .template => {},
                     .invalid => return false,
-                    .intrinsic_callable => if (purpose == .data_constant) return false,
                 }
                 for (self.types.sliceNominalArgs(nominal)) |arg| try components.add(walk, arg);
                 switch (backing) {
-                    .args_only, .invalid, .intrinsic_callable => {},
+                    .args_only, .invalid => {},
                     .template => |template| try components.add(.decl_template, template),
                 }
             },
@@ -18933,7 +18882,6 @@ const HoistedConstTypeScan = struct {
 /// which copies it.
 const StoredNominalBacking = union(enum) {
     args_only,
-    intrinsic_callable,
     template: Var,
     /// The declaration is invalid or source-less, so it has no backing.
     invalid,
@@ -18943,7 +18891,6 @@ fn storedNominalBacking(self: *const Self, nominal: types_mod.NominalType) Store
     // Declaration indices are module-local. A user declaration with the same
     // index as a builtin still stores its own backing.
     if (nominal.originIsBuiltin()) {
-        if (nominal.ident.ident_idx.eql(self.cir.idents.builtin_encoding_parse_tag_union_spec)) return .intrinsic_callable;
         if (self.builtinNominalDeclForBuiltinSourceDecl(nominal.sourceDeclOptional())) |builtin_decl| switch (builtin_decl) {
             .list, .box, .dict, .set, .fields, .field, .num => return .args_only,
             .try_type, .numeral => {},
@@ -19034,7 +18981,6 @@ const HeldFunctionScan = struct {
                     for (self.types.sliceNominalArgs(nominal)) |arg| try items.add(arg);
                     switch (self.storedNominalBacking(nominal)) {
                         .args_only, .invalid => {},
-                        .intrinsic_callable => return .{ .value = true },
                         .template => |template| try items.add(template),
                     }
                 },
@@ -21513,7 +21459,7 @@ fn recordRejectedInstantiations(self: *Self, constraint: StaticDispatchConstrain
 /// requirement `owner` instantiated itself, such as a derived `is_eq`'s
 /// where-clause at `x == x`, is its own dispatch.
 ///
-/// A derivation's requirement (`parse_tag_union` for a tag union's
+/// A derivation's requirement (`parse_tag_start` for a tag union's
 /// `parser_for`) belongs to the relation it derives
 /// (`dispatch_derivation_by_child_fn_var`), and each instantiated relation
 /// records the expression that instantiated it
@@ -68352,6 +68298,8 @@ fn beginParseMethodCheck(self: *Self, inputs: DerivedCodecInputs, check: ParseMe
         .skip_record_field => try self.beginSkipRecordFieldMethod(inputs),
         .invalid_value => try self.beginParseErrorMethod(inputs, .invalid_value),
         .missing_field => try self.beginParseErrorMethod(inputs, .missing_field),
+        .tag => |tag| try self.beginParseTagMethod(inputs, tag.union_var, tag.container_var, tag.method),
+        .unknown_tag => try self.beginParseErrorMethod(inputs, .unknown_tag),
     };
 }
 
@@ -68403,11 +68351,6 @@ const BuiltinEncodeSpecDecl = enum {
     dec,
     f32,
     f64,
-    tag,
-    record,
-    tuple,
-    list,
-    dict,
 };
 
 fn parseFormatMethodName(self: *Self, decl: BuiltinParseSpecDecl) Allocator.Error!Ident.Idx {
@@ -68437,7 +68380,6 @@ fn parseFormatMethodName(self: *Self, decl: BuiltinParseSpecDecl) Allocator.Erro
         .record_start => "parse_record_start",
         .record_field => "parse_record_field",
         .record_after_field => "parse_record_after_field",
-        .tag_union => "parse_tag_union",
     };
     return try @constCast(self.cir).insertIdent(base.Ident.for_text(text));
 }
@@ -68461,8 +68403,8 @@ fn specDeclForNumKind(comptime SpecDecl: type, num_kind: CIR.NumKind) SpecDecl {
     };
 }
 
-/// A format-protocol method name that has no `BuiltinParseSpecDecl` of its own,
-/// interned for lookup against an encoding type.
+/// A format-protocol method or field name that has no `BuiltinParseSpecDecl`
+/// of its own, interned for lookup against an encoding type.
 fn protocolMethodName(self: *Self, comptime text: []const u8) Allocator.Error!Ident.Idx {
     return try @constCast(self.cir).insertIdent(base.Ident.for_text(text));
 }
@@ -68529,11 +68471,6 @@ fn encodeFormatMethodName(self: *Self, decl: BuiltinEncodeSpecDecl) Allocator.Er
         .dec => "encode_dec",
         .f32 => "encode_f32",
         .f64 => "encode_f64",
-        .tag => "encode_tag",
-        .record => "encode_record",
-        .tuple => "encode_tuple",
-        .list => "encode_list",
-        .dict => "encode_dict",
     };
     return try @constCast(self.cir).insertIdent(base.Ident.for_text(text));
 }
@@ -68687,7 +68624,6 @@ fn beginParseFormatMethod(
         .record_start,
         .record_field,
         .record_after_field,
-        .tag_union,
         => shape_var,
     };
     const dispatchers_start = self.instantiation_dispatchers.items.len;
@@ -68697,11 +68633,10 @@ fn beginParseFormatMethod(
         .missing => return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) },
         .erroneous => return .{ .done = .reported_error },
     };
-    // Settle the format's declared error before relating it to the contract,
-    // including methods which call generated tag-payload parsers.
+    // Settle the format's declared error before relating it to the contract.
     const child_err_var = try self.fresh(env, region);
     const expected_ret = switch (spec_decl) {
-        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .f32, .f64, .tag_union => try self.freshParseResultTryVar(shape_var, state_var, child_err_var, env, region),
+        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .f32, .f64 => try self.freshParseResultTryVar(shape_var, state_var, child_err_var, env, region),
         .null, .tuple_start, .tuple_next, .tuple_end => try self.freshFromContent(try self.mkTryContent(state_var, child_err_var), env, region),
         .list_next => try self.freshParseArrayEventTryVar(state_var, child_err_var, "Item", "Done", env, region),
         .list_after_item => try self.freshParseArrayEventTryVar(state_var, child_err_var, "Continue", "Done", env, region),
@@ -68725,13 +68660,6 @@ fn beginParseFormatMethod(
         .record_field => blk: {
             const fields_var = try self.mkFieldsVar(shape_var, env, region);
             break :blk try self.freshFromContent(try self.types.mkFuncUnbound(&.{ encoding_var, fields_var, state_var }, expected_ret), env, region);
-        },
-        .tag_union => blk: {
-            // The spec owns the same complete callback contract as its format.
-            // Relating only the method's result would allow incompatible options
-            // to be hidden by a translation after ParseTagUnionSpec.parse.
-            const spec_var = try self.mkParseSpecVar(spec_decl, shape_var, encoding_var, state_var, child_err_var, env, region);
-            break :blk try self.freshFromContent(try self.types.mkFuncUnbound(&.{ encoding_var, spec_var, state_var }, expected_ret), env, region);
         },
     };
     const result = try self.unifyInContext(method.var_, expected_fn, env, .{
@@ -68778,39 +68706,6 @@ fn validateEncodeFormatMethod(
     const expected_fn = switch (spec_decl) {
         .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .f32, .f64 => try self.freshFromContent(try self.types.mkFuncUnbound(&.{ value_var, state_var }, expected_ret), env, region),
         .null => try self.freshFromContent(try self.types.mkFuncUnbound(&.{state_var}, expected_ret), env, region),
-        .record => blk: {
-            const str_var = try self.freshStr(env, region);
-            const count_var = try self.freshU64(env, region);
-            const container_state_var = try self.fresh(env, region);
-            const container_ret = try self.freshFromContent(try self.mkTryContent(container_state_var, err_var), env, region);
-            const value_writer_var = try self.freshFromContent(try self.types.mkFuncUnbound(&.{state_var}, expected_ret), env, region);
-            const field_writer_var = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ container_state_var, str_var, value_writer_var }, container_ret), env, region);
-            const write_fields_var = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ container_state_var, field_writer_var }, container_ret), env, region);
-            break :blk try self.freshFromContent(try self.types.mkFuncUnbound(&.{ state_var, count_var, write_fields_var }, expected_ret), env, region);
-        },
-        .dict => blk: {
-            const count_var = try self.freshU64(env, region);
-            const container_state_var = try self.fresh(env, region);
-            const container_ret = try self.freshFromContent(try self.mkTryContent(container_state_var, err_var), env, region);
-            const key_writer_var = try self.freshFromContent(try self.types.mkFuncUnbound(&.{state_var}, expected_ret), env, region);
-            const value_writer_var = try self.freshFromContent(try self.types.mkFuncUnbound(&.{state_var}, expected_ret), env, region);
-            const entry_writer_var = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ container_state_var, key_writer_var, value_writer_var }, container_ret), env, region);
-            const write_entries_var = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ container_state_var, entry_writer_var }, container_ret), env, region);
-            break :blk try self.freshFromContent(try self.types.mkFuncUnbound(&.{ state_var, count_var, write_entries_var }, expected_ret), env, region);
-        },
-        .tag, .tuple, .list => blk: {
-            const count_var = try self.freshU64(env, region);
-            const container_state_var = try self.fresh(env, region);
-            const container_ret = try self.freshFromContent(try self.mkTryContent(container_state_var, err_var), env, region);
-            const value_writer_var = try self.freshFromContent(try self.types.mkFuncUnbound(&.{state_var}, expected_ret), env, region);
-            const item_writer_var = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ container_state_var, value_writer_var }, container_ret), env, region);
-            const write_items_var = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ container_state_var, item_writer_var }, container_ret), env, region);
-            const args: []const Var = if (spec_decl == .tag) blk_args: {
-                const str_var = try self.freshStr(env, region);
-                break :blk_args &[_]Var{ state_var, str_var, count_var, write_items_var };
-            } else &[_]Var{ state_var, count_var, write_items_var };
-            break :blk try self.freshFromContent(try self.types.mkFuncUnbound(args, expected_ret), env, region);
-        },
     };
     const result = try self.unifyInContext(method.var_, expected_fn, env, .{
         .method_type = .{
@@ -68821,6 +68716,80 @@ fn validateEncodeFormatMethod(
     });
     const subject_var: ?Var = if (spec_decl == .null) null else value_var;
     return try self.finishGeneratedCodecMethodValidation(result, method_name, encoding_var, expected_fn, method.var_, subject_var);
+}
+
+/// Validate the methods that write one `kind` container of `value_var`. They
+/// share the container type the format's start method returns. A container that
+/// can have no parts is only started and ended.
+fn validateEncodeContainerMethods(
+    self: *Self,
+    encoding_var: Var,
+    state_var: Var,
+    value_var: Var,
+    kind: codec_protocol.WriteContainer,
+    has_parts: bool,
+    err_var: Var,
+    constraint: StaticDispatchConstraint,
+    env: *Env,
+    region: Region,
+) Allocator.Error!DerivedParseValidation {
+    const container_var = try self.fresh(env, region);
+    const methods = kind.methods();
+    var buffer: [4][]const u8 = undefined;
+    for (methods.all(&buffer)) |method_text| {
+        const is_start = std.mem.eql(u8, method_text, methods.start);
+        const is_end = std.mem.eql(u8, method_text, methods.end);
+        if (!has_parts and !is_start and !is_end) continue;
+        const method_name = try @constCast(self.cir).insertIdent(base.Ident.for_text(method_text));
+        const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+            .method => |method| method,
+            .missing => return try self.reportDerivedParseMissingMethod(encoding_var, method_name, constraint, env),
+            .erroneous => return .reported_error,
+        };
+        const ok_var = if (is_end) state_var else try self.freshContainerStepVar(container_var, state_var, null, env, region);
+        const expected_ret = try self.freshFromContent(try self.mkTryContent(ok_var, err_var), env, region);
+        const expected_content = if (is_start) switch (kind) {
+            .tag => try self.types.mkFuncUnbound(&.{ state_var, try self.freshStr(env, region), try self.freshU64(env, region) }, expected_ret),
+            .record, .tuple, .list, .dict => try self.types.mkFuncUnbound(&.{ state_var, try self.freshU64(env, region) }, expected_ret),
+        } else if (kind == .record and !is_end)
+            try self.types.mkFuncUnbound(&.{ container_var, state_var, try self.freshStr(env, region) }, expected_ret)
+        else
+            try self.types.mkFuncUnbound(&.{ container_var, state_var }, expected_ret);
+        const expected_fn = try self.freshFromContent(expected_content, env, region);
+        const result = try self.unifyInContext(method.var_, expected_fn, env, .{
+            .method_type = .{
+                .constraint_region = self.getRegionAt(encoding_var),
+                .dispatcher_name = method.dispatcher_name,
+                .method_name = method_name,
+            },
+        });
+        if (derivedCodecFailed(try self.finishGeneratedCodecMethodValidation(result, method_name, encoding_var, expected_fn, method.var_, value_var))) |failed| return failed;
+    }
+    return .ok;
+}
+
+/// What a container method that moves to the container's next position
+/// returns: the container, the state after it, and, from `parse_tag_start`,
+/// the tag's name.
+fn freshContainerStepVar(
+    self: *Self,
+    container_var: Var,
+    state_var: Var,
+    tag_name_var: ?Var,
+    env: *Env,
+    region: Region,
+) Allocator.Error!Var {
+    const container_name = try self.protocolMethodName("container");
+    const rest_name = try self.protocolMethodName("rest");
+    if (tag_name_var) |name_var| return try self.freshClosedRecordVar(&.{
+        .{ .name = container_name, .presence = .required(container_var) },
+        .{ .name = rest_name, .presence = .required(state_var) },
+        .{ .name = try self.protocolMethodName("tag"), .presence = .required(name_var) },
+    }, env, region);
+    return try self.freshClosedRecordVar(&.{
+        .{ .name = container_name, .presence = .required(container_var) },
+        .{ .name = rest_name, .presence = .required(state_var) },
+    }, env, region);
 }
 
 /// A composite-key gate depends on the codec boundary, not the key shape.
@@ -68913,6 +68882,66 @@ fn beginParseDictProtocolMethod(
             .expected_fn = expected_fn,
             .method_var = method.var_,
             .subject_var = subject_var,
+        } },
+    } };
+}
+
+/// One of the methods that read a tag union, which share the container type
+/// `parse_tag_start` returns.
+fn beginParseTagMethod(
+    self: *Self,
+    inputs: DerivedCodecInputs,
+    union_var: Var,
+    container_var: Var,
+    tag_method: ParseTagMethod,
+) Allocator.Error!ParseMethodBegin {
+    const encoding_var = inputs.encoding_var;
+    const state_var = inputs.state_var;
+    const env = inputs.env;
+    const region = inputs.region;
+    const method_name = try @constCast(self.cir).insertIdent(base.Ident.for_text(switch (tag_method) {
+        .start => codec_protocol.parse_tag_start,
+        .payload => codec_protocol.parse_tag_payload,
+        .end => codec_protocol.parse_tag_end,
+    }));
+    const dispatchers_start = self.instantiation_dispatchers.items.len;
+    const deferred_start = env.deferred_static_dispatch_constraints.items().len;
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, inputs.constraint, env, inputs.failure_expr) },
+        .erroneous => return .{ .done = .reported_error },
+    };
+    const child_err_var = try self.fresh(env, region);
+    const ok_var = switch (tag_method) {
+        .start => try self.freshContainerStepVar(container_var, state_var, try self.freshStr(env, region), env, region),
+        .payload, .end => state_var,
+    };
+    const expected_ret = try self.freshFromContent(try self.mkTryContent(ok_var, child_err_var), env, region);
+    const expected_fn = try self.freshFromContent(switch (tag_method) {
+        .start => try self.types.mkFuncUnbound(&.{ encoding_var, state_var }, expected_ret),
+        // The payload about to be read, then how many the tag has.
+        .payload => try self.types.mkFuncUnbound(&.{ encoding_var, container_var, state_var, try self.freshU64(env, region), try self.freshU64(env, region) }, expected_ret),
+        .end => try self.types.mkFuncUnbound(&.{ encoding_var, container_var, state_var, try self.freshU64(env, region) }, expected_ret),
+    }, env, region);
+    const result = try self.unifyInContext(method.var_, expected_fn, env, .{
+        .method_type = .{
+            .constraint_region = self.getRegionAt(encoding_var),
+            .dispatcher_name = method.dispatcher_name,
+            .method_name = method_name,
+        },
+    });
+    if (!result.isEstablished()) return .{ .done = .reported_error };
+    return .{ .settle = .{
+        .dispatchers_start = dispatchers_start,
+        .deferred_start = deferred_start,
+        .post = .{ .method = .{
+            .own_error_row = .{ .parent = inputs.err_var, .child = child_err_var },
+            .result = result,
+            .method_name = method_name,
+            .encoding_var = encoding_var,
+            .expected_fn = expected_fn,
+            .method_var = method.var_,
+            .subject_var = union_var,
         } },
     } };
 }
@@ -69116,7 +69145,7 @@ fn constrainDerivedParserErrorEquality(
 fn beginParseErrorMethod(
     self: *Self,
     inputs: DerivedCodecInputs,
-    comptime kind: enum { missing_field, invalid_value },
+    comptime kind: enum { missing_field, invalid_value, unknown_tag },
 ) Allocator.Error!ParseMethodBegin {
     const encoding_var = inputs.encoding_var;
     const env = inputs.env;
@@ -69131,7 +69160,7 @@ fn beginParseErrorMethod(
         .erroneous => return .{ .done = .reported_error },
     };
     const argument_var = switch (kind) {
-        .missing_field => try self.freshStr(env, region),
+        .missing_field, .unknown_tag => try self.freshStr(env, region),
         .invalid_value => inputs.state_var,
     };
     const child_err_var = try self.fresh(env, region);
@@ -69664,7 +69693,13 @@ const ParseMethodCheck = union(enum) {
     skip_record_field,
     invalid_value,
     missing_field,
+    /// A method that reads the tag union `union_var`, whose payloads
+    /// `container_var` holds.
+    tag: struct { union_var: Var, container_var: Var, method: ParseTagMethod },
+    unknown_tag,
 };
+
+const ParseTagMethod = enum { start, payload, end };
 
 const DictParseMethod = enum {
     parse_dict_start,
@@ -70078,8 +70113,12 @@ fn stepDerivedParse(
                     .unsupported, .unresolved => return .{ .done = .unsupported },
                 }
                 frame.tags = task.tag_union;
+                const container_var = try self.fresh(inputs.env, inputs.region);
                 return try self.startParseMethodChecks(frame, &.{
-                    .{ .format = .{ .shape_var = task.var_, .spec_decl = .tag_union } },
+                    .{ .tag = .{ .union_var = task.var_, .container_var = container_var, .method = .start } },
+                    .{ .tag = .{ .union_var = task.var_, .container_var = container_var, .method = .payload } },
+                    .{ .tag = .{ .union_var = task.var_, .container_var = container_var, .method = .end } },
+                    .unknown_tag,
                 });
             }
             if (derivedCodecFailed(input)) |failed| return .{ .done = failed };
@@ -70093,8 +70132,8 @@ fn stepDerivedParse(
                         .empty_tag_union => return .{ .done = .ok },
                         // A row extension is another storage fragment of the same
                         // logical union. Its payloads need codec validation, but the
-                        // generated runtime invokes `parse_tag_union` once for the
-                        // flattened row, so do not record another format call here.
+                        // generated runtime reads the flattened row as one tag
+                        // union, so do not record more format calls here.
                         .tag_union => |tag_union| {
                             frame.stage = .components;
                             frame.tags = tag_union;
@@ -70916,7 +70955,7 @@ fn stepDerivedEncode(
         .tuple => |task| {
             if (frame.stage == .start) {
                 frame.stage = .components;
-                if (derivedCodecFailed(try self.validateEncodeFormatMethod(encoding_var, state_var, task.var_, .tuple, err_var, constraint, env, region))) |result| return .{ .done = result };
+                if (derivedCodecFailed(try self.validateEncodeContainerMethods(encoding_var, state_var, task.var_, .tuple, true, err_var, constraint, env, region))) |result| return .{ .done = result };
                 try frame.vars.appendSlice(self.gpa, self.types.sliceVars(task.tuple.elems));
             }
             if (derivedCodecFailed(input)) |failed| return .{ .done = failed };
@@ -70936,7 +70975,7 @@ fn stepDerivedEncode(
             }
             if (derivedCodecFailed(input)) |failed| return .{ .done = failed };
             if (self.nextDerivedCodecPayload(frame)) |payload| return .{ .child = .{ .var_ = payload } };
-            if (derivedCodecFailed(try self.validateEncodeFormatMethod(encoding_var, state_var, task.var_, .tag, err_var, constraint, env, region))) |result| return .{ .done = result };
+            if (derivedCodecFailed(try self.validateEncodeContainerMethods(encoding_var, state_var, task.var_, .tag, true, err_var, constraint, env, region))) |result| return .{ .done = result };
             return .{ .tail = .{ .tag_ext = task.tag_union.ext } };
         },
         .tag_ext => |ext_var| {
@@ -70945,8 +70984,8 @@ fn stepDerivedEncode(
                     .structure => |structure| switch (structure) {
                         .empty_tag_union => return .{ .done = .ok },
                         // As on the parser side, an extension contributes payloads to
-                        // one flattened runtime union; `encode_tag` is one container
-                        // call, not one call per internal row fragment.
+                        // one flattened runtime union, written as one container and
+                        // not as one per internal row fragment.
                         .tag_union => |tag_union| {
                             frame.stage = .components;
                             frame.tags = tag_union;
@@ -71035,7 +71074,7 @@ fn stepDerivedEncodeNominal(
         return .{ .done = try self.validateEncodeFormatMethod(encoding_var, state_var, nominal_var, specDeclForNumKind(BuiltinEncodeSpecDecl, num_kind), err_var, constraint, env, region) };
     }
     if (self.nominalBuiltinPayloadVar(nominal, .list)) |payload_var| {
-        if (derivedCodecFailed(try self.validateEncodeFormatMethod(encoding_var, state_var, nominal_var, .list, err_var, constraint, env, region))) |result| return .{ .done = result };
+        if (derivedCodecFailed(try self.validateEncodeContainerMethods(encoding_var, state_var, nominal_var, .list, true, err_var, constraint, env, region))) |result| return .{ .done = result };
         return component(payload_var);
     }
     if (self.nominalBuiltinPayloadVar(nominal, .box)) |payload_var| {
@@ -71043,13 +71082,13 @@ fn stepDerivedEncodeNominal(
     }
     if (self.nominalBuiltinPayloadVar(nominal, .set)) |payload_var| {
         const list_var = try self.freshFromContent(try self.mkListContent(payload_var), env, region);
-        if (derivedCodecFailed(try self.validateEncodeFormatMethod(encoding_var, state_var, nominal_var, .list, err_var, constraint, env, region))) |result| return .{ .done = result };
+        if (derivedCodecFailed(try self.validateEncodeContainerMethods(encoding_var, state_var, nominal_var, .list, true, err_var, constraint, env, region))) |result| return .{ .done = result };
         if (derivedCodecFailed(try self.validateSetToListMethod(nominal_var, nominal, list_var, constraint, env, region))) |result| return .{ .done = result };
         return component(payload_var);
     }
     if (self.nominalDictKeyValueVars(nominal)) |args| {
         const dict_calls_start = self.scratch_generated_codec_calls.items.len;
-        if (derivedCodecFailed(try self.validateEncodeFormatMethod(encoding_var, state_var, nominal_var, .dict, err_var, constraint, env, region))) |result| return .{ .done = result };
+        if (derivedCodecFailed(try self.validateEncodeContainerMethods(encoding_var, state_var, nominal_var, .dict, true, err_var, constraint, env, region))) |result| return .{ .done = result };
         const closed_unit_tag_key = try self.closeDerivedCodecUnitTagDictKeyRow(args.key, env, region);
         const route = try self.dictKeyRouteForDictKeyVar(args.key, closed_unit_tag_key);
         self.setDictKeyRouteForSubject(dict_calls_start, nominal_var, route);
@@ -71163,7 +71202,7 @@ fn validateDerivedEncodeRecordMethods(
     has_fields: bool,
     walk: *const DerivedCodecWalk,
 ) Allocator.Error!DerivedParseValidation {
-    if (derivedCodecFailed(try self.validateEncodeFormatMethod(encoding_var, state_var, record_var, .record, err_var, constraint, env, region))) |result| return result;
+    if (derivedCodecFailed(try self.validateEncodeContainerMethods(encoding_var, state_var, record_var, .record, has_fields, err_var, constraint, env, region))) |result| return result;
     if (has_fields) {
         if (derivedCodecFailed(try self.validateRenameFieldMethod(encoding_var, constraint, env, region, null, walk))) |result| return result;
     }

@@ -3697,7 +3697,6 @@ const TypeTable = struct {
                     } };
                     return .{ .unknown = .{ .name = try self.gpa.dupe(u8, "Box") } };
                 },
-                .parse_tag_union_spec,
                 .fields,
                 .field,
                 => return .unit,

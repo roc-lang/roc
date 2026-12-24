@@ -5230,7 +5230,7 @@ pub const InstGraph = struct {
     /// methods it calls), or an interface parameter standing for such a
     /// variable's substitution cell. Related to a generated-private named
     /// representation other than an iterator (a codec protocol argument such
-    /// as `FieldNames`, `FieldName` or `ParseTagUnionSpec`), the variable
+    /// as `FieldNames` or `FieldName`), the variable
     /// denotes that representation itself, exactly as it would denote an
     /// imported generated iterator; body lowering then relates the variable's
     /// expressions to the representation's finished Monotype by ordinary
@@ -5925,49 +5925,6 @@ pub const InstGraph = struct {
     /// an unresolved row, while `at_freeze` reads the shape as relation freeze
     /// closes it.
     pub const CodecShapeMode = enum { open, at_freeze };
-
-    /// The tags of a `ParseTagUnionSpec` shape whose generated representation
-    /// is decided from the shape alone (design.md "Codec Representations"):
-    /// present when the shape is a tag union whose row closes under `mode`, or
-    /// the empty tag union (or, at `at_freeze`, an unresolved variable whose
-    /// freeze default is the empty tag union). Null otherwise.
-    pub fn codecShapeTagRow(self: *InstGraph, shape: NodeId, mode: CodecShapeMode) Allocator.Error!?[]const InstTag {
-        var node = shape;
-        while (true) {
-            switch (try self.content(node)) {
-                .redirect, .leaf => unreachable, // content reads a class root and expands its leaf
-                .named => |named| {
-                    node = (named.backing.get() orelse return null).node;
-                },
-                .tag_union => {
-                    const row = try self.flattenTagRow(node);
-                    return switch (try self.content(row.ext)) {
-                        .empty_tag_union => row.tags,
-                        .unresolved => |variable| switch (mode) {
-                            .open => null,
-                            .at_freeze => if (variable.numeric_default_phase == null and
-                                if (variable.row_default) |row_default| row_default == .empty_tag_union else variable.origin == .checked_variable)
-                                row.tags
-                            else
-                                null,
-                        },
-                        .redirect, .leaf => unreachable, // content reads a class root and expands its leaf
-                        .primitive, .list, .box, .tuple, .func, .tag_union, .record, .empty_record, .erased, .zst, .hole, .named => null,
-                    };
-                },
-                .empty_tag_union => return &.{},
-                .unresolved => |variable| return switch (mode) {
-                    .open => null,
-                    .at_freeze => if (variable.numeric_default_phase == null and
-                        if (variable.row_default) |row_default| row_default == .empty_tag_union else variable.origin == .checked_variable)
-                        &.{}
-                    else
-                        null,
-                },
-                .primitive, .list, .box, .tuple, .func, .record, .empty_record, .erased, .zst, .hole => return null,
-            }
-        }
-    }
 
     /// The fields of the record a codec representation's shape argument
     /// denotes, read through named backings (design.md "Codec
@@ -8110,7 +8067,7 @@ pub const InstGraph = struct {
     }
 
     /// Whether a named type with generated-private backing is a codec
-    /// representation: the `FieldNames`, `FieldName` or `ParseTagUnionSpec`
+    /// representation: the `FieldNames` or `FieldName`
     /// value a derived parser builds for a format's methods.
     fn isCodecRepresentation(named: *const InstNamed) bool {
         return isCodecOwner(named.builtin_owner.get());
@@ -8118,7 +8075,7 @@ pub const InstGraph = struct {
 
     fn isCodecOwner(owner: ?static_dispatch.BuiltinOwner) bool {
         return switch (owner orelse return false) {
-            .fields, .field, .parse_tag_union_spec => true,
+            .fields, .field => true,
             .list, .box, .dict, .set, .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .crypto_sha256_digest, .crypto_sha256_hasher, .crypto_blake3_digest, .crypto_blake3_hasher, .iter, .stream => false,
         };
     }
@@ -13269,7 +13226,7 @@ test "nominal joins after lifting another instance backing preserve structure in
     }
 }
 
-test "codecShapeRecordFields and codecShapeTagRow distinguish open rows from freeze defaults" {
+test "codecShapeRecordFields distinguishes open rows from freeze defaults" {
     const allocator = std.testing.allocator;
     var types = Type.Store.init(allocator);
     defer types.deinit();
@@ -13279,7 +13236,6 @@ test "codecShapeRecordFields and codecShapeTagRow distinguish open rows from fre
     defer graph.destroy();
 
     const field_name = try ns.internRecordFieldLabel("a");
-    const tag_name = try ns.internTagLabel("One");
     const u64_node = try graph.newNode(.{ .primitive = .u64 });
 
     const unchecked_var = try graph.newNode(.{ .unresolved = InstVariable.checkedVariable(null, null) });
@@ -13289,21 +13245,16 @@ test "codecShapeRecordFields and codecShapeTagRow distinguish open rows from fre
     // An unconstrained checked variable freezes to `[]`, not `{}`.
     try std.testing.expectEqual(@as(?[]const InstField, null), try graph.codecShapeRecordFields(unchecked_var, .open));
     try std.testing.expectEqual(@as(?[]const InstField, null), try graph.codecShapeRecordFields(unchecked_var, .at_freeze));
-    try std.testing.expectEqual(@as(?[]const InstTag, null), try graph.codecShapeTagRow(unchecked_var, .open));
-    try std.testing.expectEqual(@as(usize, 0), (try graph.codecShapeTagRow(unchecked_var, .at_freeze)).?.len);
 
     // Row-defaulted variables stay open while relations run and close at freeze
     // only for their own kind (`empty_record` vs `empty_tag_union`).
     try std.testing.expectEqual(@as(?[]const InstField, null), try graph.codecShapeRecordFields(empty_record_var, .open));
     try std.testing.expectEqual(@as(usize, 0), (try graph.codecShapeRecordFields(empty_record_var, .at_freeze)).?.len);
-    try std.testing.expectEqual(@as(?[]const InstTag, null), try graph.codecShapeTagRow(empty_record_var, .at_freeze));
-    try std.testing.expectEqual(@as(?[]const InstTag, null), try graph.codecShapeTagRow(empty_tag_var, .open));
-    try std.testing.expectEqual(@as(usize, 0), (try graph.codecShapeTagRow(empty_tag_var, .at_freeze)).?.len);
     try std.testing.expectEqual(@as(?[]const InstField, null), try graph.codecShapeRecordFields(empty_tag_var, .at_freeze));
 
-    // Open record/tag rows with a matching empty-row extension stay open under
-    // `.open` and expose their fields/tags under `.at_freeze`; a mismatched
-    // extension stays null.
+    // An open record row with a matching empty-row extension stays open under
+    // `.open` and exposes its fields under `.at_freeze`; a mismatched extension
+    // stays null.
     const open_record = try graph.newNode(.{ .record = .{
         .fields = try graph.arena().dupe(InstField, &.{.{ .name = field_name, .ty = u64_node, .default = .none }}),
         .ext = empty_record_var,
@@ -13315,16 +13266,4 @@ test "codecShapeRecordFields and codecShapeTagRow distinguish open rows from fre
         .ext = empty_tag_var,
     } });
     try std.testing.expectEqual(@as(?[]const InstField, null), try graph.codecShapeRecordFields(mismatched_record, .at_freeze));
-
-    const open_tags = try graph.newNode(.{ .tag_union = .{
-        .tags = try graph.arena().dupe(InstTag, &.{.{ .name = tag_name, .checked_name = tag_name, .payloads = &.{} }}),
-        .ext = empty_tag_var,
-    } });
-    try std.testing.expectEqual(@as(?[]const InstTag, null), try graph.codecShapeTagRow(open_tags, .open));
-    try std.testing.expectEqual(@as(usize, 1), (try graph.codecShapeTagRow(open_tags, .at_freeze)).?.len);
-    const mismatched_tags = try graph.newNode(.{ .tag_union = .{
-        .tags = try graph.arena().dupe(InstTag, &.{.{ .name = tag_name, .checked_name = tag_name, .payloads = &.{} }}),
-        .ext = empty_record_var,
-    } });
-    try std.testing.expectEqual(@as(?[]const InstTag, null), try graph.codecShapeTagRow(mismatched_tags, .at_freeze));
 }

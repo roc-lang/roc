@@ -3030,7 +3030,6 @@ const NonConcreteRootScan = struct {
                         .primitive,
                         .list,
                         .box,
-                        .parse_tag_union_spec,
                         .fields,
                         .field,
                         => false,
@@ -4195,7 +4194,6 @@ pub const CheckedBuiltinNominal = enum {
     set,
     iter,
     stream,
-    parse_tag_union_spec,
     fields,
     field,
     crypto_sha256_digest,
@@ -4273,7 +4271,6 @@ pub const CheckedBuiltinRuntimeEncoding = union(enum) {
     /// like any nominal type's: nothing about its representation is
     /// builtin.
     declared_backing,
-    parse_tag_union_spec,
     fields,
     field,
 };
@@ -4308,7 +4305,6 @@ pub fn builtinRuntimeEncoding(builtin_nominal: CheckedBuiltinNominal) CheckedBui
         .list => .list,
         .box => .box,
         .dict, .set, .iter, .stream, .crypto_sha256_digest, .crypto_sha256_hasher, .crypto_blake3_digest, .crypto_blake3_hasher => .declared_backing,
-        .parse_tag_union_spec => .parse_tag_union_spec,
         .fields => .fields,
         .field => .field,
     };
@@ -4459,7 +4455,6 @@ pub fn builtinNominalHasDeclarationBacking(builtin_nominal: CheckedBuiltinNomina
         .primitive,
         .list,
         .box,
-        .parse_tag_union_spec,
         .fields,
         .field,
         => false,
@@ -10579,7 +10574,6 @@ fn checkedBuiltinNominalForIdent(module_env: *const ModuleEnv, ident: base.Ident
     if (ident.eql(common.set) or ident.eql(common.builtin_set)) return .set;
     if (ident.eql(common.iter) or ident.eql(common.builtin_iter)) return .iter;
     if (ident.eql(common.stream) or ident.eql(common.builtin_stream)) return .stream;
-    if (ident.eql(common.builtin_encoding_parse_tag_union_spec)) return .parse_tag_union_spec;
     if (ident.eql(common.builtin_encoding_field_names)) return .fields;
     if (ident.eql(common.builtin_encoding_field_name)) return .field;
     if (ident.eql(common.builtin_crypto_sha256_digest)) return .crypto_sha256_digest;
@@ -17993,7 +17987,6 @@ const EvidencePass = struct {
                 .i32x4,
                 .u64x2,
                 .i64x2,
-                .parse_tag_union_spec,
                 .crypto_sha256_digest,
                 .crypto_sha256_hasher,
                 .crypto_blake3_digest,
@@ -20520,7 +20513,6 @@ pub const CheckedProcedureTemplateTable = struct {
                 .kind = if (intrinsic) |intrinsic_id| switch (intrinsic_id) {
                     .structural_eq => .{ .structural = .equality },
                     .str_inspect,
-                    .parse_tag_union,
                     .field_names_rename_fields,
                     .field_names_shortest_name,
                     .field_names_longest_name,
@@ -25474,7 +25466,6 @@ fn checkedTypeHoldsFunction(
                 for (nominal.args) |arg| try pending.append(allocator, .{ .key = item.key, .types = item.types, .ty = arg });
                 switch (nominal.representation) {
                     .builtin => |builtin_nominal| switch (builtinRuntimeEncoding(builtin_nominal)) {
-                        .parse_tag_union_spec => return true,
                         .primitive, .bool_tag_union, .try_nominal, .list, .box, .fields, .field => {},
                         .declared_backing => {
                             const declaration = item.types.builtinNominalDeclaration(builtin_nominal) orelse
@@ -27614,7 +27605,6 @@ const CallableRootScan = struct {
                         .crypto_blake3_digest,
                         .crypto_blake3_hasher,
                         => {},
-                        .parse_tag_union_spec => return true, // the parser callback
                         .list,
                         .box,
                         => {
@@ -28255,7 +28245,7 @@ fn valueFormWalk(allocator: Allocator, bodies: *const CheckedBodies, root: CIR.E
                 // backing a construction could build.
                 if (checkedConcreteBuiltinForLiteralTarget(&bodies.types, bodies.exprType(id))) |builtin_type| switch (builtin_type) {
                     .bool, .try_ => {},
-                    .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .list, .box, .dict, .set, .iter, .stream, .parse_tag_union_spec, .fields, .field, .crypto_sha256_digest, .crypto_sha256_hasher, .crypto_blake3_digest, .crypto_blake3_hasher => return .other,
+                    .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .list, .box, .dict, .set, .iter, .stream, .fields, .field, .crypto_sha256_digest, .crypto_sha256_hasher, .crypto_blake3_digest, .crypto_blake3_hasher => return .other,
                 };
                 try stack.append(allocator, nominal.backing_expr);
             },
@@ -28517,7 +28507,7 @@ fn valueFormCandidate(bodies: *const CheckedBodies, id: CIR.Expr.Idx) ?checked_b
 fn valueFormNumeralTarget(builtin_type: CheckedBuiltinNominal) ?exact_numeral.Target {
     return switch (builtin_type) {
         inline .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec => |tag| @field(exact_numeral.Target, @tagName(tag)),
-        .bool, .try_, .str, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .list, .box, .dict, .set, .iter, .stream, .parse_tag_union_spec, .fields, .field, .crypto_sha256_digest, .crypto_sha256_hasher, .crypto_blake3_digest, .crypto_blake3_hasher => null,
+        .bool, .try_, .str, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .list, .box, .dict, .set, .iter, .stream, .fields, .field, .crypto_sha256_digest, .crypto_sha256_hasher, .crypto_blake3_digest, .crypto_blake3_hasher => null,
     };
 }
 
@@ -29151,8 +29141,7 @@ const TypeVarMentionFlags = packed struct(u8) {
     row_extension: bool = false,
     /// A path passes through an argument of a builtin nominal whose runtime
     /// representation that argument's structure decides, not just its layout:
-    /// the field-name tables of `FieldNames`, `FieldName`, and
-    /// `ParseTagUnionSpec`.
+    /// the field-name tables of `FieldNames` and `FieldName`.
     decides_representation: bool = false,
     _padding: u4 = 0,
 
@@ -29256,7 +29245,7 @@ const TypeVarMentions = struct {
                     var arg_flags = step.flags;
                     if (nominal.builtin) |builtin_nominal| switch (builtin_nominal) {
                         .list, .box => arg_flags.outside_container = false,
-                        .fields, .field, .parse_tag_union_spec => arg_flags.decides_representation = true,
+                        .fields, .field => arg_flags.decides_representation = true,
                         // Their backing record's step function mentions every
                         // argument.
                         .iter, .stream => arg_flags.under_function = true,
@@ -29713,11 +29702,7 @@ fn recordTailCandidate(payload: CheckedTypePayload) bool {
 fn nominalHidesCallableInterface(nominal: CheckedNominalType) bool {
     return switch (nominal.representation) {
         .local_box_payload_capability, .imported_box_payload_capability => true,
-        // A parser spec's callback uses the invocation's error row, although
-        // the nominal exposes only its value shape. Sealing that row changes
-        // the callback's argument and result ABI.
-        .builtin => |kind| builtinRuntimeEncoding(kind) == .parse_tag_union_spec,
-        .local_declaration, .imported_declaration, .opaque_without_backing => false,
+        .builtin, .local_declaration, .imported_declaration, .opaque_without_backing => false,
     };
 }
 
@@ -43997,7 +43982,6 @@ test "root eligibility follows only stored nominal arguments through recursive d
     const with_phantom = try f.apply(left, &.{ callback, unit });
     const with_callback = try f.apply(left, &.{ unit, callback });
     const with_intrinsic = try f.apply(constant, &.{unit});
-    const parse_spec = try f.nominal(.{ .builtin = .parse_tag_union_spec }, &.{ unit, unit, unit, unit });
     var scan = CallableRootScan.init(std.testing.allocator, &f.store);
     defer scan.reach.deinit();
     var traversal = CallableRootTraversal.init(std.testing.allocator, &scan);
@@ -44005,7 +43989,6 @@ test "root eligibility follows only stored nominal arguments through recursive d
     try std.testing.expect(!try traversal.visit(with_phantom));
     try std.testing.expect(try traversal.visit(with_callback));
     try std.testing.expect(try traversal.visit(with_intrinsic));
-    try std.testing.expect(try traversal.visit(parse_spec));
 }
 
 test "sealed slot batching preserves bounded eligibility and duplicate slot order" {
@@ -44218,7 +44201,6 @@ test "sealed slot batching restricts hidden callable veto to arguments" {
     const representations = [_]CheckedNominalRepresentationRef{
         .{ .local_box_payload_capability = .{ .capability = undefined } },
         .{ .imported_box_payload_capability = .{ .artifact = testCheckedModuleKey(2).digest(), .capability = undefined } },
-        .{ .builtin = .parse_tag_union_spec },
     };
     for (representations, 0..) |representation, index| {
         const source_decl: u32 = @intCast(2000 + 2 * index);
@@ -44226,12 +44208,10 @@ test "sealed slot batching restricts hidden callable veto to arguments" {
             .{ .representation = representation, .source_decl = source_decl },
             .{ .representation = representation, .source_decl = source_decl + 1 },
         };
-        if (representation != .builtin) {
-            try f.define(declared[0], &.{}, try f.unionOf(&.{&.{try f.function(&.{unit}, unit)}}, empty));
-            const formal = try f.formal();
-            try f.define(declared[1], &.{formal}, try f.unionOf(&.{&.{try f.function(&.{unit}, formal)}}, empty));
-        }
-        const hidden = if (representation == .builtin) try f.nominal(representation, &.{}) else try f.apply(declared[0], &.{});
+        try f.define(declared[0], &.{}, try f.unionOf(&.{&.{try f.function(&.{unit}, unit)}}, empty));
+        const formal = try f.formal();
+        try f.define(declared[1], &.{formal}, try f.unionOf(&.{&.{try f.function(&.{unit}, formal)}}, empty));
+        const hidden = try f.apply(declared[0], &.{});
         const evidence_params = [_]static_dispatch.EvidenceParamRecord{try f.evidence(hidden, unit)};
         try f.expectSlots(&.{ a, b }, try f.function(&.{unit}, hidden), &evidence_params, &.{ 0, 1 });
         // Ordinary/result visits must not suppress the argument-mode veto.

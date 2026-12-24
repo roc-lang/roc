@@ -522,7 +522,7 @@ const Errors = struct {
                 "directly under Builtin are: Str, Hasher, Iter, Stream, List, Bool, Box, Try, Dict, Set, Num, Encoding, Crypto. " ++
                 "Make '{s}' private by moving it below the exposed Builtin block (to the module's top level), " ++
                 "unless a user-facing method needs it and would break without it—in which case nest it under a " ++
-                "logical Builtin type instead (e.g. DictBucket under Dict, ParseTagUnionSpec under Encoding).\n",
+                "logical Builtin type instead (e.g. DictBucket under Dict, FieldName under Encoding).\n",
             .{ file.path, file.lineNumber(offset), name, name },
         );
     }

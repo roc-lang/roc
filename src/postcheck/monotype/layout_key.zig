@@ -232,7 +232,7 @@ const Builder = struct {
         if (named.builtin_owner.get()) |owner| switch (owner) {
             .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => return .itself,
             // These representations follow their arguments' structure.
-            .parse_tag_union_spec, .fields, .field => return .none,
+            .fields, .field => return .none,
             .iter, .stream, .list, .box, .dict, .set, .crypto_sha256_digest, .crypto_sha256_hasher, .crypto_blake3_digest, .crypto_blake3_hasher => {},
         };
         if (named.declared_order.len != 0) return .none;

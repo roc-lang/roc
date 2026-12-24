@@ -31,7 +31,6 @@ pub const numeric_type_names = non_float_numeric_type_names ++ float_numeric_typ
 pub const IntrinsicId = enum(u8) {
     str_inspect,
     structural_eq,
-    parse_tag_union,
     field_names_rename_fields,
     field_names_shortest_name,
     field_names_longest_name,
@@ -51,7 +50,7 @@ pub const IntrinsicId = enum(u8) {
     pub fn callsiteArity(self: IntrinsicId) ?u8 {
         return switch (self) {
             .str_inspect, .structural_eq => null,
-            .parse_tag_union, .field_names_rename_fields, .field_names_for_size => 2,
+            .field_names_rename_fields, .field_names_for_size => 2,
             .field_names_shortest_name,
             .field_names_longest_name,
             .field_names_iter,
@@ -76,7 +75,6 @@ pub fn intrinsicAnnotation(env: *const ModuleEnv, ident: base.Ident.Idx) ?Intrin
         .{ .name = "Builtin.StrUtf8Problem.is_eq", .intrinsic = .structural_eq },
         .{ .name = "Builtin.StrUtf16Problem.is_eq", .intrinsic = .structural_eq },
         .{ .name = "Builtin.StrUtf32Problem.is_eq", .intrinsic = .structural_eq },
-        .{ .name = "Builtin.Encoding.ParseTagUnionSpec.parse", .intrinsic = .parse_tag_union },
         .{ .name = "Builtin.Encoding.FieldName.FieldNames.rename_fields", .intrinsic = .field_names_rename_fields },
         .{ .name = "Builtin.Encoding.FieldName.FieldNames.shortest_name", .intrinsic = .field_names_shortest_name },
         .{ .name = "Builtin.Encoding.FieldName.FieldNames.longest_name", .intrinsic = .field_names_longest_name },
@@ -1014,7 +1012,6 @@ fn replaceProvidedByCompilerLowLevels(env: *ModuleEnv) (Allocator.Error || error
 test "intrinsic call-site protocol classifies every intrinsic" {
     try std.testing.expectEqual(@as(?u8, null), IntrinsicId.str_inspect.callsiteArity());
     try std.testing.expectEqual(@as(?u8, null), IntrinsicId.structural_eq.callsiteArity());
-    try std.testing.expectEqual(@as(?u8, 2), IntrinsicId.parse_tag_union.callsiteArity());
     try std.testing.expectEqual(@as(?u8, 2), IntrinsicId.field_names_rename_fields.callsiteArity());
     try std.testing.expectEqual(@as(?u8, 1), IntrinsicId.field_names_shortest_name.callsiteArity());
     try std.testing.expectEqual(@as(?u8, 1), IntrinsicId.field_names_longest_name.callsiteArity());

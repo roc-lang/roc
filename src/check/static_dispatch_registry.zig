@@ -146,7 +146,6 @@ pub const BuiltinOwner = enum(u8) {
     i32x4,
     u64x2,
     i64x2,
-    parse_tag_union_spec,
     crypto_sha256_digest,
     crypto_sha256_hasher,
     crypto_blake3_digest,
@@ -176,7 +175,7 @@ pub fn iteratorOwner(owner: BuiltinOwner) ?IteratorOwner {
     return switch (owner) {
         .iter => .iter,
         .stream => .stream,
-        .list, .box, .dict, .set, .fields, .field, .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .parse_tag_union_spec, .crypto_sha256_digest, .crypto_sha256_hasher, .crypto_blake3_digest, .crypto_blake3_hasher => null,
+        .list, .box, .dict, .set, .fields, .field, .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .crypto_sha256_digest, .crypto_sha256_hasher, .crypto_blake3_digest, .crypto_blake3_hasher => null,
     };
 }
 
@@ -905,7 +904,6 @@ fn builtinOwnerForRegistryEntry(
     if (type_ident.eql(common.stream) or type_ident.eql(common.builtin_stream)) return .stream;
     if (type_ident.eql(common.builtin_encoding_field_names)) return .fields;
     if (type_ident.eql(common.builtin_encoding_field_name)) return .field;
-    if (type_ident.eql(common.builtin_encoding_parse_tag_union_spec)) return .parse_tag_union_spec;
     if (type_ident.eql(common.builtin_crypto_sha256_digest)) return .crypto_sha256_digest;
     if (type_ident.eql(common.builtin_crypto_sha256_hasher)) return .crypto_sha256_hasher;
     if (type_ident.eql(common.builtin_crypto_blake3_digest)) return .crypto_blake3_digest;
@@ -2970,7 +2968,6 @@ pub fn builtinOwnerForCheckedBuiltin(builtin: anytype) BuiltinOwner {
         .stream => .stream,
         .fields => .fields,
         .field => .field,
-        .parse_tag_union_spec => .parse_tag_union_spec,
         .crypto_sha256_digest => .crypto_sha256_digest,
         .crypto_sha256_hasher => .crypto_sha256_hasher,
         .crypto_blake3_digest => .crypto_blake3_digest,

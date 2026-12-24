@@ -876,7 +876,7 @@ pub const Store = struct {
                         .generated_private => if (named.backing.get()) |backing| backing.authority == .generated_private else false,
                         .producer_interface => (if (named.backing.get()) |backing| backing.authority == .generated_private else false) or
                             (if (named.builtin_owner.get()) |owner| switch (owner) {
-                                .fields, .field, .parse_tag_union_spec => true,
+                                .fields, .field => true,
                                 .iter, .stream, .list, .box, .dict, .set, .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .crypto_sha256_digest, .crypto_sha256_hasher, .crypto_blake3_digest, .crypto_blake3_hasher => false,
                             } else false),
                     };
@@ -4865,12 +4865,12 @@ test "producer interface containment includes nested codecs and private backings
     const module = try name_store.internModuleIdentity(&(@as([32]u8, @splat(0x31))));
     const label = try name_store.internRecordFieldLabel("value");
     const tag = try name_store.internTagLabel("Value");
-    const owners = [_]?static_dispatch.BuiltinOwner{ .iter, .stream, .fields, .field, .parse_tag_union_spec, null };
+    const owners = [_]?static_dispatch.BuiltinOwner{ .iter, .stream, .fields, .field, null };
     for (owners) |owner| {
         // Iter and Stream are ordinary nominal records; only codec evidence
         // is a producer interface.
         const expected = if (owner) |o| switch (o) {
-            .fields, .field, .parse_tag_union_spec => true,
+            .fields, .field => true,
             .iter, .stream, .list, .box, .dict, .set, .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .crypto_sha256_digest, .crypto_sha256_hasher, .crypto_blake3_digest, .crypto_blake3_hasher => false,
         } else false;
         const leaf = try store.internNamed(&name_store, .{

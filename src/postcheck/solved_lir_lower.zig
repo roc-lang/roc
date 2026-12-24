@@ -15176,7 +15176,7 @@ const Lowerer = struct {
     }
 
     fn generatedEvidenceOwnerUsesBacking(owner: check.StaticDispatchRegistry.BuiltinOwner) bool {
-        return owner == .fields or owner == .parse_tag_union_spec;
+        return owner == .fields;
     }
 
     fn appendTypeSpan(self: *Lowerer, out: *std.ArrayList(Type.TypeId), span: Type.Span) Common.LowerError!void {
@@ -15691,7 +15691,6 @@ const Lowerer = struct {
             .box,
             .dict,
             .set,
-            .parse_tag_union_spec,
             .fields,
             .field,
             .crypto_sha256_digest,
@@ -16653,7 +16652,6 @@ test "named layout index applies backing metadata by named type policy" {
         .{ .kind = .nominal, .owner = null, .expect_reuse = false },
         .{ .kind = .alias, .owner = null, .expect_reuse = true },
         .{ .kind = .nominal, .owner = .fields, .expect_reuse = true },
-        .{ .kind = .nominal, .owner = .parse_tag_union_spec, .expect_reuse = true },
     };
 
     var visited = std.AutoHashMap(u64, void).init(allocator);
