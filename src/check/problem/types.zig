@@ -1457,8 +1457,16 @@ pub const RecursiveWhereAlias = struct {
 /// variable introduced by a different annotation.
 pub const WhereClauseReceiverNotIntroduced = struct {
     type_var_name: base.Ident.Idx,
-    method_name: base.Ident.Idx,
+    requirement: Requirement,
     region: base.Region,
+
+    /// What the where clause tried to add to the receiver.
+    pub const Requirement = union(enum) {
+        /// A method constraint, by the method's name.
+        method: base.Ident.Idx,
+        /// A where alias reference, by the where alias's name.
+        where_alias: base.Ident.Idx,
+    };
 };
 
 /// Error when a where clause requires a method whose type is not a function.
