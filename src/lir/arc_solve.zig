@@ -4120,15 +4120,21 @@ fn propagateDemands(solver: *Solver, graph: *const ParamModeGraph, demanded: *st
     }
 }
 
-/// The single-unit aggregates and join parameters: the bindings that borrow
-/// only because borrowing is optional for them, and that own their value
-/// at no extra cost when it is consumed.
+/// The single-unit aggregates, immortal values and join parameters: the
+/// bindings that borrow only because borrowing is optional for them, and
+/// that own their value at no extra cost when it is consumed. An immortal
+/// value's unit is one no runtime count observes, so owning it from its
+/// definition lets a consumer move it instead of retaining it.
 fn mergedBorrowTargets(solver: *const Solver) SolveError!std.bit_set.DynamicBitSetUnmanaged {
     var targets = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(solver.allocator, solver.demand.len);
     errdefer targets.deinit(solver.allocator);
     for (solver.binding_facts.items) |fact| {
-        if (fact != .aggregate_unit) continue;
-        const target = solver.domain.indexOf(fact.aggregate_unit.target) orelse continue;
+        const local = switch (fact) {
+            .aggregate_unit => |unit| unit.target,
+            .immortal => |local| local,
+            .fresh, .multi, .borrow, .alias, .join_write, .demand, .consuming_result, .complete_projection, .call_result => continue,
+        };
+        const target = solver.domain.indexOf(local) orelse continue;
         targets.set(target);
     }
     var join_params = solver.join_param.iterator(.{});
@@ -4158,15 +4164,14 @@ fn appendDefSources(solver: *const Solver, index: u32, sources: *std.ArrayList(u
     }
 }
 
-/// A merged borrow (a single-unit aggregate or a join parameter) borrows
-/// only while nothing consumes it or a value read through it. A consumed
-/// borrow is retained where it is consumed and its lenders are released at
-/// their own deaths; owning the merged borrow instead moves its sources'
-/// units into it, so the consumer (or a complete read of the aggregate's
-/// payload) can take that unit. A merged borrow the
-/// solve leaves owned (no lender qualifies) is demanded too, so its sources
-/// move their units into it as an owned aggregate or join parameter always
-/// does. These consumptions demand a borrowed merged borrow:
+/// A merged borrow (a single-unit aggregate, an immortal value or a join
+/// parameter) borrows only while nothing consumes it or a value read through
+/// it. A consumed borrow is retained where it is consumed and its lenders are
+/// released at their own deaths; owning the merged borrow instead moves its
+/// sources' units into it, so the consumer (or a complete read of the
+/// aggregate's payload) can take that unit. A merged borrow the solve leaves
+/// owned (no lender qualifies) is demanded too, so its sources move their
+/// units into it as an owned aggregate or join parameter always does. These consumptions demand a borrowed merged borrow:
 ///
 /// - a demanded binding that borrows through it, directly or through other
 ///   borrowed bindings;
@@ -4414,7 +4419,10 @@ const OperandPlaces = struct {
             const root = try self.resolve(solver.domain.indexOf(def.flow.source) orelse return true);
             if (try self.readAfterEveryUse(root)) return false;
             if (!self.merged_borrows.isSet(root) or solver.join_param.isSet(root) or solver.demand[root]) return true;
-            def = solver.merged_defs.items[self.merged_defs.row(root)[0]];
+            // An immortal value is built from no operand.
+            const operands = self.merged_defs.row(root);
+            if (operands.len == 0) return true;
+            def = solver.merged_defs.items[operands[0]];
         }
     }
 
@@ -4457,13 +4465,17 @@ const OperandPlaces = struct {
                 .borrow_many, .immortal, .none, .multi, .fresh => break,
             };
             if (self.partRead(cursor)) |op| {
-                if (!isSameValue(op)) try self.path.append(solver.allocator, op.withSource(@fromBackingInt(0)));
+                if (!isSameValue(op)) try self.path.append(solver.allocator, op);
             } else {
                 self.path.clearRetainingCapacity();
             }
             cursor = lender;
         }
         std.mem.reverse(LIR.RefOp, self.path.items);
+        // Name the root in every part, so that equal places have equal paths
+        // whichever bindings read them.
+        const root: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(cursor)));
+        for (self.path.items) |*op| op.source = root;
         return cursor;
     }
 
@@ -4483,7 +4495,7 @@ const OperandPlaces = struct {
 
     /// How two parts read out of one value relate.
     fn overlap(a: LIR.RefOp, b: LIR.RefOp) Overlap {
-        if (a.withSource(@fromBackingInt(0)) == b.withSource(@fromBackingInt(0))) return .same;
+        if (a == b.withSource(a.source)) return .same;
         if (a.kind == .field and b.kind == .field) return .disjoint;
         if (a.kind == .field or b.kind == .field) return .partial;
         // Two payloads: of different variants, or of one.

@@ -9712,6 +9712,7 @@ test "RC forwarded wrapper borrows a part of its container only when that part i
         earlier_read_of_other_part_after,
         same_part_before_call,
         container_in_same_call,
+        nothing_with_immortal_container,
     };
     for (std.enums.values(Beside)) |beside| {
         for ([_]bool{ false, true }) |nested| {
@@ -9763,12 +9764,13 @@ test "RC forwarded wrapper borrows a part of its container only when that part i
             const result = try f.local(f.list_i64);
             const len = try f.local(.i64);
             const read_later = switch (beside) {
-                .nothing, .whole_container_after, .container_in_same_call => container,
+                .nothing, .whole_container_after, .container_in_same_call, .nothing_with_immortal_container => container,
                 .same_part_before_call => part,
                 .other_part_after, .same_part_after, .earlier_read_of_same_part_after, .earlier_read_of_other_part_after => other,
             };
             const ret = try f.ret(result);
-            var after = if (beside == .nothing or with_container or beside == .same_part_before_call) ret else try f.assignLowLevel(len, &.{read_later}, LIR.LowLevel.RcEffect.none(), ret);
+            const immortal = beside == .nothing_with_immortal_container;
+            var after = if (beside == .nothing or immortal or with_container or beside == .same_part_before_call) ret else try f.assignLowLevel(len, &.{read_later}, LIR.LowLevel.RcEffect.none(), ret);
             if (beside == .other_part_after) after = try f.assignRefField(other, pair, 1, after);
             if (beside == .same_part_after) after = try f.assignRefField(other, pair, 0, after);
             var call = try f.store.addCFStmt(.{ .assign_call = .{
@@ -9782,7 +9784,12 @@ test "RC forwarded wrapper borrows a part of its container only when that part i
             if (beside == .earlier_read_of_same_part_after) body = try f.assignRefField(other, pair, 0, body);
             if (beside == .earlier_read_of_other_part_after) body = try f.assignRefField(other, pair, 1, body);
             if (nested) body = try f.assignRefField(pair, container, 0, body);
-            _ = try f.addProc(&.{container}, body, f.list_i64);
+            if (immortal) body = try f.store.addCFStmt(.{ .assign_literal = .{
+                .target = container,
+                .value = .{ .static_data = .{ .id = @fromBackingInt(@as(u32, 1)) } },
+                .next = body,
+            } }, .test_fixture);
+            _ = try f.addProc(if (immortal) &.{} else &.{container}, body, f.list_i64);
 
             const rc = try arc_solve.computeLocalContainsRefcounted(testing.allocator, &f.store, &f.layouts);
             defer testing.allocator.free(rc);
@@ -9794,7 +9801,7 @@ test "RC forwarded wrapper borrows a part of its container only when that part i
             // container from being handed over. Where the part is read after
             // the call, the wrapper borrows and only `take` retains the list.
             const borrows = switch (beside) {
-                .nothing, .other_part_after, .earlier_read_of_other_part_after, .same_part_before_call, .container_in_same_call => false,
+                .nothing, .other_part_after, .earlier_read_of_other_part_after, .same_part_before_call, .container_in_same_call, .nothing_with_immortal_container => false,
                 .same_part_after, .whole_container_after, .earlier_read_of_same_part_after => true,
             };
             try testing.expectEqual(borrows, solution.isBorrowed(wrapped));

@@ -434,9 +434,9 @@ test "fx platform host unwinds through Roc frames with call frame information (s
 }
 
 /// Where `unwind_check!` has an unwinder to walk with: the fx platform links
-/// LLVM's libunwind on its Linux targets.
+/// LLVM's libunwind on its Linux targets, and macOS has one in libSystem.
 fn unwindCheckSupported() bool {
-    return builtin.os.tag == .linux;
+    return builtin.os.tag == .linux or builtin.os.tag == .macos;
 }
 
 test "every function of a dev-built Linux executable's app is in its .eh_frame_hdr search table" {
@@ -1352,7 +1352,7 @@ fn testRocTestSinglePass(opt: []const u8, roc_file: []const u8) FxPlatformTestEr
     defer allocator.free(run_result.stdout);
     defer allocator.free(run_result.stderr);
     try util.checkSuccess(run_result);
-    try testing.expectStringStartsWith(run_result.stdout, "All (1) tests passed in ");
+    try testing.expectStringStartsWith(run_result.stdout, "1 test passed in ");
     try testing.expectEqualStrings("", run_result.stderr);
 }
 
@@ -3307,7 +3307,7 @@ test "roc test passes against the object cache a roc check wrote" {
     defer allocator.free(test_result.stdout);
     defer allocator.free(test_result.stderr);
     try util.checkSuccess(test_result);
-    try testing.expect(std.mem.find(u8, test_result.stdout, "All (1) tests passed") != null);
+    try testing.expect(std.mem.find(u8, test_result.stdout, "1 test passed") != null);
 }
 
 // repro for https://github.com/roc-lang/roc/issues/12693
