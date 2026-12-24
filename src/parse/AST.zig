@@ -53,19 +53,33 @@ source_rejected: bool = false,
 pub fn regionIsMultiline(self: *AST, region: TokenizedRegion) bool {
     if (region.start >= region.end) return false;
 
-    // Check if there's a newline in the source text between start and end tokens
     const start_region = self.tokens.resolve(region.start);
     const end_region = self.tokens.resolve(region.end - 1);
 
     const source_start = start_region.start.offset;
     const source_end = end_region.end.offset;
 
-    // Look for line breaks in the source text. A carriage return is invalid
-    // Roc source, but formatting a comment terminated by one emits a newline,
-    // so it must make the same multiline layout decision on the first pass.
-    for (self.env.source[source_start..source_end]) |c| {
-        if (c == '\n' or c == '\r') {
-            return true;
+    const source = self.env.source[source_start..source_end];
+    if (std.mem.findScalar(u8, source, '\n') != null) return true;
+    if (std.mem.findScalar(u8, source, '\r') == null) return false;
+
+    // A carriage return outside comments is discarded as whitespace by the
+    // formatter, whereas a '#' comment terminated by '\r' emits a newline.
+    // Check '\r' only inside inter-token trivia gaps after a '#' opener.
+    var tok = region.start;
+    while (tok < region.end - 1) : (tok += 1) {
+        const gap_start = self.tokens.resolve(tok).end.offset;
+        const gap_end = self.tokens.resolve(tok + 1).start.offset;
+        if (gap_start > gap_end) base.invariant("tokens in a trivia gap are out of order", .{});
+
+        const gap = self.env.source[gap_start..gap_end];
+        for (gap, 0..) |c, i| {
+            if (c == '#') {
+                if (std.mem.findScalar(u8, gap[i + 1 ..], '\r') != null) {
+                    return true;
+                }
+                break;
+            }
         }
     }
 
@@ -310,7 +324,7 @@ fn tokenizeReport(
 }
 
 /// Convert TokenizedRegion to base.Region for error reporting
-pub fn tokenizedRegionToRegion(self: *AST, tokenized_region: TokenizedRegion) base.Region {
+pub fn tokenizedRegionToRegion(self: *const AST, tokenized_region: TokenizedRegion) base.Region {
     const token_count: u32 = @intCast(self.tokens.tokens.len);
 
     // Ensure both start and end are within bounds
@@ -405,6 +419,7 @@ fn addTokenNote(ctx: ParseReportContext, report: *reporting.Report) Allocator.Er
         token_tag == .KwDbg or
         token_tag == .KwElse or
         token_tag == .KwExpect or
+        token_tag == .KwExpectBang or
         token_tag == .KwExposing or
         token_tag == .KwFor or
         token_tag == .KwForBang or
@@ -605,7 +620,8 @@ fn parseReport(ctx: ParseReportContext) Allocator.Error!reporting.Report {
         .where_expected_constraints => reportParseProblem(ctx, "Expected Where Constraint", "I was parsing a `where` clause, and I expected at least one constraint.", "Remove the empty `where` clause or add a constraint inside the brackets.", .{ .example = "where [a.hash : a -> U64]" }),
         .import_must_be_top_level => reportParseProblem(ctx, "Import Must Be Top Level", "I was parsing an import, but imports are only allowed at the top level.", "Move this import after the module header and before declarations or executable statements.", .{ .example = "import Json\n\nmain = 1" }),
         .invalid_type_arg => reportParseProblem(ctx, "Expected Type Argument", "I was parsing type parameters, and I expected a lowercase type variable or `_`.", "Type declaration parameters are lowercase names, named underscores, or `_`.", .{ .example = "Result(ok, err)" }),
-        .expr_arrow_expects_ident => reportParseProblem(ctx, "Expected Arrow Target", "I was parsing an arrow expression, and I expected a name or parenthesized expression after the arrow.", "The right side of this arrow form must start with a value name, tag name, or parenthesized expression.", .{ .example = "value -> next" }),
+        .expr_var_update_call_expects_method => reportParseProblem(ctx, "Expected Method Call After `->`", "I was parsing a var update call, and I expected a method call after `->`.", "`$x->f(args)` calls the method `f` on the `var` binding `$x` and stores the result back in `$x`. The right side of `->` must be one method name followed directly by its arguments in parentheses. To pass a value to a function, use `|>` instead.", .{ .example = "$items->append(item)\nvalue |> next" }),
+        .expr_var_update_call_suffix => reportParseProblem(ctx, "Var Update Call Cannot Be Continued", "I was parsing a var update call, and I found more syntax attached after its method call.", "A var update call covers exactly one method call, optionally followed by `?`. Give its result a name first, and then continue from that name.", .{ .example = "byte = $seed->u8()\nbyte.to_str()", .show_token_note = false }),
         .expr_pipe_expects_ident => reportParseProblem(ctx, "Expected Pipe Target", "I was parsing a pipe expression, and I expected a name or parenthesized expression after `|>`.", "The right side of a pipe must start with a value name, tag name, or parenthesized expression.", .{ .example = "value |> next" }),
         .expr_double_dot_is_not_range => reportParseProblem(ctx, "Not A Range Operator", "I was parsing an expression, and `..` is not a range operator.", "Use `..<` for an exclusive range or `..=` for an inclusive range.", .{ .example = "1..<10\n1..=10", .show_token_note = false }),
         .var_only_allowed_in_a_body => reportParseProblem(ctx, "Var Outside Body", "I was parsing a statement, and `var` appeared outside a function or block body.", "Mutable variables are local body statements. Move this `var` into a body, or use an ordinary top-level declaration.", .{ .example = "main = {\n    var $count = 0\n    $count\n}" }),
@@ -746,7 +762,11 @@ pub const Diagnostic = struct {
         where_expected_constraints,
         import_must_be_top_level,
         invalid_type_arg,
-        expr_arrow_expects_ident,
+        /// The right side of `->` in an expression is not a method call.
+        expr_var_update_call_expects_method,
+        /// Postfix syntax written directly after a var update call, as in
+        /// `$x->f(a).g()`, which the call does not cover.
+        expr_var_update_call_suffix,
         expr_pipe_expects_ident,
         /// `a..b` is not range syntax—ranges are `a..<b` (exclusive) or `a..=b` (inclusive)
         expr_double_dot_is_not_range,
@@ -1062,6 +1082,15 @@ pub const TypeDeclKind = enum {
     where_alias,
 };
 
+/// Whether an `expect` may run effects.
+pub const ExpectKind = enum(u8) {
+    /// `expect`: a pure condition, run wherever its statement runs.
+    pure,
+    /// `expect!`: an effectful condition, written only at the top level and
+    /// run only by `roc test` through the platform's isolated-effects host.
+    effectful,
+};
+
 /// Which iteration protocol a `for` loop uses.
 pub const ForKind = enum(u8) {
     /// `for`: calls `iter` on the operand and pulls items with the pure `next`.
@@ -1092,6 +1121,7 @@ pub const Statement = union(enum) {
     },
 
     expect: struct {
+        kind: ExpectKind,
         body: Expr.Idx,
         region: TokenizedRegion,
     },
@@ -1168,215 +1198,10 @@ pub const Statement = union(enum) {
 
     /// Push this Statement to the SExprTree stack
     pub fn pushToSExprTree(self: @This(), gpa: std.mem.Allocator, env: *const CommonEnv, ast: *const AST, tree: *SExprTree) std.mem.Allocator.Error!void {
-        switch (self) {
-            .decl => |decl| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "s-decl", decl.region);
-                const attrs = tree.beginNode();
-
-                // pattern
-                try ast.store.getPattern(decl.pattern).pushToSExprTree(gpa, env, ast, tree);
-
-                // body
-                try ast.store.getExpr(decl.body).pushToSExprTree(gpa, env, ast, tree);
-
-                try tree.endNode(begin, attrs);
-            },
-            .@"var" => |v| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "s-var", v.region);
-
-                const name_str = ast.resolve(v.name);
-                try tree.pushStringPair("name", name_str);
-                const attrs = tree.beginNode();
-
-                if (v.body) |body| {
-                    try ast.store.getExpr(body).pushToSExprTree(gpa, env, ast, tree);
-                }
-
-                try tree.endNode(begin, attrs);
-            },
-            .expr => |expr| {
-                try ast.store.getExpr(expr.expr).pushToSExprTree(gpa, env, ast, tree);
-            },
-            .import => |import| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "s-import", import.region);
-
-                // The target's tokens without the whitespace and comments
-                // the source may hold between them.
-                var full_module_name: std.ArrayList(u8) = .empty;
-                defer full_module_name.deinit(gpa);
-                var target_tok = import.target.start_tok;
-                while (target_tok <= import.target.lastToken()) : (target_tok += 1) {
-                    try full_module_name.appendSlice(gpa, ast.resolve(target_tok));
-                }
-                try tree.pushStringPair("raw", full_module_name.items);
-
-                // alias e.g. `OUT` in `import pf.Stdout as OUT`
-                if (import.alias_tok) |tok| {
-                    const alias_str = ast.resolve(tok);
-                    try tree.pushStringPair("alias", alias_str);
-                }
-
-                const attrs = tree.beginNode();
-
-                // exposed identifiers e.g. [foo, bar] in `import pf.Stdout exposing [foo, bar]`
-                const exposed_slice = ast.store.exposedItemSlice(import.exposes);
-                if (exposed_slice.len > 0) {
-                    const exposed = try tree.beginNamedNode("exposing");
-                    const attrs2 = tree.beginNode();
-                    for (ast.store.exposedItemSlice(import.exposes)) |e| {
-                        try ast.store.getExposedItem(e).pushToSExprTree(env, ast, tree);
-                    }
-                    try tree.endNode(exposed, attrs2);
-                }
-                try tree.endNode(begin, attrs);
-            },
-            .file_import => |fi| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "s-file-import", fi.region);
-                const attrs = tree.beginNode();
-
-                try tree.pushStringPair("path", ast.resolve(fi.path_tok));
-                try tree.pushStringPair("name", ast.resolve(fi.name_tok));
-                try tree.pushStringPair("type", if (fi.is_bytes) "List(U8)" else "Str");
-
-                try tree.endNode(begin, attrs);
-            },
-            .type_decl => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "s-type-decl", a.region);
-                const attrs = tree.beginNode();
-
-                // pattern
-                {
-                    const header = try tree.beginNamedNode("header");
-                    // Check if the type header node is malformed before calling getTypeHeader
-                    const header_node = ast.store.nodes.get(@fromBackingInt(@intCast(@backingInt(a.header))));
-                    if (header_node.tag == .malformed) {
-                        // Handle malformed type header by creating a placeholder
-                        try ast.appendRegionInfoToSexprTree(env, tree, header_node.region);
-                        try tree.pushStringPair("name", "<malformed>");
-                        const attrs2 = tree.beginNode();
-                        const args_begin = try tree.beginNamedNode("args");
-                        try tree.endNodeWithoutChildren(args_begin);
-                        try tree.endNode(header, attrs2);
-                    } else {
-                        const ty_header = ast.store.getTypeHeader(a.header) catch unreachable; // Malformed handled above
-                        try ast.appendRegionInfoToSexprTree(env, tree, ty_header.region);
-                        try tree.pushStringPair("name", ast.resolve(ty_header.name));
-                        const attrs2 = tree.beginNode();
-
-                        const args_begin = try tree.beginNamedNode("args");
-                        const args_node = tree.beginNode();
-
-                        for (ast.store.typeAnnoSlice(ty_header.args)) |b| {
-                            const anno = ast.store.getTypeAnno(b);
-                            try anno.pushToSExprTree(gpa, env, ast, tree);
-                        }
-                        try tree.endNode(args_begin, args_node);
-                        try tree.endNode(header, attrs2);
-                    }
-                }
-
-                try ast.store.getTypeAnno(a.anno).pushToSExprTree(gpa, env, ast, tree);
-
-                if (a.where) |where_coll| {
-                    const where_node = try tree.beginNamedNode("where");
-                    const where_attrs = tree.beginNode();
-                    for (ast.store.whereClauseSlice(.{ .span = ast.store.getCollection(where_coll).span })) |clause_idx| {
-                        try ast.store.getWhereClause(clause_idx).pushToSExprTree(gpa, env, ast, tree);
-                    }
-                    try tree.endNode(where_node, where_attrs);
-                }
-
-                // Add associated block if present
-                if (a.associated) |assoc| {
-                    const assoc_begin = try ast.beginSexprNodeAt(env, tree, "associated", assoc.region);
-                    const assoc_attrs = tree.beginNode();
-
-                    for (ast.store.statementSlice(assoc.statements)) |stmt_idx| {
-                        const stmt = ast.store.getStatement(stmt_idx);
-                        try stmt.pushToSExprTree(gpa, env, ast, tree);
-                    }
-
-                    try tree.endNode(assoc_begin, assoc_attrs);
-                }
-
-                try tree.endNode(begin, attrs);
-            },
-            inline .crash, .dbg, .@"return" => |a, tag| {
-                const begin = try ast.beginSexprNodeAt(env, tree, comptime sexprName("s", tag), a.region);
-                const attrs = tree.beginNode();
-
-                try ast.store.getExpr(a.expr).pushToSExprTree(gpa, env, ast, tree);
-
-                try tree.endNode(begin, attrs);
-            },
-            .expect => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "s-expect", a.region);
-                const attrs = tree.beginNode();
-
-                try ast.store.getExpr(a.body).pushToSExprTree(gpa, env, ast, tree);
-
-                try tree.endNode(begin, attrs);
-            },
-            .@"for" => |a| {
-                const begin = tree.beginNode();
-                try tree.pushStaticAtom(switch (a.kind) {
-                    .iter => "s-for",
-                    .stream => "s-for-bang",
-                });
-                try ast.appendRegionInfoToSexprTree(env, tree, a.region);
-                const attrs = tree.beginNode();
-
-                // pattern
-                try ast.store.getPattern(a.patt).pushToSExprTree(gpa, env, ast, tree);
-
-                // expr
-                try ast.store.getExpr(a.expr).pushToSExprTree(gpa, env, ast, tree);
-
-                // body
-                try ast.store.getExpr(a.body).pushToSExprTree(gpa, env, ast, tree);
-
-                try tree.endNode(begin, attrs);
-            },
-            .@"while" => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "s-while", a.region);
-                const attrs = tree.beginNode();
-
-                // condition
-                try ast.store.getExpr(a.cond).pushToSExprTree(gpa, env, ast, tree);
-
-                // body
-                try ast.store.getExpr(a.body).pushToSExprTree(gpa, env, ast, tree);
-
-                try tree.endNode(begin, attrs);
-            },
-            .@"break" => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "s-break", a.region);
-                try tree.endNodeWithoutChildren(begin);
-            },
-            .type_anno => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "s-type-anno", a.region);
-                try tree.pushStringPair("name", ast.resolve(a.name));
-                const attrs = tree.beginNode();
-
-                try ast.store.getTypeAnno(a.anno).pushToSExprTree(gpa, env, ast, tree);
-
-                if (a.where) |where_coll| {
-                    const where_node = try tree.beginNamedNode("where");
-                    const attrs2 = tree.beginNode();
-                    for (ast.store.whereClauseSlice(.{ .span = ast.store.getCollection(where_coll).span })) |clause_idx| {
-                        const clause_child = ast.store.getWhereClause(clause_idx);
-                        try clause_child.pushToSExprTree(gpa, env, ast, tree);
-                    }
-                    try tree.endNode(where_node, attrs2);
-                }
-                try tree.endNode(begin, attrs);
-            },
-            .malformed => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "s-malformed", a.region);
-                try tree.pushStringPair("tag", @tagName(a.reason));
-                try tree.endNodeWithoutChildren(begin);
-            },
-        }
+        var work_stack: std.ArrayList(SExprWorkItem) = .empty;
+        defer work_stack.deinit(gpa);
+        try pushStatementToSExprWork(&work_stack, gpa, env, ast, tree, self);
+        try drainSExprWorkStack(&work_stack, gpa, env, ast, tree);
     }
 
     /// Extract the region from any Statement variant
@@ -1396,19 +1221,10 @@ pub const Block = struct {
 
     /// Push this Block to the SExprTree stack
     pub fn pushToSExprTree(self: @This(), gpa: std.mem.Allocator, env: *const CommonEnv, ast: *const AST, tree: *SExprTree) std.mem.Allocator.Error!void {
-        const begin = try ast.beginSexprNodeAt(env, tree, "e-block", self.region);
-        const attrs = tree.beginNode();
-
-        const statements = try tree.beginNamedNode("statements");
-        const attrs2 = tree.beginNode();
-        // Push all statements
-        for (ast.store.statementSlice(self.statements)) |stmt_idx| {
-            const stmt = ast.store.getStatement(stmt_idx);
-            try stmt.pushToSExprTree(gpa, env, ast, tree);
-        }
-        try tree.endNode(statements, attrs2);
-
-        try tree.endNode(begin, attrs);
+        var work_stack: std.ArrayList(SExprWorkItem) = .empty;
+        defer work_stack.deinit(gpa);
+        try pushBlockToSExprWork(&work_stack, gpa, env, ast, tree, self);
+        try drainSExprWorkStack(&work_stack, gpa, env, ast, tree);
     }
 };
 
@@ -1528,129 +1344,10 @@ pub const Pattern = union(enum) {
 
     /// Push this Pattern to the SExprTree stack
     pub fn pushToSExprTree(self: @This(), gpa: std.mem.Allocator, env: *const CommonEnv, ast: *const AST, tree: *SExprTree) std.mem.Allocator.Error!void {
-        switch (self) {
-            inline .ident, .var_ident => |ident, tag| {
-                const begin = try ast.beginSexprNodeAt(env, tree, comptime sexprName("p", tag), ident.region);
-
-                // Add raw attribute
-                const raw_begin = try tree.beginNamedNode("raw");
-                try tree.pushString(ast.resolve(ident.ident_tok));
-                try tree.endNodeWithoutChildren(raw_begin);
-                const attrs = tree.beginNode();
-
-                try tree.endNode(begin, attrs);
-            },
-            .tag => |tag| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "p-tag", tag.region);
-                try tree.pushStringPair("raw", ast.resolve(tag.tag_tok));
-                const attrs = tree.beginNode();
-
-                // Add arguments if there are any
-                for (ast.store.patternSlice(tag.args)) |arg| {
-                    try ast.store.getPattern(arg).pushToSExprTree(gpa, env, ast, tree);
-                }
-
-                try tree.endNode(begin, attrs);
-            },
-            inline .int, .frac => |num, tag| {
-                const begin = try ast.beginSexprNodeAt(env, tree, comptime sexprName("p", tag), num.region);
-                try tree.pushStringPair("raw", ast.resolve(num.number_tok));
-                try tree.endNodeWithoutChildren(begin);
-            },
-            inline .typed_int, .typed_frac => |num, tag| {
-                const begin = try ast.beginSexprNodeAt(env, tree, comptime sexprName("p", tag), num.region);
-                try tree.pushStringPair("raw", ast.resolve(num.number_tok));
-                try ast.pushLiteralTypeSuffix(env, tree, num.type_suffix);
-                try tree.endNodeWithoutChildren(begin);
-            },
-            .string => |str| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "p-string", str.region);
-                try tree.pushStringPair("raw", ast.resolve(str.string_tok));
-                const attrs = tree.beginNode();
-                for (ast.store.patternStringPartSlice(str.parts)) |part_idx| {
-                    try ast.store.getPatternStringPart(part_idx).pushToSExprTree(env, ast, tree);
-                }
-                try tree.endNode(begin, attrs);
-            },
-            .single_quote => |sq| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "p-single-quote", sq.region);
-                try tree.pushStringPair("raw", ast.resolve(sq.token));
-                if (sq.type_suffix) |type_suffix| {
-                    try ast.pushLiteralTypeSuffix(env, tree, type_suffix);
-                }
-                try tree.endNodeWithoutChildren(begin);
-            },
-            .record => |rec| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "p-record", rec.region);
-                const attrs = tree.beginNode();
-
-                for (ast.store.patternRecordFieldSlice(rec.fields)) |field_idx| {
-                    const field = ast.store.getPatternRecordField(field_idx);
-                    const field_begin = try ast.beginSexprNodeAt(env, tree, "field", field.region);
-                    if (field.name) |name_tok| {
-                        try tree.pushStringPair("name", ast.resolve(name_tok));
-                    }
-                    try tree.pushBoolPair("rest", field.rest);
-                    const attrs2 = tree.beginNode();
-
-                    if (field.value) |value| {
-                        try ast.store.getPattern(value).pushToSExprTree(gpa, env, ast, tree);
-                    }
-
-                    try tree.endNode(field_begin, attrs2);
-                }
-
-                try tree.endNode(begin, attrs);
-            },
-            inline .list, .tuple => |list, tag| {
-                const begin = try ast.beginSexprNodeAt(env, tree, comptime sexprName("p", tag), list.region);
-                const attrs = tree.beginNode();
-
-                for (ast.store.patternSlice(list.patterns)) |pat| {
-                    try ast.store.getPattern(pat).pushToSExprTree(gpa, env, ast, tree);
-                }
-
-                try tree.endNode(begin, attrs);
-            },
-            .list_rest => |rest| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "p-list-rest", rest.region);
-
-                if (rest.name) |name_tok| {
-                    try tree.pushStringPair("name", ast.resolve(name_tok));
-                }
-                const attrs = tree.beginNode();
-
-                try tree.endNode(begin, attrs);
-            },
-            .underscore => {
-                const begin = try tree.beginNamedNode("p-underscore");
-                try tree.endNodeWithoutChildren(begin);
-            },
-            .alternatives => |a| {
-                const begin = try tree.beginNamedNode("p-alternatives");
-                const attrs = tree.beginNode();
-
-                for (ast.store.patternSlice(a.patterns)) |pat| {
-                    try ast.store.getPattern(pat).pushToSExprTree(gpa, env, ast, tree);
-                }
-
-                try tree.endNode(begin, attrs);
-            },
-            .as => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "p-as", a.region);
-                try tree.pushStringPair("name", ast.resolve(a.name));
-                const attrs = tree.beginNode();
-
-                try ast.store.getPattern(a.pattern).pushToSExprTree(gpa, env, ast, tree);
-
-                try tree.endNode(begin, attrs);
-            },
-            .malformed => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "p-malformed", a.region);
-                try tree.pushStringPair("tag", @tagName(a.reason));
-                try tree.endNodeWithoutChildren(begin);
-            },
-        }
+        var work_stack: std.ArrayList(SExprWorkItem) = .empty;
+        defer work_stack.deinit(gpa);
+        try pushPatternToSExprWork(&work_stack, gpa, env, ast, tree, self);
+        try drainSExprWorkStack(&work_stack, gpa, env, ast, tree);
     }
 };
 
@@ -1698,25 +1395,10 @@ pub const BinOp = struct {
 
     /// (binop <op> <left> <right>) e.g. (binop '+' 1 2)
     pub fn pushToSExprTree(self: *const @This(), gpa: std.mem.Allocator, env: *const CommonEnv, ast: *const AST, tree: *SExprTree) std.mem.Allocator.Error!void {
-        const begin = tree.beginNode();
-
-        // Push the node name
-        try tree.pushStaticAtom("e-binop");
-        try ast.appendRegionInfoToSexprTree(env, tree, self.region);
-
-        // Push the operator as an attribute-style pair
-        const op_begin = try tree.beginNamedNode("op");
-        try tree.pushString(ast.resolve(self.operator));
-        try tree.endNodeWithoutChildren(op_begin);
-        const attrs = tree.beginNode();
-
-        // Push left operand
-        try ast.store.getExpr(self.left).pushToSExprTree(gpa, env, ast, tree);
-
-        // Push right operand
-        try ast.store.getExpr(self.right).pushToSExprTree(gpa, env, ast, tree);
-
-        try tree.endNode(begin, attrs);
+        var work_stack: std.ArrayList(SExprWorkItem) = .empty;
+        defer work_stack.deinit(gpa);
+        try pushBinOpToSExprWork(&work_stack, gpa, env, ast, tree, self);
+        try drainSExprWorkStack(&work_stack, gpa, env, ast, tree);
     }
 };
 
@@ -1726,6 +1408,23 @@ pub const BinOp = struct {
 pub const PipeTargetKind = enum {
     ordinary,
     method_call,
+};
+
+/// A var update call, `$x->method(args)`. The `->` token is always the token
+/// directly before `method_token`.
+pub const VarUpdateCall = struct {
+    /// The left side of `->`, which canonicalization requires to be a `var`
+    /// binding.
+    target: Expr.Idx,
+    /// The method name after `->`.
+    method_token: Token.Idx,
+    args: Expr.Span,
+    region: TokenizedRegion,
+
+    /// The `->` token.
+    pub fn operator(self: VarUpdateCall) Token.Idx {
+        return self.method_token - 1;
+    }
 };
 
 /// A pipe expression and the parser's final syntactic interpretation of its
@@ -1777,13 +1476,10 @@ pub const Unary = struct {
 
     /// Push this Unary to the SExprTree stack
     pub fn pushToSExprTree(self: *const @This(), gpa: std.mem.Allocator, env: *const CommonEnv, ast: *const AST, tree: *SExprTree) std.mem.Allocator.Error!void {
-        const begin = try tree.beginNamedNode("unary");
-        try tree.pushString(ast.resolve(self.operator));
-        const attrs = tree.beginNode();
-
-        try ast.store.getExpr(self.expr).pushToSExprTree(gpa, env, ast, tree);
-
-        try tree.endNode(begin, attrs);
+        var work_stack: std.ArrayList(SExprWorkItem) = .empty;
+        defer work_stack.deinit(gpa);
+        try pushUnaryToSExprWork(&work_stack, gpa, ast, tree, self);
+        try drainSExprWorkStack(&work_stack, gpa, env, ast, tree);
     }
 };
 
@@ -1812,22 +1508,10 @@ pub const File = struct {
 
     /// Push this File to the SExprTree stack
     pub fn pushToSExprTree(self: @This(), gpa: std.mem.Allocator, env: *const CommonEnv, ast: *const AST, tree: *SExprTree) std.mem.Allocator.Error!void {
-        const begin = try ast.beginSexprNodeAt(env, tree, "file", self.region);
-        const attrs = tree.beginNode();
-
-        // Push header
-        const header = ast.store.getHeader(self.header);
-        try header.pushToSExprTree(gpa, env, ast, tree);
-
-        const begin2 = try tree.beginNamedNode("statements");
-        const attrs2 = tree.beginNode();
-        for (ast.store.statementSlice(self.statements)) |stmt_id| {
-            const stmt = ast.store.getStatement(stmt_id);
-            try stmt.pushToSExprTree(gpa, env, ast, tree);
-        }
-        try tree.endNode(begin2, attrs2);
-
-        try tree.endNode(begin, attrs);
+        var work_stack: std.ArrayList(SExprWorkItem) = .empty;
+        defer work_stack.deinit(gpa);
+        try pushFileToSExprWork(&work_stack, gpa, env, ast, tree, self);
+        try drainSExprWorkStack(&work_stack, gpa, env, ast, tree);
     }
 };
 
@@ -1896,232 +1580,11 @@ pub const Header = union(enum) {
 
     pub const AppHeaderRhs = packed struct { num_packages: u10, num_provides: u22 };
 
-    /// Record which dependency-record entry pins the compiler version. The
-    /// entry also appears under `packages`; this says it was recognized as the
-    /// pin rather than as a dependency named `roc`.
-    fn pushRocVersionToSExprTree(
-        roc_version: ?RecordField.Idx,
-        ast: *const AST,
-        tree: *SExprTree,
-    ) std.mem.Allocator.Error!void {
-        const field_idx = roc_version orelse return;
-        try tree.pushStringPair("roc-version", ast.rocVersionText(field_idx) orelse "");
-    }
-
     pub fn pushToSExprTree(self: @This(), gpa: std.mem.Allocator, env: *const CommonEnv, ast: *const AST, tree: *SExprTree) std.mem.Allocator.Error!void {
-        switch (self) {
-            .app => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "app", a.region);
-                try pushRocVersionToSExprTree(a.roc_version, ast, tree);
-                const attrs = tree.beginNode();
-
-                // Provides
-                const provides_coll = ast.store.getCollection(a.provides);
-                const provides_items = ast.store.exposedItemSlice(.{ .span = provides_coll.span });
-                const provides_begin = try ast.beginSexprNodeAt(env, tree, "provides", provides_coll.region);
-                const attrs2 = tree.beginNode();
-                // Could push region info for provides_coll here if desired
-                for (provides_items) |item_idx| {
-                    const item = ast.store.getExposedItem(item_idx);
-                    try item.pushToSExprTree(env, ast, tree);
-                }
-                try tree.endNode(provides_begin, attrs2);
-
-                // Platform
-                if (a.platform_idx) |platform_idx| {
-                    const platform = ast.store.getRecordField(platform_idx);
-                    try platform.pushToSExprTree(gpa, env, ast, tree);
-                }
-
-                // Packages
-                const packages_coll = ast.store.getCollection(a.packages);
-                const packages_items = ast.store.recordFieldSlice(.{ .span = packages_coll.span });
-                const packages_begin = try ast.beginSexprNodeAt(env, tree, "packages", packages_coll.region);
-                const attrs3 = tree.beginNode();
-                for (packages_items) |item_idx| {
-                    const item = ast.store.getRecordField(item_idx);
-                    try item.pushToSExprTree(gpa, env, ast, tree);
-                }
-                try tree.endNode(packages_begin, attrs3);
-
-                try tree.endNode(begin, attrs);
-            },
-            .module => |module| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "module", module.region);
-                const attrs = tree.beginNode();
-
-                const exposes = ast.store.getCollection(module.exposes);
-                const exposes_begin = try ast.beginSexprNodeAt(env, tree, "exposes", exposes.region);
-                const attrs2 = tree.beginNode();
-                for (ast.store.exposedItemSlice(.{ .span = exposes.span })) |exposed| {
-                    const item = ast.store.getExposedItem(exposed);
-                    try item.pushToSExprTree(env, ast, tree);
-                }
-                try tree.endNode(exposes_begin, attrs2);
-
-                try tree.endNode(begin, attrs);
-            },
-            .package => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "package", a.region);
-                try pushRocVersionToSExprTree(a.roc_version, ast, tree);
-                const attrs = tree.beginNode();
-
-                // Exposes
-                const exposes = ast.store.getCollection(a.exposes);
-                const exposes_begin = try ast.beginSexprNodeAt(env, tree, "exposes", exposes.region);
-                const attrs2 = tree.beginNode();
-                for (ast.store.exposedItemSlice(.{ .span = exposes.span })) |exposed| {
-                    const item = ast.store.getExposedItem(exposed);
-                    try item.pushToSExprTree(env, ast, tree);
-                }
-                try tree.endNode(exposes_begin, attrs2);
-
-                // Packages
-                const packages_coll = ast.store.getCollection(a.packages);
-                const packages_items = ast.store.recordFieldSlice(.{ .span = packages_coll.span });
-                const packages_begin = try ast.beginSexprNodeAt(env, tree, "packages", packages_coll.region);
-                const attrs3 = tree.beginNode();
-                for (packages_items) |item_idx| {
-                    const item = ast.store.getRecordField(item_idx);
-                    try item.pushToSExprTree(gpa, env, ast, tree);
-                }
-                try tree.endNode(packages_begin, attrs3);
-
-                try tree.endNode(begin, attrs);
-            },
-            .platform => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "platform", a.region);
-                try tree.pushStringPair("name", ast.resolve(a.name));
-                try pushRocVersionToSExprTree(a.roc_version, ast, tree);
-                const attrs = tree.beginNode();
-
-                // Requires Entries (for-clause syntax)
-                const requires_begin = try tree.beginNamedNode("requires");
-                const attrs3 = tree.beginNode();
-                for (ast.store.requiresEntrySlice(a.requires_entries)) |entry_idx| {
-                    const entry = ast.store.getRequiresEntry(entry_idx);
-                    const entry_begin = try ast.beginSexprNodeAt(env, tree, "requires-entry", entry.region);
-                    const entry_attrs = tree.beginNode();
-
-                    // Type aliases
-                    const aliases_begin = try tree.beginNamedNode("type-aliases");
-                    const aliases_attrs = tree.beginNode();
-                    for (ast.store.forClauseTypeAliasSlice(entry.type_aliases)) |alias_idx| {
-                        const alias = ast.store.getForClauseTypeAlias(alias_idx);
-                        const alias_begin = try tree.beginNamedNode("alias");
-                        try tree.pushStringPair("name", ast.resolve(alias.alias_name));
-                        try tree.pushStringPair("rigid", ast.resolve(alias.rigid_name));
-                        try tree.endNodeWithoutChildren(alias_begin);
-                    }
-                    try tree.endNode(aliases_begin, aliases_attrs);
-
-                    // Entrypoint name
-                    try tree.pushStringPair("entrypoint", ast.resolve(entry.entrypoint_name));
-
-                    // Type annotation
-                    const type_anno = ast.store.getTypeAnno(entry.type_anno);
-                    try type_anno.pushToSExprTree(gpa, env, ast, tree);
-
-                    try tree.endNode(entry_begin, entry_attrs);
-                }
-                try tree.endNode(requires_begin, attrs3);
-
-                // Exposes
-                const exposes = ast.store.getCollection(a.exposes);
-                const exposes_begin = try ast.beginSexprNodeAt(env, tree, "exposes", exposes.region);
-                const attrs4 = tree.beginNode();
-                for (ast.store.exposedItemSlice(.{ .span = exposes.span })) |exposed| {
-                    const item = ast.store.getExposedItem(exposed);
-                    try item.pushToSExprTree(env, ast, tree);
-                }
-                try tree.endNode(exposes_begin, attrs4);
-
-                // Packages
-                const packages_coll = ast.store.getCollection(a.packages);
-                const packages_items = ast.store.recordFieldSlice(.{ .span = packages_coll.span });
-                const packages_begin = try ast.beginSexprNodeAt(env, tree, "packages", packages_coll.region);
-                const attrs5 = tree.beginNode();
-                for (packages_items) |item_idx| {
-                    const item = ast.store.getRecordField(item_idx);
-                    try item.pushToSExprTree(gpa, env, ast, tree);
-                }
-                try tree.endNode(packages_begin, attrs5);
-
-                // Provides
-                const provides_begin = try tree.beginNamedNode("provides");
-                const attrs6 = tree.beginNode();
-                for (ast.store.symbolMapEntrySlice(a.provides)) |entry_idx| {
-                    const entry = ast.store.getSymbolMapEntry(entry_idx);
-                    const entry_begin = try tree.beginNamedNode("symbol-map-entry");
-                    try tree.pushStringPair("symbol", ast.resolve(entry.symbol));
-                    if (entry.module) |module_tok| {
-                        try tree.pushStringPair("module", ast.resolve(module_tok));
-                    }
-                    try tree.pushStringPair("func", ast.resolve(entry.func));
-                    try tree.endNodeWithoutChildren(entry_begin);
-                }
-                try tree.endNode(provides_begin, attrs6);
-
-                // Hosted
-                if (a.hosted.span.len > 0) {
-                    const hosted_begin = try tree.beginNamedNode("hosted");
-                    const attrs7 = tree.beginNode();
-                    for (ast.store.symbolMapEntrySlice(a.hosted)) |entry_idx| {
-                        const entry = ast.store.getSymbolMapEntry(entry_idx);
-                        const entry_begin = try tree.beginNamedNode("symbol-map-entry");
-                        try tree.pushStringPair("symbol", ast.resolve(entry.symbol));
-                        if (entry.module) |module_tok| {
-                            try tree.pushStringPair("module", ast.resolve(module_tok));
-                        }
-                        // Functions on nested type modules span several
-                        // tokens (Foo.Idx.get!); cover everything after the
-                        // module, stripping the leading dot.
-                        const func_text = blk: {
-                            const module_tok = entry.module orelse break :blk ast.resolve(entry.func);
-                            if (entry.func == module_tok + 1) break :blk ast.resolve(entry.func);
-                            const first = ast.tokens.resolve(module_tok + 1);
-                            const last = ast.tokens.resolve(entry.func);
-                            break :blk ast.env.source[first.start.offset + 1 .. last.end.offset];
-                        };
-                        try tree.pushStringPair("func", func_text);
-                        try tree.endNodeWithoutChildren(entry_begin);
-                    }
-                    try tree.endNode(hosted_begin, attrs7);
-                }
-
-                try tree.endNode(begin, attrs);
-            },
-            .hosted => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "hosted", a.region);
-                const attrs = tree.beginNode();
-
-                const exposes = ast.store.getCollection(a.exposes);
-                const exposes_begin = try ast.beginSexprNodeAt(env, tree, "exposes", exposes.region);
-                const attrs2 = tree.beginNode();
-                for (ast.store.exposedItemSlice(.{ .span = exposes.span })) |exposed| {
-                    const item = ast.store.getExposedItem(exposed);
-                    try item.pushToSExprTree(env, ast, tree);
-                }
-                try tree.endNode(exposes_begin, attrs2);
-
-                try tree.endNode(begin, attrs);
-            },
-            .type_module => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "type-mod", a.region);
-                try tree.endNodeWithoutChildren(begin);
-            },
-            .default_app => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "default-app", a.region);
-                const attrs = tree.beginNode();
-                try tree.pushStringPairFmt("main-fn-idx", "{d}", .{a.main_fn_idx});
-                try tree.endNode(begin, attrs);
-            },
-            .malformed => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "malformed-header", a.region);
-                try tree.pushStringPair("tag", @tagName(a.reason));
-                try tree.endNodeWithoutChildren(begin);
-            },
-        }
+        var work_stack: std.ArrayList(SExprWorkItem) = .empty;
+        defer work_stack.deinit(gpa);
+        try pushHeaderToSExprWork(&work_stack, gpa, env, ast, tree, self);
+        try drainSExprWorkStack(&work_stack, gpa, env, ast, tree);
     }
 
     /// Extract the region from any Header variant
@@ -2244,8 +1707,14 @@ pub const ExposedItem = union(enum) {
 /// A targets section in a platform header
 pub const TargetsSection = struct {
     inputs_dir: ?Token.Idx, // "inputs_dir:" directive string literal
-    entries: TargetEntry.Span, // per-target entries
+    /// Per-target entries, and the section's `isolated` entry if it has one.
+    entries: TargetEntry.Span,
     region: TokenizedRegion,
+
+    /// The name of the entry that is not a target: its record maps each
+    /// input file an isolated-effects link replaces to the file replacing
+    /// it. The entries of that record are named by string content tokens.
+    pub const isolated_entry_name = "isolated";
 
     pub const Idx = enum(u32) { _ };
 };
@@ -2454,132 +1923,10 @@ pub const TypeAnno = union(enum) {
     }
 
     pub fn pushToSExprTree(self: @This(), gpa: std.mem.Allocator, env: *const CommonEnv, ast: *const AST, tree: *SExprTree) std.mem.Allocator.Error!void {
-        switch (self) {
-            .apply => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "ty-apply", a.region);
-                const attrs = tree.beginNode();
-
-                for (ast.store.typeAnnoSlice(a.args)) |b| {
-                    try ast.store.getTypeAnno(b).pushToSExprTree(gpa, env, ast, tree);
-                }
-
-                try tree.endNode(begin, attrs);
-            },
-            .ty_var => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "ty-var", a.region);
-                try tree.pushStringPair("raw", ast.resolve(a.tok));
-                try tree.endNodeWithoutChildren(begin);
-            },
-            .underscore_type_var => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "underscore-ty-var", a.region);
-                try tree.pushStringPair("raw", ast.resolve(a.tok));
-                try tree.endNodeWithoutChildren(begin);
-            },
-            .underscore => {
-                const begin = try tree.beginNamedNode("_");
-                try tree.endNodeWithoutChildren(begin);
-            },
-            .ty => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "ty", a.region);
-
-                // Resolve the fully qualified name
-                try ast.pushQualifiedName(env, tree, "name", a.qualifiers, a.token);
-                const attrs = tree.beginNode();
-
-                try tree.endNode(begin, attrs);
-            },
-            .tag_union => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "ty-tag-union", a.region);
-                const attrs = tree.beginNode();
-
-                const tags = ast.store.typeAnnoSlice(a.tags);
-                const tags_begin = try tree.beginNamedNode("tags");
-                const attrs2 = tree.beginNode();
-                for (tags) |tag_idx| {
-                    try ast.store.getTypeAnno(tag_idx).pushToSExprTree(gpa, env, ast, tree);
-                }
-                try tree.endNode(tags_begin, attrs2);
-
-                switch (a.ext) {
-                    .named => |named| {
-                        try ast.store.getTypeAnno(named.anno).pushToSExprTree(gpa, env, ast, tree);
-                    },
-                    .open => {
-                        try tree.pushStaticAtom("..");
-                    },
-                    .closed => {},
-                }
-
-                try tree.endNode(begin, attrs);
-            },
-            .tuple => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "ty-tuple", a.region);
-                const attrs = tree.beginNode();
-
-                for (ast.store.typeAnnoSlice(a.annos)) |b| {
-                    try ast.store.getTypeAnno(b).pushToSExprTree(gpa, env, ast, tree);
-                }
-
-                try tree.endNode(begin, attrs);
-            },
-            .record => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "ty-record", a.region);
-                const attrs = tree.beginNode();
-
-                for (ast.store.annoRecordFieldSlice(a.fields)) |f_idx| {
-                    const field = ast.store.getAnnoRecordField(f_idx) catch |err| switch (err) {
-                        error.MalformedNode => {
-                            // Create a malformed-field node for debugging
-                            const malformed_begin = try tree.beginNamedNode("malformed-field");
-                            try tree.endNodeWithoutChildren(malformed_begin);
-                            continue;
-                        },
-                    };
-                    try field.pushToSExprTree(gpa, env, ast, tree);
-                }
-
-                // Output extension if present
-                switch (a.ext) {
-                    .named => |named| {
-                        const ext_begin = try tree.beginNamedNode("ty-record-ext");
-                        const ext_attrs = tree.beginNode();
-                        try ast.store.getTypeAnno(named.anno).pushToSExprTree(gpa, env, ast, tree);
-                        try tree.endNode(ext_begin, ext_attrs);
-                    },
-                    .open => {
-                        const ext_begin = try tree.beginNamedNode("ty-record-ext");
-                        const ext_attrs = try tree.beginNamedNode("..");
-                        try tree.endNode(ext_begin, ext_attrs);
-                    },
-                    .closed => {},
-                }
-
-                try tree.endNode(begin, attrs);
-            },
-            .@"fn" => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "ty-fn", a.region);
-                const attrs = tree.beginNode();
-
-                // arguments
-                for (ast.store.typeAnnoSlice(a.args)) |b| {
-                    try ast.store.getTypeAnno(b).pushToSExprTree(gpa, env, ast, tree);
-                }
-
-                // return value
-                try ast.store.getTypeAnno(a.ret).pushToSExprTree(gpa, env, ast, tree);
-
-                try tree.endNode(begin, attrs);
-            },
-            .parens => |a| {
-                // Ignore parens, use inner
-                try ast.store.getTypeAnno(a.anno).pushToSExprTree(gpa, env, ast, tree);
-            },
-            .malformed => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "ty-malformed", a.region);
-                try tree.pushStringPair("tag", @tagName(a.reason));
-                try tree.endNodeWithoutChildren(begin);
-            },
-        }
+        var work_stack: std.ArrayList(SExprWorkItem) = .empty;
+        defer work_stack.deinit(gpa);
+        try pushTypeAnnoToSExprWork(&work_stack, gpa, env, ast, tree, self);
+        try drainSExprWorkStack(&work_stack, gpa, env, ast, tree);
     }
 };
 
@@ -2598,23 +1945,10 @@ pub const AnnoRecordField = struct {
     pub const Span = struct { span: base.DataSpan };
 
     pub fn pushToSExprTree(self: @This(), gpa: std.mem.Allocator, env: *const CommonEnv, ast: *const AST, tree: *SExprTree) std.mem.Allocator.Error!void {
-        const begin = try ast.beginSexprNodeAt(env, tree, "anno-record-field", self.region);
-        try tree.pushStringPair("name", ast.resolve(self.name));
-        if (self.optional_mark != null) try tree.pushBoolPair("optional", true);
-        const attrs = tree.beginNode();
-
-        const anno = ast.store.getTypeAnno(self.ty);
-        try anno.pushToSExprTree(gpa, env, ast, tree);
-
-        if (self.default_value) |default_idx| {
-            const default_begin = try tree.beginNamedNode("default");
-            const default_attrs = tree.beginNode();
-            const default_expr = ast.store.getExpr(default_idx);
-            try default_expr.pushToSExprTree(gpa, env, ast, tree);
-            try tree.endNode(default_begin, default_attrs);
-        }
-
-        try tree.endNode(begin, attrs);
+        var work_stack: std.ArrayList(SExprWorkItem) = .empty;
+        defer work_stack.deinit(gpa);
+        try pushAnnoRecordFieldToSExprWork(&work_stack, gpa, env, ast, tree, self);
+        try drainSExprWorkStack(&work_stack, gpa, env, ast, tree);
     }
 };
 
@@ -2672,35 +2006,10 @@ pub const WhereClause = union(enum) {
         region: TokenizedRegion,
     },
     pub fn pushToSExprTree(self: @This(), gpa: std.mem.Allocator, env: *const CommonEnv, ast: *const AST, tree: *SExprTree) std.mem.Allocator.Error!void {
-        switch (self) {
-            .mod_method => |m| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "method", m.region);
-
-                try tree.pushStringPair("module-of", ast.resolve(m.var_tok));
-
-                // remove preceding dot
-                const method_name = ast.resolve(m.name_tok)[1..];
-                try tree.pushStringPair("name", method_name);
-                const attrs = tree.beginNode();
-                try ast.store.getTypeAnno(m.anno).pushToSExprTree(gpa, env, ast, tree);
-
-                try tree.endNode(begin, attrs);
-            },
-            .mod_alias => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "alias", a.region);
-
-                try tree.pushStringPair("module-of", ast.resolve(a.var_tok));
-
-                const attrs = tree.beginNode();
-                try ast.store.getTypeAnno(a.alias).pushToSExprTree(gpa, env, ast, tree);
-                try tree.endNode(begin, attrs);
-            },
-            .malformed => |m| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "malformed", m.region);
-                try tree.pushStringPair("reason", @tagName(m.reason));
-                try tree.endNodeWithoutChildren(begin);
-            },
-        }
+        var work_stack: std.ArrayList(SExprWorkItem) = .empty;
+        defer work_stack.deinit(gpa);
+        try pushWhereClauseToSExprWork(&work_stack, gpa, env, ast, tree, self);
+        try drainSExprWorkStack(&work_stack, gpa, env, ast, tree);
     }
 
     /// Extract the region from any WhereClause variant
@@ -2810,6 +2119,8 @@ pub const Expr = union(enum) {
         region: TokenizedRegion,
     },
     arrow_call: ArrowCall,
+    /// Var update call, written `$x->method(args)`.
+    var_update_call: VarUpdateCall,
     bin_op: BinOp,
     suffix_single_question: Unary,
     unary_op: Unary,
@@ -2900,401 +2211,15 @@ pub const Expr = union(enum) {
     /// Extract the region from any Expr variant
     pub fn to_tokenized_region(self: @This()) TokenizedRegion {
         return switch (self) {
-            inline .ident, .int, .frac, .typed_int, .typed_frac, .string, .multiline_string, .typed_string, .typed_multiline_string, .tag, .list, .record, .tuple, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .lambda, .record_updater, .bin_op, .unary_op, .suffix_single_question, .apply, .if_then_else, .if_without_else, .match, .dbg, .crash, .block, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .for_expr, .malformed, .string_part, .single_quote => |v| v.region,
+            inline .ident, .int, .frac, .typed_int, .typed_frac, .string, .multiline_string, .typed_string, .typed_multiline_string, .tag, .list, .record, .tuple, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .var_update_call, .lambda, .record_updater, .bin_op, .unary_op, .suffix_single_question, .apply, .if_then_else, .if_without_else, .match, .dbg, .crash, .block, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .for_expr, .malformed, .string_part, .single_quote => |v| v.region,
         };
     }
 
     pub fn pushToSExprTree(self: @This(), gpa: std.mem.Allocator, env: *const CommonEnv, ast: *const AST, tree: *SExprTree) std.mem.Allocator.Error!void {
-        switch (self) {
-            .int => |int| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "e-int", int.region);
-
-                // Add raw attribute
-                const raw_begin = try tree.beginNamedNode("raw");
-                try tree.pushString(ast.resolve(int.token));
-                try tree.endNodeWithoutChildren(raw_begin);
-                const attrs = tree.beginNode();
-
-                try tree.endNode(begin, attrs);
-            },
-            .frac => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "e-frac", a.region);
-                try tree.pushStringPair("raw", ast.resolve(a.token));
-                try tree.endNodeWithoutChildren(begin);
-            },
-            inline .typed_int, .typed_frac => |a, tag| {
-                const begin = try ast.beginSexprNodeAt(env, tree, comptime sexprName("e", tag), a.region);
-                try tree.pushStringPair("raw", ast.resolve(a.token));
-                try ast.pushLiteralTypeSuffix(env, tree, a.type_suffix);
-                try tree.endNodeWithoutChildren(begin);
-            },
-            .single_quote => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "e-single-quote", a.region);
-                try tree.pushStringPair("raw", ast.resolve(a.token));
-                if (a.type_suffix) |type_suffix| {
-                    try ast.pushLiteralTypeSuffix(env, tree, type_suffix);
-                }
-                try tree.endNodeWithoutChildren(begin);
-            },
-            .string_part => |sp| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "e-string-part", sp.region);
-                const raw = try tree.beginNamedNode("raw");
-                try tree.pushString(ast.resolve(sp.token));
-                try tree.endNodeWithoutChildren(raw);
-                try tree.endNodeWithoutChildren(begin);
-            },
-            inline .string, .multiline_string => |str, tag| {
-                const begin = try ast.beginSexprNodeAt(env, tree, comptime sexprName("e", tag), str.region);
-                const attrs = tree.beginNode();
-
-                for (ast.store.exprSlice(str.parts)) |part_id| {
-                    const part_expr = ast.store.getExpr(part_id);
-                    try part_expr.pushToSExprTree(gpa, env, ast, tree);
-                }
-
-                try tree.endNode(begin, attrs);
-            },
-            inline .typed_string, .typed_multiline_string => |str, tag| {
-                const begin = try ast.beginSexprNodeAt(env, tree, comptime sexprName("e", tag), str.region);
-                try ast.pushLiteralTypeSuffix(env, tree, str.type_suffix);
-                const attrs = tree.beginNode();
-
-                for (ast.store.exprSlice(str.parts)) |part_id| {
-                    const part_expr = ast.store.getExpr(part_id);
-                    try part_expr.pushToSExprTree(gpa, env, ast, tree);
-                }
-
-                try tree.endNode(begin, attrs);
-            },
-            inline .list, .tuple => |a, tag| {
-                const begin = try ast.beginSexprNodeAt(env, tree, comptime sexprName("e", tag), a.region);
-                const attrs = tree.beginNode();
-
-                for (ast.store.exprSlice(a.items)) |b| {
-                    try ast.store.getExpr(b).pushToSExprTree(gpa, env, ast, tree);
-                }
-
-                try tree.endNode(begin, attrs);
-            },
-            .record => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "e-record", a.region);
-                const attrs = tree.beginNode();
-
-                // Add extension if present
-                if (a.ext) |ext_idx| {
-                    const ext_wrapper = try tree.beginNamedNode("ext");
-                    try ast.store.getExpr(ext_idx).pushToSExprTree(gpa, env, ast, tree);
-                    try tree.endNode(ext_wrapper, attrs);
-                }
-
-                for (ast.store.recordFieldSlice(a.fields)) |field_idx| {
-                    const record_field = ast.store.getRecordField(field_idx);
-                    const field_node = try tree.beginNamedNode("field");
-                    try tree.pushStringPair("field", ast.resolve(record_field.name));
-                    if (record_field.value == .unset) try tree.pushBoolPair("unset", true);
-                    const attrs2 = tree.beginNode();
-                    if (record_field.value == .supplied) {
-                        try ast.store.getExpr(record_field.value.supplied).pushToSExprTree(gpa, env, ast, tree);
-                    }
-                    try tree.endNode(field_node, attrs2);
-                }
-
-                try tree.endNode(begin, attrs);
-            },
-            .tag => |tag| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "e-tag", tag.region);
-
-                const raw_begin = try tree.beginNamedNode("raw");
-                try ast.pushQualifiedName(env, tree, null, tag.qualifiers, tag.token);
-                try tree.endNodeWithoutChildren(raw_begin);
-                const attrs = tree.beginNode();
-
-                try tree.endNode(begin, attrs);
-            },
-            .lambda => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "e-lambda", a.region);
-                const attrs = tree.beginNode();
-
-                const args = try tree.beginNamedNode("args");
-                const attrs2 = tree.beginNode();
-                // Push args (patterns)
-                for (ast.store.patternSlice(a.args)) |pat| {
-                    try ast.store.getPattern(pat).pushToSExprTree(gpa, env, ast, tree);
-                }
-                try tree.endNode(args, attrs2);
-
-                // Push body
-                try ast.store.getExpr(a.body).pushToSExprTree(gpa, env, ast, tree);
-
-                try tree.endNode(begin, attrs);
-            },
-            .apply => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "e-apply", a.region);
-                const attrs = tree.beginNode();
-
-                // Push function
-                try ast.store.getExpr(a.@"fn").pushToSExprTree(gpa, env, ast, tree);
-
-                // Push arguments
-                for (ast.store.exprSlice(a.args)) |arg_id| {
-                    try ast.store.getExpr(arg_id).pushToSExprTree(gpa, env, ast, tree);
-                }
-
-                try tree.endNode(begin, attrs);
-            },
-            .record_updater => |a| {
-                const begin = try tree.beginNamedNode("e-record-updater");
-                try tree.pushString(ast.resolve(a.token));
-                try tree.endNodeWithoutChildren(begin);
-            },
-            .if_then_else => |stmt| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "e-if-then-else", stmt.region);
-                const attrs = tree.beginNode();
-
-                try ast.store.getExpr(stmt.condition).pushToSExprTree(gpa, env, ast, tree);
-                try ast.store.getExpr(stmt.then).pushToSExprTree(gpa, env, ast, tree);
-                try ast.store.getExpr(stmt.@"else").pushToSExprTree(gpa, env, ast, tree);
-
-                try tree.endNode(begin, attrs);
-            },
-            .if_without_else => |stmt| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "e-if-without-else", stmt.region);
-                const attrs = tree.beginNode();
-
-                try ast.store.getExpr(stmt.condition).pushToSExprTree(gpa, env, ast, tree);
-                try ast.store.getExpr(stmt.then).pushToSExprTree(gpa, env, ast, tree);
-
-                try tree.endNode(begin, attrs);
-            },
-            .match => |a| {
-                const begin = try tree.beginNamedNode("e-match");
-                const attrs = tree.beginNode();
-
-                try ast.store.getExpr(a.expr).pushToSExprTree(gpa, env, ast, tree);
-
-                const branches = try tree.beginNamedNode("branches");
-                const attrs2 = tree.beginNode();
-
-                for (ast.store.matchBranchSlice(a.branches)) |branch_idx| {
-                    const branch = ast.store.getBranch(branch_idx);
-                    try branch.pushToSExprTree(gpa, env, ast, tree);
-                }
-                try tree.endNode(branches, attrs2);
-
-                try tree.endNode(begin, attrs);
-            },
-            .ident => |ident| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "e-ident", ident.region);
-
-                // Add raw attribute
-                const raw_begin = try tree.beginNamedNode("raw");
-                try ast.pushQualifiedName(env, tree, null, ident.qualifiers, ident.token);
-                try tree.endNodeWithoutChildren(raw_begin);
-
-                const attrs = tree.beginNode();
-
-                try tree.endNode(begin, attrs);
-            },
-            .dbg => |a| {
-                const begin = try tree.beginNamedNode("e-dbg");
-                const attrs = tree.beginNode();
-
-                try ast.store.getExpr(a.expr).pushToSExprTree(gpa, env, ast, tree);
-
-                try tree.endNode(begin, attrs);
-            },
-            .crash => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "e-crash", a.region);
-                const attrs = tree.beginNode();
-
-                try ast.store.getExpr(a.expr).pushToSExprTree(gpa, env, ast, tree);
-
-                try tree.endNode(begin, attrs);
-            },
-            .record_builder => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "e-record-builder", a.region);
-                const attrs = tree.beginNode();
-
-                // Push mapper (the type suffix)
-                const mapper_wrapper = try tree.beginNamedNode("mapper");
-                try ast.store.getExpr(a.mapper).pushToSExprTree(gpa, env, ast, tree);
-                try tree.endNodeWithoutChildren(mapper_wrapper);
-
-                // Push fields
-                for (ast.store.recordFieldSlice(a.fields)) |field_idx| {
-                    const record_field = ast.store.getRecordField(field_idx);
-                    const field_node = try tree.beginNamedNode("field");
-                    try tree.pushStringPair("field", ast.resolve(record_field.name));
-                    if (record_field.value == .unset) try tree.pushBoolPair("unset", true);
-                    const attrs2 = tree.beginNode();
-                    if (record_field.value == .supplied) {
-                        try ast.store.getExpr(record_field.value.supplied).pushToSExprTree(gpa, env, ast, tree);
-                    }
-                    try tree.endNode(field_node, attrs2);
-                }
-
-                try tree.endNode(begin, attrs);
-            },
-            .nominal_record => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "e-nominal-record", a.region);
-                const attrs = tree.beginNode();
-
-                const mapper_wrapper = try tree.beginNamedNode("mapper");
-                try ast.store.getExpr(a.mapper).pushToSExprTree(gpa, env, ast, tree);
-                try tree.endNodeWithoutChildren(mapper_wrapper);
-
-                const backing_wrapper = try tree.beginNamedNode("backing");
-                try ast.store.getExpr(a.backing).pushToSExprTree(gpa, env, ast, tree);
-                try tree.endNodeWithoutChildren(backing_wrapper);
-
-                try tree.endNode(begin, attrs);
-            },
-            .nominal_apply => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "e-nominal-apply", a.region);
-                const attrs = tree.beginNode();
-
-                const mapper_wrapper = try tree.beginNamedNode("mapper");
-                try ast.store.getExpr(a.mapper).pushToSExprTree(gpa, env, ast, tree);
-                try tree.endNodeWithoutChildren(mapper_wrapper);
-
-                for (ast.store.exprSlice(a.args)) |arg_idx| {
-                    try ast.store.getExpr(arg_idx).pushToSExprTree(gpa, env, ast, tree);
-                }
-
-                try tree.endNode(begin, attrs);
-            },
-            .ellipsis => {
-                const begin = try tree.beginNamedNode("e-ellipsis");
-                try tree.endNodeWithoutChildren(begin);
-            },
-            .@"break" => |b| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "e-break", b.region);
-                try tree.endNodeWithoutChildren(begin);
-            },
-            .@"return" => |ret| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "e-return", ret.region);
-                const attrs = tree.beginNode();
-                try ast.store.getExpr(ret.expr).pushToSExprTree(gpa, env, ast, tree);
-                try tree.endNode(begin, attrs);
-            },
-            .block => |block| {
-                // Delegate to Block.pushToSExprTree
-                try block.pushToSExprTree(gpa, env, ast, tree);
-            },
-            .bin_op => |a| {
-                try a.pushToSExprTree(gpa, env, ast, tree);
-            },
-            .field_access => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "e-field-access", a.region);
-                const attrs = tree.beginNode();
-
-                const receiver = try tree.beginNamedNode("receiver");
-                const receiver_attrs = tree.beginNode();
-                try ast.store.getExpr(a.receiver).pushToSExprTree(gpa, env, ast, tree);
-                try tree.endNode(receiver, receiver_attrs);
-
-                for (ast.store.fieldAccessSegmentSlice(a.segments)) |segment| {
-                    const segment_node = try tree.beginNamedNode("segment");
-                    try tree.pushStringPair("mode", @tagName(segment.mode));
-                    const field_ident = ast.tokens.resolveIdentifier(segment.field_token) orelse
-                        base.invariant("AST invariant violated: field access token {d} is not an identifier", .{segment.field_token});
-                    try tree.pushStringPair("field", env.getIdent(field_ident));
-                    try tree.endNodeWithoutChildren(segment_node);
-                }
-
-                try tree.endNode(begin, attrs);
-            },
-            .method_call => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "e-method-call", a.region);
-                try tree.pushStringPair("method", ast.resolve(a.method_token));
-                const attrs = tree.beginNode();
-
-                const receiver = try tree.beginNamedNode("receiver");
-                const receiver_attrs = tree.beginNode();
-                try ast.store.getExpr(a.receiver).pushToSExprTree(gpa, env, ast, tree);
-                try tree.endNode(receiver, receiver_attrs);
-
-                const args = try tree.beginNamedNode("args");
-                const args_attrs = tree.beginNode();
-                for (ast.store.exprSlice(a.args)) |arg_id| {
-                    try ast.store.getExpr(arg_id).pushToSExprTree(gpa, env, ast, tree);
-                }
-                try tree.endNode(args, args_attrs);
-
-                try tree.endNode(begin, attrs);
-            },
-            .tuple_access => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "e-tuple-access", a.region);
-                const attrs = tree.beginNode();
-
-                // Push the tuple expression
-                try ast.store.getExpr(a.expr).pushToSExprTree(gpa, env, ast, tree);
-
-                // Push the element index
-                try tree.pushString(ast.resolve(a.elem_token));
-
-                try tree.endNode(begin, attrs);
-            },
-            .arrow_call => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "e-arrow-call", a.region);
-                // A method-call target receives the piped value as its
-                // receiver's first argument, which is not visible in the
-                // target's own tree.
-                if (a.target_kind == .method_call) try tree.pushStringPair("target", "method-call");
-                const attrs = tree.beginNode();
-
-                // Push left expression
-                try ast.store.getExpr(a.left).pushToSExprTree(gpa, env, ast, tree);
-
-                // Push right expression
-                try ast.store.getExpr(a.right).pushToSExprTree(gpa, env, ast, tree);
-
-                try tree.endNode(begin, attrs);
-            },
-            .unary_op => |a| {
-                try a.pushToSExprTree(gpa, env, ast, tree);
-            },
-            .malformed => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "e-malformed", a.region);
-                try tree.pushStringPair("reason", @tagName(a.reason));
-                try tree.endNodeWithoutChildren(begin);
-            },
-            .incomplete_access => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "e-incomplete-access", a.region);
-                const attrs = tree.beginNode();
-                try ast.store.getExpr(a.expr).pushToSExprTree(gpa, env, ast, tree);
-                try tree.endNode(begin, attrs);
-            },
-            .suffix_single_question => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "e-question-suffix", a.region);
-                const attrs = tree.beginNode();
-
-                // Push child expression
-                try ast.store.getExpr(a.expr).pushToSExprTree(gpa, env, ast, tree);
-
-                try tree.endNode(begin, attrs);
-            },
-            .for_expr => |f| {
-                const begin = tree.beginNode();
-                try tree.pushStaticAtom(switch (f.kind) {
-                    .iter => "e-for",
-                    .stream => "e-for-bang",
-                });
-                try ast.appendRegionInfoToSexprTree(env, tree, f.region);
-                const attrs = tree.beginNode();
-
-                // Push pattern
-                try ast.store.getPattern(f.patt).pushToSExprTree(gpa, env, ast, tree);
-
-                // Push list expression
-                try ast.store.getExpr(f.expr).pushToSExprTree(gpa, env, ast, tree);
-
-                // Push body expression
-                try ast.store.getExpr(f.body).pushToSExprTree(gpa, env, ast, tree);
-
-                try tree.endNode(begin, attrs);
-            },
-        }
+        var work_stack: std.ArrayList(SExprWorkItem) = .empty;
+        defer work_stack.deinit(gpa);
+        try pushExprToSExprWork(&work_stack, gpa, env, ast, tree, self);
+        try drainSExprWorkStack(&work_stack, gpa, env, ast, tree);
     }
 };
 
@@ -3336,24 +2261,10 @@ pub const RecordField = struct {
     pub const Span = struct { span: base.DataSpan };
 
     pub fn pushToSExprTree(self: @This(), gpa: std.mem.Allocator, env: *const CommonEnv, ast: *const AST, tree: *SExprTree) std.mem.Allocator.Error!void {
-        const begin = try ast.beginSexprNodeAt(env, tree, "record-field", self.region);
-        const name = try tree.beginNamedNode("name");
-        try tree.pushString(ast.resolve(self.name));
-        try tree.endNodeWithoutChildren(name);
-        // No unset rendering here: only header paths (an app header's
-        // platform entry and package lists) call this method, and header
-        // record fields are always `name: value`—never unset. Expression
-        // records render their own field shape inline (the `.record` and
-        // `.record_builder` arms of Expr.pushToSExprTree), including the
-        // unset flag.
-        const attrs = tree.beginNode();
-
-        if (self.value == .supplied) {
-            const value = ast.store.getExpr(self.value.supplied);
-            try value.pushToSExprTree(gpa, env, ast, tree);
-        }
-
-        try tree.endNode(begin, attrs);
+        var work_stack: std.ArrayList(SExprWorkItem) = .empty;
+        defer work_stack.deinit(gpa);
+        try pushHeaderRecordFieldToSExprWork(&work_stack, gpa, env, ast, tree, self);
+        try drainSExprWorkStack(&work_stack, gpa, env, ast, tree);
     }
 };
 
@@ -3375,18 +2286,1252 @@ pub const MatchBranch = struct {
     pub const Span = struct { span: base.DataSpan };
 
     pub fn pushToSExprTree(self: @This(), gpa: std.mem.Allocator, env: *const CommonEnv, ast: *const AST, tree: *SExprTree) std.mem.Allocator.Error!void {
-        const begin = try ast.beginSexprNodeAt(env, tree, "branch", self.region);
-        const attrs = tree.beginNode();
-
-        try ast.store.getPattern(self.pattern).pushToSExprTree(gpa, env, ast, tree);
-        if (self.guard) |guard| {
-            const guard_begin = try tree.beginNamedNode("guard");
-            const guard_attrs = tree.beginNode();
-            try ast.store.getExpr(guard).pushToSExprTree(gpa, env, ast, tree);
-            try tree.endNode(guard_begin, guard_attrs);
-        }
-        try ast.store.getExpr(self.body).pushToSExprTree(gpa, env, ast, tree);
-
-        try tree.endNode(begin, attrs);
+        var work_stack: std.ArrayList(SExprWorkItem) = .empty;
+        defer work_stack.deinit(gpa);
+        try pushMatchBranchToSExprWork(&work_stack, gpa, env, ast, tree, self);
+        try drainSExprWorkStack(&work_stack, gpa, env, ast, tree);
     }
 };
+
+const SExprWorkItem = union(enum) {
+    end_node: struct {
+        begin: SExprTree.NodeBegin,
+        attrs: SExprTree.NodeBegin,
+    },
+    end_node_without_children: SExprTree.NodeBegin,
+    header_idx: Header.Idx,
+    statement_idx: Statement.Idx,
+    pattern_idx: Pattern.Idx,
+    pattern_record_field_idx: PatternRecordField.Idx,
+    expr_idx: Expr.Idx,
+    expr_record_field_idx: RecordField.Idx,
+    header_record_field_idx: RecordField.Idx,
+    type_anno_idx: TypeAnno.Idx,
+    anno_record_field_idx: AnnoRecordField.Idx,
+    where_clause_idx: WhereClause.Idx,
+    match_branch_idx: MatchBranch.Idx,
+    statements_wrapper: Statement.Span,
+    where_wrapper: Collection.Idx,
+    associated_wrapper: Associated,
+    tags_wrapper: TypeAnno.Span,
+    ty_record_ext_named: TypeAnno.Idx,
+    ty_record_ext_open,
+    default_wrapper: Expr.Idx,
+    match_branches_wrapper: MatchBranch.Span,
+    guard_wrapper: Expr.Idx,
+    backing_wrapper: Expr.Idx,
+    expr_args_wrapper: Expr.Span,
+    field_access_segments: FieldAccessSegment.Span,
+    push_static_atom: []const u8,
+    push_token_string: Token.Idx,
+    exposes_wrapper: Collection.Idx,
+    provides_wrapper: Collection.Idx,
+    packages_wrapper: Collection.Idx,
+    platform_requires: RequiresEntry.Span,
+    platform_requires_entry: RequiresEntry.Idx,
+    platform_provides: SymbolMapEntry.Span,
+    platform_hosted: SymbolMapEntry.Span,
+};
+
+fn makeStatementWorkItem(idx: Statement.Idx) SExprWorkItem {
+    return .{ .statement_idx = idx };
+}
+
+fn makePatternWorkItem(idx: Pattern.Idx) SExprWorkItem {
+    return .{ .pattern_idx = idx };
+}
+
+fn makePatternRecordFieldWorkItem(idx: PatternRecordField.Idx) SExprWorkItem {
+    return .{ .pattern_record_field_idx = idx };
+}
+
+fn makeExprWorkItem(idx: Expr.Idx) SExprWorkItem {
+    return .{ .expr_idx = idx };
+}
+
+fn makeExprRecordFieldWorkItem(idx: RecordField.Idx) SExprWorkItem {
+    return .{ .expr_record_field_idx = idx };
+}
+
+fn makeHeaderRecordFieldWorkItem(idx: RecordField.Idx) SExprWorkItem {
+    return .{ .header_record_field_idx = idx };
+}
+
+fn makeTypeAnnoWorkItem(idx: TypeAnno.Idx) SExprWorkItem {
+    return .{ .type_anno_idx = idx };
+}
+
+fn makeAnnoRecordFieldWorkItem(idx: AnnoRecordField.Idx) SExprWorkItem {
+    return .{ .anno_record_field_idx = idx };
+}
+
+fn makeWhereClauseWorkItem(idx: WhereClause.Idx) SExprWorkItem {
+    return .{ .where_clause_idx = idx };
+}
+
+fn makeMatchBranchWorkItem(idx: MatchBranch.Idx) SExprWorkItem {
+    return .{ .match_branch_idx = idx };
+}
+
+fn makeRequiresEntryWorkItem(idx: RequiresEntry.Idx) SExprWorkItem {
+    return .{ .platform_requires_entry = idx };
+}
+
+fn appendReversedSlice(
+    work_stack: *std.ArrayList(SExprWorkItem),
+    gpa: std.mem.Allocator,
+    comptime IdxType: type,
+    slice: []const IdxType,
+    comptime makeItem: fn (IdxType) SExprWorkItem,
+) std.mem.Allocator.Error!void {
+    try work_stack.ensureUnusedCapacity(gpa, slice.len);
+    var i = slice.len;
+    while (i > 0) {
+        i -= 1;
+        work_stack.appendAssumeCapacity(makeItem(slice[i]));
+    }
+}
+
+fn pushFileToSExprWork(
+    work_stack: *std.ArrayList(SExprWorkItem),
+    gpa: std.mem.Allocator,
+    env: *const CommonEnv,
+    ast: *const AST,
+    tree: *SExprTree,
+    file: File,
+) std.mem.Allocator.Error!void {
+    const begin = try ast.beginSexprNodeAt(env, tree, "file", file.region);
+    const attrs = tree.beginNode();
+    try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+    try work_stack.append(gpa, .{ .statements_wrapper = file.statements });
+    try work_stack.append(gpa, .{ .header_idx = file.header });
+}
+
+/// Record which dependency-record entry pins the compiler version. The
+/// entry also appears under `packages`; this says it was recognized as the
+/// pin rather than as a dependency named `roc`.
+fn pushRocVersionToSExprTree(
+    roc_version: ?RecordField.Idx,
+    ast: *const AST,
+    tree: *SExprTree,
+) std.mem.Allocator.Error!void {
+    const field_idx = roc_version orelse return;
+    try tree.pushStringPair("roc-version", ast.rocVersionText(field_idx) orelse "");
+}
+
+fn pushHeaderToSExprWork(
+    work_stack: *std.ArrayList(SExprWorkItem),
+    gpa: std.mem.Allocator,
+    env: *const CommonEnv,
+    ast: *const AST,
+    tree: *SExprTree,
+    header: Header,
+) std.mem.Allocator.Error!void {
+    switch (header) {
+        .app => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "app", a.region);
+            try pushRocVersionToSExprTree(a.roc_version, ast, tree);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .packages_wrapper = a.packages });
+            if (a.platform_idx) |platform_idx| {
+                try work_stack.append(gpa, .{ .header_record_field_idx = platform_idx });
+            }
+            try work_stack.append(gpa, .{ .provides_wrapper = a.provides });
+        },
+        .module => |module| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "module", module.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .exposes_wrapper = module.exposes });
+        },
+        .package => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "package", a.region);
+            try pushRocVersionToSExprTree(a.roc_version, ast, tree);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .packages_wrapper = a.packages });
+            try work_stack.append(gpa, .{ .exposes_wrapper = a.exposes });
+        },
+        .platform => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "platform", a.region);
+            try tree.pushStringPair("name", ast.resolve(a.name));
+            try pushRocVersionToSExprTree(a.roc_version, ast, tree);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+
+            if (a.hosted.span.len > 0) {
+                try work_stack.append(gpa, .{ .platform_hosted = a.hosted });
+            }
+            try work_stack.append(gpa, .{ .platform_provides = a.provides });
+            try work_stack.append(gpa, .{ .packages_wrapper = a.packages });
+            try work_stack.append(gpa, .{ .exposes_wrapper = a.exposes });
+            try work_stack.append(gpa, .{ .platform_requires = a.requires_entries });
+        },
+        .hosted => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "hosted", a.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .exposes_wrapper = a.exposes });
+        },
+        .type_module => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "type-mod", a.region);
+            try tree.endNodeWithoutChildren(begin);
+        },
+        .default_app => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "default-app", a.region);
+            const attrs = tree.beginNode();
+            try tree.pushStringPairFmt("main-fn-idx", "{d}", .{a.main_fn_idx});
+            try tree.endNode(begin, attrs);
+        },
+        .malformed => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "malformed-header", a.region);
+            try tree.pushStringPair("tag", @tagName(a.reason));
+            try tree.endNodeWithoutChildren(begin);
+        },
+    }
+}
+
+fn pushStatementToSExprWork(
+    work_stack: *std.ArrayList(SExprWorkItem),
+    gpa: std.mem.Allocator,
+    env: *const CommonEnv,
+    ast: *const AST,
+    tree: *SExprTree,
+    stmt: Statement,
+) std.mem.Allocator.Error!void {
+    switch (stmt) {
+        .decl => |decl| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "s-decl", decl.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .expr_idx = decl.body });
+            try work_stack.append(gpa, .{ .pattern_idx = decl.pattern });
+        },
+        .@"var" => |v| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "s-var", v.region);
+            const name_str = ast.resolve(v.name);
+            try tree.pushStringPair("name", name_str);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            if (v.body) |body| {
+                try work_stack.append(gpa, .{ .expr_idx = body });
+            }
+        },
+        .expr => |expr| {
+            try work_stack.append(gpa, .{ .expr_idx = expr.expr });
+        },
+        .import => |import| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "s-import", import.region);
+
+            // The target's tokens without the whitespace and comments
+            // the source may hold between them.
+            var full_module_name: std.ArrayList(u8) = .empty;
+            defer full_module_name.deinit(gpa);
+            var target_tok = import.target.start_tok;
+            while (target_tok <= import.target.lastToken()) : (target_tok += 1) {
+                try full_module_name.appendSlice(gpa, ast.resolve(target_tok));
+            }
+            try tree.pushStringPair("raw", full_module_name.items);
+
+            // alias e.g. `OUT` in `import pf.Stdout as OUT`
+            if (import.alias_tok) |tok| {
+                const alias_str = ast.resolve(tok);
+                try tree.pushStringPair("alias", alias_str);
+            }
+
+            const attrs = tree.beginNode();
+
+            // exposed identifiers e.g. [foo, bar] in `import pf.Stdout exposing [foo, bar]`
+            const exposed_slice = ast.store.exposedItemSlice(import.exposes);
+            if (exposed_slice.len > 0) {
+                const exposed = try tree.beginNamedNode("exposing");
+                const attrs2 = tree.beginNode();
+                for (exposed_slice) |e| {
+                    try ast.store.getExposedItem(e).pushToSExprTree(env, ast, tree);
+                }
+                try tree.endNode(exposed, attrs2);
+            }
+            try tree.endNode(begin, attrs);
+        },
+        .file_import => |fi| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "s-file-import", fi.region);
+            const attrs = tree.beginNode();
+
+            try tree.pushStringPair("path", ast.resolve(fi.path_tok));
+            try tree.pushStringPair("name", ast.resolve(fi.name_tok));
+            try tree.pushStringPair("type", if (fi.is_bytes) "List(U8)" else "Str");
+
+            try tree.endNode(begin, attrs);
+        },
+        .type_decl => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "s-type-decl", a.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+
+            if (a.associated) |assoc| {
+                try work_stack.append(gpa, .{ .associated_wrapper = assoc });
+            }
+            if (a.where) |where_coll| {
+                try work_stack.append(gpa, .{ .where_wrapper = where_coll });
+            }
+            try work_stack.append(gpa, .{ .type_anno_idx = a.anno });
+
+            // Emit header first (before anno, where, associated).
+            const header = try tree.beginNamedNode("header");
+            const header_node = ast.store.nodes.get(@fromBackingInt(@intCast(@backingInt(a.header))));
+            if (header_node.tag == .malformed) {
+                try ast.appendRegionInfoToSexprTree(env, tree, header_node.region);
+                try tree.pushStringPair("name", "<malformed>");
+                const attrs2 = tree.beginNode();
+                const args_begin = try tree.beginNamedNode("args");
+                try tree.endNodeWithoutChildren(args_begin);
+                try tree.endNode(header, attrs2);
+            } else {
+                const ty_header = ast.store.getTypeHeader(a.header) catch unreachable; // Malformed handled above
+                try ast.appendRegionInfoToSexprTree(env, tree, ty_header.region);
+                try tree.pushStringPair("name", ast.resolve(ty_header.name));
+                const attrs2 = tree.beginNode();
+
+                const args_begin = try tree.beginNamedNode("args");
+                const args_node = tree.beginNode();
+
+                try work_stack.append(gpa, .{ .end_node = .{ .begin = header, .attrs = attrs2 } });
+                try work_stack.append(gpa, .{ .end_node = .{ .begin = args_begin, .attrs = args_node } });
+                try appendReversedSlice(work_stack, gpa, TypeAnno.Idx, ast.store.typeAnnoSlice(ty_header.args), makeTypeAnnoWorkItem);
+            }
+        },
+        inline .crash, .dbg, .@"return" => |a, tag| {
+            const begin = try ast.beginSexprNodeAt(env, tree, comptime sexprName("s", tag), a.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .expr_idx = a.expr });
+        },
+        .expect => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, switch (a.kind) {
+                .pure => "s-expect",
+                .effectful => "s-expect-effectful",
+            }, a.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .expr_idx = a.body });
+        },
+        .@"for" => |a| {
+            const begin = tree.beginNode();
+            try tree.pushStaticAtom(switch (a.kind) {
+                .iter => "s-for",
+                .stream => "s-for-bang",
+            });
+            try ast.appendRegionInfoToSexprTree(env, tree, a.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .expr_idx = a.body });
+            try work_stack.append(gpa, .{ .expr_idx = a.expr });
+            try work_stack.append(gpa, .{ .pattern_idx = a.patt });
+        },
+        .@"while" => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "s-while", a.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .expr_idx = a.body });
+            try work_stack.append(gpa, .{ .expr_idx = a.cond });
+        },
+        .@"break" => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "s-break", a.region);
+            try tree.endNodeWithoutChildren(begin);
+        },
+        .type_anno => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "s-type-anno", a.region);
+            try tree.pushStringPair("name", ast.resolve(a.name));
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            if (a.where) |where_coll| {
+                try work_stack.append(gpa, .{ .where_wrapper = where_coll });
+            }
+            try work_stack.append(gpa, .{ .type_anno_idx = a.anno });
+        },
+        .malformed => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "s-malformed", a.region);
+            try tree.pushStringPair("tag", @tagName(a.reason));
+            try tree.endNodeWithoutChildren(begin);
+        },
+    }
+}
+
+fn pushBlockToSExprWork(
+    work_stack: *std.ArrayList(SExprWorkItem),
+    gpa: std.mem.Allocator,
+    env: *const CommonEnv,
+    ast: *const AST,
+    tree: *SExprTree,
+    block: Block,
+) std.mem.Allocator.Error!void {
+    const begin = try ast.beginSexprNodeAt(env, tree, "e-block", block.region);
+    const attrs = tree.beginNode();
+
+    const statements = try tree.beginNamedNode("statements");
+    const attrs2 = tree.beginNode();
+    try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+    try work_stack.append(gpa, .{ .end_node = .{ .begin = statements, .attrs = attrs2 } });
+    try appendReversedSlice(work_stack, gpa, Statement.Idx, ast.store.statementSlice(block.statements), makeStatementWorkItem);
+}
+
+fn pushPatternToSExprWork(
+    work_stack: *std.ArrayList(SExprWorkItem),
+    gpa: std.mem.Allocator,
+    env: *const CommonEnv,
+    ast: *const AST,
+    tree: *SExprTree,
+    pattern: Pattern,
+) std.mem.Allocator.Error!void {
+    switch (pattern) {
+        inline .ident, .var_ident => |ident, tag| {
+            const begin = try ast.beginSexprNodeAt(env, tree, comptime sexprName("p", tag), ident.region);
+
+            const raw_begin = try tree.beginNamedNode("raw");
+            try tree.pushString(ast.resolve(ident.ident_tok));
+            try tree.endNodeWithoutChildren(raw_begin);
+            const attrs = tree.beginNode();
+
+            try tree.endNode(begin, attrs);
+        },
+        .tag => |tag| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "p-tag", tag.region);
+            try tree.pushStringPair("raw", ast.resolve(tag.tag_tok));
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try appendReversedSlice(work_stack, gpa, Pattern.Idx, ast.store.patternSlice(tag.args), makePatternWorkItem);
+        },
+        inline .int, .frac => |num, tag| {
+            const begin = try ast.beginSexprNodeAt(env, tree, comptime sexprName("p", tag), num.region);
+            try tree.pushStringPair("raw", ast.resolve(num.number_tok));
+            try tree.endNodeWithoutChildren(begin);
+        },
+        inline .typed_int, .typed_frac => |num, tag| {
+            const begin = try ast.beginSexprNodeAt(env, tree, comptime sexprName("p", tag), num.region);
+            try tree.pushStringPair("raw", ast.resolve(num.number_tok));
+            try ast.pushLiteralTypeSuffix(env, tree, num.type_suffix);
+            try tree.endNodeWithoutChildren(begin);
+        },
+        .string => |str| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "p-string", str.region);
+            try tree.pushStringPair("raw", ast.resolve(str.string_tok));
+            const attrs = tree.beginNode();
+            for (ast.store.patternStringPartSlice(str.parts)) |part_idx| {
+                try ast.store.getPatternStringPart(part_idx).pushToSExprTree(env, ast, tree);
+            }
+            try tree.endNode(begin, attrs);
+        },
+        .single_quote => |sq| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "p-single-quote", sq.region);
+            try tree.pushStringPair("raw", ast.resolve(sq.token));
+            if (sq.type_suffix) |type_suffix| {
+                try ast.pushLiteralTypeSuffix(env, tree, type_suffix);
+            }
+            try tree.endNodeWithoutChildren(begin);
+        },
+        .record => |rec| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "p-record", rec.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try appendReversedSlice(work_stack, gpa, PatternRecordField.Idx, ast.store.patternRecordFieldSlice(rec.fields), makePatternRecordFieldWorkItem);
+        },
+        inline .list, .tuple => |list, tag| {
+            const begin = try ast.beginSexprNodeAt(env, tree, comptime sexprName("p", tag), list.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try appendReversedSlice(work_stack, gpa, Pattern.Idx, ast.store.patternSlice(list.patterns), makePatternWorkItem);
+        },
+        .list_rest => |rest| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "p-list-rest", rest.region);
+
+            if (rest.name) |name_tok| {
+                try tree.pushStringPair("name", ast.resolve(name_tok));
+            }
+            const attrs = tree.beginNode();
+
+            try tree.endNode(begin, attrs);
+        },
+        .underscore => {
+            const begin = try tree.beginNamedNode("p-underscore");
+            try tree.endNodeWithoutChildren(begin);
+        },
+        .alternatives => |a| {
+            const begin = try tree.beginNamedNode("p-alternatives");
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try appendReversedSlice(work_stack, gpa, Pattern.Idx, ast.store.patternSlice(a.patterns), makePatternWorkItem);
+        },
+        .as => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "p-as", a.region);
+            try tree.pushStringPair("name", ast.resolve(a.name));
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .pattern_idx = a.pattern });
+        },
+        .malformed => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "p-malformed", a.region);
+            try tree.pushStringPair("tag", @tagName(a.reason));
+            try tree.endNodeWithoutChildren(begin);
+        },
+    }
+}
+
+fn pushBinOpToSExprWork(
+    work_stack: *std.ArrayList(SExprWorkItem),
+    gpa: std.mem.Allocator,
+    env: *const CommonEnv,
+    ast: *const AST,
+    tree: *SExprTree,
+    bin_op: *const BinOp,
+) std.mem.Allocator.Error!void {
+    const begin = tree.beginNode();
+
+    try tree.pushStaticAtom("e-binop");
+    try ast.appendRegionInfoToSexprTree(env, tree, bin_op.region);
+
+    const op_begin = try tree.beginNamedNode("op");
+    try tree.pushString(ast.resolve(bin_op.operator));
+    try tree.endNodeWithoutChildren(op_begin);
+    const attrs = tree.beginNode();
+
+    try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+    try work_stack.append(gpa, .{ .expr_idx = bin_op.right });
+    try work_stack.append(gpa, .{ .expr_idx = bin_op.left });
+}
+
+fn pushUnaryToSExprWork(
+    work_stack: *std.ArrayList(SExprWorkItem),
+    gpa: std.mem.Allocator,
+    ast: *const AST,
+    tree: *SExprTree,
+    unary: *const Unary,
+) std.mem.Allocator.Error!void {
+    const begin = try tree.beginNamedNode("unary");
+    try tree.pushString(ast.resolve(unary.operator));
+    const attrs = tree.beginNode();
+
+    try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+    try work_stack.append(gpa, .{ .expr_idx = unary.expr });
+}
+
+fn pushTypeAnnoToSExprWork(
+    work_stack: *std.ArrayList(SExprWorkItem),
+    gpa: std.mem.Allocator,
+    env: *const CommonEnv,
+    ast: *const AST,
+    tree: *SExprTree,
+    anno: TypeAnno,
+) std.mem.Allocator.Error!void {
+    switch (anno) {
+        .apply => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "ty-apply", a.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try appendReversedSlice(work_stack, gpa, TypeAnno.Idx, ast.store.typeAnnoSlice(a.args), makeTypeAnnoWorkItem);
+        },
+        .ty_var => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "ty-var", a.region);
+            try tree.pushStringPair("raw", ast.resolve(a.tok));
+            try tree.endNodeWithoutChildren(begin);
+        },
+        .underscore_type_var => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "underscore-ty-var", a.region);
+            try tree.pushStringPair("raw", ast.resolve(a.tok));
+            try tree.endNodeWithoutChildren(begin);
+        },
+        .underscore => {
+            const begin = try tree.beginNamedNode("_");
+            try tree.endNodeWithoutChildren(begin);
+        },
+        .ty => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "ty", a.region);
+            try ast.pushQualifiedName(env, tree, "name", a.qualifiers, a.token);
+            const attrs = tree.beginNode();
+            try tree.endNode(begin, attrs);
+        },
+        .tag_union => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "ty-tag-union", a.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+
+            switch (a.ext) {
+                .named => |named| {
+                    try work_stack.append(gpa, .{ .type_anno_idx = named.anno });
+                },
+                .open => {
+                    try work_stack.append(gpa, .{ .push_static_atom = ".." });
+                },
+                .closed => {},
+            }
+
+            try work_stack.append(gpa, .{ .tags_wrapper = a.tags });
+        },
+        .tuple => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "ty-tuple", a.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try appendReversedSlice(work_stack, gpa, TypeAnno.Idx, ast.store.typeAnnoSlice(a.annos), makeTypeAnnoWorkItem);
+        },
+        .record => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "ty-record", a.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+
+            switch (a.ext) {
+                .named => |named| {
+                    try work_stack.append(gpa, .{ .ty_record_ext_named = named.anno });
+                },
+                .open => {
+                    try work_stack.append(gpa, .ty_record_ext_open);
+                },
+                .closed => {},
+            }
+
+            try appendReversedSlice(work_stack, gpa, AnnoRecordField.Idx, ast.store.annoRecordFieldSlice(a.fields), makeAnnoRecordFieldWorkItem);
+        },
+        .@"fn" => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "ty-fn", a.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .type_anno_idx = a.ret });
+            try appendReversedSlice(work_stack, gpa, TypeAnno.Idx, ast.store.typeAnnoSlice(a.args), makeTypeAnnoWorkItem);
+        },
+        .parens => |a| {
+            try work_stack.append(gpa, .{ .type_anno_idx = a.anno });
+        },
+        .malformed => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "ty-malformed", a.region);
+            try tree.pushStringPair("tag", @tagName(a.reason));
+            try tree.endNodeWithoutChildren(begin);
+        },
+    }
+}
+
+fn pushAnnoRecordFieldToSExprWork(
+    work_stack: *std.ArrayList(SExprWorkItem),
+    gpa: std.mem.Allocator,
+    env: *const CommonEnv,
+    ast: *const AST,
+    tree: *SExprTree,
+    field: AnnoRecordField,
+) std.mem.Allocator.Error!void {
+    const begin = try ast.beginSexprNodeAt(env, tree, "anno-record-field", field.region);
+    try tree.pushStringPair("name", ast.resolve(field.name));
+    if (field.optional_mark != null) try tree.pushBoolPair("optional", true);
+    const attrs = tree.beginNode();
+    try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+    if (field.default_value) |default_idx| {
+        try work_stack.append(gpa, .{ .default_wrapper = default_idx });
+    }
+    try work_stack.append(gpa, .{ .type_anno_idx = field.ty });
+}
+
+fn pushWhereClauseToSExprWork(
+    work_stack: *std.ArrayList(SExprWorkItem),
+    gpa: std.mem.Allocator,
+    env: *const CommonEnv,
+    ast: *const AST,
+    tree: *SExprTree,
+    clause: WhereClause,
+) std.mem.Allocator.Error!void {
+    switch (clause) {
+        .mod_method => |m| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "method", m.region);
+            try tree.pushStringPair("module-of", ast.resolve(m.var_tok));
+            const method_name = ast.resolve(m.name_tok)[1..];
+            try tree.pushStringPair("name", method_name);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .type_anno_idx = m.anno });
+        },
+        .mod_alias => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "alias", a.region);
+            try tree.pushStringPair("module-of", ast.resolve(a.var_tok));
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .type_anno_idx = a.alias });
+        },
+        .malformed => |m| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "malformed", m.region);
+            try tree.pushStringPair("reason", @tagName(m.reason));
+            try tree.endNodeWithoutChildren(begin);
+        },
+    }
+}
+
+fn pushExprToSExprWork(
+    work_stack: *std.ArrayList(SExprWorkItem),
+    gpa: std.mem.Allocator,
+    env: *const CommonEnv,
+    ast: *const AST,
+    tree: *SExprTree,
+    expr: Expr,
+) std.mem.Allocator.Error!void {
+    switch (expr) {
+        .int => |int| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-int", int.region);
+            const raw_begin = try tree.beginNamedNode("raw");
+            try tree.pushString(ast.resolve(int.token));
+            try tree.endNodeWithoutChildren(raw_begin);
+            const attrs = tree.beginNode();
+            try tree.endNode(begin, attrs);
+        },
+        .frac => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-frac", a.region);
+            try tree.pushStringPair("raw", ast.resolve(a.token));
+            try tree.endNodeWithoutChildren(begin);
+        },
+        inline .typed_int, .typed_frac => |a, tag| {
+            const begin = try ast.beginSexprNodeAt(env, tree, comptime sexprName("e", tag), a.region);
+            try tree.pushStringPair("raw", ast.resolve(a.token));
+            try ast.pushLiteralTypeSuffix(env, tree, a.type_suffix);
+            try tree.endNodeWithoutChildren(begin);
+        },
+        .single_quote => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-single-quote", a.region);
+            try tree.pushStringPair("raw", ast.resolve(a.token));
+            if (a.type_suffix) |type_suffix| {
+                try ast.pushLiteralTypeSuffix(env, tree, type_suffix);
+            }
+            try tree.endNodeWithoutChildren(begin);
+        },
+        .string_part => |sp| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-string-part", sp.region);
+            const raw = try tree.beginNamedNode("raw");
+            try tree.pushString(ast.resolve(sp.token));
+            try tree.endNodeWithoutChildren(raw);
+            try tree.endNodeWithoutChildren(begin);
+        },
+        inline .string, .multiline_string => |str, tag| {
+            const begin = try ast.beginSexprNodeAt(env, tree, comptime sexprName("e", tag), str.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try appendReversedSlice(work_stack, gpa, Expr.Idx, ast.store.exprSlice(str.parts), makeExprWorkItem);
+        },
+        inline .typed_string, .typed_multiline_string => |str, tag| {
+            const begin = try ast.beginSexprNodeAt(env, tree, comptime sexprName("e", tag), str.region);
+            try ast.pushLiteralTypeSuffix(env, tree, str.type_suffix);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try appendReversedSlice(work_stack, gpa, Expr.Idx, ast.store.exprSlice(str.parts), makeExprWorkItem);
+        },
+        inline .list, .tuple => |a, tag| {
+            const begin = try ast.beginSexprNodeAt(env, tree, comptime sexprName("e", tag), a.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try appendReversedSlice(work_stack, gpa, Expr.Idx, ast.store.exprSlice(a.items), makeExprWorkItem);
+        },
+        .record => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-record", a.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try appendReversedSlice(work_stack, gpa, RecordField.Idx, ast.store.recordFieldSlice(a.fields), makeExprRecordFieldWorkItem);
+            if (a.ext) |ext_idx| {
+                const ext_wrapper = try tree.beginNamedNode("ext");
+                try work_stack.append(gpa, .{ .end_node = .{ .begin = ext_wrapper, .attrs = attrs } });
+                try work_stack.append(gpa, .{ .expr_idx = ext_idx });
+            }
+        },
+        .tag => |tag| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-tag", tag.region);
+            const raw_begin = try tree.beginNamedNode("raw");
+            try ast.pushQualifiedName(env, tree, null, tag.qualifiers, tag.token);
+            try tree.endNodeWithoutChildren(raw_begin);
+            const attrs = tree.beginNode();
+            try tree.endNode(begin, attrs);
+        },
+        .lambda => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-lambda", a.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .expr_idx = a.body });
+
+            const args = try tree.beginNamedNode("args");
+            const attrs2 = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = args, .attrs = attrs2 } });
+            try appendReversedSlice(work_stack, gpa, Pattern.Idx, ast.store.patternSlice(a.args), makePatternWorkItem);
+        },
+        .apply => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-apply", a.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try appendReversedSlice(work_stack, gpa, Expr.Idx, ast.store.exprSlice(a.args), makeExprWorkItem);
+            try work_stack.append(gpa, .{ .expr_idx = a.@"fn" });
+        },
+        .record_updater => |a| {
+            const begin = try tree.beginNamedNode("e-record-updater");
+            try tree.pushString(ast.resolve(a.token));
+            try tree.endNodeWithoutChildren(begin);
+        },
+        .if_then_else => |stmt| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-if-then-else", stmt.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .expr_idx = stmt.@"else" });
+            try work_stack.append(gpa, .{ .expr_idx = stmt.then });
+            try work_stack.append(gpa, .{ .expr_idx = stmt.condition });
+        },
+        .if_without_else => |stmt| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-if-without-else", stmt.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .expr_idx = stmt.then });
+            try work_stack.append(gpa, .{ .expr_idx = stmt.condition });
+        },
+        .match => |a| {
+            const begin = try tree.beginNamedNode("e-match");
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .match_branches_wrapper = a.branches });
+            try work_stack.append(gpa, .{ .expr_idx = a.expr });
+        },
+        .ident => |ident| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-ident", ident.region);
+            const raw_begin = try tree.beginNamedNode("raw");
+            try ast.pushQualifiedName(env, tree, null, ident.qualifiers, ident.token);
+            try tree.endNodeWithoutChildren(raw_begin);
+            const attrs = tree.beginNode();
+            try tree.endNode(begin, attrs);
+        },
+        .dbg => |a| {
+            const begin = try tree.beginNamedNode("e-dbg");
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .expr_idx = a.expr });
+        },
+        .crash => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-crash", a.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .expr_idx = a.expr });
+        },
+        .record_builder => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-record-builder", a.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try appendReversedSlice(work_stack, gpa, RecordField.Idx, ast.store.recordFieldSlice(a.fields), makeExprRecordFieldWorkItem);
+
+            const mapper_wrapper = try tree.beginNamedNode("mapper");
+            try work_stack.append(gpa, .{ .end_node_without_children = mapper_wrapper });
+            try work_stack.append(gpa, .{ .expr_idx = a.mapper });
+        },
+        .nominal_record => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-nominal-record", a.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .backing_wrapper = a.backing });
+
+            const mapper_wrapper = try tree.beginNamedNode("mapper");
+            try work_stack.append(gpa, .{ .end_node_without_children = mapper_wrapper });
+            try work_stack.append(gpa, .{ .expr_idx = a.mapper });
+        },
+        .nominal_apply => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-nominal-apply", a.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try appendReversedSlice(work_stack, gpa, Expr.Idx, ast.store.exprSlice(a.args), makeExprWorkItem);
+
+            const mapper_wrapper = try tree.beginNamedNode("mapper");
+            try work_stack.append(gpa, .{ .end_node_without_children = mapper_wrapper });
+            try work_stack.append(gpa, .{ .expr_idx = a.mapper });
+        },
+        .ellipsis => {
+            const begin = try tree.beginNamedNode("e-ellipsis");
+            try tree.endNodeWithoutChildren(begin);
+        },
+        .@"break" => |b| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-break", b.region);
+            try tree.endNodeWithoutChildren(begin);
+        },
+        .@"return" => |ret| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-return", ret.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .expr_idx = ret.expr });
+        },
+        .block => |block| {
+            try pushBlockToSExprWork(work_stack, gpa, env, ast, tree, block);
+        },
+        .bin_op => |a| {
+            try pushBinOpToSExprWork(work_stack, gpa, env, ast, tree, &a);
+        },
+        .field_access => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-field-access", a.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .field_access_segments = a.segments });
+
+            const receiver = try tree.beginNamedNode("receiver");
+            const receiver_attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = receiver, .attrs = receiver_attrs } });
+            try work_stack.append(gpa, .{ .expr_idx = a.receiver });
+        },
+        .method_call => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-method-call", a.region);
+            try tree.pushStringPair("method", ast.resolve(a.method_token));
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .expr_args_wrapper = a.args });
+
+            const receiver = try tree.beginNamedNode("receiver");
+            const receiver_attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = receiver, .attrs = receiver_attrs } });
+            try work_stack.append(gpa, .{ .expr_idx = a.receiver });
+        },
+        .var_update_call => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-var-update-call", a.region);
+            try tree.pushStringPair("method", ast.resolve(a.method_token));
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .expr_args_wrapper = a.args });
+
+            const target = try tree.beginNamedNode("target");
+            const target_attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = target, .attrs = target_attrs } });
+            try work_stack.append(gpa, .{ .expr_idx = a.target });
+        },
+        .tuple_access => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-tuple-access", a.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .push_token_string = a.elem_token });
+            try work_stack.append(gpa, .{ .expr_idx = a.expr });
+        },
+        .arrow_call => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-arrow-call", a.region);
+            if (a.target_kind == .method_call) try tree.pushStringPair("target", "method-call");
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .expr_idx = a.right });
+            try work_stack.append(gpa, .{ .expr_idx = a.left });
+        },
+        .unary_op => |a| {
+            try pushUnaryToSExprWork(work_stack, gpa, ast, tree, &a);
+        },
+        .malformed => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-malformed", a.region);
+            try tree.pushStringPair("reason", @tagName(a.reason));
+            try tree.endNodeWithoutChildren(begin);
+        },
+        .incomplete_access => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-incomplete-access", a.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .expr_idx = a.expr });
+        },
+        .suffix_single_question => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-question-suffix", a.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .expr_idx = a.expr });
+        },
+        .for_expr => |f| {
+            const begin = tree.beginNode();
+            try tree.pushStaticAtom(switch (f.kind) {
+                .iter => "e-for",
+                .stream => "e-for-bang",
+            });
+            try ast.appendRegionInfoToSexprTree(env, tree, f.region);
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try work_stack.append(gpa, .{ .expr_idx = f.body });
+            try work_stack.append(gpa, .{ .expr_idx = f.expr });
+            try work_stack.append(gpa, .{ .pattern_idx = f.patt });
+        },
+    }
+}
+
+fn pushHeaderRecordFieldToSExprWork(
+    work_stack: *std.ArrayList(SExprWorkItem),
+    gpa: std.mem.Allocator,
+    env: *const CommonEnv,
+    ast: *const AST,
+    tree: *SExprTree,
+    field: RecordField,
+) std.mem.Allocator.Error!void {
+    const begin = try ast.beginSexprNodeAt(env, tree, "record-field", field.region);
+    const name = try tree.beginNamedNode("name");
+    try tree.pushString(ast.resolve(field.name));
+    try tree.endNodeWithoutChildren(name);
+    // No unset rendering here: only header paths (an app header's
+    // platform entry and package lists) call this method, and header
+    // record fields are always `name: value`—never unset. Expression
+    // records render their own field shape inline (the `.record` and
+    // `.record_builder` arms of Expr.pushToSExprTree), including the
+    // unset flag.
+    const attrs = tree.beginNode();
+    try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+    if (field.value == .supplied) {
+        try work_stack.append(gpa, .{ .expr_idx = field.value.supplied });
+    }
+}
+
+fn pushMatchBranchToSExprWork(
+    work_stack: *std.ArrayList(SExprWorkItem),
+    gpa: std.mem.Allocator,
+    env: *const CommonEnv,
+    ast: *const AST,
+    tree: *SExprTree,
+    branch: MatchBranch,
+) std.mem.Allocator.Error!void {
+    const begin = try ast.beginSexprNodeAt(env, tree, "branch", branch.region);
+    const attrs = tree.beginNode();
+    try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+    try work_stack.append(gpa, .{ .expr_idx = branch.body });
+    if (branch.guard) |guard| {
+        try work_stack.append(gpa, .{ .guard_wrapper = guard });
+    }
+    try work_stack.append(gpa, .{ .pattern_idx = branch.pattern });
+}
+
+fn drainSExprWorkStack(
+    work_stack: *std.ArrayList(SExprWorkItem),
+    gpa: std.mem.Allocator,
+    env: *const CommonEnv,
+    ast: *const AST,
+    tree: *SExprTree,
+) std.mem.Allocator.Error!void {
+    while (work_stack.pop()) |item| {
+        switch (item) {
+            .end_node => |node| {
+                try tree.endNode(node.begin, node.attrs);
+            },
+            .end_node_without_children => |begin| {
+                try tree.endNodeWithoutChildren(begin);
+            },
+            .header_idx => |idx| {
+                try pushHeaderToSExprWork(work_stack, gpa, env, ast, tree, ast.store.getHeader(idx));
+            },
+            .statement_idx => |idx| {
+                try pushStatementToSExprWork(work_stack, gpa, env, ast, tree, ast.store.getStatement(idx));
+            },
+            .pattern_idx => |idx| {
+                try pushPatternToSExprWork(work_stack, gpa, env, ast, tree, ast.store.getPattern(idx));
+            },
+            .pattern_record_field_idx => |field_idx| {
+                const field = ast.store.getPatternRecordField(field_idx);
+                const field_begin = try ast.beginSexprNodeAt(env, tree, "field", field.region);
+                if (field.name) |name_tok| {
+                    try tree.pushStringPair("name", ast.resolve(name_tok));
+                }
+                try tree.pushBoolPair("rest", field.rest);
+                const attrs2 = tree.beginNode();
+                try work_stack.append(gpa, .{ .end_node = .{ .begin = field_begin, .attrs = attrs2 } });
+                if (field.value) |value| {
+                    try work_stack.append(gpa, .{ .pattern_idx = value });
+                }
+            },
+            .expr_idx => |idx| {
+                try pushExprToSExprWork(work_stack, gpa, env, ast, tree, ast.store.getExpr(idx));
+            },
+            .expr_record_field_idx => |field_idx| {
+                const record_field = ast.store.getRecordField(field_idx);
+                const field_node = try tree.beginNamedNode("field");
+                try tree.pushStringPair("field", ast.resolve(record_field.name));
+                if (record_field.value == .unset) try tree.pushBoolPair("unset", true);
+                const attrs2 = tree.beginNode();
+                try work_stack.append(gpa, .{ .end_node = .{ .begin = field_node, .attrs = attrs2 } });
+                if (record_field.value == .supplied) {
+                    try work_stack.append(gpa, .{ .expr_idx = record_field.value.supplied });
+                }
+            },
+            .header_record_field_idx => |field_idx| {
+                try pushHeaderRecordFieldToSExprWork(work_stack, gpa, env, ast, tree, ast.store.getRecordField(field_idx));
+            },
+            .type_anno_idx => |idx| {
+                try pushTypeAnnoToSExprWork(work_stack, gpa, env, ast, tree, ast.store.getTypeAnno(idx));
+            },
+            .anno_record_field_idx => |f_idx| {
+                const field = ast.store.getAnnoRecordField(f_idx) catch |err| switch (err) {
+                    error.MalformedNode => {
+                        const malformed_begin = try tree.beginNamedNode("malformed-field");
+                        try tree.endNodeWithoutChildren(malformed_begin);
+                        continue;
+                    },
+                };
+                try pushAnnoRecordFieldToSExprWork(work_stack, gpa, env, ast, tree, field);
+            },
+            .where_clause_idx => |idx| {
+                try pushWhereClauseToSExprWork(work_stack, gpa, env, ast, tree, ast.store.getWhereClause(idx));
+            },
+            .match_branch_idx => |idx| {
+                try pushMatchBranchToSExprWork(work_stack, gpa, env, ast, tree, ast.store.getBranch(idx));
+            },
+            .statements_wrapper => |statements_span| {
+                const begin = try tree.beginNamedNode("statements");
+                const attrs = tree.beginNode();
+                try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+                try appendReversedSlice(work_stack, gpa, Statement.Idx, ast.store.statementSlice(statements_span), makeStatementWorkItem);
+            },
+            .where_wrapper => |where_coll| {
+                const where_node = try tree.beginNamedNode("where");
+                const where_attrs = tree.beginNode();
+                try work_stack.append(gpa, .{ .end_node = .{ .begin = where_node, .attrs = where_attrs } });
+                try appendReversedSlice(work_stack, gpa, WhereClause.Idx, ast.store.whereClauseSlice(.{ .span = ast.store.getCollection(where_coll).span }), makeWhereClauseWorkItem);
+            },
+            .associated_wrapper => |assoc| {
+                const assoc_begin = try ast.beginSexprNodeAt(env, tree, "associated", assoc.region);
+                const assoc_attrs = tree.beginNode();
+                try work_stack.append(gpa, .{ .end_node = .{ .begin = assoc_begin, .attrs = assoc_attrs } });
+                try appendReversedSlice(work_stack, gpa, Statement.Idx, ast.store.statementSlice(assoc.statements), makeStatementWorkItem);
+            },
+            .tags_wrapper => |tags_span| {
+                const tags_begin = try tree.beginNamedNode("tags");
+                const attrs2 = tree.beginNode();
+                try work_stack.append(gpa, .{ .end_node = .{ .begin = tags_begin, .attrs = attrs2 } });
+                try appendReversedSlice(work_stack, gpa, TypeAnno.Idx, ast.store.typeAnnoSlice(tags_span), makeTypeAnnoWorkItem);
+            },
+            .ty_record_ext_named => |anno_idx| {
+                const ext_begin = try tree.beginNamedNode("ty-record-ext");
+                const ext_attrs = tree.beginNode();
+                try work_stack.append(gpa, .{ .end_node = .{ .begin = ext_begin, .attrs = ext_attrs } });
+                try work_stack.append(gpa, .{ .type_anno_idx = anno_idx });
+            },
+            .ty_record_ext_open => {
+                const ext_begin = try tree.beginNamedNode("ty-record-ext");
+                const ext_attrs = try tree.beginNamedNode("..");
+                try tree.endNode(ext_begin, ext_attrs);
+            },
+            .default_wrapper => |default_idx| {
+                const default_begin = try tree.beginNamedNode("default");
+                const default_attrs = tree.beginNode();
+                try work_stack.append(gpa, .{ .end_node = .{ .begin = default_begin, .attrs = default_attrs } });
+                try work_stack.append(gpa, .{ .expr_idx = default_idx });
+            },
+            .match_branches_wrapper => |branches_span| {
+                const branches = try tree.beginNamedNode("branches");
+                const attrs2 = tree.beginNode();
+                try work_stack.append(gpa, .{ .end_node = .{ .begin = branches, .attrs = attrs2 } });
+                try appendReversedSlice(work_stack, gpa, MatchBranch.Idx, ast.store.matchBranchSlice(branches_span), makeMatchBranchWorkItem);
+            },
+            .guard_wrapper => |guard| {
+                const guard_begin = try tree.beginNamedNode("guard");
+                const guard_attrs = tree.beginNode();
+                try work_stack.append(gpa, .{ .end_node = .{ .begin = guard_begin, .attrs = guard_attrs } });
+                try work_stack.append(gpa, .{ .expr_idx = guard });
+            },
+            .backing_wrapper => |backing| {
+                const backing_wrapper = try tree.beginNamedNode("backing");
+                try work_stack.append(gpa, .{ .end_node_without_children = backing_wrapper });
+                try work_stack.append(gpa, .{ .expr_idx = backing });
+            },
+            .expr_args_wrapper => |args_span| {
+                const args = try tree.beginNamedNode("args");
+                const args_attrs = tree.beginNode();
+                try work_stack.append(gpa, .{ .end_node = .{ .begin = args, .attrs = args_attrs } });
+                try appendReversedSlice(work_stack, gpa, Expr.Idx, ast.store.exprSlice(args_span), makeExprWorkItem);
+            },
+            .field_access_segments => |segments_span| {
+                for (ast.store.fieldAccessSegmentSlice(segments_span)) |segment| {
+                    const segment_node = try tree.beginNamedNode("segment");
+                    try tree.pushStringPair("mode", @tagName(segment.mode));
+                    const field_ident = ast.tokens.resolveIdentifier(segment.field_token) orelse
+                        base.invariant("AST invariant violated: field access token {d} is not an identifier", .{segment.field_token});
+                    try tree.pushStringPair("field", env.getIdent(field_ident));
+                    try tree.endNodeWithoutChildren(segment_node);
+                }
+            },
+            .push_static_atom => |atom| {
+                try tree.pushStaticAtom(atom);
+            },
+            .push_token_string => |tok| {
+                try tree.pushString(ast.resolve(tok));
+            },
+            .exposes_wrapper => |coll_idx| {
+                const exposes = ast.store.getCollection(coll_idx);
+                const exposes_begin = try ast.beginSexprNodeAt(env, tree, "exposes", exposes.region);
+                const attrs2 = tree.beginNode();
+                for (ast.store.exposedItemSlice(.{ .span = exposes.span })) |exposed| {
+                    try ast.store.getExposedItem(exposed).pushToSExprTree(env, ast, tree);
+                }
+                try tree.endNode(exposes_begin, attrs2);
+            },
+            .provides_wrapper => |coll_idx| {
+                const provides_coll = ast.store.getCollection(coll_idx);
+                const provides_items = ast.store.exposedItemSlice(.{ .span = provides_coll.span });
+                const provides_begin = try ast.beginSexprNodeAt(env, tree, "provides", provides_coll.region);
+                const attrs2 = tree.beginNode();
+                for (provides_items) |item_idx| {
+                    try ast.store.getExposedItem(item_idx).pushToSExprTree(env, ast, tree);
+                }
+                try tree.endNode(provides_begin, attrs2);
+            },
+            .packages_wrapper => |coll_idx| {
+                const packages_coll = ast.store.getCollection(coll_idx);
+                const packages_items = ast.store.recordFieldSlice(.{ .span = packages_coll.span });
+                const packages_begin = try ast.beginSexprNodeAt(env, tree, "packages", packages_coll.region);
+                const attrs3 = tree.beginNode();
+                try work_stack.append(gpa, .{ .end_node = .{ .begin = packages_begin, .attrs = attrs3 } });
+                try appendReversedSlice(work_stack, gpa, RecordField.Idx, packages_items, makeHeaderRecordFieldWorkItem);
+            },
+            .platform_requires => |entries| {
+                const requires_begin = try tree.beginNamedNode("requires");
+                const attrs3 = tree.beginNode();
+                try work_stack.append(gpa, .{ .end_node = .{ .begin = requires_begin, .attrs = attrs3 } });
+                try appendReversedSlice(work_stack, gpa, RequiresEntry.Idx, ast.store.requiresEntrySlice(entries), makeRequiresEntryWorkItem);
+            },
+            .platform_requires_entry => |entry_idx| {
+                const entry = ast.store.getRequiresEntry(entry_idx);
+                const entry_begin = try ast.beginSexprNodeAt(env, tree, "requires-entry", entry.region);
+                const entry_attrs = tree.beginNode();
+
+                const aliases_begin = try tree.beginNamedNode("type-aliases");
+                const aliases_attrs = tree.beginNode();
+                for (ast.store.forClauseTypeAliasSlice(entry.type_aliases)) |alias_idx| {
+                    const alias = ast.store.getForClauseTypeAlias(alias_idx);
+                    const alias_begin = try tree.beginNamedNode("alias");
+                    try tree.pushStringPair("name", ast.resolve(alias.alias_name));
+                    try tree.pushStringPair("rigid", ast.resolve(alias.rigid_name));
+                    try tree.endNodeWithoutChildren(alias_begin);
+                }
+                try tree.endNode(aliases_begin, aliases_attrs);
+
+                try tree.pushStringPair("entrypoint", ast.resolve(entry.entrypoint_name));
+
+                try work_stack.append(gpa, .{ .end_node = .{ .begin = entry_begin, .attrs = entry_attrs } });
+                try work_stack.append(gpa, .{ .type_anno_idx = entry.type_anno });
+            },
+            .platform_provides => |provides_span| {
+                const provides_begin = try tree.beginNamedNode("provides");
+                const attrs6 = tree.beginNode();
+                for (ast.store.symbolMapEntrySlice(provides_span)) |entry_idx| {
+                    const entry = ast.store.getSymbolMapEntry(entry_idx);
+                    const entry_begin = try tree.beginNamedNode("symbol-map-entry");
+                    try tree.pushStringPair("symbol", ast.resolve(entry.symbol));
+                    if (entry.module) |module_tok| {
+                        try tree.pushStringPair("module", ast.resolve(module_tok));
+                    }
+                    try tree.pushStringPair("func", ast.resolve(entry.func));
+                    try tree.endNodeWithoutChildren(entry_begin);
+                }
+                try tree.endNode(provides_begin, attrs6);
+            },
+            .platform_hosted => |hosted_span| {
+                const hosted_begin = try tree.beginNamedNode("hosted");
+                const attrs7 = tree.beginNode();
+                for (ast.store.symbolMapEntrySlice(hosted_span)) |entry_idx| {
+                    const entry = ast.store.getSymbolMapEntry(entry_idx);
+                    const entry_begin = try tree.beginNamedNode("symbol-map-entry");
+                    try tree.pushStringPair("symbol", ast.resolve(entry.symbol));
+                    if (entry.module) |module_tok| {
+                        try tree.pushStringPair("module", ast.resolve(module_tok));
+                    }
+                    // Functions on nested type modules span several
+                    // tokens (Foo.Idx.get!); cover everything after the
+                    // module, stripping the leading dot.
+                    const func_text = blk: {
+                        const module_tok = entry.module orelse break :blk ast.resolve(entry.func);
+                        if (entry.func == module_tok + 1) break :blk ast.resolve(entry.func);
+                        const first = ast.tokens.resolve(module_tok + 1);
+                        const last = ast.tokens.resolve(entry.func);
+                        break :blk ast.env.source[first.start.offset + 1 .. last.end.offset];
+                    };
+                    try tree.pushStringPair("func", func_text);
+                    try tree.endNodeWithoutChildren(entry_begin);
+                }
+                try tree.endNode(hosted_begin, attrs7);
+            },
+        }
+    }
+}

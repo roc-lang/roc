@@ -672,6 +672,7 @@ fn tokenBreak(tag: tokenize.Token.Tag) TokenBreak {
         .KwDbg,
         .KwElse,
         .KwExpect,
+        .KwExpectBang,
         .KwExposes,
         .KwExposing,
         .KwFor,

@@ -16,7 +16,7 @@ Lowercase names, used by [patterns](pattern-matching) (which include [assignment
     - The compiler will give a warning if a name begins with `_` and is referenced in the same scope.
     - Note that [the `_` pattern](pattern-matching#underscore) is not a name and doesn't actually name anything.
 - It can optionally end with `!` if it's naming an [effectful function](functions#effectful-functions).
-- It can't be a reserved word. These are the reserved words: `and`, `as`, `break`, `crash`, `dbg`, `else`, `expect`, `exposing`, `for`, `for!`, `if`, `import`, `in`, `match`, `or`, `return`, `var`, `where`, and `while`. There are no other reserved words in the language.
+- It can't be a reserved word. These are the reserved words: `and`, `as`, `break`, `crash`, `dbg`, `else`, `expect`, `expect!`, `exposing`, `for`, `for!`, `if`, `import`, `in`, `match`, `or`, `return`, `var`, `where`, and `while`. There are no other reserved words in the language.
 
 Words that only have a special meaning in a [module header](modules), like `app`, `module`, `package`, `platform`, `provides`, and `targets`, aren't reserved. Outside the header they're ordinary names, so `platform = "windows"` and `rec.package` are fine. That's because a header always comes first in the file and has a fixed shape, so there's never any doubt about whether one of these words is part of the header, and reserving them everywhere would rule out common names for no benefit.
 
@@ -126,7 +126,8 @@ for item in items {
 ### `var` keyword
 
 Variables are declared by writing `var` before their first assignment. After that,
-the variable can be [reassigned](statements#reassignment) with an ordinary `=`, without writing `var` again.
+the variable can be [reassigned](statements#reassignment) with an ordinary `=` (or a
+[var update call](statements#var-update-calls)), without writing `var` again.
 
 Variables may only be declared inside a function body or block, not at the top level of a module:
 

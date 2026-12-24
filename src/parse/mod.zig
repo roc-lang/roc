@@ -1860,3 +1860,234 @@ test "issue 13892: a headerless file may start with a definition named after a h
         try std.testing.expect(file_header == .type_module);
     }
 }
+
+test "issue 14065: toSExprStr handles 10,000 nested unary operators without stack overflow" {
+    const gpa = std.testing.allocator;
+    const depth = 10_000;
+
+    // 10,000 nested unary minus expressions: x = -(-(...-(y)...))
+    {
+        var source: std.ArrayList(u8) = .empty;
+        defer source.deinit(gpa);
+        try source.appendSlice(gpa, "x = ");
+        for (0..depth) |_| try source.appendSlice(gpa, "-(");
+        try source.append(gpa, 'y');
+        for (0..depth) |_| try source.append(gpa, ')');
+
+        var env = try CommonEnv.init(gpa, source.items);
+        defer env.deinit(gpa);
+
+        var ast = try file(gpa, &env);
+        defer ast.deinit();
+
+        try std.testing.expectEqual(@as(usize, 0), ast.tokenize_diagnostics.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        defer output.deinit();
+        try ast.toSExprStr(gpa, &env, &output.writer);
+        try std.testing.expectEqual(depth, std.mem.count(u8, output.written(), "(unary \"-\""));
+    }
+
+    // 10,000 consecutive unary ! expressions: x = !!!!...True
+    {
+        const prefix = "x = ";
+        const suffix = "True";
+        const source = try gpa.alloc(u8, prefix.len + depth + suffix.len);
+        defer gpa.free(source);
+        @memcpy(source[0..prefix.len], prefix);
+        @memset(source[prefix.len .. prefix.len + depth], '!');
+        @memcpy(source[prefix.len + depth ..], suffix);
+
+        var env = try CommonEnv.init(gpa, source);
+        defer env.deinit(gpa);
+
+        var ast = try file(gpa, &env);
+        defer ast.deinit();
+
+        try std.testing.expectEqual(@as(usize, 0), ast.tokenize_diagnostics.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        defer output.deinit();
+        try ast.toSExprStr(gpa, &env, &output.writer);
+        try std.testing.expectEqual(depth, std.mem.count(u8, output.written(), "(unary \"!\""));
+    }
+
+    // Raw #14065 reproducer (`----...1` tokenizes as binary minuses + recovery nodes):
+    // ensure toSExprStr still completes without stack overflow.
+    {
+        const prefix = "x = ";
+        const source = try gpa.alloc(u8, prefix.len + depth + 1);
+        defer gpa.free(source);
+        @memcpy(source[0..prefix.len], prefix);
+        @memset(source[prefix.len .. prefix.len + depth], '-');
+        source[prefix.len + depth] = '1';
+
+        var env = try CommonEnv.init(gpa, source);
+        defer env.deinit(gpa);
+
+        var ast = try file(gpa, &env);
+        defer ast.deinit();
+
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        defer output.deinit();
+        try ast.toSExprStr(gpa, &env, &output.writer);
+        try std.testing.expect(output.written().len > 0);
+    }
+}
+
+test "issue 14065: toSExprStr handles deeply nested apply, patterns, and types without stack overflow" {
+    const gpa = std.testing.allocator;
+    const depth = 4_000;
+
+    // Deeply nested apply expressions: x = f(f(...(1)...))
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(gpa);
+        try buf.appendSlice(gpa, "x = ");
+        for (0..depth) |_| try buf.appendSlice(gpa, "f(");
+        try buf.append(gpa, '1');
+        for (0..depth) |_| try buf.append(gpa, ')');
+
+        var env = try CommonEnv.init(gpa, buf.items);
+        defer env.deinit(gpa);
+        var ast = try file(gpa, &env);
+        defer ast.deinit();
+        try std.testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        defer output.deinit();
+        try ast.toSExprStr(gpa, &env, &output.writer);
+        try std.testing.expectEqual(depth, std.mem.count(u8, output.written(), "(e-apply"));
+    }
+
+    // Deeply nested list patterns: x = |[[[...y...]]]| 1
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(gpa);
+        try buf.appendSlice(gpa, "x = |");
+        for (0..depth) |_| try buf.append(gpa, '[');
+        try buf.append(gpa, 'y');
+        for (0..depth) |_| try buf.append(gpa, ']');
+        try buf.appendSlice(gpa, "| 1");
+
+        var env = try CommonEnv.init(gpa, buf.items);
+        defer env.deinit(gpa);
+        var ast = try file(gpa, &env);
+        defer ast.deinit();
+        try std.testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        defer output.deinit();
+        try ast.toSExprStr(gpa, &env, &output.writer);
+        try std.testing.expectEqual(depth, std.mem.count(u8, output.written(), "(p-list"));
+    }
+
+    // Deeply nested type annotations: x : F(F(...(A)...))
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(gpa);
+        try buf.appendSlice(gpa, "x : ");
+        for (0..depth) |_| try buf.appendSlice(gpa, "F(");
+        try buf.append(gpa, 'A');
+        for (0..depth) |_| try buf.append(gpa, ')');
+
+        var env = try CommonEnv.init(gpa, buf.items);
+        defer env.deinit(gpa);
+        var ast = try file(gpa, &env);
+        defer ast.deinit();
+        try std.testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        defer output.deinit();
+        try ast.toSExprStr(gpa, &env, &output.writer);
+        try std.testing.expectEqual(depth, std.mem.count(u8, output.written(), "(ty-apply"));
+    }
+}
+
+test "issue 14063: list rest pattern '.. as' without identifier emits pattern_unexpected_token" {
+    const gpa = std.testing.allocator;
+
+    const invalid_cases = [_][]const u8{
+        "x = |[.. as]| 1",
+        "x = |[a, .. as]| 1",
+        "x = |[.. as, b]| 1",
+        "x = |[.. as 1]| 1",
+        "x = |[.. as 1, b]| 1",
+    };
+    for (invalid_cases) |source| {
+        errdefer std.debug.print("\nsource: {s}\n", .{source});
+        var env = try CommonEnv.init(gpa, source);
+        defer env.deinit(gpa);
+        const ast = try file(gpa, &env);
+        defer ast.deinit();
+
+        try std.testing.expect(ast.hasErrors());
+        try std.testing.expectEqual(@as(usize, 1), ast.parse_diagnostics.items.len);
+        try std.testing.expectEqual(AST.Diagnostic.Tag.pattern_unexpected_token, ast.parse_diagnostics.items[0].tag);
+    }
+
+    // Verify recovery preserves subsequent elements and closing bracket in `[.. as, b]`.
+    {
+        const source = "x = |[.. as, b]| 1";
+        var env = try CommonEnv.init(gpa, source);
+        defer env.deinit(gpa);
+        const ast = try file(gpa, &env);
+        defer ast.deinit();
+
+        const stmts = ast.store.statementSlice(ast.store.getFile().statements);
+        try std.testing.expectEqual(@as(usize, 1), stmts.len);
+        const decl = ast.store.getStatement(stmts[0]).decl;
+        const lambda = ast.store.getExpr(decl.body).lambda;
+        const args = ast.store.patternSlice(lambda.args);
+        try std.testing.expectEqual(@as(usize, 1), args.len);
+        const list_pat = ast.store.getPattern(args[0]).list;
+        const items = ast.store.patternSlice(list_pat.patterns);
+        try std.testing.expectEqual(@as(usize, 2), items.len);
+        try std.testing.expectEqual(.malformed, std.meta.activeTag(ast.store.getPattern(items[0])));
+        try std.testing.expectEqual(.ident, std.meta.activeTag(ast.store.getPattern(items[1])));
+    }
+
+    const valid_cases = [_][]const u8{
+        "x = |[.. as rest]| 1",
+        "x = |[.. as _rest]| 1",
+        "x = |[..]| 1",
+        "x = |[.., a]| 1",
+    };
+    for (valid_cases) |source| {
+        errdefer std.debug.print("\nsource: {s}\n", .{source});
+        var env = try CommonEnv.init(gpa, source);
+        defer env.deinit(gpa);
+        const ast = try file(gpa, &env);
+        defer ast.deinit();
+
+        try std.testing.expect(!ast.hasErrors());
+    }
+}
+
+test "issue 13771: regionIsMultiline checks CR only after comment opener in inter-token trivia gaps" {
+    const gpa = std.testing.allocator;
+
+    const cases = [_]struct {
+        source: []const u8,
+        expected: bool,
+    }{
+        .{ .source = "(x\r.y())", .expected = false },
+        .{ .source = "x\r.y()", .expected = false },
+        .{ .source = "(\"#\"\r.len())", .expected = false },
+        .{ .source = "(x # c\r)", .expected = true },
+        .{ .source = "(x\n.y())", .expected = true },
+    };
+
+    for (cases) |case| {
+        errdefer std.debug.print("\nsource: {s}\n", .{case.source});
+        var env = try CommonEnv.init(gpa, case.source);
+        defer env.deinit(gpa);
+        const ast = try expr(gpa, &env);
+        defer ast.deinit();
+
+        const root = ast.store.getExpr(@fromBackingInt(@intCast(ast.root_node_idx)));
+        try std.testing.expectEqual(case.expected, ast.regionIsMultiline(root.to_tokenized_region()));
+    }
+}
