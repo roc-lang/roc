@@ -5,18 +5,18 @@ DerivedCodecNominalArguments :: [].{}
 # argument only an encoder meets.
 
 MyTry(ok, err) := [Ok(ok), Err(err)].{
-    encoder_for : _
-    parser_for : _
+	encoder_for : _
+	parser_for : _
 }
 
 Tagged(phantom) := { x : U64 }.{
-    encoder_for : _
-    parser_for : _
+	encoder_for : _
+	parser_for : _
 }
 
 Wrap(a) := { x : a }.{
-    encoder_for : _
-    parser_for : _
+	encoder_for : _
+	parser_for : _
 }
 
 # A required field of a user nominal type, absent from the input.
@@ -65,20 +65,20 @@ expect encode_wrapped(6.U64) == "{\"x\":6}"
 expect wrapped.is_ok()
 
 Page(a) := { items : List(a) }.{
-    encoder_for : _
-    parser_for : _
+	encoder_for : _
+	parser_for : _
 }
 
 # A returned record literal's fields are known, so its codec is too.
 new_order = |id| {
-    order = { id: id }
-    { order: order, json: Json.to_str(Page.{ items: [order] }) }
+	order = { id: id }
+	{ order: order, json: Json.to_str(Page.{ items: [order] }) }
 }
 
 # Only field access determines the parsed record, which closes with that field.
 names = |json| match Json.parse(json) {
-    Ok(Page.{ items }) => List.map(items, |person| Str.concat(person.name, "!"))
-    Err(_) => []
+	Ok(Page.{ items }) => List.map(items, |person| Str.concat(person.name, "!"))
+	Err(_) => []
 }
 
 cell : Try(a, [Null]) -> Str where [a.Json.Encodable([])]
@@ -93,7 +93,7 @@ expect names("{\"items\":[{\"name\":\"a\"},{\"name\":\"b\"}]}") == ["a!", "b!"]
 expect row("Ann", Ok(30.U64)) == "Ann: 30"
 expect row("Bob", Ok("x")) == "Bob: \"x\""
 expect {
-    unknown : Try(U64, [Null])
-    unknown = Err(Null)
-    row("Cy", unknown) == "Cy: null"
+	unknown : Try(U64, [Null])
+	unknown = Err(Null)
+	row("Cy", unknown) == "Cy: null"
 }
