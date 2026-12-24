@@ -1766,13 +1766,13 @@ pub const ConstStore = struct {
         return id;
     }
 
-    /// Store `fn_value`; its `captures` are copied into the pool. The caller
-    /// retains ownership of the input `captures` slice and frees it.
     /// The id the next stored function takes.
     pub fn nextFnId(self: *const ConstStore) ConstFnId {
         return @fromBackingInt(@intCast(self.fns.items().len));
     }
 
+    /// Store `fn_value`; its `captures` are copied into the pool. The caller
+    /// retains ownership of the input `captures` slice and frees it.
     pub fn appendFn(self: *ConstStore, fn_value: ConstFn) Allocator.Error!ConstFnId {
         try validateEvidenceFrames(self.allocator, fn_value);
         const id: ConstFnId = @fromBackingInt(std.math.cast(u32, self.fns.items().len) orelse return error.OutOfMemory);
