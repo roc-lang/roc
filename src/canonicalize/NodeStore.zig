@@ -2279,10 +2279,31 @@ fn childrenMakeLiteralOnly(store: *const NodeStore, expr: CIR.Expr) bool {
 }
 
 /// Retrieves an expression as written in source, reading through a runtime
-/// error put in its place.
+/// error put in its place and through a local function's snapshot of a `var`
+/// to the `var` the source names.
 pub fn getSourceExpr(store: *const NodeStore, expr: CIR.Expr.Idx) CIR.Expr {
     const node_idx: Node.Idx = @fromBackingInt(@intCast(@backingInt(expr)));
-    return store.exprFromNode(node_idx, store.sourceNode(node_idx));
+    var source = store.exprFromNode(node_idx, store.sourceNode(node_idx));
+    if (source == .e_lookup_local) {
+        if (store.varOfSnapshot(source.e_lookup_local.pattern_idx)) |var_pattern| {
+            source.e_lookup_local.pattern_idx = var_pattern;
+        }
+    }
+    return source;
+}
+
+/// The `var` whose value `pattern` holds a local function's snapshot of, or
+/// null when `pattern` is not such a snapshot.
+pub fn varOfSnapshot(store: *const NodeStore, pattern: CIR.Pattern.Idx) ?CIR.Pattern.Idx {
+    if (store.patternKind(pattern) != .assign) return null;
+    return store.patternView(pattern).assign.get(.snapshot_of);
+}
+
+/// Whether canonicalization made this statement to bind a local function's
+/// snapshot of a `var`; no source statement corresponds to it.
+pub fn isVarSnapshotStatement(store: *const NodeStore, statement: CIR.Statement.Idx) bool {
+    if (store.statementKind(statement) != .s_decl) return false;
+    return store.varOfSnapshot(store.statementView(statement).s_decl.get(.pattern)) != null;
 }
 
 fn exprFromNode(store: *const NodeStore, node_idx: Node.Idx, node: Node) CIR.Expr {

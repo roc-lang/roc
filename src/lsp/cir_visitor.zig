@@ -345,10 +345,13 @@ pub fn CirVisitor(comptime Context: type) type {
             if (self.visit_expr_post) |post| post(self.ctx, expr_idx, expr);
         }
 
-        /// Walk a statement tree, invoking callbacks at each node.
+        /// Walk a statement tree, invoking callbacks at each node. A statement
+        /// that binds a local function's snapshot of a `var` is not in the
+        /// source, so it is not visited.
         pub fn walkStatement(self: *Self, store: *const NodeStore, stmt_idx: CIR.Statement.Idx) void {
             if (self.stopped) return;
 
+            if (store.isVarSnapshotStatement(stmt_idx)) return;
             const stmt = store.getSourceStatement(stmt_idx);
 
             if (!self.enterNode(self.visit_stmt_pre, self.visit_stmt_post, stmt_idx, stmt)) return;

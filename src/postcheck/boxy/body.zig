@@ -778,10 +778,6 @@ pub const Builder = struct {
     /// "Recursive values"): a `Box` of a one-item tuple holding the value,
     /// which callables capture in place of the value.
     recursive_slots: collections.DenseMapUnmanaged(BinderId, LocalId) = .empty,
-    /// What each lambda this body declares captured where it was declared:
-    /// a `var`'s value then, whatever the `var` holds where the procedure is
-    /// later used.
-    declared_captures: collections.DenseMapUnmanaged(ExprId, []const LocalId) = .empty,
     /// While lowering an exact procedure alias's forwarded lookup in the
     /// alias's own module (`aliasChainInstance`): how many of the scopes in
     /// reach (`AliasScopes.count`) lie outside that alias's scopes. Its
@@ -1129,7 +1125,6 @@ pub const Builder = struct {
         self.binders.deinit(self.allocator);
         self.alias_scopes.deinit(self.allocator);
         self.recursive_slots.deinit(self.allocator);
-        self.declared_captures.deinit(self.allocator);
         self.root_thunks.deinit(self.allocator);
         self.type_descs.deinit(self.allocator);
         self.product_shapes.deinit(self.allocator);
@@ -2856,7 +2851,7 @@ pub const Builder = struct {
         if (captured_words != 0 and self.table_local == null) try self.beginTable(capture_values[worker.capture_types.len]);
         defer if (capture_count != 0) self.allocator.free(capture_values);
         for (worker.captures, worker.capture_types, 0..) |capture, capture_ty, index| {
-            const binder = capture.pattern;
+            const binder = capture;
             if (self.bodies().binder(binder).recursive_value) {
                 // A recursive value's slot: the value is read from it on
                 // entry, and the slot stays in scope for the callables this
@@ -2923,7 +2918,7 @@ pub const Builder = struct {
         for (worker.captures, worker.capture_types) |capture, capture_ty| {
             const param = try self.localOf(capture_ty, .param);
             try args.append(self.allocator, param);
-            const binder = capture.pattern;
+            const binder = capture;
             if (self.bodies().binder(binder).recursive_value) {
                 // A recursive value's slot, as `lowerLambdaBody` binds one.
                 try self.recursive_slots.put(self.allocator, binder, param);
@@ -6365,7 +6360,7 @@ pub const Builder = struct {
         const has_table = !self.program.perCall(closure.callee) and inputs.len != 0;
         const captures = try arena.alloc(Word, worker.captures.len + @intFromBool(has_table));
         for (worker.captures, closure.capture_types, captures[0..worker.captures.len]) |capture, ty, *word| {
-            const local = (try self.program.localProcBinding(self.module, capture.pattern)) orelse
+            const local = (try self.program.localProcBinding(self.module, capture)) orelse
                 invariant("an immortal local method captures invocation-specific data rather than a local procedure");
             const use_ty = try self.program.substitute(self.allocator, ty, scope.bound);
             word.* = try self.localProcWord(local, use_ty, null, null, &.{}, null);
@@ -6436,10 +6431,7 @@ pub const Builder = struct {
         const callee = try self.program.lambdaWorker(scope_worker, lambda_expr, per_call_worker.captures, per_call_worker.capture_types, generic_fn, scheme, null);
         const values = try arena.alloc(LocalId, if (static_captures) 0 else per_call_worker.captures.len);
         if (!static_captures) {
-            const declared = self.declared_captures.get(lambda_expr);
-            for (per_call_worker.captures, values, 0..) |capture, *value, index| {
-                value.* = try self.localProcCaptureValue(capture, if (declared) |captured| captured[index] else null, scope.declaration);
-            }
+            for (per_call_worker.captures, values) |capture, *value| value.* = self.localProcCapturedValue(scope, capture);
         }
         const own_types = try self.localSchemeOwnTypes(scheme, lambda_ty, related[outer_count..], subst, site);
         defer self.allocator.free(own_types);
@@ -6942,7 +6934,7 @@ pub const Builder = struct {
     /// `closure_expr`, capturing `captures`) declared in `outer`'s body,
     /// created now when that body was never lowered here: it ran at compile
     /// time, and a closure it built was stored.
-    fn declaredLambdaWorker(self: *Builder, outer: WorkerId, lambda_expr: ExprId, closure_ty: checked.CheckedTypeId, captures: []const checked.CheckedCapture) Allocator.Error!WorkerId {
+    fn declaredLambdaWorker(self: *Builder, outer: WorkerId, lambda_expr: ExprId, closure_ty: checked.CheckedTypeId, captures: []const PatternId) Allocator.Error!WorkerId {
         const scope = self.program.worker(outer).*;
         const own: ?lower.LocalScheme = if (try self.program.localScope(self.module, lambda_expr)) |scope_id| blk: {
             const scheme = try self.localScheme(scope_id);
@@ -6957,7 +6949,7 @@ pub const Builder = struct {
         const fn_ty = try self.program.converter().convert(self.module, closure_ty, env);
         const capture_types = try self.allocator.alloc(TypeId, captures.len);
         defer self.allocator.free(capture_types);
-        for (captures, capture_types) |capture, *capture_ty| capture_ty.* = try self.capturedType(capture.pattern, try self.program.converter().convert(self.module, self.bodies().patternType(capture.pattern), env));
+        for (captures, capture_types) |capture, *capture_ty| capture_ty.* = try self.capturedType(capture, try self.program.converter().convert(self.module, self.bodies().patternType(capture), env));
         return try self.program.lambdaWorker(outer, lambda_expr, captures, capture_types, fn_ty, own, null);
     }
 
@@ -7002,8 +6994,7 @@ pub const Builder = struct {
         };
         // A procedure built from a declaration context is a method of a type
         // its callee's body declares, outside every generalized local other
-        // than its own scheme's. What it captures are the other local
-        // procedures of that body it refers to (`localProcCaptureValue`).
+        // than its own scheme's. It captures nothing.
         switch (self.view.view.nested_proc_sites.sites.items()[(try self.program.nestedProcSite(self.module, lambda_expr)).?].lexical_scope) {
             .root => {},
             .generalized => |scope_id| if (try self.program.localScope(self.module, lambda_expr) != scope_id)
@@ -7027,21 +7018,12 @@ pub const Builder = struct {
         };
     }
 
-    /// What a function value of a local procedure captures for `capture`:
-    /// the value its declaration captured (`declared`), when this body
-    /// declared it; built from the declaration context `declaration`, the
-    /// function value of the other local procedure of the callee's body it
-    /// names, built from the same context, since a method of a type declared
-    /// in a function body captures only the local procedures it refers to;
-    /// otherwise the value visible here.
-    fn localProcCaptureValue(self: *Builder, capture: checked.CheckedCapture, declared: ?LocalId, declaration: ?*Declaration) Allocator.Error!LocalId {
-        if (declared) |value| return value;
-        if (declaration != null) {
-            const local = (try self.program.localProcBinding(self.module, capture.pattern)) orelse
-                invariant("a local procedure built from a declaration context captures a value that is not a local procedure");
-            return try self.localProcValue(local);
-        }
-        return self.capturedValue(capture.pattern) orelse invariant("a local procedure's capture is not visible where the procedure is used");
+    /// The value visible here that a function value of a local procedure
+    /// built in `scope` captures for `capture`. One built from a declaration
+    /// context is a method, which captures nothing.
+    fn localProcCapturedValue(self: *Builder, scope: LocalProcScope, capture: PatternId) LocalId {
+        if (scope.declaration != null) invariant("a local procedure built from a declaration context captures a value");
+        return self.capturedValue(capture) orelse invariant("a local procedure's capture is not visible where the procedure is used");
     }
 
     /// The type a callable captures `pattern`'s binder at: its value's type
@@ -7211,10 +7193,7 @@ pub const Builder = struct {
         const target_worker = self.program.worker(target).*;
         const values = try self.program.arena.allocator().alloc(LocalId, if (static_captures) 0 else target_worker.captures.len);
         if (!static_captures) {
-            const declared = self.declared_captures.get(target_worker.key.lambda.expr);
-            for (target_worker.captures, values, 0..) |capture, *value, index| {
-                value.* = try self.localProcCaptureValue(capture, if (declared) |captured| captured[index] else null, scope.declaration);
-            }
+            for (target_worker.captures, values) |capture, *value| value.* = self.localProcCapturedValue(scope, capture);
         }
         // A procedure whose calls pass its table captures none.
         const inputs: []const Word = if (self.program.perCall(target)) &.{} else try self.lambdaInputs(target, scope.table, &.{});
@@ -7924,7 +7903,7 @@ pub const Builder = struct {
         const capture_types = try self.allocator.alloc(TypeId, captures.len);
         defer self.allocator.free(capture_types);
         for (captures, capture_types) |capture, *capture_ty| {
-            capture_ty.* = try self.program.converter().convert(owner.module, owner_view.bodies().patternType(capture.pattern), generic);
+            capture_ty.* = try self.program.converter().convert(owner.module, owner_view.bodies().patternType(capture), generic);
         }
         return try self.program.lambdaWorker(owner_worker, lambda_expr, captures, capture_types, generic_fn, own, null);
     }
@@ -10451,8 +10430,7 @@ pub const Builder = struct {
 
     /// The worker of a lambda or closure expression `expr_id` (whose lambda
     /// is `lambda_expr`, capturing `captures`) built in this body, the
-    /// values it captures here, which the expression's declaration records
-    /// (`declared_captures`), and their types (caller frees).
+    /// values it captures here, and their types (caller frees).
     const ClosureWorker = struct {
         callee: WorkerId,
         values: []const LocalId,
@@ -10464,7 +10442,7 @@ pub const Builder = struct {
         own_types: []TypeId,
     };
 
-    fn closureWorker(self: *Builder, expr_id: ExprId, lambda_expr: ExprId, captures: []const checked.CheckedCapture) Allocator.Error!ClosureWorker {
+    fn closureWorker(self: *Builder, expr_id: ExprId, lambda_expr: ExprId, captures: []const PatternId) Allocator.Error!ClosureWorker {
         // A generalized local procedure's type is converted with its own
         // scheme's variables in scope.
         const own: ?lower.LocalScheme = if (try self.program.localScope(self.module, lambda_expr)) |scope_id|
@@ -10490,10 +10468,9 @@ pub const Builder = struct {
         errdefer self.allocator.free(capture_types);
         const values = try self.program.arena.allocator().alloc(LocalId, captures.len);
         for (captures, capture_types, values) |capture, *capture_ty, *value| {
-            capture_ty.* = try self.capturedType(capture.pattern, try self.patternType(capture.pattern));
-            value.* = self.capturedValue(capture.pattern) orelse invariant("a closure captured a binder this body never bound");
+            capture_ty.* = try self.capturedType(capture, try self.patternType(capture));
+            value.* = self.capturedValue(capture) orelse invariant("a closure captured a binder this body never bound");
         }
-        try self.declared_captures.put(self.allocator, lambda_expr, values);
         return .{
             .callee = try self.program.lambdaWorker(self.worker_id, lambda_expr, captures, capture_types, fn_ty, generalized, if (generalized) |scheme| (if (scheme.per_call) null else own_types) else null),
             .values = values,
@@ -10544,7 +10521,7 @@ pub const Builder = struct {
 
     /// A function value: an erased callable of the lambda's worker, whose
     /// captures hold the captured values and this worker's descriptors.
-    pub fn lowerClosure(self: *Builder, expr_id: ExprId, lambda_expr: ExprId, captures: []const checked.CheckedCapture) Allocator.Error!void {
+    pub fn lowerClosure(self: *Builder, expr_id: ExprId, lambda_expr: ExprId, captures: []const PatternId) Allocator.Error!void {
         // rejectCapturingMethods removes methods that transitively capture
         // invocation-specific values before the registry records a target.
         // Only that checked proof authorizes immutable capture edges here.

@@ -1094,6 +1094,9 @@ fn emitStatementFrame(
     frames: *std.ArrayList(EmitFrame),
     allocator: std.mem.Allocator,
 ) EmitError!void {
+    // A local function's snapshot of a `var` has the `var`'s name, so the
+    // function's own reads name it without a statement.
+    if (self.module_env.store.isVarSnapshotStatement(stmt_idx)) return;
     const stmt = self.module_env.store.getStatement(stmt_idx);
     if (std.meta.activeTag(stmt) != .s_decl) return;
     const decl = stmt.s_decl;

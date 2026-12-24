@@ -719,7 +719,7 @@ pub const Worker = struct {
     /// For a lambda worker: the checked captures of its closure expression,
     /// whose values follow it in the capture record before the outer
     /// worker's descriptors.
-    captures: []const checked.CheckedCapture = &.{},
+    captures: []const PatternId = &.{},
     /// For a lambda worker: the stored type of each captured value.
     capture_types: []const TypeId = &.{},
     /// For a lambda worker of a local procedure only direct calls reach
@@ -2644,7 +2644,7 @@ pub const Program = struct {
         self: *Program,
         outer_creator: WorkerId,
         lambda_expr: ExprId,
-        captures: []const checked.CheckedCapture,
+        captures: []const PatternId,
         capture_types: []const TypeId,
         fn_ty: TypeId,
         own: ?LocalScheme,
@@ -2724,7 +2724,7 @@ pub const Program = struct {
             .dictionary_params = &.{},
             .params = try self.arena.allocator().dupe(TypeId, self.store.span(signature.args)),
             .ret = signature.ret,
-            .captures = try self.arena.allocator().dupe(checked.CheckedCapture, captures),
+            .captures = try self.arena.allocator().dupe(PatternId, captures),
             .capture_types = stored_capture_types,
             .direct = direct,
             .dict_scopes = if (scope) |scheme| try std.mem.concat(self.arena.allocator(), []const u32, &.{ &.{scheme.dictionaries}, outer_worker.dict_scopes }) else outer_worker.dict_scopes,
@@ -4366,7 +4366,7 @@ pub const Program = struct {
     /// captures: the binders of enclosing bodies whose values it needs,
     /// which are its own captures and those of the local procedures its
     /// body uses (`NestedProcSite.runtime_captures`).
-    pub fn siteCaptures(self: *Program, module_index: ModuleIndex, expr: ExprId) Allocator.Error![]const checked.CheckedCapture {
+    pub fn siteCaptures(self: *Program, module_index: ModuleIndex, expr: ExprId) Allocator.Error![]const PatternId {
         try self.indexBodyMetadata(module_index);
         const site_index = self.sites_by_expr.get(.{ .module = module_index, .expr = expr }) orelse
             invariant("a lambda or closure has no nested procedure site");
@@ -4374,20 +4374,17 @@ pub const Program = struct {
     }
 
     /// The runtime captures of nested procedure site `site_index` of `view`.
-    /// A scheme alias owns no value: each of its uses lowers the callable it
-    /// names, whose own captures the site lists, so it takes no capture. A
-    /// promoted method of a body-declared type, which another local
-    /// procedure refers to, is a top-level procedure and takes none either.
-    pub fn runtimeCaptures(self: *Program, view: *const types.ModuleView, site_index: anytype) Allocator.Error![]const checked.CheckedCapture {
+    /// A name a destructuring scheme alias binds owns no value: each of its
+    /// uses lowers the declaration, so it takes no capture.
+    pub fn runtimeCaptures(self: *Program, view: *const types.ModuleView, site_index: anytype) Allocator.Error![]const PatternId {
         const table = view.view.nested_proc_sites;
         const span = table.sites.items()[site_index].runtime_captures;
         const listed = table.runtime_captures.items()[span.start..][0..span.len];
         const bodies = view.bodies();
         try bodies.demandIndex();
-        var kept: std.ArrayList(checked.CheckedCapture) = .empty;
+        var kept: std.ArrayList(PatternId) = .empty;
         for (listed) |capture| {
-            const binder = bodies.binder(capture.pattern);
-            if (binder.is_scheme_alias or binder.is_promoted or binder.destructured_alias != null) continue;
+            if (bodies.binder(capture).destructured_alias != null) continue;
             try kept.append(self.arena.allocator(), capture);
         }
         return kept.items;
@@ -5995,7 +5992,7 @@ fn seedLocalMethod(program: *Program, view: *const types.ModuleView, method: Exp
         };
         if (try templateRejected(program, view, view.view.checked_procedure_templates.get(owner.template))) continue;
         for (try program.siteCaptures(view.index, procedure)) |capture| {
-            const local = (try program.localProcBinding(view.index, capture.pattern)) orelse continue;
+            const local = (try program.localProcBinding(view.index, capture)) orelse continue;
             try pending.append(program.allocator, local.expr);
         }
         // A procedure only direct calls reach has no function value.

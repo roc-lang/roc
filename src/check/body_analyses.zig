@@ -53,9 +53,9 @@ pub const NodeFlags = packed struct(u8) {
     recursive_decl: bool = false,
     /// A binder bound by a recursive value declaration.
     recursive_binder: bool = false,
-    /// The binder of a local scheme alias (`bindsLocalSchemeAlias`), or of a
-    /// name on the chain from a method to the local function it names
-    /// (`Builder.markMethodAliases`).
+    /// The binder of a local scheme alias (`bindsLocalSchemeAlias`), or in a
+    /// module that declares methods in function bodies, of any local name for
+    /// a function or a top-level binding (`Builder.markLocalNames`).
     scheme_alias_binder: bool = false,
     /// A defaulted-field default expression.
     default: bool = false,
@@ -958,18 +958,16 @@ pub const ModuleIndex = struct {
         fn indexDeclarations(self: *Builder) Allocator.Error!void {
             const env = self.env;
             const store = &env.store;
-            // Associated values of body-local types that name another local.
-            var named_values: std.ArrayList(PatternId) = .empty;
-            defer named_values.deinit(self.allocator);
+            var declares_local_methods = false;
             var decl_exprs = collections.DenseMap(PatternId, ExprId).init(self.allocator);
             defer decl_exprs.deinit();
             for (env.method_defs.entries.items()) |entry| {
                 if (store.nodes.get(entry.value.type_node_idx).tag != .statement_decl) continue;
+                declares_local_methods = true;
                 const statement: StatementId = @fromBackingInt(@intCast(@backingInt(entry.value.type_node_idx)));
                 const decl = store.statementView(statement).s_decl.decode();
-                const kind = store.exprKind(decl.expr);
-                if (kind == .e_runtime_error) self.node_flags[@backingInt(statement)].rejected_method_decl = true;
-                if (kind == .e_lookup_local) try named_values.append(self.allocator, decl.pattern);
+                if (store.exprKind(decl.expr) != .e_runtime_error) continue;
+                self.node_flags[@backingInt(statement)].rejected_method_decl = true;
             }
 
             var recursively_referenced = collections.DenseMap(u32, void).init(self.allocator);
@@ -991,7 +989,7 @@ pub const ModuleIndex = struct {
                 const statement: StatementId = @fromBackingInt(@intCast(raw));
                 const data = store.statementAs(statement, .s_decl) orelse continue;
                 const decl = data;
-                if (named_values.items.len > 0) try decl_exprs.put(decl.pattern, decl.expr);
+                if (declares_local_methods and store.patternKind(decl.pattern) == .assign) try decl_exprs.put(decl.pattern, decl.expr);
                 if (self.node_flags[@backingInt(decl.pattern)].promoted_pattern) continue;
                 if (bindsLocalSchemeAlias(env, decl.pattern, decl.expr)) {
                     self.node_flags[@backingInt(decl.pattern)].scheme_alias_binder = true;
@@ -1017,39 +1015,81 @@ pub const ModuleIndex = struct {
                 self.node_flags[@backingInt(statement)].recursive_decl = true;
                 for (binders.items) |binder| self.node_flags[@backingInt(binder)].recursive_binder = true;
             }
-            for (named_values.items) |pattern| self.markMethodAliases(pattern, &decl_exprs);
+            if (declares_local_methods) try self.markLocalNames(&decl_exprs);
         }
 
-        /// Mark the associated value `pattern` as an alias when its chain of
-        /// local names reaches a function. It is then a method, which owns no
-        /// value (design.md "Methods Never Capture"): a use of it lowers the
-        /// function it names. Every name on the chain is marked with it.
-        fn markMethodAliases(self: *Builder, pattern: PatternId, decl_exprs: *const collections.DenseMap(PatternId, ExprId)) void {
-            const store = &self.env.store;
-            const function = self.chainFunction(pattern, decl_exprs) orelse return;
-            var name = pattern;
-            while (name != function) {
-                self.node_flags[@backingInt(name)].scheme_alias_binder = true;
-                name = store.exprView(decl_exprs.get(name).?).e_lookup_local.get(.pattern_idx);
+        /// Mark every local binding that only names a function or a top-level
+        /// binding, directly or through other such names, as an alias. A
+        /// method may use one, and a method never captures (design.md
+        /// "Methods Never Capture"), so the name owns no value: each use of
+        /// it lowers what it names.
+        fn markLocalNames(self: *Builder, decl_exprs: *collections.DenseMap(PatternId, ExprId)) Allocator.Error!void {
+            const env = self.env;
+            const store = &env.store;
+            var binders: std.ArrayList(PatternId) = .empty;
+            defer binders.deinit(self.allocator);
+            var scratch: std.ArrayList(PatternId) = .empty;
+            defer scratch.deinit(self.allocator);
+            for (store.sliceDefs(env.global_value_defs)) |def_idx| {
+                try can.DependencyGraph.appendPatternBinders(env, store.getDef(def_idx).pattern, &binders, &scratch, self.allocator);
+            }
+            // Whether each binding decided so far names a function or a
+            // top-level binding, or is one. A binding on the chain being
+            // followed is `false` until its end is known, so names that lead
+            // only to each other name nothing.
+            var names_static = collections.DenseMap(PatternId, bool).init(self.allocator);
+            defer names_static.deinit();
+            for (binders.items) |binder| try names_static.put(binder, true);
+
+            var chain: std.ArrayList(PatternId) = .empty;
+            defer chain.deinit(self.allocator);
+            var decls = decl_exprs.iterator();
+            while (decls.next()) |decl| {
+                chain.clearRetainingCapacity();
+                var name = decl.key_ptr.*;
+                const static = while (true) {
+                    if (names_static.get(name)) |decided| break decided;
+                    const expr = decl_exprs.get(name) orelse break false;
+                    switch (NameTarget.of(store, expr)) {
+                        .function => break true,
+                        .other => break false,
+                        .outside => {
+                            try chain.append(self.allocator, name);
+                            break true;
+                        },
+                        .local => |target| {
+                            try names_static.put(name, false);
+                            try chain.append(self.allocator, name);
+                            name = target;
+                        },
+                    }
+                };
+                for (chain.items) |binder| {
+                    try names_static.put(binder, static);
+                    if (static) self.node_flags[@backingInt(binder)].scheme_alias_binder = true;
+                }
             }
         }
 
-        /// The binder of the lambda or closure that the chain of local names
-        /// starting at `pattern` reaches, if it reaches one.
-        fn chainFunction(self: *Builder, pattern: PatternId, decl_exprs: *const collections.DenseMap(PatternId, ExprId)) ?PatternId {
-            const store = &self.env.store;
-            var name = pattern;
-            // Each hop follows one declaration, so a chain longer than their
-            // number repeats, and reaches no function.
-            for (0..decl_exprs.count()) |_| {
-                const expr = decl_exprs.get(name) orelse return null;
-                const kind = store.exprKind(expr);
-                if (kind == .e_lambda or kind == .e_closure) return name;
-                if (kind != .e_lookup_local) return null;
-                name = store.exprView(expr).e_lookup_local.get(.pattern_idx);
+        /// What a declaration's right-hand side names.
+        const NameTarget = union(enum) {
+            /// It is a lambda or closure.
+            function,
+            /// It is the name of a binding of this module.
+            local: PatternId,
+            /// It is the name of a binding outside this module.
+            outside,
+            other,
+
+            fn of(store: *const can.CIR.NodeStore, expr: ExprId) NameTarget {
+                return switch (store.exprKind(expr)) {
+                    .e_lambda, .e_closure => .function,
+                    .e_lookup_local => .{ .local = store.exprView(expr).e_lookup_local.get(.pattern_idx) },
+                    .e_lookup_external, .e_lookup_associated_resolved, .e_lookup_required => .outside,
+                    .e_num, .e_frac_f32, .e_frac_f64, .e_dec, .e_dec_small, .e_num_from_numeral, .e_typed_int, .e_typed_frac, .e_typed_num_from_numeral, .e_str_segment, .e_str, .e_bytes_literal, .e_deferred_import_ref, .e_lookup_associated_local, .e_lookup_associated, .e_list, .e_empty_list, .e_tuple, .e_match, .e_if, .e_call, .e_record, .e_empty_record, .e_block, .e_tag, .e_nominal, .e_nominal_external, .e_zero_argument_tag, .e_binop, .e_unary_minus, .e_field_access, .e_method_call, .e_dispatch_call, .e_interpolation, .e_structural_eq, .e_structural_hash, .e_method_eq, .e_type_method_call, .e_type_dispatch_call, .e_tuple_access, .e_runtime_error, .e_crash, .e_dbg, .e_expect_err, .e_expect, .e_ellipsis, .e_anno_only, .e_derived_method, .e_return, .e_break, .e_for, .e_hosted_lambda, .e_run_low_level => .other,
+                };
             }
-            return null;
-        }
+        };
     };
 };
 

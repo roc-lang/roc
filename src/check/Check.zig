@@ -6931,10 +6931,11 @@ fn exprIsFunctionDef(self: *const Self, expr: CIR.Expr.Idx) bool {
 }
 
 /// Which local functions reach a value of an enclosing function body. A local
-/// binding whose right-hand side is a lambda, a closure, or another local name
-/// is function-like: it reaches whatever the names its right-hand side refers
-/// to from outside it reach. Every other local binding, and every parameter or
-/// pattern binder, is a value. Top-level names and methods reach nothing.
+/// binding whose right-hand side is a lambda, a closure, or another name is
+/// function-like: it reaches whatever the names its right-hand side refers to
+/// from outside it reach. Every other local binding, and every parameter or
+/// pattern binder, is a value. Top-level names, names from other modules, and
+/// methods reach nothing.
 const LocalFunctionCaptures = struct {
     checker: *Self,
     methods: *const std.AutoArrayHashMapUnmanaged(CIR.Pattern.Idx, LocalMethod),
@@ -6970,7 +6971,9 @@ const LocalFunctionCaptures = struct {
     fn functionLikeExpr(self: *LocalFunctionCaptures, pattern: CIR.Pattern.Idx) Allocator.Error!?CIR.Expr.Idx {
         const expr = (try self.checker.localDeclExprForPattern(pattern)) orelse return null;
         const data_kind = self.checker.cir.store.exprKind(expr);
-        return if (data_kind == .e_lambda or data_kind == .e_closure or data_kind == .e_lookup_local) expr else null;
+        const function_like = data_kind == .e_lambda or data_kind == .e_closure or data_kind == .e_lookup_local or
+            data_kind == .e_lookup_external or data_kind == .e_lookup_associated_resolved or data_kind == .e_lookup_required;
+        return if (function_like) expr else null;
     }
 
     /// Queue every function-like binding `root`'s subtree refers to from

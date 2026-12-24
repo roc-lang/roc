@@ -412,7 +412,7 @@ pub const Payload = extern union {
     expr_return: ExprReturn,
     // === Pattern payloads ===
     pattern_identifier: PatternIdentifier,
-    pattern_var_identifier: PatternIdentifier,
+    pattern_var_identifier: PatternVarIdentifier,
     pattern_as: PatternAs,
     pattern_applied_tag: PatternAppliedTag,
     pattern_record_destructure: PatternRecordDestructure,
@@ -979,6 +979,12 @@ pub const Payload = extern union {
     // --- Patterns ---
 
     pub const PatternIdentifier = extern struct {
+        ident: u32,
+        snapshot_of: collections.OptionalU32 = .none,
+        _padding: [8]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+
+    pub const PatternVarIdentifier = extern struct {
         ident: u32,
         _padding: [12]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
     };

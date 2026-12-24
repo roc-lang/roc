@@ -425,6 +425,12 @@ scratch_reassign_targets: base.Scratch(Pattern.Idx),
 /// Local function declaration patterns that are visible as direct local
 /// procedures in the current canonicalization context.
 scratch_local_function_patterns: collections.IndexedStack(Pattern.Idx),
+/// The local function declarations whose bodies are being canonicalized,
+/// innermost last.
+open_local_functions: std.ArrayListUnmanaged(OpenLocalFunction) = .empty,
+/// The snapshots the open local function declarations have made, by the `var`
+/// each one reads.
+var_snapshots: std.AutoHashMapUnmanaged(Pattern.Idx, VarSnapshot) = .empty,
 /// Names declared in the current (and enclosing) block bodies, recorded from
 /// parser-owned declaration inventory so a lookup miss can tell "used before
 /// its local definition" apart from a genuinely unknown identifier. Each entry
@@ -582,6 +588,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .defining_bound_positions = .lexical,
     .scratch_reassign_targets = .scratch,
     .scratch_local_function_patterns = .frame_partitioned,
+    .open_local_functions = .frame_stack,
+    .var_snapshots = .frame_partitioned,
     .scratch_block_local_defs = .frame_partitioned,
     .scratch_local_type_decls = .keyed,
     .scratch_global_value_defs = .keyed,
@@ -636,6 +644,29 @@ fn patternKey(idx: Pattern.Idx) Pattern.Idx {
 }
 
 const PatternScratch = IndexedScratch(Pattern.Idx, Pattern.Idx, patternKey);
+
+/// A local function declaration whose body is being canonicalized. A local
+/// function reads the value each outside `var` had where the function is
+/// declared, so its declaration binds a snapshot of each `var` it reads ahead
+/// of the function itself (design.md "Local Functions Read Snapshots Of
+/// `var`s").
+const OpenLocalFunction = struct {
+    /// The first node of the function's body. A `var` whose pattern has a
+    /// lower index is declared outside the function.
+    first_node: u32,
+    /// The `var`s this declaration has snapshots of, in the order the body
+    /// first reads them, linked through `VarSnapshot.next`.
+    first_var: ?Pattern.Idx = null,
+    last_var: ?Pattern.Idx = null,
+};
+
+const VarSnapshot = struct {
+    /// The immutable binding that holds the `var`'s value.
+    pattern: Pattern.Idx,
+    /// Where the function's body first reads the `var`.
+    read_region: Region,
+    next: ?Pattern.Idx = null,
+};
 
 /// A name declared in a block body (for sequential local-let scoping). Recorded
 /// from parser-owned declaration inventory; used to recognize "used before its
@@ -1028,6 +1059,8 @@ pub fn deinit(
     self.defining_bound_positions.deinit(gpa);
     self.scratch_reassign_targets.deinit();
     self.scratch_local_function_patterns.deinit();
+    self.open_local_functions.deinit(self.env.gpa);
+    self.var_snapshots.deinit(self.env.gpa);
     self.pattern_binders.deinit(gpa);
     self.scratch_block_local_defs.deinit();
     self.scratch_local_type_decls.deinit(gpa);
@@ -9260,10 +9293,11 @@ fn canonicalizedRuntimeErrorExpr(self: *Self, diagnostic: Diagnostic) std.mem.Al
 
 fn canonicalizedLocalLookup(
     self: *Self,
-    pattern_idx: Pattern.Idx,
+    named_pattern: Pattern.Idx,
     region: Region,
 ) std.mem.Allocator.Error!CanonicalizedExpr {
-    try self.used_patterns.put(pattern_idx, {});
+    try self.used_patterns.put(named_pattern, {});
+    const pattern_idx = try self.localFunctionSnapshot(named_pattern, region) orelse named_pattern;
 
     const expr_idx = try self.env.addExpr(CIR.Expr{ .e_lookup_local = .{
         .pattern_idx = pattern_idx,
@@ -9274,6 +9308,81 @@ fn canonicalizedLocalLookup(
         .free_vars = try self.freeVarsForLocalLookup(pattern_idx),
         .diverges = false,
     };
+}
+
+/// The snapshot a read of `pattern_idx` names when the read is inside a local
+/// function and `pattern_idx` is a `var` declared outside it. The outermost
+/// such function takes the snapshot; the functions inside it read that one.
+fn localFunctionSnapshot(
+    self: *Self,
+    pattern_idx: Pattern.Idx,
+    region: Region,
+) std.mem.Allocator.Error!?Pattern.Idx {
+    const open = self.open_local_functions.items;
+    if (open.len == 0 or !self.isVarPattern(pattern_idx)) return null;
+    if (self.var_snapshots.get(pattern_idx)) |snapshot| return snapshot.pattern;
+
+    // Functions open in node order, so the ones the `var` is outside of are a
+    // suffix.
+    const outermost = std.sort.partitionPoint(OpenLocalFunction, open, @backingInt(pattern_idx), struct {
+        fn declaresVar(var_node: u32, candidate: OpenLocalFunction) bool {
+            return candidate.first_node <= var_node;
+        }
+    }.declaresVar);
+    if (outermost == open.len) return null;
+    const function = &open[outermost];
+
+    const ident = self.env.store.patternView(pattern_idx).var_assign.get(.ident);
+    const snapshot = try self.env.addPattern(Pattern{ .assign = .{
+        .ident = ident,
+        .snapshot_of = pattern_idx,
+    } }, self.env.store.getPatternRegion(pattern_idx));
+    try self.var_snapshots.putNoClobber(self.env.gpa, pattern_idx, .{ .pattern = snapshot, .read_region = region });
+    if (function.last_var) |last| {
+        self.var_snapshots.getPtr(last).?.next = pattern_idx;
+    } else {
+        function.first_var = pattern_idx;
+    }
+    function.last_var = pattern_idx;
+    return snapshot;
+}
+
+fn beginLocalFunction(self: *Self) std.mem.Allocator.Error!void {
+    try self.open_local_functions.append(self.env.gpa, .{ .first_node = @intCast(self.env.store.nodes.len()) });
+}
+
+/// Close the innermost open local function declaration, adding to `block` the
+/// statements that bind its snapshots.
+fn finishLocalFunction(self: *Self, block: BlockState) std.mem.Allocator.Error!void {
+    var next = self.open_local_functions.getLast().first_var;
+    while (next) |var_pattern| {
+        const snapshot = self.var_snapshots.get(var_pattern) orelse unreachable; // the function lists only `var`s with a snapshot
+        const read = try self.env.addExpr(CIR.Expr{ .e_lookup_local = .{ .pattern_idx = var_pattern } }, snapshot.read_region);
+        const stmt_idx = try self.env.addStatement(Statement{ .s_decl = .{
+            .pattern = snapshot.pattern,
+            .expr = read,
+            .anno = null,
+        } }, snapshot.read_region);
+        try self.addOwnBlockStatement(block, .{
+            .idx = stmt_idx,
+            .free_vars = try self.freeVarsForLocalLookup(var_pattern),
+            .diverges = false,
+        });
+        next = snapshot.next;
+    }
+    self.closeLocalFunctions(self.open_local_functions.items.len - 1);
+}
+
+/// Close the open functions above `depth`, dropping the snapshots they made.
+fn closeLocalFunctions(self: *Self, depth: usize) void {
+    while (self.open_local_functions.items.len > depth) {
+        const function = self.open_local_functions.pop().?;
+        var next = function.first_var;
+        while (next) |var_pattern| {
+            const removed = self.var_snapshots.fetchRemove(var_pattern) orelse unreachable; // the function lists only `var`s with a snapshot
+            next = removed.value.next;
+        }
+    }
 }
 
 fn canonicalizedAssociatedLookup(
@@ -12071,7 +12180,9 @@ fn scheduleBlockDeclContinuation(
     }
 
     const saved_defining_bound_vars = self.defining_bound_vars;
-    if (!is_lambda) {
+    if (is_lambda) {
+        try self.beginLocalFunction();
+    } else {
         self.defining_bound_vars = try self.beginDefiningBoundVars(pattern_idx, reassign_targets_start);
     }
     self.scratch_reassign_targets.clearFrom(reassign_targets_start);
@@ -12084,6 +12195,7 @@ fn scheduleBlockDeclContinuation(
         .pattern_reused_existing_var = pattern_reused_existing_var,
         .ast_stmt_idx = ast_stmt_idx,
         .annotation = mb_validated_anno,
+        .is_local_function = is_lambda,
         .saved_defining_bound_vars = saved_defining_bound_vars,
         .saved_current_local_def_ident = saved_current_local_def_ident,
         .saved_current_local_def_index = saved_current_local_def_index,
@@ -12751,6 +12863,7 @@ fn runExprKernel(
     // this kernel's indexed scratch, including any entries shadowing its caller.
     const block_defs_top = self.scratch_block_local_defs.top();
     const local_functions_top = self.scratch_local_function_patterns.count();
+    const open_functions_depth = self.open_local_functions.items.len;
     const initial_captures_top = self.scratch_captures.top();
     const initial_bound_vars_top = self.scratch_bound_vars.top();
     const initial_def_ident = self.current_local_def_ident;
@@ -12758,6 +12871,7 @@ fn runExprKernel(
     errdefer {
         self.scratch_block_local_defs.clearFrom(block_defs_top);
         self.scratch_local_function_patterns.truncate(local_functions_top);
+        self.closeLocalFunctions(open_functions_depth);
         self.scratch_captures.clearFrom(initial_captures_top);
         self.scratch_bound_vars.clearFrom(initial_bound_vars_top);
         self.current_local_def_ident = initial_def_ident;
@@ -14704,6 +14818,7 @@ fn runExprKernel(
             const result_start = child_slots.items.len - 1;
             const expr = child_slots.items[result_start].expr;
             self.debugAssertLocalFunctionDeclRecorded(state.ast_stmt_idx, state.pattern_idx, expr.idx);
+            if (state.is_local_function) try self.finishLocalFunction(state.block);
             const stmt_idx = if (state.var_update_var) |var_pattern| blk: {
                 const patterns_top = self.env.store.scratchPatternTop();
                 try self.env.store.addScratchPattern(state.pattern_idx);
@@ -18594,6 +18709,7 @@ const ExprFinishBlockDeclStmtWork = struct {
     pattern_reused_existing_var: bool,
     ast_stmt_idx: AST.Statement.Idx,
     annotation: ?Annotation.Idx,
+    is_local_function: bool,
     saved_defining_bound_vars: ?DataSpan,
     saved_current_local_def_ident: ?Ident.Idx,
     saved_current_local_def_index: ?u32,

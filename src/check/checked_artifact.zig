@@ -12339,24 +12339,6 @@ pub const CheckedExhaustivenessSiteTable = struct {
     };
 };
 
-/// Public `CheckedCapture` declaration.
-pub const CheckedCapture = struct {
-    pattern: CIR.Pattern.Idx,
-    kind: Kind,
-
-    /// What the capturing procedure needs of the binder.
-    pub const Kind = enum(u32) {
-        /// The value it has in the enclosing frame, or for a method of a type
-        /// declared in a function body, the method's function value.
-        value,
-        /// The function value of a local procedure that captured a
-        /// reassignable binder when it was declared. The enclosing frame's
-        /// current value of that binder is not the one the procedure reads,
-        /// so its function value is the only thing that holds it.
-        snapshotting_proc,
-    };
-};
-
 /// Public `CheckedListRestPattern` declaration.
 pub const CheckedListRestPattern = struct {
     index: u32,
@@ -18890,9 +18872,9 @@ const EvidencePass = struct {
                 .selected_hoisted_const,
                 .platform_required_const,
                 => true,
-                // A scheme alias of a constant reads that constant at each
-                // use of the alias.
-                .local_proc => |local| local.is_alias and !bindsProcedureAlias(self.module, local.binder, local.expr),
+                // An alias of a constant reads that constant at each use of
+                // the alias.
+                .local_proc => |local| local.is_alias and !self.module.moduleEnvConst().types.varResolvesToFunction(ModuleEnv.varFrom(local.binder)),
                 .top_level_proc,
                 .imported_proc,
                 .hosted_proc,
@@ -20103,12 +20085,12 @@ pub const NestedProcSiteTable = struct {
     sites: collections.SafeList(NestedProcSite) = .{},
     template_refs: collections.SafeList(canonical.NestedProcSiteId) = .{},
     /// Flat pool of every site's `runtime_captures`.
-    runtime_captures: collections.SafeList(CheckedCapture) = .{},
+    runtime_captures: collections.SafeList(CIR.Pattern.Idx) = .{},
 
     pub const Serialized = extern struct {
         sites: SerializedSlice(NestedProcSite) = .{},
         template_refs: SerializedSlice(canonical.NestedProcSiteId) = .{},
-        runtime_captures: SerializedSlice(CheckedCapture) = .{},
+        runtime_captures: SerializedSlice(CIR.Pattern.Idx) = .{},
         const Serde = artifact_serialize.SliceStoreSerde(NestedProcSiteTable, @This());
         pub const serialize = Serde.serialize;
         pub const deserialize = Serde.deserialize;
@@ -20192,7 +20174,7 @@ pub const NestedProcSiteTable = struct {
 
         const runtime_captures = try builder.publishRuntimeCaptures(sites);
         errdefer allocator.free(runtime_captures);
-        try builder.publishDirectCalls(sites, runtime_captures);
+        builder.publishDirectCalls(sites);
 
         return .{
             .sites = .fromOwnedSlice(sites),
@@ -20220,7 +20202,7 @@ pub const NestedProcSiteTable = struct {
 
     /// The binders of enclosing frames whose values the procedure at `site`
     /// needs at runtime (see `NestedProcSite.runtime_captures`).
-    pub fn runtimeCaptures(self: *const NestedProcSiteTable, site: NestedProcSite) []const CheckedCapture {
+    pub fn runtimeCaptures(self: *const NestedProcSiteTable, site: NestedProcSite) []const CIR.Pattern.Idx {
         return self.runtime_captures.items()[site.runtime_captures.start..][0..site.runtime_captures.len];
     }
 };
@@ -21033,7 +21015,6 @@ const NestedProcSiteBuilder = struct {
     inert: ?*const std.DynamicBitSetUnmanaged = null,
 
     const LocalProcUse = struct {
-        binder: CIR.Pattern.Idx,
         /// Some lookup of the procedure is not the function of a call.
         value_use: bool,
     };
@@ -21041,8 +21022,6 @@ const NestedProcSiteBuilder = struct {
     const SelectedLocalProc = struct {
         site: u32,
         proc_expr: CIR.Expr.Idx,
-        /// The binder of the procedure's declaration.
-        binder: CIR.Pattern.Idx,
     };
 
     const ScanBinder = struct {
@@ -21548,7 +21527,7 @@ const NestedProcSiteBuilder = struct {
     /// nothing.
     fn selectLocalProc(self: *NestedProcSiteBuilder, local: LocalProcedureBinding) Allocator.Error!void {
         const site = self.innermostOpenSite() orelse return;
-        try self.selected_procs.append(self.allocator, .{ .site = site, .proc_expr = local.expr, .binder = local.binder });
+        try self.selected_procs.append(self.allocator, .{ .site = site, .proc_expr = local.expr });
     }
 
     fn selectLookupTarget(self: *NestedProcSiteBuilder, expr_id: CIR.Expr.Idx) Allocator.Error!void {
@@ -21557,7 +21536,7 @@ const NestedProcSiteBuilder = struct {
         const id = refs.lookupIdByExpr(expr_id) orelse return;
         const ref = refs.ref(id);
         try self.recordLocalProcUse(ref, callee);
-        if (self.frameBinder(ref)) |binder| try self.readFrameBinder(binder);
+        if (frameBinder(ref)) |binder| try self.readFrameBinder(binder);
         switch (refs.callableTarget(id).ref) {
             .local_proc => |local| try self.selectLocalProc(local),
             .local_param,
@@ -21580,16 +21559,15 @@ const NestedProcSiteBuilder = struct {
     }
 
     /// The binder whose value in its enclosing frame a lookup resolved to
-    /// `ref` names, if it names one. An ordinary local function has no such
-    /// value: a use of it constructs the function from its declaration
-    /// (`selectLocalProc`). A method of a type declared in a function body is
-    /// listed as well, as the function value of a sibling method that refers
-    /// to it.
-    fn frameBinder(self: *const NestedProcSiteBuilder, ref: ResolvedValueRef) ?CIR.Pattern.Idx {
+    /// `ref` names, if it names one. A local procedure has no such value: a
+    /// use of it constructs the function from its declaration
+    /// (`selectLocalProc`), and an alias of one names a callable each use
+    /// lowers.
+    fn frameBinder(ref: ResolvedValueRef) ?CIR.Pattern.Idx {
         return switch (ref) {
             .local_param, .local_value, .local_mutable_version, .pattern_binder => |local| local.binder,
             .selected_hoisted_const => |hoisted| hoisted.local.binder,
-            .local_proc => |local| if (local.is_alias or self.local_methods.contains(local.expr)) local.binder else null,
+            .local_proc,
             .top_level_const,
             .imported_const,
             .top_level_proc,
@@ -21640,29 +21618,23 @@ const NestedProcSiteBuilder = struct {
         // of that callable recorded where the alias's right-hand side is.
         if (local.is_alias) return;
         const entry = try self.local_proc_uses.getOrPut(self.allocator, local.expr);
-        if (!entry.found_existing) entry.value_ptr.* = .{ .binder = local.binder, .value_use = false };
+        if (!entry.found_existing) entry.value_ptr.* = .{ .value_use = false };
         if (!callee) entry.value_ptr.value_use = true;
     }
 
     /// Mark each site that is a local procedure only direct calls reach
     /// (`NestedProcSite.direct_calls_only`): one whose lookups are all the
-    /// function of a call, whose binder no site's runtime captures name,
-    /// since a capture holds its function value, and which no method
-    /// registry entry targets, since a dispatch or a dictionary holds a
-    /// method's function value.
+    /// function of a call, and which no method registry entry targets, since
+    /// a dispatch or a dictionary holds a method's function value.
     fn publishDirectCalls(
         self: *NestedProcSiteBuilder,
         sites: []NestedProcSite,
-        runtime_captures: []const CheckedCapture,
-    ) Allocator.Error!void {
+    ) void {
         if (self.local_proc_uses.count() == 0) return;
-        var captured = std.AutoHashMapUnmanaged(CIR.Pattern.Idx, void){};
-        defer captured.deinit(self.allocator);
-        for (runtime_captures) |capture| try captured.put(self.allocator, capture.pattern, {});
         for (sites) |*site| {
             const expr = site.checked_expr.get() orelse continue;
             const use = self.local_proc_uses.get(expr) orelse continue;
-            site.direct_calls_only = !use.value_use and !captured.contains(use.binder) and !self.local_methods.contains(expr);
+            site.direct_calls_only = !use.value_use and !self.local_methods.contains(expr);
         }
     }
 
@@ -21725,23 +21697,6 @@ const NestedProcSiteBuilder = struct {
         }
     }
 
-    /// The sites that read a reassignable binder of an enclosing frame, in
-    /// their own body or a site nested in it. Caller frees.
-    fn reassignableReaders(self: *const NestedProcSiteBuilder, preorder: []const u32, subtree_end: []const u32) Allocator.Error![]bool {
-        const readers = try self.allocator.alloc(bool, preorder.len);
-        @memset(readers, false);
-        for (self.frame_reads.items) |read| {
-            if (!self.bodies.binder(read.binder).reassignable) continue;
-            var site: ?u32 = read.site;
-            while (site) |reader| {
-                if (self.siteBinds(preorder, subtree_end, reader, read.binder)) break;
-                readers[reader] = true;
-                site = if (self.site_parents.items[reader].get()) |parent| @backingInt(parent) else null;
-            }
-        }
-        return readers;
-    }
-
     /// Whether `site`'s own body or a site nested in it binds `binder`.
     fn siteBinds(self: *const NestedProcSiteBuilder, preorder: []const u32, subtree_end: []const u32, site: u32, binder: CIR.Pattern.Idx) bool {
         const binding_site = self.binder_sites.get(.{ .scan = self.site_scans.items[site], .binder = binder }) orelse return false;
@@ -21789,7 +21744,7 @@ const NestedProcSiteBuilder = struct {
     /// procedure needs its own runtime captures, so this is the least
     /// fixpoint of that relation, with each site keeping only the binders
     /// its own body does not bind.
-    fn publishRuntimeCaptures(self: *NestedProcSiteBuilder, sites: []NestedProcSite) Allocator.Error![]CheckedCapture {
+    fn publishRuntimeCaptures(self: *NestedProcSiteBuilder, sites: []NestedProcSite) Allocator.Error![]CIR.Pattern.Idx {
         const allocator = self.allocator;
         // A selected procedure's site is the one its selector's scan
         // recorded: another scan's copy relates to other sites and binders.
@@ -21848,18 +21803,6 @@ const NestedProcSiteBuilder = struct {
         for (self.frame_reads.items) |read| {
             try self.passNeed(&reached, &pending, needs, preorder, subtree_end, read.site, read.binder);
         }
-        // A procedure selected outside its own body whose declaration
-        // snapshots a reassignable binder is needed as its function value.
-        var snapshotting_binders = std.AutoHashMapUnmanaged(CIR.Pattern.Idx, void){};
-        defer snapshotting_binders.deinit(allocator);
-        const snapshots = try self.reassignableReaders(preorder, subtree_end);
-        defer allocator.free(snapshots);
-        for (self.selected_procs.items, selected_proc_sites) |selected, proc_site| {
-            if (proc_site == no_site or !snapshots[proc_site]) continue;
-            if (preorder[proc_site] <= preorder[selected.site] and preorder[selected.site] < subtree_end[proc_site]) continue;
-            try snapshotting_binders.put(allocator, selected.binder, {});
-            try self.passNeed(&reached, &pending, needs, preorder, subtree_end, selected.site, selected.binder);
-        }
         while (pending.pop()) |need| {
             if (self.site_parents.items[need.site].get()) |parent| {
                 try self.passNeed(&reached, &pending, needs, preorder, subtree_end, @backingInt(parent), need.binder);
@@ -21869,7 +21812,7 @@ const NestedProcSiteBuilder = struct {
             }
         }
 
-        var pool = std.ArrayList(CheckedCapture).empty;
+        var pool = std.ArrayList(CIR.Pattern.Idx).empty;
         errdefer pool.deinit(allocator);
         for (sites, needs) |*site, *need| {
             std.mem.sort(CIR.Pattern.Idx, need.items, {}, binderLessThan);
@@ -21878,10 +21821,7 @@ const NestedProcSiteBuilder = struct {
                 if (!patternBindsName(self.bodies.env, binder)) {
                     checkedArtifactInvariant("nested procedure capture referenced a non-binding pattern", .{});
                 }
-                try pool.append(allocator, .{
-                    .pattern = binder,
-                    .kind = if (snapshotting_binders.contains(binder)) .snapshotting_proc else .value,
-                });
+                try pool.append(allocator, binder);
             }
             site.runtime_captures = .{ .start = start, .len = @intCast(need.items.len) };
         }
@@ -30676,7 +30616,7 @@ const TemplateDemandPass = struct {
         const nested_sites = self.nested_proc_sites.template_refs.items()[template.nested_proc_sites.start..][0..template.nested_proc_sites.len];
         for (nested_sites) |site| {
             for (self.nested_proc_sites.runtimeCaptures(self.nested_proc_sites.sites.items()[@backingInt(site)])) |capture| {
-                try self.raiseMentions(self.bodies.patternType(capture.pattern), .full);
+                try self.raiseMentions(self.bodies.patternType(capture), .full);
             }
         }
 
@@ -42569,8 +42509,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0x1B, 0xFB, 0x2B, 0x33, 0x28, 0x7F, 0x40, 0xB0, 0xE4, 0x7D, 0x06, 0xCD, 0x5B, 0xC3, 0x45, 0x14,
-        0x79, 0x94, 0xEB, 0xF4, 0x7C, 0xD9, 0x7A, 0x93, 0x41, 0x35, 0x27, 0x00, 0x2C, 0x56, 0x6E, 0xC6,
+        0xBF, 0x46, 0xAC, 0x59, 0x34, 0x56, 0x74, 0x9B, 0x0F, 0x3E, 0x21, 0x15, 0x90, 0xE4, 0x9D, 0x74,
+        0x38, 0x8D, 0x89, 0xA6, 0x45, 0xF3, 0x3D, 0x2E, 0xDD, 0xB6, 0xA5, 0x0A, 0x50, 0xEB, 0xD8, 0x9A,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }

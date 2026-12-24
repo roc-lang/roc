@@ -33,6 +33,11 @@ pub const Pattern = union(enum) {
     /// An identifier in the assignment position, e.g. the `x` in `x = foo(1)`
     assign: struct {
         ident: Ident.Idx,
+        /// The `var` this binding is a snapshot of. Canonicalization binds one
+        /// ahead of a local function for each `var` the function reads from
+        /// outside itself, and the function's reads name the snapshot
+        /// (design.md "Local Functions Read Snapshots Of `var`s").
+        snapshot_of: ?Pattern.Idx = null,
     },
     /// An identifier introduced by an explicit `var` construct.
     var_assign: struct {

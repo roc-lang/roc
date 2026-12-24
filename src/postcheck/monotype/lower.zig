@@ -1669,15 +1669,12 @@ const ModuleExprTable = struct {
 
 /// Compact per-module index of `.local_proc` method targets from
 /// `method_registry`, avoiding linear scans of the full method registry on
-/// every block statement and closure capture.
+/// every block statement.
 const LocalProcMethodIndex = struct {
     /// All `.local_proc` entries from `method_registry`, sorted by
     /// `(context_anchor, order)` so anchor lookups are O(log K) and preserve
     /// original registry order.
     by_anchor: []const AnchorEntry = &.{},
-    /// Sorted, deduplicated binders of `.local_proc` entries whose
-    /// `target.module_idx` matches this module's `module_idx`.
-    own_binders: []const BinderId = &.{},
 
     const empty: LocalProcMethodIndex = .{};
 
@@ -1698,17 +1695,12 @@ const LocalProcMethodIndex = struct {
     fn build(
         allocator: Allocator,
         method_registry: *const static_dispatch.MethodRegistry,
-        own_module_idx: u32,
     ) Allocator.Error!LocalProcMethodIndex {
         var anchor_count: usize = 0;
-        var own_count: usize = 0;
         for (method_registry.entries.items()) |entry| {
             const target = entry.target orelse continue;
             switch (target.kind) {
-                .local_proc => {
-                    anchor_count += 1;
-                    if (target.module_idx == own_module_idx) own_count += 1;
-                },
+                .local_proc => anchor_count += 1,
                 .procedure, .structural, .callable_binding => {},
             }
         }
@@ -1716,11 +1708,8 @@ const LocalProcMethodIndex = struct {
 
         const by_anchor = try allocator.alloc(AnchorEntry, anchor_count);
         errdefer allocator.free(by_anchor);
-        const own_binders_buf: []BinderId = if (own_count != 0) try allocator.alloc(BinderId, own_count) else &.{};
-        errdefer if (own_binders_buf.len != 0) allocator.free(own_binders_buf);
 
         var ai: usize = 0;
-        var oi: usize = 0;
         for (method_registry.entries.items(), 0..) |entry, order| {
             const target = entry.target orelse continue;
             switch (target.kind) {
@@ -1732,33 +1721,17 @@ const LocalProcMethodIndex = struct {
                         .expr = local.expr,
                     };
                     ai += 1;
-                    if (target.module_idx == own_module_idx) {
-                        own_binders_buf[oi] = local.binder;
-                        oi += 1;
-                    }
                 },
                 .procedure, .structural, .callable_binding => {},
             }
         }
 
         std.sort.pdq(AnchorEntry, by_anchor, {}, AnchorEntry.lessThan);
-        if (own_binders_buf.len > 1) {
-            const BinderOrder = struct {
-                fn lessThan(_: void, a: BinderId, b: BinderId) bool {
-                    return @backingInt(a) < @backingInt(b);
-                }
-            };
-            std.sort.pdq(BinderId, own_binders_buf, {}, BinderOrder.lessThan);
-        }
-        return .{
-            .by_anchor = by_anchor,
-            .own_binders = own_binders_buf,
-        };
+        return .{ .by_anchor = by_anchor };
     }
 
     fn deinit(self: *LocalProcMethodIndex, allocator: Allocator) void {
         if (self.by_anchor.len != 0) allocator.free(self.by_anchor);
-        if (self.own_binders.len != 0) allocator.free(self.own_binders);
         self.* = .empty;
     }
 
@@ -1780,26 +1753,6 @@ const LocalProcMethodIndex = struct {
         var end = lo + 1;
         while (end < items.len and items[end].context_anchor == anchor) : (end += 1) {}
         return items[lo..end];
-    }
-
-    fn hasOwnBinder(self: *const LocalProcMethodIndex, binder: BinderId) bool {
-        const items = self.own_binders;
-        if (items.len == 0) return false;
-        const target = @backingInt(binder);
-        var lo: usize = 0;
-        var hi: usize = items.len;
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            const cur = @backingInt(items[mid]);
-            if (cur < target) {
-                lo = mid + 1;
-            } else if (cur > target) {
-                hi = mid;
-            } else {
-                return true;
-            }
-        }
-        return false;
     }
 };
 
@@ -7494,7 +7447,7 @@ const Builder = struct {
         }
         for (self.module_views) |*view| {
             view.lowering_module = self.loweringModuleId(view.key);
-            view.local_proc_methods = try LocalProcMethodIndex.build(self.allocator, view.method_registry, view.module_identity.module_idx);
+            view.local_proc_methods = try LocalProcMethodIndex.build(self.allocator, view.method_registry);
             view.resolved_ref_index = try ModuleExprTable.build(self.allocator, view.resolved_refs, view.static_dispatch_plans, view.module_env, view.bodies);
         }
     }
@@ -22310,25 +22263,6 @@ const BodyDraftStore = struct {
         return id;
     }
 
-    /// A local holding a reassignable binder's value at a closure's
-    /// declaration, which the closure captures in place of the binder. It is
-    /// not a version of the binder, so it carries no binder and its own
-    /// generated capture identity: a later reassignment rebinds the binder
-    /// and leaves the snapshot as it was.
-    fn addCaptureSnapshotLocal(
-        self: *BodyDraftStore,
-        symbol: Common.Symbol,
-        ty: DraftTypeCell,
-    ) Allocator.Error!DraftLocalId {
-        const id = try self.addLocal(symbol, ty, null, null);
-        const index = @backingInt(id);
-        if (index > checked.CaptureId.max_generated_index) {
-            Common.invariant("Monotype body had too many locals for provisional capture identity");
-        }
-        self.locals.items[index].identity.setCaptureId(checked.CaptureId.generatedLift(index));
-        return id;
-    }
-
     fn addExprSpan(self: *BodyDraftStore, ids: []const DraftExprId) Allocator.Error!DraftSpan(DraftExprId) {
         const start: u32 = @intCast(self.expr_ids.items.len);
         try self.expr_ids.appendSlice(self.allocator, ids);
@@ -30603,14 +30537,8 @@ const BodyContext = struct {
         ctx: *BodyContext,
         binders: []BinderId,
         binder_count: usize,
-        /// Binders whose declaration-context local replaced the requesting
-        /// body's local, with the local to restore.
-        replaced: []ReplacedBinder,
-        replaced_count: usize,
         typed_binders: []TypedBinder,
         typed_binder_count: usize,
-
-        const ReplacedBinder = struct { binder: BinderId, local: DraftLocalId };
 
         fn deinit(self: *InstalledLocalProcContext) void {
             for (self.binders[0..self.binder_count]) |binder| {
@@ -30618,11 +30546,6 @@ const BodyContext = struct {
                     Common.invariant("installed local procedure binder disappeared before context restoration");
                 }
             }
-            for (self.replaced[0..self.replaced_count]) |replaced| {
-                self.ctx.binders.put(replaced.binder, replaced.local) catch
-                    Common.invariant("restoring a replaced local procedure binder needed new capacity");
-            }
-            self.ctx.allocator.free(self.replaced);
             for (self.typed_binders[0..self.typed_binder_count]) |binder| {
                 if (!self.ctx.typed_binders.remove(binder)) {
                     Common.invariant("installed typed local procedure binder disappeared before context restoration");
@@ -30642,17 +30565,10 @@ const BodyContext = struct {
             self.allocator.free(binders);
             return err;
         };
-        const replaced = self.allocator.alloc(InstalledLocalProcContext.ReplacedBinder, context.entries.len) catch |err| {
-            self.allocator.free(typed_binders);
-            self.allocator.free(binders);
-            return err;
-        };
         var installed = InstalledLocalProcContext{
             .ctx = self,
             .binders = binders,
             .binder_count = 0,
-            .replaced = replaced,
-            .replaced_count = 0,
             .typed_binders = typed_binders,
             .typed_binder_count = 0,
         };
@@ -30666,18 +30582,7 @@ const BodyContext = struct {
             switch (entry.kind) {
                 0 => {
                     const binder: BinderId = @fromBackingInt(entry.binder);
-                    if (self.binders.get(binder)) |requesting| {
-                        // A captured reassignable binder's value is its
-                        // snapshot at the declaration
-                        // (`snapshotReassignableCaptures`), which the
-                        // requesting body's current local no longer holds.
-                        if (requesting != local and try self.localProcSnapshotsBinder(context.owner_template, context.declaration.expr, binder)) {
-                            try self.binders.put(binder, local);
-                            installed.replaced[installed.replaced_count] = .{ .binder = binder, .local = requesting };
-                            installed.replaced_count += 1;
-                        }
-                        continue;
-                    }
+                    if (self.binders.contains(binder)) continue;
                     try self.binders.put(binder, local);
                     installed.binders[installed.binder_count] = binder;
                     installed.binder_count += 1;
@@ -51157,10 +51062,10 @@ const BodyContext = struct {
         errdefer bindings.deinit(self.allocator);
         for (captures) |capture| {
             const entry = switch (runtimeCaptureKind(view, capture)) {
-                .scheme_alias, .destructured_alias, .promoted_proc, .local_method, .snapshotting_proc => continue,
-                .hoisted_constant => declarationContextEntry(context.entries, capture.pattern) orelse continue,
-                .frame_value => declarationContextEntry(context.entries, capture.pattern) orelse {
-                    if (self.restoredConstFnOmitsCapture(view, capture.pattern)) continue;
+                .destructured_alias => continue,
+                .hoisted_constant => declarationContextEntry(context.entries, capture) orelse continue,
+                .frame_value => declarationContextEntry(context.entries, capture) orelse {
+                    if (self.restoredConstFnOmitsCapture(view, capture)) continue;
                     Common.invariant("local procedure runtime capture was not bound in its declaration context");
                 },
             };
@@ -51197,49 +51102,26 @@ const BodyContext = struct {
             if (capture.id.isCanonical() and capture.id.binder() == binder) return false;
         }
         for (fn_view.nested_proc_sites.runtimeCaptures(checkedNestedSite(fn_view, nested))) |capture| {
-            if (capture.pattern == binder) return true;
+            if (capture == binder) return true;
         }
         return false;
     }
 
     /// How Monotype reads a binder listed in a site's
     /// `NestedProcSite.runtime_captures`. Only a frame value is read from the
-    /// enclosing frame. A scheme alias owns no value: each use lowers the
-    /// callable it names, whose own captures the site already lists. A name
-    /// a destructuring scheme alias binds owns no value either: each use
-    /// lowers the declaration (`stepDestructuredAlias`). A method of a
-    /// type declared in a function body is listed when another
-    /// local procedure refers to it, and owns no value either: a promoted one
-    /// is a top-level procedure, and each use of an unpromoted one lowers the
-    /// procedure from its declaration context, whose runtime captures the
-    /// referring site already lists through that selection. A local procedure
-    /// that snapshots a reassignable binder owns no value for the same
-    /// reason: its declaration context holds the snapshot. A hoisted
-    /// constant's binder is a frame local only while its own root lowers;
-    /// every other read goes through the ConstStore, so it adds nothing the
-    /// enclosing frame decides.
-    const RuntimeCaptureKind = enum { frame_value, scheme_alias, destructured_alias, promoted_proc, local_method, snapshotting_proc, hoisted_constant };
+    /// enclosing frame. A name a destructuring scheme alias binds owns no
+    /// value: each use lowers the declaration (`stepDestructuredAlias`). A
+    /// hoisted constant's binder is a frame local only while its own root
+    /// lowers; every other read goes through the ConstStore, so it adds
+    /// nothing the enclosing frame decides.
+    const RuntimeCaptureKind = enum { frame_value, destructured_alias, hoisted_constant };
 
-    fn runtimeCaptureKind(view: ModuleView, capture: checked.CheckedCapture) RuntimeCaptureKind {
-        switch (capture.kind) {
-            .snapshotting_proc => return .snapshotting_proc,
-            .value => {},
-        }
-        const binder = capture.pattern;
+    fn runtimeCaptureKind(view: ModuleView, binder: BinderId) RuntimeCaptureKind {
         const facts = view.bodies.binder(binder);
-        if (facts.is_scheme_alias) return .scheme_alias;
+        if (facts.is_scheme_alias or facts.is_promoted) Common.invariant("a nested procedure listed a local procedure among its runtime captures");
         if (facts.destructured_alias != null) return .destructured_alias;
-        if (facts.is_promoted) return .promoted_proc;
         if (view.hoisted_constants.lookupByPattern(binder) != null) return .hoisted_constant;
-        if (bindsLocalMethod(view, binder)) return .local_method;
         return .frame_value;
-    }
-
-    /// Whether `binder` binds a method of a type declared in one of `view`'s
-    /// function bodies that is a local procedure: the checked method
-    /// registry names it as a `.local_proc` target of this module.
-    fn bindsLocalMethod(view: ModuleView, binder: BinderId) bool {
-        return view.local_proc_methods.hasOwnBinder(binder);
     }
 
     /// The untyped declaration-context entry for `binder`. Context entries
@@ -56850,16 +56732,16 @@ const BodyContext = struct {
         defer bindings.deinit(self.allocator);
         for (captures) |capture| {
             const local = switch (runtimeCaptureKind(self.view, capture)) {
-                .scheme_alias, .destructured_alias, .promoted_proc, .local_method, .snapshotting_proc => continue,
-                .hoisted_constant => self.binders.get(capture.pattern) orelse continue,
-                .frame_value => self.binders.get(capture.pattern) orelse {
-                    if (self.restoredConstFnOmitsCapture(self.view, capture.pattern)) continue;
+                .destructured_alias => continue,
+                .hoisted_constant => self.binders.get(capture) orelse continue,
+                .frame_value => self.binders.get(capture) orelse {
+                    if (self.restoredConstFnOmitsCapture(self.view, capture)) continue;
                     Common.invariant("nested procedure runtime capture was not bound where the procedure is built");
                 },
             };
-            try self.markActiveConstBinderUsed(capture.pattern);
+            try self.markActiveConstBinderUsed(capture);
             const cell = self.localTypeCell(local);
-            try self.constrainCheckedInterfaceToCell(checkedBinderType(self.view, capture.pattern), cell);
+            try self.constrainCheckedInterfaceToCell(checkedBinderType(self.view, capture), cell);
             bindings.appendAssumeCapacity(.{ .local = local, .ty = cell });
         }
         self.sortCaptureBindings(bindings.items);
@@ -70945,10 +70827,7 @@ const BodyContext = struct {
             // A destructuring scheme alias's declaration computes nothing
             // where it stands: each use lowers the match (`stepDestructuredAlias`).
             if (self.view.bodies.index().isDestructuredAliasDecl(statement)) continue;
-            var snapshots: std.ArrayList(DraftStmtId) = .empty;
-            defer snapshots.deinit(self.allocator);
-            try self.registerLocalAssociatedProcedures(statement, &snapshots);
-            for (snapshots.items) |stmt| try task.lowered.append(self.allocator, stmt);
+            try self.registerLocalAssociatedProcedures(statement);
             // Checking records divergence per statement, and marks a block
             // divergent when any statement in it diverges. That output
             // decides whether callers demand the block's own type from its
@@ -70960,12 +70839,9 @@ const BodyContext = struct {
             const statement_diverges = try self.checkedStatementDivergesInLoweredRuntime(statement);
             if (!statement_diverges and !self.checkedStatementHasRuntimeEffect(statement)) continue;
             if (self.blockStatementLocalProcDecl(statement)) |decl| {
-                // Declaring a local procedure runs nothing but the snapshots
-                // of its reassignable captures.
+                // Declaring a local procedure runs nothing.
                 if (!self.view.bodies.binder(self.localProcBinder(decl.pattern)).is_scheme_alias) {
-                    snapshots.clearRetainingCapacity();
-                    try self.registerLocalProc(decl.pattern, decl.expr, statement, &snapshots);
-                    for (snapshots.items) |stmt| try task.lowered.append(self.allocator, stmt);
+                    try self.registerLocalProc(decl.pattern, decl.expr, statement);
                 }
                 continue;
             }
@@ -72436,7 +72312,6 @@ const BodyContext = struct {
         pattern_id: CIR.Pattern.Idx,
         expr: CIR.Expr.Idx,
         context_anchor: CIR.Statement.Idx,
-        snapshots: *std.ArrayList(DraftStmtId),
     ) Allocator.Error!void {
         try self.registerLocalProcDeclaration(.{
             .module = self.view.key.bytes,
@@ -72444,13 +72319,12 @@ const BodyContext = struct {
             .expr = expr,
             .context_anchor = context_anchor,
             .method = false,
-        }, snapshots);
+        });
     }
 
     fn registerLocalAssociatedProcedures(
         self: *BodyContext,
         statement_id: CIR.Statement.Idx,
-        snapshots: *std.ArrayList(DraftStmtId),
     ) Allocator.Error!void {
         const entries = self.view.local_proc_methods.forAnchor(statement_id);
         if (entries.len == 0) return;
@@ -72463,36 +72337,26 @@ const BodyContext = struct {
                 .expr = local.expr,
                 .context_anchor = local.context_anchor,
                 .method = true,
-            }, snapshots);
+            });
         }
     }
 
-    /// Register a local procedure's declaration context. A closure's
-    /// captures are the values its captured binders hold at its declaration,
-    /// while a reassignable binder keeps one local that each reassignment
-    /// rebinds. So each captured reassignable binder's current value is
-    /// bound to a snapshot local at the declaration (appended to
-    /// `snapshots`, to run where the declaration does), and the context
-    /// names the snapshot, which every construction of the procedure's
-    /// callable and its body read.
+    /// Register a local procedure's declaration context: the locals its body
+    /// and every construction of its callable read the binders in scope at
+    /// its declaration from.
     fn registerLocalProcDeclaration(
         self: *BodyContext,
         declaration: DraftLocalProcDeclaration,
-        snapshots: *std.ArrayList(DraftStmtId),
     ) Allocator.Error!void {
         const address = declaration.address();
         const current = try self.captureLocalProcContext(declaration);
         defer self.releaseLocalProcContext(current);
-        const existing_context: ?LocalProcContext = if (self.local_proc_contexts.get(address)) |existing_id| blk: {
+        if (self.local_proc_contexts.get(address)) |existing_id| {
             const raw_existing = @backingInt(existing_id);
             if (raw_existing >= self.draft.local_proc_contexts.items.len) {
                 Common.invariant("local procedure binder referenced an unknown declaration context");
             }
-            break :blk self.draft.local_proc_contexts.items[raw_existing];
-        } else null;
-        try self.snapshotReassignableCaptures(declaration.expr, current.entries, if (existing_context) |existing| existing.entries else null, snapshots);
-
-        if (existing_context) |existing| {
+            const existing = self.draft.local_proc_contexts.items[raw_existing];
             if (!moduleBytesEqual(existing.declaration.module, declaration.module) or
                 existing.declaration.binder != declaration.binder or
                 existing.declaration.expr != declaration.expr)
@@ -72506,56 +72370,6 @@ const BodyContext = struct {
             const context_id: DraftLocalProcContextId = @fromBackingInt(@intCast(@as(u32, @intCast(self.draft.local_proc_contexts.items.len))));
             try self.draft.local_proc_contexts.append(self.allocator, try self.cloneLocalProcContext(current));
             try self.putLocalProcContext(address, context_id);
-        }
-    }
-
-    /// Whether the local procedure `expr`, declared in `owner_template`,
-    /// captures the reassignable `binder`, whose declaration-time value it
-    /// then reads from a snapshot.
-    fn localProcSnapshotsBinder(self: *BodyContext, owner_template: names.ProcTemplate, expr: CIR.Expr.Idx, binder: BinderId) Allocator.Error!bool {
-        if (!self.view.bodies.binder(binder).reassignable) return false;
-        const site = try self.builder.nestedSiteForExpr(self.view, owner_template, expr, self.in_default_expr);
-        const table = self.view.nested_proc_sites;
-        for (table.runtimeCaptures(table.sites.items()[@backingInt(site)])) |capture| {
-            if (capture.pattern == binder) return true;
-        }
-        return false;
-    }
-
-    /// Point each of `entries` whose binder the declared procedure `expr`
-    /// captures and that is reassignable at a snapshot local bound to the
-    /// binder's current value, appending that binding to `snapshots`. A
-    /// declaration lowered again reuses the snapshot locals its first
-    /// lowering recorded (`existing`).
-    fn snapshotReassignableCaptures(
-        self: *BodyContext,
-        expr: CIR.Expr.Idx,
-        entries: []LexicalBinderEntry,
-        existing: ?[]const LexicalBinderEntry,
-        snapshots: *std.ArrayList(DraftStmtId),
-    ) Allocator.Error!void {
-        for (entries, 0..) |*entry, index| {
-            if (entry.kind != 0) continue;
-            const binder: BinderId = @fromBackingInt(entry.binder);
-            if (!try self.localProcSnapshotsBinder(self.owner_template, expr, binder)) continue;
-
-            const current: DraftLocalId = @fromBackingInt(entry.local);
-            const cell = self.localTypeCell(current);
-            const snapshot: DraftLocalId = if (existing) |recorded| blk: {
-                if (recorded.len != entries.len or recorded[index].binder != entry.binder) {
-                    Common.invariant("local procedure declaration lowered again with a different lexical context");
-                }
-                break :blk @fromBackingInt(recorded[index].local);
-            } else blk: {
-                const local = try self.draft.addCaptureSnapshotLocal(self.builder.symbols.fresh(), cell);
-                try self.bindLocalName(local, binder);
-                break :blk local;
-            };
-            try snapshots.append(self.allocator, try self.addStmt(.{ .let_ = .{
-                .pat = try self.addPatWithTypeCell(cell, .{ .bind = snapshot }),
-                .value = try self.addExprWithTypeCell(cell, .{ .local = current }),
-            } }));
-            entry.local = @backingInt(snapshot);
         }
     }
 
@@ -80184,17 +79998,15 @@ test "module identity index retains first current view and rejects absent owners
     try std.testing.expect(builder.moduleForIdentityHash(&@as([32]u8, @splat(4))) == null);
 }
 
-test "local proc method index filters own binders and preserves anchor order" {
+test "local proc method index preserves anchor order" {
     const allocator = std.testing.allocator;
     var registry: static_dispatch.MethodRegistry = .{};
     defer registry.entries.deinit(allocator);
 
-    var empty_index = try LocalProcMethodIndex.build(allocator, &registry, 7);
+    var empty_index = try LocalProcMethodIndex.build(allocator, &registry);
     defer empty_index.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 0), empty_index.by_anchor.len);
-    try std.testing.expectEqual(@as(usize, 0), empty_index.own_binders.len);
     try std.testing.expectEqual(@as(usize, 0), empty_index.forAnchor(@fromBackingInt(@as(u32, 10))).len);
-    try std.testing.expect(!empty_index.hasOwnBinder(@fromBackingInt(@as(u32, 1))));
 
     const anchor_a: CIR.Statement.Idx = @fromBackingInt(@as(u32, 20));
     const anchor_b: CIR.Statement.Idx = @fromBackingInt(@as(u32, 5));
@@ -80232,7 +80044,7 @@ test "local proc method index filters own binders and preserves anchor order" {
         },
     });
 
-    var index = try LocalProcMethodIndex.build(allocator, &registry, 7);
+    var index = try LocalProcMethodIndex.build(allocator, &registry);
     defer index.deinit(allocator);
 
     const hits_a = index.forAnchor(anchor_a);
@@ -80244,9 +80056,4 @@ test "local proc method index filters own binders and preserves anchor order" {
     try std.testing.expectEqual(@as(usize, 1), hits_b.len);
     try std.testing.expectEqual(binder_other_mod, hits_b[0].binder);
     try std.testing.expectEqual(@as(usize, 0), index.forAnchor(@fromBackingInt(@as(u32, 99))).len);
-
-    try std.testing.expect(index.hasOwnBinder(binder_1));
-    try std.testing.expect(index.hasOwnBinder(binder_2));
-    try std.testing.expect(!index.hasOwnBinder(binder_other_mod));
-    try std.testing.expect(!index.hasOwnBinder(@fromBackingInt(@as(u32, 999))));
 }
