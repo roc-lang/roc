@@ -68,3 +68,31 @@ test "issue 13757: boxy reports a mismatch for a dbg operand rejected after the 
         \\
     ));
 }
+
+const harness = @import("lower_to_lir_harness.zig");
+
+const lowered_source =
+    \\a = f.?x
+    \\f = |_| a
+    \\
+    \\main! = |_args| {
+    \\    _ = a
+    \\    Ok({})
+    \\}
+;
+
+test "issue 13757: Boxy lowers an optional field access on a later SCC sibling lambda" {
+    try harness.expectLowersToLirWithOptions(lowered_source, .{
+        .specialization_strategy = .boxy,
+        .allow_user_errors = true,
+        .expected_report_title = "Type Mismatch",
+    });
+}
+
+test "issue 13757: Monotype lowers an optional field access on a later SCC sibling lambda" {
+    try harness.expectLowersToLirWithOptions(lowered_source, .{
+        .specialization_strategy = .lss,
+        .allow_user_errors = true,
+        .expected_report_title = "Type Mismatch",
+    });
+}
