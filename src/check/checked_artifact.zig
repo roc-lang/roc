@@ -24047,6 +24047,28 @@ fn literalRequirementVariableIsBound(
     return false;
 }
 
+/// The importers `publishLiteralArgumentRoots` reads other modules' types
+/// through, by artifact key.
+const Projectors = std.AutoHashMapUnmanaged([32]u8, *CheckedTypeStoreImportProjector);
+
+/// The one importer in `importers` of the module `imported`, whose artifact
+/// is `artifact`.
+fn importerOf(
+    allocator: Allocator,
+    importers: *Projectors,
+    store: *CheckedTypeStore,
+    names: *canonical.CanonicalNameStore,
+    artifact: canonical.ArtifactRef,
+    imported: *const ImportedModuleView,
+) Allocator.Error!*CheckedTypeStoreImportProjector {
+    if (importers.get(artifact.bytes)) |importer| return importer;
+    const created = try allocator.create(CheckedTypeStoreImportProjector);
+    errdefer allocator.destroy(created);
+    created.* = CheckedTypeStoreImportProjector.init(allocator, store, names, imported);
+    try importers.put(allocator, artifact.bytes, created);
+    return created;
+}
+
 /// The type of field `label` of a record construction whose type is `ty`:
 /// through aliases, the record's extension, and a nominal the construction
 /// is lifted to, whose backing is instantiated at the nominal's arguments;
@@ -25349,6 +25371,18 @@ fn publishLiteralArgumentRoots(
         }
     }
 
+    // The importer of each module whose types an edge's callee mentions, by
+    // artifact key: a type or name several edges import is imported once.
+    var projectors = Projectors.empty;
+    defer {
+        var it = projectors.valueIterator();
+        while (it.next()) |projector| {
+            projector.*.deinit();
+            allocator.destroy(projector.*);
+        }
+        projectors.deinit(allocator);
+    }
+
     // Each construction's omission of a defaulted field instantiates the
     // default's scheme at the field's type there (design.md "Defaulted
     // Fields").
@@ -25361,6 +25395,7 @@ fn publishLiteralArgumentRoots(
                 type_store: *CheckedTypeStore,
                 type_names: *canonical.CanonicalNameStore,
                 views: *const std.AutoHashMapUnmanaged([32]u8, *const ImportedModuleView),
+                importers: *Projectors,
                 owner: canonical.ArtifactRef,
                 local_templates: *const CheckedProcedureTemplateTable,
                 self_origin: canonical.ModuleIdentityId,
@@ -25370,35 +25405,28 @@ fn publishLiteralArgumentRoots(
                 const omitted = body_types.recordOmittedDefaults()[site.omission];
                 const checked_omission = body_types.recordOmittedDefault(omitted);
                 const origin = checked_omission.default.origin() orelse checkedArtifactInvariant("an omitted default has no origin module", .{});
-                const field_ty = try constructionFieldType(gpa, type_store, body_types.exprType(omitted.expr), checked_omission.field_name) orelse
-                    checkedArtifactInvariant("a construction omitting a defaulted field has no such field in its type", .{});
-                const own = origin == self_origin;
-                var artifact = owner;
-                var formal: CheckedTypeId = undefined;
-                var formals: []const CheckedTypeId = undefined;
-                var projected_vars: ?[]CheckedTypeId = null;
-                defer if (projected_vars) |slice| gpa.free(slice);
-                if (own) {
-                    const scheme = local_templates.defaultScheme(omitted.default_expr_node);
-                    formal = scheme.ty;
-                    formals = local_templates.defaultSchemeVars(scheme);
-                } else {
-                    const view = views.get(type_names.moduleIdentityBytes(origin).*) orelse
-                        checkedArtifactInvariant("an omitted default's declaring module has no checked view", .{});
-                    artifact = view.key.digest();
-                    const table = view.checked_procedure_templates;
-                    const scheme = table.defaultScheme(omitted.default_expr_node);
-                    var projector = CheckedTypeStoreImportProjector.init(gpa, type_store, type_names, view);
-                    defer projector.deinit();
-                    formal = try projector.project(scheme.ty);
-                    const vars = table.defaultSchemeVars(scheme);
-                    const projected = try gpa.alloc(CheckedTypeId, vars.len);
-                    projected_vars = projected;
-                    for (vars, projected) |variable, *out| out.* = try projector.project(variable);
-                    formals = projected;
+                const view: ?*const ImportedModuleView = if (origin == self_origin) null else views.get(type_names.moduleIdentityBytes(origin).*) orelse
+                    checkedArtifactInvariant("an omitted default's declaring module has no checked view", .{});
+                const table = if (view) |imported| imported.checked_procedure_templates else local_templates;
+                const artifact = if (view) |imported| imported.key.digest() else owner;
+                const scheme = table.defaultScheme(omitted.default_expr_node);
+                const vars = table.defaultSchemeVars(scheme);
+                // A default whose type names no variable has one instance.
+                const subst: []const CheckedTypeId = if (vars.len == 0) &.{} else instance: {
+                    const field_ty = try constructionFieldType(gpa, type_store, body_types.exprType(omitted.expr), checked_omission.field_name) orelse
+                        checkedArtifactInvariant("a construction omitting a defaulted field has no such field in its type", .{});
+                    const imported = view orelse break :instance try defaultInstanceSubstitution(gpa, type_store, scheme.ty, field_ty, vars);
+                    const importer = try importerOf(gpa, importers, type_store, type_names, artifact, imported);
+                    const formal = try importer.project(scheme.ty);
+                    const formals = try gpa.alloc(CheckedTypeId, vars.len);
+                    defer gpa.free(formals);
+                    for (vars, formals) |variable, *out| out.* = try importer.project(variable);
+                    break :instance try defaultInstanceSubstitution(gpa, type_store, formal, field_ty, formals);
+                };
+                if (subst.len != 0) {
+                    errdefer gpa.free(subst);
+                    try edge_collector.composed_substs.append(gpa, subst);
                 }
-                const subst = try defaultInstanceSubstitution(gpa, type_store, formal, field_ty, formals);
-                try edge_collector.composed_substs.append(gpa, subst);
                 try edge_collector.add(.{
                     .key = .{ .omission = site.omission },
                     .callee = .{ .default = .{ .artifact = artifact, .expr_node = omitted.default_expr_node } },
@@ -25422,14 +25450,14 @@ fn publishLiteralArgumentRoots(
         const self_origin = try names.internModuleIdentity(module_env.moduleIdentityHash(module_env.selfModuleIdentity()));
         for (template_iterator_refs.omission_site_spans, 0..) |span, template_index| {
             for (template_iterator_refs.omission_sites[span.start..][0..span.len]) |site| {
-                try OmissionEdges.add(allocator, &collector, bodies, store, names, &views_by_identity, owner_artifact, templates, self_origin, site, scopeKeyOf(@intCast(template_index), site.scope));
+                try OmissionEdges.add(allocator, &collector, bodies, store, names, &views_by_identity, &projectors, owner_artifact, templates, self_origin, site, scopeKeyOf(@intCast(template_index), site.scope));
             }
         }
         const span = template_iterator_refs.default_omission_sites;
         var site_start: u32 = 0;
         for (default_roots, 0..) |root, ordinal| {
             for (template_iterator_refs.omission_sites[span.start..][site_start..root.omission_end]) |site| {
-                try OmissionEdges.add(allocator, &collector, bodies, store, names, &views_by_identity, owner_artifact, templates, self_origin, site, defaultScopeKey(@intCast(ordinal), site.scope));
+                try OmissionEdges.add(allocator, &collector, bodies, store, names, &views_by_identity, &projectors, owner_artifact, templates, self_origin, site, defaultScopeKey(@intCast(ordinal), site.scope));
             }
             site_start = root.omission_end;
         }
@@ -25521,15 +25549,6 @@ fn publishLiteralArgumentRoots(
     var root_index = std.AutoHashMapUnmanaged(ObligationKey, u32).empty;
     defer root_index.deinit(allocator);
 
-    var projectors = std.AutoHashMapUnmanaged([32]u8, *CheckedTypeStoreImportProjector).empty;
-    defer {
-        var it = projectors.valueIterator();
-        while (it.next()) |projector| {
-            projector.*.deinit();
-            allocator.destroy(projector.*);
-        }
-        projectors.deinit(allocator);
-    }
     // The callee scheme of an edge: its literal requirements (a live list for this
     // module's schemes) and its quantified variables, in the scheme's
     // module.
@@ -25673,14 +25692,8 @@ fn publishLiteralArgumentRoots(
             if (callee.vars.len != 0 and edge.subst.len == 0) continue;
             var projector: ?*CheckedTypeStoreImportProjector = null;
             if (callee.artifact) |artifact| {
-                const slot = try projectors.getOrPut(allocator, artifact.bytes);
-                if (!slot.found_existing) {
-                    const imported = import_views.viewForKey(artifact) orelse checkedArtifactInvariant("a literal obligation's artifact is not available", .{});
-                    const created = try allocator.create(CheckedTypeStoreImportProjector);
-                    created.* = CheckedTypeStoreImportProjector.init(allocator, store, names, imported);
-                    slot.value_ptr.* = created;
-                }
-                projector = slot.value_ptr.*;
+                projector = projectors.get(artifact.bytes) orelse try importerOf(allocator, &projectors, store, names, artifact, import_views.viewForKey(artifact) orelse
+                    checkedArtifactInvariant("a literal obligation's artifact is not available", .{}));
             }
             formals.clearRetainingCapacity();
             for (callee.vars) |variable| try formals.append(allocator, if (projector) |p| try p.project(variable) else variable);
