@@ -150,8 +150,9 @@ const TagTailClosingEntry = struct {
     closing: TagTailClosing,
 };
 
-/// Watched class kinds. Changing one or relinking one of its slots advances
-/// the generation for every consumer; a rank or flag write changes no kind.
+/// Watched class kinds. Changing one, committing an uncommitted row tail, or
+/// relinking one of its slots advances the generation for every consumer; a
+/// rank or any other flag write does not.
 const ClassWatch = struct {
     watched: std.DynamicBitSetUnmanaged = .{},
     watched_list: std.ArrayListUnmanaged(u32) = .empty,
@@ -2034,7 +2035,8 @@ pub const Store = struct {
         // whole row that keeps the class an empty tag union must carry it.
         std.debug.assert(!self.descs.getWord(idx).unlistedTagsTail() or row.word.kind != .empty_tag_union or row.word.unlistedTagsTail());
         try self.journalDescWrite(family, idx);
-        if (self.descs.getWord(idx).kind != row.word.kind) self.class_watch.noteWrite(idx);
+        const old_word = self.descs.getWord(idx);
+        if (old_word.kind != row.word.kind or old_word.uncommittedTail() != row.word.uncommittedTail()) self.class_watch.noteWrite(idx);
         if ((self.settled_descs.contains(idx) or self.function_free_descs.contains(idx)) and
             !DescStore.sameContent(self.descs.getRow(idx), row))
         {
@@ -2055,6 +2057,7 @@ pub const Store = struct {
     /// `setDescWord` without the frozen-class guard, for freezing and thawing.
     inline fn setDescWordUnguarded(self: *Self, comptime family: WriteFamily, idx: DescStore.Idx, word: Desc.Word) Allocator.Error!void {
         std.debug.assert(word.kind == self.descs.getWord(idx).kind and word.literal() == self.descs.getWord(idx).literal());
+        std.debug.assert(word.uncommittedTail() == self.descs.getWord(idx).uncommittedTail());
         try self.journalDescWrite(family, idx);
         self.descs.setWord(idx, word);
     }
@@ -2084,8 +2087,9 @@ pub const Store = struct {
         for (vars) |var_| try self.settled_descs.insert(self.gpa, self.resolveVar(var_).desc_idx);
     }
 
-    /// A change of content kind, an occurrence leaving its class, or rollback
-    /// invalidates every kind read made under the previous generation.
+    /// A change of content kind, a row tail's commitment, an occurrence
+    /// leaving its class, or rollback invalidates every kind read made under
+    /// the previous generation.
     pub fn watchClassKind(self: *Self, class: DescStore.Idx) Allocator.Error!void {
         try self.class_watch.watch(self.gpa, class);
     }
