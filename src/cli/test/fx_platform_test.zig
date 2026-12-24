@@ -600,6 +600,18 @@ test "fx platform record field is released right after its last read (speed back
     try runIoSpecTest("--opt=speed", fx_test_specs.record_field_release_test);
 }
 
+test "fx platform tail call with a constant argument keeps the count of the caller's argument (interpreter)" {
+    try runIoSpecTest("--opt=interpreter", fx_test_specs.constant_loop_argument_test);
+}
+
+test "fx platform tail call with a constant argument keeps the count of the caller's argument (dev backend)" {
+    try runIoSpecTest("--opt=dev", fx_test_specs.constant_loop_argument_test);
+}
+
+test "fx platform tail call with a constant argument keeps the count of the caller's argument (speed backend)" {
+    try runIoSpecTest("--opt=speed", fx_test_specs.constant_loop_argument_test);
+}
+
 test "fx platform promoted byte-append loop matches a byte-at-a-time construction (interpreter)" {
     try runIoSpecTest("--opt=interpreter", fx_test_specs.le_bytes_append_loop_test);
 }
