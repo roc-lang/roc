@@ -91,8 +91,16 @@ pub const ModuleKind = union(enum) {
 
 /// Module role known before header canonicalization.
 pub const ModuleRole = enum(u8) {
+    /// The developer's own source: a module of the root package, or of a
+    /// package reached from it through filesystem paths alone.
     user,
+    /// The compiler's own builtin source.
     builtin,
+    /// A module of a package whose tests are its author's: one downloaded
+    /// from a URL, or one the compiler carries. No command runs its top-level
+    /// `expect`s, so canonicalization leaves them out of the module
+    /// (design.md "Test Root Ownership").
+    dependency,
 };
 
 /// Well-known identifiers that are interned once and reused throughout compilation.

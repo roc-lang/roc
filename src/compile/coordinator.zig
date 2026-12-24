@@ -587,8 +587,8 @@ pub const ModuleState = struct {
     source_dir_override: ?[]const u8 = null,
     /// Raw source file state observed by the parse worker before normalization.
     source_file_state: ?watch_inputs.State = null,
-    /// Compiler role assigned during package discovery for this module.
-    module_role: ModuleEnv.ModuleRole = .user,
+    /// Its package's role, assigned from package discovery.
+    module_role: ModuleEnv.ModuleRole,
     /// Top-level names that package metadata requires as compile-time roots.
     explicit_root_ident_names: []const []const u8 = &.{},
     /// Post-canonicalization validation this module receives.
@@ -659,8 +659,9 @@ pub const ModuleState = struct {
     /// lowers a depth.
     pub const unreached_depth: u32 = std.math.maxInt(u32);
 
-    pub fn init(name: []const u8, qualified_name: []const u8, path: []const u8) ModuleState {
+    pub fn init(name: []const u8, qualified_name: []const u8, path: []const u8, module_role: ModuleEnv.ModuleRole) ModuleState {
         return .{
+            .module_role = module_role,
             .name = name,
             .qualified_name = qualified_name,
             .path = path,
@@ -940,6 +941,8 @@ pub const PackageState = struct {
     root_file: ?[]const u8,
     /// Source URL data when this package came from a URL bundle.
     url: ?package_source.UrlSource,
+    /// The role of every module of this package.
+    module_role: ModuleEnv.ModuleRole = .user,
     /// All modules in this package
     modules: std.ArrayList(ModuleState),
     /// Module name -> module ID lookup
@@ -1069,7 +1072,7 @@ pub const PackageState = struct {
         const owned_path = try gpa.dupe(u8, path);
         errdefer gpa.free(owned_path);
 
-        try self.modules.append(gpa, ModuleState.init(owned_name, owned_qualified_name, owned_path));
+        try self.modules.append(gpa, ModuleState.init(owned_name, owned_qualified_name, owned_path, self.module_role));
         errdefer _ = self.modules.pop();
         try self.module_names.put(owned_name, id);
 
