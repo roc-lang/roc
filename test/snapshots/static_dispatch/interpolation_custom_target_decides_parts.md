@@ -167,19 +167,7 @@ NO CHANGE
 				(ty-record))))
 	(d-let
 		(p-assign (ident "interpolation_custom_target_decides_parts.Html.from_interpolation"))
-		(e-lambda
-			(args
-				(p-assign (ident "_segments")))
-			(e-tag (name "Ok")
-				(args
-					(e-lambda
-						(args
-							(p-assign (ident "_items")))
-						(e-nominal (nominal "Html")
-							(e-tag (name "Text")
-								(args
-									(e-string
-										(e-literal (string ""))))))))))
+		(e-runtime-error (tag "erroneous_value_expr"))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-apply (name "List") (builtin)

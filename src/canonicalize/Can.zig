@@ -5858,11 +5858,15 @@ pub fn canonicalizeFile(
                                 self.destructuredLiteralShapesMatch(decl.pattern, decl.body) and
                                 try self.destructuredLiteralPatternBindsName(decl.pattern, name_ident);
 
-                            if (names_match) {
+                            if (names_match and skipped_malformed) {
+                                // The malformed statements in between mean the annotation had
+                                // parse errors, so it is not attached (to avoid confusing type
+                                // mismatch errors). The next iteration canonicalizes the decl
+                                // outside this annotation's type variable scope: a def the
+                                // annotation does not annotate must not see its type variables.
+                            } else if (names_match) {
                                 i = next_i;
-                                // If we skipped malformed statements, the annotation had parse errors;
-                                // don't attach it (to avoid confusing type mismatch errors).
-                                _ = try self.canonicalizeStmtDecl(next_stmt_id, decl, if (skipped_malformed) null else TypeAnnoIdent{
+                                _ = try self.canonicalizeStmtDecl(next_stmt_id, decl, TypeAnnoIdent{
                                     .name = name_ident,
                                     .anno_idx = type_anno_idx,
                                     .where = where_clauses,
@@ -20245,6 +20249,12 @@ const TypeAnnoCtx = struct {
         return self.type == .type_decl_anno and self.found_underscore;
     }
 
+    /// The kind of declaration whose body this annotation is, for diagnostics
+    /// about the body. Only meaningful for `.type_decl_anno`.
+    pub fn declaredBodyKind(self: TypeAnnoCtx) CIR.DeclaredTypeKind {
+        return if (self.nominal_backing_anno != null) .nominal_backing else .alias;
+    }
+
     /// Returns true if new type variables can be introduced in this context
     pub fn canIntroduceTypeVar(self: TypeAnnoCtx, is_ignored: bool) bool {
         return switch (self.type) {
@@ -20574,7 +20584,7 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                     const region = self.parse_ir.tokenizedRegionToRegion(underscore_ty_var.region);
                     if (type_anno_ctx.type == .type_decl_anno) {
                         try self.env.pushDiagnostic(Diagnostic{ .underscore_in_type_declaration = .{
-                            .declared = .alias,
+                            .declared = type_anno_ctx.declaredBodyKind(),
                             .region = region,
                         } });
                     }
@@ -20612,13 +20622,16 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                 .underscore => |underscore| {
                     type_anno_ctx.found_underscore = true;
                     const region = self.parse_ir.tokenizedRegionToRegion(underscore.region);
-                    if (type_anno_ctx.type == .type_decl_anno) {
-                        try self.env.pushDiagnostic(Diagnostic{ .underscore_in_type_declaration = .{
-                            .declared = .alias,
+                    last = switch (type_anno_ctx.type) {
+                        // A declaration's body may mention only its formals, so
+                        // an inferred `_` there is an error type rather than a
+                        // fresh variable no formal binds.
+                        .type_decl_anno => try self.env.pushMalformed(TypeAnno.Idx, Diagnostic{ .underscore_in_type_declaration = .{
+                            .declared = type_anno_ctx.declaredBodyKind(),
                             .region = region,
-                        } });
-                    }
-                    last = try self.env.addTypeAnno(.{ .underscore = {} }, region);
+                        } }),
+                        .for_clause_anno, .local_anno => try self.env.addTypeAnno(.{ .underscore = {} }, region),
+                    };
                 },
                 .tuple => |tuple| {
                     const region = self.parse_ir.tokenizedRegionToRegion(tuple.region);
@@ -20761,7 +20774,7 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                     const ty = base_anno.?;
                     if (type_anno_ctx.isTypeDeclAndHasUnderscore()) {
                         try self.env.pushDiagnostic(Diagnostic{ .underscore_in_type_declaration = .{
-                            .declared = .alias,
+                            .declared = type_anno_ctx.declaredBodyKind(),
                             .region = self.env.store.getTypeAnnoRegion(state.base_anno_idx),
                         } });
                     }
