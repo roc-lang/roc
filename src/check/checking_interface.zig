@@ -245,7 +245,7 @@ const Publication = struct {
             source,
             &self.copied,
             null,
-            self.env,
+            .of(self.env),
             &self.projected,
             self.env.gpa,
         );

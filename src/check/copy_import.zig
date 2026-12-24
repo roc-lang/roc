@@ -38,6 +38,32 @@ const NominalType = types_mod.NominalType;
 /// destination roots and memoizes every newly copied root in the same map.
 const VarMapping = @import("collections").EpochMap(Var, Var);
 
+/// The names a source type store refers to: its identifiers, and the content
+/// identities its nominal types and aliases name their modules by.
+pub const SourceNames = struct {
+    idents: *const base.Ident.Store,
+    identities: *const base.SerialStringInterner,
+    /// One display identifier per identity.
+    identity_displays: []const base.Ident.Idx,
+    /// The identity of the module that owns the store.
+    self_identity: @import("collections").OptionalId(base.ModuleIdentity.Idx),
+
+    pub fn of(env: *const ModuleEnv) SourceNames {
+        return .{
+            .idents = env.getIdentStoreConst(),
+            .identities = &env.module_identities,
+            .identity_displays = env.module_identity_displays.items(),
+            .self_identity = env.self_module_identity,
+        };
+    }
+
+    fn identityHash(self: SourceNames, identity: base.ModuleIdentity.Idx) *const base.ModuleIdentity.Hash {
+        const bytes = self.identities.getText(@backingInt(identity));
+        std.debug.assert(bytes.len == @sizeOf(base.ModuleIdentity.Hash));
+        return @ptrCast(bytes.ptr);
+    }
+};
+
 /// Explicit source declaration identity for alias substitutions performed
 /// while copying a type graph between module stores.
 pub const AliasSource = struct {
@@ -74,7 +100,7 @@ const CopyContext = struct {
     dest_store: *TypesStore,
     var_mapping: *VarMapping,
     alias_source_mapping: ?*const AliasSourceMapping,
-    source_env: *const ModuleEnv,
+    source_names: SourceNames,
     dest_env: *ModuleEnv,
     allocator: std.mem.Allocator,
     scratch: CopyScratch = .{},
@@ -84,7 +110,7 @@ const CopyContext = struct {
     }
 
     fn sourceIdents(self: *const CopyContext) *const base.Ident.Store {
-        return self.source_env.getIdentStoreConst();
+        return self.source_names.idents;
     }
 
     fn copyIdent(self: *const CopyContext, source_ident: base.Ident.Idx) std.mem.Allocator.Error!base.Ident.Idx {
@@ -99,9 +125,9 @@ const CopyContext = struct {
     /// identity table into the destination env's table via the 32-byte
     /// content identity hash.
     fn copyOriginModule(self: *const CopyContext, source_origin: base.ModuleIdentity.Idx) std.mem.Allocator.Error!base.ModuleIdentity.Idx {
-        const hash = self.source_env.moduleIdentityHash(source_origin);
+        const hash = self.source_names.identityHash(source_origin);
         if (self.dest_env.lookupModuleIdentity(hash)) |existing| return existing;
-        const source_display = self.source_env.moduleIdentityDisplayIdent(source_origin);
+        const source_display = self.source_names.identity_displays[@backingInt(source_origin)];
         const display = if (source_display.isNone())
             base.Ident.Idx.NONE
         else
@@ -291,7 +317,7 @@ pub fn copyVar(
     source_var: Var,
     var_mapping: *VarMapping,
     alias_source_mapping: ?*const AliasSourceMapping,
-    source_env: *const ModuleEnv,
+    source_names: SourceNames,
     dest_env: *ModuleEnv,
     allocator: std.mem.Allocator,
 ) std.mem.Allocator.Error!Var {
@@ -300,7 +326,7 @@ pub fn copyVar(
         .dest_store = dest_store,
         .var_mapping = var_mapping,
         .alias_source_mapping = alias_source_mapping,
-        .source_env = source_env,
+        .source_names = source_names,
         .dest_env = dest_env,
         .allocator = allocator,
     };
@@ -1057,7 +1083,7 @@ pub fn ensureNominalDeclsForStatements(
     dest_store: *TypesStore,
     statements: []const u32,
     var_mapping: *VarMapping,
-    source_env: *const ModuleEnv,
+    source_names: SourceNames,
     dest_env: *ModuleEnv,
     allocator: std.mem.Allocator,
 ) std.mem.Allocator.Error!void {
@@ -1066,13 +1092,14 @@ pub fn ensureNominalDeclsForStatements(
         .dest_store = dest_store,
         .var_mapping = var_mapping,
         .alias_source_mapping = null,
-        .source_env = source_env,
+        .source_names = source_names,
         .dest_env = dest_env,
         .allocator = allocator,
     };
     defer ctx.deinit();
 
-    const source_origin = source_env.selfModuleIdentity();
+    const source_origin = source_names.self_identity.get() orelse
+        base.invariant("types are imported from a module whose content identity is final", .{});
     for (statements) |statement| {
         const source_decl_idx = source_store.lookupNominalDeclByKey(source_origin, statement) orelse continue;
         const translated_origin = try ctx.copyOriginModule(source_origin);
@@ -1143,6 +1170,6 @@ test "copy_import copies a spine deeper than any native-stack budget" {
     var mapping = VarMapping.init(allocator);
     defer mapping.deinit();
 
-    const copied = try copyVar(&source_store, &dest_store, current, &mapping, null, &source_env, &dest_env, allocator);
+    const copied = try copyVar(&source_store, &dest_store, current, &mapping, null, .of(&source_env), &dest_env, allocator);
     try std.testing.expect(dest_store.resolveVar(copied).desc.content == .structure);
 }

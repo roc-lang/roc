@@ -3741,7 +3741,7 @@ fn copyIntoConsumer(consumer: *TestEnv, source: *DeclaringModule, var_: Var) std
         var_,
         &var_mapping,
         null,
-        source.env,
+        .of(source.env),
         consumer.module_env,
         consumer.module_env.gpa,
     );
@@ -3770,7 +3770,7 @@ test "cross-module copy substitutes exact source vars without conflating equal r
         source_tuple,
         &var_mapping,
         null,
-        source.module_env,
+        .of(source.module_env),
         consumer.module_env,
         gpa,
     );
@@ -3839,7 +3839,7 @@ test "cross-module copy substitutes every application of an explicit alias decla
         application,
         &var_mapping,
         &alias_source_mapping,
-        source.module_env,
+        .of(source.module_env),
         consumer.module_env,
         gpa,
     );
@@ -3855,7 +3855,7 @@ test "cross-module copy substitutes every application of an explicit alias decla
         unrelated_application,
         &var_mapping,
         &alias_source_mapping,
-        source.module_env,
+        .of(source.module_env),
         consumer.module_env,
         gpa,
     );

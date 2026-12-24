@@ -17455,7 +17455,7 @@ fn ensureBuiltinNominalDeclEntries(self: *Self) Allocator.Error!void {
         self.types,
         &statements,
         &self.var_map,
-        builtin_env,
+        .of(builtin_env),
         self.cir,
         self.gpa,
     );
@@ -45816,7 +45816,7 @@ fn copyImportedBindingSchemeCodecRequirements(
             @fromBackingInt(@intCast(source_requirement.receiver_var)),
             &self.var_map,
             null,
-            source_env,
+            .of(source_env),
             self.cir,
             self.gpa,
         );
@@ -45827,7 +45827,7 @@ fn copyImportedBindingSchemeCodecRequirements(
             source_constraint.fn_var,
             &self.var_map,
             null,
-            source_env,
+            .of(source_env),
             self.cir,
             self.gpa,
         );
@@ -46277,7 +46277,7 @@ fn copyVarWithSourceSubstitutions(
         other_module_var,
         &self.var_map,
         source_alias_substitutions,
-        other_module_env,
+        .of(other_module_env),
         self.cir,
         self.gpa,
     );
@@ -56359,7 +56359,7 @@ fn importedOwnerContextSubstitutions(
         self.types,
         &.{owner_statement},
         &self.var_map,
-        source_env,
+        .of(source_env),
         self.cir,
         self.gpa,
     );
