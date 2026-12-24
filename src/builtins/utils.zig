@@ -1122,12 +1122,20 @@ pub const DictSeedMode = enum { runtime, comptime_zero };
 /// WebAssembly has no addresses to randomize, so its seed is a constant.
 pub fn dictPseudoSeed() callconv(.c) u64 {
     if (comptime builtin.cpu.arch.isWasm()) return dict_runtime_seed_marker;
-    const address = switch (comptime host_abi.host_role) {
-        .platform => @intFromPtr(host_abi.extern_host.roc_alloc),
-        .in_process => @intFromPtr(&dictPseudoSeed),
-    };
-    return @as(u64, @intCast(address)) | dict_runtime_seed_marker;
+    const address: *const volatile *const anyopaque = &dict_seed_source.function;
+    return @as(u64, @intCast(@intFromPtr(address.*))) | dict_runtime_seed_marker;
 }
+
+/// The function whose address is the seed. Nothing writes the variable. It
+/// makes the address a word of data that code loads: code reaches the address
+/// of another object's symbol through a global offset table, which an image
+/// the compiler links itself does not have.
+const dict_seed_source = struct {
+    var function: *const anyopaque = switch (host_abi.host_role) {
+        .platform => @ptrCast(host_abi.extern_host.roc_alloc),
+        .in_process => @ptrCast(&dictPseudoSeed),
+    };
+};
 
 const dict_runtime_seed_marker = @as(u64, 1) << 63;
 
