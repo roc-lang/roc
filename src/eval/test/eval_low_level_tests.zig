@@ -1575,7 +1575,7 @@ pub const tests = [_]TestCase{
         \\    while $d <= n // 2 {
         \\        if n % $d == 0 {
         \\            slice = s.sublist({ start: 0, len: $d })
-        \\            repeated = slice->repeat(n // $d)
+        \\            repeated = slice |> repeat(n // $d)
         \\            if repeated == s { return True }
         \\        }
         \\        $d = $d + 1
@@ -1770,7 +1770,7 @@ pub const tests = [_]TestCase{
         \\    while $d <= n // 2 {
         \\        if n % $d == 0 {
         \\            slice = s.sublist({ start: 0, len: $d })
-        \\            repeated = slice->repeat(n // $d)
+        \\            repeated = slice |> repeat(n // $d)
         \\            if repeated == s { return True }
         \\        }
         \\        $d = $d + 1
@@ -2790,6 +2790,52 @@ pub const tests = [_]TestCase{
         \\}
         ,
         .expected = .{ .inspect_str = "(True, [[True, True, True, True, True], [True, True, True, True, True], [True, True, True, True, True], [True, True, True, True, True]])" },
+    },
+    .{
+        // RFC 9110 header integers (`1*DIGIT`) accept only non-empty ASCII
+        // decimal digits within U64, rejecting Roc integer literal syntax
+        // such as underscores, signs, radix prefixes, and exponents.
+        .name = "low_level - HttpHeader U64 decoding accepts only ASCII decimal digits",
+        .source =
+        \\{
+        \\    h : Str -> Try({ content_length : U64, host : Str }, [BadHeader, MissingHeader(Str)])
+        \\    h = |s| Encoding.HttpHeader.parse(s)
+        \\    u : Str -> Try(U64, [BadHeader, MissingHeader(Str)])
+        \\    u = |s| Encoding.HttpHeader.parse(s)
+        \\    ok = h("Content-Length: 0007\r\nHost: x\r\n") == Ok({ content_length: 7, host: "x" })
+        \\        and h("Content-Length: \t0 \r\nHost: x\r\n") == Ok({ content_length: 0, host: "x" })
+        \\        and u("000") == Ok(0)
+        \\        and u(" \t18446744073709551615\t \r\n") == Ok(18446744073709551615)
+        \\    bad_tokens = [
+        \\        "2_7",
+        \\        "+1",
+        \\        "-0",
+        \\        "-1",
+        \\        "0x1",
+        \\        "0X1",
+        \\        "0b1",
+        \\        "0B1",
+        \\        "0o1",
+        \\        "0O1",
+        \\        "1e2",
+        \\        "1E2",
+        \\        "1e+2",
+        \\        "1e-0",
+        \\        "0e-5",
+        \\        "",
+        \\        " \t ",
+        \\        "1 2",
+        \\        "12x",
+        \\        "18446744073709551616",
+        \\    ]
+        \\    repro = h("COnTENt-LEnGTH:2_7") == Err(BadHeader)
+        \\    bad_u = bad_tokens.all(|tok| u(tok) == Err(BadHeader))
+        \\    bad_rec = bad_tokens.all(|tok| h("Content-Length: ${tok}\r\nHost: x\r\n") == Err(BadHeader))
+        \\    bad_rec_missing_other = bad_tokens.all(|tok| h("Content-Length: ${tok}") == Err(BadHeader))
+        \\    ok and repro and bad_u and bad_rec and bad_rec_missing_other
+        \\}
+        ,
+        .expected = .{ .inspect_str = "True" },
     },
     .{
         .name = "low_level - from_str_prefix issue 7010 expects",
@@ -7418,7 +7464,7 @@ pub const tests = [_]TestCase{
         \\    v
         \\}
         \\xs = [1, 2, 3]
-        \\len = xs->debug()->List.len()
+        \\len = xs |> debug() |> List.len()
         \\len
         \\}
         ,
@@ -7433,7 +7479,7 @@ pub const tests = [_]TestCase{
         \\    v
         \\}
         \\xs = [10, 20, 30]
-        \\first = xs->debug()->List.first()
+        \\first = xs |> debug() |> List.first()
         \\first
         \\}
         ,
@@ -7448,7 +7494,7 @@ pub const tests = [_]TestCase{
         \\    v
         \\}
         \\xs = [1, 2, 3, 4, 5]
-        \\result = xs->debug()->debug()->List.len()
+        \\result = xs |> debug() |> debug() |> List.len()
         \\result
         \\}
         ,
@@ -7463,7 +7509,7 @@ pub const tests = [_]TestCase{
         \\    v
         \\}
         \\xs = [1, 2, 3]
-        \\sum = xs->debug()->List.fold(0, |acc, x| acc + x)
+        \\sum = xs |> debug() |> List.fold(0, |acc, x| acc + x)
         \\sum
         \\}
         ,
@@ -7475,7 +7521,7 @@ pub const tests = [_]TestCase{
         \\{
         \\identity = |v| v
         \\xs = [1, 2, 3]
-        \\sum = xs->identity()->List.fold(0, |acc, x| acc + x)
+        \\sum = xs |> identity() |> List.fold(0, |acc, x| acc + x)
         \\sum
         \\}
         ,
@@ -7486,7 +7532,7 @@ pub const tests = [_]TestCase{
         .source =
         \\{
         \\xs = [1, 2, 3]
-        \\sum = xs->List.fold(0, |acc, x| acc + x)
+        \\sum = xs |> List.fold(0, |acc, x| acc + x)
         \\sum
         \\}
         ,
@@ -7498,7 +7544,7 @@ pub const tests = [_]TestCase{
         \\{
         \\wrap = |v| { v }
         \\xs = [1, 2, 3]
-        \\sum = xs->wrap()->List.fold(0, |acc, x| acc + x)
+        \\sum = xs |> wrap() |> List.fold(0, |acc, x| acc + x)
         \\sum
         \\}
         ,
@@ -7513,7 +7559,7 @@ pub const tests = [_]TestCase{
         \\    v
         \\}
         \\xs = [1, 2, 3]
-        \\sum = xs->debug()->List.fold(0, |acc, x| acc + x)
+        \\sum = xs |> debug() |> List.fold(0, |acc, x| acc + x)
         \\sum
         \\}
         ,
