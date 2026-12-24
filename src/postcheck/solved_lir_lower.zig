@@ -1961,39 +1961,19 @@ const Lowerer = struct {
     ) std.mem.Allocator.Error!void {
         for (lifted.stmtsView()) |stmt| {
             if (stmt == .let_ and stmt.let_.recursive) {
-                try Lowerer.collectRecursiveValueLocal(lifted, stmt.let_.pat, locals, capture_ids);
+                const local = recursiveLetLocal(lifted, stmt.let_.pat);
+                try locals.put(local, {});
+                if (lifted.getLocal(local).identity.captureId()) |capture_id| try capture_ids.put(capture_id, {});
             }
         }
     }
 
-    fn collectRecursiveValueLocal(
-        lifted: *const Lifted.Program,
-        pat_id: Lifted.PatId,
-        locals: *collections.DenseMap(Lifted.LocalId, void),
-        capture_ids: *collections.DenseMap(check.CheckedModule.CaptureId, void),
-    ) std.mem.Allocator.Error!void {
-        switch (lifted.getPat(pat_id).data) {
-            .bind => |local| try collectRecursiveValueBind(lifted, local, locals, capture_ids),
-            .tuple => |items| {
-                const item_pats = lifted.patSpan(items);
-                for (0..item_pats.len) |index| {
-                    const item = lifted.getPat(GuardedList.at(item_pats, index));
-                    if (item.data != .bind) Common.invariant("recursive Monotype let tuple must bind each item to one local directly");
-                    try collectRecursiveValueBind(lifted, item.data.bind, locals, capture_ids);
-                }
-            },
-            .wildcard, .as, .record, .list, .tag, .nominal, .int_lit, .dec_lit, .frac_f32_lit, .frac_f64_lit, .str_lit, .str_pattern => Common.invariant("recursive Monotype let statement must bind one local or a tuple of locals directly"),
-        }
-    }
-
-    fn collectRecursiveValueBind(
-        lifted: *const Lifted.Program,
-        local: Lifted.LocalId,
-        locals: *collections.DenseMap(Lifted.LocalId, void),
-        capture_ids: *collections.DenseMap(check.CheckedModule.CaptureId, void),
-    ) std.mem.Allocator.Error!void {
-        try locals.put(local, {});
-        if (lifted.getLocal(local).identity.captureId()) |capture_id| try capture_ids.put(capture_id, {});
+    /// The local a recursive let statement binds.
+    fn recursiveLetLocal(lifted: *const Lifted.Program, pat_id: Lifted.PatId) Lifted.LocalId {
+        return switch (lifted.getPat(pat_id).data) {
+            .bind => |local| local,
+            .wildcard, .as, .record, .tuple, .list, .tag, .nominal, .int_lit, .dec_lit, .frac_f32_lit, .frac_f64_lit, .str_lit, .str_pattern => Common.invariant("recursive Monotype let statement must bind one local directly"),
+        };
     }
 
     fn initFnBodyWorker(
@@ -6570,7 +6550,8 @@ const Lowerer = struct {
         pat: Lifted.PatId,
         value: Lifted.ExprId,
         next: LIR.CFStmtId,
-        slots: []RecursiveLetSlot = &.{},
+        /// Reserved when the task starts.
+        slot: RecursiveLetSlot = undefined,
     };
 
     const DirectCallTask = struct {
@@ -7292,10 +7273,7 @@ const Lowerer = struct {
             .loop_ => |*task| self.leaveLoop(task),
             .join_point => |*task| self.leaveJoinPoint(task),
             .callable_variant => |*task| task.call = null,
-            .recursive_let => |*task| {
-                self.allocator.free(task.slots);
-                task.slots = &.{};
-            },
+            .recursive_let,
             .expr,
             .stmt,
             .payload_switch,
@@ -7331,13 +7309,7 @@ const Lowerer = struct {
                     frame.cursor = 1;
                     return self.recursiveLetStart(task);
                 }
-                var current = input.?;
-                var index = task.slots.len;
-                while (index > 0) {
-                    index -= 1;
-                    current = try self.allocateRecursiveLetSlot(task.where, task.slots[index], current);
-                }
-                return .{ .ret = current };
+                return .{ .ret = try self.allocateRecursiveLetSlot(task.where, task.slot, input.?) };
             },
             .direct_call => |*task| self.stepDirectCall(frame, task, input),
             .known_call => |*task| self.stepKnownCall(frame, task, input),
@@ -8285,43 +8257,11 @@ const Lowerer = struct {
     }
 
     fn recursiveLetStart(self: *Lowerer, task: *RecursiveLetTask) Common.LowerError!LowerStep {
-        const where = task.where;
-        const pattern = self.solved.lifted.getPat(task.pat);
         const value_ty = try self.lowerPatTy(task.pat);
         const value = try self.addTemp(value_ty);
-        var current = task.next;
-        switch (pattern.data) {
-            .bind => |local| {
-                task.slots = try self.allocator.alloc(RecursiveLetSlot, 1);
-                task.slots[0] = try self.reserveRecursiveLetSlot(local, value_ty);
-                current = try self.storeRecursiveLetSlot(where, task.slots[0], value, current);
-            },
-            .tuple => |items| {
-                const item_pats = self.solved.lifted.patSpan(items);
-                task.slots = try self.allocator.alloc(RecursiveLetSlot, item_pats.len);
-                for (0..item_pats.len) |index| {
-                    const item_pat = GuardedList.at(item_pats, index);
-                    const item = self.solved.lifted.getPat(item_pat);
-                    if (item.data != .bind) Common.invariant("recursive Monotype let tuple must bind each item to one local directly");
-                    task.slots[index] = try self.reserveRecursiveLetSlot(item.data.bind, try self.lowerPatTy(item_pat));
-                }
-                const item_tys = self.tupleItemTypes(self.storageTypeOfLocalOr(value, value_ty));
-                if (item_tys.len != task.slots.len) Common.invariant("recursive tuple pattern arity differed from its value's tuple type");
-                var index = task.slots.len;
-                while (index > 0) {
-                    index -= 1;
-                    const item_ty = GuardedList.at(item_tys, index);
-                    const item_local = try self.addTemp(item_ty);
-                    current = try self.storeRecursiveLetSlot(where, task.slots[index], item_local, current);
-                    if (!self.isZstLocal(item_local)) {
-                        const field_index: u16 = @intCast(index);
-                        current = try self.assignTypedRefRead(where, item_local, item_ty, item_ty, self.localFieldLayout(value, field_index), LIR.RefOp.field(value, field_index), current);
-                    }
-                }
-            },
-            .wildcard, .as, .record, .list, .tag, .nominal, .int_lit, .dec_lit, .frac_f32_lit, .frac_f64_lit, .str_lit, .str_pattern => Common.invariant("recursive Monotype let statement must bind one local or a tuple of locals directly"),
-        }
-        return .{ .call = exprTask(where, value, task.value, value_ty, current) };
+        task.slot = try self.reserveRecursiveLetSlot(recursiveLetLocal(&self.solved.lifted, task.pat), value_ty);
+        const store = try self.storeRecursiveLetSlot(task.where, task.slot, value, task.next);
+        return .{ .call = exprTask(task.where, value, task.value, value_ty, store) };
     }
 
     fn fnRefStep(

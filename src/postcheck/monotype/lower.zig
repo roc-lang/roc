@@ -6678,6 +6678,12 @@ fn inlineLiteralStorage(view: ModuleView, expr: CIR.Expr.Idx) Common.StaticDataS
     };
 }
 
+/// What is known of a property of each stored node of one module
+/// (`Builder.ConstNodeProperty`), by node.
+const ConstNodeAnswers = std.ArrayList(ConstNodeAnswer);
+
+const ConstNodeAnswer = enum(u8) { unknown, holds, fails };
+
 /// Key for a memoized structural-derivation helper def. `value_ty` is the type
 /// being derived over; `result_ty` is the derivation's auxiliary type (the
 /// produced Str for inspect, the Bool for equality, the Hasher for hashing).
@@ -7198,6 +7204,11 @@ const Builder = struct {
     /// ordered commit boundary; raw ids are only a fast exact-key path, while
     /// structural equality remains the reuse authority across instantiations.
     static_data_uses: std.ArrayList(StaticDataUse),
+    /// Whether each stored node's value has a stable static data
+    /// representation (`constNodeHasStableStaticDataRepresentation`), by
+    /// lowering module.
+    static_data_eligibility: collections.DenseMap(Common.LoweringModuleId, ConstNodeAnswers),
+    /// Whether each stored node's value is data alone
     hosted_catalog: []HostedCatalogEntry = &.{},
     /// Exact `(owner, method)` -> target map over every reachable module's
     /// method registry, for compiler-generated component lookups (structural
@@ -7384,6 +7395,7 @@ const Builder = struct {
             .nested_site_cache = std.AutoHashMap(NestedSiteAddress, names.ProcSiteId).init(allocator),
             .static_data_ids = std.AutoHashMap(StaticDataUse, Common.StaticDataId).init(allocator),
             .static_data_uses = .empty,
+            .static_data_eligibility = collections.DenseMap(Common.LoweringModuleId, ConstNodeAnswers).init(allocator),
             .evidence_arena = base.SingleThreadArena.init(allocator),
             .const_evidence_memo = std.AutoHashMap(ConstEvidenceMemoKey, StoredConstFnEvidence).init(allocator),
             .const_evidence_by_content = std.AutoHashMap(u64, StoredConstFnEvidence).init(allocator),
@@ -7641,6 +7653,11 @@ const Builder = struct {
         self.method_targets.deinit(self.allocator);
         self.inspect_overrides.deinit(self.allocator);
         self.allocator.free(self.hosted_catalog);
+        for ([_]*collections.DenseMap(Common.LoweringModuleId, ConstNodeAnswers){&self.static_data_eligibility}) |tables| {
+            var answers = tables.valueIterator();
+            while (answers.next()) |table| table.deinit(self.allocator);
+            tables.deinit();
+        }
         self.static_data_uses.deinit(self.allocator);
         self.static_data_ids.deinit();
         self.nested_site_cache.deinit();
@@ -14483,6 +14500,126 @@ const Builder = struct {
         const image = view.const_store.imageOf(node) orelse return null;
         return view.const_store.imageLiteral(image);
     }
+
+    /// Whether a ConstStore node and everything it contains has a stable
+    /// static data representation, memoized per node and evaluated on
+    /// explicit stacks.
+    fn constNodeHasStableStaticDataRepresentation(
+        self: *Builder,
+        view: ModuleView,
+        node: checked.ConstNodeId,
+    ) Allocator.Error!bool {
+        var walk = try ConstNodeProperty.init(self, view, .stable_static_data);
+        return try ConstNodeProperty.Eval.run(self.allocator, &walk, node);
+    }
+
+    /// A property of a stored value that holds when it holds for every node
+    /// the value reaches, memoized per node over explicit `ConstStore` edges.
+    const ConstNodeProperty = struct {
+        builder: *Builder,
+        view: ModuleView,
+        property: Property,
+        /// The property's answers for the nodes of `view`'s store.
+        answers: []ConstNodeAnswer,
+
+        const Property = enum {
+            /// The value has a static data representation that post-check
+            /// specialization cannot change (`constNodeHasStableStaticDataRepresentation`).
+            stable_static_data,
+        };
+
+        const Eval = collections.AnyAll.Evaluation(checked.ConstNodeId, ConstNodeProperty);
+
+        /// A walk of `property` over `view`'s stored nodes, sharing the
+        /// answers earlier walks of it found there.
+        fn init(builder: *Builder, view: ModuleView, property: Property) Allocator.Error!ConstNodeProperty {
+            const tables = switch (property) {
+                .stable_static_data => &builder.static_data_eligibility,
+            };
+            const entry = try tables.getOrPut(view.lowering_module orelse
+                Common.invariant("checked module view was read before its lowering module id was seeded"));
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            const table = entry.value_ptr;
+            const known = table.items.len;
+            if (known < view.const_store.nodeCount()) {
+                try table.resize(builder.allocator, view.const_store.nodeCount());
+                @memset(table.items[known..], .unknown);
+            }
+            return .{ .builder = builder, .view = view, .property = property, .answers = table.items };
+        }
+
+        pub fn enter(self: *ConstNodeProperty, items: Eval.Items, node: checked.ConstNodeId) Allocator.Error!Eval.Expansion {
+            switch (self.answers[@backingInt(node)]) {
+                .holds => return .{ .value = true },
+                .fails => return .{ .value = false },
+                .unknown => {},
+            }
+            // The producer stored a value that is data alone as an image,
+            // which is one stable static datum.
+            if (self.view.const_store.imageOf(node) != null) return .{ .value = true };
+            const leaf: ?bool = switch (self.view.const_store.get(node)) {
+                .boxy_fn => Common.invariant("a function value a `.boxy` compilation stored reached Monotype"),
+                .image => Common.invariant("a stored image reached a ConstStore node restore"),
+                .pending => Common.invariant("pending ConstStore node reached a stored value property"),
+                .fn_value => |fn_id| switch (self.property) {
+                    // Static data emits an erased callable as one allocation
+                    // naming its procedure through a relocation, with its
+                    // capture record written at the capture offset, so a
+                    // function value is stable when each capture slot's
+                    // stored value is.
+                    .stable_static_data => blk: {
+                        for (self.view.const_store.getFn(fn_id).captures) |capture| {
+                            if (constCaptureFillsSlot(capture)) try items.add(capture.value);
+                        }
+                        break :blk null;
+                    },
+                },
+                .crash, .checked_error => switch (self.property) {
+                    .stable_static_data => true,
+                },
+                .box => |child| blk: {
+                    try items.add(child);
+                    break :blk null;
+                },
+                .list => |list| blk: {
+                    // An item stored as the item before it adds nothing
+                    // to the conjunction: a list of copies of one value
+                    // names it once per item.
+                    var previous: ?checked.ConstNodeId = null;
+                    for (list.items) |child| {
+                        if (previous == child) continue;
+                        previous = child;
+                        try items.add(child);
+                    }
+                    break :blk null;
+                },
+                .tuple,
+                .record,
+                => |children| blk: {
+                    for (children) |child| try items.add(child);
+                    break :blk null;
+                },
+                .tag => |tag| blk: {
+                    for (tag.payloads) |child| try items.add(child);
+                    break :blk null;
+                },
+                .nominal => |nominal| blk: {
+                    try items.add(nominal.backing);
+                    break :blk null;
+                },
+            };
+            if (leaf) |holds| {
+                self.answers[@backingInt(node)] = if (holds) .holds else .fails;
+                return .{ .value = holds };
+            }
+            return .{ .group = .all };
+        }
+
+        pub fn exit(self: *ConstNodeProperty, node: checked.ConstNodeId, result: ?bool) Allocator.Error!void {
+            const holds = result orelse return;
+            self.answers[@backingInt(node)] = if (holds) .holds else .fails;
+        }
+    };
 
     /// Whether static data freezes `node`'s value straight from the store:
     /// a value stored as an image, which is data alone (design.md "Stored
@@ -37676,7 +37813,7 @@ const BodyContext = struct {
         /// Produce a typed block's expression data rather than its expression.
         as_data: bool = false,
         result_node: NodeId = undefined,
-        stage: enum { start, statements, statement, uninhabited_statement, expanded, recursive_direct, final_expr, discarded_final } = .start,
+        stage: enum { start, statements, statement, uninhabited_statement, expanded, final_expr, discarded_final } = .start,
         saved_guard_frames: RuntimeDemandGuardFrameStack = undefined,
         lowered: LoweredStatements = .{ .items = &.{}, .len = 0, .termination = .none },
         index: usize = 0,
@@ -37689,17 +37826,10 @@ const BodyContext = struct {
         expanded: ExpandedPatternStatement = undefined,
         /// The binders an expanded stateful pattern statement reassigns. Owned.
         expanded_merge_binders: []MergeBinder = &.{},
-        recursive_binders: []BinderId = &.{},
-        recursive_locals: []DraftLocalId = &.{},
-        /// A recursive declaration of one binder, reserved before its value
-        /// lowers.
-        recursive_direct: ?RecursiveDirectDecl = null,
         /// The cell of the zero-branch match consuming a proven-uninhabited
         /// final value's scrutinee.
         final_wrap: ?DraftTypeCell = null,
     };
-
-    const RecursiveDirectDecl = struct { pat: DraftPatId, cell: DraftTypeCell };
 
     /// What a block produces after its statements.
     const BlockTail = union(enum) {
@@ -44175,8 +44305,8 @@ const BodyContext = struct {
 
     /// The local a materialized node reached again is read through. The
     /// first time, the node's expression moves to a new row bound to a
-    /// fresh local, with the statements it carries, and its original row,
-    /// which its first parent holds, becomes a read of that local. The let goes around the restore's
+    /// fresh local, and its original row, which its first parent holds,
+    /// becomes a read of that local. The let goes around the restore's
     /// result, or around the expression of the node binding the node reads,
     /// where every read of the node is in scope. Null for a node whose
     /// expression is a reservation another phase fills.
@@ -44189,7 +44319,6 @@ const BodyContext = struct {
         const local = try self.addLocalWithBinderCell(self.builder.symbols.fresh(), row.ty, null);
         const moved = try self.draft.addExprWithSource(row, self.draft.expr_locs.items[raw], self.draft.expr_regions.items[raw]);
         self.draft.expr_impossibility_proofs.set(@backingInt(moved), self.draft.expr_impossibility_proofs.get(raw));
-        if (self.draft.takeLeading(entry.expr)) |statements| try self.draft.setLeading(moved, statements);
         self.draft.exprs.items[raw] = .{ .ty = row.ty, .data = .{ .local = local } };
 
         const scope = self.currentConstRestoreScope();
@@ -44339,11 +44468,6 @@ const BodyContext = struct {
             .previous_same_address = previous,
             .free_read = self.draft.delivered_const_free_read,
         });
-        // An expression using `expr` as an operand takes the statements it
-        // carries (design.md "Operand Sequencing"), after which a second
-        // read could not bind them. A node that is part of a cycle carries
-        // the statement binding it, so it is bound before anything uses it.
-        if (self.exprCarriesStatements(expr)) _ = try self.bindMaterializedConstNode(@intCast(index));
     }
 
     /// The static-data candidate for `id` this restore already built, read
@@ -53029,6 +53153,7 @@ const BodyContext = struct {
             Common.invariant("static-data const context referenced a different ConstStore module");
         }
         if (self.constRestorationIsClosed() and
+            try self.builder.constNodeHasStableStaticDataRepresentation(store_view, node) and
             try self.builder.constNodeMayUseStaticDataCandidate(store_view, node))
         {
             const id = try self.draftStaticDataRequest(
@@ -53161,6 +53286,7 @@ const BodyContext = struct {
             Common.invariant("static-data const context referenced a different ConstStore module");
         }
         const candidate = self.constRestorationIsClosed() and
+            try self.builder.constNodeHasStableStaticDataRepresentation(store_view, node) and
             try self.builder.constNodeMayUseStaticDataCandidate(store_view, node);
         const value: DraftStaticDataCandidateValue = if (candidate and self.builder.storedAsImage(store_view, node))
             .stored
@@ -70781,10 +70907,6 @@ const BodyContext = struct {
         self.restoreSourceLocation(&task.statement_saved);
         self.allocator.free(task.expanded_merge_binders);
         task.expanded_merge_binders = &.{};
-        self.allocator.free(task.recursive_binders);
-        task.recursive_binders = &.{};
-        self.allocator.free(task.recursive_locals);
-        task.recursive_locals = &.{};
         if (task.stage != .start) {
             self.runtime_demand_guard_frames = task.saved_guard_frames;
             self.allocator.free(task.lowered.items);
@@ -70804,12 +70926,7 @@ const BodyContext = struct {
             },
             .statements => unreachable, // the statements stage is set only just before the statement loop below, which leaves through another stage
             .uninhabited_statement => {
-                const scrutinee = input.?.exprValue();
-                if (task.recursive_direct != null or task.recursive_binders.len != 0) {
-                    try self.finishUninhabitedRecursiveDecl(task, scrutinee);
-                } else {
-                    task.lowered.termination = .{ .uninhabited = scrutinee };
-                }
+                task.lowered.termination = .{ .uninhabited = input.?.exprValue() };
                 return self.beginBlockTail(task);
             },
             .statement => {
@@ -70820,28 +70937,6 @@ const BodyContext = struct {
                 try self.finishExpandedPatternStatement(task, input.?.exprValue());
                 const termination: StatementTermination = if (task.statement_diverges) .checked_control_transfer else .none;
                 if (!try self.finishBlockStatement(task, .{ .stmt = null, .termination = termination })) return self.beginBlockTail(task);
-                task.stage = .statements;
-            },
-            .recursive_direct => {
-                const saved_loc = self.builder.current_loc;
-                defer self.builder.current_loc = saved_loc;
-                const saved_region = self.builder.current_region;
-                defer self.builder.current_region = saved_region;
-                const region = self.view.bodies.statementRegion(task.statement);
-                self.builder.current_loc = try self.sourceLocFor(region);
-                self.builder.current_region = region;
-                const value = input.?.exprValue();
-                const direct = task.recursive_direct.?;
-                task.recursive_direct = null;
-                switch (direct.cell) {
-                    .sealed => |requested_ty| switch (self.exprTypeCell(value)) {
-                        .sealed => |produced_ty| self.assertSameType(requested_ty, produced_ty, "recursive declaration value produced a different sealed type"),
-                        .graph_node => Common.invariant("recursive declaration value produced a graph-backed type for a sealed request"),
-                    },
-                    .graph_node => |requested_node| try relateRequestComponent(self.graph, requested_node, try self.exprTypeCell(value).toGraphNode(self.graph)),
-                }
-                const stmt = try self.addStmt(.{ .let_ = .{ .pat = direct.pat, .value = value, .recursive = true } });
-                if (!try self.finishBlockStatement(task, .{ .stmt = stmt, .termination = .none })) return self.beginBlockTail(task);
                 task.stage = .statements;
             },
             .final_expr => return self.finishBlockFinal(task, input.?.exprValue()),
@@ -70887,17 +70982,9 @@ const BodyContext = struct {
             task.statement_start = task.lowered.len;
             task.statement_diverges = statement_diverges;
             if (!statement_diverges) {
-                // Typing a call drafts the functions among its arguments, so
-                // a recursive declaration's binders are in scope before
-                // anything reads its value's type.
-                try self.reserveRecursiveDecl(task);
                 if (try self.uninhabitedStatementScrutineeStep(statement)) |step| {
                     task.stage = .uninhabited_statement;
                     return step;
-                }
-                if (task.recursive_direct) |direct| {
-                    task.stage = .recursive_direct;
-                    return requestLowerChild(self, ExprSite.read(self.view.bodies.statement(statement).data.decl.expr), direct.cell);
                 }
             }
             if (try self.beginExpandedPatternStatement(task)) |step| {
@@ -71030,10 +71117,6 @@ const BodyContext = struct {
     fn finishBlockStatement(self: *BodyContext, task: *BlockTask, result: LoweredStatement) Allocator.Error!bool {
         self.restoreSourceLocation(&task.statement_saved);
         if (result.stmt) |stmt| try task.lowered.append(self.allocator, stmt);
-        if (task.recursive_binders.len != 0) {
-            if (!statementTerminationIsNone(result.termination)) Common.invariant("non-divergent recursive declaration terminated its block");
-            try self.finishRecursiveDeclStatement(task);
-        }
         {
             var timing_scope = BodyWorkTimingScope.begin(self.builder.timing, .reachability);
             defer timing_scope.end();
@@ -71140,132 +71223,6 @@ const BodyContext = struct {
             .none => true,
             .checked_control_transfer, .uninhabited => false,
         };
-    }
-
-    /// Reserve a recursive declaration's binders before anything types or
-    /// lowers its value: `recursive_direct` for one binder, and otherwise the
-    /// `recursive_binders` its statements bind. Any other statement reserves
-    /// nothing.
-    fn reserveRecursiveDecl(self: *BodyContext, task: *BlockTask) Allocator.Error!void {
-        const statement = self.view.bodies.statement(task.statement);
-        const decl = switch (statement.data) {
-            .decl => |decl| decl,
-            .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expr, .expect, .for_, .while_, .infinite_loop, .breakable_loop, .break_, .return_, .import_, .rejected_method_decl, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => return,
-        };
-        if (!self.view.bodies.declIsRecursive(task.statement) or self.statementDeclIsLocalProc(decl.pattern, decl.expr)) return;
-        const saved_loc = self.builder.current_loc;
-        defer self.builder.current_loc = saved_loc;
-        const saved_region = self.builder.current_region;
-        defer self.builder.current_region = saved_region;
-        self.builder.current_loc = try self.sourceLocFor(statement.source_region);
-        self.builder.current_region = statement.source_region;
-        const merge_binders: []MergeBinder = switch (checkedExpr(self.view, ExprSite.read(decl.expr)).data) {
-            .if_, .match_, .for_ => try self.stateMergeBinders(try self.exprStateMergeBinders(ExprSite.read(decl.expr))),
-            .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .hosted_lambda, .run_low_level, .row_coerce => try self.allocator.alloc(MergeBinder, 0),
-        };
-        defer self.allocator.free(merge_binders);
-        if (merge_binders.len == 0 and self.view.bodies.patternDataKind(decl.pattern) == .assign) {
-            const cell: DraftTypeCell = if (try self.graphFreeResultTypeForExpr(ExprSite.read(decl.expr))) |ty|
-                .{ .sealed = ty }
-            else
-                DraftTypeCell.fromGraphNode(try self.instNode(self.view.bodies.patternType(decl.pattern)));
-            task.recursive_direct = .{ .pat = try self.lowerShapeFreePatternAtCell(decl.pattern, cell), .cell = cell };
-            return;
-        }
-        var pattern_binders = std.ArrayList(BinderRestore).empty;
-        defer pattern_binders.deinit(self.allocator);
-        try self.savePatternBinders(decl.pattern, &pattern_binders);
-        task.recursive_binders = try self.allocator.alloc(BinderId, pattern_binders.items.len + merge_binders.len);
-        const binders = task.recursive_binders;
-        task.recursive_locals = try self.allocator.alloc(DraftLocalId, binders.len);
-        const recursive_locals = task.recursive_locals;
-        for (pattern_binders.items, 0..) |item, index| {
-            const cell = DraftTypeCell.fromGraphNode(try self.instNode(checkedBinderType(self.view, item.binder)));
-            const local = try self.addLocalWithBinderCell(self.builder.symbols.fresh(), cell, item.binder);
-            try self.bindLocalName(local, item.binder);
-            try self.binders.put(item.binder, local);
-            binders[index] = item.binder;
-            recursive_locals[index] = local;
-        }
-        // A reassigned `var` keeps its previous version while the value is
-        // lowered; only the statement's result version is recursive-bound.
-        for (merge_binders, pattern_binders.items.len..) |merge, index| {
-            const local = try self.addLocalWithBinderCell(self.builder.symbols.fresh(), merge.ty, merge.binder);
-            try self.bindLocalName(local, merge.binder);
-            binders[index] = merge.binder;
-            recursive_locals[index] = local;
-        }
-    }
-
-    /// End the block at a recursive declaration whose value, `scrutinee`, is
-    /// uninhabited. The functions in the value capture the binders, so the
-    /// binders are still bound, to a value no evaluation produces.
-    fn finishUninhabitedRecursiveDecl(self: *BodyContext, task: *BlockTask, scrutinee: DraftExprId) Allocator.Error!void {
-        const pat, const cell = if (task.recursive_direct) |direct| .{ direct.pat, direct.cell } else blk: {
-            const pats = try self.allocator.alloc(DraftPatId, task.recursive_locals.len);
-            defer self.allocator.free(pats);
-            const nodes = try self.graph.arena().alloc(NodeId, task.recursive_locals.len);
-            for (task.recursive_locals, pats, nodes) |local, *pat, *node| {
-                const cell = self.localTypeCell(local);
-                pat.* = try self.addPatWithTypeCell(cell, .{ .bind = local });
-                node.* = try cell.toGraphNode(self.graph);
-            }
-            const tuple_cell = DraftTypeCell.fromGraphNode(try self.graph.newNode(.{ .tuple = nodes }));
-            break :blk .{ try self.addPatWithTypeCell(tuple_cell, .{ .tuple = try self.addPatSpan(pats) }), tuple_cell };
-        };
-        try task.lowered.append(self.allocator, try self.addStmt(.{ .let_ = .{
-            .pat = pat,
-            .value = try self.zeroBranchMatchAtTypeCell(scrutinee, cell),
-            .recursive = true,
-        } }));
-        task.lowered.termination = .checked_control_transfer;
-    }
-
-    /// Wrap the initializer's ordinary statements in its recursive tuple binding.
-    fn finishRecursiveDeclStatement(self: *BodyContext, task: *BlockTask) Allocator.Error!void {
-        const saved_loc = self.builder.current_loc;
-        defer self.builder.current_loc = saved_loc;
-        const saved_region = self.builder.current_region;
-        defer self.builder.current_region = saved_region;
-        const region = self.view.bodies.statementRegion(task.statement);
-        self.builder.current_loc = try self.sourceLocFor(region);
-        self.builder.current_region = region;
-        const binders = task.recursive_binders;
-        const recursive_locals = task.recursive_locals;
-        defer {
-            self.allocator.free(task.recursive_binders);
-            task.recursive_binders = &.{};
-            self.allocator.free(task.recursive_locals);
-            task.recursive_locals = &.{};
-        }
-        const item_nodes = try self.graph.arena().alloc(NodeId, binders.len);
-        const items = try self.allocator.alloc(DraftExprId, binders.len);
-        defer self.allocator.free(items);
-        const pats = try self.allocator.alloc(DraftPatId, binders.len);
-        defer self.allocator.free(pats);
-        for (binders, recursive_locals, 0..) |binder, recursive_local, index| {
-            const bound = self.binders.get(binder) orelse
-                Common.invariant("recursive declaration lowering did not bind one of its binders");
-            const bound_cell = self.localTypeCell(bound);
-            const recursive_cell = self.localTypeCell(recursive_local);
-            item_nodes[index] = try bound_cell.toGraphNode(self.graph);
-            try relateRequestComponent(self.graph, try recursive_cell.toGraphNode(self.graph), item_nodes[index]);
-            items[index] = try self.addExprWithTypeCell(bound_cell, .{ .local = bound });
-            pats[index] = try self.addPatWithTypeCell(recursive_cell, .{ .bind = recursive_local });
-            try self.binders.put(binder, recursive_local);
-        }
-        const tuple_cell = DraftTypeCell.fromGraphNode(try self.graph.newNode(.{ .tuple = item_nodes }));
-        const tuple = try self.addExprWithTypeCell(tuple_cell, .{ .tuple = try self.addExprSpan(items) });
-        const value = try self.addExprWithTypeCell(tuple_cell, .{ .block = .{
-            .statements = try self.addStmtSpan(task.lowered.items[task.statement_start..task.lowered.len]),
-            .final_expr = tuple,
-        } });
-        task.lowered.len = task.statement_start;
-        try task.lowered.append(self.allocator, try self.addStmt(.{ .let_ = .{
-            .pat = try self.addPatWithTypeCell(tuple_cell, .{ .tuple = try self.addPatSpan(pats) }),
-            .value = value,
-            .recursive = true,
-        } }));
     }
 
     /// Start a pattern statement that binds several block statements, its

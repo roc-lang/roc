@@ -120,7 +120,7 @@ pub const Diagnostic = union(enum) {
     /// would hold a reference to itself.
     /// For example: `t = { call: |{}| t }` or `count = same(|n| count(n - 1))`.
     /// Checking reports it, once it knows whether the value is a function.
-    reference_cycle: struct {
+    recursive_value: struct {
         ident: Ident.Idx,
         /// The value's binder.
         pattern: Pattern.Idx,
@@ -594,7 +594,7 @@ pub const Diagnostic = union(enum) {
             .ident_not_in_scope => |d| d.region,
             .read_uninitialized_var => |d| d.region,
             .self_referential_definition => |d| d.region,
-            .reference_cycle => |d| d.region,
+            .recursive_value => |d| d.region,
             .circular_value_definition => |d| d.region,
             .local_reference_before_definition => |d| d.region,
             .mutually_recursive_local_definitions => |d| d.region,

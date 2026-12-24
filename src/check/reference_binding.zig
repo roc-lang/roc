@@ -183,7 +183,7 @@ pub fn source(env: *ModuleEnv, mapper: anytype) @TypeOf(mapper.*).Error!void {
                 .diag_ident_not_in_scope,
                 .diag_read_uninitialized_var,
                 .diag_self_referential_definition,
-                .diag_reference_cycle,
+                .diag_recursive_value,
                 .diag_circular_value_definition,
                 .diag_local_reference_before_definition,
                 .diag_mutually_recursive_local_definitions,

@@ -711,12 +711,6 @@ pub const SchemeUseRecord = extern struct {
         /// the platform solution owns this record, not an expression-use table.
         /// `slot_data` is the instantiated callable's raw type variable.
         platform_requirement,
-        /// A reference to a block-local value binding from inside that
-        /// binding's own value. Canonicalization rejects an eager
-        /// self-reference, so the reference is delayed through a function and
-        /// the binding is a recursive value. The record carries no evidence or
-        /// substitution.
-        recursive_value_reference,
         /// One body dispatch's per-use instantiation of its where-method
         /// signature. `slot_data` is the body's constraint callable and
         /// `scheme_root` is the pristine where-method signature callable.
@@ -2448,19 +2442,8 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
 
             break :blk report;
         },
-        .reference_cycle => |data| blk: {
-            const region_info = self.calcRegionInfo(data.region);
-            const ident_name = self.getIdent(data.ident);
-
-            var report = try Report.init(allocator, "Reference Cycle", "", .runtime_error, .source);
-            const owned_ident = try report.addOwnedString(ident_name);
-            try report.headline.addReflowingText("The value ");
-            try report.headline.addUnqualifiedSymbol(owned_ident);
-            try report.headline.addReflowingText(" is referenced by a function inside its own definition.");
-            try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
-
-            break :blk report;
-        },
+        // Checking reports it, once it knows whether the value is a function.
+        .recursive_value => base.invariant("canonicalization reported a recursive value itself", .{}),
         .circular_value_definition => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
             const ident_name = self.getIdent(data.ident);
@@ -5187,7 +5170,7 @@ pub fn visitSealHolders(self: *Self, visitor: anytype) void {
         visitor.rawVar(&use.scheme_root);
         switch (@as(SchemeUseRecord.Slot, @fromBackingInt(use.slot_kind))) {
             .nested_function_use, .dispatch_target, .recursive_dispatch_target, .platform_requirement, .where_method_use => visitor.rawVar(&use.slot_data),
-            .value_use, .shared_value_use, .recursive_reference, .recursive_value_reference => {},
+            .value_use, .shared_value_use, .recursive_reference => {},
         }
     }
     for (self.scheme_use_pairs.items()) |*pair| {

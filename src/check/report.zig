@@ -128,7 +128,7 @@ const EffectfulDefaultValue = problem_mod.EffectfulDefaultValue;
 const RecursiveDefaultValue = problem_mod.RecursiveDefaultValue;
 const CircularValueDefinition = problem_mod.CircularValueDefinition;
 const InvalidRecursion = problem_mod.InvalidRecursion;
-const ReferenceCycle = problem_mod.ReferenceCycle;
+const RecursiveValue = problem_mod.RecursiveValue;
 const LiteralDefaulted = problem_mod.LiteralDefaulted;
 
 // Generic errors
@@ -1207,7 +1207,7 @@ pub const ReportBuilder = struct {
             .recursive_default_value => |data| return self.buildRecursiveDefaultValueReport(data),
             .circular_value_definition => |data| return self.buildCircularValueDefinitionReport(data),
             .invalid_recursion => |data| return self.buildInvalidRecursionReport(data),
-            .reference_cycle => |data| return self.buildReferenceCycleReport(data),
+            .recursive_value => |data| return self.buildRecursiveValueReport(data),
             .literal_defaulted => |data| return self.buildLiteralDefaultedReport(data),
             .non_exhaustive_match => |data| return self.buildNonExhaustiveMatchReport(data),
             .non_exhaustive_destructure => |data| return self.buildNonExhaustiveDestructureReport(data),
@@ -4540,8 +4540,8 @@ pub const ReportBuilder = struct {
         try report.document.addLineBreak();
         try report.document.addReflowingText("Recursive functions must always be defined either at the top level or as plain lambdas.");
 
-        if (data.wrapping != .unavailable) {
-            const definition = self.source[data.definition.start.offset..data.definition.end.offset];
+        if (data.wrapping) |wrapping| {
+            const definition = self.source[wrapping.definition.start.offset..wrapping.definition.end.offset];
             // A definition of several lines is named rather than repeated.
             const elided = std.mem.findScalar(u8, definition, '\n') != null;
 
@@ -4549,8 +4549,8 @@ pub const ReportBuilder = struct {
             defer example.deinit(self.gpa);
             var arguments: std.ArrayList(u8) = .empty;
             defer arguments.deinit(self.gpa);
-            try self.appendUnusedArgumentNames(&arguments, data.arity);
-            const parenthesized = elided or data.wrapping == .parenthesized;
+            try self.appendUnusedArgumentNames(&arguments, wrapping.arity);
+            const parenthesized = elided or wrapping.parenthesize;
             try example.print(self.gpa, "{s} = |{s}| {s}{s}{s}({s})", .{
                 owned_ident,
                 arguments.items,
@@ -4562,7 +4562,7 @@ pub const ReportBuilder = struct {
 
             try report.document.addLineBreaks(2);
             try report.document.addAnnotated("Tip:", .underline);
-            try report.document.addReflowingText(switch (data.arity) {
+            try report.document.addReflowingText(switch (wrapping.arity) {
                 0 => " Wrap the definition in a lambda that calls it, like this:",
                 1 => " Wrap the definition in a lambda that passes its argument on, like this:",
                 else => " Wrap the definition in a lambda that passes its arguments on, like this:",

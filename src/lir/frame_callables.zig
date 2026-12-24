@@ -431,8 +431,6 @@ pub fn classifyUse(store: *const LirStore, stmt_id: CFStmtId, local: LocalId) Us
             .tag,
             .list,
             .box,
-            .slot_alloc,
-            .slot_store,
             .eq,
             .hash,
             .inspect,

@@ -791,7 +791,7 @@ test "NodeStore round trip - Diagnostics" {
     });
 
     try diagnostics.append(gpa, CIR.Diagnostic{
-        .reference_cycle = .{
+        .recursive_value = .{
             .ident = rand_ident_idx(),
             .pattern = rand_idx(CIR.Pattern.Idx),
             .region = rand_region(),

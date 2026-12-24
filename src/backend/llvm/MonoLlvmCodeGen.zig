@@ -4589,7 +4589,7 @@ pub const MonoLlvmCodeGen = struct {
                     // A dictionary's entry is called through the address
                     // its composition takes.
                     .dyn => |dyn_stmt| switch (self.store.stmtRow(dyn_stmt.data)) {
-                        .frame_alloc, .erased_slot, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
+                        .frame_alloc, .erased_slot, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
                     },
                     .init_uninitialized, .assign_ref, .assign_call_erased, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
                 }
@@ -13743,16 +13743,6 @@ pub const MonoLlvmCodeGen = struct {
                     elems,
                 });
             },
-            .slot_alloc => |s| _ = try self.callBoxyRuntime("roc_desc_slot_alloc", .void, &.{ ptr_ty, ptr_ty }, &.{
-                try self.wordValue(s.desc),
-                try self.targetAddress(target),
-            }),
-            .slot_store => |s| _ = try self.callBoxyRuntime("roc_desc_slot_store", .void, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty }, &.{
-                try self.wordValue(s.desc),
-                try self.bytesAddress(s.slot),
-                try self.bytesAddress(s.value),
-                try self.targetAddress(target),
-            }),
             .box => |b| _ = try self.callBoxyRuntime("roc_desc_build_box", .void, &.{ ptr_ty, ptr_ty, ptr_ty }, &.{
                 try self.wordValue(b.desc),
                 try self.targetAddress(target),

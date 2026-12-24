@@ -1895,8 +1895,6 @@ pub fn findOutcomeRefinement(
                 .tag,
                 .list,
                 .box,
-                .slot_alloc,
-                .slot_store,
                 .eq,
                 .hash,
                 .inspect,

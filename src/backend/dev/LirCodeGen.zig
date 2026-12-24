@@ -8800,7 +8800,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 unreachable; // a slot statement always has a target
                             try self.stack_alloca_slots.put(target, self.codegen.allocStackSlot(size));
                         },
-                        .frame_alloc, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
+                        .frame_alloc, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
                     },
                     .assign_ref,
                     .assign_literal,
@@ -19331,22 +19331,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try builder.addImmArg(@intCast(self.store.getLocalSpan(l.elems).len));
                     try builder.addLeaArg(frame_ptr, elems);
                     try self.callBoxyRuntime(&builder, "roc_desc_build_list");
-                    try self.finishTarget(dst_local, dst);
-                },
-                .slot_alloc => |s| {
-                    const dst = try self.dynTarget(dst_local);
-                    try self.addWordArg(&builder, s.desc);
-                    try addTargetArg(&builder, dst);
-                    try self.callBoxyRuntime(&builder, "roc_desc_slot_alloc");
-                    try self.finishTarget(dst_local, dst);
-                },
-                .slot_store => |s| {
-                    const dst = try self.dynTarget(dst_local);
-                    try self.addWordArg(&builder, s.desc);
-                    try self.addBytesArg(&builder, s.slot);
-                    try self.addBytesArg(&builder, s.value);
-                    try addTargetArg(&builder, dst);
-                    try self.callBoxyRuntime(&builder, "roc_desc_slot_store");
                     try self.finishTarget(dst_local, dst);
                 },
                 .box => |b| {

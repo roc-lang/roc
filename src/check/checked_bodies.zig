@@ -321,7 +321,6 @@ pub const StatementData = union(enum) {
     /// Which variant a statement's shape is, without its fields.
     pub const Kind = std.meta.Tag(@This());
 
-    /// A declaration (`declIsRecursive`).
     decl: struct { pattern: PatternId, expr: ExprId },
     /// A local function binding promoted to a procedure of its own.
     promoted_proc: struct { pattern: PatternId, expr: ExprId },
@@ -427,8 +426,6 @@ pub const Binder = struct {
     /// The binder of a promoted local procedure, which names a top-level
     /// procedure rather than a value of the body declaring it.
     is_promoted: bool,
-    /// Bound by a recursive value declaration.
-    recursive_value: bool,
 };
 
 /// The first node id of a module. Id zero is the node store's reserved node,
@@ -740,11 +737,6 @@ pub const CheckedBodies = struct {
     pub fn exprIsRetired(self: *const CheckedBodies, id: ExprId) bool {
         const refs = self.tables.refs orelse return false;
         return refs.exprIsRetired(id);
-    }
-
-    /// Whether a declaration statement binds a recursive value.
-    pub fn declIsRecursive(self: *const CheckedBodies, id: StatementId) bool {
-        return self.index().isRecursiveDecl(id);
     }
 
     pub fn externalSymbolName(self: *const CheckedBodies, ident: Ident.Idx) canonical.ExternalSymbolNameId {
@@ -1374,7 +1366,6 @@ pub const CheckedBodies = struct {
             .is_scheme_alias = module_index.isSchemeAlias(pattern_id),
             .destructured_alias = module_index.destructuredAliasDecl(pattern_id),
             .is_promoted = module_index.isPromotedPattern(pattern_id),
-            .recursive_value = module_index.isRecursiveBinder(pattern_id),
         };
     }
 

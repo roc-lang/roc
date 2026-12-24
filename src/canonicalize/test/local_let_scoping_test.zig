@@ -257,13 +257,13 @@ test "unfinished binding contexts restore after lambdas without rejecting old va
         if (diagnostic == .self_referential_definition) count += 1;
     }
     try testing.expectEqual(@as(usize, 1), count);
-    try testing.expectEqual(@as(usize, 1), rejectedReferenceCycles(&env));
+    try testing.expectEqual(@as(usize, 1), rejectedRecursiveValues(&env));
 }
 
-/// The number of references `source` rejects as reference cycles, which
+/// The number of references `source` rejects as recursive values, which
 /// checking reports. Canonicalizing must report nothing itself and leave no
 /// definition in progress.
-fn referenceCycleCount(source: []const u8) ScopingTestError!usize {
+fn recursiveValueCount(source: []const u8) ScopingTestError!usize {
     var env = try TestEnv.init(source);
     defer env.deinit();
     _ = try env.canonicalizeExpr();
@@ -272,19 +272,19 @@ fn referenceCycleCount(source: []const u8) ScopingTestError!usize {
     for (diagnostics) |diagnostic| std.debug.print("Unexpected {s} in:\n{s}\n", .{ @tagName(diagnostic), source });
     try testing.expectEqual(@as(usize, 0), diagnostics.len);
     try testing.expectEqual(@as(u32, 0), env.can.defining_bound_positions.count());
-    return rejectedReferenceCycles(&env);
+    return rejectedRecursiveValues(&env);
 }
 
-fn rejectedReferenceCycles(env: *const TestEnv) usize {
+fn rejectedRecursiveValues(env: *const TestEnv) usize {
     const nodes = &env.module_env.store.nodes;
     var count: usize = 0;
     for (0..nodes.len()) |raw| {
-        if (nodes.get(@fromBackingInt(@intCast(raw))).tag == .diag_reference_cycle) count += 1;
+        if (nodes.get(@fromBackingInt(@intCast(raw))).tag == .diag_recursive_value) count += 1;
     }
     return count;
 }
 
-test "reference cycle: a function inside a local value's definition refers to the value" {
+test "recursive value: a function inside a local value's definition refers to the value" {
     const Case = struct { source: []const u8, cycles: usize };
     const cases = [_]Case{
         // A record holding the function.
@@ -346,11 +346,11 @@ test "reference cycle: a function inside a local value's definition refers to th
     };
     for (cases) |case| {
         errdefer std.debug.print("in:\n{s}\n", .{case.source});
-        try testing.expectEqual(case.cycles, try referenceCycleCount(case.source));
+        try testing.expectEqual(case.cycles, try recursiveValueCount(case.source));
     }
 }
 
-test "reference cycle: recursive functions and references to finished values are accepted" {
+test "recursive value: recursive functions and references to finished values are accepted" {
     const sources = [_][]const u8{
         // Parentheses around a function change nothing.
         \\|n| {
@@ -376,6 +376,6 @@ test "reference cycle: recursive functions and references to finished values are
         ,
     };
     for (sources) |source| {
-        try testing.expectEqual(@as(usize, 0), try referenceCycleCount(source));
+        try testing.expectEqual(@as(usize, 0), try recursiveValueCount(source));
     }
 }

@@ -209,9 +209,6 @@ pub const Task = union(enum) {
     /// A loop whose pattern checking rejected, its iterable evaluated:
     /// crash as the iterator dispatch that cannot run, or as rejected code.
     rejected_for: static_dispatch.IteratorForPlanId,
-    /// Fill the slots of a recursive value declaration's binders, once the
-    /// declaration's pattern bound them.
-    fill_recursive_slots: PatternId,
     /// Continue emitting at `hole`.
     resume_at: CFStmtId,
     finish_field_access: ExprId,
@@ -253,9 +250,8 @@ pub const Task = union(enum) {
     finish_restore_tag: struct { ty: TypeId, name: types.NameId, count: u32 },
     /// Pop the slots of a stored list's items and push the list's.
     finish_static_list: struct { ty: TypeId, count: u32, capacity: u64 },
-    /// Pop the restored payload of a stored box and give the box's slot,
-    /// reserved before its payload was restored, the payload as its child.
-    fill_static_box: LIR.StaticDataId,
+    /// Pop the slot of a stored box's payload and push the box's.
+    finish_static_box: struct { ty: TypeId },
     remember_static_value: lower.Program.StoredValueKey,
     /// Record the slot on top of `Builder.static_parts` as the stored
     /// value's, leaving it there.
@@ -777,10 +773,6 @@ pub const Builder = struct {
     /// side at one of its uses, innermost last. Each is a generalized scope
     /// nested inside the worker's own scopes.
     alias_scopes: AliasScopes = .{},
-    /// The slot of each recursive value binder in scope (design.md
-    /// "Recursive values"): a `Box` of a one-item tuple holding the value,
-    /// which callables capture in place of the value.
-    recursive_slots: collections.DenseMapUnmanaged(BinderId, LocalId) = .empty,
     /// What each lambda this body declares captured where it was declared:
     /// a `var`'s value then, whatever the `var` holds where the procedure is
     /// later used.
@@ -1117,7 +1109,6 @@ pub const Builder = struct {
         self.frame_locals.deinit(self.allocator);
         self.binders.deinit(self.allocator);
         self.alias_scopes.deinit(self.allocator);
-        self.recursive_slots.deinit(self.allocator);
         self.declared_captures.deinit(self.allocator);
         self.root_thunks.deinit(self.allocator);
         self.type_descs.deinit(self.allocator);
@@ -2875,18 +2866,7 @@ pub const Builder = struct {
         }
         if (captured_words != 0 and self.table_local == null) try self.beginTable(capture_values[worker.capture_types.len]);
         defer if (capture_count != 0) self.allocator.free(capture_values);
-        for (worker.captures, worker.capture_types, 0..) |capture, capture_ty, index| {
-            const binder = capture.pattern;
-            if (self.bodies().binder(binder).recursive_value) {
-                // A recursive value's slot: the value is read from it on
-                // entry, and the slot stays in scope for the callables this
-                // body builds that capture the binder too.
-                try self.recursive_slots.put(self.allocator, binder, capture_values[index]);
-                try self.binders.put(self.allocator, binder, try self.readRecursiveSlot(capture_values[index], capture_ty));
-            } else {
-                try self.binders.put(self.allocator, binder, capture_values[index]);
-            }
-        }
+        for (worker.captures, 0..) |capture, index| try self.binders.put(self.allocator, capture.pattern, capture_values[index]);
 
         // The argument record.
         var args: std.ArrayList(LocalId) = .empty;
@@ -2943,14 +2923,7 @@ pub const Builder = struct {
         for (worker.captures, worker.capture_types) |capture, capture_ty| {
             const param = try self.localOf(capture_ty, .param);
             try args.append(self.allocator, param);
-            const binder = capture.pattern;
-            if (self.bodies().binder(binder).recursive_value) {
-                // A recursive value's slot, as `lowerLambdaBody` binds one.
-                try self.recursive_slots.put(self.allocator, binder, param);
-                try self.binders.put(self.allocator, binder, try self.readRecursiveSlot(param, capture_ty));
-            } else {
-                try self.binders.put(self.allocator, binder, param);
-            }
+            try self.binders.put(self.allocator, capture.pattern, param);
         }
         if (lambda.args.len != worker.params.len) invariant("a lambda's arity differs from its type");
         const params_start = args.items.len;
@@ -4019,7 +3992,6 @@ pub const Builder = struct {
             .set_reuse_available => |available| self.reuse_available = available,
             .reuse_after_join => |join| self.reuse_available = self.reuse_at_joins.get(join) orelse invariant("an if or match join has no recorded reuse availability"),
             .loop_test => |loop| try self.loopTest(loop.body, loop.head, loop.exit),
-            .fill_recursive_slots => |pattern| try self.fillRecursiveSlots(pattern),
             .rejected_for => |plan_id| {
                 _ = self.popValue();
                 const plan = self.view.view.static_dispatch_plans.iterator_for_plans.items()[@backingInt(plan_id)];
@@ -4189,11 +4161,7 @@ pub const Builder = struct {
                 try self.finishStaticParts(restore.ty, restore.count, .{ .tag = @intCast(variant) });
             },
             .finish_static_list => |value| try self.finishStaticParts(value.ty, value.count, .{ .list = value.capacity }),
-            .fill_static_box => |slot| {
-                const children = try self.allocator.dupe(LIR.StaticDataId, &.{self.popStaticPart()});
-                self.program.result.static_data_values.items[@backingInt(slot)].parts.?.children = children;
-                try self.static_parts.append(self.allocator, slot);
-            },
+            .finish_static_box => |value| try self.finishStaticParts(value.ty, 1, .box),
             .remember_static_value => |key| {
                 const value = self.popValue();
                 try self.program.stored_value_slots.put(self.allocator, key, try self.constantSlot(value));
@@ -6982,7 +6950,7 @@ pub const Builder = struct {
         const fn_ty = try self.program.converter().convert(self.module, closure_ty, env);
         const capture_types = try self.allocator.alloc(TypeId, captures.len);
         defer self.allocator.free(capture_types);
-        for (captures, capture_types) |capture, *capture_ty| capture_ty.* = try self.capturedType(capture.pattern, try self.program.converter().convert(self.module, self.bodies().patternType(capture.pattern), env));
+        for (captures, capture_types) |capture, *capture_ty| capture_ty.* = try self.program.converter().convert(self.module, self.bodies().patternType(capture.pattern), env);
         return try self.program.lambdaWorker(outer, lambda_expr, captures, capture_types, fn_ty, own, null);
     }
 
@@ -7066,108 +7034,7 @@ pub const Builder = struct {
                 invariant("a local procedure built from a declaration context captures a value that is not a local procedure");
             return try self.localProcValue(local);
         }
-        return self.capturedValue(capture.pattern) orelse invariant("a local procedure's capture is not visible where the procedure is used");
-    }
-
-    /// The type a callable captures `pattern`'s binder at: its value's type
-    /// `ty`, or for a recursive value, the slot's.
-    fn capturedType(self: *Builder, pattern: PatternId, ty: TypeId) Allocator.Error!TypeId {
-        if (!self.bodies().binder(pattern).recursive_value) return ty;
-        return try self.recursiveSlotType(ty);
-    }
-
-    /// What a callable captures for `pattern`'s binder: its value, or for a
-    /// recursive value, its slot.
-    fn capturedValue(self: *Builder, pattern: PatternId) ?LocalId {
-        if (self.bodies().binder(pattern).recursive_value) return self.recursive_slots.get(pattern);
-        return self.binders.get(pattern);
-    }
-
-    /// The slot type of a recursive value of type `ty`: a `Box` of the
-    /// one-item tuple holding it.
-    fn recursiveSlotType(self: *Builder, ty: TypeId) Allocator.Error!TypeId {
-        return try self.program.store.intern(.{ .box = try self.program.store.intern(.{ .tuple = &.{ty} }) });
-    }
-
-    /// The value the recursive value slot `slot` (of type `slot_ty`) holds,
-    /// read with the worker's captures (`emitCaptureRead`).
-    fn readRecursiveSlot(self: *Builder, slot: LocalId, slot_ty: TypeId) Allocator.Error!LocalId {
-        const tuple_ty = switch (self.program.store.get(slot_ty)) {
-            .box => |payload| payload,
-            .primitive, .empty_record, .record, .tuple, .tag_union, .list, .nominal, .function, .variable => invariant("a recursive value's slot is not a box"),
-        };
-        const value_ty = self.program.store.span(switch (self.program.store.get(tuple_ty)) {
-            .tuple => |items| items,
-            .primitive, .empty_record, .record, .tag_union, .list, .box, .nominal, .function, .variable => invariant("a recursive value's slot does not hold a tuple"),
-        })[0];
-        const payload = try self.localOf(tuple_ty, .view);
-        try self.emitCaptureRead(.{ .dyn = .{ .target = payload, .data = try self.store.addStmtRow(LIR.DynOp, .{ .box_payload_addr = .{ .box = slot, .desc = try self.descOf(tuple_ty) } }), .next = undefined } });
-        const value = try self.localOf(value_ty, .view);
-        try self.emitCaptureRead(.{ .dyn = .{ .target = value, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = payload, .desc = try self.descOf(tuple_ty), .field_index = .{ .immediate = 0 } } }), .next = undefined } });
-        return value;
-    }
-
-    /// The recursive value binders `pattern` binds.
-    fn recursiveBinders(self: *Builder, pattern: PatternId, out: *std.ArrayList(BinderId)) Allocator.Error!void {
-        var stack: std.ArrayList(PatternId) = .empty;
-        defer stack.deinit(self.allocator);
-        try stack.append(self.allocator, pattern);
-        while (stack.pop()) |current| {
-            switch (self.bodies().patternDataKind(current)) {
-                .assign => if (self.bodies().binder(current).recursive_value) try out.append(self.allocator, current),
-                .as => {
-                    const as = self.bodies().patternDataOf(current, .as);
-                    if (self.bodies().binder(current).recursive_value) try out.append(self.allocator, current);
-                    try stack.append(self.allocator, as.pattern);
-                },
-                .applied_tag => try stack.appendSlice(self.allocator, self.bodies().patternDataOf(current, .applied_tag).args),
-                .nominal => try stack.append(self.allocator, self.bodies().patternDataOf(current, .nominal).backing_pattern),
-                .record_destructure => for (self.bodies().patternDataOf(current, .record_destructure)) |destruct| try stack.append(self.allocator, self.bodies().recordDestructPattern(destruct)),
-                .list => {
-                    const list = self.bodies().patternDataOf(current, .list);
-                    try stack.appendSlice(self.allocator, list.patterns);
-                    if (list.rest) |rest| if (rest.pattern) |sub| try stack.append(self.allocator, sub);
-                },
-                .tuple => try stack.appendSlice(self.allocator, self.bodies().patternDataOf(current, .tuple)),
-                .numeral_literal, .str_literal, .str_interpolation, .underscore, .runtime_error => {},
-            }
-        }
-    }
-
-    /// Allocate a zeroed slot for each recursive value binder `pattern`
-    /// binds.
-    fn allocRecursiveSlots(self: *Builder, pattern: PatternId) Allocator.Error!void {
-        var binders: std.ArrayList(BinderId) = .empty;
-        defer binders.deinit(self.allocator);
-        try self.recursiveBinders(pattern, &binders);
-        for (binders.items) |binder| {
-            const value_ty = try self.patternType(binder);
-            const slot_ty = try self.recursiveSlotType(value_ty);
-            const tuple_ty = try self.program.store.intern(.{ .tuple = &.{value_ty} });
-            const slot = try self.localOf(slot_ty, .frame);
-            try self.emitDyn(slot, .{ .slot_alloc = .{ .desc = try self.descOf(tuple_ty) } });
-            try self.recursive_slots.put(self.allocator, binder, slot);
-        }
-    }
-
-    /// Store each recursive value binder's value, now bound, in its slot.
-    fn fillRecursiveSlots(self: *Builder, pattern: PatternId) Allocator.Error!void {
-        var binders: std.ArrayList(BinderId) = .empty;
-        defer binders.deinit(self.allocator);
-        try self.recursiveBinders(pattern, &binders);
-        for (binders.items) |binder| {
-            const value = self.binders.get(binder) orelse invariant("a recursive value's binder was not bound by its declaration");
-            const value_ty = try self.patternType(binder);
-            const tuple_ty = try self.program.store.intern(.{ .tuple = &.{value_ty} });
-            const tuple = try self.buildStruct(tuple_ty, &.{value});
-            const filled = try self.localOf(try self.recursiveSlotType(value_ty), .frame);
-            try self.emitDyn(filled, .{ .slot_store = .{
-                .slot = self.recursive_slots.get(binder).?,
-                .value = tuple,
-                .desc = try self.descOf(tuple_ty),
-            } });
-            try self.recursive_slots.put(self.allocator, binder, filled);
-        }
+        return self.binders.get(capture.pattern) orelse invariant("a local procedure's capture is not visible where the procedure is used");
     }
 
     /// The function value of a local procedure: the closure its declaration
@@ -7837,20 +7704,8 @@ pub const Builder = struct {
                     .box => |payload| payload,
                     .primitive, .empty_record, .record, .tuple, .tag_union, .list, .nominal, .function, .variable => invariant("a stored box restored at a non-Box type"),
                 };
-                const value_layout = try self.program.layouts.layoutOf(raw_ty);
-                if (self.program.result.layouts.getLayout(value_layout).tag == .erased_callable) {
-                    // Box(function) has the callable's own representation,
-                    // with no second allocation or pointer around it: the
-                    // box's slot is its payload's.
-                    try self.push(.{ .remember_static_part = key });
-                } else {
-                    // A recursive value's functions capture the box holding
-                    // it (`recursiveSlotType`), so restoring the payload can
-                    // reach this box again: its slot is known first.
-                    const slot = try self.staticPartsSlot(value_layout, .box, &.{});
-                    try self.program.stored_value_slots.put(self.allocator, key, slot);
-                    try self.push(.{ .fill_static_box = slot });
-                }
+                try self.push(.{ .remember_static_part = key });
+                try self.push(.{ .finish_static_box = .{ .ty = raw_ty } });
                 try self.push(.{ .restore_part = .{ .source = source, .node = child, .ty = payload } });
             },
             .tuple, .record => |children| {
@@ -7962,8 +7817,7 @@ pub const Builder = struct {
         const capture_types = try self.allocator.alloc(TypeId, captures.len);
         defer self.allocator.free(capture_types);
         for (captures, capture_types) |capture, *capture_ty| {
-            const value_ty = try self.program.converter().convert(owner.module, owner_view.bodies().patternType(capture.pattern), generic);
-            capture_ty.* = if (owner_view.bodies().binder(capture.pattern).recursive_value) try self.recursiveSlotType(value_ty) else value_ty;
+            capture_ty.* = try self.program.converter().convert(owner.module, owner_view.bodies().patternType(capture.pattern), generic);
         }
         return try self.program.lambdaWorker(owner_worker, lambda_expr, captures, capture_types, generic_fn, own, null);
     }
@@ -8032,6 +7886,10 @@ pub const Builder = struct {
         if (parts.len < count) invariant("a stored value's restore left fewer static data slots than the value has parts");
         const first = parts.len - count;
         const value_layout = try self.program.layouts.layoutOf(ty);
+        // Box(function) has the callable's own representation, with no
+        // second allocation or pointer around it: the box's slot is its
+        // payload's.
+        if (kind == .box and self.program.result.layouts.getLayout(value_layout).tag == .erased_callable) return;
         const slot = try self.staticPartsSlot(value_layout, kind, parts[first..]);
         self.static_parts.shrinkRetainingCapacity(first);
         try self.static_parts.append(self.allocator, slot);
@@ -9882,7 +9740,7 @@ pub const Builder = struct {
                         // must remain an explicit operation.
                         if (dyn.desc != self.store.localDyn(result).?.desc) return false;
                     },
-                    .frame_alloc, .erased_slot, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record_update, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .closure, .view, .adapt => return false,
+                    .frame_alloc, .erased_slot, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record_update, .list, .box, .eq, .hash, .inspect, .closure, .view, .adapt => return false,
                 }
                 op.target = result;
             },
@@ -10525,8 +10383,8 @@ pub const Builder = struct {
         errdefer self.allocator.free(capture_types);
         const values = try self.program.arena.allocator().alloc(LocalId, captures.len);
         for (captures, capture_types, values) |capture, *capture_ty, *value| {
-            capture_ty.* = try self.capturedType(capture.pattern, try self.patternType(capture.pattern));
-            value.* = self.capturedValue(capture.pattern) orelse invariant("a closure captured a binder this body never bound");
+            capture_ty.* = try self.patternType(capture.pattern);
+            value.* = self.binders.get(capture.pattern) orelse invariant("a closure captured a binder this body never bound");
         }
         try self.declared_captures.put(self.allocator, lambda_expr, values);
         return .{
@@ -11966,16 +11824,6 @@ pub const Builder = struct {
                 if (self.bodies().exprDataKind(decl.expr) == .anno_only) return;
                 // A local procedure only direct calls reach binds no value.
                 if (try self.declareDirectLocalProc(decl.expr)) return;
-                // A recursive value's binders get slots before its value is
-                // built, which the callables in the value capture, and the
-                // slots are filled once the value is bound. A value that
-                // diverges binds nothing, so its slots are never filled.
-                if (self.bodies().declIsRecursive(stmt_id)) {
-                    try self.allocRecursiveSlots(decl.pattern);
-                    if (!try self.bodies().exprDiverges(decl.expr, self.inlineExpectMode())) {
-                        try self.push(.{ .fill_recursive_slots = decl.pattern });
-                    }
-                }
                 // A scheme alias with a generalized scheme binds nothing:
                 // each use lowers its right-hand side at the use's
                 // instantiation (`lowerAliasUse`). A scheme with no variable
