@@ -5838,15 +5838,15 @@ pub const DeferredConstraintCheck = struct {
     waiting_epoch: u32 = 0,
     /// Evidence from the last drain that put the entry back without relating
     /// any types. Either wait may start a skippable prefix of the queue.
-    retained: enum { none, unchanged_target, flex } = .none,
+    retained: union(enum) {
+        none,
+        unchanged_target,
+        flex,
+        plain_decision: PlainWait,
+    } = .none,
     /// Set on an obligation waiting for the boundary of the definition that
     /// built the plain record or tag union it calls a method on.
     waiting_on_plain_decision: bool = false,
-    /// For an obligation waiting on a plain decision, the generation of the
-    /// type store's watched classes (`Store.watchedClassGeneration`) under
-    /// which every class its wait depends on is watched, or zero when they
-    /// are not. While the generation is unchanged it would wait again.
-    plain_wait_generation: u64 = 0,
     /// The checker relation that queued this obligation; the problems its
     /// resolution records belong to that relation (`problem.RelationOwner`).
     relation_owner: problem_mod.RelationOwner = .none,
@@ -5857,6 +5857,19 @@ pub const DeferredConstraintCheck = struct {
     region: base.Region = base.Region.zero(),
 
     pub const SafeList = MkSafeList(@This());
+
+    /// What a wait for a plain decision was read under.
+    pub const PlainWait = struct {
+        /// The watch generation (`types.Store.watchedClassGeneration`) of the
+        /// types it was read from.
+        generation: u64,
+        /// How many watched tails had been quantified
+        /// (`types.Store.watchedTailsQuantified`).
+        tails_quantified: u64,
+        /// The checker's bound on the ranks of undecided tails
+        /// (`Check.plainDecisionBound`). The wait holds under any higher one.
+        bound: u32,
+    };
 };
 
 const MismatchHandling = union(enum) {

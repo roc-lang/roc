@@ -536,7 +536,7 @@ method's result as part of a bigger tag union of its own:
 
 ```roc
 parse_or_skip : a, Bool -> [BadNum, Fine, Skipped] where [a.parse : a -> [BadNum, Fine]]
-parse_or_skip = |x, skip| if skip Skipped else x.parse()
+parse_or_skip = |x, skip| if (skip) Skipped else x.parse()
 ```
 
 That works when the tag union is the method's whole return type. When it's inside another type,

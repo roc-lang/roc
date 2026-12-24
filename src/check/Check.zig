@@ -1048,6 +1048,10 @@ implicit_parse_requests: std.ArrayListUnmanaged(ImplicitParseRequest) = .empty,
 /// Tracks bindings whose defining expression is known erroneous and whose
 /// subsequent local lookups must therefore become explicit runtime errors.
 erroneous_value_patterns: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty,
+/// The size of `erroneous_value_patterns` when the erroneous-use sweep last
+/// ran. The set only grows, so an equal size means every use of a name in it
+/// is retired.
+erroneous_patterns_swept: usize = 0,
 /// The value each name was bound from, for the names that bind nothing when
 /// that value is erroneous: an unannotated local assignment's own name, every
 /// name a local destructure binds, every name a `match` branch pattern binds
@@ -2200,6 +2204,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .implicit_parse_mode = .lexical,
     .implicit_parse_requests = .frame_partitioned,
     .erroneous_value_patterns = .settled,
+    .erroneous_patterns_swept = .settled,
     .binder_source_exprs = .keyed,
     .binder_source_path = .scratch,
     .relation_owner = .lexical,
@@ -9232,19 +9237,19 @@ const Env = struct {
     /// env's clean prefix has accounted for.
     clean_log_cursor: usize = 0,
     clean_generation: u64 = 0,
-    /// How many leading deferred entries are parked: each waits for its
-    /// receiver to stop being flexible, or for a plain decision, and the
-    /// types that say so are watched, so a drain leaves the prefix in place
-    /// until one changes. No entry's use has linking or settling left, and
-    /// each callable keeps the owner it was parked with.
+    /// A prefix left in place while each entry still waits for its receiver:
+    /// the receiver is flexible, or its methods wait for a definition's
+    /// boundary (`waitsForPlainDecision`), and each callable keeps the owner
+    /// it was parked with, whose use is linked and settled, or keeps none.
     parked_len: usize = 0,
     parked_generation: u64 = 0,
     parked_use_changes: u64 = 0,
     parked_settled_count: usize = 0,
-    /// The first parked entry that waits for a plain decision, and one past
-    /// the last. Both are meaningful below `parked_len` alone.
-    parked_plain_start: usize = std.math.maxInt(usize),
-    parked_plain_end: usize = 0,
+    /// How many leading parked entries have a flexible receiver, and what the
+    /// rest were parked under (`DeferredConstraintCheck.PlainWait`).
+    parked_flex_len: usize = 0,
+    parked_plain_bound: u32 = 0,
+    parked_tails_quantified: u64 = 0,
     /// Clean-prefix positions by the triggers that may change their entries:
     /// `clean_index` holds the first link of each trigger's chain through
     /// `clean_links`, so forgetting the prefix clears two flat tables rather
@@ -9291,7 +9296,12 @@ const Env = struct {
     /// Entries at `len` and beyond moved or left the queue.
     fn truncateClean(self: *Env, len: usize) void {
         if (len < self.clean_len) self.clean_len = len;
+        self.truncateParked(len);
+    }
+
+    fn truncateParked(self: *Env, len: usize) void {
         self.parked_len = @min(self.parked_len, len);
+        self.parked_flex_len = @min(self.parked_flex_len, len);
     }
 
     /// Resets internal state of env and set rank to generalized
@@ -9304,7 +9314,7 @@ const Env = struct {
         try self.var_pool.ensureRanksThrough(to);
         self.deferred_static_dispatch_constraints.clearRetainingCapacity();
         self.clearClean();
-        self.parked_len = 0;
+        self.truncateParked(0);
     }
 
     fn rank(self: *const Env) Rank {
@@ -10640,6 +10650,8 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
     const TagRowTail = struct { row: Var, tail: Var, repeats: bool };
     var tag_row_tails: std.ArrayListUnmanaged(TagRowTail) = .empty;
     defer tag_row_tails.deinit(self.gpa);
+    var mixed_tails: std.ArrayListUnmanaged(Var) = .empty;
+    defer mixed_tails.deinit(self.gpa);
 
     for (row_roots.items) |row_root| {
         seen_names.clearRetainingCapacity();
@@ -10739,6 +10751,7 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
             self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.types.actual_var = tag_row.row;
             self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.actual_region = self.getRegionAt(tag_row.row);
             try invalid_rows.append(self.gpa, tag_row.row);
+            try mixed_tails.append(self.gpa, tag_row.tail);
         } else if (tag_row.repeats) {
             try repeating_rows.append(self.gpa, tag_row.row);
         }
@@ -10769,6 +10782,31 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
     for (invalid_rows.items) |row_root| {
         try self.types.setVarContent(row_root, .err);
     }
+    for (mixed_tails.items) |tail| try self.dropRequirementsOnErroneousRows(tail);
+}
+
+/// Drop each requirement the row variable `tail` states on a tag union that
+/// was rejected because `tail` also ends a record
+/// (`validateSettledValueRows`). The union is no type, so nothing can supply
+/// the method it required; the requirements on the records `tail` ends stay.
+fn dropRequirementsOnErroneousRows(self: *Self, tail: Var) Allocator.Error!void {
+    const content = self.types.resolveVar(tail).desc.content;
+    const range = contentConstraintRange(content) orelse return;
+    var kept: std.ArrayListUnmanaged(StaticDispatchConstraint) = .empty;
+    defer kept.deinit(self.gpa);
+    for (self.types.sliceStaticDispatchConstraints(range)) |constraint| {
+        if (constraint.openRowValue()) |value| {
+            if (self.types.resolveVar(value).desc.content == .err) continue;
+        }
+        try kept.append(self.gpa, constraint);
+    }
+    if (kept.items.len == range.len()) return;
+    const kept_range = try self.types.appendStaticDispatchConstraints(kept.items);
+    try self.types.setVarContent(tail, switch (content) {
+        .rigid => |rigid| .{ .rigid = rigid.withConstraints(kept_range) },
+        .flex => |flex| .{ .flex = flex.withConstraints(kept_range) },
+        .alias, .structure, .field_presence, .err => unreachable, // only a type variable holds requirements
+    });
 }
 
 /// design.md "Row Union Normalization", for the rows a nominal application
@@ -11763,37 +11801,176 @@ fn retireCodeReachingRejectedCycles(self: *Self, rejected: []const Var) Allocato
             (if (reaching.isSet(nodeSlot(expr_idx))) .some(expr_idx) else .none)
         else
             .none;
-        const recorded = try self.erroneous_statements.getOrPut(self.gpa, statement);
-        if (!recorded.found_existing) recorded.value_ptr.* = value;
-        // A rejected statement binds nothing, so the erroneous-use sweep
-        // retires every use of its binders.
-        const view = self.cir.store.statementView(statement);
-        switch (self.cir.store.statementKind(statement)) {
-            .s_decl => try self.poisonPatternBindings(view.s_decl.get(.pattern)),
-            .s_var => try self.poisonPatternBindings(view.s_var.get(.pattern_idx)),
-            .s_for => try self.poisonPatternBindings(view.s_for.get(.patt)),
-            .s_var_uninitialized,
-            .s_reassign,
-            .s_dbg,
-            .s_expr,
-            .s_expect,
-            .s_while,
-            .s_infinite_loop,
-            .s_breakable_loop,
-            .s_return,
-            .s_crash,
-            .s_break,
-            .s_import,
-            .s_alias_decl,
-            .s_nominal_decl,
-            .s_where_alias_decl,
-            .s_type_anno,
-            .s_type_var_alias,
-            .s_runtime_error,
-            => {},
-        }
+        try self.rejectStatement(statement, value);
     }
 }
+
+/// Retire every expression and statement whose checked types still reach an
+/// error once each rejection has retired what it owns. Post-check lowering
+/// instantiates the type of every expression and pattern it lowers, so code
+/// whose types reach an error has no lowering whichever relation made the
+/// error (design.md "Every Rejection Is Explicit Recovery"). A store that has
+/// never held an error does nothing here.
+///
+/// - An expression whose own type, or whose call or dispatch type, reaches an
+///   error is an erroneous value. It evaluates its operands before the first
+///   erroneous one, then crashes.
+/// - A `match` or `for` whose branch or loop pattern reaches one reads a value
+///   of that type, so it is retired the same way.
+/// - A statement binding a pattern whose type reaches one binds nothing.
+fn retireCodeReachingErrors(self: *Self) Allocator.Error!void {
+    if (!self.types.mayContainErrorState()) return;
+    const tags = self.cir.store.nodes.field(.tag);
+    var reach = RejectedCycleReach.init(self);
+    reach.follow_requirements = true;
+    defer reach.deinit();
+    {
+        self.closed_walk_seen.beginTraversal();
+        defer self.closed_walk_seen.endTraversal();
+        for (tags[CIR.Node.first_idx..], CIR.Node.first_idx..) |tag, node_slot| {
+            if (tag == .malformed) continue;
+            _ = try self.visitRejectedCycleNodeRoots(tag, node_slot, &reach);
+        }
+    }
+    if (reach.errors.items.len == 0) return;
+    try reach.markReaching(reach.errors.items);
+    reach.mode = .query;
+
+    var reaching = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, @intCast(self.cir.store.nodes.len()));
+    defer reaching.deinit(self.gpa);
+    for (tags[CIR.Node.first_idx..], CIR.Node.first_idx..) |tag, node_slot| {
+        if (tag == .malformed) continue;
+        reach.reached = false;
+        _ = try self.visitRejectedCycleNodeRoots(tag, node_slot, &reach);
+        if (reach.reached) reaching.set(node_slot);
+    }
+
+    var retired: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
+    defer retired.deinit(self.gpa);
+    var patterns: ErroneousPatternChild = .{ .reaching = &reaching };
+    for (tags[CIR.Node.first_idx..], CIR.Node.first_idx..) |tag, node_slot| {
+        if (!isExprNodeTag(tag)) continue;
+        const expr_idx: CIR.Expr.Idx = @fromBackingInt(@as(u32, @intCast(node_slot)));
+        const kind = self.cir.store.exprKind(expr_idx);
+        // A declaration the host or nothing implements has no body to
+        // retire, and what else is wrong with it is still reported.
+        if (kind == .e_runtime_error or kind == .e_anno_only or kind == .e_hosted_lambda) continue;
+        if (self.cir.store.exprAs(expr_idx, .e_block)) |block| {
+            for (self.cir.store.sliceStatements(block.stmts)) |statement| {
+                if (self.cir.expectSlotDeclUnit(statement) != null) continue;
+                patterns.found = false;
+                try self.visitStatementChildren(statement, &patterns);
+                if (patterns.found) try self.retireStatementReachingError(statement, &reaching);
+            }
+        }
+        var erroneous = reaching.isSet(node_slot);
+        if (!erroneous and (kind == .e_match or kind == .e_for)) {
+            patterns.found = false;
+            try self.visitExprChildren(expr_idx, &patterns);
+            erroneous = patterns.found;
+        }
+        if (!erroneous) continue;
+        self.call_operand_type_error_exprs.items[nodeSlot(expr_idx)] = true;
+        if (self.cir.blockIsExpectValueCapture(expr_idx)) continue;
+        if (self.erroneous_value_exprs.contains(expr_idx)) continue;
+        try self.markErroneousValueExpr(expr_idx);
+        try retired.append(self.gpa, expr_idx);
+    }
+    // Every reaching operand is marked above.
+    for (retired.items) |expr_idx| try self.recordRejectedCycleOperandSequence(expr_idx, &reaching);
+}
+
+/// Reject a statement: the erroneous-value sweep (`poisonErroneousValueExprs`)
+/// replaces it with a runtime error, which evaluates `value`, the statement's
+/// own value expression, when there is one that crashes. A rejected statement
+/// binds nothing, so the erroneous-use sweep retires every use of the names it
+/// binds. Every statement rejection goes through here, so none leaves a use of
+/// a name nothing binds.
+fn rejectStatement(self: *Self, statement: CIR.Statement.Idx, value: collections.OptionalId(CIR.Expr.Idx)) Allocator.Error!void {
+    const recorded = try self.erroneous_statements.getOrPut(self.gpa, statement);
+    if (!recorded.found_existing or value.get() != null) recorded.value_ptr.* = value;
+    try self.poisonRejectedStatementBinders(statement);
+}
+
+/// Mark every name a rejected reassignment introduces as binding nothing. A
+/// destructuring reassignment (`(word, $index) = pair`) can introduce names
+/// beside the variables it reassigns. A variable it reassigns keeps the value
+/// it held, which code before the reassignment reads; its binder is the node
+/// its own declaration made, so it lies outside the reassignment's pattern.
+fn poisonReassignmentBinders(self: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!void {
+    // A pattern that is a lone variable introduces nothing.
+    if (self.cir.store.patternKind(pattern) == .var_assign) return;
+    const region = self.cir.store.getPatternRegion(pattern);
+    var bindings = std.ArrayList(PatternBinding).empty;
+    defer bindings.deinit(self.gpa);
+    try self.collectPatternBindings(pattern, &bindings);
+    for (bindings.items) |binding| {
+        const binder = self.cir.store.getPatternRegion(binding.pattern_idx);
+        if (binder.start.offset < region.start.offset or binder.end.offset > region.end.offset) continue;
+        try self.markErroneousValuePattern(binding.pattern_idx);
+    }
+}
+
+/// Mark every name a rejected statement binds as binding nothing.
+fn poisonRejectedStatementBinders(self: *Self, statement: CIR.Statement.Idx) Allocator.Error!void {
+    const view = self.cir.store.statementView(statement);
+    switch (self.cir.store.statementKind(statement)) {
+        .s_decl => try self.poisonPatternBindings(view.s_decl.get(.pattern)),
+        .s_var => try self.poisonPatternBindings(view.s_var.get(.pattern_idx)),
+        .s_for => try self.poisonPatternBindings(view.s_for.get(.patt)),
+        .s_var_uninitialized => try self.poisonPatternBindings(view.s_var_uninitialized.get(.pattern_idx)),
+        .s_reassign => try self.poisonReassignmentBinders(view.s_reassign.get(.pattern_idx)),
+        .s_dbg,
+        .s_expr,
+        .s_expect,
+        .s_while,
+        .s_infinite_loop,
+        .s_breakable_loop,
+        .s_return,
+        .s_crash,
+        .s_break,
+        .s_import,
+        .s_alias_decl,
+        .s_nominal_decl,
+        .s_where_alias_decl,
+        .s_type_anno,
+        .s_type_var_alias,
+        .s_runtime_error,
+        => {},
+    }
+}
+
+/// Reject a statement binding a pattern whose type reaches an error
+/// (`retireCodeReachingErrors`). Its binders bind nothing.
+fn retireStatementReachingError(
+    self: *Self,
+    statement: CIR.Statement.Idx,
+    reaching: *const std.DynamicBitSetUnmanaged,
+) Allocator.Error!void {
+    if (self.erroneous_statements.contains(statement)) return;
+    const value: collections.OptionalId(CIR.Expr.Idx) = if (self.statementValueExpr(statement)) |expr_idx|
+        (if (reaching.isSet(nodeSlot(expr_idx)) or self.cir.store.exprKind(expr_idx) == .e_runtime_error) .some(expr_idx) else .none)
+    else
+        .none;
+    try self.rejectStatement(statement, value);
+}
+
+/// Whether a pattern that is a direct child of a node reaches an error
+/// (`retireCodeReachingErrors`).
+const ErroneousPatternChild = struct {
+    reaching: *const std.DynamicBitSetUnmanaged,
+    found: bool = false,
+
+    fn expr(_: *ErroneousPatternChild, _: CIR.Expr.Idx) Allocator.Error!void {}
+
+    fn boundPattern(self: *ErroneousPatternChild, pattern: CIR.Pattern.Idx) Allocator.Error!void {
+        if (self.reaching.isSet(nodeSlot(pattern))) self.found = true;
+    }
+
+    fn reassignTarget(self: *ErroneousPatternChild, pattern: CIR.Pattern.Idx) Allocator.Error!void {
+        if (self.reaching.isSet(nodeSlot(pattern))) self.found = true;
+    }
+};
 
 /// `recordRetiredOperandSequence` for an expression
 /// `retireCodeReachingRejectedCycles` retires. A name whose type reaches a
@@ -11966,6 +12143,12 @@ const RejectedCycleReach = struct {
     edges: std.ArrayListUnmanaged(struct { parent: Var, next: u32 }) = .empty,
     /// The resolved variables that reach a rejected variable.
     reaches: collections.DenseMap(Var, void),
+    /// The collected variables whose own content is an error: `.err`, or an
+    /// application of an invalid nominal declaration.
+    errors: std.ArrayListUnmanaged(Var) = .empty,
+    /// Whether a type variable reaches the signatures its method requirements
+    /// state.
+    follow_requirements: bool = false,
 
     const no_edge = std.math.maxInt(u32);
 
@@ -11980,6 +12163,7 @@ const RejectedCycleReach = struct {
     fn deinit(self: *RejectedCycleReach) void {
         self.last_edge.deinit();
         self.edges.deinit(self.checker.gpa);
+        self.errors.deinit(self.checker.gpa);
         self.reaches.deinit();
     }
 
@@ -12008,14 +12192,20 @@ const RejectedCycleReach = struct {
             const parent = stack.pop().?;
             if (try visitOnce(&checker.closed_walk_seen, parent)) continue;
             switch (types.resolveVar(parent).desc.content) {
-                .err, .flex, .rigid, .field_presence => {},
+                .err => try self.errors.append(checker.gpa, parent),
+                .field_presence => {},
+                .flex => |flex| try self.requirements(parent, flex.constraints),
+                .rigid => |rigid| try self.requirements(parent, rigid.constraints),
                 .alias => |alias| {
                     try self.child(parent, types.getAliasBackingVar(alias));
                     for (types.sliceAliasArgs(alias)) |arg| try self.child(parent, arg);
                 },
                 .structure => |flat_type| switch (flat_type) {
                     .tuple => |tuple| for (types.sliceVars(tuple.elems)) |elem| try self.child(parent, elem),
-                    .nominal_type => |nominal| for (types.sliceNominalArgs(nominal)) |arg| try self.child(parent, arg),
+                    .nominal_type => |nominal| {
+                        if (types.nominalDeclIsInvalid(nominal)) try self.errors.append(checker.gpa, parent);
+                        for (types.sliceNominalArgs(nominal)) |arg| try self.child(parent, arg);
+                    },
                     .fn_pure, .fn_effectful, .fn_unbound => |func| {
                         for (types.sliceVars(func.args)) |arg| try self.child(parent, arg);
                         try self.child(parent, func.ret);
@@ -12039,6 +12229,14 @@ const RejectedCycleReach = struct {
                 },
             }
         }
+    }
+
+    /// Lowering instantiates a type variable's method requirements with it,
+    /// so an error in one is an error in the variable. A rejected cycle is not
+    /// followed into them: `varContainsError`, which decides those, is not.
+    fn requirements(self: *RejectedCycleReach, parent: Var, range: StaticDispatchConstraint.SafeList.Range) Allocator.Error!void {
+        if (!self.follow_requirements) return;
+        for (self.checker.types.sliceStaticDispatchConstraints(range)) |constraint| try self.child(parent, constraint.fn_var);
     }
 
     /// Record the edge from `parent` to `child_var`, reversed, and walk it.
@@ -12461,8 +12659,7 @@ fn checkBindingRootsForInfiniteTypes(
         if (!try self.checkForInfiniteType(CIR.Pattern.Idx, root.pattern, reported, rejected)) continue;
         const initialized = root.initialized orelse continue;
         try self.erroneous_value_exprs.put(self.gpa, initialized.expr, {});
-        try self.erroneous_statements.put(self.gpa, initialized.statement, .some(initialized.expr));
-        try self.poisonPatternBindings(root.pattern);
+        try self.rejectStatement(initialized.statement, .some(initialized.expr));
     }
     for (0..self.cir.all_defs.span.len) |def_offset| {
         const def_idx = self.cir.store.defAt(self.cir.all_defs, def_offset);
@@ -20726,21 +20923,6 @@ fn poisonPatternBindings(self: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!
     }
 }
 
-/// Poison the names a rejected reassignment binds for the first time, such as
-/// `count` in `(count, $x) = $x.f()`. The rejected statement is retired, so
-/// those names are bound nowhere and every use of them must be retired too. A
-/// `var` the pattern reassigns keeps its earlier binding and value.
-fn poisonReassignIntroducedBindings(self: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!void {
-    var bindings = std.ArrayList(PatternBinding).empty;
-    defer bindings.deinit(self.gpa);
-    try self.collectPatternBindings(pattern, &bindings);
-    for (bindings.items) |binding| {
-        if (self.cir.store.patternKind(binding.pattern_idx) != .var_assign) {
-            try self.markErroneousValuePattern(binding.pattern_idx);
-        }
-    }
-}
-
 /// Reject the construct that owns a pattern which a judgment made after the
 /// pattern was checked rejected: a literal pattern whose conversion fails, or
 /// a record destructure whose binder relation fails. Such a judgment can run
@@ -20770,15 +20952,11 @@ fn rejectPatternFailureOwner(self: *Self, owner: CIR.Node.Idx) Allocator.Error!v
     // The remaining producer-owned contexts are binding and loop statements.
     // The statement binds nothing and is replaced with a runtime error.
     const stmt_idx: CIR.Statement.Idx = @fromBackingInt(@intCast(@backingInt(owner)));
-    const pattern = switch (self.cir.store.statementKind(stmt_idx)) {
-        .s_decl => self.cir.store.statementView(stmt_idx).s_decl.get(.pattern),
-        inline .s_var, .s_var_uninitialized, .s_reassign => |kind| @field(self.cir.store.statementView(stmt_idx), @tagName(kind)).get(.pattern_idx),
-        .s_for => self.cir.store.statementView(stmt_idx).s_for.get(.patt),
+    switch (self.cir.store.statementKind(stmt_idx)) {
+        .s_decl, .s_var, .s_var_uninitialized, .s_reassign, .s_for => {},
         .s_crash, .s_dbg, .s_expr, .s_expect, .s_while, .s_infinite_loop, .s_breakable_loop, .s_break, .s_return, .s_import, .s_alias_decl, .s_nominal_decl, .s_where_alias_decl, .s_type_anno, .s_type_var_alias, .s_runtime_error => unreachable, // pattern-failure owners that are not expressions or defs are binding or loop statements
-    };
-    try self.poisonPatternBindings(pattern);
-    const recorded = try self.erroneous_statements.getOrPut(self.gpa, stmt_idx);
-    if (!recorded.found_existing) recorded.value_ptr.* = .none;
+    }
+    try self.rejectStatement(stmt_idx, .none);
 }
 
 /// Retire a top-level definition whose pattern was rejected. The binders keep
@@ -38129,8 +38307,7 @@ fn startStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *S
                         // initializer to type it either, the declaration
                         // binds nothing: its binders are erroneous and the
                         // statement becomes an explicit runtime error.
-                        try self.poisonPatternBindings(var_stmt.pattern_idx);
-                        try self.erroneous_statements.put(self.gpa, stmt_idx, .none);
+                        try self.rejectStatement(stmt_idx, .none);
                     } else {
                         _ = try self.unifyInContext(annotation_var, var_pattern_var, env, .type_annotation);
                     }
@@ -38297,8 +38474,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
 
             if (decl_pattern_result.isProblem() or self.types.resolveVar(decl_expr_var).desc.content == .err) {
                 try self.markErroneousValueExpr(decl_stmt.expr);
-                try self.erroneous_statements.put(self.gpa, stmt_idx, .some(decl_stmt.expr));
-                try self.poisonPatternBindings(decl_stmt.pattern);
+                try self.rejectStatement(stmt_idx, .some(decl_stmt.expr));
             }
 
             if (decl_pattern_result.isEstablished()) {
@@ -38419,8 +38595,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             // statement's (`call_operand_type_error_exprs`).
             if (self.call_operand_type_error_exprs.items[nodeSlot(reassign.expr)]) {
                 try self.markErroneousValueExpr(reassign.expr);
-                try self.erroneous_statements.put(self.gpa, stmt_idx, .some(reassign.expr));
-                try self.poisonReassignIntroducedBindings(reassign.pattern_idx);
+                try self.rejectStatement(stmt_idx, .some(reassign.expr));
                 try self.markErroneous(stmt_var);
                 return .done;
             }
@@ -38439,8 +38614,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
 
             if (reassign_pattern_result.isProblem()) {
                 try self.markErroneousValueExpr(reassign.expr);
-                try self.erroneous_statements.put(self.gpa, stmt_idx, .some(reassign.expr));
-                try self.poisonReassignIntroducedBindings(reassign.pattern_idx);
+                try self.rejectStatement(stmt_idx, .some(reassign.expr));
             }
 
             _ = try self.unify(stmt_var, reassign_expr_var, env);
@@ -38497,7 +38671,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             // the expression's erroneous type.
             if (self.call_operand_type_error_exprs.items[nodeSlot(expr.expr)]) {
                 try self.markErroneousValueExpr(expr.expr);
-                try self.erroneous_statements.put(self.gpa, stmt_idx, .some(expr.expr));
+                try self.rejectStatement(stmt_idx, .some(expr.expr));
                 try self.markErroneous(stmt_var);
                 return .done;
             }
@@ -38539,7 +38713,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             // becomes the evaluation of the operand's runtime error.
             if (self.call_operand_type_error_exprs.items[nodeSlot(expr.expr)]) {
                 try self.markErroneousValueExpr(expr.expr);
-                try self.erroneous_statements.put(self.gpa, stmt_idx, .some(expr.expr));
+                try self.rejectStatement(stmt_idx, .some(expr.expr));
                 try self.markErroneous(stmt_var);
                 return .done;
             }
@@ -47253,6 +47427,7 @@ fn evaluatedLambda(self: *const Self, expr: CIR.Expr.Idx) ?@FieldType(CIR.Expr, 
 }
 
 fn poisonErroneousValueUses(self: *Self) Allocator.Error!void {
+    self.erroneous_patterns_swept = self.erroneous_value_patterns.count();
     // Mismatch poisoning is the only way a use's own occurrence becomes
     // erroneous, and it always reports a type problem, so a module without
     // problems has no occurrence to retire.
@@ -47302,10 +47477,7 @@ fn retireForLoopsOverLateRejectedIterables(self: *Self) Allocator.Error!void {
         // statement that evaluates it.
         try self.erroneous_value_exprs.put(self.gpa, loop.iterable, {});
         switch (loop.owner) {
-            .statement => |stmt_idx| {
-                const recorded = try self.erroneous_statements.getOrPut(self.gpa, stmt_idx);
-                if (!recorded.found_existing) recorded.value_ptr.* = .some(loop.iterable);
-            },
+            .statement => |stmt_idx| try self.rejectStatement(stmt_idx, .some(loop.iterable)),
             .expr => |expr_idx| {
                 if (self.cir.store.exprKind(expr_idx) == .e_runtime_error) continue;
                 const diagnostic_idx = try self.cir.addDiagnostic(.{ .erroneous_value_expr = .{
@@ -47352,8 +47524,7 @@ fn retireConsumersOfLateErroneousOperands(self: *Self) Allocator.Error!void {
                     continue;
                 }
                 try self.markErroneousValueExpr(statement.operand);
-                const recorded = try self.erroneous_statements.getOrPut(self.gpa, statement.statement);
-                if (!recorded.found_existing) recorded.value_ptr.* = .some(statement.operand);
+                try self.rejectStatement(statement.statement, .some(statement.operand));
             },
         }
         _ = self.late_rejectable_operand_consumers.swapRemove(index);
@@ -47432,8 +47603,15 @@ fn retireErroneousExpectCaptures(self: *Self) Allocator.Error!void {
 
 fn poisonErroneousValueExprs(self: *Self) Allocator.Error!void {
     try self.retireErroneousExpectCaptures();
+    try self.retireCodeReachingErrors();
     try self.retireForLoopsOverLateRejectedIterables();
-    try self.retireConsumersOfLateErroneousOperands();
+    while (true) {
+        try self.retireConsumersOfLateErroneousOperands();
+        // A rejection above can leave names binding nothing. Retiring their
+        // uses can leave another consumer with an erroneous operand.
+        if (self.erroneous_value_patterns.count() == self.erroneous_patterns_swept) break;
+        try self.poisonErroneousValueUses();
+    }
     try self.endEvaluatedOperandsAtLateErroneousOperands();
 
     var rejected_defs = self.rejected_destructure_defs.iterator();
@@ -52685,7 +52863,7 @@ fn settleBoundaryLocalDerivedCodecRecords(
     defer open_in_interface.deinit(self.gpa);
 
     // A flex receiver contains no record fields or extensions to settle.
-    for (env.deferred_static_dispatch_constraints.items()[self.parkedFlexPrefix(env)..]) |deferred| {
+    for (env.deferred_static_dispatch_constraints.items()[self.unchangedFlexPrefix(env)..]) |deferred| {
         const codec_constraint = for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |constraint| {
             if (self.staticDispatchConstraintIsInactive(constraint)) continue;
             if (constraint.fn_name.eql(self.cir.idents.parser_for) or
@@ -53253,10 +53431,10 @@ fn dischargedDispatchRelationCount(
 /// `checkStaticDispatchConstraints` pass can make progress (it re-defers only
 /// still-flex receivers; every other receiver is consumed: fired or errored).
 fn anyDeferredDispatchReceiverResolved(self: *Self, env: *Env) Allocator.Error!bool {
-    for (env.deferred_static_dispatch_constraints.items()[self.parkedPrefix(env)..]) |deferred| {
+    for (env.deferred_static_dispatch_constraints.items()[self.unchangedParkedPrefix(env)..]) |deferred| {
         if (self.types.resolveVar(deferred.var_).desc.content == .flex) continue;
         if (deferred.waiting_on_target_def or deferred.waiting_on_repeated_state) continue;
-        if (try self.plainWaitUnchanged(deferred)) continue;
+        if (self.plainWaitUnchanged(deferred)) continue;
         if (deferred.waiting_on_plain_decision and try self.waitsForPlainDecision(deferred.constraints, deferred.var_)) continue;
         if (try self.deferredConstraintWaitsOnDerivedCodec(.parse, deferred)) continue;
         if (try self.deferredConstraintWaitsOnDerivedCodec(.encode, deferred)) continue;
@@ -60713,10 +60891,10 @@ test "issue 13308: a retained flex dispatch wakes for its own receiver or callab
         .constraints = range,
     }, .current_group);
     try checker.checkStaticDispatchConstraintsFrom(&env, false, 0);
-    try std.testing.expectEqual(1, checker.parkedPrefix(&env));
+    try std.testing.expectEqual(1, checker.unchangedParkedPrefix(&env));
     // Quantifying a receiver does not itself select a method.
     try checker.types.setDescRank(checker.types.resolveDescIdx(receiver), .generalized);
-    try std.testing.expectEqual(1, checker.parkedPrefix(&env));
+    try std.testing.expectEqual(1, checker.unchangedParkedPrefix(&env));
 
     // A discarded probe must not leave a stale answer in either direction.
     const shape = try checker.types.freshFromContent(.{ .structure = .empty_record });
@@ -60728,7 +60906,7 @@ test "issue 13308: a retained flex dispatch wakes for its own receiver or callab
     checker.types.endProbeNo(&mark);
     try std.testing.expect(!try checker.anyDeferredDispatchReceiverResolved(&env));
     try checker.checkStaticDispatchConstraintsFrom(&env, false, 0);
-    try std.testing.expectEqual(1, checker.parkedPrefix(&env));
+    try std.testing.expectEqual(1, checker.unchangedParkedPrefix(&env));
 
     // A newly owning use must run its own replay/link checks before another
     // flex wait can be skipped. No receiver changed this time.
@@ -60736,23 +60914,23 @@ test "issue 13308: a retained flex dispatch wakes for its own receiver or callab
     next_use.state = .pending;
     try checker.use_instances.append(checker.gpa, next_use);
     try checker.setUseOwner(fn_var, use_idx + 1);
-    try std.testing.expectEqual(0, checker.parkedPrefix(&env));
+    try std.testing.expectEqual(0, checker.unchangedParkedPrefix(&env));
     try checker.extendParkedPrefix(&env);
-    try std.testing.expectEqual(0, checker.parkedPrefix(&env));
+    try std.testing.expectEqual(0, checker.unchangedParkedPrefix(&env));
 
     // Settling the same callable in a sibling entry consumes this entry,
     // even though its receiver never left the flex class.
     checker.use_instances.items[use_idx + 1].state = .settled;
     try checker.extendParkedPrefix(&env);
-    try std.testing.expectEqual(1, checker.parkedPrefix(&env));
+    try std.testing.expectEqual(1, checker.unchangedParkedPrefix(&env));
     try checker.settled_static_dispatch_failure_exprs.put(checker.gpa, fn_var, .none);
     try checker.checkStaticDispatchConstraintsFrom(&env, false, 0);
     try std.testing.expectEqual(0, env.deferred_static_dispatch_constraints.items().len);
 }
 
-test "a comparison waiting for a plain decision is parked until what it waits for changes" {
+test "a method call on an undecided tag union waits until what it waits for changes" {
     const TestEnv = @import("test/TestEnv.zig");
-    const Change = enum { none, unrelated, quantify_tail, commit_tail, fill_tail, end_row, own_callable };
+    const Change = enum { none, unrelated, unrelated_elem, quantify_tail, commit_tail, fill_tail, end_receiver, own_callable, decide, decide_inner };
     for (std.enums.values(Change)) |change| {
         var module = try TestEnv.initOpen("Parked", "value = {}");
         defer module.deinit();
@@ -60760,14 +60938,19 @@ test "a comparison waiting for a plain decision is parked until what it waits fo
         checker.deciding_plain_rank = null;
         var env = try Env.init(checker.gpa, .outermost);
         defer env.deinit(checker.gpa);
-        // A pair of a plain row variable and a tag union that ends in an
+        // A pair of a type variable and a tag union that ends in an
         // uncommitted tail: the comparison waits for the tail alone.
         const unrelated = try checker.fresh(&env, Region.zero());
-        const row = try checker.fresh(&env, Region.zero());
+        const elem = try checker.fresh(&env, Region.zero());
         const tail = try checker.freshFromContent(.{ .structure = .empty_tag_union }, &env, Region.zero());
         try checker.types.markUncommittedTagTail(tail);
-        const elems = try checker.types.appendVars(&.{ row, tail });
-        const receiver = try checker.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = elems } } }, &env, Region.zero());
+        const row = try checker.freshFromContent(.{ .structure = .{ .tag_union = .{
+            .tags = try checker.types.appendTags(&.{}),
+            .ext = tail,
+        } } }, &env, Region.zero());
+        const receiver = try checker.freshFromContent(.{ .structure = .{ .tuple = .{
+            .elems = try checker.types.appendVars(&.{ elem, row }),
+        } } }, &env, Region.zero());
         const fn_var = try checker.fresh(&env, Region.zero());
         const range = try checker.types.appendStaticDispatchConstraints(&.{.{
             .fn_var = fn_var,
@@ -60776,9 +60959,11 @@ test "a comparison waiting for a plain decision is parked until what it waits fo
         }});
         try checker.enqueueDeferredDispatchConstraint(&env, .{ .var_ = receiver, .constraints = range }, .current_group);
         try checker.checkStaticDispatchConstraintsFrom(&env, false, 0);
-        try std.testing.expectEqual(1, checker.parkedPrefix(&env));
-        // Its receiver holds data, so a consumer of flexible waits visits it.
-        try std.testing.expectEqual(0, checker.parkedFlexPrefix(&env));
+        try std.testing.expectEqual(1, env.deferred_static_dispatch_constraints.items().len);
+        try std.testing.expectEqual(1, checker.unchangedParkedPrefix(&env));
+        // The receiver is known, so only a pass that decides methods may skip it.
+        try std.testing.expectEqual(0, checker.unchangedFlexPrefix(&env));
+        try std.testing.expect(!try checker.anyDeferredDispatchReceiverResolved(&env));
 
         // Leaving it in place still tells the boundary it has a decision.
         checker.plain_decisions_waiting = false;
@@ -60788,137 +60973,121 @@ test "a comparison waiting for a plain decision is parked until what it waits fo
         switch (change) {
             .none => {},
             .unrelated => try checker.types.setVarContent(unrelated, .{ .structure = .empty_record }),
-            .quantify_tail => try checker.types.setDescRank(checker.types.resolveDescIdx(tail), .generalized),
+            .unrelated_elem => try checker.types.setVarContent(elem, .{ .structure = .empty_record }),
+            .quantify_tail => try checker.types.quantifyClass(checker.types.resolveDescIdx(tail)),
             .commit_tail => try checker.types.commitUncommittedTagTail(tail),
             .fill_tail => try checker.types.setVarContent(tail, .{ .structure = .empty_record }),
-            .end_row => try checker.types.setVarContent(receiver, .err),
+            .end_receiver => try checker.types.setVarContent(receiver, .err),
             .own_callable => try checker.setUseOwner(fn_var, 0),
+            .decide => checker.deciding_plain_rank = .outermost,
+            .decide_inner => checker.deciding_plain_rank = Rank.outermost.next(),
         }
-        try std.testing.expectEqual(@as(usize, switch (change) {
-            .none, .unrelated => 1,
-            .quantify_tail, .commit_tail, .fill_tail, .end_row, .own_callable => 0,
-        }), checker.parkedPrefix(&env));
+        const entry = env.deferred_static_dispatch_constraints.items()[0];
+        const parked: usize, const waits = switch (change) {
+            .none, .unrelated, .unrelated_elem => .{ 1, true },
+            // A visit has use work to do, and then finds the same wait.
+            .own_callable => .{ 0, true },
+            .quantify_tail, .commit_tail, .fill_tail, .end_receiver, .decide, .decide_inner => .{ 0, false },
+        };
+        try std.testing.expectEqual(parked, checker.unchangedParkedPrefix(&env));
+        try std.testing.expectEqual(waits, checker.plainWaitUnchanged(entry));
 
-        // A boundary deciding plain methods visits every entry that waits.
-        checker.deciding_plain_rank = .outermost;
-        try std.testing.expectEqual(0, checker.parkedPrefix(&env));
+        // A boundary inside the tail's definition leaves the tail undecided,
+        // and so does everything after that boundary.
+        if (change == .decide_inner) {
+            try checker.checkStaticDispatchConstraintsFrom(&env, false, 0);
+            try std.testing.expectEqual(1, checker.unchangedParkedPrefix(&env));
+            checker.deciding_plain_rank = null;
+            try std.testing.expectEqual(1, checker.unchangedParkedPrefix(&env));
+        }
     }
 }
 
-/// How many leading deferred entries of `env` a drain would retain again
-/// exactly as they are (design.md "Frozen Scheme Relations Keep Enclosing
-/// Variables Monomorphic").
-fn parkedPrefix(self: *const Self, env: *const Env) usize {
-    // While a boundary decides plain methods, whether an entry waits for a
-    // plain decision depends on that boundary's rank.
-    if (self.deciding_plain_rank != null) return self.parkedFlexPrefix(env);
-    return if (env.parked_generation == self.types.watchedClassGeneration() and
-        env.parked_use_changes == self.use_owner_changes and
-        env.parked_settled_count == self.settled_static_dispatch_failure_exprs.count())
-        env.parked_len
-    else
-        0;
+/// How many leading deferred entries still wait exactly as the pass that
+/// parked them left them.
+fn unchangedParkedPrefix(self: *const Self, env: *const Env) usize {
+    if (env.parked_generation != self.types.watchedClassGeneration() or
+        env.parked_use_changes != self.use_owner_changes or
+        env.parked_settled_count != self.settled_static_dispatch_failure_exprs.count()) return 0;
+    const plain_wait = self.types.watchedTailsQuantified() == env.parked_tails_quantified and
+        self.plainDecisionBound() >= env.parked_plain_bound;
+    return if (plain_wait) env.parked_len else env.parked_flex_len;
 }
 
-/// How many leading deferred entries of `env` are parked on a flexible
-/// receiver.
-fn parkedFlexPrefix(self: *const Self, env: *const Env) usize {
-    return if (env.parked_generation == self.types.watchedClassGeneration() and
-        env.parked_use_changes == self.use_owner_changes and
-        env.parked_settled_count == self.settled_static_dispatch_failure_exprs.count())
-        @min(env.parked_len, env.parked_plain_start)
-    else
-        0;
+/// How many leading deferred entries are parked on a still-flexible receiver.
+fn unchangedFlexPrefix(self: *const Self, env: *const Env) usize {
+    return @min(self.unchangedParkedPrefix(env), env.parked_flex_len);
 }
 
-/// Park the entries that continue `env`'s parked prefix. A parked entry must
-/// need no use linking, whole-use settling or dispatch. Every indexed relation
-/// still has its exact position and ownership, so all other queue consumers
-/// (including failure attribution) see the live queue.
+/// A stable prefix must need no use linking, whole-use settling or dispatch.
+/// Every indexed relation still has its exact position and ownership, so all
+/// other queue consumers (including failure attribution) see the live queue.
 fn extendParkedPrefix(self: *Self, env: *Env) Allocator.Error!void {
     if (self.settling_use != null or self.probe_depth != 0) return;
-    env.parked_len = self.parkedPrefix(env);
-    if (env.parked_plain_start >= env.parked_len) {
-        env.parked_plain_start = std.math.maxInt(usize);
-        env.parked_plain_end = 0;
-    }
+    env.truncateParked(self.unchangedParkedPrefix(env));
     env.parked_generation = self.types.watchedClassGeneration();
     env.parked_use_changes = self.use_owner_changes;
     env.parked_settled_count = self.settled_static_dispatch_failure_exprs.count();
+    env.parked_plain_bound = self.plainDecisionBound();
+    env.parked_tails_quantified = self.types.watchedTailsQuantified();
     for (env.deferred_static_dispatch_constraints.items()[env.parked_len..]) |entry| {
-        if (entry.waiting_on_target_def) return;
-        const constraints = self.types.sliceStaticDispatchConstraints(entry.constraints);
-        var owner: ?u32 = null;
-        var unowned_end: u32 = 0;
-        for (constraints) |constraint| {
-            if (self.settled_static_dispatch_failure_exprs.contains(constraint.fn_var)) return;
-            const idx = self.use_instance_by_fn_var.get(constraint.fn_var) orelse {
-                unowned_end = @max(unowned_end, @backingInt(constraint.fn_var) + 1);
-                continue;
-            };
-            if (owner != null and owner != idx) return;
-            owner = idx;
+        if (entry.waiting_on_target_def) break;
+        const waits_on_flex = switch (entry.retained) {
+            .none, .unchanged_target => break,
+            .flex => true,
+            .plain_decision => if (self.plainWaitUnchanged(entry)) false else break,
+        };
+        const receiver = self.types.resolveVarWord(entry.var_);
+        if (waits_on_flex and receiver.word.kind != .flex) break;
+        switch (self.entryUseWork(entry)) {
+            .some => break,
+            .none_owned => {},
+            .none_unowned => for (self.types.sliceStaticDispatchConstraints(entry.constraints)) |constraint| {
+                self.parked_unowned_end = @max(self.parked_unowned_end, @backingInt(constraint.fn_var) + 1);
+            },
         }
-        if (owner) |idx| {
-            const use = self.use_instances.items[idx];
-            if (unowned_end != 0 or use.state != .settled or !use.deferred_linked) return;
-        }
-        if (entry.retained == .flex) {
-            const receiver = self.types.resolveVarWord(entry.var_);
-            if (receiver.word.kind != .flex) return;
+        if (waits_on_flex) {
             try self.types.watchClass(receiver.desc_idx);
-        } else {
-            if (!try self.plainWaitUnchanged(entry)) return;
-            env.parked_plain_start = @min(env.parked_plain_start, env.parked_len);
-            env.parked_plain_end = env.parked_len + 1;
+            if (env.parked_flex_len == env.parked_len) env.parked_flex_len += 1;
         }
-        self.parked_unowned_end = @max(self.parked_unowned_end, unowned_end);
         env.parked_len += 1;
     }
 }
 
-/// Debug check that each parked entry from `start` up to `end` would still
-/// wait if a drain visited it.
-fn debugAssertStillParked(self: *Self, env: *const Env, start: usize, end: usize) Allocator.Error!void {
-    if (start >= end) return;
-    for (env.deferred_static_dispatch_constraints.items()[start..end]) |entry| {
-        const waits = if (entry.waiting_on_plain_decision)
-            try self.plainWaitUnchanged(entry)
-        else
-            self.types.resolveVar(entry.var_).desc.content == .flex;
-        if (!waits) base.invariant("a parked method call no longer waits", .{});
+/// Debug-only: processing any of the first `parked` entries would put it back
+/// as it is.
+fn assertParkedEntriesWait(self: *Self, env: *const Env, parked: usize) Allocator.Error!void {
+    for (env.deferred_static_dispatch_constraints.items()[0..parked]) |entry| {
+        try self.assertEntryWaits(entry);
+        if (self.entryUseWork(entry) == .some) base.invariant("a parked method call has use work left", .{});
     }
 }
 
-/// Whether `entry` waits for a plain decision and every class that says so
-/// is as it was when the entry was last found waiting.
-fn plainWaitUnchanged(self: *Self, entry: DeferredConstraintCheck) Allocator.Error!bool {
-    // While a boundary decides plain methods, whether an entry waits depends
-    // on that boundary's rank.
-    if (!entry.waiting_on_plain_decision or self.deciding_plain_rank != null) return false;
-    if (entry.plain_wait_generation == 0 or entry.plain_wait_generation != self.types.watchedClassGeneration()) return false;
-    if (std.debug.runtime_safety) {
-        const receiver = self.types.resolveThroughAliases(entry.var_).var_;
-        if (self.annotatedOpenRowOf(entry.var_) != null or !try self.waitsForPlainDecision(entry.constraints, receiver))
-            base.invariant("a method call's wait for a plain decision ended unwatched", .{});
-    }
-    return true;
+/// Debug-only: `entry` waits for its receiver to resolve or for a plain
+/// decision.
+fn assertEntryWaits(self: *Self, entry: DeferredConstraintCheck) Allocator.Error!void {
+    const receiver = self.types.resolveThroughAliases(entry.var_);
+    const waits = receiver.desc.content == .flex or
+        (self.annotatedOpenRowOf(entry.var_) == null and try self.waitsForPlainDecision(entry.constraints, receiver.var_));
+    if (!waits) base.invariant("a waiting method call no longer waits", .{});
 }
 
-/// Watch every class that `entry`'s wait for a plain decision depends on:
-/// its receiver, the end of the receiver's row, and the classes that lead
-/// from the receiver to the undecided tail. `waitsForPlainDecision` just
-/// found that tail. Returns the generation the watches belong to.
-fn watchPlainWait(self: *Self, entry: DeferredConstraintCheck) Allocator.Error!u64 {
-    const visited = self.plain_wait_visited.items;
-    try self.types.watchClass(self.types.resolveVar(entry.var_).desc_idx);
-    if (self.rowFinalExt(visited[0].var_)) |ext| try self.types.watchClass(self.types.resolveVar(ext).desc_idx);
-    var step: collections.OptionalU32 = .some(@intCast(visited.len - 1));
-    while (step.get()) |index| {
-        try self.types.watchClass(self.types.resolveVar(visited[index].var_).desc_idx);
-        step = visited[index].from;
+/// Whether processing `entry` has something to do for the uses owning its
+/// callables. It has nothing to do when none of the entry's relations has
+/// settled elsewhere and either one linked and settled use owns every callable
+/// or no use owns any.
+const EntryUseWork = enum { some, none_owned, none_unowned };
+
+fn entryUseWork(self: *const Self, entry: DeferredConstraintCheck) EntryUseWork {
+    var owner: ?u32 = null;
+    for (self.types.sliceStaticDispatchConstraints(entry.constraints), 0..) |constraint, index| {
+        if (self.settled_static_dispatch_failure_exprs.contains(constraint.fn_var)) return .some;
+        const use = self.use_instance_by_fn_var.get(constraint.fn_var);
+        if (index != 0 and owner != use) return .some;
+        owner = use;
     }
-    return self.types.watchedClassGeneration();
+    const use = self.use_instances.items[owner orelse return .none_unowned];
+    return if (use.state == .settled and use.deferred_linked) .none_owned else .some;
 }
 
 fn beginStaticDispatchDrain(self: *Self, is_numeric_default_pass: bool, start: usize) StaticDispatchDrain {
@@ -60964,17 +61133,17 @@ fn resumeStaticDispatchDrain(
     var initial_owner: problem.RelationOwner = .none;
     if (drain.index == drain.start and drain.stopped_children == null and !self.commit_probe_active) {
         self.syncCleanDeferredPrefix(env);
-        const parked = if (self.settling_use == null and self.probe_depth == 0 and self.use_settled_entries.count() == 0) self.parkedPrefix(env) else 0;
+        const parked = if (self.settling_use == null and self.probe_depth == 0 and self.use_settled_entries.count() == 0) self.unchangedParkedPrefix(env) else 0;
         const clean = @max(parked, env.clean_len);
+        if (std.debug.runtime_safety) try self.assertParkedEntriesWait(env, parked);
         if (drain.start < clean) {
-            // Linking or replaying the first actual entry occurs before it
-            // takes over the relation. Preserve the last parked entry's
-            // attribution just as processing it would.
-            if (parked > env.clean_len) initial_owner = env.deferred_static_dispatch_constraints.items()[parked - 1].relation_owner;
             // The boundary that decides plain methods has these entries to
             // decide, as visiting them would tell it.
-            if (env.parked_plain_start < parked and env.parked_plain_end > drain.start) self.plain_decisions_waiting = true;
-            if (std.debug.runtime_safety) try self.debugAssertStillParked(env, drain.start, parked);
+            if (parked > env.parked_flex_len) self.plain_decisions_waiting = true;
+            // Linking or replaying the first actual entry occurs before it
+            // takes over the relation. Preserve the last skipped parked wait's
+            // attribution just as processing it would.
+            if (parked > env.clean_len) initial_owner = env.deferred_static_dispatch_constraints.items()[parked - 1].relation_owner;
             drain.start = clean;
             drain.index = clean;
         }
@@ -61220,13 +61389,14 @@ inline fn processDeferredDispatchEntryRelations(
         try self.scratch_deferred_static_dispatch_constraints.append(retained);
         return .next;
     }
-    if (!self.commit_probe_active and try self.plainWaitUnchanged(queued_entry)) {
+    try self.claimRecordedProblems();
+    self.relation_owner = deferred_constraint.relation_owner;
+    if (!self.commit_probe_active and self.plainWaitUnchanged(queued_entry)) {
+        if (std.debug.runtime_safety) try self.assertEntryWaits(queued_entry);
         self.plain_decisions_waiting = true;
         try self.scratch_deferred_static_dispatch_constraints.append(queued_entry);
         return .next;
     }
-    try self.claimRecordedProblems();
-    self.relation_owner = deferred_constraint.relation_owner;
     // Each relation resolves under the scheme that created it, never under
     // the boundary whose checking runs the drain or the one whose unification
     // grounded its receiver: the requirements its method target's
@@ -61291,7 +61461,7 @@ inline fn processDeferredDispatchEntryRelations(
         waiting.waiting_on_plain_decision = true;
         // Whether a row an annotation names answers the entry depends on its
         // callables too, which are not watched.
-        waiting.plain_wait_generation = if (annotated_row == null) try self.watchPlainWait(waiting) else 0;
+        if (annotated_row == null) waiting.retained = .{ .plain_decision = try self.watchPlainDecision(deferred_constraint.var_) };
         try self.scratch_deferred_static_dispatch_constraints.append(waiting);
         return .next;
     }
@@ -63661,7 +63831,6 @@ fn decideOpenRowAsPlain(self: *Self, row: Var, env: *Env) Allocator.Error!bool {
 /// boundary decides them, once everything inside it, its annotation
 /// included, has said what the value is (design.md "Methods On Open Rows").
 fn waitsForPlainDecision(self: *Self, constraints_range: StaticDispatchConstraint.SafeList.Range, receiver: Var) Allocator.Error!bool {
-    const visited = &self.plain_wait_visited;
     const resolved = self.types.resolveVar(receiver);
     if (resolved.desc.content != .structure) return false;
     var compares = false;
@@ -63673,15 +63842,13 @@ fn waitsForPlainDecision(self: *Self, constraints_range: StaticDispatchConstrain
             other = true;
         }
     }
+    const visited = &self.plain_wait_visited;
+    visited.clearRetainingCapacity();
     switch (resolved.desc.content.structure) {
         .record, .tag_union => if (other) {
             if (self.rowFinalExt(resolved.var_)) |ext| {
                 if (self.plainTailUndecided(ext)) {
-                    visited.clearRetainingCapacity();
-                    try visited.appendSlice(self.gpa, &.{
-                        .{ .var_ = resolved.var_, .from = .none },
-                        .{ .var_ = ext, .from = .some(0) },
-                    });
+                    try visited.append(self.gpa, .{ .var_ = ext, .from = .none });
                     return true;
                 }
             }
@@ -63693,7 +63860,6 @@ fn waitsForPlainDecision(self: *Self, constraints_range: StaticDispatchConstrain
     seen.clearRetainingCapacity();
     const pending = &self.plain_wait_pending;
     pending.clearRetainingCapacity();
-    visited.clearRetainingCapacity();
     try pending.append(self.gpa, .{ .var_ = resolved.var_, .from = .none });
     while (pending.pop()) |step| {
         const current = self.types.resolveVar(step.var_);
@@ -63724,6 +63890,46 @@ fn waitsForPlainDecision(self: *Self, constraints_range: StaticDispatchConstrain
     return false;
 }
 
+/// Watch every type that just made `waitsForPlainDecision` wait for the
+/// receiver `var_`: the relation waits exactly as it does now until one of
+/// them changes or a boundary decides or quantifies the undecided tail. They
+/// are the receiver, the row it ends in, which also decides whether an
+/// annotation answers it (`annotatedOpenRowOf`), and the types leading from the
+/// receiver to the undecided tail the walk found.
+fn watchPlainDecision(self: *Self, var_: Var) Allocator.Error!DeferredConstraintCheck.PlainWait {
+    try self.types.watchClass(self.types.resolveVar(var_).desc_idx);
+    if (self.rowFinalExt(var_)) |ext| try self.types.watchClass(self.types.resolveVar(ext).desc_idx);
+    const visited = self.plain_wait_visited.items;
+    var next: collections.OptionalU32 = .some(@intCast(visited.len - 1));
+    while (next.get()) |index| {
+        try self.types.watchClass(self.types.resolveVar(visited[index].var_).desc_idx);
+        next = visited[index].from;
+    }
+    return .{
+        .generation = self.types.watchedClassGeneration(),
+        .tails_quantified = self.types.watchedTailsQuantified(),
+        .bound = self.plainDecisionBound(),
+    };
+}
+
+/// Whether `entry` waits for a plain decision and every type that made it wait
+/// (`watchPlainDecision`) is as it was when the entry was last put back.
+fn plainWaitUnchanged(self: *const Self, entry: DeferredConstraintCheck) bool {
+    return switch (entry.retained) {
+        .none, .unchanged_target, .flex => false,
+        .plain_decision => |wait| wait.generation == self.types.watchedClassGeneration() and
+            wait.tails_quantified == self.types.watchedTailsQuantified() and
+            self.plainDecisionBound() >= wait.bound,
+    };
+}
+
+/// An uncommitted tail below this rank is undecided: the rank of the boundary
+/// deciding plain methods (`deciding_plain_rank`), or past every rank while
+/// none is. A tail undecided under one bound is undecided under any higher one.
+fn plainDecisionBound(self: *const Self) u32 {
+    return if (self.deciding_plain_rank) |rank| @backingInt(rank) else std.math.maxInt(u32);
+}
+
 /// Whether `var_` is an uncommitted record or tag tail whose definition has
 /// not yet decided the methods called on its record or tag union
 /// (`deciding_plain_rank`).
@@ -63735,8 +63941,7 @@ fn plainTailUndecided(self: *Self, var_: Var) bool {
         .rigid, .alias, .err, .field_presence => false,
     };
     if (!uncommitted or resolved.desc.rank == .generalized) return false;
-    const deciding = self.deciding_plain_rank orelse return true;
-    return @backingInt(resolved.desc.rank) < @backingInt(deciding);
+    return @backingInt(resolved.desc.rank) < self.plainDecisionBound();
 }
 
 /// Decide the methods called on the plain records and tag unions this
@@ -68385,6 +68590,17 @@ const ParseFormatMethodVar = struct {
     dispatcher_name: Ident.Idx,
 };
 
+/// What a derived codec finds when it looks up one of its format's methods
+/// (`formatMethodForEncoding`).
+const FormatMethodLookup = union(enum) {
+    method: ParseFormatMethodVar,
+    missing,
+    /// The method's own type is an error that was reported where the method
+    /// is declared, so a codec that needs the method is rejected without
+    /// another report.
+    erroneous,
+};
+
 const BuiltinEncodeSpecDecl = enum {
     bool,
     str,
@@ -68542,13 +68758,13 @@ fn encodeFormatMethodName(self: *Self, decl: BuiltinEncodeSpecDecl) Allocator.Er
 /// chain, and that nominal type's declaration owns the methods, so the lookup
 /// follows aliases while the instantiation keeps the alias the format was
 /// written through.
-fn parseFormatMethodVarForEncoding(
+fn formatMethodForEncoding(
     self: *Self,
     encoding_var: Var,
     method_name: Ident.Idx,
     env: *Env,
     region: Region,
-) Allocator.Error!?ParseFormatMethodVar {
+) Allocator.Error!FormatMethodLookup {
     const resolved = self.types.resolveThroughAliases(encoding_var);
     return switch (resolved.desc.content) {
         .structure => |structure| switch (structure) {
@@ -68564,11 +68780,13 @@ fn parseFormatMethodVarForEncoding(
                     nominal.sourceDeclOptional(),
                     self.cir,
                     method_name,
-                ) orelse break :blk null;
-                break :blk .{
-                    .var_ = try self.instantiateGeneratedFormatMethodTarget(method_lookup, encoding_var, env, region),
+                ) orelse break :blk .missing;
+                const method_var = try self.instantiateGeneratedFormatMethodTarget(method_lookup, encoding_var, env, region);
+                if (try self.varReachesError(method_var)) break :blk .erroneous;
+                break :blk .{ .method = .{
+                    .var_ = method_var,
                     .dispatcher_name = nominal.ident.ident_idx,
-                };
+                } };
             },
             .record,
             .tuple,
@@ -68578,11 +68796,11 @@ fn parseFormatMethodVarForEncoding(
             .empty_record,
             .tag_union,
             .empty_tag_union,
-            => null,
+            => .missing,
         },
         .alias => unreachable, // resolveThroughAliases follows alias backings until the content is not an alias
-        .err => null,
-        .flex, .rigid, .field_presence => null,
+        .err => .missing,
+        .flex, .rigid, .field_presence => .missing,
     };
 }
 
@@ -68689,8 +68907,10 @@ fn beginParseFormatMethod(
     };
     const dispatchers_start = self.instantiation_dispatchers.items.len;
     const deferred_start = env.deferred_static_dispatch_constraints.items().len;
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) };
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) },
+        .erroneous => return .{ .done = .reported_error },
     };
     // Settle the format's declared error before relating it to the contract,
     // including methods which call generated tag-payload parsers.
@@ -68764,8 +68984,10 @@ fn validateEncodeFormatMethod(
     region: Region,
 ) Allocator.Error!DerivedParseValidation {
     const method_name = try self.encodeFormatMethodName(spec_decl);
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return try self.reportDerivedParseMissingMethod(encoding_var, method_name, constraint, env);
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return try self.reportDerivedParseMissingMethod(encoding_var, method_name, constraint, env),
+        .erroneous => return .reported_error,
     };
     const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, err_var), env, region);
     const expected_fn = switch (spec_decl) {
@@ -68828,8 +69050,10 @@ fn validateEncodeKeyStartMethod(
     const env = inputs.env;
     const region = inputs.region;
     const method_name = try self.protocolMethodName("encode_key_start");
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, inputs.constraint, env, inputs.failure_expr);
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, inputs.constraint, env, inputs.failure_expr),
+        .erroneous => return .reported_error,
     };
     const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, inputs.err_var), env, region);
     const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ encoding_var, state_var }, expected_ret), env, region);
@@ -68876,8 +69100,10 @@ fn beginParseDictProtocolMethod(
     };
     const dispatchers_start = self.instantiation_dispatchers.items.len;
     const deferred_start = env.deferred_static_dispatch_constraints.items().len;
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) };
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) },
+        .erroneous => return .{ .done = .reported_error },
     };
     const parent_result = self.tryArgsFromVar(expected_ret).?;
     const child_err_var = try self.fresh(env, region);
@@ -68922,8 +69148,10 @@ fn beginParseKeyMethod(
     const method_name = try @constCast(self.cir).insertIdent(base.Ident.for_text(method_text));
     const dispatchers_start = self.instantiation_dispatchers.items.len;
     const deferred_start = env.deferred_static_dispatch_constraints.items().len;
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) };
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) },
+        .erroneous => return .{ .done = .reported_error },
     };
     const child_err_var = try self.fresh(env, region);
     const expected_ret = try self.freshParseResultTryVar(key_var, state_var, child_err_var, env, region);
@@ -68963,8 +69191,10 @@ fn validateEncodeKeyMethod(
 ) Allocator.Error!DerivedParseValidation {
     const method_text = try self.dictKeyMethodText(key_var, "encode") orelse return .ok;
     const method_name = try @constCast(self.cir).insertIdent(base.Ident.for_text(method_text));
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return try self.reportDerivedParseMissingMethod(encoding_var, method_name, constraint, env);
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return try self.reportDerivedParseMissingMethod(encoding_var, method_name, constraint, env),
+        .erroneous => return .reported_error,
     };
     const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, err_var), env, region);
     const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ encoding_var, key_var, state_var }, expected_ret), env, region);
@@ -69110,8 +69340,10 @@ fn beginParseErrorMethod(
     if (self.hasReusableGeneratedCodecCall(method_name, inputs.walk)) return .{ .done = .ok };
     const dispatchers_start = self.instantiation_dispatchers.items.len;
     const deferred_start = env.deferred_static_dispatch_constraints.items().len;
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, inputs.constraint, env, inputs.failure_expr) };
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, inputs.constraint, env, inputs.failure_expr) },
+        .erroneous => return .{ .done = .reported_error },
     };
     const argument_var = switch (kind) {
         .missing_field => try self.freshStr(env, region),
@@ -69154,8 +69386,10 @@ fn beginSkipRecordFieldMethod(self: *Self, inputs: DerivedCodecInputs) Allocator
     if (self.hasReusableGeneratedCodecCall(method_name, inputs.walk)) return .{ .done = .ok };
     const dispatchers_start = self.instantiation_dispatchers.items.len;
     const deferred_start = env.deferred_static_dispatch_constraints.items().len;
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) };
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return .{ .done = try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr) },
+        .erroneous => return .{ .done = .reported_error },
     };
     const child_err_var = try self.fresh(env, region);
     const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, child_err_var), env, region);
@@ -69194,8 +69428,10 @@ fn validateRenameFieldMethod(
 ) Allocator.Error!DerivedParseValidation {
     const method_name = try self.protocolMethodName("rename_field");
     if (self.hasReusableGeneratedCodecCall(method_name, walk)) return .ok;
-    const method = try self.parseFormatMethodVarForEncoding(encoding_var, method_name, env, region) orelse {
-        return try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr);
+    const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
+        .method => |method| method,
+        .missing => return try self.reportDerivedParseMissingMethodAt(encoding_var, method_name, constraint, env, failure_expr),
+        .erroneous => return .reported_error,
     };
     const str_var = try self.freshStr(env, region);
     const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ encoding_var, str_var }, str_var), env, region);
@@ -70368,6 +70604,8 @@ fn stepDerivedParseNominal(
     const dispatchers_start = self.instantiation_dispatchers.items.len;
     const deferred_start = env.deferred_static_dispatch_constraints.items().len;
     const method_var = try self.instantiateGeneratedCodecMethodTarget(method_lookup, nominal_var, expected_fn, env, region);
+    // An error in the method's own type was reported where it is declared.
+    if (try self.varReachesError(method_var)) return .{ .done = .reported_error };
     const result = try self.unifyInContext(method_var, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(nominal_var),
@@ -70723,6 +70961,8 @@ fn validateGeneratedNominalMethodCall(
     ) orelse return try self.reportDerivedParseMissingMethod(dispatcher_var, method_name, constraint, env);
     const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(arg_vars, ret_var), env, region);
     const method_var = try self.instantiateGeneratedCodecMethodTarget(method_lookup, dispatcher_var, expected_fn, env, region);
+    // An error in the method's own type was reported where it is declared.
+    if (try self.varReachesError(method_var)) return .reported_error;
     const result = try self.unifyInContext(method_var, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(dispatcher_var),
@@ -71072,6 +71312,8 @@ fn stepDerivedEncodeNominal(
     const expected_runtime_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ nominal_var, state_var }, expected_ret), env, region);
     const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{encoding_var}, expected_runtime_fn), env, region);
     const method_var = try self.instantiateGeneratedCodecMethodTarget(method_lookup, nominal_var, expected_fn, env, region);
+    // An error in the method's own type was reported where it is declared.
+    if (try self.varReachesError(method_var)) return .{ .done = .reported_error };
     const result = try self.unifyInContext(method_var, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(nominal_var),
