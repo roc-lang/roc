@@ -5884,6 +5884,10 @@ pub const DeferredConstraintCheck = struct {
     /// Set on an obligation waiting for the boundary of the definition that
     /// built the plain record or tag union it calls a method on.
     waiting_on_plain_decision: bool = false,
+    /// Set on a requirement a row variable holds about a record or tag union
+    /// in a formal parameter a call in progress has not yet related to its
+    /// argument.
+    waiting_on_call_argument: bool = false,
     /// The checker relation that queued this obligation; the problems its
     /// resolution records belong to that relation (`problem.RelationOwner`).
     relation_owner: problem_mod.RelationOwner = .none,
