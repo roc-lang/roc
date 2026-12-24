@@ -1364,8 +1364,7 @@ pub fn run(
         var finalization_timing_scope = TimingPhaseScope.begin(options.timing, .finalization);
         defer finalization_timing_scope.end();
         program.next_symbol = builder.symbols.coordinator.next;
-        try builder.stampSingleSourceCalls();
-        builder.stampOrigins();
+        try builder.stampSourceFacts();
         try builder.stampSiteIdentities();
         try program.sealRemainingCaptureIdentities();
         try recordComptimeValueReads(allocator, &program);
@@ -13136,10 +13135,6 @@ const Builder = struct {
         };
     }
 
-    /// Stamp every function, definition, and nested definition from a checked template with
-    /// whether its module's source calls it at exactly one site, wherever it
-    /// was created: a fresh specialization or a restored function value. The
-    /// two records of one function carry the same template.
     /// How the input's app fills its platform's requirements, if any module
     /// of the input has platform requirements bound to an app.
     fn platformRequirementFilling(self: *Builder) ?Common.PlatformRequirementFilling {
@@ -13160,23 +13155,15 @@ const Builder = struct {
         return filling;
     }
 
-    fn stampSingleSourceCalls(self: *Builder) Allocator.Error!void {
-        for (0..self.program.fnCount()) |raw| {
-            const id: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(raw))));
-            var source = self.program.getFn(id).source;
-            if (try self.singleSourceCall(source)) {
-                source.single_source_call = true;
-                self.program.setFnSource(id, source);
-            }
-        }
-    }
-
-    /// Record who wrote each function's body (`Ast.FnTemplate.origin`).
-    fn stampOrigins(self: *Builder) void {
+    /// Stamp every function with who wrote its body (`Ast.FnTemplate.origin`)
+    /// and whether its module's source calls it at exactly one site, wherever
+    /// it was created: a fresh specialization or a restored function value.
+    fn stampSourceFacts(self: *Builder) Allocator.Error!void {
         for (0..self.program.fnCount()) |raw| {
             const id: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(raw))));
             var source = self.program.getFn(id).source;
             source.origin = self.fnOrigin(source.fn_def);
+            if (try self.singleSourceCall(source)) source.single_source_call = true;
             self.program.setFnSource(id, source);
         }
     }
