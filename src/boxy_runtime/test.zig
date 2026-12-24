@@ -923,7 +923,6 @@ test "a Try hashes Ok as variant 0 and Err as variant 1" {
     defer env.deinit();
     const ops = env.ops();
     const int = desc_mod.scalarDesc(.i64);
-    const name_err = name("Err");
     const row = env.descs.tagUnion(&.{
         .{ .name = &name_ok, .payloads = &.{int} },
         .{ .name = &name_err, .payloads = &.{int} },
