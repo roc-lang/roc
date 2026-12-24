@@ -5018,10 +5018,48 @@ recursively. When the final expression is an `if` or a `match`, its condition
 and every branch's final expression are diagrammed too, and only the branch
 that ran has values to show.
 
+#### Only a failure pays for its diagram
+
+An expect that records its values holds several times the code it was written
+with, all of which is checked, lowered and compiled. Most expects pass, and
+every command checks them, so a pure expect records nothing until it has
+failed. `roc test` first runs every expect as it is written. When some fail,
+it compiles their modules a second time with every top-level expect recording
+its values, runs only the expects that failed, and gives the first run's
+failures the diagrams the second drew (`ExpectDiagramPass`). A pure expect
+computes the same values every time it runs. The second compilation starts
+from the modules with failures and compiles only them and what they import
+(`BuildEnv.diagramStarts`): a module that imports one of them is not needed,
+and would have to be compiled again if it were, because its cache key names
+its imports. When the root file or its platform's root file is among them, the
+second compilation starts from the root file as the first did. The imports come from the first run's cache entries, and running
+the same failing test again finds the recording modules in the cache too, with
+their outcomes ("Test outcome files").
+
+Two kinds of expect record their values the first time they run:
+
+- An `expect!`, because running it again would repeat its effects.
+- Every expect of a run optimized for size or speed, which prints each result
+  as soon as the results before it are done.
+
+Which expects a module records is an input of its canonicalization
+(`ModuleEnv.expect_diagrams`), chosen by the command for each module
+(`ExpectDiagramDemand`). It is part of the module's canonicalized and checked
+cache keys, so a module compiled both ways has two entries. Every command but
+`roc test` compiles every module with only its `expect!`s recording.
+
+The second run compiles the sources the first one did. When a source or a file
+one imports changed in between, the second run may compute other values than
+the ones that failed, so the failures are reported without diagrams. Any other
+error of the second run is the command's error. What its build writes, such as
+compile-time `dbg` output, the first run's build already wrote, so it is
+discarded.
+
 #### Captures are canonicalization sugar
 
-`Can` rewrites the final expression so that it stores each intermediate value
-as it is computed. The rewrite uses only CIR that exists for other reasons
+`Can` rewrites the final expression of an expect that records its values so
+that it stores each intermediate value as it is computed. The rewrite uses
+only CIR that exists for other reasons
 (`s_var`, `s_reassign`, `s_decl`, `e_block`, `e_if`, `e_list`, a call to
 `Str.inspect`, `e_expect_err`, and the builtin `Try` tags), so checking,
 both post-check lowerings, LIR, ARC and every backend handle a diagrammed
@@ -7998,6 +8036,17 @@ read of the binding it names is an ordinary use, which instantiates that
 binding's scheme; the binding itself still generalizes, so other uses of it
 at other types stay valid. Variables of the alias's type that nothing pins
 are closed when the module finishes, as every weak value's are.
+
+The value's type can still name a variable the requirement's type takes
+from another app binding (a `for` clause's binder solved to `List(a)` by
+`init! = |_| []`). The value's entry wrapper quantifies it, and a literal
+or polymorphic constant instance in the value's body whose type names it
+is a literal requirement of the wrapper. The platform's read of the value
+is the requirement's edge (`LiteralEdge.requirement`), so the app's
+checking makes the instance's root at the solved requirement, and Boxy
+derives the read's literal arguments from its instantiation, as it does
+for a platform's use of an app procedure (`Builder.restoreConstUse`).
+Pinned by `issue_13688_test.zig`.
 
 Because the value is weak, every use of it shares its one type: an
 application reading `main` at a closed type that differs from the one the
@@ -21197,8 +21246,10 @@ is filed per strategy only because of its stored images, Stored Images).
   its literals there, so `roc check` and `roc build` report such a
   literal's rejection under either strategy
   (`test/fx-open/rejected_quote_in_main_result.roc`); when the binding is
-  a value such as `main! = run!`, the edge instantiates the binding's entry wrapper, and
-  `PlatformRequirementEdge.invokes` says which), a
+  a value such as `main! = run!`, or a required value at a type that is not
+  a function's ("Platform-Required Values"), the edge instantiates the
+  binding's entry wrapper, and `PlatformRequirementEdge.invokes` says
+  which), a
   generalized local function's use or construction; a use of a local
   function whose scope quantifies only the enclosing scheme's variables
   instantiates nothing, and checking publishes its substitution with each
@@ -31542,7 +31593,8 @@ failure path may still use the unchanged aggregate, without manufacturing a
 second unit. The field-take rules remain responsible for proving the complete
 field or tag-payload read; restitution never guesses aggregate structure.
 For a partial committed struct field, the initial closed capability additionally
-requires the field-read binding's only operand read to be that direct call.
+requires the field-read binding's only operand read to be that direct call,
+and the read to stand for no reread (Field Takes From Dying Aggregates).
 Dismantle analysis records `(call statement, argument position) -> (root,
 field identity, refinement switch)` as explicit producer data. The caller ARC
 solver consumes that record together with the exact call-entry state. When the
@@ -32187,6 +32239,57 @@ read passed to an owned lookup can retain and release its own unit before a
 final mutation takes the container's unit. Candidate selection proves the
 absence of later observations over the explicit CFG, including borrowed
 descendants and whole container uses; it never guesses from operation names.
+
+A later read of a field that an earlier read already bound is no observation
+of the container when the earlier read takes the field. A plain read of a
+single stored unit (a list, string, box or erased callable field, read from
+the container itself rather than through a view) is a reread of the
+outermost earlier read of the same slots, bound to the same layout, that
+dominates it with no write of the container on a path between them, when
+that earlier read binds its target once and is solved owned. While the
+representative is a take, its binding holds the field's only unit, so the
+reread names that binding's value: the container's flow skips the reread
+and everything borrowed from it, and the reread's mentions observe the
+binding. A representative the flow does not commit as a take is declined,
+and its rereads are solved again as ordinary reads of the container; each
+round only declines more representatives, so this terminates within the
+same rounds that settle declined views. Committed rereads are rewritten as
+`ref.local` aliases of their representatives once every component is
+solved; the ownership-place graph already links a committed reread as that
+alias, so no place keeps naming the container it no longer reads. The
+solution adopts a borrowed reread, which is bound once, as a
+pure alias exactly as it adopts a projection alias; a reread whose target
+holds its own unit may write a target defined elsewhere too, such as the
+cell of the join that `if` and `match` values meet in. A borrowed read that a
+merged borrow reads through is no reread, because the merged borrow's anchors
+stay the solved ones. Nor is a borrowed read whose liveness group holds a
+borrow anchored on several lenders: adopting the reread moves it into its
+representative's group and re-resolves the group it leaves through single
+lender chains, which such a borrow does not have. So in
+
+```roc
+p = model.points
+if i < List.len(p) {
+    match List.set(p, i, x) {
+        Ok(updated) => updated
+        Err(_) => model.points
+    }
+} else {
+    model.points
+}
+```
+
+`p` takes the list out of the dying `model`, the in-bounds path updates it
+in place, the failure path receives `p` back through `List.set`'s outcome
+convention, and the out-of-bounds path moves `p` on. A representative's
+call admits no field receipt (see Outcome-Conditioned Argument Restitution):
+its rereads read its binding, so a restored unit belongs to the binding, and
+the call's ordinary local restitution returns it there. Rereads are found by
+one walk per container and solve round over its rereadable reads sorted by
+slots, layout and dominator-tree preorder, where the reads still open on the
+walk's stack are exactly the earlier reads dominating the current one. Only
+a group of two or more reads of one field, one of which can stand for the
+others, asks for the dominator tree at all.
 
 A read solved borrowed holds no unit, so it never consumes at the read, with
 one exception: a view whose value reaches a consuming operand is taken whole
@@ -34013,6 +34116,31 @@ storage, on entry to the procedure. Locals that share the result storage are
 bound before the prologue unpacks arguments, so such a parameter is unpacked
 straight into it.
 
+An item of a list literal is defined directly in the list's allocation, where
+the literal stores it, so the literal writes only the list's header and the
+items that are not placed. The backend allocates a literal's exact capacity
+right before the first statement that writes a placed item, or at the literal
+when it has none; LIR's `assign_list` stays one pure statement, so no other
+backend and no LIR pass sees the earlier allocation. The plan admits an item,
+with its storage owner's whole group (its views, parts and carried values),
+when the owner still has a slot of its own after every other placement, has
+exactly the list's item layout, which is nonempty, and one static definition,
+and is an immutable, non-parameter memory local outside deferred captures, and
+when every access of the group is in the literal's straight-line block and no
+later than the literal. The allocation then dominates every access, no path
+between it and the literal leaves without building the list except by crashing,
+and nothing reads the item's bytes once the list owns them. A host sees when a
+program allocates relative to the calls it makes, so no statement from the
+item's first write to the literal can reach the host: `src/lir/host_reach.zig`
+summarizes, over the whole program, which procedures can call a hosted,
+external or unnamed procedure or report a `dbg` or an `expect`. An item
+computed before such a statement or in an earlier block (a branch in a later
+item ends the block), one read after the literal, and the second use of a local
+the literal holds twice are copied from their own slots. Without this, every item of a literal has a slot live from its
+definition to the literal, so a literal's items are all live at once, and
+LLVM's register allocation and stack slot coloring take time that grows faster
+than their number.
+
 An ordinary indirect fast-call parameter with no body writes can use the
 caller's storage directly. Tail-group parameters keep their snapshots because
 frame-replacing calls overwrite shared argument storage. This changes neither
@@ -34048,8 +34176,8 @@ on allocation failure, so specializations that reuse a `LocalId` never observe
 each other's plans.
 
 A local is either `memory`, an address in a borrowed parameter, the caller's
-result storage, an immutable view, or its own fixed-size entry-block slot, or
-SSA, a sequence of LLVM values.
+result storage, a list literal's allocation, an immutable view, or its own
+fixed-size entry-block slot, or SSA, a sequence of LLVM values.
 Only a layout with a scalar carrier can be SSA: Bool as `i1`, an integer as `iN`, Dec as `i128`, F32 and F64,
 and a SIMD vector as its LLVM vector type. Strings, lists, boxes, pointers,
 records, tag unions, and callables stay in memory, because their consumers (RC
