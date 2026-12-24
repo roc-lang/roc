@@ -422,7 +422,7 @@ export fn clearDebugLog() void {
     debug_log_oom = false;
 }
 
-fn getCachedBuiltinModule() (Allocator.Error || error{ CorruptEmbeddedBuiltins, Internal })!*LoadedBuiltinModule {
+fn getCachedBuiltinModule() (Allocator.Error || error{Internal})!*LoadedBuiltinModule {
     if (cached_builtin_module == null) {
         logDebug("compileSource: Creating Builtin module view\n", .{});
         cached_builtin_module = try eval.builtin_static.moduleView(

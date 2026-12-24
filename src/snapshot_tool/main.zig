@@ -114,12 +114,8 @@ const SnapshotError =
     std.Io.File.Writer.Error ||
     error{
         BuiltinModuleLeakedInSnapshots,
-        BufferTooSmall,
         CacheRoundTripValidationFailed,
-        CacheVersionHashMismatch,
-        CorruptSerializedModuleEnv,
         ErrFinalizingHTMLWriter,
-        InvalidMagicNumber,
         MissingBuiltinModule,
         MonoFormattingFailed,
         MonoValidationFailed,
@@ -1191,7 +1187,7 @@ fn processSnapshotContent(
         defer allocator.free(cache_data);
 
         // Deserialize back
-        var loaded_cache = try CacheModule.fromMappedMemory(cache_data);
+        var loaded_cache = CacheModule.fromMappedMemory(cache_data);
 
         // Create arena for restore operation to handle temporary allocations
         var restore_arena = base.SingleThreadArena.init(allocator);
@@ -4530,19 +4526,12 @@ fn isTypeCheckError(err: SnapshotError) bool {
         error.BadSectionHeader,
         error.BitcodeParseError,
         error.BrokenPipe,
-        error.BufferTooSmall,
-        error.BuiltinArtifactVersionMismatch,
         error.BuiltinLowLevelAnnotationMustBeFunction,
         error.BuiltinModuleLeakedInSnapshots,
         error.CacheRoundTripValidationFailed,
-        error.CacheVersionHashMismatch,
         error.Canceled,
         error.CompilationFailed,
         error.ConnectionResetByPeer,
-        error.CorruptArtifact,
-        error.CorruptBuiltinArtifact,
-        error.CorruptEmbeddedBuiltins,
-        error.CorruptSerializedModuleEnv,
         error.Crash,
         error.CreateFileMappingFailed,
         error.CurrentDirUnlinked,
@@ -4574,7 +4563,6 @@ fn isTypeCheckError(err: SnapshotError) bool {
         error.InvalidHandle,
         error.InvalidHostedFunctionSignature,
         error.InvalidLirImage,
-        error.InvalidMagicNumber,
         error.InvalidNodeType,
         error.InvalidNullByteInPath,
         error.InvalidUrl,
@@ -4636,7 +4624,6 @@ fn isTypeCheckError(err: SnapshotError) bool {
         error.ShmUnlinkFailed,
         error.SnapshotValidationFailed,
         error.SocketUnconnected,
-        error.StaleEmbeddedBuiltins,
         error.StreamTooLong,
         error.Streaming,
         error.SymLinkLoop,
