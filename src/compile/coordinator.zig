@@ -3198,35 +3198,46 @@ pub const Coordinator = struct {
         var views = std.ArrayList(check.CheckedArtifact.ImportedModuleView).empty;
         errdefer views.deinit(allocator);
 
-        var pending = std.ArrayList(check.CheckedArtifact.ImportedModuleView).empty;
+        // Most modules are reached along many dependencies, so a dependency
+        // waits as its key and its view is made for the first one visited.
+        const Pending = union(enum) {
+            seed: *const check.CheckedArtifact.ImportedModuleView,
+            dependency: check.CheckedArtifact.ModuleId,
+        };
+        var pending = std.ArrayList(Pending).empty;
         defer pending.deinit(allocator);
 
-        var seen = std.AutoHashMap(check.CheckedArtifact.CheckedModuleArtifactKey, void).init(allocator);
+        var seen = std.AutoHashMap(check.CheckedArtifact.CheckedModuleDigest, void).init(allocator);
         defer seen.deinit();
 
-        for (imported_artifacts) |imported| {
-            try pending.append(allocator, imported.view);
+        for (imported_artifacts) |*imported| {
+            try pending.append(allocator, .{ .seed = &imported.view });
         }
 
-        for (extra_seed_views) |seed_view| {
-            try pending.append(allocator, seed_view);
+        for (extra_seed_views) |*seed_view| {
+            try pending.append(allocator, .{ .seed = seed_view });
         }
 
-        while (pending.pop()) |view| {
-            const entry = try seen.getOrPut(view.key);
-            if (entry.found_existing) continue;
-            entry.value_ptr.* = {};
+        while (pending.pop()) |next| {
+            const key = switch (next) {
+                .seed => |view| view.key.digest(),
+                .dependency => |key| key,
+            };
+            if ((try seen.getOrPut(key)).found_existing) continue;
 
+            const view = switch (next) {
+                .seed => |view| view.*,
+                .dependency => check.CheckedArtifact.importedView(self.checkedArtifactByKey(key) orelse
+                    base.invariant("compile.coordinator missing dependency checked artifact", .{})),
+            };
             try views.append(allocator, view);
 
             for (view.direct_import_module_keys) |dependency_key| {
-                const artifact = self.checkedArtifactByKey(dependency_key.digest()) orelse base.invariant("compile.coordinator missing direct dependency checked artifact", .{});
-                try pending.append(allocator, check.CheckedArtifact.importedView(artifact));
+                const dependency = dependency_key.digest();
+                if (!seen.contains(dependency)) try pending.append(allocator, .{ .dependency = dependency });
             }
-
-            for (view.public_api_dependencies.type_owner_artifacts.items()) |dependency_key| {
-                const artifact = self.checkedArtifactByKey(dependency_key) orelse base.invariant("compile.coordinator missing type-owner dependency checked artifact", .{});
-                try pending.append(allocator, check.CheckedArtifact.importedView(artifact));
+            for (view.public_api_dependencies.type_owner_artifacts.items()) |dependency| {
+                if (!seen.contains(dependency)) try pending.append(allocator, .{ .dependency = dependency });
             }
         }
 
