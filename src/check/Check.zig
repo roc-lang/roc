@@ -9318,7 +9318,8 @@ fn unifyEnv(self: *Self) unifier.Env {
         .unify_scratch = &self.unify_scratch,
         .occurs_scratch = &self.occurs_scratch,
         .context_variable_probe = .{ .ctx = self, .contextVariable = probeContextVariable },
-        .deferred_callables = .{ .ctx = self, .link = linkDeferredCallableHook, .link_all = linkAllDeferredCallablesHook },
+        .deferred_callables = .{ .ctx = self, .link = linkDeferredCallableHook },
+        .error_snapshots = .{ .ctx = self, .snapshot = snapshotVarForErrorHook },
     };
 }
 
@@ -10412,9 +10413,9 @@ test "settled walk finds a cycle through structure and none through a method req
 }
 
 test "a class a default reached renders its pre-default type inside a frozen class" {
-    // A variable a default's method signatures reach can merge into a frozen class a replay shares. The
-    // diagnostic's view of its pre-default type is of that whole class, and
-    // rendering it leaves the frozen class as it was.
+    // A variable a default's method signatures reach can merge into a frozen
+    // class a replay shares. The diagnostic's view of its pre-default type is
+    // of that whole class, and rendering it leaves the frozen class as it was.
     const TestEnv = @import("test/TestEnv.zig");
     var test_env = try TestEnv.initExprOpen("FrozenPreDefault", "1.U64");
     defer test_env.deinit();
@@ -59017,9 +59018,9 @@ fn linkDeferredCallableHook(ctx: *anyopaque, placeholder: Var) Allocator.Error!v
     try self.linkUseCallables(.unifier, use_idx);
 }
 
-fn linkAllDeferredCallablesHook(ctx: *anyopaque) Allocator.Error!void {
+fn snapshotVarForErrorHook(ctx: *anyopaque, var_: Var) Allocator.Error!snapshot_mod.SnapshotContentIdx {
     const self: *Self = @ptrCast(@alignCast(ctx));
-    try self.linkAllDeferredUses();
+    return self.snapshotVarForError(var_);
 }
 
 /// Snapshot a type for an error report once every deferred requirement
@@ -59040,8 +59041,8 @@ fn snapshotVarForError(self: *Self, var_: Var) Allocator.Error!snapshot_mod.Snap
 
 /// Snapshot a type as it was solved, for a report whose subject is the
 /// default type itself: the warning that a literal was defaulted, and a
-/// literal the type does not fit. Every other report uses
-/// `snapshotVarForError`.
+/// literal the type does not fit. A report about anything else that holds a
+/// defaulted number uses `snapshotVarForError`.
 fn snapshotVarNamingDefaults(self: *Self, var_: Var) Allocator.Error!snapshot_mod.SnapshotContentIdx {
     try self.linkAllDeferredUses();
     return self.snapshots.snapshotVarForError(self.types, &self.type_writer, var_);
@@ -72111,7 +72112,7 @@ fn reportConstraintErrorAt(
                         .none,
                     .local_type_escape = local_type_escape,
                     .annotated_row = if (self.reporting_annotated_row_value) |value| .{
-                        .value_snapshot = try self.snapshots.snapshotVarForError(self.types, &self.type_writer, value),
+                        .value_snapshot = try self.snapshotVarForError(value),
                         .row_name = self.annotatedRowName(dispatcher_var),
                         .kind = switch (self.types.resolveThroughAliases(value).desc.content) {
                             .structure => |flat| switch (flat) {

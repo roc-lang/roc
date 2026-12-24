@@ -209,6 +209,22 @@ pub const Env = struct {
     /// Names the context variable of a body-local type a var is, for a
     /// reported mismatch's `local_type_escape`.
     context_variable_probe: ?ContextVariableProbe = null,
+    /// Takes the type snapshots a reported mismatch shows.
+    error_snapshots: ?ErrorSnapshotHook = null,
+
+    fn snapshotForError(env: *const Env, var_: Var) std.mem.Allocator.Error!snapshot_mod.SnapshotContentIdx {
+        if (env.error_snapshots) |hook| return hook.snapshot(hook.ctx, var_);
+        return env.snapshots.snapshotVarForError(env.types, env.type_writer, var_);
+    }
+};
+
+/// Lets the unifier have the checker snapshot a type for an error report,
+/// which links the deferred callables the type may reach and shows a defaulted
+/// number as the program wrote it (design.md "Diagnostics About Defaulted
+/// Types").
+pub const ErrorSnapshotHook = struct {
+    ctx: *anyopaque,
+    snapshot: *const fn (ctx: *anyopaque, var_: Var) std.mem.Allocator.Error!snapshot_mod.SnapshotContentIdx,
 };
 
 /// Lets the unifier ask the checker whether a var is a context variable of a
@@ -225,9 +241,6 @@ pub const ContextVariableProbe = struct {
 pub const DeferredCallableHook = struct {
     ctx: *anyopaque,
     link: *const fn (ctx: *anyopaque, placeholder: Var) std.mem.Allocator.Error!void,
-    /// Links every deferred callable not yet linked, before an error report
-    /// snapshots types that may reach them.
-    link_all: *const fn (ctx: *anyopaque) std.mem.Allocator.Error!void,
 };
 
 /// The semantic relation applied to the initial pair of a unification call.
@@ -423,9 +436,8 @@ pub fn unify(env: *const Env, a: Var, b: Var, opts: *const Options, repeated_lab
         // poison the top-level operands. The caller owns the mismatch.
         if (opts.on_mismatch == .write_no_report) return Result.mismatch;
 
-        if (env.deferred_callables) |hook| try hook.link_all(hook.ctx);
-        const expected_snapshot = try env.snapshots.snapshotVarForError(env.types, env.type_writer, a);
-        const actual_snapshot = try env.snapshots.snapshotVarForError(env.types, env.type_writer, b);
+        const expected_snapshot = try env.snapshotForError(a);
+        const actual_snapshot = try env.snapshotForError(b);
         const evidence = try snapshotMismatchEvidence(env);
         const leaf = try snapshotMismatchLeaf(env);
         env.unify_scratch.rejected_roots = .{
@@ -514,8 +526,8 @@ pub fn relateFunctionKind(env: *const Env, kind_source: Var, target: Var) std.me
 
 fn snapshotRawRecordEvidence(env: *const Env, raw: RawTypePair) std.mem.Allocator.Error!TypeMismatchEvidence {
     return .{ .record = .{
-        .expected_snapshot = try env.snapshots.snapshotVarForError(env.types, env.type_writer, raw.expected),
-        .actual_snapshot = try env.snapshots.snapshotVarForError(env.types, env.type_writer, raw.actual),
+        .expected_snapshot = try env.snapshotForError(raw.expected),
+        .actual_snapshot = try env.snapshotForError(raw.actual),
     } };
 }
 
@@ -523,7 +535,6 @@ fn snapshotRawRecordEvidence(env: *const Env, raw: RawTypePair) std.mem.Allocato
 /// vars point at the already-instantiated structures the unifier compared, so
 /// reporting never has to reopen a nominal declaration.
 pub fn snapshotMismatchEvidence(env: *const Env) std.mem.Allocator.Error!TypeMismatchEvidence {
-    if (env.deferred_callables) |hook| try hook.link_all(hook.ctx);
     const raw = env.unify_scratch.mismatch_evidence;
     return if (raw.record) |record|
         try snapshotRawRecordEvidence(env, record)
@@ -556,9 +567,9 @@ pub fn snapshotMismatchLeaf(env: *const Env) std.mem.Allocator.Error!?problem_mo
     const raw = env.unify_scratch.mismatch_evidence.leaf orelse return null;
     return .{
         .expected_var = raw.expected,
-        .expected_snapshot = try env.snapshots.snapshotVarForError(env.types, env.type_writer, raw.expected),
+        .expected_snapshot = try env.snapshotForError(raw.expected),
         .actual_var = raw.actual,
-        .actual_snapshot = try env.snapshots.snapshotVarForError(env.types, env.type_writer, raw.actual),
+        .actual_snapshot = try env.snapshotForError(raw.actual),
     };
 }
 

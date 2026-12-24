@@ -3,6 +3,18 @@
 const std = @import("std");
 const TestEnv = @import("TestEnv.zig");
 
+/// `expectReportShows`, requiring instead that the report not hold `omitted`.
+fn expectReportOmits(source: []const u8, title: []const u8, omitted: []const u8) TestEnv.TestEnvError!void {
+    var env = try TestEnv.init("Test", source);
+    defer env.deinit();
+
+    const rendered = try env.allocOneTypeProblemMsg(title);
+    defer env.gpa.free(rendered);
+
+    errdefer std.debug.print("unexpected report:\n{s}\n", .{rendered});
+    try std.testing.expect(std.mem.find(u8, rendered, omitted) == null);
+}
+
 /// Check `source`, whose one problem must be titled `title`, and require its
 /// report to hold `shown`.
 fn expectReportShows(source: []const u8, title: []const u8, shown: []const u8) TestEnv.TestEnvError!void {
@@ -90,6 +102,21 @@ test "a method result is named when the method was selected on a default" {
     , "Missing Method",
         \\    { s: Dec }
     );
+}
+
+test "a type mismatch does not name the default type of a number inside a record" {
+    // `l` is defaulted before `plus` is related to its argument, since the
+    // receiver of `plus` is a method result of `l`.
+    try expectReportShows(
+        \\l = 2
+        \\
+        \\x = l.abs().plus({ z: l })
+    , "Type Mismatch", "{ z: ");
+    try expectReportOmits(
+        \\l = 2
+        \\
+        \\x = l.abs().plus({ z: l })
+    , "Type Mismatch", "{ z: Dec }");
 }
 
 test "a loop pattern report does not name the default type of the list's items" {
