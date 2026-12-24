@@ -6532,14 +6532,19 @@ const Certifier = struct {
                         if (assign.mode == .initialize_join_param and
                             value != no_value and
                             state.balanceOf(value) == 0 and
-                            !assign.borrowed and
+                            switch (assign.unit) {
+                                .moved => true,
+                                .borrowed => false,
+                                .retained => self.values.items[value].payload_taken,
+                            } and
                             try self.tryClaim(&state, value))
                         {
                             // A take crossing into its explicit join cell
                             // settles here, so later residual releases cannot
-                            // claim the transferred field first. A write ARC
-                            // stamped borrowed takes nothing: the parameter
-                            // borrows through its container.
+                            // claim the transferred field first. A write into
+                            // a parameter that borrows, or that a retain
+                            // gives its unit, takes nothing from the
+                            // container of a value that is only a view of it.
                             try state.addBalance(value, 1);
                         }
                         if (self.isRc(assign.target)) {
@@ -12213,6 +12218,42 @@ test "certify carries a complete tag payload's unit through a join cell" {
     } }, .test_fixture);
     _ = try f.addProc(&.{tag}, join_stmt, .i64);
     try f.certify();
+}
+
+test "certify leaves a tag its payload's unit where a join cell retains the payload" {
+    for ([_]LIR.JoinParamUnit{ .retained, .moved }) |unit| {
+        var f = try CertifyTest.init(testing.allocator);
+        defer f.deinit();
+        const tag_pair = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+            try f.layouts.ensureZstLayout(),
+            f.pair_str,
+        });
+
+        const tag = try f.local(tag_pair);
+        const payload = try f.local(f.pair_str);
+        const join_payload = try f.local(f.pair_str);
+        const result = try f.local(.i64);
+        const join_id = f.freshJoinPointId();
+
+        const release_payload = try f.decrefStmt(join_payload, f.pair_str, try f.assignI64(result, try f.ret(result)));
+        const jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        const release_tag = try f.decrefStmt(tag, tag_pair, jump);
+        const set_payload = try f.store.addCFStmt(.{ .set_local = .{
+            .target = join_payload,
+            .value = payload,
+            .mode = .initialize_join_param,
+            .unit = unit,
+            .next = try f.increfStmt(join_payload, f.pair_str, release_tag),
+        } }, .test_fixture);
+        const join_stmt = try f.store.addCFStmt(.{ .join = .{
+            .id = join_id,
+            .params = try f.store.addLocalSpan(&.{join_payload}),
+            .body = release_payload,
+            .remainder = try tagPayloadStructReadStmt(&f, payload, tag, 1, set_payload),
+        } }, .test_fixture);
+        _ = try f.addProc(&.{tag}, join_stmt, .i64);
+        if (unit == .retained) try f.certify() else try testing.expectError(error.Certification, f.certify());
+    }
 }
 
 test "certify rejects moving only part of an active tag payload" {

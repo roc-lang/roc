@@ -3510,14 +3510,14 @@ const Inserter = struct {
                 break :blk try self.addWithNext(stmt, next, origin);
             },
             .set_local => |assign| blk: {
-                if (assign.target != assign.value and step.retain_set_target) next = try self.retainLocalIfRc(assign.target, .{ .stmt = at, .reason = .alias_bind }, next);
-                if (assign.mode == .initialize_join_param and assign.target != assign.value and self.isBindingBorrowed(assign.target)) {
-                    var borrowed = assign;
-                    borrowed.borrowed = true;
-                    borrowed.next = next;
-                    break :blk try self.store.addCFStmt(.{ .set_local = borrowed }, origin);
+                const retains = assign.target != assign.value and step.retain_set_target;
+                if (retains) next = try self.retainLocalIfRc(assign.target, .{ .stmt = at, .reason = .alias_bind }, next);
+                var write = assign;
+                write.next = next;
+                if (assign.mode == .initialize_join_param and assign.target != assign.value) {
+                    write.unit = if (self.isBindingBorrowed(assign.target)) .borrowed else if (retains) .retained else .moved;
                 }
-                break :blk try self.addWithNext(stmt, next, origin);
+                break :blk try self.store.addCFStmt(.{ .set_local = write }, origin);
             },
             .dyn => |dyn_stmt| blk: {
                 const op = self.store.stmtRow(dyn_stmt.data);
@@ -23819,6 +23819,41 @@ test "ARC erased argument products take fields and preserve prefix and scalar re
             return err;
         };
     }
+}
+
+test "a join parameter keeps a payload of static data by retaining it" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const maybe_text = try f.layouts.putTagUnion(&[_]layout_mod.Idx{ try f.layouts.ensureZstLayout(), .str });
+    const condition = try f.local(.i64);
+    const text = try f.local(.str);
+    const static = try f.local(maybe_text);
+    const payload = try f.local(.str);
+    const joined = try f.local(.str);
+    const result = try f.local(.i64);
+    const join_id = f.freshJoinPointId();
+
+    // One edge moves an owned string in; the other's string stays in the
+    // static value it was read from.
+    const jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const from_text = try f.setLocal(joined, text, .initialize_join_param, jump);
+    const from_payload = try f.setLocal(joined, payload, .initialize_join_param, jump);
+    const read = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = payload,
+        .op = .tagPayloadStruct(static, 1, 1),
+        .next = from_payload,
+    } }, .test_fixture);
+    const load = try f.store.addCFStmt(.{ .assign_literal = .{ .target = static, .value = .{ .static_data = .{ .id = undefined } }, .next = read } }, .test_fixture);
+    const body = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.span(&.{joined}),
+        .body = try f.assignCall(result, &.{joined}, try f.ret(result)),
+        .remainder = try f.switchStmt(condition, from_text, load, null),
+    } }, .test_fixture);
+    _ = try f.addProc(&.{ condition, text }, body, .i64);
+    // `run` certifies what it inserted.
+    try f.run();
+    try testing.expectEqual(@as(usize, 1), f.countRc(joined, .incref));
 }
 
 test "only a consumer that counts string literals as image data drops their releases" {

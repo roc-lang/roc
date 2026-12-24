@@ -1040,6 +1040,17 @@ pub const SetLocalWriteMode = enum {
     initialize_join_param,
 };
 
+/// What an `initialize_join_param` write does with the value's ownership unit.
+pub const JoinParamUnit = enum {
+    /// The parameter takes the value's unit.
+    moved,
+    /// The parameter borrows the value.
+    borrowed,
+    /// The value keeps its unit, and a retain after the write gives the
+    /// parameter one of its own.
+    retained,
+};
+
 /// Explicit final-drop callback plan for a packed boxed erased callable.
 ///
 /// This is selected before backend lowering. Backends materialize exactly this
@@ -1827,10 +1838,8 @@ pub const CFStmt = union(enum) {
         target: LocalId,
         value: LocalId,
         mode: SetLocalWriteMode,
-        /// Set by ARC on an `initialize_join_param` write into a borrowed
-        /// join parameter: the parameter borrows the value and the write
-        /// transfers no unit.
-        borrowed: bool = false,
+        /// Set by ARC on an `initialize_join_param` write.
+        unit: JoinParamUnit = .moved,
         next: CFStmtId,
     },
     debug: struct {
