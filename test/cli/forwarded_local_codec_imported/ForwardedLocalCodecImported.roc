@@ -5,22 +5,22 @@ ForwardedLocalCodecImported :: [].{}
 import ForwardedLocalCodecImportedLib
 
 Job := [Pending, Failed].{
-    status : Job -> [Ok(Str), Err(Str)]
-    status = |job| match job {
-        Pending => Ok("cv")
-        Failed => Err("broken")
-    }
+	status : Job -> [Ok(Str), Err(Str)]
+	status = |job| match job {
+		Pending => Ok("cv")
+		Failed => Err("broken")
+	}
 
-    label : Job -> Str
-    label = |_| "job"
+	label : Job -> Str
+	label = |_| "job"
 }
 
 Only := [One].{
-    status : Only -> [Ok(Str)]
-    status = |_| Ok("only")
+	status : Only -> [Ok(Str)]
+	status = |_| Ok("only")
 
-    label : Only -> Str
-    label = |_| "only"
+	label : Only -> Str
+	label = |_| "only"
 }
 
 expect ForwardedLocalCodecImportedLib.forward_format(Job.Pending)({ count: 7 }, "n") == Ok("n7")
@@ -45,19 +45,19 @@ expect ForwardedLocalCodecImportedLib.via_plain_local_alias(Job.Pending)("") == 
 expect ForwardedLocalCodecImportedLib.fwd_plain(Job.Pending)("") == Ok("Ok(cv)")
 expect ForwardedLocalCodecImportedLib.fwd(Job.Failed)("") == Ok("Err(broken)")
 expect {
-    go = |y| ForwardedLocalCodecImportedLib.with_custom(y)
-    go(Job.Failed)("") == Ok("Err(broken)")
+	go = |y| ForwardedLocalCodecImportedLib.with_custom(y)
+	go(Job.Failed)("") == Ok("Err(broken)")
 }
 
 # Generic callers in this module: one stating a narrower row than the library's
 # function does, and one handing the requirement on once more.
 expect {
-    go : b -> (Str -> Try(Str, [])) where [b.status : b -> [Ok(Str)]]
-    go = |y| ForwardedLocalCodecImportedLib.with_sibling(y)
-    go(Only.One)("") == Ok("Ok(only)")
+	go : b -> (Str -> Try(Str, [])) where [b.status : b -> [Ok(Str)]]
+	go = |y| ForwardedLocalCodecImportedLib.with_sibling(y)
+	go(Only.One)("") == Ok("Ok(only)")
 }
 expect {
-    inner = |y| ForwardedLocalCodecImportedLib.forward_custom(y)
-    outer = |z| inner(z)
-    outer(Job.Pending)("") == Ok("Ok(cv)")
+	inner = |y| ForwardedLocalCodecImportedLib.forward_custom(y)
+	outer = |z| inner(z)
+	outer(Job.Pending)("") == Ok("Ok(cv)")
 }
