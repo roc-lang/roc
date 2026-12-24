@@ -17174,9 +17174,13 @@ instantiated where it is constructed fills them from the checked type of the
 instance the construction stores
 (`StaticDispatchPlanTable.siteInstanceType`), since its own substitution
 gives each variable a type but no row node its nominal. Its body binds the
-scheme's variables to the construction's types, except each variable a row
-node's type mentions: the body reads that record or tag union through its
-descriptor, where a nominal's declared field order and inspect override are.
+scheme's variables to the construction's types. A row node the construction
+fills with the plain record or tag union those types spell is that type in the
+body, at its fixed layout. One filled with anything else, a nominal type, is
+read through its descriptor, where the nominal's declared field order and
+inspect override are, so the variables its type mentions stay variables, and
+each row node that shares one of them, holds it or is held by it is read
+through its descriptor too (`Program.keepOpenRowNodes`).
 
 A method requirement whose signature names a row node is a requirement at the
 whole value too. Wherever a use reads a requirement's types (to build,

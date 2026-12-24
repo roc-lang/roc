@@ -3005,6 +3005,57 @@ pub const Program = struct {
         return try self.templateScopeWorker(view.index, ref.template);
     }
 
+    /// The row nodes among `row_nodes`, the own ones of a lambda
+    /// instantiated where it is constructed, that its body reads through
+    /// their descriptors (caller frees). `own_bound` holds the types the
+    /// construction gives the lambda's own variables and row nodes, over its
+    /// creator's scope, whose variables take `outer_bound`; each one the
+    /// returned nodes mention becomes its variable again.
+    ///
+    /// A row node whose whole value at the construction is the plain record
+    /// or tag union its variables spell has nothing its own type does not
+    /// say, so it is that type, at its fixed layout. The body reads any
+    /// other, which a nominal type stands for, through its descriptor, and so
+    /// each node that shares a variable with it or holds it or is held by it,
+    /// whose types would otherwise disagree on what they share.
+    fn keepOpenRowNodes(self: *Program, outer_bound: []const TypeId, row_nodes: []const RowNode, own_bound: []TypeId) Allocator.Error![]RowNode {
+        const bound = try std.mem.concat(self.allocator, TypeId, &.{ outer_bound, own_bound });
+        defer self.allocator.free(bound);
+        const kept = try self.allocator.alloc(bool, row_nodes.len);
+        defer self.allocator.free(kept);
+        // The positions of its own scope each node mentions.
+        const mentioned = try self.allocator.alloc(TypeVariables, row_nodes.len);
+        defer self.allocator.free(mentioned);
+        @memset(mentioned, .{});
+        defer for (mentioned) |*positions| positions.deinit(self.allocator);
+        var open: std.ArrayList(u32) = .empty;
+        defer open.deinit(self.allocator);
+        for (row_nodes, kept, mentioned) |node, *keep, *positions| {
+            keep.* = try self.plainValue(node.ty, bound) != bound[node.index];
+            try self.appendTypeVariables(self.allocator, node.ty, .positions, positions);
+            try positions.add(self.allocator, node.index);
+            if (keep.*) try open.appendSlice(self.allocator, positions.list.items);
+        }
+        while (open.pop()) |index| {
+            if (index < outer_bound.len) continue;
+            const slot = &own_bound[index - outer_bound.len];
+            const variable = try self.store.variable(index);
+            if (slot.* == variable) continue;
+            slot.* = variable;
+            for (kept, mentioned) |*keep, *positions| {
+                if (keep.* or !positions.found.contains(index)) continue;
+                keep.* = true;
+                try open.appendSlice(self.allocator, positions.list.items);
+            }
+        }
+        var result: std.ArrayList(RowNode) = .empty;
+        errdefer result.deinit(self.allocator);
+        for (row_nodes, kept) |node, keep| {
+            if (keep) try result.append(self.allocator, node);
+        }
+        return try result.toOwnedSlice(self.allocator);
+    }
+
     /// The erased-callable worker of a lambda or closure expression of the
     /// worker `outer`.
     pub fn lambdaWorker(
@@ -3040,22 +3091,15 @@ pub const Program = struct {
         // and captures as in its body.
         var lambda_ty = fn_ty;
         const stored_capture_types = try self.arena.allocator().dupe(TypeId, capture_types);
-        const stored_own_bound: []const TypeId = if (own_bound) |types_at| blk: {
+        const stored_own_bound: []TypeId = if (own_bound) |types_at| blk: {
             const scheme = own orelse invariant("a lambda's own variables were bound without a scheme of its own");
             if (scheme.per_call or types_at.len != own_scope.vars.len) invariant("an instantiated lambda's bound types differ from its scheme");
-            const kept = try self.arena.allocator().dupe(TypeId, types_at);
-            var open: TypeVariables = .{};
-            defer open.deinit(self.allocator);
-            for (own_scope.row_nodes) |node| {
-                try self.appendTypeVariables(self.allocator, node.ty, false, &open);
-                try open.add(self.allocator, node.index);
-            }
-            for (open.list.items) |index| {
-                if (index >= outer_worker.scheme_vars.len) kept[index - outer_worker.scheme_vars.len] = try self.store.variable(index);
-            }
-            break :blk kept;
+            break :blk try self.arena.allocator().dupe(TypeId, types_at);
         } else &.{};
-        const own_row_nodes = try self.allocator.dupe(RowNode, own_scope.row_nodes);
+        const own_row_nodes = if (own_bound == null)
+            try self.allocator.dupe(RowNode, own_scope.row_nodes)
+        else
+            try self.keepOpenRowNodes((try self.scopeEnv(outer)).bound, own_scope.row_nodes, stored_own_bound);
         defer self.allocator.free(own_row_nodes);
         {
             const bound = try self.allocator.alloc(TypeId, scheme_vars.len);
@@ -3768,16 +3812,31 @@ pub const Program = struct {
         }
     };
 
-    /// Add to `out` each variable `root` mentions. With `representation`, a
-    /// function type's arguments and result are not walked: its values are
-    /// erased callables whatever they are (`substituteRepresentation`).
-    pub fn appendTypeVariables(self: *Program, allocator: Allocator, root: TypeId, representation: bool, out: *TypeVariables) Allocator.Error!void {
+    /// What `appendTypeVariables` finds in a type.
+    pub const Mentions = enum {
+        /// Each variable.
+        variables,
+        /// Each variable its representation depends on. A function type's
+        /// arguments and result are not walked: its values are erased
+        /// callables whatever they are (`substituteRepresentation`).
+        representation,
+        /// Each variable, and the position of each named row node
+        /// (`Store.tailNode`).
+        positions,
+    };
+
+    /// Add to `out` what `root` mentions, as `mentions` says.
+    pub fn appendTypeVariables(self: *Program, allocator: Allocator, root: TypeId, mentions: Mentions, out: *TypeVariables) Allocator.Error!void {
         var stack: std.ArrayList(TypeId) = .empty;
         defer stack.deinit(allocator);
         try stack.append(allocator, root);
         while (stack.pop()) |ty| {
             if ((try out.seen.getOrPut(allocator, ty)).found_existing) continue;
-            if (self.store.isVariableFree(ty)) continue;
+            switch (mentions) {
+                .variables, .representation => if (self.store.isVariableFree(ty)) continue,
+                // A closed named row node mentions no variable.
+                .positions => if (self.store.tailNode(ty)) |position| try out.add(allocator, position),
+            }
             switch (self.store.get(ty)) {
                 .record => |record| {
                     for (self.store.fieldSpan(record.fields)) |field| {
@@ -3795,7 +3854,7 @@ pub const Program = struct {
                 .list => |elem| try stack.append(allocator, elem),
                 .box => |payload| try stack.append(allocator, payload),
                 .nominal => |nominal| try stack.appendSlice(allocator, self.store.nominalArgs(nominal)),
-                .function => |function| if (!representation) {
+                .function => |function| if (mentions != .representation) {
                     try stack.appendSlice(allocator, self.store.span(function.args));
                     try stack.append(allocator, function.ret);
                 },

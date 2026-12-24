@@ -755,8 +755,9 @@ pub const Evaluation = struct {
         errdefer result.deinit(self.allocator);
         var found: lower.Program.TypeVariables = .{};
         defer found.deinit(self.allocator);
-        try self.program.appendTypeVariables(self.allocator, ty, representation, &found);
-        for (scoped) |override| try self.program.appendTypeVariables(self.allocator, override.nominal, representation, &found);
+        const mentions: lower.Program.Mentions = if (representation) .representation else .variables;
+        try self.program.appendTypeVariables(self.allocator, ty, mentions, &found);
+        for (scoped) |override| try self.program.appendTypeVariables(self.allocator, override.nominal, mentions, &found);
         std.mem.swap(std.ArrayList(u32), &result.variables, &found.list);
         std.mem.sortUnstable(u32, result.variables.items, {}, std.sort.asc(u32));
         try result.words.ensureTotalCapacity(self.allocator, result.variables.items.len);
