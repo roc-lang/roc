@@ -93,7 +93,7 @@ test "issue 12128: discarding an updated copy of a var warns and suggests reassi
     var test_env = try TestEnv.init("Test", source);
     defer test_env.deinit();
     try test_env.assertOneTypeWarning("Discarded Var Update");
-    try test_env.assertOneTypeProblemMsgContains("Discarded Var Update", "$acc = $acc.append(e)");
+    try test_env.assertOneTypeProblemMsgContains("Discarded Var Update", "$acc->append(e)");
 }
 
 test "issue 12128: discarding an updated copy of a var outside a loop warns" {
