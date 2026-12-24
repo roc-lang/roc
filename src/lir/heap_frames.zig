@@ -691,7 +691,9 @@ const Cycle = struct {
             if (body_clone.definedTarget(stmt) == null) {
                 if (body_clone.writtenLocal(stmt)) |local| try uses.update(local);
             }
-            try body_clone.tryForEachStmtDef(store, stmt, &visit, Visit.write);
+            // A join writes nothing: the jumps' `set_local`s write the
+            // parameters they give a value, which need not be all of them.
+            if (stmt != .join) try body_clone.tryForEachStmtDef(store, stmt, &visit, Visit.write);
         }
 
         // The operands of a statement that ends the procedure, and a cut's
@@ -998,7 +1000,13 @@ const Cycle = struct {
         std.mem.sort(LocalId, collect.locals.items, {}, body_clone.localIdLessThan);
         const args_span = try store.addLocalSpan(args);
         const frame_locals = try store.addLocalSpan(collect.locals.items);
-        const join_points = try store.addJoinPointSpan(joins);
+        const sorted_joins = try self.arena.dupe(LIR.JoinPoint, joins);
+        std.mem.sort(LIR.JoinPoint, sorted_joins, {}, struct {
+            fn lessThan(_: void, a: LIR.JoinPoint, b: LIR.JoinPoint) bool {
+                return @backingInt(a.id) < @backingInt(b.id);
+            }
+        }.lessThan);
+        const join_points = try store.addJoinPointSpan(sorted_joins);
         const spec = store.getProcSpecPtr(proc);
         spec.args = args_span;
         spec.frame_locals = frame_locals;
@@ -1857,6 +1865,11 @@ const Fixture = struct {
         return self.stmt(.{ .ret = .{ .value = value } });
     }
 
+    /// Give join parameter `param` the value of `value`.
+    fn set(self: *Fixture, param: LocalId, value: LocalId, next: CFStmtId) Allocator.Error!CFStmtId {
+        return self.stmt(.{ .set_local = .{ .target = param, .value = value, .mode = .initialize_join_param, .next = next } });
+    }
+
     fn call(self: *Fixture, target: LocalId, callee: ProcId, args: []const LocalId, frame_call: LIR.FrameCall, next: CFStmtId) Allocator.Error!CFStmtId {
         return self.stmt(.{ .assign_call = .{
             .target = target,
@@ -2017,6 +2030,115 @@ test "a dynamic argument reaches the procedures of the frame stack as an address
     // The procedure other code calls keeps its dynamic parameter.
     const params = f.store.getLocalSpan(f.store.getProcSpecImmediate(proc).args);
     try testing.expect(f.store.localDyn(GuardedList.at(params, 2)) != null);
+}
+
+/// Every path through `proc`, whose body has no loop, assigns each local before
+/// reading it and jumps only to joins the procedure lists, in id order.
+fn expectAssignedBeforeRead(f: *const Fixture, arena: Allocator, proc: ProcId) (Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!void {
+    const store = &f.store;
+    const spec = store.getProcSpec(proc);
+    const joins = store.getJoinPointSpan(spec.join_points);
+    var bodies = collections.DenseMap(LIR.JoinPointId, CFStmtId).init(arena);
+    for (0..joins.len) |index| {
+        const join = GuardedList.at(joins, index);
+        if (index != 0) try testing.expect(@backingInt(GuardedList.at(joins, index - 1).id) < @backingInt(join.id));
+        try bodies.put(join.id, join.body);
+    }
+
+    const Assigned = collections.DenseMap(LocalId, void);
+    const Path = struct { stmt: CFStmtId, assigned: Assigned };
+    const Visit = struct {
+        assigned: *Assigned,
+        missing: bool = false,
+
+        fn read(ctx: *@This(), local: LocalId) Allocator.Error!void {
+            if (!ctx.assigned.contains(local)) ctx.missing = true;
+        }
+
+        fn write(ctx: *@This(), local: LocalId) Allocator.Error!void {
+            try ctx.assigned.put(local, {});
+        }
+    };
+    var paths = std.ArrayList(Path).empty;
+    var on_entry = Assigned.init(arena);
+    const params = store.getLocalSpan(spec.args);
+    for (0..params.len) |index| try on_entry.put(GuardedList.at(params, index), {});
+    try paths.append(arena, .{ .stmt = spec.body.get().?, .assigned = on_entry });
+    while (paths.pop()) |popped| {
+        var path = popped;
+        const stmt = store.getCFStmt(path.stmt);
+        if (stmt == .jump) {
+            try testing.expect(bodies.contains(stmt.jump.target));
+            try paths.append(arena, .{ .stmt = bodies.get(stmt.jump.target).?, .assigned = path.assigned });
+            continue;
+        }
+        var visit: Visit = .{ .assigned = &path.assigned };
+        if (stmt != .join) {
+            try body_clone.tryForEachStmtRead(store, stmt, &visit, Visit.read);
+            try testing.expect(!visit.missing);
+            try body_clone.tryForEachStmtDef(store, stmt, &visit, Visit.write);
+        }
+        var next = std.ArrayList(CFStmtId).empty;
+        try body_clone.appendSuccessorsInOrder(store, &next, path.stmt, arena, .{ .switch_edges = .arms_only, .join_body = false });
+        for (next.items) |successor| {
+            var assigned = Assigned.init(arena);
+            var keys = path.assigned.constKeyIterator();
+            while (keys.next()) |local| try assigned.put(local.*, {});
+            try paths.append(arena, .{ .stmt = successor, .assigned = assigned });
+        }
+    }
+}
+
+test "a join parameter only some jumps give a value crosses a cut" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const param = try f.local(.u64);
+    const present = try f.local(.u64);
+    const payload = try f.local(.u64);
+    const early = try f.local(.u64);
+    const nested = try f.local(.u64);
+    const proc = try f.declare(&.{param}, .derived);
+    const early_id: LIR.JoinPointId = @fromBackingInt(0);
+    const late_id: LIR.JoinPointId = @fromBackingInt(1);
+
+    // The later join waits for the cycle, then reads `payload` if `present`.
+    const waits = try f.call(nested, proc, &.{param}, .ordinary, try f.unlessZero(present, try f.ret(payload)));
+    const to_late = try f.stmt(.{ .jump = .{ .target = late_id } });
+    const with_payload = try f.set(present, early, try f.set(payload, early, to_late));
+    const without_payload = try f.set(present, param, to_late);
+    const to_early = try f.set(early, param, try f.stmt(.{ .jump = .{ .target = early_id } }));
+    const early_join = try f.stmt(.{ .join = .{
+        .id = early_id,
+        .params = try f.store.addLocalSpan(&.{early}),
+        .body = with_payload,
+        .remainder = try f.stmt(.{ .switch_stmt = .{
+            .cond = param,
+            .branches = try f.store.addCFSwitchBranches(&.{.{ .value = 0, .body = without_payload }}),
+            .default_branch = to_early,
+        } }),
+    } });
+    const body = try f.stmt(.{ .join = .{
+        .id = late_id,
+        .params = try f.store.addLocalSpan(&.{ present, payload }),
+        .extra = try f.store.addOptionalStmtRow(LIR.JoinExtra, .{
+            .maybe_uninitialized_params = try f.store.addLocalSpan(&.{payload}),
+            .maybe_uninitialized_conditions = try f.store.addLocalSpan(&.{present}),
+            .maybe_uninitialized_condition_masks = try f.store.addU64Span(&.{1}),
+        }),
+        .body = waits,
+        .remainder = early_join,
+    } });
+    f.define(proc, body);
+    const before = f.store.procSpecCount();
+
+    try testing.expectEqual(@as(usize, 1), try run(testing.allocator, &f.store, &f.layouts));
+
+    try f.expectConstantStack(arena, before);
+    try expectAssignedBeforeRead(&f, arena, proc);
+    for (before..f.store.procSpecCount()) |index| try expectAssignedBeforeRead(&f, arena, procAt(index));
 }
 
 /// Check which nodes of the graph with `edges` start a segment when the nodes

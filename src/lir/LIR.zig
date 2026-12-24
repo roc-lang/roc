@@ -2109,6 +2109,7 @@ pub const LirProcSpec = struct {
     /// Complete producer-authored inventory, unique and sorted by LocalId.
     /// Passes adding fresh locals must preserve this ordering.
     frame_locals: LocalSpan = LocalSpan.empty(),
+    /// Every join the body declares, unique and sorted by JoinPointId.
     join_points: JoinPointSpan = JoinPointSpan.empty(),
     body: collections.OptionalId(CFStmtId) = .none,
     /// Where the body's rows lie, from lowering until the procedure-local
