@@ -475,8 +475,12 @@ source-store mutations. Type digest writers may retain allocation capacity
 while a source store changes, but no digest, type content, identity slot, or cycle
 slot survives between requests: each request traverses the current graph.
 
-Record and tag row ordering uses exact lexicographic name ranks, rebuilt lazily
-when an append-only interner grows. Large name sets use bytewise radix ordering,
+Record and tag row ordering uses exact lexicographic name ranks. A name added
+to an append-only interner may sort between two earlier names, but it never
+changes which of those two comes first. Ranks are only compared with one
+another, so an identifier store's ranks keep ordering the names they cover while
+the store grows. A later name has no rank, so a row with one compares texts, and
+the store is ranked again once it has doubled (`Ident.Store.leadingTextRanks`). Large name sets use bytewise radix ordering,
 with an explicit end-of-name bucket; small sets use comparison sorting.
 Row sorting compares those ranks for small rows and uses at most four bytewise
 distribution passes for large rows. Ordered and reversed runs need no scratch.
@@ -1785,7 +1789,9 @@ checker recovery. The recovery rules:
   type the annotation generates, so one that names an undeclared type, or a
   builtin type internal to its module (`Encoding.JsonEncoding`), makes the
   annotation erroneous too. The
-  definition's right-hand side becomes the runtime error, a method included.
+  definition's right-hand side is checked as if unannotated, so none of its
+  types, nor any requirement it places on a captured value, is related to the
+  erroneous type, and it becomes the runtime error, a method included.
   Every use of the definition, in its own module or an importing one, by name
   or as an associated item, is erroneous at the use (`defReference` classifies
   it `.erroneous_annotation`; see the use rule below), so a call of it is
@@ -1808,6 +1814,13 @@ checker recovery. The recovery rules:
   `match`, so its name is erroneous too. A lambda parameter binds from no
   value at its definition; the call that supplies an erroneous argument is
   retired instead (Erroneous Call Operand Retirement).
+- A closure's capture of a binder whose every use checking retires (a name
+  that binds nothing, or one whose own type is erroneous) is a use too, and is
+  removed from the closure's captures once the last erroneous-use sweep has
+  run (`Check.removeRetiredClosureCaptures`). The closure's body no longer
+  reads the binder, so constructing the closure reads nothing for it, and no
+  procedure that encloses the closure lists a binder its own body declares
+  as a value it needs from outside.
 - A value's rejection can be decided after the names bound from it were
   checked: a literal's conversion is a dispatch on the literal's own type,
   which only a later relation determines (`"abc"?` relates the literal to
@@ -1846,6 +1859,16 @@ checker recovery. The recovery rules:
   `main = || overflows(3, 2)`, where `overflows` calls a method on its first
   argument that `Dec` lacks, the call's callee and the literal become the
   runtime error and `main` remains a function that lowers.
+- Resolving a queued dispatch requirement is not a use made by the expression
+  whose checking drains the queue. Each requirement resolves with the
+  expression that owns it as the instantiation source
+  (`Check.enterDeferredEntryConstraint`): the dispatching expression for its
+  own dispatch and what derives from it, a loop's iterable for the loop's
+  dispatch and what derives from it, and otherwise the failure expression of
+  the queued entry carrying it, if it has one. In `match h { 1 => [1] }` over a
+  `List(I32 -> I64)`, the item equality that the pattern's `is_eq` leaves
+  behind fails at the pattern and retires the `match`, never the branch body
+  being checked when the queue drains.
 - A literal expression whose conversion checking seals as rejected when it
   finalizes literal resolutions (`finalizeLiteralDispatchResolutions`)
   becomes a runtime error there, as a rejected literal pattern retires its
@@ -1854,6 +1877,10 @@ checker recovery. The recovery rules:
   no later stage may lower its text or digits at that type, so a checked body
   holds no rejected literal and a reader of a string literal's plan asserts
   so.
+- A literal pattern compares through its type's `is_eq` as well as converting,
+  so sealing it as rejected depends on both relations. An `is_eq` whose type is
+  not the comparison the pattern makes rejects the pattern, which retires its
+  owner, although the literal itself converted.
 - A relation that read a name bound from a value rejected later reports
   nothing, decided once at the settled state
   (`Check.withdrawProblemsOfVoidRelations`). The relations that read such a
@@ -1947,11 +1974,28 @@ checker recovery. The recovery rules:
   post-check lowering instantiates.
 - An uninitialized `var` whose annotation contains an error binds nothing:
   its binders are erroneous and the declaration is a runtime error.
+- Once every rejection has retired what it owns, any code whose settled types
+  still reach an error is retired too, whichever relation made the error
+  (`retireCodeReachingErrors`): an expression whose own, call or dispatch type
+  reaches one is a runtime error that first evaluates the operands before its
+  first erroneous one, a `match` or `for` with a pattern whose type reaches one
+  is retired the same way, and a statement binding such a pattern binds
+  nothing. A type variable reaches the signatures its requirements state,
+  because lowering instantiates them with it. A declaration without a body
+  (annotation-only or hosted) has no code to retire and stays as it is. The
+  sweep reports nothing: every error it meets has a report. It runs only for a
+  module whose type store has held an error, so a module without errors does no
+  work for it.
 - An expression statement whose expression's checked type contains an error
   is a runtime error; it introduces no `{}` relation for that expression.
   Likewise a reassignment whose value's checked type contains an error is a
   runtime error and relates nothing to its `var`, so an uninitialized `var`
   typed only by such reassignments keeps no erroneous type.
+- A reassignment rejected by its own relation, or because its value's checked
+  type contains an error, binds none of the names it introduces: in
+  `(count, $x) = $x.f()`, `count` is erroneous, so every use of it is
+  retired with the statement (`poisonReassignIntroducedBindings`). A `var`
+  the pattern reassigns keeps its earlier binding and value.
 - A pattern rejected while it is checked binds nothing. Each name it
   introduces is erroneous, and its solved class is marked `.err`: no owner has
   related the pattern to a value, an annotation, or a use yet, so that class
@@ -2071,7 +2115,11 @@ checker recovery. The recovery rules:
   valueless-binding root's wrapper holds them at that root's closed
   instance, so a polymorphic constant the right-hand side reads is a root
   there, never forwarded to the constant wrapper's scheme, which no caller
-  instantiates. An annotated value keeps its annotated type, is
+  instantiates. A value whose annotation is erroneous is unannotated
+  here, because the annotation declares no type: its right-hand side is the
+  runtime error and every use is erroneous at the use, so it binds nothing
+  the same way, and no instance of it is ever evaluated at the annotation's
+  erroneous type. Any other annotated value keeps its annotated type, is
   evaluated as its own constant root, and its uses read the stored crash. An
   effectful value is rejected as effectful and is never evaluated at
   compile time. A crashing destructure has no name of its own; its pattern
@@ -3105,7 +3153,7 @@ never look inside expect bodies, so both expect modes read the same plans.
 Compile-time evaluation is a function of the checked program alone. Every
 command that finalizes checking specializes the same roots, every checked
 module's compile-time requests plus the platform entrypoints of the
-program's root module, taken from its checked `runtime_requests`, and the
+program's root module, taken from its checked runtime requests (`runtimeRequests`), and the
 `test_expect` requests of every module `roc test` would run (the root
 package and the packages it reaches through filesystem paths), with every
 literal conversion those roots reach hoisted, at the host's width, with
@@ -4673,7 +4721,9 @@ two: a platform package's hosted rewrite, which produces `e_hosted_lambda`
 during canonicalization, and Builtin.roc's compiler-owned intrinsic annotations,
 whose bodies post-check lowering emits at each checked call site. Every other
 `e_anno_only` declaration keeps its declared type, so surrounding code still
-checks, but reading it is an error: checking reports the missing value at the
+checks, and keeps its body-free state even when its annotation is erroneous,
+since it has no value to retire (a hosted declaration likewise stays the
+`e_hosted_lambda` its platform's hosted section maps), but reading it is an error: checking reports the missing value at the
 reference and marks that expression erroneous. This holds for a plain lookup,
 an imported lookup, a qualified associated read, and a method dispatch alike, so
 no reference to a valueless declaration survives checking. Post-check stages
@@ -4863,6 +4913,96 @@ The offending node becomes a malformed node, and a rejected reassignment emits
 no `s_reassign`. Later stages never see control flow or var writes that escape
 an `expect`.
 
+### Var Update Calls
+
+`$x->f(args)` calls the method `f` on the `var` binding `$x` and stores the
+result back in `$x`. It is a desugaring in `Can`; no later stage knows the
+syntax exists.
+
+- Written as a statement, it means `$x = $x.f(args)`.
+- Used as a value, it means `{ (returned, $x) = $x.f(args); returned }`. The
+  method returns a pair, and the updated value is always its second item.
+
+"Written as a statement" means the call, with an optional `?` or `? handler`
+after it, is an entire statement of a block or loop body. That includes a
+block's last line: a block that ends in a var update call has the value `{}`,
+just like a block that ends in a reassignment. A loop body written as a single
+var update call, without braces, is also a statement. Everywhere else, such as
+the right side of `=`, a function argument, a list item, or inside
+parentheses, the call is a value.
+
+A `?` written directly after the call belongs inside the desugaring: it
+applies to the method's result before that result is stored. So
+`$x->f(args)?` as a statement means `$x = $x.f(args)?`, and as a value it means
+`{ (returned, $x) = $x.f(args)?; returned }`. When the method returns `Err`,
+the `?` returns early before the reassignment, so `$x` keeps its value. The
+same holds for `$x->f(args) ? handler`. Parentheses end the call:
+`($x->f(args))?` applies `?` to the call's value.
+
+The arrow covers exactly one method call and an optional `?`. The parser
+rejects any postfix syntax after that (`.g()`, `.field`, `.0`, another
+argument list, a second `?`, or another `->`) with
+`expr_var_update_call_suffix`, which suggests naming the result first. The
+right side of `->` must be one lowercase method name directly followed by its
+argument list; anything else (`$x->len`, `$x->List.append(1)`,
+`$x->(f)(1)`) is `expr_var_update_call_expects_method`, which also points to
+`|>` for passing a value to a function. `->` has no other meaning in
+expression position. Each of these errors covers the whole malformed call, so
+one mistake produces one report.
+
+The left side must name a `var` binding:
+
+- A local binding that is not a `var` reports
+  `var_update_call_target_immutable`.
+- A field access (`$r.items->append(x)`) reports
+  `var_update_call_target_field`, which shows how to write the update with a
+  record update instead.
+- Any other expression, and any qualified name, reports
+  `var_update_call_target_not_binding`.
+- A name no scope binds is canonicalized as an ordinary lookup, so it reports
+  whatever that lookup reports; if the lookup succeeds without a local binding
+  (a top-level value), the call reports `var_update_call_target_immutable`.
+
+The rejected call becomes a malformed node. Its target, arguments, and `?`
+handler are still canonicalized and then dropped, so the names they use count
+as used and their own errors are reported.
+
+The desugared reassignment follows every rule for writing a `var`, through the
+same `checkVarWrite` that `$x = ...` uses: a write from inside a lambda to a
+var declared outside it reports `var_across_function_boundary`, and a write
+directly inside an `expect` to a var declared outside it reports
+`var_reassigned_in_expect` (see "Control Flow and Var Writes Inside
+`expect`"). A rejected statement leaves the same statement a rejected
+`$x = ...` leaves; a rejected value becomes a malformed expression.
+
+In CIR, the statement form is an `s_reassign` of the var's pattern to the
+method call, and the value form is an `e_block` holding an `s_reassign` of the
+tuple pattern `(#var_update_N, $x)` followed by a lookup of `#var_update_N`.
+When the value form is the whole right side of an unannotated `name = ...`,
+`Can` instead emits the `s_reassign` of `(name, $x)` that
+`(name, $x) = $x.f(args)` produces, with no block, temporary, or lookup. This
+is by far the most common place for the value form, and the block costs the
+checker real work for every call (in a ReleaseFast compiler, about 18,000
+instructions per call in `roc check`). With an annotation, the declaration
+keeps the block form so that the annotation applies to `name`.
+`s_reassign` records which source form produced it (`ReassignForm`:
+`assignment`, `var_update_statement`, or `var_update_expression`). Only error
+reporting reads it: when the method's result does not fit, the checker reports
+a Type Mismatch in a `var_update_call` context. The statement form says the
+method's result does not have the var's type, and when the result is a pair,
+suggests using the call as a value. The value form says the method must return
+a pair whose second item has the var's type, and suggests the statement
+form when the method returns the updated value alone. A statement whose method
+returns a pair is therefore an ordinary type error, not a warning.
+
+A statement written as a plain method call on a `var` that discards an updated
+copy of it reports the Discarded Var Update warning, which suggests the var
+update call (see "Discarded Var Update").
+
+The formatter prints the call as written. A diagrammed `expect` captures a
+value-form call's value at the method name, and the call's arguments as usual;
+it does not capture the target, which the call writes.
+
 ### Expect Failure Diagrams
 
 When a top-level `expect` fails, `roc test` prints the expect's source with
@@ -4947,8 +5087,10 @@ is captured and where its diagram column is anchored:
 - An identifier: its first character.
 - A call: the called name's last segment (`trim` in `Str.trim(x)`), which is
   also the anchor of a method call, a field access and a tuple access.
-- A `|>` or `->` pipeline step: the called name after the arrow, the same
-  place an ordinary call to it anchors.
+- A `|>` pipeline step: the called name after the arrow, the same place an
+  ordinary call to it anchors.
+- A var update call used as a value: its method name. Its arguments are
+  captured as a call's are; its target is not.
 - A binary or unary operator: the operator.
 - A list, tuple or record: its opening delimiter when it fits on one line,
   otherwise its closing delimiter, so a multi-line literal's value hangs
@@ -5228,6 +5370,14 @@ the diagnostic itself, and marks only the consuming expression erroneous. The
 producer keeps the type it was solved to, so a rejected relation neither
 cascades into unrelated uses of that producer nor leaves an `.err` on a binding
 whose value post-check lowering must still instantiate.
+A top-level definition relates its pattern to its body the same way. The
+pattern's class already holds every use of the binding checked before the
+body, since an in-group use joins the in-flight type monomorphically, and
+each such use's consumer has related its own operands to that class: in
+`r = C == a` followed by `a = || r`, the tag `C` shares `a`'s class. A body the
+pattern rejects therefore retires the definition (its right-hand side
+becomes the runtime error, its name erroneous, and each use a runtime error)
+and poisons neither class, so `C` keeps the tag type it was checked at.
 A derived structural `is_eq` or `to_hash` relates the dispatcher, its operands,
 and its result the same way: a rejected relation rejects the dispatch and is
 reported once per dispatcher and method, like any other dispatch failure.
@@ -5562,13 +5712,82 @@ nothing else. Canonicalization records it as `s_nominal_decl.is_non_exhaustive`
 and canonicalizes the backing as the closed union of the listed tags; the
 checker copies it into `NominalDecl.Flags.non_exhaustive` when it registers
 the declaration, and the flag travels with the declaration everywhere a
-declaration goes (import copying, the checked-module cache, builtins). Types,
-unification, construction, layouts, derived behavior, and every post-check
-stage are exactly those of the same declaration without the `..`: the type has
-no row variable and is not open in the row sense. Only exhaustiveness analysis,
-the reports it produces, docs, and `roc bump` read the flag.
+declaration goes (import copying, the checked-module cache, builtins). The
+type has no row variable and is not open in the row sense. Construction,
+layouts, derived behavior, and every post-check stage are exactly those of the
+same declaration without the `..`. Unification, exhaustiveness analysis, the
+reports they produce, docs, and `roc bump` read the flag.
+
+The invariant the flag exists for: no program that is accepted against the
+declaration stops being accepted when the declaration gains a tag, except
+through a change that would break it for any type (a consumer defining a
+same-named tag with a different payload, for example, is rejected before the
+tag is added too). Every rule below follows from it.
 
 The rules:
+
+- A value of the type may become a plain tag union only through a row that
+  is still open. When unification relates the type to an anonymous tag
+  union (`Unifier.liftIntoNonExhaustive`, reached from
+  `unifyTagUnionWithNominal` when the declaration's flag is set), the
+  anonymous row's tail, through segments and aliases, must be a flex
+  variable or the declaration's own unlisted-tags tail (below;
+  `tagRowEndsOpen`). A row that ends any other way is refused, whatever its
+  tags: a row a match, a pattern, or inference closed has exactly the tags
+  its consumer handles, and a consumer that handles exactly today's tags
+  would reject tomorrow's. The refusal is
+  `RecordTailRefusal.closed_tags_non_exhaustive`, whose report names the
+  type, explains its `..`, and says the consumer needs a default branch.
+  Rows an annotation wrote are refused earlier, as for every nominal type.
+- An accepted row's tags must be tags the declaration lists, checked before
+  anything is related so a refused row keeps the tags it was written with,
+  and its payloads relate to the listed payloads. Its tail becomes the
+  listed tags it lacks followed by the declaration's _unlisted-tags tail_:
+  one variable per non-exhaustive declaration in each type store, holding an
+  empty tag union marked `Descriptor.Word.unlistedTagsTail` at the
+  outermost rank, which registering the declaration creates
+  (`Store.unlisted_tag_tails`, `Store.unlistedTagTail`). The mark is a bit
+  of the stored word alone, not one of `DescriptorFlags`, so decoding a
+  descriptor's flags costs nothing more. A whole-row write clears it, so
+  the store keeps it through a merge (`mergedUnlistedTagsTail`), and every
+  copy that carries a class's copied flags carries it too: instantiation,
+  import copying, frozen copies, and the structural hash and equality of
+  copied types (`Store.markUnlistedTagsTail`, `Store.isUnlistedTagsTail`). Unification does
+  this by relating the anonymous row to `[listed tags | unlisted-tags
+  tail]`, so the declaration's own backing is never touched. The tail stands
+  for every tag the declaration does not list yet. Unification relates it
+  only to a flex variable or to an unlisted-tags tail of the same
+  declaration (a copy of one, which no store entry names, relates to any),
+  never to the empty tag union, so no relation closes, extends, or commits
+  it. A row ending in it lifts into its own declaration again, which is how
+  a widened copy of a value and the value itself, which share a tail, both
+  become the type (`Check.liftKeptTailSources`), and into no other nominal
+  type (`tagRowLiftable`). Exhaustiveness treats it as a rigid tail, an
+  open alternative no match closes (`buildUnionFromTagUnion`, and an
+  inhabited row in `InhabitedGraph`), so a match on any row ending in it
+  needs a default branch. Every post-check stage reads it as the empty tag
+  union it is, so layouts are exactly those of the listed tags. Sealing
+  releases the store's table, since only checking reads it, and an imported
+  type's copy of such a tail is a copy no entry names.
+- This is not a solver-mutating rewrite: no probe decides it. Unification
+  reads the declaration's flag and relates the two types by the rule above,
+  as it relates any two types, and the result is order-independent: the
+  refusal depends only on the anonymous row's tags and tail, and the
+  relation to `[listed | tail]` is ordinary row unification.
+- Why the invariant holds: a program accepted before the tag was added
+  relates the type only to rows whose tags are listed tags and whose tails
+  are open or end in the declaration's own unlisted-tags tail, and listed
+  tags stay listed. Each such row's tail held the missing listed tags and
+  that tail before, and holds those plus the new tag after. The tail relates
+  only to flex variables and to itself, so nothing that accepted the first
+  form rejects the second: an open row on the other side extends, a closed
+  one was refused already, and another declaration's tail was refused
+  already. Every row ending in one declaration's tail lists all its tags, so
+  two such rows always agree. A match on the type or on any row ending in
+  its tail already has a default branch, which still covers the new tag.
+- Because the tail closing a lifted row is never a plain empty tag union,
+  the exact listed tags never leak through a row variable that a lift
+  shares with another row.
 
 - The flag applies to the `..` that ends the declaration's own top-level
   backing union, through parentheses (`Foo := ([A, ..])`), for transparent
@@ -5612,17 +5831,25 @@ The rules:
   (`unlisted_tags_type` on the match and destructure problems, carried through
   the deferred evaluation diagnostics).
 
-`roc bump` records the flag of a transparent declaration in the package API,
-so adding or removing its `..` is a major change; an opaque declaration's flag
-is invisible to consumers and not recorded. Adding a tag to a non-exhaustive
-declaration is major, as for any nominal type: unification is unchanged, so a
-consumer function whose match infers exactly the declared tags as a closed
-structural row (with no default branch) accepts values of the type until it
-gains a tag. Docs render the backing with its `..`.
+`roc bump` records the flag of a transparent declaration in the package API;
+an opaque declaration's flag is invisible to consumers and not recorded. A
+change to a transparent non-exhaustive declaration is minor when the new
+declaration is transparent with the same parameters and lists every tag the
+old one listed with the same payload (`PackageApi.keepsNonExhaustiveTags`):
+it may add tags, and it may drop its `..`, since by the invariant above no
+accepted consumer depends on the exact tags, and with the `..` gone a
+consumer's default branches only become redundant, which warns. Adding a
+`..` is major, since every consumer's match without a default branch stops
+being accepted, and so is every other change. Docs render the backing with
+its `..`.
 The rejected and accepted sides are pinned in
-`src/check/test/exhaustiveness_test.zig` (local, imported, opaque, block-local,
-nested, destructures, parameters, `for`, constructed scrutinees, and the
-unaffected exhaustive and structural cases),
+`src/check/test/non_exhaustive_nominal_rows_test.zig` (each route a value
+takes into a plain tag union: unannotated matches, `List.map` callbacks,
+record fields, tag payloads, aliases, closed annotations, lambda parameter
+patterns, returned values, constructions, and imported types and
+functions), `src/check/test/exhaustiveness_test.zig` (local, imported,
+opaque, block-local, nested, destructures, parameters, `for`, constructed
+scrutinees, and the unaffected exhaustive and structural cases),
 `src/canonicalize/test/type_decl_stmt_test.zig` (which forms keep the
 diagnostic), `src/bump/test/diff_test.zig`, the snapshots
 `test/snapshots/nominal_non_exhaustive.md`,
@@ -5673,17 +5900,42 @@ Import resolution is one of those producer boundaries. It selects exactly one
 outcome per import identity—an accepted target with its module environment, or
 a rejection—and records that outcome where it is decided: a package module the
 target package does not make public, a relative import that escapes the package
-source root, a source path whose spelling or file identity is not the one
-the logical name selects. A rejected import is a user diagnostic, so it neither
-completes the importing module with failure nor propagates to that module's
-dependents. The importing module keeps its complete path through
-canonicalization and checking; canonicalization consumes the recorded rejection
-and binds the import as missing, so uses of it are checked-error data. A
-rejected import carries no dependency edge and no environment, so it never
-reaches the module its name spelled, and the importing module's other imports,
-definitions, and compile-time roots stay available. Failing to read the source
-the import selected—a missing file, an I/O error—is not one of these outcomes;
-it is an operational failure and aborts the operation, as below.
+source root, a source path whose spelling or file identity is not the one the
+logical name selects, a source path at which no file exists. A rejected import
+is a user diagnostic, so it neither completes the importing module with failure
+nor propagates to that module's dependents. The importing module keeps its
+complete path through canonicalization and checking; canonicalization consumes
+the recorded rejection and binds the import as missing, so uses of it are
+checked-error data. A rejected import carries no dependency edge and no
+environment, so it never reaches the module its name spelled, and the importing
+module's other imports, definitions, and compile-time roots stay available.
+
+A missing source file is reported once per importing module, at the import that
+names it, with the path that was looked for. That report covers every use of
+the import: `ImportResolution` settles each one as checked-error data whose
+diagnostic is only its node's recovery reason
+(`ResolvedImport.Resolution.source_not_found`), and a platform header's
+`hosted` entry records `HostedEntry.TargetStatus.source_not_found`, so uses add
+no reports. No module is registered for the missing file; its path is recorded
+in the owning package's `PackageState.missing_import_sources`, which keeps it
+among the build's watch inputs. Which imports are missing is an input of
+checking that neither the module's source nor its resolved imports carry, so
+the typing cache key hashes their names. The report is made where the rejection
+is recorded, when the importing module's imports are registered
+(`registerDiscoveredImports`), so no later failure of a dependency or of the
+build can hide it. A parse result owns the source the report quotes. A
+canonicalized-cache hit delivers its parse stage before its environment is
+loaded, so that result borrows the source and line starts from the task, and
+the task's own result, which is always handled later, owns them even when the
+load runs out of memory (`UnfinishedLoad`). An entry module—one the build was
+given rather than one an import selected—is never missing in this sense: its
+own parse task reads its source or already holds it.
+
+Only the absence of the file is a rejection. A path that descends through a
+file which is not a directory names no file, so it is one. A file that exists
+and cannot be read, a path whose state cannot be determined, and a file that
+disappears between resolution and its read are operational failures that abort
+the operation, as below. So is a missing root file, which no import selected.
 
 An import cycle is resolved the same way. Its members wait on each other, so
 they are still pending when the coordinator has no task queued or running; by
@@ -6021,7 +6273,8 @@ bodies; Debug builds check all of them, as "Cache storage" describes):
 - the parse-stage record: the module's tokenizer and parser diagnostics, each
   reduced to the stage, tag, byte region, and found-token tag its report
   renders from, plus the parser's own import inventory (each local import's
-  spelling, base, and parent count, and each package-qualified import name).
+  spelling, base, parent count, and byte region, and each package-qualified
+  import name).
   The parse stage produces these source-local records in the AST rather than in
   the env, and a hit has no AST, so they are stored as an extern header over
   lists of fixed-size records and one name-byte list, read in place; Debug
@@ -6037,8 +6290,8 @@ against its own task inputs on a hit exactly as it does on a miss.
 
 The parse task probes this cache after reading and digesting the source and
 before parsing. A hit first reads the parse-stage record, renders its reports (a
-diagnostic's report reads only the source and the line starts of the env's
-common store), and delivers them with the
+diagnostic's report, like the report of an import that escapes the package
+root, reads only the source and the line starts of the env's common store), and delivers them with the
 discovered imports as a `cached_parse` result. It then loads the env in place
 with a writable type store ("Loading environments in place"); the drain patches
 nodes in place and appends nodes, diagnostics, identifiers, string literals,
@@ -6663,8 +6916,8 @@ therefore propagates the enclosing scopes' ranks first
 (`Generalizer.adjustEscapes`): literal defaulting defaults only literals the
 boundary will quantify, and open-row decisions decide only rows it owns.
 
-A rank is 14 bits, so `Rank.deepest` is 16,383 and source can nest at most
-16,382 generalization scopes below the outermost rank. A scope the checker
+A rank is 13 bits, so `Rank.deepest` is 8,191 and source can nest at most
+8,190 generalization scopes below the outermost rank. A scope the checker
 would enter inside one at `Rank.deepest` gets no rank of its own
 (`VarPool.pushRank`): the module reports once that its definitions are nested
 too deeply to generalize, pointing at the definition or expression whose scope
@@ -7007,10 +7260,10 @@ rejected:
 
 ```roc
 depth : U64, a -> U64
-depth = |n, x| if n == 0 0 else 1 + depth(n - 1, [x])
+depth = |n, x| if (n == 0) 0 else 1 + depth(n - 1, [x])
 
 swap : U64, a, b -> U64
-swap = |n, x, y| if n == 0 0 else 1 + swap(n - 1, y, x)
+swap = |n, x, y| if (n == 0) 0 else 1 + swap(n - 1, y, x)
 ```
 
 This is the rule nominal type declarations follow for their own recursion (a
@@ -7267,7 +7520,7 @@ values : U64 }`, and `Wide := { a : U8, note ?: Str }`:
   lift what the returned function builds; `build = |xs| xs.map(|x| { key:
   x })` lifts the records its unknown receiver's callback builds.
 - `f = |{ x }| x` takes a `Point := { x : U8 }` or a plain record;
-  `keep = |r| if c r else { count: 0 }` returns a `Counter` for a `Counter`.
+  `keep = |r| if (c) r else { count: 0 }` returns a `Counter` for a `Counter`.
 - `r : Row = make_row(1, 2)` and `product(row)` with
   `product = |{ columns, values }| columns * values` are type mismatches:
   `Row` stores its values with padding the record does not have.
@@ -7277,7 +7530,7 @@ values : U64 }`, and `Wide := { a : U8, note ?: Str }`:
   on `make_a` whose record has `note`, builds it with that field.
 
 A use's copy that meets a literal's own tail in the same function
-(`if c make(1) else { a: 2 }`) is one class carrying the copy's restriction:
+(`if (c) make(1) else { a: 2 }`) is one class carrying the copy's restriction:
 the literal joins a record its binding did not build, so neither gains a
 field there.
 
@@ -7356,13 +7609,18 @@ requirement decided by the record the caller supplies, as for any open record
 
 An application must pass a record row for each formal its declaration writes
 after a record's `..`: `Wrap({ b : Str })`, `Wrap({})` and `Wrap(b)` are
-types, and `Wrap(U8)` is a Type Mismatch at the application
-(`Check.requireRecordRowArguments`). A nominal type is not a record row, even
-when its backing is a record. Which formals these are is part of the formal's
-declaration positions (`base.annotation_positions`, `Positions.record_row`):
-a formal is one when the declaration's body names it after a record's `..`,
-or passes it for such a formal of another declaration, there directly or
-through an alias that stands for its argument (`Same(b)` where `Same(a) : a`). The positions are solved over the declarations'
+types, and `Wrap(U8)` is a Type Mismatch at the application. A tag union's
+`..` is the same: `Tags(U8)` where `Tags(r) := [A, ..r]` is a Type Mismatch at
+`U8`, and a variable argument takes the kind (`Check.requireRowArguments`).
+The report says what the argument stands for (`row_kind_type_argument`). A
+nominal type is no row of either kind, even when its backing is a record or a
+tag union. Which formals these are is part of the formal's declaration
+positions (`base.annotation_positions`, `Positions.record_row`,
+`Positions.tag_row`): a formal is one when the declaration's body names it
+after that kind of row's `..`, or passes it for such a formal of another
+declaration, there directly or through an alias that stands for its argument
+(`Same(b)` where `Same(a) : a`). A formal written after both kinds of `..` is
+reported at its declaration (below), so its arguments are not checked again. The positions are solved over the declarations'
 source, so the answer does not depend on which declaration is generated first,
 and holds for a recursive reference, an alias naming a nominal declared after
 it, and an imported declaration.
@@ -7371,10 +7629,31 @@ The mark rides the class: copies carry it, a merge keeps it while the class is
 a flex or rigid, and an uncommitted record tail drops it, being a record row
 already. A rigid relates to no structure, so within its definition it needs no
 check; only its copies, which are flexes, are checked against what they meet.
-A flex is never both a record row and a tag row. A rigid an annotation writes
-as both a record's and a tag union's `..` holds both marks, the checker
-rejects the tag row once at the annotation (`validateSettledValueRows`), and
-its copies are record rows.
+A flex is never both a record row and a tag row. A variable that one row of
+an annotation, a type declaration or a platform's `requires` ends as one kind
+is reported where another row writes it after the other kind's `..`
+(`Check.requireAnnotatedRowExtKind`, `row_kind_conflict`), and that row is
+erroneous, so a declaration whose backing holds it is invalid. A type with no
+body to relate, such as a `requires` signature or an unused declaration, is
+rejected there too.
+
+A tag row's variable refuses a literal's type exactly as a record row's does
+(`Unifier.checkTagRowKind`). When a relation fails because a row variable's
+kind refused it, the unifier keeps that variable
+(`TypeMismatch.row_kind_refusal`), and the report adds what it stands for and
+so what it can only be, while the type shown is still that variable.
+
+Publication gives a variable required to be a record row the empty record as
+its row default wherever it is reached (`SealedTypeView.rowDefault`), not only
+as a record's tail: `v : Wrap` leaves its argument a variable only the mark
+constrains, and it seals to the empty record. Reaching such a variable as a
+tag row's tail as well is the same compiler invariant violation as reaching
+one variable as both kinds of tail.
+
+Recording a mark writes only the class's flag, never its content or its links,
+and the unifier enforces it on every later relation, so this rule adds no
+Rewrite Inventory entry (Solver-Mutating Rewrites); its accepted and rejected
+sides are pinned by src/check/test/row_kind_test.zig.
 
 Every consumer after checking reads a record's extension chain as ending in a
 record row (Boxy's record conversion, dispatch evidence's row walk), so a
@@ -7397,7 +7676,10 @@ ends in the empty tag union that opening minted
 (`DescriptorFlags.nominal_backing_structure`), and lifts like an uncommitted
 one: the declaration fixes its own row, not the anonymous one. Derivation closings
 (`closeTagRowsForDerivation`, derived codecs and `map`) decide a derived
-plan against the exact closed row and commit it.
+plan against the exact closed row and commit it. A row a non-exhaustive
+nominal type's value lifted ends in that declaration's unlisted-tags tail
+instead, which is neither uncommitted nor committed and lifts only into that
+declaration (Non-Exhaustive Nominal Tag Unions).
 
 The tail is an empty tag union, so it is closed for every purpose:
 exhaustiveness, widening, row joins, and rendering all read `[]`, and no
@@ -7590,14 +7872,19 @@ it is decided; Decided Variables).
 
 An expression-position function generalizes only where its consumer
 instantiates it: a binding's right-hand side, or a stored-value construction
-edge. A lambda that is a direct call operand, or that supplies an enclosing
-block's, conditional's, or match's value, or an enclosing lambda's body, is
-consumed by that expression and is not generalized on its own
-(`checking_forwarded_result`); a closure's lambda takes the closure's position. Generalizing such a lambda would merge its
+edge (a list item, tuple item, record field, record update field, tag
+payload, or nominal backing, which `storedValueVar` instantiates). The
+checker marks those positions explicitly (`checking_instantiated_value`), and
+a closure's lambda takes the closure's position. A lambda anywhere else (a
+call or method-call operand, a method or field-access receiver, an
+operator's operand, a condition, the value of an enclosing block,
+conditional, match, or lambda body, or a mutable `var`'s initializer or
+reassigned value, whose binder never generalizes) is consumed by that
+expression and is not generalized on its own. Generalizing such a lambda would merge its
 quantified variables into the enclosing expression's type and give that
 expression a scheme, and Monotype would meet a nested function whose scheme
 belongs to no binding it lowers (issue 12016). Its variables instead stay at
-the enclosing rank, so `f = if c |x| x else |x| x` is weak, and a record
+the enclosing rank, so `f = if (c) |x| x else |x| x` is weak, and a record
 field or list item holding such a conditional stores the lambdas without a
 construction edge. Evidence for such a lambda's requirements on a variable
 checking left unquantified comes from its callable-derived dispatch scope
@@ -7622,7 +7909,7 @@ introduced variable a requirement (`Check.topLevelValueAnnotationIsRejected`):
 binding's annotation is rejected by the rules below:
 
 - A local `xs : List(b)` / `xs = []` whose `b` no enclosing annotation
-  introduced, a local `f : a -> a` / `f = if c |x| x else |x| x`, and a
+  introduced, a local `f : a -> a` / `f = if (c) |x| x else |x| x`, and a
   local `pair : (List(a), U8)` are all rejected.
 - A type variable the annotation looks up from an enclosing annotation is not
   introduced by it: inside `f : a -> List(a)`, a local `empty : List(a)` /
@@ -8057,55 +8344,47 @@ sealed. It consists of exactly these parts:
   nothing else does.
 
 **Sealing.** Checking canonicalizes the solver store in place as its last
-write before sealing it (`types.Store.canonicalizeAndSealReached`). Every class
-comes to be stored at its checked representative, which every other member
-names directly; every variable a descriptor, a type argument or record field
-pool, or a nominal declaration holds becomes its class's checked
-representative; and every record and tag union row a reader
-can name absorbs the rows its extension chain reaches, so such a row is flat
-and its extension is never itself a row. Canonicalization walks the slots
-once and the live descriptors once before any row is flattened. The
-descriptor pass reads each descriptor's kind and goes further only for a
-function, a record or a tag union, the kinds that hold a variable inline: it
-replaces a function's return or a row's extension by its representative, and
-resolving an extension also tells whether the extension is itself a row. Pool
-entries are not canonicalized in place: closing the gaps (below) rewrites
-each surviving entry to its representative as it moves, so an entry no class
-reaches is never canonicalized.
+write before sealing it (`types.Store.canonicalizeAndSeal`). Every class comes
+to be stored at its checked representative, which every other member names
+directly; sealing then keeps only the classes a reader can reach. In each of
+those, every variable a descriptor, a type argument or record field pool, or a
+nominal declaration holds becomes its class's checked representative, and
+every record and tag union row absorbs the rows its extension chain reaches,
+so a sealed row is flat and its extension is never itself a row. Pool entries
+are not canonicalized in place: closing the gaps (below) rewrites each
+surviving entry to its representative as it moves, so an entry no surviving
+class names is never canonicalized.
 
-When some row's extension is a row, sealing traces the store from its roots
-and flattens each row the trace reaches, before reading that row's children.
-The roots are every variable a reader may start from: each CIR node's own
-variable, each variable a node or a recorded checker output names besides
-(`Check.SealRoots`), and each nominal declaration's backing. Every root
-publication or a later producer reaches is one of these, so no root is added
-after sealing. A row no root reaches keeps its chain and is never read: the
-solver's superseded row parts, such as the tails an inferred union outgrew,
-cost nothing to seal. Reading a sealed row whose extension is a row is a
-compiler bug, asserted in debug builds. When no row's extension is a row,
-there is nothing to flatten and no trace runs. A static-dispatch constraint
-keeps the function variable checking recorded for it, because that variable
-identifies the constraint; a reader resolves it with one slot read.
+One pass over the slots stores each class at its representative. A trace then
+marks what a reader can reach, and flattens each row it reaches before reading
+that row's children. A reader starts from a variable canonicalization made
+(every variable below the count the store held when checking began, which
+covers every CIR node's variable), from a variable or constraint index a
+holder outside the store names, or from a nominal declaration. That is
+complete by construction: sealing renumbers variables, so a variable recorded
+anywhere else would already name the wrong type after sealing. No root is
+added after sealing. Most of the classes checking makes are the solver's own,
+such as instantiations merged away and the tails an inferred union outgrew;
+the trace never visits them, and they die here. Reading a sealed row whose
+extension is a row is a compiler bug, asserted in debug builds. A
+static-dispatch constraint keeps the function variable checking recorded for
+it, because that variable identifies the constraint; a reader resolves it with
+one slot read.
 
 Canonicalization then closes the gaps the store's dead entries leave. The
 sealed store is the same store with its gaps closed, not a second
-representation. Every class survives, stored at its checked representative:
-the slot pass makes the representative's slot hold the descriptor and every
-other member's slot name the representative. A variable survives when
-canonicalization made it (every variable below the count the store held when
-checking began, which covers every CIR node's variable), when it is a
-class's representative, when a holder outside the store names it, or when a
-surviving static-dispatch constraint or interpolation row names it as its
-own variable. Every variable the store's descriptors, pools and nominal
-declarations hold is a representative, so this is complete. Every other
-variable dies: a merged-away member nothing names. A pool or identity row
-survives when a surviving descriptor names it, directly, through a tag's
-argument range or through a constraint's numeral and interpolation rows, or
-when a nominal declaration's formals name it. A constraint row also survives
-when a holder names its index, or when a holder names its function variable,
-because a reader finds a constraint by the function variable checking
-recorded at its dispatch site. A derived-map selection survives with its
-class.
+representation. A variable survives when canonicalization made it, when it is
+a surviving class's representative, when a holder outside the store names it,
+or when a surviving static-dispatch constraint or interpolation row names it
+as its own variable. Every variable the surviving descriptors, pools and
+nominal declarations hold is a representative, so this is complete. Every
+other variable dies. A pool or identity row survives when a surviving
+descriptor names it, directly, through a tag's argument range or through a
+constraint's numeral and interpolation rows, or when a nominal declaration's
+formals name it. A constraint row also survives when a holder names its index,
+or when a holder names its function variable, because a reader finds a
+constraint by the function variable checking recorded at its dispatch site. A
+derived-map selection survives with its class.
 
 Every column keeps its survivors in their original order and slides each down
 to its rank: the number of survivors before it, read from the column's
@@ -8113,11 +8392,10 @@ liveness bit set as a running count per mask word plus a population count
 within the word. No translation table is built, a survivor only ever moves
 down, so each column closes in place in one forward pass, a range shared by
 two descriptors stays shared, and anything sorted by index stays sorted.
-Variables below the canonical count keep their numbers. Representatives are
-marked in the slot and descriptor passes above; the pool and identity rows
-are marked by one more pass over the live descriptors once flattening has
-made every row final, and one pass over the constraint pool keeps the rows
-holders reach by function variable. Closing then
+Variables below the canonical count keep their numbers. The trace marks the
+classes and the constraint rows, and one pass over the surviving descriptors
+marks their representatives and the pool and identity rows they name, once
+flattening has made every row final. Closing then
 walks each column once: the pools first, rewriting their variables to
 representatives and renumbering them as they move, then the slots, which
 name only representatives and so are renumbered without reading one another,
@@ -9070,6 +9348,22 @@ dedicated validation candidate until request eligibility establishes that the
 published expression owner or a live-binder extraction will run. This prevents a
 non-concrete or otherwise rejected prospective owner from losing the validation,
 while a kept owner prevents the right-hand side from evaluating twice.
+
+A validation-only root does not survive pruning when its right-hand side
+needs evidence an enclosing function supplies: its type reaches a quantified
+variable with a static dispatch constraint (a `where` clause, or a numeral's
+conversion requirement) that the scheme of an enclosing binding quantifies,
+which is when that binding's type reaches the variable too. Checking records
+those bindings with the candidate: the definitions of the top-level group
+being checked and the local function bindings around the destructure, the
+only bindings that generalize. Each instance of such a function supplies its
+own evidence and can give the right-hand side a different value, so one
+evaluation with no evidence of its own validates none of them, and the
+destructure is decided like any runtime destructure. A constrained variable
+no enclosing scheme reaches is fixed by no instance and needs no evidence
+from one, and a quantified variable with no constraint (an open error row,
+an item type nothing constrains) changes no evaluation, so neither keeps a
+root out.
 
 A surviving validation-only root evaluates the right-hand side and matches the
 complete source pattern, but its successful result is discarded rather than
@@ -10521,6 +10815,31 @@ error, and a `for` expression becomes a runtime error that evaluates its
 iterable, so the loop binds nothing and never iterates, exactly as when the
 rejection was known while the loop was checked.
 
+Every other consumer of an operand's value is retired the same way when its
+operand comes to be an erroneous value only after the consumer was checked
+(`Check.retireConsumersOfLateErroneousOperands`), by the rule that retires it
+when the operand is erroneous as it is checked: the expressions
+`relation_operands` records as evaluating their operands (calls, accesses,
+operators, and the rest), `dbg` expressions and statements, and expression
+statements. A definition rejected after a use of it was checked, such as
+`f` in `a = f.?x` with `f = |_| a`, where checking `f` later relates it to the
+record the access demanded, or a definition whose type the settled walk finds
+infinite, has that use retired as erroneous, and the sweep retires the
+access or the `dbg` that reads it, which then evaluates its operands up to
+that one and crashes there. Only the consumer is retired: its own type is
+left as checking solved it, because consumers of it already related to it.
+Likewise a runtime error's evaluated operands end before the first one
+whose type has come to reach an error since the runtime error replaced its
+expression (`Check.endEvaluatedOperandsAtLateErroneousOperands`), exactly as
+they end before one whose type reaches an error at the replacement: such an
+operand is itself erroneous, so the crash happens where it would be
+evaluated. In `g = [1].map(|_n| g, h)` the wrong-arity call is replaced
+while it is checked, and its error reaches the lambda's result only later,
+through the lambda's reference to `g`, which shares the call's type, so the
+runtime error then evaluates `[1]` and crashes where it would evaluate the
+lambda, rather than lowering a lambda of an erroneous type. A module whose
+type store never held an error skips the sweep.
+
 A retired expression still evaluates strictly. When an expression is retired
 because an operand is erroneous (here or by the error-typed-value rule), the
 checker records, in `retired_operand_sequences`, its operands in evaluation
@@ -11615,7 +11934,8 @@ entry—and emits a call to that reserved helper definition. Structural support
 checks (`codec_support_path`) and precomputed-plan walks likewise key visited
 sets and paths by checked cursor modulo transparent aliases, terminating on
 recursive cycles while keeping distinct cursors at equal sealed shapes
-independent.
+independent. A parser's optional field slot and the value it holds are at one
+checked cursor, so these walks unwrap the slot before they record the cursor.
 
 Backed named applications keep independent main union-find classes so each
 request retains its own representation witness. An explicit checked/request or
@@ -12235,7 +12555,12 @@ it replaces each call node with simultaneous argument transfer followed by a
 loop jump. It never splices a predecessor, overwrites a shared return terminal,
 duplicates a continuation, or consults TRMC's constructor candidate limits.
 All actual arguments, including hidden captures and dictionaries, participate
-in the transfer. The transfer scheduler indexes destinations once per procedure
+in the transfer, except a parameter every site passes back unchanged, itself
+or through a local bound to it once by `ref.local`: the loop's join declares
+only the parameters some site changes, and the others stay the plain
+procedure arguments they are, bound once by the call. A join parameter
+carries an ownership unit of its own into every iteration, so declaring an
+unchanged parameter would force it owned where it could stay borrowed. The transfer scheduler indexes destinations once per procedure
 and reuses its arrays across sites and procedures; the destination map remains
 local to each procedure so unrelated local IDs do not widen its storage. It emits
 writes only after their destinations have no remaining readers, then breaks each
@@ -12818,6 +13143,20 @@ producer, and a list the producer appends to is copied on every loop
 iteration. The
 substituted checked wrappers of `.wrappers` mode produce exactly this shape at
 every call site (a `Try` built on each arm and matched at once by the caller).
+An edge that carries a constant read from static data does not stop the
+literal edges beside it from fusing. Whether a constant is built in place or
+read from static data is a representation choice compile-time evaluation
+makes (a hoisted `Err(Full)` whose type is closed is read from static data;
+"Value-Form Expressions Stay In Their Bodies"), and it must not decide
+whether a loop copies a list. A constant edge reads the constant into the
+join's parameter, or into a local it then moves into the parameter, as a
+read of a top-level constant does. The union join stays, still matching, for
+the constant edges, and every literal edge is redirected around it. So in
+`appended = if full Err(Full) else Ok($list.append(x))` followed by
+`match appended { Ok(grown) => grown, Err(Full) => $list }`, the `Ok` edge
+reaches its arm directly and `$list` is dead across the append on that path.
+An edge carrying a union the procedure computes, such as a call's result,
+keeps the join as lowered.
 A producer edge may release
 values it has finished with between building the tag and jumping; those
 releases are carried onto the redirected edge. An arm may release the union
@@ -12944,6 +13283,25 @@ make an edge the round already rejected threadable, rounds repeat until one
 rewrites nothing. The lexical-scope check searches back from the edge through
 structural predecessors and stops at the exit's declaration.
 
+Known-switch folding finishes the phase, after threading, for a tag that
+reaches its match without any edge: `x = Ok(list.append(item))` followed by `x
+?? list` builds the tag in straight-line code and switches on it. A switch
+whose condition is the discriminant of a tag bound exactly once, read through
+pure local aliases each bound exactly once, becomes the arm that discriminant
+selects, and the other arms become unreachable. A local bound once holds its
+one definition's value wherever it is read, so the rewrite is exact. Without
+it, the arm that keeps the old list reads it, the list is live across the
+append, and a loop copies it every iteration. A selected arm that other
+statements also reach is taken only when it is a bare jump, so no join
+declaration becomes reachable twice. Folding walks nothing of its own:
+threading's final round, which rewrites nothing, leaves an analysis exact for
+the body as it stands, and that walk also records each local's tag, alias, or
+discriminant definition and every switch. Folding creates no tag, so that
+analysis stays exact for every switch it folds. The phase admits a procedure
+with a switch and either a join parameter or a tag build; fusion itself runs
+only where a join has parameters. The dominator tree the lexical-scope check
+reads is built only in a round that has an edge to thread.
+
 The clone propagates constructor values through ordinary bindings and solves
 loop fixed points over their leaves. As a result, `.none` mode does not rebuild
 the successor iterator record and callable on each back edge when the producer
@@ -13035,8 +13393,17 @@ more places or that is a root) splits it at that serial point: each run moves
 into a prefix function, reserved then and written like a worker in the
 source function's root context, and the source body becomes the same
 statements with a binding of the run's live-out to a call on its live-ins in
-place of each run. The run therefore runs at the same point, once, with the
-same effects in the same order, and ARC sees an ordinary call. Every later
+place of each run. A live-in the run reads only through record field and
+tuple item accesses is not passed whole: the call passes the parts it
+reads, each the shortest access path of a read that no other read's shorter
+path begins, so no two arguments share a part. Passed whole, a record would
+keep every field alive across the call, and a field a later run updates
+would reach that run shared, so its in-place update would copy. The run's
+expressions are moved, never copied: crossing queries look a call up by its
+expression id in the index built from the original bodies, so the clone that
+writes the prefix function reads the parameters at the run's own accesses. The
+run therefore runs at the same point, once, with the same effects in the same
+order, and ARC sees an ordinary call. Every later
 clone reads the split source, a prefix function is never inlined, and a
 worker or the function's own body already written from the old source is
 written again, so the program holds one copy of each run. The first copy of
@@ -15503,7 +15870,7 @@ that part unannotated infers. A type variable written `_e` is the variable
 `e`; the underscore only silences the unused-variable warning, and checking
 never reads it. So a function whose body builds only `Ok` keeps its error
 row generalized whatever its annotation spells it as:
-`f : U64 -> Try(U64, _)` with `f = |n| if n == 0 Ok(0.U64) else Ok(n)` is
+`f : U64 -> Try(U64, _)` with `f = |n| if (n == 0) Ok(0.U64) else Ok(n)` is
 `U64 -> Try(U64, _a)`, and each use relates its own instance of `_a`, so one
 use can be `Try(U64, [B])` and another `Try(U64, [C(Str)])`.
 
@@ -15537,10 +15904,13 @@ only when the variable is free at the use:
   - the binder and value types of every member of every definition group
     being checked, which an in-group reference relates to monomorphically,
     so the variable belongs to a signature still being inferred;
-  - the signature of a static-dispatch constraint on any variable the tested
-    unions reach, of every constraint deferred to the current generalization
-    boundary, and of every generated-codec relation parked for finalization:
-    a pending method choice decides each variable its signature mentions.
+  - the signature of every pending method choice
+    (`Check.appendPendingMethodChoiceSignatures`): a static-dispatch
+    constraint on any variable the tested unions reach, the constraints of
+    every receiver whose method choice is still open, every constraint
+    deferred to the current generalization boundary, and every
+    generated-codec relation parked for finalization. A pending method
+    choice decides each variable its signature mentions.
   A rigid variable is never a candidate: it is an enclosing annotation's
   variable, which the caller chooses.
 - Each free candidate is unified with a fresh `[]`
@@ -15585,6 +15955,72 @@ tests in `src/check/test/exhaustiveness_test.zig` and
 `src/check/test/issue_11248_test.zig`, and run by
 `test/cli/Issue13237AllOkErrorRow.roc` and
 `test/cli/Issue13236UnmatchablePayloadParameter.roc`.
+
+### Exhaustiveness Waits For Pending Method Choices
+
+An exhaustive `match` or destructure closes the inferred tag rows its
+patterns cover (Uncommitted Tag Tails). Closing a row decides the type of
+everything that shares it, so a row that a pending method choice decides is
+not the patterns' to close: the method's signature decides it. A method
+choice is pending while its receiver's type is still unknown (the receiver
+is a flex variable carrying the constraint, such as the result of
+`"12".to_utf8()` before the literal `"12"` is defaulted) and while a
+deferred constraint has not yet related the method's signature. With `str`
+a top-level string literal, `Ok(ids) = str.split_on(",").map_try(U64.from_str)`
+learns that `map_try` returns a `Try` only when the module's final literal
+defaulting decides `str` is a `Str`; closing the pattern's row to `[Ok(_)]`
+before then would reject that `Try`, whose backing also has `Err`.
+
+So each exhaustiveness analysis first asks whether a pending method choice
+(the same set the free-payload rule above consults,
+`Check.appendPendingMethodChoiceSignatures`) can still change it
+(`Check.exhaustivenessAwaitsMethodChoice`): the choice reaches a row the
+analysis would close, or, when the analysis leaves values uncovered, a
+payload variable the free-payload rule left open only because that choice
+reaches it, so that once the choice is made the variable may be free and the
+alternative empty. When one can, the site leaves the rows the choice decides
+open and reports nothing yet. Every other row the analysis names closes at
+once: the patterns decide it, and a function's boundary may quantify it
+before the choice is made, after which each use has its own copy of the row
+that closing the original could not reach. The site records itself
+(`Check.postponed_exhaustiveness`, by the rank it was checked at, with the
+lambdas around it) and records a provisional pending diagnostic, so compile-time evaluation and hoisting
+treat it as a site that may need deciding, exactly as they treat a
+non-exhaustive one. The receivers whose choice is open come from the
+ambiguity worklist, which records every receiver the moment it gains a
+constraint; `Check.pendingMethodReceivers` keeps the ones still pending, and
+drops one for good once it is resolved or quantified.
+
+A postponed site is judged again, against its settled scrutinee, by the
+first point that owns it (`Check.judgePostponedExhaustiveness`):
+
+- A value generalization boundary, after its method choices are made and
+  before it generalizes (`judgePendingAccessesAtBoundary`), judges each site
+  at its rank or deeper. A row or payload variable a still-pending choice
+  decides keeps the site waiting when it is at an enclosing rank, which this
+  boundary does not quantify. When this boundary quantifies it, the site is
+  judged now: the choice stays pending into the scheme as a `where`
+  requirement, so a row closes to the patterns' row, as it does for
+  `f = |s| { Ok(n) = s.get() ... }`, and a payload variable the requirement
+  reaches is not free.
+- The module's final pass, once literal defaulting and every method choice
+  the module makes are done and before plain-type method decisions, judges
+  every site that remains.
+
+The callers of the lambdas around a postponed site still choose what those
+lambdas' signatures reach after they have been checked, so the free-payload
+rule treats those signatures as undecided in every judgment of the site.
+
+The second judgment closes the rows the settled analysis names, reports
+redundant and unmatchable branches, and replaces the provisional diagnostic
+with the settled missing patterns, or withdraws it when the settled type is
+covered (`ProblemStore.settlePendingStaticExhaustiveness`). A compile-time
+value is still judged by evaluation, as Patterns On Compile-Time Values in
+the language reference describes, so the example above checks and binds
+`ids`; a runtime value whose settled type has an `Err` gets the
+non-exhaustive report naming `Err(_)`.
+
+Pinned by `src/check/test/issue_13677_test.zig`.
 
 ### Hosted Try Question Widening Removed
 
@@ -15689,7 +16125,7 @@ is an ordinary nominal type everywhere else in checking.
 A TAGLESS open contribution into an unannotated result becomes the result's
 residual tail. The composed row's heads never flow back into it, so a
 forwarded callback's error row stays the callback's own:
-`fetch = |send, url| { response = send(url)?; if response == 0 Err(Bad(url)) else Ok(response) }`
+`fetch = |send, url| { response = send(url)?; if (response == 0) Err(Bad(url)) else Ok(response) }`
 infers `(a -> Try(ok, err)), a -> Try(ok, [Bad(a), ..err])`, exactly the
 signature an author can annotate, and accepts a callback whose row is closed
 (an annotated value's, Value Rows: Uses Share One Row) without `Bad`.
@@ -16024,8 +16460,10 @@ occurrence. Occurrences whose relation fails, or would make the row
 anonymously recursive, are a type error.
 
 A chain can repeat a label only when a row's tail is shared with a type that
-is not unified with the row itself; `?` composition's residual tails are the
-producer today, and any future record composition would be another. Ordinary
+is not unified with the row itself; `?` composition's residual tails are one
+producer, a nominal backing opened with a row argument that its declaration
+extends (`T([B(U8)])` with `T(r) := [A([B, ..r])]`) is another, and any future
+record composition would be a third. Ordinary
 unification never introduces a repeat, because relating two rows partitions
 their labels.
 
@@ -16106,15 +16544,21 @@ own types still does. A module without an infinite type pays only the walk it
 already makes for rows. When the walk closed a cycle, each binding root
 (the REPL expression, then local bindings, then definitions) is checked with
 the occurs check, which follows the same edges, and the tightest root whose
-type reaches a cycle reports it by name and becomes `.err`. A cycle no
+type reaches a cycle reports it by name, at its binding's pattern rather than
+its whole definition, and becomes `.err`, and so does the
+variable where the occurs check closed the cycle, so no checked type holds
+it: a use's instantiated copy of a rejected definition's type, which a
+retired expression may still carry, reaches the error instead of the cycle.
+The type such a report shows is snapshotted after defaults are committed, so
+it shows each defaulted class as the program wrote it (Diagnostics About
+Defaulted Types). A cycle no
 rejected root's type reaches, such as one in a lambda passed straight to a
 call, is reported at the output root whose walk found it, and one of the
 cycle's variables becomes `.err` after every report has its snapshot. That
 `.err` is the report's recovery only, which is incomplete wherever lowering
 instantiates a type reaching it (Every Rejection Is Explicit Recovery), so
 the code holding the cycle is retired as well
-(`retireCodeReachingRejectedCycles`). No binding's type reaches the cycle,
-so that code is one region of a single expression: every expression whose
+(`retireCodeReachingRejectedCycles`): every expression whose
 own type, or whose call or dispatch type, reaches the rejected variable is
 an erroneous value; an expression whose types do not but that reads a
 child whose own type does (a `match` its scrutinee and branch patterns, a
@@ -16126,7 +16570,7 @@ erroneous. A child that reaches the rejected variable only through its call
 or dispatch type has a sound type of its own and crashes only where it runs,
 so the code around it is not retired: an `if` branch never taken, a lambda
 never called, or a `match` branch never selected that holds such a call
-does not crash, and `s = List.map([Nil], |x| if x == Cons(x) 1 else 0)` binds
+does not crash, and `s = List.map([Nil], |x| if (x == Cons(x)) 1 else 0)` binds
 `s : List(U64)` by evaluating the call, which crashes there. Which types
 reach the rejected variables is decided once for the module, by walking back
 from them over the reversed type edges every node's types reach. A name
@@ -16135,7 +16579,7 @@ operand: in `pick(dbg 41, f(0, Z), dbg 42)`,
 where the use of an anonymously recursive `f` copies its cycle, `pick` and
 the call are erroneous, the call evaluates `dbg 41` and then `f(0, Z)`,
 which crashes, and `dbg 42` never runs. In
-`List.map([Nil], |x| if x == Cons(x) 1 else 0)` the callee (instantiated at
+`List.map([Nil], |x| if (x == Cons(x)) 1 else 0)` the callee (instantiated at
 the cyclic type), the list and the lambda are erroneous and the call is the
 runtime error, while an enclosing
 `List.len(...)` keeps its `U64` and runs up to that crash.
@@ -16145,6 +16589,16 @@ then; it is rejected now at the expression that owns it, with no report of
 its own (`Check.retireDispatchesOfRejectedDefs`), exactly as a dispatch to an
 imported definition whose type is an error is rejected at selection. A use by
 name is retired by the erroneous-use sweep the same way.
+
+A variable a binding root's rejection makes `.err` belongs to a class other
+code shares. In `d = Dict.empty().update(1.I64, |value| { before =
+value.ok_or(0) before + 1 })` the cycle is reported at `before`, yet the
+lambda's parameter, the call, `d`, and every value later derived from `d` hold
+the same class. The code reaching it is therefore retired by the same
+`retireCodeReachingRejectedCycles` pass. Pinned by
+`test/snapshots/infinite_type_use_of_rejected_constant.md`,
+`test/snapshots/infinite_type_local_binding_in_constant.md`, and
+`src/compile/test/issue_13640_test.zig`.
 
 Normalization needs no metadata on type variables and adds no work where no
 label repeats: detection rides on the unifier's gather, the key writer's row
@@ -16208,7 +16662,13 @@ an enclosing scope. When a refinable component escapes through a member's
 interface, a use can still refine it, so the relation also stays in the scheme
 and each use validates it at its own types. Validation uses ordinary
 unification and retains the exact selected calls and contract roots. Their snapshot waits until final type settlement, so error-row
-widening does not require validating the shape again. Unsettled inputs retain
+widening does not require validating the shape again. Whichever boundary
+validates a codec relation, it resolves under the expression that owns it
+(Every Rejection Is Explicit Recovery): parking the relation records its
+failure expression and its owning relation, and `Check.validateBoundaryCodec`
+enters them as the deferred queue does. So a method the format lacks, or
+declares at the wrong type, is reported at the call that needs the codec, for
+parsers and encoders alike, wherever that call is written. Unsettled inputs retain
 their complete receiver/callable requirement when any refinable component of
 that relation escapes through a member's interface or belongs to an enclosing
 scope. Capturing an error-only dependency does not authorize
@@ -16671,7 +17131,7 @@ method purposes: a literal a function builds, a record pattern without `..`,
 a tag union an exhaustive match or a closed tag pattern closes, and a row an
 annotation writes without `..` (its implicit Polarity opening included).
 A row variable that joins such a record makes it no less plain: in
-`keep = |l| { _ = l.id; if c l else { id: 1 } }` the parameter's field-use row
+`keep = |l| { _ = l.id; if (c) l else { id: 1 } }` the parameter's field-use row
 meets the literal's uncommitted tail, the merged class is that uncommitted
 tail, and `keep`'s type has no row variable to carry a requirement, so a
 method call on it is decided at the definition and comparing or hashing it
@@ -16812,6 +17272,12 @@ definition and its other uses are unaffected, and the use's own result type
 stays intact. Only a rejection with no instantiating use poisons the
 interpolation itself and marks its dispatcher erroneous. Pinned by
 test/snapshots/static_dispatch/generic_interpolation_use_rejects_part.md.
+The interpolation's own constraint, recognized by the constraint function
+variable stamped on it, fails at the interpolation whichever queued entry
+carries it: in `x = "${"${1}"}"` matched against `""`, the `match` grounds
+the inner interpolation's target, but the inner interpolation is what is
+retired, so no checked body holds a rejected `Str` interpolation (pinned by
+src/compile/test/issue_13775_test.zig).
 
 The parts of a generalized interpolation with two or more parts share one item
 type, so a use can give them types that conflict with each other before the
@@ -17216,8 +17682,12 @@ copy stands for a fresh instance, so it carries none of the flags that record
 what happened to the source's own classes, such as a defaulting decision or a
 rejection. It does so only while the instance is still ground, since a ground
 type changes later only by being poisoned, so a ground instance is still the
-one the source settled to; an instance that is no longer ground, or that holds
-a row not closed directly, is never frozen and its source never replays. The
+one the source settled to; an instance that is no longer ground, that holds
+a row not closed directly, or whose graph has a cycle, is never frozen and its
+source never replays. The freeze walks nominal types through their arguments
+only, so a cycle it finds is an infinite or anonymously recursive type, which
+the settled infinite-type check rejects and poisons: it is not the type the
+source settles to. The
 source's scheme-use substitution is restated over the copy; its
 nested-requirement callables stay the source's own. The replay walks the
 frozen instance and the edge's callable together. Where the callable already
@@ -17325,7 +17795,10 @@ records its relations wrote, and the payload each of its derived `map`/`map!`
 relations selected are restated over the copy. The replayed use
 then relates its root's parts, and every variable of its own substitution
 that carries a relation, to the frozen node at the same position. Its own
-relations are skipped, and its scheme-use record names the source's restated
+relations are skipped wherever they are queued, including in an entry whose
+receiver also carries another use's relations (two uses that pass the same
+value queue their relations on one receiver), which keeps only those other
+relations. Its scheme-use record names the source's restated
 substitution, so call-edge evidence analysis resolves that substitution's
 evidence once for every use that shares it. The use's other copies are
 reachable only from its skipped relations and its former substitution, so
@@ -17397,7 +17870,10 @@ Selected method-target instantiation explicitly records which parent dispatch
 edge produced each copied child constraint—literal-conversion children copied
 from the selected target's scheme included. Only pre-existing caller
 constraints that happen to become concrete during the same unification do not
-acquire that lineage. Before selecting a target for a derived child, the
+acquire that lineage. A component relation of a structural comparison or hash
+selects its target under the nearest selected edge the comparison descends
+from, so a nominal method whose requirement reaches the same nominal again
+through a structural component stays on one chain. Before selecting a target for a derived child, the
 checker computes an alpha-normalized digest of the receiver plus callable
 relation and compares it with the child's ancestor chain. Reaching the same
 digest, method name, owner environment, and exact method binding is the same
@@ -17971,8 +18447,14 @@ kind) is COMMITTED to `required` (zero-cost) in the solved graph, by
 ordinary unification (`Check.defaultLiteralFieldKinds`—the same
 fresh-content + unify shape `judgeOptionalFieldAccesses` uses for its
 `optional` pin). The mint sites record every literal field's kind var
-explicitly at creation; the sweep runs LAST at module (and REPL-expression)
-finalize, after `judgeOptionalFieldAccesses` and every other
+explicitly at creation, and every instantiation of a scheme records the
+fresh copy it mints of each of the scheme's undetermined kinds
+(`Instantiator.field_kind_copies`), since such a copy is the literal's kind at
+one use: `c = mk(x)` for a module constant `c` leaves the copies of `mk`'s
+literal kinds that no read pins outside every scheme, and the sweep commits
+them to `required` like the literal's own kinds. A discarded probe drops the
+copies its instantiations recorded along with their variables. The sweep runs
+LAST at module (and REPL-expression) finalize, after `judgeOptionalFieldAccesses` and every other
 acceptance/rejection judgment, so it is a pure commitment of already-final
 states. A GENERALIZED kind var is skipped BY DESIGN: it is a scheme interior
 (e.g. `mk = |v| { a: v }`), and instantiations of the scheme may
@@ -17984,7 +18466,8 @@ interiors. Source-facing readers render and digest that state as
 required-equivalent, while representation strategies must either resolve it
 per instantiation or preserve it explicitly: Boxy passes each kind variable a
 hidden descriptor of the field's slot, as described above. Monomorphic
-literal-minted kinds reach these readers already committed.
+literal-minted kinds, and monomorphic copies of a scheme's undetermined kinds,
+reach these readers already committed.
 
 Deferred (explicitly not yet implemented):
 
@@ -18713,7 +19196,8 @@ An expression statement written as a method call on a `var` binding
 origin is a method call, whose receiver is a lookup of a `var_assign` pattern)
 discards an updated copy of that binding when its value is not `{}` but could
 be assigned back to the binding. Such a statement is accepted with a
-`discarded_var_update` warning that suggests the reassignment, and its value
+`discarded_var_update` warning that suggests writing the call as a var update
+call (`$acc->append(e)`; see "Var Update Calls"), and its value
 is discarded at runtime. The statement does not relate its value to `{}` or to
 the binding; its own type is `{}`. Every other expression statement whose value
 is not `{}` is rejected as before.
@@ -18723,8 +19207,8 @@ probes, both rolled back: the statement's `{}` relation must fail, and relating
 the value to the binding's type (the relation `$acc = $acc.append(e)` would
 run) must succeed. Only the statement's own type and the problem store are
 written. Accepted and rejected sides are pinned in
-`src/check/test/issue_12128_test.zig`: the warning for a discarded `append` in
-and outside a loop; errors for a discarded value of another type on a `var`
+`src/check/test/issue_12128_test.zig`: the warning, and its suggestion, for a
+discarded `append` in and outside a loop; errors for a discarded value of another type on a `var`
 (`$items.len()`), the same call on an immutable binding, and an operator on a
 `var` (`$count + n`).
 
@@ -19031,6 +19515,10 @@ Other solved-graph mutations:
   for immediate rejection while the expression frame owns the result;
   deferred rejection follows the expression replacement described under Module
   Completion Boundary and never poisons either shared solved class.
+- `rejectSettledInfiniteTypes` (its own and `checkForInfiniteType`'s
+  `setVarContent(.err)`)—mechanism: diagnostic recovery after an infinite or
+  anonymously recursive type is reported. It breaks each cycle the settled walk
+  found. An error-free program has no cycle, so nothing runs.
 - `retireCallLikeExprWithErroneousOperands` / statement-owned iterator plan
   recovery (`markErroneous`, `markStaticDispatchFnRejected`, and the explicit
   `call_operand_type_error_exprs` table)—mechanism: Erroneous Call Operand Retirement
@@ -19201,8 +19689,19 @@ Other solved-graph mutations:
   can contain an invalid row. A tag row whose open tail also ends a record row
   is invalid content: a row variable is one kind of row, and a variable that
   is only ever a row's tail (a rigid written as both `{ ..a }` and `[A, ..a]`)
-  is never unified with either row's structure. Alias declarations, which no
-  value reaches, apply the same rule in `validateAliasRows`.
+  is never unified with either row's structure. A nominal application keeps
+  its backing closed, yet publication opens the backing of every application
+  it publishes, so the walk also opens the backing of each application it
+  reaches whose declaration ends a row at a type variable, unless every
+  argument is a variable or a row of that row's kind holding none of its
+  labels (`validateSettledNominalBackings`): `T([B(U8)])` with
+  `T(r) := [A([B, ..r])]` builds `[B, ..[B(U8)]]`, a conflicting tag, and
+  `T({ a : U8 })` builds a tag row ending in a record, invalid content; either
+  way the application becomes `err`. Alias declarations, which no
+  value reaches, apply the same rule in `validateAliasRows`. A requirement the
+  shared row variable states on such a tag row asks for a method of a type that
+  does not exist, so it is dropped with the row; the variable's requirements on
+  its record rows stay.
 - `omitRowLabels` (`setVarContent`)—policy: Row Union Normalization
   (above). Rewrites the row part holding an outer copy of a repeated label to
   omit it, after relating the occurrences through ordinary unification.
@@ -20452,9 +20951,11 @@ descriptor explicitly as an operand:
   instantiation (`LIR.DynIndex`); `dyn_list_item_addr(dst, list, item_desc,
   index)` an item's; `dyn_box_payload_addr(dst, box, desc)` a box
   payload's.
-- `dyn_tag_discriminant(dst, base, desc)` reads a tag union's discriminant,
-  which a match arm compares with the arm's tag's discriminant: an immediate
-  or a `tag_index` table word.
+- `dyn_tag_discriminant(dst, base, desc)` reads a tag union's discriminant.
+  A match over a union whose row is closed switches on it once, with each
+  arm's label-order position as an immediate case value, exactly as a match
+  over a layout-known union switches on its `ref.discriminant`; a match over
+  an open row compares it with each arm's `tag_index` table word in turn.
   `dyn_tag_payload_addr(dst, base, desc, payload_index)` yields a payload
   address from the active variant. Its producer has established the payload's
   type through a matched arm or known constructor. The runtime reads the
@@ -20706,7 +21207,13 @@ is filed per strategy only because of its stored images, Stored Images).
   (`test/fx-open/rejected_quote_in_main_result.roc`); when the binding is
   a value such as `main! = run!`, the edge instantiates the binding's entry wrapper, and
   `PlatformRequirementEdge.invokes` says which), a
-  generalized local function's use or construction), recording the type after the edge's
+  generalized local function's use or construction; a use of a local
+  function whose scope quantifies only the enclosing scheme's variables
+  instantiates nothing, and checking publishes its substitution with each
+  variable its own instance, so `inner = |x| [other, (holder.run)(x)]`,
+  whose read of the polymorphic constant `holder` names only the enclosing
+  function's variable, forwards that read's requirement to the enclosing
+  scheme at each call of `inner`), recording the type after the edge's
   substitution, the edge, and the callee's literal requirement index. Literal requirements are
   computed to a fixpoint over the module's schemes and deduplicated by
   literal, type key, and the type's variables, so a recursive call at the same
@@ -20928,6 +21435,18 @@ compose their dictionaries at the first read too, so a derived codec or map
 requirement of a scope, which no conversion reads, is never resolved from a
 type.
 
+The types such an instantiation's scheme takes (`Program.instantiateTarget`)
+are first those its callable type relates, then those its own requirements
+determine: a requirement whose dispatcher is known resolves to a method, and
+each variable of the requirement's callable takes the type the method's type
+holds at its position. A method variable the callable names at two positions
+is one type, so a variable at one of them takes the type the other holds
+there: `List.map` at `(List(Bool), (Bool -> b)) -> List(U8)` fixes `b` to
+`U8`. A numeric variable nothing determines then takes its default, as
+checking defaults it, and the requirements determine what follows from it
+(the result of `map` with a function returning that literal is `List(Dec)`)
+before any remaining variable seals.
+
 Every evidence parameter is a runtime dictionary, a numeral requirement's
 included: a body converts a literal through its dictionary wherever no
 literal argument carries the value, and the dictionary is what a derived
@@ -20963,6 +21482,25 @@ only when it contains refcounted data. The callback is optional, not a
 requirement of every exposed callable handle. Immortal static recipe wrappers
 need no callback: their descriptor and callable words own no runtime units,
 and decrementing a static allocation never invokes final-drop logic.
+
+A generalized lambda that is not a local procedure (one stored at a
+construction edge, `Gen.{ step: || ... }`) is instantiated exactly once, where
+it is constructed (Value Bindings Generalize By Expression), so its worker is
+lowered at that instantiation: its signature, captures and body bind its own
+scheme variables to the types the construction's checked substitution gives
+them, in its creator's scope (`Worker.own_bound`, `Builder.constructionTypes`).
+A lambda's scope binds everything its creator's scope binds, so the lambdas
+nested in such a lambda see the same types. A variable the construction fixes
+to a closed type is therefore closed in the body, which builds a tag of an
+open-extension union, or a value of any other type the variable reaches, at
+its fixed layout rather than through its type table. Its own inputs stay
+those of the generic worker in the same order, as an integer list worker's do
+(`Worker.list_int`): the construction fills each own descriptor with its
+type's, which the body never reads, and supplies its dictionaries and literal
+arguments as before. A lambda worker created before any construction of it is
+lowered, from a stored function value naming it, stays generic: it reads its
+own variables from its table, which holds the same types.
+
 A callable whose captures are all recorded constant data, including its type
 table, is immutable data too. Zero-capture functions are therefore static,
 immortal callables under both strategies, rather than allocations at each use.
@@ -21189,6 +21727,29 @@ descriptor, and the runtime's `roc_desc_closure_frame` builds the callable
 there. A record of variable type may hold reference-counted data, so its
 release is always placed.
 
+Whether a dynamic record holds reference-counted data is known only at run
+time, from its descriptor's `contains_refcounted` flag, so a dynamic closure
+that qualifies in every respect but its record's sharing (a call or callee
+may hand it over through the reuse channel, or the record is written while
+the callable is live) is placed by that flag (`heap_if_refcounted`). A record
+holding no reference-counted data loses nothing to shared captures and needs
+no release, so the callable is built in its frame storage; any other record
+gives a fresh allocation, which takes over the record's references, so a
+callee handed it unshared takes the captures (`erased_capture_take`) and
+updates them in place. The rewrite only adds the
+`frame_callable` storage: every retain, release and transfer ARC placed for
+the callable stays, so a heap callable is handled exactly as one packed
+without frame storage, and a frame one finds the frame marker in each, and
+the runtime's `roc_desc_closure_frame_or_heap` makes the choice when it
+builds the callable. A closure that repacks an allocation does not qualify,
+since the frame form would have to release that allocation. Under hot
+reloading the code reference is retained as for a heap callable and
+released by the runtime when it builds in the frame. Thus a polymorphic
+`|xs, x| xs.update(0, |inner| inner.append(x)) ?? xs` allocates no closure
+when `x` is a number, and one per call when `x` is a string, and a
+polymorphic `|xs, ys, y| xs.update(0, |_| ys.append(y)) ?? xs` handed an
+unshared `ys` allocates the closure and appends to `ys` in place.
+
 A frame callable is laid out as a heap one, in storage of the statement's
 own that the backend reserves in its frame: 16 bytes whose last word is the
 refcount word, then the erased-callable header and the capture. Its refcount
@@ -21289,6 +21850,10 @@ allocation and free operations.
   its first position in the scope. A lambda whose scope adds no variable shares
   its creator's environment. Conversions are remembered per checked type and
   environment, so a nest of lambdas converts each type once.
+  A type that reaches no identity variable converts the same in every
+  environment, and an undetermined field kind counts as an identity variable,
+  so such a type is remembered once for the whole program, including for the
+  generated codecs whose conversions commit undetermined kinds.
 - Lowering is iterative under the Stack Safety rules: explicit frames and work
   stacks, no recursion over source structure.
 - The lowerer emits no conversions between representations of one type, no
@@ -21389,6 +21954,18 @@ unit images in (`unitLoadOrder`). So no unit lowers while a unit it can call
 is still running, and no image loads before one whose symbols it imports.
 Dependencies are acyclic: imports are, and a module outside the app's import
 closure that the app sees is a platform module, which does not see the app.
+
+A method of a type declared in a function body is a local procedure of that
+body, and a caller of the declaring function in another module can build its
+function value from a declaration context (Structural Serialization Methods),
+as a lambda of the function's own worker capturing the instantiation of the
+method's scheme. The method registry lists those methods, so a unit lowers
+that lambda for each one, and for each other local procedure it refers to,
+whether or not a body of the module builds it (`seedLocalMethod`). No other
+local procedure has a function value another module can build.
+
+Only a library unit has importers. A root unit and a compile-time program's
+unit lower what their roots reach and export nothing.
 
 Unit lowering finishes the closure of those module-definition workers and
 records their export inventory in `seedUnitWorkers`, with which of them are
@@ -22846,6 +23423,30 @@ compacts that suffix. Queue capacity follows the peak outstanding work, not
 the total number of jobs submitted during a lowering run.
 All accepted tasks are joined before releasing their contexts, including on OOM.
 
+A body discovers its requests when it finishes, but ordered acceptance
+reserves and queues them only when the body's turn comes, so one slow body
+would hold back the work of every finished body behind it. When no entry can
+be handed out or accepted in order and a lane is free, the coordinator gives
+that lane an early body instead: a request of a finished, unaccepted body,
+copied out of the requester's lane domain into a store of its own and shaped
+by demand exactly as acceptance shapes it. A request that depends on its
+requester's lexical context, carries evidence naming its requester's draft,
+uses a codec contract, completes on the coordinator, or may already have a
+specialization is not lowered early. The early body names its own function by
+a placeholder id. When acceptance later queues a job, the job adopts the early
+body for the same template whose request type, substitution, evidence,
+source key and demand are exactly equal, and commit maps the placeholder to
+the job's reservation; a body no job adopts is discarded when the stream
+ends. Acceptance, final ids and deduplication therefore stay in dispatch
+order, and the program receives exactly what ordered lowering produces.
+Because a lane's epochs no longer reach acceptance in the lane's order, the
+coordinator absorbs each epoch as its shard arrives, in the order the lane
+captured them (each epoch names its predecessor; an executor may deliver one
+lane's completions out of order), and accepts a shard only once its epoch is
+absorbed. A lane frees its own interface summaries only through its settled
+epoch: the latest epoch through which every shard of the lane has been
+committed or discarded.
+
 Workers never borrow the mutable coordinator Program. Their captured input
 contains only committed types, interned names, imported-function references,
 and constant-function evidence. Each job also carries its own immutable
@@ -23247,6 +23848,21 @@ structure without mutable field-presence or representation evidence is interned
 directly as Monotype content, without retaining intermediate active snapshots.
 Capture records each settled type once: classes holding the same settled type,
 whichever checked occurrence each was reached through, become one leaf.
+A request capture likewise records equal open structure once: a list, box,
+tuple, record or tag union that carries no evidence of its own takes the id of
+an earlier captured node with the same content over the same captured
+components. Requests that differ only in which equal copies their graph joined
+therefore share one input identity, so each recursive call of a generic
+function, whose checked type is its own copy of the function's type, joins the
+expansion already in progress. Three kinds of node keep their own ids: a
+variable or field-presence cell, which equals only itself; a function or named
+type; and an owned occurrence, a row's tail or a nominal's backing, whose class
+the graph marks when it writes the owner's content. The pins are the monotype
+capture tests "interface request identity gives structurally equal open classes
+one id", "interface request keeps a nominal's backing apart from an equal
+public value", "interface request keeps a row's tail apart from an equal
+public value" and "interface request finds equal structure without comparing
+every type over one variable", and the growth test in `src/compile/test/issue_13806_test.zig`.
 This capture does not finalize the surrounding graph or apply variable defaults.
 Settled leaves retain only their interned identities; storage for open structure
 and producer evidence is proportional to the open portion of the interface.
@@ -24921,28 +25537,48 @@ binding checking rejected makes the method a rejected declaration (see
 procedure, so the binding is an associated value, not a method target.
 
 A top-level method binding whose callable no procedure stands behind
-(`to_inspect = make()`, or a reference to such a binding, which checking
-never forwards) is a method whose value is computed: the registry's target is
-the binding's own callable-eval template (`MethodTargetKind.callable_binding`),
-whose compile-time root evaluates the function value. The binding is a value,
-so it is monomorphic: the target carries no scheme, no evidence, and no
+(`to_inspect = make()`, or a reference to such a binding, which checking never
+forwards) is a method whose value is computed: the registry's target is the
+binding's own callable-eval template (`MethodTargetKind.callable_binding`),
+whose compile-time root evaluates the function value. The target carries no
 alias, and its callable type is the template's root in the declaring module's
-store. A dispatch calls the value exactly as a call of the binding by name
-does: Monotype restores the stored value at the call (a value call, which a
+store. The binding is a top-level constant, so its type may keep variables
+(Polymorphic Constants): one no requirement is on, which makes it a polymorphic
+constant, or one a requirement is on, which its entry wrapper takes as a
+dictionary (Procedure Aliases). Its scheme is its entry wrapper's, and a
+dispatch instantiates it as a read of the binding by name does: the evidence
+node carries the substitution and the nested evidence for the wrapper's
+requirements, and its literal edge names the instance. This holds for a
+dispatch in a module that imports the binding, where nothing pins the variable.
+A dispatch calls the value exactly as a call of the binding by name does:
+Monotype restores the stored value at the call (a value call, which a
 capture-free value makes a call of a known function), or lowers the root's
-wrapper body in place where this program evaluated no root; Boxy restores it
-through `restore_callable_eval` and makes an erased call. A Boxy dictionary
-or descriptor that names such a method holds its erased entry worker
-(`WorkerKey.callable_eval_entry`), which restores the value when called,
-never the value itself: the value may hold the owner's descriptor (a computed
+wrapper body in place where this program evaluated no root, with the evidence
+vector the dispatch derives for the wrapper's scheme. A generated body emitted
+after relation freeze (a derived codec, equality, hash or inspection) can
+restore no value, and may call one method any number of times, so preparing
+such a call, while relations are still open, gives the draft one entry
+definition per binding and request (`callableBindingEntry`): a procedure that
+restores the value and calls it with its own arguments, which every generated
+call names. Boxy restores it through `restore_callable_eval`, whose read is the
+dispatch's evidence node, and makes an erased call. A Boxy dictionary or
+descriptor that names such a method holds its erased entry worker
+(`WorkerKey.callable_eval_entry`), which restores the value when called, never
+the value itself: the value may hold the owner's descriptor (a computed
 callable over a type variable takes its descriptor), and the descriptor holds
 the method, so restoring while composing would evaluate the binding's root to
-build what the root's evaluation needs. The entry has no captures, so a
-descriptor holding it may still be static data. The root is ordered before
-its readers as any read is: Monotype's producer graph records the restore,
-and Boxy's checked root graph reads the root at the dispatch. Such a method
-is an inspect override when its instance qualifies, since a stored top-level
-value needs no declaration context.
+build what the root's evaluation needs. The entry's type table is its entry
+wrapper's (the descriptors of the wrapper's scheme variables, its dictionaries,
+and its literal arguments), which the dictionary or descriptor composing it
+supplies at the instance it names, exactly as a procedure's method entry takes
+its target's: the entry reads a polymorphic constant's instance from its own
+literal argument and calls the wrapper with its table where the wrapper takes
+requirements. A closed binding's entry has no inputs, so a descriptor holding
+it may still be static data. The root is ordered before its readers as any read
+is: Monotype's producer graph records the restore, and Boxy's checked root
+graph reads the root at the dispatch. Such a method is an inspect override when
+its instance qualifies, since a stored top-level value needs no declaration
+context.
 
 ### Static Dispatch In Monotype
 
@@ -26109,7 +26745,8 @@ plain source `for` loop binds nothing from it and simply continues with `rest`.
 `.boxy` lowering emits the same loop from the checked plan: it dispatches the
 plan's `iter` call once and its `next` call each round, as the plan resolves
 them, and matches the step's tag. It recognizes no iterator producer and no
-`next` implementation.
+`next` implementation. The call producing the loop's iterator receives the
+loop's step slot when it is a direct call ("Loop Step Slots").
 
 No `for` node exists after Monotype IR.
 
@@ -29447,6 +30084,39 @@ generates constraints per statement:
   another slice of that place outliving the rest of it, so these demands
   settle to a fixpoint; they never reach a parameter signature, because the
   demand stops at a lender that is already owned.
+  A component borrow whose lifetime crosses a uniqueness-checked consume of
+  its lender is demanded too. A component borrow is the borrowed result of an
+  operation that points into its lender's payload without sharing the
+  lender's outer allocation (`result_borrows_args` without
+  `result_shares_args`: a list item from `list_get_unsafe`, a box payload
+  from `box_unbox_borrowed`); owning it retains the component and never the
+  lender's own allocation. A checked consume is an operand in both an
+  operation's `may_runtime_uniqueness_check_args` and its `consume_args` (a
+  count query only reads a count, so a borrow held across it adds no holder),
+  or an owned argument at a position of
+  a direct callee whose signature's `checked_params` names it. A procedure's
+  `checked_params` is the least fixpoint of its parameters whose unit reaches,
+  through pure same-value aliases, a checked operand of its body or a checked
+  argument position of a direct callee; an external procedure's mask is the
+  one its object solved (`rc_checked_params`, published in Boxy export
+  records), so a call into another unit is weighed exactly as a call into
+  this one. At a checked consume of an owned local, the lender's place is the
+  local and the owned locals its pure alias chain leads back to, with every
+  member anchored on them. A member is detachable when the link of its
+  lender chain nearest the lender is a component borrow; every other member
+  (the lender, a pure alias of it, a slice sharing its allocation, a borrow
+  from a call's borrowed return, a dynamic view, a borrow merging several
+  lenders, a borrow with the lender among its further anchors) pins the
+  lender. When no
+  pinning member is read after the consume, each detachable link with a
+  member read after it is demanded: the component pays one retain and one
+  release in place of the lender's, and the lender's unit reaches the check
+  unshared, so the mutation happens in place instead of copying the whole
+  allocation. When a pinning member is read after the consume, the check sees
+  a shared allocation whatever the borrows do, and nothing is demanded. A
+  demand moves its readers out of the lender's place, so these demands, with
+  the slice demands above, settle to a fixpoint; like those they stop at a
+  lender that is already owned and never reach a parameter signature.
   Every post-ARC statement therefore contains
   the exact concrete operation and effect the backend executes. The variant
   mapping is static low-level-op data, and only ARC may select from it.
@@ -29473,10 +30143,24 @@ generates constraints per statement:
   (`LowLevel.deadLenderArg`). An erased procedure reads its capture record
   from the capture pointer once, at entry, and names its reuse argument as
   the load's owner: the allocation holding the capture bytes whenever the
-  caller transferred it. When a worker needs ownership of a closed-layout,
-  refcounted record, ARC's `erased_capture_take` acquires the captures
-  independently of the allocation's lifetime. Reading just the descriptor
-  of a dynamic capture does not acquire the record it describes.
+  caller transferred it. When a worker needs ownership of a refcounted
+  record, ARC's `erased_capture_take` acquires the captures independently
+  of the allocation's lifetime. A dynamic capture record is read twice
+  (`dynamicCaptures`). Its leading words (its descriptor, its capacity, and
+  the table words its captures' descriptors compose from) own nothing and
+  size the frame region, so the entry chain first loads them as a closed
+  record of words, which ARC borrows. Once the frame region is placed, the
+  whole record is loaded the same way as a closed one, into a `frame`
+  dynamic local whose product shape names its leading words and its
+  captures, so the worker's reads of its captures are field reads of an
+  owned record, which ARC turns into takes when the record dies there. Its
+  dynamic layout may hold refcounted data, so ARC selects the take for it
+  as for a refcounted closed layout, and the runtime's
+  `roc_desc_capture_load` retains it through its descriptor, which does
+  nothing for a record holding none. A take must otherwise be the only
+  read of the capture pointer, since on the unique path the record's bytes
+  no longer own the values they encode; the certifier admits the borrowed
+  load of words that own nothing beside it, which observes none of them.
   If the transfer is a unique heap allocation, its child units move directly
   to the body; only a reusable shell remains. The shell still owns any
   interpreter or hot-reload generation reference and must be repacked or
@@ -29525,7 +30209,11 @@ branches.
   such as `Err(BadUtf8)` in a union whose other variants hold strings) holds
   no allocation. Neither needs a lender: such a binding is borrowed with no
   anchor unless something demands it, in which case it is owned exactly as
-  before, with a unit that no runtime count ever observes.
+  before, with a unit that no runtime count ever observes. Borrowing it is an
+  option like a merged borrow's (below), so a consumption that demands a
+  merged borrow demands it too: `Err(Stopped)` returned by a procedure whose
+  return is owned is owned from its definition and moved out, rather than
+  borrowed and retained at the return.
   `immortal_locals` still elides the RC statements an owned literal
   receives; this rule only stops ARC from creating them for values nothing
   consumes.
@@ -29592,7 +30280,9 @@ rules, when:
   read of the aggregate, the dead-lender rule that slices follow: the borrow
   would keep the lender alive past its own last use, where an owned
   aggregate takes the lender's unit, which a call can then hand to an owned
-  variant;
+  variant. The aggregate is then the lender of what borrows its unit, so one
+  round of the solve asks the same question down the whole chain of nested
+  aggregates;
 - no lender qualifies, so it resolves owned anyway.
 
 A demand can flip a parameter to owned and so make another procedure's
@@ -30290,6 +30980,13 @@ summary representative. Release builds compile the certifier away entirely,
 so only debug compiler builds pay, and any certifier slowness is fixed inside
 the certifier, never by weakening what it checks.
 
+A value found live stays proven until a change that can end a value's life:
+spending a unit, claiming fields, or replacing a holder. Each such change
+gives the state a new liveness id, forks share their source's id until one of
+them makes such a change, and a proof is recorded under the id it was made
+for. Checking a chain of borrows, each made from the one before, is therefore
+linear in the chain.
+
 A join's summaries cover only the relevant locals its own body region names.
 The region is every statement the body reaches without entering a nested
 join's body, together with the regions of the joins nested in it; a
@@ -30660,6 +31357,19 @@ replacement, success spends both the list and replacement item, while
 failure may restitute both untouched entry units. Ordinary borrowing reads
 continue to preserve the entry bit.
 
+An erased call (`assign_call_erased`, or `dyn.call_erased`) demands the unit
+of `LIR.erasedCallOwner` (the call's reuse source, or else its closure) and
+owns every argument record it passes, as a direct call whose every position
+is owned does: the erased ABI gives the callee no borrowed argument. An entry
+parameter named in either place, directly or through its same-value bindings,
+is spent on that path whether emission moves its unit into the callee or the
+call borrows it until a later release, and one consumed again on the path is
+rejected as any second consumption is. Thus
+`List.update`, whose success path calls its function argument by an erased
+call under `.boxy`, solves the same rows as its specialized instances:
+success spends the list and the function, and the out-of-range failure
+restitutes both.
+
 Restitution consumes the structural lift's existing procedure statement
 inventory. Its reusable scratch arrays and statement-to-ordinal lookup contain
 only the active procedure's statements. Initialization, per-parameter scratch
@@ -30706,8 +31416,13 @@ A caller uses restitution only when its instantiated result carries RC state
 LIR. Until that proof succeeds the call continues to target the unconditional
 base procedure, which releases every unreturned owned argument itself. The
 direct call result may pass through pure same-value aliases and join
-declarations, then one explicit discriminant read must feed a switch. A join
-declaration executes only its remainder, so the walk continues there; a
+declarations, then one explicit discriminant read must feed a switch: a
+`ref.discriminant` of the result, or a `dyn.tag_discriminant` of it where
+its layout is known only by descriptor. A descriptor read yields the same
+label-order position the callee's `dyn.tag` constructed with an immediate,
+and the caller's match switches on immediate positions only when the row is
+closed, so its switch values are exactly the callee's outcome discriminants.
+A join declaration executes only its remainder, so the walk continues there; a
 statement `match` over a call result declares its merge join before switching.
 Each explicit switch arm is
 matched by its integer value; the default arm denotes exactly the signature's
@@ -30733,12 +31448,20 @@ as a unitless receipt whose restoration does nothing. Thus
 admits the outcome convention exactly as a refcounted item does, while a
 refcounted item argument still needs its own receipt.
 
-The initial caller domain also requires every potentially restitutable
-argument position that needs a receipt to name a distinct
-representation-transparent ownership place. Passing the same local twice, or
-passing it together with a same-value alias, rejects the outcome variant and uses the unconditional base convention;
-the must-owned set cannot yet represent two independently returned units at
-one place. After ARC materialization, explicit `incref`, `decref`, conditional
+A position's receipt either restores or releases. A restoring receipt moves
+the argument's exact unit into the call and places it back in its ownership
+place on the restoring arms. The must-owned set has one bit per ownership
+place, so only one position can restore into a place: when several positions
+name the same representation-transparent ownership place (the same local
+twice, or a local together with a same-value alias), only the first can
+restore, and the rest release. A releasing receipt hands the callee the argument's own unit when the
+argument dies at the call and a retained unit otherwise, and each restoring arm
+releases the unit the callee hands back at its first statement. A position whose
+operand carries a container's taken field unit also releases, since no receipt
+refills that field. A releasing receipt costs exactly what the unconditional
+base convention costs for that position: one retain at the call, and one
+release on the failing path, which the callee would otherwise have performed
+itself. After ARC materialization, explicit `incref`, `decref`, conditional
 `decref`, and `free` bookkeeping may appear between the discriminant read and
 its switch. These statements cannot rebind the scalar discriminant relation,
 so certification preserves its explicit provenance across them while still
@@ -30777,17 +31500,23 @@ about conditional ownership.
 
 An outcome span is one atomic calling convention for a call. If any argument
 requires that convention, every owned parameter position named by any row in
-the span and needing a receipt must transfer an exact distinct ownership place
-and register its receipt at the same result-refinement switch. This includes a returned unit
-whose only caller action is path-local release: omitting that receipt would
-make the callee return ownership that the caller state cannot represent. ARC
-admits the span only after checking all named positions without mutating the
-call-entry state, then applies all transfers and registrations together. If
-any named position is unavailable, aliased, live on a non-restituting edge, or
-otherwise lacks the exact receipt, the call retains the unconditional base
-convention; a partial set of receipts must never select the complete span.
-Fixed-point revisits replace or clear the whole call-position receipt set
-before recording a new atomic decision.
+the span and needing a receipt registers its receipt at the same
+result-refinement switch. This includes a returned unit whose only caller
+action is path-local release: omitting that receipt would make the callee
+return ownership that the caller state cannot represent. A position restores
+when its exact unit is in the caller's must-owned state, no other position
+restores into its place, it is not lent to a borrowed position of the same
+call, and no arm that its outcomes do not reach uses its place; every other
+position releases. ARC decides every named position without mutating the
+call-entry state, then applies all transfers, retains and registrations
+together. A call requires the convention when some restoring position is used
+after the call. It retains the unconditional base convention when no position
+requires it, when the call's result has no explicit refinement, or when a row
+names a borrowed position. Dismantle analysis records a field-place receipt
+only under the same refinement and owned-position conditions, so a recorded
+field or root receipt always selects the span. Fixed-point revisits replace or
+clear the whole call-position receipt set before recording a new atomic
+decision.
 
 Evaluating a call argument binds an owned pure same-value alias of the
 caller's local, so the argument and the local are distinct names for one
@@ -30817,7 +31546,8 @@ failure path may still use the unchanged aggregate, without manufacturing a
 second unit. The field-take rules remain responsible for proving the complete
 field or tag-payload read; restitution never guesses aggregate structure.
 For a partial committed struct field, the initial closed capability additionally
-requires the field-read binding's only operand read to be that direct call.
+requires the field-read binding's only operand read to be that direct call,
+and the read to stand for no reread (Field Takes From Dying Aggregates).
 Dismantle analysis records `(call statement, argument position) -> (root,
 field identity, refinement switch)` as explicit producer data. The caller ARC
 solver consumes that record together with the exact call-entry state. When the
@@ -30871,15 +31601,17 @@ succeed by deleting increfs that would otherwise hold refcounts above 1
 during read phases, and early drop placement returns counts to 1 before
 mutation points.
 
-One interaction remains accepted and documented rather than solved generally:
-a borrow
-whose lifetime extends past a uniqueness-checked mutation of its lender's
-allocation forces the runtime copy path for that mutation. The solution is
-still sound and still RC-minimal under the constraint system; it is the
-constraint system itself that does not yet weigh mutation points. Extending
-the flow analysis to account for `may_runtime_uniqueness_check_args`
-positions when choosing between a borrow and an owned move is future design
-work and must be added to the equations, not patched in emission.
+A borrow whose lifetime extends past a uniqueness-checked mutation of its
+lender's allocation would hold the lender shared at the check and force its
+copy path. The borrow equations weigh these mutation points: a component
+borrow (a list item, a box payload) read after a checked consume of its
+owned lender is demanded owned when nothing else keeps the lender live past
+the consume, so the item is retained instead of the list and the list is
+mutated in place ("ARC Borrow Inference" above, with each procedure's
+`checked_params` carrying the checks its body reaches to its callers). A
+borrow that shares the lender's own allocation, such as a seamless slice,
+keeps the lender's count above 1 even when owned, so it is never detached
+for a check; a slice outliving its lender is the dead-lender slice demand.
 Dead `Box` lenders are the explicit exception already modeled by the
 consuming/borrowing `Box.unbox` operation pair; they do not extend a borrow
 through the mutation merely because control flow separates unbox and re-box.
@@ -30908,11 +31640,11 @@ A container qualifies for dismantling when all of the following hold:
 - its committed layout or explicit descriptor-backed product shape contains at least one refcounted field
 - its binding is owned and bound exactly once, or is a join parameter whose
   definitions are explicit `initialize_join_param` writes. A procedure
-  parameter that a self-tail loop's join also declares and that no
-  statement writes (the loop's self call passed it along unchanged, so TCE
-  omitted the identity write) is bound exactly once, by the call; the field
-  flow follows the back edge, so a take on a path that loops again is a
-  take of a field that may already be gone. Lowering gives
+  parameter that every self tail call passes back unchanged is no join
+  parameter of the loop TCE makes (see "Tail Return Continuations") and is
+  bound exactly once, by the call; the field flow follows the back edge, so
+  a take on a path that loops again is a take of a field that may already
+  be gone. Lowering gives
   every `if`/`match` value join whose result is a struct holding refcounted
   fields this form, and so the value join of a call through a function
   value, whose branches are the calls of the callable's variants: each
@@ -31027,11 +31759,15 @@ fields still updates them in place.
 A tag union qualifies through a payload view. The union must be owned, bound
 once (an owned parameter never reassigned in the body, or a local bound once by
 a value-producing statement), and not a join parameter, and
-every occurrence of it must be a discriminant read, a borrowed pure alias, an
-operand-position whole use, or exactly one borrowed `tag_payload_struct` view
-that owns every refcounted byte of the union (the union's other variants carry
-none). That view is the struct candidate, judged by the struct rules above;
-its takes spend the union's unit, and the union is the container ARC releases
+every occurrence of it must be a discriminant read, a payload read holding no
+refcounted data, a borrowed pure alias, an operand-position whole use, or
+exactly one borrowed `tag_payload_struct` view that owns every refcounted byte
+of the union (the union's other variants carry none). A payload read holding
+no refcounted data reads the union's inline bytes, which every take leaves in
+place, so like a discriminant read it observes none of the union's slots:
+`?` reads the `Err` payload on its error edge, and that read must not keep
+the `Ok` record's fields from leaving the dying result. That view is the
+struct candidate, judged by the struct rules above; its takes spend the union's unit, and the union is the container ARC releases
 residually. No discriminant read of the union needs to exist: the residual
 dispatch reads the discriminant into its own `u32` scratch local, the width of
 every LIR tag id, so a payload view with no guarding switch, because tag
@@ -31102,15 +31838,23 @@ the caller's takes are solved, so takes are solved one call-graph component at
 a time, callees first, and each component outputs its parameter benefits
 (its parameter containers, projected containers rooted at its parameters,
 complete field and tag payload reads of its parameters, and forwarding to beneficial callee
-positions) before any caller is solved. Procedures sharing statements form one
+positions) before any caller is solved. A forward passes a benefit on only at
+its argument's last use: the call must be the last use of the parameter's
+ownership place on every path, by the same place-use definition ARC's variant
+admission applies (`stmtPlaceUses`, shared by both), and no other operand of
+the call may name that place. Where the place is used again, an owned caller
+emission retains it at the call and hands the callee a shared unit, so the
+caller's owned variant would differ from its base only in where it releases
+the parameter. Procedures sharing statements form one
 node of that graph. A benefit once recorded keeps classifying its positions
 as consuming operands. A recursive component whose own new benefits make a
 further refcounted argument a consuming operand retracts its committed plans
 and solves again; the consuming operands only grow, so this terminates, and a
 non-recursive component solves once.
 Admission of those mandatory owned variants uses the same definition-sensitive
-ownership-place query as complete payload transfers: scalar shell reads and
-uses after an explicit rebind do not retain the argument's old stored units.
+ownership-place query as complete payload transfers: scalar shell reads,
+representation-only list field reads, and uses after an explicit rebind do not
+retain the argument's old stored units.
 A terminal crash or failed expectation observes only its explicit message
 operand; it does not implicitly use every live ownership place. A string
 match likewise uses only its source:
@@ -31240,6 +31984,9 @@ same commitment: an owned canonicalized read keeps its own unit (as a whole
 use when the representative holds a take), whereas a borrowed canonicalized read
 under a representative holding a take is a transparent alias of the
 representative, and otherwise stays an ordinary field read of its root.
+Such an alias and its representative name one ownership place, so an owned read
+below the alias gives the parameter that place is rooted at the same benefit as
+a read below the representative.
 A deferred read is settled by the candidate its source resolves to, which is
 the root or any candidate between the root and a projected container below it.
 Candidates are therefore solved representatives first, and each projected
@@ -31446,6 +32193,57 @@ final mutation takes the container's unit. Candidate selection proves the
 absence of later observations over the explicit CFG, including borrowed
 descendants and whole container uses; it never guesses from operation names.
 
+A later read of a field that an earlier read already bound is no observation
+of the container when the earlier read takes the field. A plain read of a
+single stored unit (a list, string, box or erased callable field, read from
+the container itself rather than through a view) is a reread of the
+outermost earlier read of the same slots, bound to the same layout, that
+dominates it with no write of the container on a path between them, when
+that earlier read binds its target once and is solved owned. While the
+representative is a take, its binding holds the field's only unit, so the
+reread names that binding's value: the container's flow skips the reread
+and everything borrowed from it, and the reread's mentions observe the
+binding. A representative the flow does not commit as a take is declined,
+and its rereads are solved again as ordinary reads of the container; each
+round only declines more representatives, so this terminates within the
+same rounds that settle declined views. Committed rereads are rewritten as
+`ref.local` aliases of their representatives once every component is
+solved; the ownership-place graph already links a committed reread as that
+alias, so no place keeps naming the container it no longer reads. The
+solution adopts a borrowed reread, which is bound once, as a
+pure alias exactly as it adopts a projection alias; a reread whose target
+holds its own unit may write a target defined elsewhere too, such as the
+cell of the join that `if` and `match` values meet in. A borrowed read that a
+merged borrow reads through is no reread, because the merged borrow's anchors
+stay the solved ones. Nor is a borrowed read whose liveness group holds a
+borrow anchored on several lenders: adopting the reread moves it into its
+representative's group and re-resolves the group it leaves through single
+lender chains, which such a borrow does not have. So in
+
+```roc
+p = model.points
+if i < List.len(p) {
+    match List.set(p, i, x) {
+        Ok(updated) => updated
+        Err(_) => model.points
+    }
+} else {
+    model.points
+}
+```
+
+`p` takes the list out of the dying `model`, the in-bounds path updates it
+in place, the failure path receives `p` back through `List.set`'s outcome
+convention, and the out-of-bounds path moves `p` on. A representative's
+call admits no field receipt (see Outcome-Conditioned Argument Restitution):
+its rereads read its binding, so a restored unit belongs to the binding, and
+the call's ordinary local restitution returns it there. Rereads are found by
+one walk per container and solve round over its rereadable reads sorted by
+slots, layout and dominator-tree preorder, where the reads still open on the
+walk's stack are exactly the earlier reads dominating the current one. Only
+a group of two or more reads of one field, one of which can stand for the
+others, asks for the dominator tree at all.
+
 A read solved borrowed holds no unit, so it never consumes at the read, with
 one exception: a view whose value reaches a consuming operand is taken whole
 at its definition and then holds its slots (see the view rules above). Every
@@ -31521,10 +32319,19 @@ field and the container keeps its own. A field of the container's unit that
 nothing observes after that statement is dead there, but left to the
 container's ordinary release it stays shared until the container's last read,
 and the receiver copies a list only it uses: `a2 = push_a(s, 3)` followed by a
-read of `s.b` appends to a copy of `s.a`. Each such statement is a whole-move
-site, and its mask is the container's fields with no later observation on any
+read of `s.b` appends to a copy of `s.a`. A borrowed call position whose
+callee's owned variant takes a field receives the container the same way in
+that variant: where a site there commits, ARC demands the owned variant at the
+call, retains the container whole for it, and releases the masked fields
+first. Such a site commits only where its mask feeds the variant's take (see
+below), since otherwise the variant would gain nothing. Each such statement is
+a whole-move site, and its mask is the container's fields with no later observation on any
 path: no field read, no mention of a borrowed read's forest or of a lent
-result, no other whole use. The mask comes from the same backward observation
+result, no other whole use. The mask also leaves out every field another
+operand of the same statement reads through such a borrow: `build(s, s.a, 0)`
+lends `s.a` to the callee beside `s`, so the container keeps its own unit of
+`s.a` while the callee runs, and the callee's unit is never the only one that
+borrow relies on, while `s.b`, which nothing else reads, is still given up. The mask comes from the same backward observation
 solution that demotes takes, so a site in a loop that does not re-run the
 container's definition observes itself and gives nothing up, and a field read
 again after the call stays shared, as it must. A container with no
@@ -31536,8 +32343,19 @@ field, and a container whose pieces fill the mask treats every site as read
 again. Sites are solved for struct containers, held views and projected
 containers alike. A tag union's payload view has none. A container nothing
 takes from commits a plan for its sites alone only when it holds its unit in
-every emission: a borrowed parameter would otherwise earn an owned variant
-whose one difference is where a retained unit is released. A fresh struct
+every emission, or when one of its sites feeds a take: a borrowed parameter
+would otherwise earn an owned variant whose one difference is where a
+retained unit is released. The sites of an owned-only container apply only in
+the emissions that bind its root owned; in any other the operand keeps its
+ordinary whole retain, or its borrow at a borrowed position, as the container
+keeps its whole release. Each parameter position records the slots of its
+layout whose units an emission owning it takes: the pieces its own plan
+takes, the pieces its sites release early into a callee position that takes
+them, and, through a whole forward at the parameter's last use, what that
+callee position takes. A site feeds a take when the callee is solved in an
+earlier component and some piece its mask releases overlaps those slots of
+the receiving position; the receiver then holds the only unit of a field it
+takes, which is what the owned variant exists for. A fresh struct
 that stores the container whole is a site too, at the field holding it: the
 aggregate owns what it stores, so the field is an owned position, whether
 lowering stores the container itself or an owned binding of it. Low-level
@@ -31548,8 +32366,11 @@ retain.
 Emission applies a site only where it actually retains: the container is in
 the path state with every field, the call does not replace the frame, no
 outcome receipt covers the position, and no other operand of the statement
-lends the same value, since the callee could release its unit of a field while
-that operand still reads it. Emission then pays the ordinary whole retain,
+borrows from the container through an extra anchor of a borrow with several
+lenders (see Borrows Beyond One Lender). Dismantle analysis follows each
+borrow's solved lender chain, so it cannot name the fields such a borrow
+reads, and the callee could release its unit of one while that operand still
+reads it. Emission then pays the ordinary whole retain,
 releases the masked fields from the container's own unit before the receiver
 runs (after a struct site's store and its retain, since the struct runs no
 code), and continues with the remaining fields as the container's residual.
@@ -31725,13 +32546,17 @@ or source names:
   unchanged
 - a whole move, whole release, call argument, aggregate insertion, or return
   requires `R(a) = F(a)`; it removes the aggregate resource exactly as before
+- a borrowed direct-call position whose callee publishes read slots `S`
+  (see "Borrowed Read Slots") requires only `S intersect F(a) subseteq R(a)`
+  and leaves `R(a)` unchanged
 - a retained whole move at a committed whole-move site with mask `D` requires
   `R(a) = F(a)`, gives the receiver a retained unit of every field, dismantles
   `D` before the receiver runs, and leaves `R'(a) = F(a) - D`
 - releasing the fields `D` of a committed field-death point emits one field
   read and release for every `f in D ∩ R(a)` and leaves `R'(a) = R(a) - D`
 - dismantling a residual `S` emits one field read and release for every
-  `f in S`, then leaves `R'(a) = empty`
+  `f in S`, then leaves `R'(a) = empty`; a struct with `S = F(a)` still holds
+  every stored unit, so its release is the one whole release of `a`
 - rebinding a name first settles its exact residual state; it cannot silently
   replace a nonempty `R(a)`
 
@@ -31854,6 +32679,80 @@ through a payload view claims the view's struct, and the view claims the
 union's one unit; a fully claimed view therefore spends the union, which is
 sound because control reaches that spend only when the container holds that
 variant.
+
+#### Borrowed Read Slots
+
+A step function that updates one field of a record and then passes the
+record to a helper that borrows it would copy that field on every step if
+the call observed every field: the take that lets the update run in place
+has to run before the call. When the helper never reads that field, the call
+observes nothing the take gave away, so the caller can take it first and lend
+the helper the rest.
+
+Dismantling solves, for each borrowed parameter of a procedure whose
+signature is not pinned, whose layout is a plain struct with refcounted
+fields and at most 64 ownership slots, the ownership slots its body may read
+(`arc_read_slots.zig`). It reads them off the candidate its one
+classification scan builds for the parameter, which already records each of
+its field reads with its slots, each whole use, each result lent from it, and
+any occurrence that disqualifies it, so no further walk over any body runs:
+
+- a field read of the parameter, or of a borrowed same-layout `ref.local`
+  alias of it, reads the slots of that field, except that a
+  representation-only list field read copies only the saved descriptor and
+  reads none;
+- passing it at a borrowed position of a direct call reads that position's
+  read slots, when the callee has a row for it, the parameter's layout is
+  the callee parameter's, and the callee does not lend that position back
+  through a borrowed return;
+- any other use, a lent result included, reads every slot.
+
+Dismantling may still turn borrowed positions owned while it solves
+call-graph components, callees first (owned-only benefits of exported
+procedures and module workers, and parameters every return forwards whole).
+A forward is only exact once its callee's signature is final, so the rows of
+a component are solved right after that component publishes its signatures:
+a forward into an earlier component takes the callee's published row, a
+forward to a position its final signature owns or lends back reads every
+slot, and forwards within the component are the least fixed point of those
+equations, so a recursive helper that only forwards the parameter reads only
+what its non-recursive paths read. While a component is being solved, a call
+to one of its own procedures reads every slot. A procedure records a row only for a position
+that reads fewer than all of its refcounted slots, in its signature table
+(`SigTable.read_slot_spans`); a position without a row reads every slot.
+Ownership variants share their source's body, and with it its rows. Pinned
+procedures (roots, hosted, erased-callable, external, and stable-signature
+procedures) publish none, since a caller compiled against one body could
+otherwise be paired with another.
+
+Field-take dismantling uses the rows at a whole use of a container by a
+direct call that passes it only at borrowed positions: the call observes the
+container pieces holding the read slots, and the inline representation,
+instead of every piece. A take of another field may then run before the
+call. A frame-replacing call observes every piece, because it moves its
+arguments out of the frame it replaces, and so does a call at a position
+whose callee's owned variant takes a field: that variant is the mandatory
+schedule for a dying container, which it receives whole. Emission never turns such a borrowed
+position into an owned transfer (an owned variant for a field take, a
+borrowed return, a unique seed) while the container's residual lacks a field:
+the shell holds no unit of the fields it gave away.
+
+The certifier checks both halves independently. For every procedure it
+recomputes its parameters' reads from the emitted body and rejects a row
+that omits a refcounted slot the body reads, using the callees' rows for
+forwarded positions, so the rows hold by induction over the call graph. It
+follows each list read out of a field through its descriptor copies, and
+charges the field's slots at every use that needs more than the descriptor. At
+every borrowed call position it rejects a taken slot of the argument's
+container that the callee's row (or every slot, without a row) names. A
+position whose row names none of an inline aggregate argument's refcounted
+slots reads only the argument's inline bytes, like a scalar field read, so it
+needs the argument's representation rather than a live unit: the container
+may have given every stored unit away. The
+debug interpreter validates a borrowed parameter's value without the slots
+its procedure never reads (`LirProcSpec.rc_param_unread_slots`), which may
+hold stale bytes of a field its caller gave away; ARC names the same slots
+on the residual shell of a borrowed same-layout alias of that parameter.
 
 ### Debug Borrow Certifier
 
@@ -32371,11 +33270,11 @@ The debug certifier mirrors the analysis with one more rule: at every
 check-free mutation site, the checked value's unit balance is exactly 1,
 its origin chain reaches a unique birth, and no borrow of it is live.
 
-This sharpens the interaction documented under In-Place Mutation
-Interaction: once the constraint system weighs mutation points when
-choosing between a borrow and an owned move, the choice that keeps a
-mutation check-free becomes visible to the solver rather than a lucky
-outcome of emission order.
+The interaction documented under In-Place Mutation Interaction feeds this
+analysis: the borrow equations detach a component borrow read after a
+checked consume of its lender, so no borrow of the lender is live at the
+check, and a lender with a unique birth makes the check provably redundant
+here rather than only succeeding at run time.
 
 ### In-Place List Transforms
 
@@ -32442,7 +33341,7 @@ definition emitted its metadata.
 
 A loop whose list parameter is also a procedure argument (the loop plain TCE
 makes of a tail-recursive procedure, whose join parameters are the
-procedure's own arguments) is entered by jumps that write nothing, since the
+procedure's own arguments that some tail call changes) is entered by jumps that write nothing, since the
 argument already holds the incoming list. Promotion gives each such entry
 jump the same entry write as any outside list: the argument's unit is
 acquired through `list_map_prepare_reuse`, measured, and written back into
@@ -32991,6 +33890,89 @@ parallel insertion paths at any point:
    specialization demand vector, check-free helper plans, and the certifier
    rule.
 
+### Loop Step Slots
+
+Under `.boxy` every closure is an erased callable, so an iterator's step
+closure would be a heap allocation. A `for` loop instead keeps the step closure
+of the iterator it creates in its own frame: a loop step slot. The loop's
+stepping then costs no allocation at all, because each step's successor
+iterator is built by the step's own erased worker, whose result-position call
+repacks the closure's allocation in place ("Destination-Passing Results and
+Allocation Reuse"), and that allocation is the slot.
+
+A slot is frame storage laid out as a frame callable's ("Frame Callables"):
+16 bytes ending in the refcount word, then the erased-callable header and the
+capture bytes. The word before the refcount holds the slot's capture capacity.
+The refcount word of a slot holding `k` references is `REFCOUNT_FRAME + k`, so
+a slot is never confused with a heap allocation or an immortal frame callable:
+an incref or decref of it adjusts the count, the last release runs the capture's
+drop callback and leaves the word at `REFCOUNT_FRAME`, and nothing frees it. A
+slot with one reference is unique for repacking, and a repack in place
+additionally requires the new capture to fit the capacity. A repack that does
+not fit, or of a shared slot, takes the ordinary fresh-allocation path.
+
+The LIR statement `dyn erased_slot { capacity }` initializes an empty slot
+holding one reference with no drop callback: the backend reserves the frame
+storage and calls the builtin `erased_callable_slot_init`. The loop owns that
+reference and transfers it, like any reuse argument, as the last argument of
+its producer's step slot variant.
+
+A step slot variant is a reuse variant (`ReuseKind.slot`) of a worker whose
+result is the builtin `Iter` or `Stream`. Unlike the other reuse kinds, a slot
+is consumed only by the packing of the closure that is the variant's result
+(`result_exprs`, through the result's nominal and record fields): that is the
+step closure, whatever its capture. A result-position direct call hands the
+slot on to its callee's step slot variant. Any other packing allocates as
+usual, and a body that consumes no slot releases it.
+
+Which loops get a slot:
+
+- A loop whose iterable is not an iterator hands the slot to the direct call
+  its plan's `iter` dispatch resolves to.
+- A loop whose iterable has the loop's iterator type (`s.iter_utf8()`) hands
+  the slot to the direct call producing the iterable.
+- A loop over an existing iterator value, a call through a dictionary or a
+  function value, and a call whose type table reads the caller's own table
+  inputs get none; the loop's step closure is then a heap allocation, as is
+  every inner iterator of an adapter chain.
+
+Every Builtin producer and adapter builds its result as a record literal of
+the nominal, its step closure a lambda that is the value of a block
+(`step: { || ... }`). A lambda that supplies a block's value is not
+generalized on its own (Value Bindings Generalize By Expression), so the step
+closure's result has the field's closed tag union, whose layout is fixed in the
+worker, and as a part of the result's value it is the packing that consumes the
+slot. A lambda written directly as the field would generalize at its
+construction edge over its tag union's extension. Its worker is lowered at
+that construction's types (Function Values), so the result's layout would be
+fixed there too, but each construction would still fill the lambda's own
+descriptor words, composing them at run time when the producer is itself
+generic. The block form gives the step closure no variables of its own, so
+there are none to fill.
+
+The safety of a frame slot rests on who builds iterators. User code builds one
+only through `Iter.custom` or `Stream.custom`, whose step calls `advance(seed)`
+and only then builds the next step closure; every other producer and adapter is
+Builtin code. No builtin step closure keeps a reference to itself past its
+step, so the slot never outlives the loop's frame.
+
+A slot's capacity is fixed when its loop is lowered, from the slot variant's
+fills (`SlotFill`): the byte size of each closed capture the variant's result
+packs, the size of each dynamic capture record through its descriptor, and
+each hand-on followed to its callee. A descriptor or hand-on that reads the
+callee's type table is resolved at the call's static table, so capacities are
+computed after every worker is lowered and every table filled
+(`Program.fillStepSlots`), which patches each loop's `erased_slot` statement in
+place. A capacity of zero, for a producer whose step closure is static data,
+reserves only the header. Another module's producer is reached through the
+fills its object publishes for each exported slot variant, with each hand-on
+flattened and each descriptor named by its path of table words from the
+variant's own table; a module defines a slot variant for every template whose
+result is an iterator, including its integer list workers.
+
+The interpreter reserves the slot in its frame, with room for its closure
+context before the capture, and fills it in place as the compiled backends do.
+
 ## Native aggregate copy emission
 
 Native dev copies emit at most 32 bytes as straight-line chunks. Larger copies
@@ -33087,6 +34069,31 @@ storage, on entry to the procedure. Locals that share the result storage are
 bound before the prologue unpacks arguments, so such a parameter is unpacked
 straight into it.
 
+An item of a list literal is defined directly in the list's allocation, where
+the literal stores it, so the literal writes only the list's header and the
+items that are not placed. The backend allocates a literal's exact capacity
+right before the first statement that writes a placed item, or at the literal
+when it has none; LIR's `assign_list` stays one pure statement, so no other
+backend and no LIR pass sees the earlier allocation. The plan admits an item,
+with its storage owner's whole group (its views, parts and carried values),
+when the owner still has a slot of its own after every other placement, has
+exactly the list's item layout, which is nonempty, and one static definition,
+and is an immutable, non-parameter memory local outside deferred captures, and
+when every access of the group is in the literal's straight-line block and no
+later than the literal. The allocation then dominates every access, no path
+between it and the literal leaves without building the list except by crashing,
+and nothing reads the item's bytes once the list owns them. A host sees when a
+program allocates relative to the calls it makes, so no statement from the
+item's first write to the literal can reach the host: `src/lir/host_reach.zig`
+summarizes, over the whole program, which procedures can call a hosted,
+external or unnamed procedure or report a `dbg` or an `expect`. An item
+computed before such a statement or in an earlier block (a branch in a later
+item ends the block), one read after the literal, and the second use of a local
+the literal holds twice are copied from their own slots. Without this, every item of a literal has a slot live from its
+definition to the literal, so a literal's items are all live at once, and
+LLVM's register allocation and stack slot coloring take time that grows faster
+than their number.
+
 An ordinary indirect fast-call parameter with no body writes can use the
 caller's storage directly. Tail-group parameters keep their snapshots because
 frame-replacing calls overwrite shared argument storage. This changes neither
@@ -33122,8 +34129,8 @@ on allocation failure, so specializations that reuse a `LocalId` never observe
 each other's plans.
 
 A local is either `memory`, an address in a borrowed parameter, the caller's
-result storage, an immutable view, or its own fixed-size entry-block slot, or
-SSA, a sequence of LLVM values.
+result storage, a list literal's allocation, an immutable view, or its own
+fixed-size entry-block slot, or SSA, a sequence of LLVM values.
 Only a layout with a scalar carrier can be SSA: Bool as `i1`, an integer as `iN`, Dec as `i128`, F32 and F64,
 and a SIMD vector as its LLVM vector type. Strings, lists, boxes, pointers,
 records, tag unions, and callables stay in memory, because their consumers (RC
@@ -34386,12 +35393,14 @@ of the counters keep the shared program's convention, one copy of the
 program's sites per module, so the reporting merge is unchanged.
 
 The command builds a test unit for each planned module and everything they
-import, restored from the per-module cache or lowered and filed there. As
-in a composed run, an app's program is rooted at its program root, the
-platform module paired with the app: the app is a library unit like every
-module without platform requirements, and when a planned module has
-platform requirements, those modules lower together in a root unit keyed as
-a test unit with the paired platforms' keys. It loads the builtins'
+import, restored from the per-module cache or lowered and filed there. Every
+module without platform requirements, the app included, is a library unit.
+The planned modules with platform requirements lower together in a root unit,
+whose roots are their test roots and which lowers only what those reach: a
+test pairs no app with a platform, so a platform procedure reading a
+requirement has nothing to read it from, and an `expect` that needs one
+(`requires_pairing`) is reported without running and is no root of the unit.
+It loads the builtins'
 unit, then every other unit after everything it imports, then the root
 unit, binding imports to the in-process host's symbols, the builtins'
 implementations, the compiler's Boxy runtime, the loaded images' exports,
@@ -34422,6 +35431,10 @@ the spec is checked, the plugin's stamp is verified against the checked
 root's identity, and the marshaller reads the entrypoint's host boundary
 (below), which is the host ABI the plugin's wrapper was compiled against
 under either strategy (`InstalledGlueSpec`).
+
+However it would run, a spec with error diagnostics is refused once they are
+rendered (`checkGlueSpec`, `UnitImageGlueGenerator.prepare`): `roc glue` runs
+none of it and writes no file, and `roc install` installs no plugin.
 
 A glue spec is an app on the glue platform, so its program is rooted and
 divided exactly as a composed dev run's is: the spec and every module it
@@ -35479,10 +36492,10 @@ body the same `Bool` requirement and the same `?` treatment as a top-level
 `expect`, but in an effectful context, and records it as a root of kind
 `test_expect_effectful`.
 
-Publication writes the `expect!` requests of a module to
-`RootRequestTable.effectful_expect_requests` as it collects the module's other
+Publication records the positions of a module's `expect!` requests in
+`RootRequestTable.effectful_expect_orders` as it collects the module's other
 root request subsets, so a consumer that needs a module's `expect!`s reads
-that list instead of scanning every root.
+them through `effectfulExpectRequests` instead of scanning every root.
 
 That root kind is never a compile-time root. Checking does not evaluate it,
 `roc check`, `roc build` and `roc run` never lower it, and no lowered program
@@ -35889,8 +36902,9 @@ the `roc_*` symbols. LLVM's code generator lowers some operations to calls
 after optimization: block copies and fills to `memcpy`, `memmove` and
 `memset` (`bzero` for a zero fill on Darwin), a float remainder to `fmod`,
 rounding on a CPU without rounding instructions to `floor` and its siblings,
-and a stack frame larger than a page on Windows to `__chkstk` or
-`___chkstk_ms`. Every such object therefore links a private runtime,
+a 128-bit shift by a runtime amount to `__ashlti3`, `__lshrti3` or `__ashrti3`
+when optimizing for size, and a stack frame larger than a page on Windows to
+`__chkstk` or `___chkstk_ms`. Every such object therefore links a private runtime,
 src/builtins/llvm_private_runtime.zig (Zig's compiler-rt, plus `bzero` on
 Darwin), compiled to bitcode for the lowest CPU of each target
 `RocTarget.llvmPrivateRuntimeTarget` names. The backend links it after the
@@ -35903,9 +36917,9 @@ rest of the runtime is internal before linking and remains only where a
 routine uses it. An x64 MSVC object that uses floating point defines
 `_fltused` the same way, but as a global symbol: LLVM's x86 assembly printer
 always declares it global, so the object supplies the CRT's marker instead of
-asking for it. The CLI test "roc build --opt=speed objects call only private
-runtime routines" builds test/cli/LlvmPrivateRuntimeRoutines.roc for every
-native target and checks that the program's own code calls each routine, that
+asking for it. The CLI test "roc build --opt=speed and --opt=size objects
+call only private runtime routines" builds
+test/cli/LlvmPrivateRuntimeRoutines.roc for every native target and checks that the program's own code calls each routine, that
 the object defines it locally, and that nothing but `roc_*` is left
 undefined.
 
@@ -36016,15 +37030,24 @@ remain host imports, but the linker must not treat a missing declared export as
 such an import or silently discard it.
 
 A wasm target's `minimum_memory`, `maximum_memory` and `initial_stack_size`
-are sizes `roc_target.wasm_memory` accepts: whole pages from one page to 4 GiB
-for the two memory sizes, and a multiple of the stack alignment below 4 GiB
-for the stack. The platform header is held to those rules where it is read
-(`TargetsConfig.fromAST` for a literal, `resolveCheckedConstants` for a named
-constant), and the `--wasm-memory` and `--wasm-stack-size` flags that override
-it take their accepted values from the same rules. Every size a link receives
-is therefore one both the composed link and wasm-ld can express, so neither
-re-validates a size's form: a link reports only what depends on the program,
-which is a configured size the laid-out program does not fit. Both links
+are sizes `roc_target.wasm_memory` accepts: whole pages from one page to one
+page short of 4 GiB for the two memory sizes, and a multiple of the stack
+alignment below 4 GiB for the stack. A memory of exactly 4 GiB is rejected
+because the address just past its end, `__heap_end`, does not fit in a 32-bit
+pointer and would wrap to 0. The platform header is held to those rules where
+it is read (`TargetsConfig.fromAST` for a literal, `resolveCheckedConstants`
+for a named constant), so `roc check` reports a size outside them as `roc
+build` does, and the `--wasm-memory` and `--wasm-stack-size` flags that
+override it take their accepted values from the same rules. Every size a
+link receives is therefore one both the composed link and wasm-ld can express,
+so neither re-validates a size's form: a link reports only what depends on the program,
+which is a configured size the laid-out program does not fit. Every linked
+module declares a maximum memory (`linker.declaredMaximumMemory`): the
+platform's, or else the largest its stack layout allows, which is one page
+short of 4 GiB with a `global_base`. A program that would need a full 4 GiB is
+therefore reported like any other that does not fit, whichever linker lays it
+out; an `Archive` composed for the platform's own linker reports static data
+that ends past the largest memory the same way. Both links
 report that as the same `wasm_memory_layout` problem; the wasm-ld link reads
 the needed size from wasm-ld's diagnostic, since only the linker lays the
 program out.
@@ -36704,8 +37727,8 @@ failure.
 
 A shared library's host is prelinked as one (`-shared`, `-dylib`, `/dll`),
 exporting the provides and the host inputs' own exports, with its windows in
-sections of the host as a Mach-O or COFF program binary's are, so its key waits
-for the provides' layouts in every format. An ELF shared host's generated
+sections of the host as a Mach-O or COFF program binary's are, so its key covers
+the provides' layouts in every format. An ELF shared host's generated
 object also carries one absolute word against its reserve, whose relocation
 makes LLD write a dynamic relocation table; the patch link places a new
 table after the app's code holding the host's entries and one relative
@@ -36882,8 +37905,15 @@ error. For ELF PIE/shared hosts, macOS and Windows the
 windows are sections of the host itself, a procedure's 16 bytes of code for a
 long jump and a value's layout size of writable data, where the pointers in
 the copied value can be relocated; which provides are procedures and how
-large the values are is part of the host's key, read from the program's
-images, so those hosts' lookups wait for them and nothing is ever too large.
+large the values are is part of the host's key, so nothing is ever too large.
+A procedure's window has one size, so when every provide is a procedure the
+checked platform module, which completes before the app is checked, tells the
+layouts (`Coordinator.platform_checked_observer`). Otherwise the program's
+images do, and the host's lookup waits for them. A build goes on after an
+error, so the checked platform may leave a provided name undefined: no
+declaration defines it, or its type holds an error. The platform's checked
+exports tell which, and the link step reports them and ends, so every name
+the link reaches from has an export.
 The object also reserves what the patch link appends: in an ELF host room
 in the host's first segment for a program header table with spare entries, on macOS
 a header pad for the app's segment load commands; on Windows the prelink's
@@ -36903,7 +37933,9 @@ kept symbol lists, the provides' layouts, the link item names, and the
 bundle hash or per-file content digests of the inputs); it never contains a
 path, so checkouts at different paths share the entry. Reserved room in the
 host holds only what the platform or target fixes the count of; anything
-whose size depends on the app is appended after the host. A Mach-O host is
+whose size depends on the app is appended after the host, except for the
+unwind tables of a Mach-O link, which the loader finds only inside the
+host's `__TEXT` (Unwind Tables). A Mach-O host is
 linked with classic dyld info (`-no_fixup_chains`), whose rebase and bind
 opcode streams the patch link extends, and its record puts the host first,
 so an output on the same APFS volume as the cache begins as a clone of it.
@@ -36917,9 +37949,13 @@ other unresolved name is a compiler invariant.
 
 **The link.** The output is created in the destination directory when the
 build starts (an anonymous file on Linux, a temporary name elsewhere), and a
-background job hashes the host inputs, looks the host up and copies it into
-the output while the program compiles;
-on a miss the link step prelinks the host. The link then walks atoms from
+background job (`HostJob`) hashes the host inputs, looks the host up, on a
+miss prelinks and files it, and copies it into the output, while the program
+compiles. The record of a host it linked goes to a scratch file and is mapped
+from there, as a cached one is from the cache, so the build holds no host in
+its own memory. The job reports nothing: the link step waits for it, then
+reports what the linker said and any failure, so a program that does not check
+reports only that. The link then walks atoms from
 the `provides` symbols, places the reached images after the host at
 addresses that are a function of their content digests (in an ELF link,
 each run of an image's consecutive reached atoms keeps its bytes together
@@ -36949,7 +37985,7 @@ the host's other tables as they were, the app's symbols inserted among the
 host's locals with the indirect symbol table moved past them, and an ad hoc
 signature last. The signature hashes every page of the file, taking the
 host's pages from hashes the record filed with it and hashing only the load
-commands, the windows, the app and `__LINKEDIT`. An absolute word in code
+commands, the windows, the unwind tables, the app and `__LINKEDIT`. An absolute word in code
 cannot be rebased, so the image builder admits none in the block; the dev
 backend's Mach-O writer keeps its pointer-bearing read-only data in
 `__DATA`. The binary is position independent, so every placement is an
@@ -37055,12 +38091,20 @@ PC-relative pointers and the host's FDEs sorted by code address, so a link
 moves the host's records and indexes them without reading them.
 
 On macOS the unwinder finds frames only through the executable binary's
-`__TEXT,__unwind_info` and `__TEXT,__eh_frame`. A fast dev link places the
-app's code in its own segment after the host's, and the linker that
-prelinks the host fixes the size of `__TEXT`. So the prelink reserves a
-file-backed room in `__TEXT` (`__roc_unwind`), which the linker places
-just before the host's `__unwind_info` and `__eh_frame`. The patch link writes
-the following into the room:
+`__TEXT,__unwind_info` and `__TEXT,__eh_frame`, which dyld requires to lie
+within the `__TEXT` segment. A fast dev link places the app's code in its own
+segment after the host's, and the linker that prelinks the host fixes the
+addresses of the host's segments. So the prelink reserves a room of addresses
+at the end of `__TEXT` (`__roc_unwind`), a zero-fill section, which takes no
+bytes of any file. The linker places `__TEXT`'s sections in the order of the
+inputs that first have them, and `__unwind_info` and `__eh_frame` after all
+others. So the room is an object of its own, which the generated object, the
+last argument of the link, names as a framework to link: the linker loads such
+objects after all its arguments and after compiling the bitcode among them.
+Only the two tables then follow the room. The prelink checks that, and rejects
+a host laid out otherwise.
+
+The patch link writes the following at the room's address:
 - the host's `__eh_frame` records, moved, which the host record holds
   already moved, as every link moves them to the room's start;
 - every placed image's kept records;
@@ -37068,24 +38112,21 @@ the following into the room:
   host's pages with their offsets moved, and adds pages of its own that
   give each app function a DWARF-mode entry naming its FDE.
 
-The section headers of `__eh_frame` and `__unwind_info` then point into the
-room.
+The section headers of `__eh_frame` and `__unwind_info` then name these
+tables. A segment's bytes lie in the file as far apart as in memory, so the
+tables take the place in the file of the host's own, and as much more as they
+need. `__TEXT` ends at the page boundary after them, in memory and in the
+file (`PatchLink.TextEnd`). The host's later segments keep their addresses,
+and the addresses between are mapped to nothing. In the file they follow
+`__TEXT` directly, so they move by a whole number of pages. A moved page's
+bytes come from the host record, and its hash in the signature is the
+host's.
 
-The room's size is a class: 64 KiB times a power of 4. The class is part of
-the host's key. The room holds the host's own tables and the program's.
-What the program reaches does not depend on the host, since an import
-resolves to an image's export before the host's symbol. So a link reaches
-the program and plans the records it keeps before it looks the host up,
-and binds the imports no image defines once the host is known. The
-program's tables are then exactly its kept records and an `__unwind_info`
-entry for each of their FDEs. The link starts from the smallest class that
-holds them. The host's
-tables are known only once the host is linked, and they do not depend on
-the room, which follows the host's code. So the host record stores how much
-of the room they take. When they leave too little for the program's tables,
-the link moves to the class that holds both, whether the host came from the
-cache or from a fresh link. A host links once unless its own tables do not
-fit beside the program's in the first class.
+The room has one size (`HostPrelink.unwind_room_size`), so a host does not
+depend on the program and serves every program. A DWARF-mode entry names its
+FDE by a 24-bit offset in `__eh_frame`, which bounds the records, and so the
+number of functions and the size of their entries. The room's size is that
+bound. A program past it is a reported dev-program-too-large error.
 
 A Mach-O object stores an FDE's address and length as 8-byte fields. The
 linker reads a 4-byte address that carries no relocation as unsigned. An
@@ -37120,7 +38161,9 @@ Metadata-only changes such as `touch` do not rerun checking or tests and do not
 reprint diagnostics. A readable file's state is the source digest (BLAKE3-256)
 of its bytes as they are on disk; the compiler child records the digest it took
 when it read the file, and the watching parent digests the file the same way to
-compare.
+compare. The parent reads through the same `CoreCtx.readFile` as the child, so
+both classify a path that cannot be read alike; were one to call a path missing
+that the other calls unreadable, the command would rerun without end.
 
 The watch set is exact-file based. The implementation may watch directories
 because operating systems expose directory-level notification APIs, but directory
@@ -37139,8 +38182,9 @@ diagnostics. `BuildEnv` owns the shared watch-input collection used by
 coordinator finishes. After every run, successful or failed, watch mode replaces
 the active watch set with the newly discovered explicit input set. Early
 failures still include the root source path and any other inputs discovered
-before the failure. Missing file imports are included so creating the missing
-file can trigger the next run.
+before the failure. Missing file imports and the missing source files of module
+imports are included, in the missing state, so creating the missing file can
+trigger the next run.
 
 File imports are stored in `ModuleEnv` as source-relative dependencies. The
 stored path is the literal file-import path interpreted relative to that

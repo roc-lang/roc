@@ -218,7 +218,7 @@ UNUSED VARIABLE - fuzz_crash_028.md:70:38:70:42
 NOT IMPLEMENTED - fuzz_crash_028.md:72:7:72:12
 UNUSED VARIABLE - fuzz_crash_028.md:72:23:72:27
 NOT IMPLEMENTED - fuzz_crash_028.md:77:7:77:12
-NAME NOT IN SCOPE - fuzz_crash_028.md:78:37:78:40
+INVALID VAR UPDATE TARGET - fuzz_crash_028.md:78:33:78:35
 UNUSED VARIABLE - fuzz_crash_028.md:78:21:78:27
 NOT IMPLEMENTED - fuzz_crash_028.md:85:18:85:23
 UNUSED VARIABLE - fuzz_crash_028.md:62:2:62:3
@@ -259,7 +259,7 @@ DECLARATION HAS NO VALUE - fuzz_crash_028.md:28:1:31:2
 DECLARATION HAS NO VALUE - fuzz_crash_028.md:47:1:47:21
 NAME NOT BOUND IN EVERY ALTERNATIVE - fuzz_crash_028.md:64:17:64:20
 TYPE MISMATCH - fuzz_crash_028.md:68:3:68:8
-TYPE MISMATCH - fuzz_crash_028.md:68:3:68:8
+TYPE MISMATCH - fuzz_crash_028.md:70:3:70:8
 TYPE MISMATCH - fuzz_crash_028.md:64:2:64:2
 DECLARATION HAS NO VALUE - fuzz_crash_028.md:95:1:95:34
 TYPE MISMATCH - fuzz_crash_028.md:102:8:102:11
@@ -1482,17 +1482,24 @@ DECLARATION HAS NO VALUE - fuzz_crash_028.md:144:1:144:13
 			(line-break)))
 	(report
 		(severity runtime_error)
-		(title "Name Not In Scope")
-		(region (start 78 37) (end 78 40))
+		(title "Invalid Var Update Target")
+		(region (start 78 33) (end 78 35))
 		(headline
-			(reflow "Nothing is named ")
-			(annotated symbol-unqualified "add")
-			(reflow " in this scope."))
+			(reflow "The left side of ")
+			(annotated code "->")
+			(reflow " must be a ")
+			(annotated keyword "var")
+			(reflow " binding."))
 		(document
-			(reflow "Is it misspelled, or is there an import missing?")
+			(source-region (file "fuzz_crash_028.md") (start 78 33) (end 78 35) (annotation error) (line-text "\t\t{ foo: 1, bar: 2, ..rest } => 12->add(34)"))
 			(line-break)
-			(line-break)
-			(source-region (file "fuzz_crash_028.md") (start 78 37) (end 78 40) (annotation error) (line-text "\t\t{ foo: 1, bar: 2, ..rest } => 12->add(34)"))))
+			(reflow "A var update call, like ")
+			(annotated code "$items->append(item)")
+			(reflow ", calls a method on a ")
+			(annotated keyword "var")
+			(reflow " binding and stores the result back into that binding. To pass a value to a function, use ")
+			(annotated code "|>")
+			(reflow ".")))
 	(report
 		(severity warning)
 		(title "Unused Variable")
@@ -2065,11 +2072,11 @@ DECLARATION HAS NO VALUE - fuzz_crash_028.md:144:1:144:13
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
-		(region (start 68 3) (end 68 8))
+		(region (start 70 3) (end 70 8))
 		(headline
 			(reflow "This string literal is being used where a non-string type is needed."))
 		(document
-			(source-region (file "fuzz_crash_028.md") (start 68 3) (end 68 8) (annotation error) (line-text "\t\t\"foo\" => # ent"))
+			(source-region (file "fuzz_crash_028.md") (start 70 3) (end 70 8) (annotation error) (line-text "\t\t\"foo\" | \"bar\" => 20[1, 2, 3, .. as rest] # t"))
 			(line-break)
 			(reflow "Other code expects this to have the type:")
 			(line-break)
@@ -2617,10 +2624,10 @@ EndOfFile,
 								(field (name "bar") (rest false)
 									(p-int (raw "2")))
 								(field (name "rest") (rest true)))
-							(e-arrow-call
-								(e-int (raw "12"))
-								(e-apply
-									(e-ident (raw "add"))
+							(e-var-update-call (method "add")
+								(target
+									(e-int (raw "12")))
+								(args
 									(e-int (raw "34")))))
 						(branch
 							(p-record
@@ -2856,7 +2863,7 @@ EndOfFile,
 (can-ir
 	(d-let
 		(p-assign (ident "line"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-tuple
 				(ty-malformed)
@@ -2913,7 +2920,7 @@ EndOfFile,
 			(e-runtime-error (tag "erroneous_value_expr"))))
 	(d-let
 		(p-assign (ident "main!"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-fn (effectful false)
 				(ty-parens
@@ -2965,15 +2972,14 @@ EndOfFile,
 							(p-assign (ident "#interp_0"))
 							(e-lookup-local
 								(p-assign (ident "world"))))
-						(e-interpolation (constraint-fn-var 1122) (dispatcher-var 305)
+						(e-interpolation (constraint-fn-var 960) (dispatcher-var 304)
 							(first
 								(e-literal (string "H, ")))
 							(parts
 								(e-lookup-local
 									(p-assign (ident "#interp_0")))
 								(e-literal (string ""))))))
-				(s-let
-					(p-assign (ident "t"))
+				(s-runtime-error (tag "erroneous_value_expr")
 					(e-runtime-error (tag "erroneous_value_expr")
 						(e-runtime-error (tag "erroneous_value_expr"))))
 				(s-for
@@ -2984,8 +2990,7 @@ EndOfFile,
 							(e-runtime-error (tag "erroneous_value_expr")
 								(e-runtime-error (tag "erroneous_value_expr"))))
 						(e-empty_record)))
-				(s-let
-					(p-assign (ident "rd"))
+				(s-runtime-error (tag "erroneous_value_expr")
 					(e-runtime-error (tag "erroneous_value_expr")
 						(e-num (value "123"))
 						(e-string
@@ -2997,8 +3002,7 @@ EndOfFile,
 								(e-lookup-local
 									(p-assign (ident "world")))))
 						(e-runtime-error (tag "ident_not_in_scope"))))
-				(s-let
-					(p-assign (ident "tuple"))
+				(s-runtime-error (tag "erroneous_value_expr")
 					(e-runtime-error (tag "erroneous_value_expr")
 						(e-num (value "123"))
 						(e-string
@@ -3010,8 +3014,7 @@ EndOfFile,
 								(e-lookup-local
 									(p-assign (ident "world")))))
 						(e-runtime-error (tag "erroneous_value_expr"))))
-				(s-let
-					(p-assign (ident "mle"))
+				(s-runtime-error (tag "erroneous_value_expr")
 					(e-runtime-error (tag "erroneous_value_expr")
 						(e-num (value "123"))
 						(e-string
@@ -3033,18 +3036,18 @@ EndOfFile,
 										(e-if
 											(if-branches
 												(if-branch
-													(e-dispatch-call (method "is_lt") (constraint-fn-var 1193)
+													(e-dispatch-call (method "is_lt") (constraint-fn-var 1005)
 														(receiver
-															(e-dispatch-call (method "plus") (constraint-fn-var 1191)
+															(e-dispatch-call (method "plus") (constraint-fn-var 1003)
 																(receiver
 																	(e-num (value "13")))
 																(args
 																	(e-num (value "2")))))
 														(args
 															(e-num (value "5"))))
-													(e-dispatch-call (method "is_gte") (constraint-fn-var 1196)
+													(e-dispatch-call (method "is_gte") (constraint-fn-var 1008)
 														(receiver
-															(e-dispatch-call (method "minus") (constraint-fn-var 1194)
+															(e-dispatch-call (method "minus") (constraint-fn-var 1006)
 																(receiver
 																	(e-num (value "10")))
 																(args
@@ -3059,11 +3062,11 @@ EndOfFile,
 											(builtin)
 											(e-tag (name "True")))))
 								(if-else
-									(e-dispatch-call (method "is_lte") (constraint-fn-var 1206)
+									(e-dispatch-call (method "is_lte") (constraint-fn-var 1016)
 										(receiver
 											(e-num (value "12")))
 										(args
-											(e-dispatch-call (method "div_by") (constraint-fn-var 1204)
+											(e-dispatch-call (method "div_by") (constraint-fn-var 1014)
 												(receiver
 													(e-num (value "3")))
 												(args
@@ -3082,7 +3085,7 @@ EndOfFile,
 		(e-empty_record))
 	(d-let
 		(p-assign (ident "t"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-malformed)))
 	(s-import (mod "pf.Stdout")
@@ -3143,7 +3146,7 @@ EndOfFile,
 	blah == 1")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 1487)
+								(e-call (constraint-fn-var 1177)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0")))))))))))
@@ -3174,7 +3177,7 @@ h == foo
 }")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 1503)
+								(e-call (constraint-fn-var 1190)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))

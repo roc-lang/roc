@@ -431,6 +431,7 @@ pub const Timing = struct {
     monotype_parallel_specialization_tasks_submitted: TimingCounter = .{},
     monotype_parallel_specialization_tasks_committed: TimingCounter = .{},
     monotype_parallel_specialization_tasks_discarded_ready: TimingCounter = .{},
+    monotype_parallel_specialization_tasks_discarded_early: TimingCounter = .{},
     monotype_parallel_task_waves: TimingCounter = .{},
     monotype_parallel_peak_worker_lanes_available: TimingCounter = .{},
     monotype_parallel_peak_worker_lanes_used: TimingCounter = .{},
@@ -592,6 +593,7 @@ pub const Timing = struct {
                 .specialization_tasks_submitted = self.monotype_parallel_specialization_tasks_submitted.load(),
                 .specialization_tasks_committed = self.monotype_parallel_specialization_tasks_committed.load(),
                 .specialization_tasks_discarded_ready = self.monotype_parallel_specialization_tasks_discarded_ready.load(),
+                .specialization_tasks_discarded_early = self.monotype_parallel_specialization_tasks_discarded_early.load(),
                 .task_waves = self.monotype_parallel_task_waves.load(),
                 .peak_worker_lanes_available = self.monotype_parallel_peak_worker_lanes_available.load(),
                 .peak_worker_lanes_used = self.monotype_parallel_peak_worker_lanes_used.load(),
@@ -758,6 +760,7 @@ pub const Timing = struct {
         self.monotype_parallel_specialization_tasks_submitted.add(parallel.specialization_tasks_submitted);
         self.monotype_parallel_specialization_tasks_committed.add(parallel.specialization_tasks_committed);
         self.monotype_parallel_specialization_tasks_discarded_ready.add(parallel.specialization_tasks_discarded_ready);
+        self.monotype_parallel_specialization_tasks_discarded_early.add(parallel.specialization_tasks_discarded_early);
         self.monotype_parallel_task_waves.add(parallel.task_waves);
         self.monotype_parallel_peak_worker_lanes_available.max(parallel.peak_worker_lanes_available);
         self.monotype_parallel_peak_worker_lanes_used.max(parallel.peak_worker_lanes_used);
@@ -2428,6 +2431,7 @@ fn finishLoweredOutput(
         defer if (guarded_reads) |*set| set.deinit(allocator);
         _ = try ScopedGvn.run(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts, if (guarded_reads) |*set| set else null);
         scoped_gvn_scope.end();
+        PassDump.program(&lowered.lir_result, "after_scoped_gvn");
     }
     if (target.sink_pure) {
         var sink_pure_scope = PassStepScope.begin(target.timing, .sink_pure);
@@ -2435,6 +2439,7 @@ fn finishLoweredOutput(
         defer if (guarded_reads) |*set| set.deinit(allocator);
         _ = try SinkPure.run(allocator, &lowered.lir_result.store, if (guarded_reads) |*set| set else null);
         sink_pure_scope.end();
+        PassDump.program(&lowered.lir_result, "after_sink_pure");
     }
     // Every erased call names the allocation root its closure's unit belongs
     // to, reached through the representation-transparent aliases of the
@@ -2520,6 +2525,7 @@ fn finishLoweredOutput(
     if (target.timing) |timing| timing.addArcParallel(arc_metrics.?.*);
     if (arc_detail) |*detail| target.timing.?.addArc(detail);
     arc_timing_scope.end();
+    PassDump.program(&lowered.lir_result, "after_arc");
 
     // Which function parameters never outlive their call, and the callables
     // built in their caller's frame for them (design.md "Frame Callables").
@@ -2797,12 +2803,13 @@ fn collectLayoutRequests(
 /// Select ABI roots for native object/archive/shared-library outputs.
 pub fn selectPlatformExportRoots(
     allocator: Allocator,
-    requests: []const checked.RootRequest,
+    requests: checked.RootRequestSubset,
 ) Allocator.Error![]checked.RootRequest {
     var selected = std.ArrayList(checked.RootRequest).empty;
     errdefer selected.deinit(allocator);
 
-    for (requests) |request| {
+    var candidates = requests.iterator();
+    while (candidates.next()) |request| {
         if (request.kind != .provided_export) continue;
         try selected.append(allocator, request);
     }

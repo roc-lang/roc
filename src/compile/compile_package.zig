@@ -303,16 +303,18 @@ pub fn buildCheckOwnerEnvs(
         }
     }
 
+    var available_views = try CheckedArtifact.DependencyViewIndex.init(allocator, &.{}, available_artifacts, &.{});
+    defer available_views.deinit(allocator);
     var seen_public_dependencies = std.AutoHashMap(CheckedArtifact.CheckedModuleDigest, void).init(allocator);
     defer seen_public_dependencies.deinit();
 
-    for (imported_artifacts) |imported_artifact| {
+    for (imported_artifacts) |*imported_artifact| {
         try appendCheckOwnerEnvPublicDependencies(
             allocator,
             &owner_envs,
-            available_artifacts,
+            &available_views,
             &seen_public_dependencies,
-            imported_artifact.view,
+            &imported_artifact.view,
         );
     }
 
@@ -322,23 +324,23 @@ pub fn buildCheckOwnerEnvs(
 fn appendCheckOwnerEnvPublicDependencies(
     allocator: Allocator,
     owner_envs: *std.ArrayList(*const ModuleEnv),
-    available_artifacts: []const CheckedArtifact.ImportedModuleView,
+    available_views: *const CheckedArtifact.DependencyViewIndex,
     seen_public_dependencies: *std.AutoHashMap(CheckedArtifact.CheckedModuleDigest, void),
-    view: CheckedArtifact.ImportedModuleView,
+    view: *const CheckedArtifact.ImportedModuleView,
 ) Allocator.Error!void {
     for (view.public_api_dependencies.type_owner_artifacts.items()) |dependency_key| {
         const entry = try seen_public_dependencies.getOrPut(dependency_key);
         if (entry.found_existing) continue;
         entry.value_ptr.* = {};
 
-        const dependency = availableArtifactByKey(available_artifacts, dependency_key) orelse {
+        const dependency = available_views.lookup(dependency_key) orelse {
             base.invariant("compile.typeCheckModule missing public API dependency artifact for imported module", .{});
         };
         try appendCheckOwnerEnvIfMissing(allocator, owner_envs, dependency.module_env);
         try appendCheckOwnerEnvPublicDependencies(
             allocator,
             owner_envs,
-            available_artifacts,
+            available_views,
             seen_public_dependencies,
             dependency,
         );
@@ -364,16 +366,6 @@ fn moduleEnvIdentitiesMatch(a: *const ModuleEnv, b: *const ModuleEnv) bool {
     const a_hash = a.contentIdentityHash() orelse return false;
     const b_hash = b.contentIdentityHash() orelse return false;
     return base.ModuleIdentity.eql(a_hash, b_hash);
-}
-
-fn availableArtifactByKey(
-    available_artifacts: []const CheckedArtifact.ImportedModuleView,
-    key: CheckedArtifact.ModuleId,
-) ?CheckedArtifact.ImportedModuleView {
-    for (available_artifacts) |artifact| {
-        if (std.mem.eql(u8, &artifact.key.bytes, &key.bytes)) return artifact;
-    }
-    return null;
 }
 
 /// Whether snapshot-tool canonicalization performs checking validation.
