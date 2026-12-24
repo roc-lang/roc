@@ -5,11 +5,26 @@ Format := [Default].{
 	encode_str : Str, U64 -> Try(U64, [])
 	encode_str = |value, state| Ok(state + value.count_utf8_bytes())
 
-	encode_tuple : U64, U64, (U64, (U64, (U64 -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])
-	encode_tuple = |state, _count, write| write(state, |items, write_item| write_item(items))
+	encode_tuple_start : U64, U64 -> Try({ container : {}, rest : U64 }, [])
+	encode_tuple_start = |state, _count| Ok({ container: {}, rest: state })
 
-	encode_dict : U64, U64, (U64, (U64, (U64 -> Try(U64, [])), (U64 -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])
-	encode_dict = |state, _count, write| write(state, |items, write_key, write_value| write_value(write_key(items)?))
+	encode_tuple_item : {}, U64 -> Try({ container : {}, rest : U64 }, [])
+	encode_tuple_item = |_, state| Ok({ container: {}, rest: state })
+
+	encode_tuple_end : {}, U64 -> Try(U64, [])
+	encode_tuple_end = |_, state| Ok(state)
+
+	encode_dict_start : U64, U64 -> Try({ container : {}, rest : U64 }, [])
+	encode_dict_start = |state, _count| Ok({ container: {}, rest: state })
+
+	encode_dict_entry : {}, U64 -> Try({ container : {}, rest : U64 }, [])
+	encode_dict_entry = |_, state| Ok({ container: {}, rest: state })
+
+	encode_dict_after_key : {}, U64 -> Try({ container : {}, rest : U64 }, [])
+	encode_dict_after_key = |_, state| Ok({ container: {}, rest: state })
+
+	encode_dict_end : {}, U64 -> Try(U64, [])
+	encode_dict_end = |_, state| Ok(state)
 
 	encode_key_start : Format, U64 -> Try(U64, [])
 	encode_key_start = |_, state| Ok(state)

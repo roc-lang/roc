@@ -4,9 +4,14 @@ Fmt := [F].{
     rename_field : Fmt, Str -> Str
     rename_field = |_, name| name
 
-    encode_record : U64, U64, (U64, (U64, Str, (U64 -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])
-    encode_record = |state, _, write_fields|
-        write_fields(state, |fs, _name, write_value| write_value(fs))
+    encode_record_start : U64, U64 -> Try({ container : {}, rest : U64 }, [])
+    encode_record_start = |state, _| Ok({ container: {}, rest: state })
+
+    encode_record_field : {}, U64, Str -> Try({ container : {}, rest : U64 }, [])
+    encode_record_field = |_, state, _name| Ok({ container: {}, rest: state })
+
+    encode_record_end : {}, U64 -> Try(U64, [])
+    encode_record_end = |_, state| Ok(state)
 
     encode_u64 : U64, U64 -> Try(U64, [])
     encode_u64 = |_value, state| Ok(state)

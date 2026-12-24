@@ -1,7 +1,7 @@
 //! Regression tests for https://github.com/roc-lang/roc/issues/13022.
 //!
 //! An alias of a nominal format type names that nominal type, so the format
-//! methods that generated codecs call (`encode_record`, `parse_record_start`,
+//! methods that generated codecs call (`encode_record_start`, `parse_record_start`,
 //! ...) resolve on the nominal type the alias names, exactly as they do when
 //! the format is written through the nominal type's own name.
 const TestEnv = @import("TestEnv.zig");
@@ -15,8 +15,14 @@ const internal_format_source =
     \\        encode_str : Str, U64 -> Try(U64, [])
     \\        encode_str = |_text, written| Ok(written + 1)
     \\
-    \\        encode_record : U64, U64, (U64, (U64, Str, (U64 -> Try(U64, err)) -> Try(U64, err)) -> Try(U64, err)) -> Try(U64, err)
-    \\        encode_record = |written, _fields, write_fields| write_fields(written, |current, _name, write_value| write_value(current))
+    \\        encode_record_start : U64, U64 -> Try({ container : {}, rest : U64 }, err)
+    \\        encode_record_start = |written, _fields| Ok({ container: {}, rest: written })
+    \\
+    \\        encode_record_field : {}, U64, Str -> Try({ container : {}, rest : U64 }, err)
+    \\        encode_record_field = |_, state, _name| Ok({ container: {}, rest: state })
+    \\
+    \\        encode_record_end : {}, U64 -> Try(U64, err)
+    \\        encode_record_end = |_, state| Ok(state)
     \\    }
     \\
     \\    count : a -> U64 where [a.encoder_for : Format -> (a, U64 -> Try(U64, []))]
@@ -30,7 +36,7 @@ const internal_format_source =
     \\}
 ;
 
-test "issue 13022: record encoder resolves encode_record through an imported alias of the format" {
+test "issue 13022: record encoder resolves the encode_record methods through an imported alias of the format" {
     var internal = try TestEnv.init("Internal", internal_format_source);
     defer internal.deinit();
     try internal.assertNoErrors();

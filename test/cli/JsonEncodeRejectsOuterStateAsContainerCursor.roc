@@ -3,19 +3,10 @@ JsonEncodeRejectsOuterStateAsContainerCursor :: [].{}
 BrokenRecord := { value : Str }.{
 	encoder_for : _
 	encoder_for = |encoding| |record, outer_state| {
-		Json.encode_record(
-			encoding,
-			outer_state,
-			1,
-			|container_state, write_field| {
-				_ = container_state
-				write_field(
-					outer_state,
-					"value",
-					|value_state| Json.encode_str(encoding, record.value, value_state),
-				)
-			},
-		)
+		started = Json.encode_record_start(encoding, outer_state, 1)?
+		field = Json.encode_record_field(encoding, outer_state, started.rest, "value")?
+		written = Json.encode_str(encoding, record.value, field.rest)?
+		Json.encode_record_end(encoding, field.container, written)
 	}
 }
 

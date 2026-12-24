@@ -1,6 +1,6 @@
 # `Blub.parse`'s where-clause requirement `a.parser_for` is made concrete by
 # the `==`, which relates `a` to `[Friendly]`. A tag union's parser needs a
-# `parse_tag_union` method that `Parser` lacks, so the requirement is rejected
+# `parse_tag_start` method that `Parser` lacks, so the requirement is rejected
 # and reported at the `==`. The requirement belongs to the call, not to the
 # `==`, so the `==` does not evaluate its operands, which would call a
 # `Blub.parse` that cannot run; running the program crashes at the `==`.

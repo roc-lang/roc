@@ -9,10 +9,25 @@ const format =
     \\    encode_u64 = |value, state| Ok(state + value)
     \\    encode_str : Str, U64 -> Try(U64, [])
     \\    encode_str = |value, state| Ok(state + value.count_utf8_bytes())
-    \\    encode_tuple : U64, U64, (U64, (U64, (U64 -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])
-    \\    encode_tuple = |state, _count, write| write(state, |items, write_item| write_item(items))
-    \\    encode_dict : U64, U64, (U64, (U64, (U64 -> Try(U64, [])), (U64 -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])
-    \\    encode_dict = |state, _count, write| write(state, |items, write_key, write_value| write_value(write_key(items)?))
+    \\    encode_tuple_start : U64, U64 -> Try({ container : {}, rest : U64 }, [])
+    \\    encode_tuple_start = |state, _count| Ok({ container: {}, rest: state })
+    \\
+    \\    encode_tuple_item : {}, U64 -> Try({ container : {}, rest : U64 }, [])
+    \\    encode_tuple_item = |_, state| Ok({ container: {}, rest: state })
+    \\
+    \\    encode_tuple_end : {}, U64 -> Try(U64, [])
+    \\    encode_tuple_end = |_, state| Ok(state)
+    \\    encode_dict_start : U64, U64 -> Try({ container : {}, rest : U64 }, [])
+    \\    encode_dict_start = |state, _count| Ok({ container: {}, rest: state })
+    \\
+    \\    encode_dict_entry : {}, U64 -> Try({ container : {}, rest : U64 }, [])
+    \\    encode_dict_entry = |_, state| Ok({ container: {}, rest: state })
+    \\
+    \\    encode_dict_after_key : {}, U64 -> Try({ container : {}, rest : U64 }, [])
+    \\    encode_dict_after_key = |_, state| Ok({ container: {}, rest: state })
+    \\
+    \\    encode_dict_end : {}, U64 -> Try(U64, [])
+    \\    encode_dict_end = |_, state| Ok(state)
     \\
 ;
 
@@ -70,8 +85,13 @@ test "issue 12919 - a validated gate does not admit another format without one" 
         \\Other := [Default].{
         \\    encode_u64 = Format.encode_u64
         \\    encode_str = Format.encode_str
-        \\    encode_tuple = Format.encode_tuple
-        \\    encode_dict = Format.encode_dict
+        \\    encode_tuple_start = Format.encode_tuple_start
+        \\    encode_tuple_item = Format.encode_tuple_item
+        \\    encode_tuple_end = Format.encode_tuple_end
+        \\    encode_dict_start = Format.encode_dict_start
+        \\    encode_dict_entry = Format.encode_dict_entry
+        \\    encode_dict_after_key = Format.encode_dict_after_key
+        \\    encode_dict_end = Format.encode_dict_end
         \\}
         \\expect {
         \\    Shape : Dict((U64, Str), Str)

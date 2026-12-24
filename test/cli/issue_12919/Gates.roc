@@ -8,14 +8,35 @@ Gates := [Count, Reject].{
 	encode_str : Str, U64 -> Try(U64, [Blocked])
 	encode_str = |value, state| Ok(state + value.count_utf8_bytes())
 
-	encode_tuple : U64, U64, (U64, (U64, (U64 -> Try(U64, [Blocked])) -> Try(U64, [Blocked])) -> Try(U64, [Blocked])) -> Try(U64, [Blocked])
-	encode_tuple = |state, _count, write| write(state, |items, write_item| write_item(items))
+	encode_tuple_start : U64, U64 -> Try({ container : {}, rest : U64 }, [Blocked])
+	encode_tuple_start = |state, _count| Ok({ container: {}, rest: state })
 
-	encode_record : U64, U64, (U64, (U64, Str, (U64 -> Try(U64, [Blocked])) -> Try(U64, [Blocked])) -> Try(U64, [Blocked])) -> Try(U64, [Blocked])
-	encode_record = |state, _count, write| write(state, |items, _name, write_item| write_item(items))
+	encode_tuple_item : {}, U64 -> Try({ container : {}, rest : U64 }, [Blocked])
+	encode_tuple_item = |_, state| Ok({ container: {}, rest: state })
 
-	encode_dict : U64, U64, (U64, (U64, (U64 -> Try(U64, [Blocked])), (U64 -> Try(U64, [Blocked])) -> Try(U64, [Blocked])) -> Try(U64, [Blocked])) -> Try(U64, [Blocked])
-	encode_dict = |state, _count, write| write(state, |items, write_key, write_value| write_value(write_key(items)?))
+	encode_tuple_end : {}, U64 -> Try(U64, [Blocked])
+	encode_tuple_end = |_, state| Ok(state)
+
+	encode_record_start : U64, U64 -> Try({ container : {}, rest : U64 }, [Blocked])
+	encode_record_start = |state, _count| Ok({ container: {}, rest: state })
+
+	encode_record_field : {}, U64, Str -> Try({ container : {}, rest : U64 }, [Blocked])
+	encode_record_field = |_, state, _name| Ok({ container: {}, rest: state })
+
+	encode_record_end : {}, U64 -> Try(U64, [Blocked])
+	encode_record_end = |_, state| Ok(state)
+
+	encode_dict_start : U64, U64 -> Try({ container : {}, rest : U64 }, [Blocked])
+	encode_dict_start = |state, _count| Ok({ container: {}, rest: state })
+
+	encode_dict_entry : {}, U64 -> Try({ container : {}, rest : U64 }, [Blocked])
+	encode_dict_entry = |_, state| Ok({ container: {}, rest: state })
+
+	encode_dict_after_key : {}, U64 -> Try({ container : {}, rest : U64 }, [Blocked])
+	encode_dict_after_key = |_, state| Ok({ container: {}, rest: state })
+
+	encode_dict_end : {}, U64 -> Try(U64, [Blocked])
+	encode_dict_end = |_, state| Ok(state)
 
 	encode_key_str : Gates, Str, U64 -> Try(U64, [Blocked])
 	encode_key_str = |_, value, state| Gates.encode_str(value, state)
@@ -73,11 +94,26 @@ Text := [Default].{
 	encode_u64 : U64, Str -> Try(Str, [])
 	encode_u64 = |_, state| Ok(state.concat("n"))
 
-	encode_tuple : Str, U64, (Str, (Str, (Str -> Try(Str, [])) -> Try(Str, [])) -> Try(Str, [])) -> Try(Str, [])
-	encode_tuple = |state, _count, write| write(state, |items, write_item| write_item(items))
+	encode_tuple_start : Str, U64 -> Try({ container : {}, rest : Str }, [])
+	encode_tuple_start = |state, _count| Ok({ container: {}, rest: state })
 
-	encode_dict : Str, U64, (Str, (Str, (Str -> Try(Str, [])), (Str -> Try(Str, [])) -> Try(Str, [])) -> Try(Str, [])) -> Try(Str, [])
-	encode_dict = |state, _count, write| write(state, |items, write_key, write_value| write_value(write_key(items)?))
+	encode_tuple_item : {}, Str -> Try({ container : {}, rest : Str }, [])
+	encode_tuple_item = |_, state| Ok({ container: {}, rest: state })
+
+	encode_tuple_end : {}, Str -> Try(Str, [])
+	encode_tuple_end = |_, state| Ok(state)
+
+	encode_dict_start : Str, U64 -> Try({ container : {}, rest : Str }, [])
+	encode_dict_start = |state, _count| Ok({ container: {}, rest: state })
+
+	encode_dict_entry : {}, Str -> Try({ container : {}, rest : Str }, [])
+	encode_dict_entry = |_, state| Ok({ container: {}, rest: state })
+
+	encode_dict_after_key : {}, Str -> Try({ container : {}, rest : Str }, [])
+	encode_dict_after_key = |_, state| Ok({ container: {}, rest: state })
+
+	encode_dict_end : {}, Str -> Try(Str, [])
+	encode_dict_end = |_, state| Ok(state)
 
 	encode_key_start : Text, Str -> Try(Str, [])
 	encode_key_start = |_, state| Ok(state.concat("|"))

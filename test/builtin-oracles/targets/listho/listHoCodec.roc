@@ -25,12 +25,14 @@ import OraclePolicy
 Input : { keys : List(U8), b : List(U8), spaces : List(U8), fail : U8 }
 
 Tape := [Tape].{
-	encode_list : List(Str), U64, (List(Str), (List(Str), (List(Str) -> Try(List(Str), [Rejected(U64)])) -> Try(List(Str), [Rejected(U64)])) -> Try(List(Str), [Rejected(U64)])) -> Try(List(Str), [Rejected(U64)])
-	encode_list = |state, count, write_items| {
-		started = state.append("list ${count.to_str()}")
-		finished = write_items(started, |container, encode_value| encode_value(container.append("item")))?
-		Ok(finished.append("end"))
-	}
+	encode_list_start : List(Str), U64 -> Try({ container : {}, rest : List(Str) }, [Rejected(U64)])
+	encode_list_start = |state, count| Ok({ container: {}, rest: state.append("list ${count.to_str()}") })
+
+	encode_list_item : {}, List(Str) -> Try({ container : {}, rest : List(Str) }, [Rejected(U64)])
+	encode_list_item = |_, state| Ok({ container: {}, rest: state.append("item") })
+
+	encode_list_end : {}, List(Str) -> Try(List(Str), [Rejected(U64)])
+	encode_list_end = |_, state| Ok(state.append("end"))
 
 	encode_u64 : U64, List(Str) -> Try(List(Str), [Rejected(U64)])
 	encode_u64 = |value, state| {

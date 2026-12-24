@@ -8,7 +8,7 @@ import Fmt
 
 # https://github.com/roc-lang/roc/issues/13081
 # Encoding more items must grow the unique buffer geometrically, not copy it
-# per callback. Runtime input prevents compile-time evaluation of the encodes.
+# per element. Runtime input prevents compile-time evaluation of the encodes.
 run! : Str => Str
 run! = |input| {
     seed = input.count_utf8_bytes()

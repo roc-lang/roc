@@ -15,7 +15,6 @@ pub const tests = regression_cases ++
     underEachStrategy(imported_top_level_nominal_record_destructure_read_from_method) ++
     underEachStrategy(field_name_used_as_function_value) ++
     underEachStrategy(field_names_intrinsics_used_as_function_values) ++
-    underEachStrategy(parse_tag_union_spec_parse_used_as_function_value) ++
     underEachStrategy(polymorphic_constant_of_lambdas_read_in_format_method) ++
     underEachStrategy(polymorphic_constant_of_procedures_read_in_format_method) ++
     underEachStrategy(polymorphic_constant_calling_field_names_ops_read_in_format_method) ++
@@ -30,12 +29,7 @@ pub const tests = regression_cases ++
     underEachStrategy(format_carries_field_names_iter_wrapper) ++
     underEachStrategy(field_names_wrappers_stored_and_never_called) ++
     underEachStrategy(field_names_wrappers_in_constant_never_called) ++
-    underEachStrategy(format_carries_parse_tag_union_spec_parse) ++
-    underEachStrategy(parse_tag_union_spec_parse_in_constant_read_in_format_method) ++
-    underEachStrategy(parse_tag_union_spec_parse_stored_and_never_called) ++
     underEachStrategy(open_row_field_names_function_value) ++
-    underEachStrategy(open_row_parse_tag_union_spec_function_value) ++
-    underEachStrategy(root_returning_parse_tag_union_spec_parse_list) ++
     underEachStrategy(root_returning_open_row_field_names_list) ++
     underEachStrategy(match_closed_var_widens_into_try) ++
     underEachStrategy(match_closed_var_in_branch_widens_into_try) ++
@@ -223,96 +217,6 @@ const field_names_intrinsics_used_as_function_values: TestCase = .{
     \\main = parse("point-free")
     ,
     .expected = .{ .inspect_str = "Ok({ foo_bar: \"point-free\" })" },
-};
-
-// `ParseTagUnionSpec.parse` passed as a function value: its wrapper body
-// generates the payload parsers under the codec contract its specialization
-// inherits from the format method that used it.
-const parse_tag_union_spec_parse_used_as_function_value: TestCase = .{
-    .name = "ParseTagUnionSpec.parse passed as a function value in a custom format's parse_tag_union",
-    .source_kind = .module,
-    .source =
-    \\apply2 = |f, a, b| f(a, b)
-    \\
-    \\Format := [Default].{
-    \\    parse_str : Format, State -> Try({ value : Str, rest : State }, [MissingRequired])
-    \\    parse_str = |_, state|
-    \\        match state {
-    \\            FieldValue(value) => Ok({ value, rest: Done })
-    \\            _ => Err(MissingRequired)
-    \\        }
-    \\
-    \\    parse_record_start : Format, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [MissingRequired])
-    \\    parse_record_start = |_, state| Ok(Uncounted(state))
-    \\
-    \\    parse_record_field : Format,
-    \\    Encoding.FieldName.FieldNames(_shape),
-    \\    State -> Try(
-    \\        [
-    \\            Field({ field : Encoding.FieldName(_shape), rest : State }),
-    \\            TryField({ name : Str, rest : State }),
-    \\            TryFieldCaseless({ name : Str, rest : State }),
-    \\            Continue(State),
-    \\            Done(State),
-    \\        ],
-    \\        [MissingRequired],
-    \\    )
-    \\    parse_record_field = |_, _, state|
-    \\        match state {
-    \\            FieldValue(_) => Ok(TryField({ name: "foo!", rest: state }))
-    \\            Done => Ok(Done(state))
-    \\            Tag(_) => Err(MissingRequired)
-    \\        }
-    \\
-    \\    parse_record_after_field : Format, State -> Try([Continue(State), Done(State)], [MissingRequired])
-    \\    parse_record_after_field = |_, state| Ok(Continue(state))
-    \\
-    \\    skip_record_field : Format, State -> Try(State, [MissingRequired])
-    \\    skip_record_field = |_, _| Ok(Done)
-    \\
-    \\    missing_field : Format, Str -> [MissingRequired]
-    \\    missing_field = |_, _| MissingRequired
-    \\
-    \\    rename_field : Format, Str -> Str
-    \\    rename_field = |_, name| name.concat("!")
-    \\
-    \\    parse_tag_union = |format, spec, state|
-    \\        match state {
-    \\            Tag(tag_name) => {
-    \\                apply2(Encoding.ParseTagUnionSpec.parse,
-    \\                    spec,
-    \\                    {
-    \\                        tag: tag_name,
-    \\                        encoding: format,
-    \\                        state: State.FieldValue("payload"),
-    \\                        start_payloads: |payload_state, _count| Ok(payload_state),
-    \\                        next_payload: |payload_state, _index, _count| Ok(payload_state),
-    \\                        finish_payloads: |payload_state, _count| Ok(payload_state),
-    \\                        missing: MissingRequired,
-    \\                    },
-    \\                )
-    \\            }
-    \\            _ => Err(MissingRequired)
-    \\        }
-    \\}
-    \\
-    \\State := [Tag(Str), FieldValue(Str), Done]
-    \\
-    \\parse : Str -> Try(a, [MissingRequired])
-    \\    where [
-    \\        a.parser_for : Format -> (State -> Try({ value : a, rest : State }, [MissingRequired])),
-    \\    ]
-    \\parse = |input| {
-    \\    Shape : a
-    \\    parse_shape = Shape.parser_for(Format.Default)
-    \\    parsed = parse_shape(State.Tag(input))?
-    \\    Ok(parsed.value)
-    \\}
-    \\
-    \\main : Try([One({ foo : Str }), Two], [MissingRequired])
-    \\main = parse("One")
-    ,
-    .expected = .{ .inspect_str = "Ok(One({ foo: \"payload\" }))" },
 };
 
 // Regression for T-rowjoin / elemsIterPipeline: a match-closed variable carries
@@ -3422,197 +3326,8 @@ const field_names_wrappers_in_constant_never_called: TestCase = .{
     .expected = .{ .inspect_str = "2" },
 };
 
-// A ParseTagUnionSpec over a closed tag union is the generated representation,
-// which holds the payload parsers the derived parser built, so
-// ParseTagUnionSpec.parse needs no codec contract (design.md "Codec
-// Representations"). Each case below once lowered ParseTagUnionSpec.parse
-// outside the contract that supplied its payload parsers: in an expect body,
-// in a constant's own evaluation, or over a shape no parser produces.
-const format_carries_parse_tag_union_spec_parse: TestCase = .{
-    .name = "a format value carrying ParseTagUnionSpec.parse into its parse_tag_union",
-    .source_kind = .module,
-    .source =
-    \\
-    \\Format(s) := [Default((Encoding.ParseTagUnionSpec(s, Format(s), State, [MissingRequired]), { tag : Str, encoding : Format(s), state : State, start_payloads : State, U64 -> Try(State, [MissingRequired]), next_payload : State, U64, U64 -> Try(State, [MissingRequired]), finish_payloads : State, U64 -> Try(State, [MissingRequired]), missing : [MissingRequired] } -> Try({ value : s, rest : State }, [MissingRequired])))].{
-    \\    parse_str : Format(s), State -> Try({ value : Str, rest : State }, [MissingRequired])
-    \\    parse_str = |_, state|
-    \\        match state {
-    \\            FieldValue(value) => Ok({ value, rest: Done })
-    \\            _ => Err(MissingRequired)
-    \\        }
-    \\
-    \\    parse_record_start : Format(s), State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [MissingRequired])
-    \\    parse_record_start = |_, state| Ok(Uncounted(state))
-    \\
-    \\    parse_record_field : Format(s),
-    \\    Encoding.FieldName.FieldNames(_shape),
-    \\    State -> Try(
-    \\        [
-    \\            Field({ field : Encoding.FieldName(_shape), rest : State }),
-    \\            TryField({ name : Str, rest : State }),
-    \\            TryFieldCaseless({ name : Str, rest : State }),
-    \\            Continue(State),
-    \\            Done(State),
-    \\        ],
-    \\        [MissingRequired],
-    \\    )
-    \\    parse_record_field = |_, _, state|
-    \\        match state {
-    \\            FieldValue(_) => Ok(TryField({ name: "foo!", rest: state }))
-    \\            Done => Ok(Done(state))
-    \\            Tag(_) => Err(MissingRequired)
-    \\        }
-    \\
-    \\    parse_record_after_field : Format(s), State -> Try([Continue(State), Done(State)], [MissingRequired])
-    \\    parse_record_after_field = |_, state| Ok(Continue(state))
-    \\
-    \\    skip_record_field : Format(s), State -> Try(State, [MissingRequired])
-    \\    skip_record_field = |_, _| Ok(Done)
-    \\
-    \\    missing_field : Format(s), Str -> [MissingRequired]
-    \\    missing_field = |_, _| MissingRequired
-    \\
-    \\    rename_field : Format(s), Str -> Str
-    \\    rename_field = |_, name| name.concat("!")
-    \\
-    \\    parse_tag_union : Format(a), Encoding.ParseTagUnionSpec(a, Format(a), State, [MissingRequired]), State -> Try({ value : a, rest : State }, [MissingRequired])
-    \\    parse_tag_union = |format, spec, state|
-    \\        match state {
-    \\            Tag(tag_name) => {
-    \\                match format { Default(p) => p(spec, {
-    \\                        tag: tag_name,
-    \\                        encoding: format,
-    \\                        state: State.FieldValue("payload"),
-    \\                        start_payloads: |payload_state, _count| Ok(payload_state),
-    \\                        next_payload: |payload_state, _index, _count| Ok(payload_state),
-    \\                        finish_payloads: |payload_state, _count| Ok(payload_state),
-    \\                        missing: MissingRequired,
-    \\                    }) }
-    \\            }
-    \\            _ => Err(MissingRequired)
-    \\        }
-    \\}
-    \\
-    \\State := [Tag(Str), FieldValue(Str), Done]
-    \\
-    \\parse : fmt, Str -> Try(a, [MissingRequired])
-    \\    where [
-    \\        a.parser_for : fmt -> (State -> Try({ value : a, rest : State }, [MissingRequired])),
-    \\    ]
-    \\parse = |format, input| {
-    \\    Shape : a
-    \\    parse_shape = Shape.parser_for(format)
-    \\    parsed = parse_shape(State.Tag(input))?
-    \\    Ok(parsed.value)
-    \\}
-    \\
-    \\main : Try([One({ foo : Str }), Two], [MissingRequired])
-    \\main = parse(Format.Default(Encoding.ParseTagUnionSpec.parse), "One")
-    ,
-    .expected = .{ .inspect_str = "Ok(One({ foo: \"payload\" }))" },
-};
-
-const parse_tag_union_spec_parse_in_constant_read_in_format_method: TestCase = .{
-    .name = "ParseTagUnionSpec.parse in a top-level constant list called inside a custom format",
-    .source_kind = .module,
-    .source =
-    \\ps = [Encoding.ParseTagUnionSpec.parse]
-    \\
-    \\Format := [Default].{
-    \\    parse_str : Format, State -> Try({ value : Str, rest : State }, [MissingRequired])
-    \\    parse_str = |_, state|
-    \\        match state {
-    \\            FieldValue(value) => Ok({ value, rest: Done })
-    \\            _ => Err(MissingRequired)
-    \\        }
-    \\
-    \\    parse_record_start : Format, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [MissingRequired])
-    \\    parse_record_start = |_, state| Ok(Uncounted(state))
-    \\
-    \\    parse_record_field : Format,
-    \\    Encoding.FieldName.FieldNames(_shape),
-    \\    State -> Try(
-    \\        [
-    \\            Field({ field : Encoding.FieldName(_shape), rest : State }),
-    \\            TryField({ name : Str, rest : State }),
-    \\            TryFieldCaseless({ name : Str, rest : State }),
-    \\            Continue(State),
-    \\            Done(State),
-    \\        ],
-    \\        [MissingRequired],
-    \\    )
-    \\    parse_record_field = |_, _, state|
-    \\        match state {
-    \\            FieldValue(_) => Ok(TryField({ name: "foo!", rest: state }))
-    \\            Done => Ok(Done(state))
-    \\            Tag(_) => Err(MissingRequired)
-    \\        }
-    \\
-    \\    parse_record_after_field : Format, State -> Try([Continue(State), Done(State)], [MissingRequired])
-    \\    parse_record_after_field = |_, state| Ok(Continue(state))
-    \\
-    \\    skip_record_field : Format, State -> Try(State, [MissingRequired])
-    \\    skip_record_field = |_, _| Ok(Done)
-    \\
-    \\    missing_field : Format, Str -> [MissingRequired]
-    \\    missing_field = |_, _| MissingRequired
-    \\
-    \\    rename_field : Format, Str -> Str
-    \\    rename_field = |_, name| name.concat("!")
-    \\
-    \\    parse_tag_union = |format, spec, state|
-    \\        match state {
-    \\            Tag(tag_name) => {
-    \\                match ps.first() { Ok(p) => p(spec, {
-    \\                        tag: tag_name,
-    \\                        encoding: format,
-    \\                        state: State.FieldValue("payload"),
-    \\                        start_payloads: |payload_state, _count| Ok(payload_state),
-    \\                        next_payload: |payload_state, _index, _count| Ok(payload_state),
-    \\                        finish_payloads: |payload_state, _count| Ok(payload_state),
-    \\                        missing: MissingRequired,
-    \\                    })
-    \\                    Err(_) => Err(MissingRequired) }
-    \\            }
-    \\            _ => Err(MissingRequired)
-    \\        }
-    \\}
-    \\
-    \\State := [Tag(Str), FieldValue(Str), Done]
-    \\
-    \\parse : fmt, Str -> Try(a, [MissingRequired])
-    \\    where [
-    \\        a.parser_for : fmt -> (State -> Try({ value : a, rest : State }, [MissingRequired])),
-    \\    ]
-    \\parse = |format, input| {
-    \\    Shape : a
-    \\    parse_shape = Shape.parser_for(format)
-    \\    parsed = parse_shape(State.Tag(input))?
-    \\    Ok(parsed.value)
-    \\}
-    \\
-    \\main : Try([One({ foo : Str }), Two], [MissingRequired])
-    \\main = parse(Format.Default, "One")
-    ,
-    .expected = .{ .inspect_str = "Ok(One({ foo: \"payload\" }))" },
-};
-
-const parse_tag_union_spec_parse_stored_and_never_called: TestCase = .{
-    .name = "ParseTagUnionSpec.parse stored in lists and never called",
-    .source_kind = .module,
-    .source =
-    \\parsers = [Encoding.ParseTagUnionSpec.parse]
-    \\
-    \\main = {
-    \\    local = [Encoding.ParseTagUnionSpec.parse]
-    \\    parsers.len() + local.len()
-    \\}
-    ,
-    .expected = .{ .inspect_str = "2" },
-};
-
-// An open-row codec shape (`{ foo_bar : Str, ..r }` or `[One, ..r]`) whose row
-// extension finalizes to empty at relation freeze must receive its generated
+// An open-row codec shape (`{ foo_bar : Str, ..r }`) whose row extension
+// finalizes to empty at relation freeze must receive its generated
 // representation before `freezeRelations`, agreeing with callees instantiated
 // at the sealed empty row.
 const open_row_field_names_function_value: TestCase = .{
@@ -3634,41 +3349,10 @@ const open_row_field_names_function_value: TestCase = .{
     .expected = .{ .inspect_str = "\"ok\"" },
 };
 
-const open_row_parse_tag_union_spec_function_value: TestCase = .{
-    .name = "open-row ParseTagUnionSpec function value stored and rebound across closure",
-    .source_kind = .module,
-    .source =
-    \\Format := [Default]
-    \\State := [S]
-    \\
-    \\f : Encoding.ParseTagUnionSpec([One, ..r], Format, State, [Err]), Format, State -> U64
-    \\f = |_, _, _| 0
-    \\
-    \\main = match [f].first() {
-    \\    Ok(cb) => {
-    \\        g = |_| cb
-    \\        _ = g({})
-    \\        "ok"
-    \\    }
-    \\    Err(_) => "err"
-    \\}
-    ,
-    .expected = .{ .inspect_str = "\"ok\"" },
-};
-
 // A root procedure's context-free signature (`lowerContextFreeSpecializationType`)
-// can hold a codec type whose shape closes at freeze (`ParseTagUnionSpec(a, ...)`
-// or `FieldNames({ foo_bar : Str, ..r })`) and must materialize pending codec
-// views before `freezeRelations` to match its body.
-const root_returning_parse_tag_union_spec_parse_list: TestCase = .{
-    .name = "root returning list of ParseTagUnionSpec.parse",
-    .source_kind = .module,
-    .source =
-    \\main = [Encoding.ParseTagUnionSpec.parse]
-    ,
-    .expected = .{ .inspect_str = "[<function>]" },
-};
-
+// can hold a codec type whose shape closes at freeze (`FieldNames({ foo_bar : Str, ..r })`)
+// and must materialize pending codec views before `freezeRelations` to match its
+// body.
 const root_returning_open_row_field_names_list: TestCase = .{
     .name = "root returning list of open-row FieldNames function",
     .source_kind = .module,
@@ -4343,22 +4027,20 @@ const generic_nested_structural_tuple_and_tag_key_codec: TestCase = .{
     \\    parse_key_start : Counted, State -> Try(State, [Bad, MissingRequiredField(Str)])
     \\    parse_key_start = |_, state| Ok(state)
     \\
-    \\    parse_tag_union : Counted, Encoding.ParseTagUnionSpec(a, Counted, State, [Bad, MissingRequiredField(Str)]), State -> Try({ value : a, rest : State }, [Bad, MissingRequiredField(Str)])
-    \\    parse_tag_union = |format, spec, state| {
+    \\    parse_tag_start : Counted, State -> Try({ tag : Str, container : {}, rest : State }, [Bad, MissingRequiredField(Str)])
+    \\    parse_tag_start = |_, state| {
     \\        parts = take_token(state)?
-    \\        Encoding.ParseTagUnionSpec.parse(
-    \\            spec,
-    \\            {
-    \\                tag: parts.value,
-    \\                encoding: format,
-    \\                state: parts.rest,
-    \\                start_payloads: |payload_state, _count| Ok(payload_state),
-    \\                next_payload: |payload_state, _index, _count| Ok(payload_state),
-    \\                finish_payloads: |payload_state, _count| Ok(payload_state),
-    \\                missing: Bad,
-    \\            },
-    \\        )
+    \\        Ok({ tag: parts.value, container: {}, rest: parts.rest })
     \\    }
+    \\
+    \\    parse_tag_payload : Counted, {}, State, U64, U64 -> Try(State, [Bad, MissingRequiredField(Str)])
+    \\    parse_tag_payload = |_, _, state, _, _| Ok(state)
+    \\
+    \\    parse_tag_end : Counted, {}, State, U64 -> Try(State, [Bad, MissingRequiredField(Str)])
+    \\    parse_tag_end = |_, _, state, _| Ok(state)
+    \\
+    \\    unknown_tag : Counted, Str -> [Bad, MissingRequiredField(Str)]
+    \\    unknown_tag = |_, _| Bad
     \\}
     \\
     \\State := { raw : Str }
@@ -4551,22 +4233,20 @@ const cross_module_generic_through_alias_codec: TestCase = .{
             \\    parse_key_start : Counted, State -> Try(State, [Bad, MissingRequiredField(Str)])
             \\    parse_key_start = |_, state| Ok(state)
             \\
-            \\    parse_tag_union : Counted, Encoding.ParseTagUnionSpec(a, Counted, State, [Bad, MissingRequiredField(Str)]), State -> Try({ value : a, rest : State }, [Bad, MissingRequiredField(Str)])
-            \\    parse_tag_union = |format, spec, state| {
+            \\    parse_tag_start : Counted, State -> Try({ tag : Str, container : {}, rest : State }, [Bad, MissingRequiredField(Str)])
+            \\    parse_tag_start = |_, state| {
             \\        parts = State.take_token(state)?
-            \\        Encoding.ParseTagUnionSpec.parse(
-            \\            spec,
-            \\            {
-            \\                tag: parts.value,
-            \\                encoding: format,
-            \\                state: parts.rest,
-            \\                start_payloads: |payload_state, _count| Ok(payload_state),
-            \\                next_payload: |payload_state, _index, _count| Ok(payload_state),
-            \\                finish_payloads: |payload_state, _count| Ok(payload_state),
-            \\                missing: Bad,
-            \\            },
-            \\        )
+            \\        Ok({ tag: parts.value, container: {}, rest: parts.rest })
             \\    }
+            \\
+            \\    parse_tag_payload : Counted, {}, State, U64, U64 -> Try(State, [Bad, MissingRequiredField(Str)])
+            \\    parse_tag_payload = |_, _, state, _, _| Ok(state)
+            \\
+            \\    parse_tag_end : Counted, {}, State, U64 -> Try(State, [Bad, MissingRequiredField(Str)])
+            \\    parse_tag_end = |_, _, state, _| Ok(state)
+            \\
+            \\    unknown_tag : Counted, Str -> [Bad, MissingRequiredField(Str)]
+            \\    unknown_tag = |_, _| Bad
             \\}
             ,
         },

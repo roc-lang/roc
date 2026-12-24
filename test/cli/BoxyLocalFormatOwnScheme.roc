@@ -16,8 +16,14 @@ make_rec_first = |_x| {
 		rename_field : LocalFormat, Str -> Str
 		rename_field = |_, name| name
 
-		encode_record : Rec, U64, (Rec, (Rec, Str, (Rec -> Try(Rec, [])) -> Try(Rec, [])) -> Try(Rec, [])) -> Try(Rec, [])
-		encode_record = |state, _, write_fields| write_fields(state, |field_state, _name, write_value| write_value(field_state))
+		encode_record_start : Rec, U64 -> Try({ container : {}, rest : Rec }, [])
+		encode_record_start = |state, _| Ok({ container: {}, rest: state })
+
+		encode_record_field : {}, Rec, Str -> Try({ container : {}, rest : Rec }, [])
+		encode_record_field = |_, state, _name| Ok({ container: {}, rest: state })
+
+		encode_record_end : {}, Rec -> Try(Rec, [])
+		encode_record_end = |_, state| Ok(state)
 
 		encode_str : Str, Rec -> Try(Rec, [])
 		encode_str = |value, state| {
@@ -61,8 +67,14 @@ make_cnt_first = |_x| {
 		rename_field : LocalFormat, Str -> Str
 		rename_field = |_, name| name
 
-		encode_record : Rec, U64, (Rec, (Rec, Str, (Rec -> Try(Rec, [])) -> Try(Rec, [])) -> Try(Rec, [])) -> Try(Rec, [])
-		encode_record = |state, _, write_fields| write_fields(state, |field_state, _name, write_value| write_value(field_state))
+		encode_record_start : Rec, U64 -> Try({ container : {}, rest : Rec }, [])
+		encode_record_start = |state, _| Ok({ container: {}, rest: state })
+
+		encode_record_field : {}, Rec, Str -> Try({ container : {}, rest : Rec }, [])
+		encode_record_field = |_, state, _name| Ok({ container: {}, rest: state })
+
+		encode_record_end : {}, Rec -> Try(Rec, [])
+		encode_record_end = |_, state| Ok(state)
 
 		encode_str : Str, Rec -> Try(Rec, [])
 		encode_str = |value, state| {

@@ -40,20 +40,21 @@ Format := [Default].{
 	rename_field : Format, Str -> Str
 	rename_field = |_, name| name
 
-	parse_tag_union : Format, Encoding.ParseTagUnionSpec(a, Format, State, [MissingRequired]), State -> Try({ value : a, rest : State }, [MissingRequired])
-	parse_tag_union = |format, spec, state|
+	parse_tag_start : Format, State -> Try({ tag : Str, container : {}, rest : State }, [MissingRequired])
+	parse_tag_start = |_, state|
 		match state {
-			Tag(tag_name) => Encoding.ParseTagUnionSpec.parse(spec, {
-				tag: tag_name,
-				encoding: format,
-				state: State.FieldValue("payload"),
-				start_payloads: |payload_state, _count| Ok(payload_state),
-				next_payload: |payload_state, _index, _count| Ok(payload_state),
-				finish_payloads: |payload_state, _count| Ok(payload_state),
-				missing: MissingRequired,
-			})
+			Tag(tag) => Ok({ tag, container: {}, rest: State.FieldValue("payload") })
 			_ => Err(MissingRequired)
 		}
+
+	parse_tag_payload : Format, {}, State, U64, U64 -> Try(State, [MissingRequired])
+	parse_tag_payload = |_, _, state, _, _| Ok(state)
+
+	parse_tag_end : Format, {}, State, U64 -> Try(State, [MissingRequired])
+	parse_tag_end = |_, _, state, _| Ok(state)
+
+	unknown_tag : Format, Str -> [MissingRequired]
+	unknown_tag = |_, _| MissingRequired
 }
 
 State := [Tag(Str), FieldValue(Str), Done]

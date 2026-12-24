@@ -22,8 +22,14 @@ test "issue 11004: structural encoder for a record with an optional field lowers
         \\    rename_field : Attrs, Str -> Str
         \\    rename_field = |_, _| crash "rename_field not implemented"
         \\
-        \\    encode_record : State, U64, (State, (State, Str, (State -> Try(State, [])) -> Try(State, [])) -> Try(State, [])) -> Try(State, [])
-        \\    encode_record = |_, _, _| crash "encode_record not implemented"
+        \\    encode_record_start : State, U64 -> Try({ container : {}, rest : State }, [])
+        \\    encode_record_start = |_, _| crash "encode_record_start not implemented"
+        \\
+        \\    encode_record_field : {}, State, Str -> Try({ container : {}, rest : State }, [])
+        \\    encode_record_field = |_, _, _| crash "encode_record_field not implemented"
+        \\
+        \\    encode_record_end : {}, State -> Try(State, [])
+        \\    encode_record_end = |_, _| crash "encode_record_end not implemented"
         \\
         \\    encode_str : Str, State -> Try(State, [])
         \\    encode_str = |_, _| crash "encode_str not implemented"

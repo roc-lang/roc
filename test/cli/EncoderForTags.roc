@@ -1,15 +1,18 @@
 EncoderForTags :: [].{}
 
 Format := [Default].{
-	encode_tag : List(Str), Str, U64, (List(Str), (List(Str), (List(Str) -> Try(List(Str), [])) -> Try(List(Str), [])) -> Try(List(Str), [])) -> Try(List(Str), [])
-	encode_tag = |state, name, count, write_payloads| {
+	encode_tag_start : List(Str), Str, U64 -> Try({ container : {}, rest : List(Str) }, [])
+	encode_tag_start = |state, name, count| {
 		count_text = if count == 2 "two" else "other"
 		started = List.append(List.append(List.append(state, "tag"), name), count_text)
-		write_payloads(
-			started,
-			|payload_state, write_value| write_value(List.append(payload_state, "payload")),
-		)
+		Ok({ container: {}, rest: started })
 	}
+
+	encode_tag_payload : {}, List(Str) -> Try({ container : {}, rest : List(Str) }, [])
+	encode_tag_payload = |_, state| Ok({ container: {}, rest: List.append(state, "payload") })
+
+	encode_tag_end : {}, List(Str) -> Try(List(Str), [])
+	encode_tag_end = |_, state| Ok(state)
 
 	encode_str : Str, List(Str) -> Try(List(Str), [])
 	encode_str = |_, state| Ok(List.append(state, "str"))

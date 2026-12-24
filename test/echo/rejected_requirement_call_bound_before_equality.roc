@@ -1,6 +1,6 @@
 # `Blub.parse`'s where-clause requirement `a.parser_for` is made concrete by
 # the later `==`, which relates `a` to `[Friendly]` and reports the rejected
-# requirement (a tag union's parser needs `Parser.parse_tag_union`). The call
+# requirement (a tag union's parser needs `Parser.parse_tag_start`). The call
 # bound to `r` runs first, in source order, and crashes at the dispatch that
 # cannot run, in every lowering mode; it is not evaluated at compile time.
 main! = |_args| {

@@ -24,81 +24,70 @@ NodeValue := [
 	encode_bool : Bool, NodeValue -> Try(NodeValue, [])
 	encode_bool = |b, _state| Ok(NvBool(b))
 
-	encode_tag :
-		NodeValue,
-		Str,
-		U64,
-		(NodeValue, (NodeValue, (NodeValue -> Try(NodeValue, err)) -> Try(NodeValue, err)) -> Try(NodeValue, err)) -> Try(NodeValue, err)
-	encode_tag = |state, name, count, write_payloads|
+	## A container's parts so far. `open` says whether the state holds the
+	## encoding of a part the container does not have yet.
+	Parts : { items : List(NodeValue), open : Bool }
+
+	next_part : Parts, NodeValue -> { container : Parts, rest : NodeValue }
+	next_part = |parts, state| {
+		container: { items: NodeValue.all_parts(parts, state), open: True },
+		rest: NodeValue.format,
+	}
+
+	all_parts : Parts, NodeValue -> List(NodeValue)
+	all_parts = |{ items, open }, state| if open List.append(items, state) else items
+
+	encode_tag_start : NodeValue, Str, U64 -> Try({ container : { parts : Parts, count : U64 }, rest : NodeValue }, err)
+	encode_tag_start = |state, name, count| Ok({
+		container: { parts: { items: [], open: False }, count },
+		rest: match NodeValue.encode_str(name, state) {
+				Ok(encoded) => encoded
+			},
+	})
+
+	encode_tag_payload : { parts : Parts, count : U64 }, NodeValue -> Try({ container : { parts : Parts, count : U64 }, rest : NodeValue }, err)
+	encode_tag_payload = |{ parts, count }, state| {
+		next = NodeValue.next_part(parts, state)
+		Ok({ container: { parts: next.container, count }, rest: next.rest })
+	}
+
+	encode_tag_end : { parts : Parts, count : U64 }, NodeValue -> Try(NodeValue, err)
+	encode_tag_end = |{ parts, count }, state| {
 		if count == 0 {
-			NodeValue.encode_str(name, state)
+			Ok(state)
+		} else if count == 1 {
+			Ok(NvList([state]))
 		} else {
-			NodeValue.encode_record(
-				state,
-				1,
-				|record_state, write_field|
-					write_field(
-						record_state,
-						name,
-						|payload_state|
-							if count == 1 {
-								write_payloads(payload_state, |item_state, write_value| write_value(item_state))
-							} else {
-								NodeValue.encode_tuple(payload_state, count, write_payloads)
-							},
-					),
-			)
+			Ok(NvList([NvList(NodeValue.all_parts(parts, state))]))
 		}
-
-	encode_record :
-		NodeValue,
-		U64,
-		(NodeValue, (NodeValue, Str, (NodeValue -> Try(NodeValue, err)) -> Try(NodeValue, err)) -> Try(NodeValue, err)) -> Try(NodeValue, err)
-	encode_record = |_state, _, write_fields| {
-		write_fields(
-			NvList([]),
-			|field_state, _name, write_value| {
-				items =
-					match field_state {
-						NvList(values) => values
-						_ => {
-							crash "NodeValue.encode_record received a non-list accumulator"
-						}
-					}
-				encoded = write_value(NodeValue.format)?
-				Ok(NvList(List.append(items, encoded)))
-			},
-		)
 	}
 
-	encode_tuple :
-		NodeValue,
-		U64,
-		(NodeValue, (NodeValue, (NodeValue -> Try(NodeValue, err)) -> Try(NodeValue, err)) -> Try(NodeValue, err)) -> Try(NodeValue, err)
-	encode_tuple = |_state, _, write_elements| {
-		write_elements(
-			NvList([]),
-			|element_state, write_value| {
-				items =
-					match element_state {
-						NvList(values) => values
-						_ => {
-							crash "NodeValue.encode_tuple received a non-list accumulator"
-						}
-					}
-				encoded = write_value(NodeValue.format)?
-				Ok(NvList(List.append(items, encoded)))
-			},
-		)
-	}
+	encode_record_start : NodeValue, U64 -> Try({ container : Parts, rest : NodeValue }, err)
+	encode_record_start = |state, _| Ok({ container: { items: [], open: False }, rest: state })
 
-	encode_list :
-		NodeValue,
-		U64,
-		(NodeValue, (NodeValue, (NodeValue -> Try(NodeValue, err)) -> Try(NodeValue, err)) -> Try(NodeValue, err)) -> Try(NodeValue, err)
-	encode_list = |state, count, write_elements| {
-		NodeValue.encode_tuple(state, count, write_elements)
-	}
+	encode_record_field : Parts, NodeValue, Str -> Try({ container : Parts, rest : NodeValue }, err)
+	encode_record_field = |parts, state, _name| Ok(NodeValue.next_part(parts, state))
+
+	encode_record_end : Parts, NodeValue -> Try(NodeValue, err)
+	encode_record_end = |parts, state| Ok(NvList(NodeValue.all_parts(parts, state)))
+
+	encode_tuple_start : NodeValue, U64 -> Try({ container : Parts, rest : NodeValue }, err)
+	encode_tuple_start = |state, _| Ok({ container: { items: [], open: False }, rest: state })
+
+	encode_tuple_item : Parts, NodeValue -> Try({ container : Parts, rest : NodeValue }, err)
+	encode_tuple_item = |parts, state| Ok(NodeValue.next_part(parts, state))
+
+	encode_tuple_end : Parts, NodeValue -> Try(NodeValue, err)
+	encode_tuple_end = |parts, state| Ok(NvList(NodeValue.all_parts(parts, state)))
+
+	encode_list_start : NodeValue, U64 -> Try({ container : Parts, rest : NodeValue }, err)
+	encode_list_start = |state, count| NodeValue.encode_tuple_start(state, count)
+
+	encode_list_item : Parts, NodeValue -> Try({ container : Parts, rest : NodeValue }, err)
+	encode_list_item = |parts, state| NodeValue.encode_tuple_item(parts, state)
+
+	encode_list_end : Parts, NodeValue -> Try(NodeValue, err)
+	encode_list_end = |parts, state| NodeValue.encode_tuple_end(parts, state)
 
 	encoder_for : NodeValue -> (NodeValue, NodeValue -> Try(NodeValue, []))
 	encoder_for = |_| |value, _state| Ok(value)

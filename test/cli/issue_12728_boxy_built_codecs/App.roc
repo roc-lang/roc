@@ -20,40 +20,30 @@ Wrap(a) := { inner : a }.{
 	}
 }
 
-# A custom format's method names neither the format nor the state its callback
-# threads, so a stored encoder's own type reaches neither, and a format's type
-# argument can be a value's layout. The stored encoder keeps the concrete type of
-# the method that built it.
+# A custom format's method names neither the format nor the state it threads, so a
+# stored encoder's own type reaches neither, and a format's type argument can be a
+# value's layout. The stored encoder keeps the concrete type of the method that
+# built it.
 Format := [Format].{
-	encode_list : Str, U64, ({ text : Str }, ({ text : Str }, (Str -> Try(Str, err)) -> Try({ text : Str }, err)) -> Try({ text : Str }, err)) -> Try(Str, err)
-	encode_list = |state, count, write_items| {
-		write = |current, write_item| {
-			match write_item(current.text) {
-				Ok(text) => Ok({ text: Str.concat(text, ";") })
-				Err(err) => Err(err)
-			}
-		}
-		match write_items({ text: Str.concat(Str.concat(state, Str.inspect(count)), ":") }, write) {
-			Ok(done) => Ok(done.text)
-			Err(err) => Err(err)
-		}
-	}
+	encode_list_start : Str, U64 -> Try({ container : { first : Bool }, rest : Str }, err)
+	encode_list_start = |state, count| Ok({ container: { first: True }, rest: Str.concat(Str.concat(state, Str.inspect(count)), ":") })
+
+	encode_list_item : { first : Bool }, Str -> Try({ container : { first : Bool }, rest : Str }, err)
+	encode_list_item = |{ first }, state| Ok({ container: { first: False }, rest: if first state else Str.concat(state, ";") })
+
+	encode_list_end : { first : Bool }, Str -> Try(Str, err)
+	encode_list_end = |{ first }, state| Ok(if first state else Str.concat(state, ";"))
 }
 
 Tagged(tag) := [Tagged(tag)].{
-	encode_list : Str, U64, ({ text : Str }, ({ text : Str }, (Str -> Try(Str, err)) -> Try({ text : Str }, err)) -> Try({ text : Str }, err)) -> Try(Str, err)
-	encode_list = |state, _count, write_items| {
-		write = |current, write_item| {
-			match write_item(current.text) {
-				Ok(text) => Ok({ text: Str.concat(text, "|") })
-				Err(err) => Err(err)
-			}
-		}
-		match write_items({ text: Str.concat(state, "<") }, write) {
-			Ok(done) => Ok(Str.concat(done.text, ">"))
-			Err(err) => Err(err)
-		}
-	}
+	encode_list_start : Str, U64 -> Try({ container : { first : Bool }, rest : Str }, err)
+	encode_list_start = |state, _count| Ok({ container: { first: True }, rest: Str.concat(state, "<") })
+
+	encode_list_item : { first : Bool }, Str -> Try({ container : { first : Bool }, rest : Str }, err)
+	encode_list_item = |{ first }, state| Ok({ container: { first: False }, rest: if first state else Str.concat(state, "|") })
+
+	encode_list_end : { first : Bool }, Str -> Try(Str, err)
+	encode_list_end = |{ first }, state| Ok(if first Str.concat(state, ">") else Str.concat(state, "|>"))
 }
 
 Item := { value : I64 }.{
@@ -89,33 +79,26 @@ Rendered(tag) := [Rendered(tag)].{
 	rename_field : Rendered(tag), Str -> Str
 	rename_field = |_, name| name
 
-	encode_record : Str, U64, ({ text : Str }, ({ text : Str }, Str, (Str -> Try(Str, err)) -> Try({ text : Str }, err)) -> Try({ text : Str }, err)) -> Try(Str, err)
-	encode_record = |state, _count, write_fields| {
-		write = |current, name, write_field| {
-			match write_field(Str.concat(Str.concat(current.text, name), "=")) {
-				Ok(text) => Ok({ text: Str.concat(text, " ") })
-				Err(err) => Err(err)
-			}
-		}
-		match write_fields({ text: state }, write) {
-			Ok(done) => Ok(done.text)
-			Err(err) => Err(err)
-		}
+	encode_record_start : Str, U64 -> Try({ container : { first : Bool }, rest : Str }, err)
+	encode_record_start = |state, _count| Ok({ container: { first: True }, rest: state })
+
+	encode_record_field : { first : Bool }, Str, Str -> Try({ container : { first : Bool }, rest : Str }, err)
+	encode_record_field = |{ first }, state, name| {
+		before = if first state else Str.concat(state, " ")
+		Ok({ container: { first: False }, rest: Str.concat(Str.concat(before, name), "=") })
 	}
 
-	encode_list : Str, U64, ({ text : Str }, ({ text : Str }, (Str -> Try(Str, err)) -> Try({ text : Str }, err)) -> Try({ text : Str }, err)) -> Try(Str, err)
-	encode_list = |state, _count, write_items| {
-		write = |current, write_item| {
-			match write_item(current.text) {
-				Ok(text) => Ok({ text: Str.concat(text, ";") })
-				Err(err) => Err(err)
-			}
-		}
-		match write_items({ text: state }, write) {
-			Ok(done) => Ok(done.text)
-			Err(err) => Err(err)
-		}
-	}
+	encode_record_end : { first : Bool }, Str -> Try(Str, err)
+	encode_record_end = |{ first }, state| Ok(if first state else Str.concat(state, " "))
+
+	encode_list_start : Str, U64 -> Try({ container : { first : Bool }, rest : Str }, err)
+	encode_list_start = |state, _count| Ok({ container: { first: True }, rest: state })
+
+	encode_list_item : { first : Bool }, Str -> Try({ container : { first : Bool }, rest : Str }, err)
+	encode_list_item = |{ first }, state| Ok({ container: { first: False }, rest: if first state else Str.concat(state, ";") })
+
+	encode_list_end : { first : Bool }, Str -> Try(Str, err)
+	encode_list_end = |{ first }, state| Ok(if first state else Str.concat(state, ";"))
 }
 
 rendered_encoder : {} -> (a, Str -> Try(Str, []))

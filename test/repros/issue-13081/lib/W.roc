@@ -1,9 +1,8 @@
-## A unique output buffer carried through container callbacks with caller state.
+## A unique output buffer carried through container steps with caller state.
 W := [].{
     Writer :: { out : List(U8), left : U64 }
-    Container :: W.Writer
+    Container :: { outer_left : U64 }
     WriterWith(s) : { writer : W.Writer, state : s }
-    ContainerWith(s) : { container : W.Container, state : s }
 
     new : {} -> W.Writer
     new = |_| { out: [], left: 1 }
@@ -20,41 +19,27 @@ W := [].{
         Ok({ out: out.append(value.to_u8_wrap()), left })
     }
 
-    list_carry : W.WriterWith(s), U64, (W.ContainerWith(s), (W.ContainerWith(s), (W.WriterWith(s) -> Try(W.WriterWith(s), err)) -> Try(W.ContainerWith(s), err)) -> Try(W.ContainerWith(s), err)) -> Try(W.WriterWith(s), err)
-    list_carry = |e, count, write| nest_carry(e, 0x80, count, write, add_item_carry)
+    list_start : W.WriterWith(s), U64 -> { container : W.Container, rest : W.WriterWith(s) }
+    list_start = |e, count| nest_start(e, 0x80, count)
 
-    record_carry : W.WriterWith(s), U64, (W.ContainerWith(s), (W.ContainerWith(s), Str, (W.WriterWith(s) -> Try(W.WriterWith(s), err)) -> Try(W.ContainerWith(s), err)) -> Try(W.ContainerWith(s), err)) -> Try(W.WriterWith(s), err)
-    record_carry = |e, count, write| nest_carry(e, 0xa0, count, write, add_field_carry)
+    list_item : W.Container, W.WriterWith(s) -> { container : W.Container, rest : W.WriterWith(s) }
+    list_item = |container, e| { container, rest: slot(e) }
+
+    record_start : W.WriterWith(s), U64 -> { container : W.Container, rest : W.WriterWith(s) }
+    record_start = |e, count| nest_start(e, 0xa0, count)
+
+    record_field : W.Container, W.WriterWith(s), Str -> { container : W.Container, rest : W.WriterWith(s) }
+    record_field = |container, { writer: { out, left }, state }, name|
+        { container, rest: slot({ writer: { out: out.concat(name.to_utf8()), left }, state }) }
+
+    end : W.Container, W.WriterWith(s) -> W.WriterWith(s)
+    end = |{ outer_left }, { writer: { out, left: _ }, state }| { writer: { out, left: outer_left }, state }
 }
 
-nest_carry : { writer : W.Writer, state : s }, U8, U64, ({ container : W.Container, state : s }, add -> Try({ container : W.Container, state : s }, err)), add -> Try({ writer : W.Writer, state : s }, err)
-nest_carry = |e, head, count, write, add| {
-    { writer, state } = e
-    { out, left } = writer
-    match write({ container: W.Container.({ out: out.append(head), left: count }), state }, add) {
-        Ok({ container: W.Container.(inner), state: after }) => {
-            { out: o, left: _ } = inner
-            Ok({ writer: { out: o, left }, state: after })
-        }
-        Err(x) => Err(x)
-    }
-}
+nest_start : { writer : W.Writer, state : s }, U8, U64 -> { container : W.Container, rest : { writer : W.Writer, state : s } }
+nest_start = |{ writer: { out, left }, state }, head, count|
+    { container: { outer_left: left }, rest: { writer: { out: out.append(head), left: count }, state } }
 
-add_item_carry : { container : W.Container, state : s }, ({ writer : W.Writer, state : s } -> Try({ writer : W.Writer, state : s }, err)) -> Try({ container : W.Container, state : s }, err)
-add_item_carry = |c, write_value| {
-    { container: W.Container.(w), state } = c
-    slot_carry(w, state, write_value).map_ok(|x| { container: W.Container.(x.writer), state: x.state })
-}
-
-add_field_carry : { container : W.Container, state : s }, Str, ({ writer : W.Writer, state : s } -> Try({ writer : W.Writer, state : s }, err)) -> Try({ container : W.Container, state : s }, err)
-add_field_carry = |c, name, write_value| {
-    { container: W.Container.(w), state } = c
-    { out, left } = w
-    slot_carry({ out: out.concat(name.to_utf8()), left }, state, write_value).map_ok(|x| { container: W.Container.(x.writer), state: x.state })
-}
-
-slot_carry : W.Writer, s, ({ writer : W.Writer, state : s } -> Try({ writer : W.Writer, state : s }, err)) -> Try({ writer : W.Writer, state : s }, err)
-slot_carry = |w, state, write_value| {
-    { out, left } = w
-    write_value({ writer: { out, left: if (left == 0) 0 else left - 1 }, state })
-}
+slot : { writer : W.Writer, state : s } -> { writer : W.Writer, state : s }
+slot = |{ writer: { out, left }, state }|
+    { writer: { out, left: if (left == 0) 0 else left - 1 }, state }

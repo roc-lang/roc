@@ -66,8 +66,14 @@ format_method = |_x| {
         rename_field : LocalFormat, Str -> Str
         rename_field = |_, name| name
 
-        encode_record : Str, U64, (Str, (Str, Str, (Str -> Try(Str, [])) -> Try(Str, [])) -> Try(Str, [])) -> Try(Str, [])
-        encode_record = |state, _, write_fields| write_fields(state, |field_state, _name, write_value| write_value(field_state))
+        encode_record_start : Str, U64 -> Try({ container : {}, rest : Str }, [])
+        encode_record_start = |state, _| Ok({ container: {}, rest: state })
+
+        encode_record_field : {}, Str, Str -> Try({ container : {}, rest : Str }, [])
+        encode_record_field = |_, state, _name| Ok({ container: {}, rest: state })
+
+        encode_record_end : {}, Str -> Try(Str, [])
+        encode_record_end = |_, state| Ok(state)
 
         encode_str : Str, Str -> Try(Str, [])
         encode_str = |value, state| {

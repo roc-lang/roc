@@ -21,14 +21,14 @@ make_promoted = |_x| {
 		rename_field : LocalFormat, Str -> Str
 		rename_field = |_, name| name
 
-		encode_record : U64, U64, (U64, (U64, Str, (U64 -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])
-		encode_record = |state, _, write_fields| {
-			finished = write_fields(
-				state + 1,
-				|field_state, name, write_value| write_value(field_state + Str.count_utf8_bytes(name)),
-			)?
-			Ok(finished + 2)
-		}
+		encode_record_start : U64, U64 -> Try({ container : {}, rest : U64 }, [])
+		encode_record_start = |state, _| Ok({ container: {}, rest: state + 1 })
+
+		encode_record_field : {}, U64, Str -> Try({ container : {}, rest : U64 }, [])
+		encode_record_field = |_, state, name| Ok({ container: {}, rest: state + Str.count_utf8_bytes(name) })
+
+		encode_record_end : {}, U64 -> Try(U64, [])
+		encode_record_end = |_, state| Ok(state + 2)
 
 		# Reads the declaring function's type variable: builds values of it
 		# through its own dispatch, keeps them in a list, inspects them, and

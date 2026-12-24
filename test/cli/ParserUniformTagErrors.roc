@@ -1,23 +1,17 @@
 ParserUniformTagErrors :: [].{}
 
 Format := {}.{
-	parse_tag_union : Format, Encoding.ParseTagUnionSpec(a, Format, Str, [Syntax(Str)]), Str -> Try({ value : a, rest : Str }, [Syntax(Str)])
-	parse_tag_union = |encoding, spec, state| {
-		parse_once = |next_state| Encoding.ParseTagUnionSpec.parse(spec, {
-			tag: "Item",
-			encoding,
-			state: next_state,
-			start_payloads: |s, _| Ok(s),
-			next_payload: |s, _, _| Ok(s),
-			finish_payloads: |s, _| Ok(s),
-			missing: Syntax("unknown tag"),
-		})
-		match parse_once(state) {
-			Ok(value) => Ok(value)
-			Err(Syntax(message)) =>
-				if state == "retry" parse_once("ok") else Err(Syntax("caught ${message}"))
-		}
-	}
+	parse_tag_start : Format, Str -> Try({ tag : Str, container : {}, rest : Str }, [Syntax(Str)])
+	parse_tag_start = |_, state| Ok({ tag: "Item", container: {}, rest: state })
+
+	parse_tag_payload : Format, {}, Str, U64, U64 -> Try(Str, [Syntax(Str)])
+	parse_tag_payload = |_, _, state, _, _| Ok(state)
+
+	parse_tag_end : Format, {}, Str, U64 -> Try(Str, [Syntax(Str)])
+	parse_tag_end = |_, _, state, _| Ok(state)
+
+	unknown_tag : Format, Str -> [Syntax(Str)]
+	unknown_tag = |_, name| Syntax("unknown tag ${name}")
 }
 
 Payload := {}.{
@@ -30,7 +24,7 @@ expect {
 	Shape : [Item(Payload)]
 	parse = Shape.parser_for(Format.{})
 	match parse("") {
-		Err(Syntax("caught child")) => True
+		Err(Syntax("child")) => True
 		_ => False
 	}
 }
@@ -38,7 +32,7 @@ expect {
 expect {
 	Shape : [Item(Payload)]
 	parse = Shape.parser_for(Format.{})
-	match parse("retry") {
+	match parse("ok") {
 		Ok({ value: Item(_), rest: "ok" }) => True
 		_ => False
 	}
@@ -48,7 +42,7 @@ expect {
 	Shape : [Other(Payload)]
 	parse = Shape.parser_for(Format.{})
 	match parse("") {
-		Err(Syntax("caught unknown tag")) => True
+		Err(Syntax("unknown tag Item")) => True
 		_ => False
 	}
 }

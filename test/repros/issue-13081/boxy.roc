@@ -7,9 +7,9 @@ import pf.Host
 import lib.W
 import Fmt
 
-# Issue 13128: Boxy allocates small callback records per element. Count bytes
-# around the encode, not calls: copying the growing output costs quadratic
-# bytes whereas those callback records cost only linear bytes.
+# Issue 13128: Boxy may allocate small records per element. Count bytes around
+# the encode, not calls: copying the growing output costs quadratic bytes
+# whereas such records cost only linear bytes.
 probe! : U64 => U64
 probe! = |n| {
 	var $items = []
@@ -37,13 +37,12 @@ kept_alias = |seed, text| {
 	match W.put_u64(seed, W.new({})) {
 		Ok(writer) => {
 			state = [text]
-			match W.list_carry({ writer, state }, 0, |entries, _| Ok(entries)) {
-				Ok(done) => match W.put_u64(17, writer) {
-					Ok(other) => W.bytes(done.writer) == [seed.to_u8_wrap(), 0x80] and
-						W.bytes(other) == [seed.to_u8_wrap(), 17] and
-							W.bytes(writer) == [seed.to_u8_wrap()] and done.state == state
-					Err(_) => False
-				}
+			started = W.list_start({ writer, state }, 0)
+			done = W.end(started.container, started.rest)
+			match W.put_u64(17, writer) {
+				Ok(other) => W.bytes(done.writer) == [seed.to_u8_wrap(), 0x80] and
+					W.bytes(other) == [seed.to_u8_wrap(), 17] and
+						W.bytes(writer) == [seed.to_u8_wrap()] and done.state == state
 				Err(_) => False
 			}
 		}

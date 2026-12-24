@@ -10,14 +10,14 @@ LocalFormatImportedContextLib :: [].{
 			rename_field : LocalFormat, Str -> Str
 			rename_field = |_, name| name
 
-			encode_record : U64, U64, (U64, (U64, Str, (U64 -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])
-			encode_record = |state, _, write_fields| {
-				finished = write_fields(
-					state + 1,
-					|field_state, name, write_value| write_value(field_state + Str.count_utf8_bytes(name)),
-				)?
-				Ok(finished + 2)
-			}
+			encode_record_start : U64, U64 -> Try({ container : {}, rest : U64 }, [])
+			encode_record_start = |state, _| Ok({ container: {}, rest: state + 1 })
+
+			encode_record_field : {}, U64, Str -> Try({ container : {}, rest : U64 }, [])
+			encode_record_field = |_, state, name| Ok({ container: {}, rest: state + Str.count_utf8_bytes(name) })
+
+			encode_record_end : {}, U64 -> Try(U64, [])
+			encode_record_end = |_, state| Ok(state + 2)
 
 			encode_str : Str, U64 -> Try(U64, [])
 			encode_str = |value, state| {
@@ -56,8 +56,14 @@ LocalFormatImportedContextLib :: [].{
 			rename_field : LocalFormat, Str -> Str
 			rename_field = |_, name| name
 
-			encode_record : s, U64, (s, (s, Str, (s -> Try(s, [Nested])) -> Try(s, [Nested])) -> Try(s, [Nested])) -> Try(s, [Nested])
-			encode_record = |state, _, write_fields| write_fields(state, |field_state, _name, write_value| write_value(field_state))
+			encode_record_start : s, U64 -> Try({ container : {}, rest : s }, [Nested])
+			encode_record_start = |state, _| Ok({ container: {}, rest: state })
+
+			encode_record_field : {}, s, Str -> Try({ container : {}, rest : s }, [Nested])
+			encode_record_field = |_, state, _name| Ok({ container: {}, rest: state })
+
+			encode_record_end : {}, s -> Try(s, [Nested])
+			encode_record_end = |_, state| Ok(state)
 
 			encode_str : Str, s -> Try(s, [Nested])
 				where [s.encoder_for : LocalFormat -> (s, s -> Try(s, [Nested]))]

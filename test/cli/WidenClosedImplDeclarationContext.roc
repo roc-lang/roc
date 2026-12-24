@@ -38,8 +38,14 @@ own_requirement = |_x| {
         rename_field : LocalFormat, Str -> Str
         rename_field = |_, name| name
 
-        encode_record : s, U64, (s, (s, Str, (s -> Try(s, [])) -> Try(s, [])) -> Try(s, [])) -> Try(s, [])
-        encode_record = |state, _, write_fields| write_fields(state, |field_state, _name, write_value| write_value(field_state))
+        encode_record_start : s, U64 -> Try({ container : {}, rest : s }, [])
+        encode_record_start = |state, _| Ok({ container: {}, rest: state })
+
+        encode_record_field : {}, s, Str -> Try({ container : {}, rest : s }, [])
+        encode_record_field = |_, state, _name| Ok({ container: {}, rest: state })
+
+        encode_record_end : {}, s -> Try(s, [])
+        encode_record_end = |_, state| Ok(state)
 
         encode_u64 : U64, { item : s, log : Str } -> Try({ item : s, log : Str }, [])
             where [s.status : s -> [Ok(Str), Err(Str), Extra]]
@@ -63,8 +69,14 @@ TopFormat := [Default].{
     rename_field : TopFormat, Str -> Str
     rename_field = |_, name| name
 
-    encode_record : s, U64, (s, (s, Str, (s -> Try(s, [])) -> Try(s, [])) -> Try(s, [])) -> Try(s, [])
-    encode_record = |state, _, write_fields| write_fields(state, |field_state, _name, write_value| write_value(field_state))
+    encode_record_start : s, U64 -> Try({ container : {}, rest : s }, [])
+    encode_record_start = |state, _| Ok({ container: {}, rest: state })
+
+    encode_record_field : {}, s, Str -> Try({ container : {}, rest : s }, [])
+    encode_record_field = |_, state, _name| Ok({ container: {}, rest: state })
+
+    encode_record_end : {}, s -> Try(s, [])
+    encode_record_end = |_, state| Ok(state)
 }
 
 # A custom encoder of a type holding `make`'s variable. Its signature names
@@ -141,8 +153,14 @@ wide_format = |_x| {
         rename_field : LocalFormat, Str -> Str
         rename_field = |_, name| name
 
-        encode_record : Str, U64, (Str, (Str, Str, (Str -> Try(Str, [])) -> Try(Str, [])) -> Try(Str, [])) -> Try(Str, [])
-        encode_record = |state, _, write_fields| write_fields(state, |field_state, _name, write_value| write_value(field_state))
+        encode_record_start : Str, U64 -> Try({ container : {}, rest : Str }, [])
+        encode_record_start = |state, _| Ok({ container: {}, rest: state })
+
+        encode_record_field : {}, Str, Str -> Try({ container : {}, rest : Str }, [])
+        encode_record_field = |_, state, _name| Ok({ container: {}, rest: state })
+
+        encode_record_end : {}, Str -> Try(Str, [])
+        encode_record_end = |_, state| Ok(state)
 
         encode_str : Str, Str -> Try(Str, [])
         encode_str = |value, state| {

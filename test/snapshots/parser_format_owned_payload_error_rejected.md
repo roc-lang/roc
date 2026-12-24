@@ -1,27 +1,22 @@
 # META
 ~~~ini
-description=An exhaustive format callback rejects a payload parser with a different error
+description=A tag union's parser rejects a payload parser with an error that is not the format's
 type=snippet
 ~~~
 # SOURCE
 ~~~roc
 Format := {}.{
-	parse_tag_union : Format, Encoding.ParseTagUnionSpec(a, Format, Str, [Syntax(Str)]), Str -> Try({ value : a, rest : Str }, [Syntax(Str)])
-	parse_tag_union = |encoding, spec, state| {
-		result = Encoding.ParseTagUnionSpec.parse(spec, {
-			tag: "Item",
-			encoding,
-			state,
-			start_payloads: |s, _| Ok(s),
-			next_payload: |s, _, _| Ok(s),
-			finish_payloads: |s, _| Ok(s),
-			missing: Syntax("unknown tag"),
-		})
-		match result {
-			Ok(value) => Ok(value)
-			Err(Syntax(message)) => Err(Syntax("caught ${message}"))
-		}
-	}
+	parse_tag_start : Format, Str -> Try({ tag : Str, container : {}, rest : Str }, [Syntax(Str)])
+	parse_tag_start = |_, state| Ok({ tag: "Item", container: {}, rest: state })
+
+	parse_tag_payload : Format, {}, Str, U64, U64 -> Try(Str, [Syntax(Str)])
+	parse_tag_payload = |_, _, state, _, _| Ok(state)
+
+	parse_tag_end : Format, {}, Str, U64 -> Try(Str, [Syntax(Str)])
+	parse_tag_end = |_, _, state, _| Ok(state)
+
+	unknown_tag : Format, Str -> [Syntax(Str)]
+	unknown_tag = |_, _| Syntax("unknown tag")
 }
 
 Payload := {}.{

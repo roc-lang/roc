@@ -4,7 +4,6 @@ import lib.W
 Fmt := [].{
     Held : { f : U64 -> U64 }
     Enc :: { writer : W.Writer, held : List(Held) }
-    Items : { container : W.Container, held : List(Held) }
 
     Format :: {}.{
         rename_field : Format, Str -> Str
@@ -13,26 +12,30 @@ Fmt := [].{
         encode_u64 : U64, Enc -> Try(Enc, [])
         encode_u64 = |value, { writer: output, held }| W.put_u64(value, output).map_ok(|writer| Enc.{ writer, held })
 
-        encode_list : Enc, U64, (Items, (Items, (Enc -> Try(Enc, err)) -> Try(Items, err)) -> Try(Items, err)) -> Try(Enc, err)
-        encode_list = |{ writer: output, held }, count, write| W.list_carry(
-            { writer: output, state: held },
-            count,
-            |items, add| write(
-                { container: items.container, held: items.state },
-                |item, write_value| add({ container: item.container, state: item.held }, |entry| write_value(Enc.{ writer: entry.writer, held: entry.state }).map_ok(|done| { writer: done.writer, state: done.held })).map_ok(|done| { container: done.container, held: done.state }),
-            ).map_ok(|done| { container: done.container, state: done.held }),
-        ).map_ok(|done| Enc.{ writer: done.writer, held: done.state })
+        encode_list_start : Enc, U64 -> Try({ container : W.Container, rest : Enc }, err)
+        encode_list_start = |{ writer: output, held }, count| Ok(step(W.list_start({ writer: output, state: held }, count)))
 
-        encode_record : Enc, U64, (Items, (Items, Str, (Enc -> Try(Enc, err)) -> Try(Items, err)) -> Try(Items, err)) -> Try(Enc, err)
-        encode_record = |{ writer: output, held }, count, write| W.record_carry(
-            { writer: output, state: held },
-            count,
-            |items, add| write(
-                { container: items.container, held: items.state },
-                |item, name, write_value| add({ container: item.container, state: item.held }, name, |entry| write_value(Enc.{ writer: entry.writer, held: entry.state }).map_ok(|done| { writer: done.writer, state: done.held })).map_ok(|done| { container: done.container, held: done.state }),
-            ).map_ok(|done| { container: done.container, state: done.held }),
-        ).map_ok(|done| Enc.{ writer: done.writer, held: done.state })
+        encode_list_item : W.Container, Enc -> Try({ container : W.Container, rest : Enc }, err)
+        encode_list_item = |container, { writer: output, held }| Ok(step(W.list_item(container, { writer: output, state: held })))
+
+        encode_list_end : W.Container, Enc -> Try(Enc, err)
+        encode_list_end = |container, { writer: output, held }| Ok(finish(W.end(container, { writer: output, state: held })))
+
+        encode_record_start : Enc, U64 -> Try({ container : W.Container, rest : Enc }, err)
+        encode_record_start = |{ writer: output, held }, count| Ok(step(W.record_start({ writer: output, state: held }, count)))
+
+        encode_record_field : W.Container, Enc, Str -> Try({ container : W.Container, rest : Enc }, err)
+        encode_record_field = |container, { writer: output, held }, name| Ok(step(W.record_field(container, { writer: output, state: held }, name)))
+
+        encode_record_end : W.Container, Enc -> Try(Enc, err)
+        encode_record_end = |container, { writer: output, held }| Ok(finish(W.end(container, { writer: output, state: held })))
     }
+
+    step : { container : W.Container, rest : W.WriterWith(List(Held)) } -> { container : W.Container, rest : Enc }
+    step = |{ container, rest }| { container, rest: finish(rest) }
+
+    finish : W.WriterWith(List(Held)) -> Enc
+    finish = |{ writer, state }| Enc.{ writer, held: state }
 
     encode : a -> List(U8) where [a.encoder_for : Format -> (a, Enc -> Try(Enc, []))]
     encode = |value| {

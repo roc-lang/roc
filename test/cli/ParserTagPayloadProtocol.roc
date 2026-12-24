@@ -9,27 +9,29 @@ ParseErr := [Invalid].{
 }
 
 Format := [Default].{
-	parse_tag_union : Format, Encoding.ParseTagUnionSpec(a, Format, List(Token), ParseErr), List(Token) -> Try({ value : a, rest : List(Token) }, ParseErr)
-	parse_tag_union = |encoding, spec, state|
+	parse_tag_start : Format, List(Token) -> Try({ tag : Str, container : {}, rest : List(Token) }, ParseErr)
+	parse_tag_start = |_, state|
 		match state {
-			[TagName(name), .. as rest] =>
-				Encoding.ParseTagUnionSpec.parse(
-					spec,
-					{
-						tag: name,
-						encoding,
-						state: rest,
-						start_payloads: |payload_state, count|
-							if count == 2 consume(payload_state, Start) else Err(Invalid),
-						next_payload: |payload_state, index, count|
-							if index == 1 and count == 2 consume(payload_state, Next) else Err(Invalid),
-						finish_payloads: |payload_state, count|
-							if count == 2 consume(payload_state, Finish) else Err(Invalid),
-						missing: Invalid,
-					},
-				)
+			[TagName(tag), .. as rest] => Ok({ tag, container: {}, rest })
 			_ => Err(Invalid)
 		}
+
+	parse_tag_payload : Format, {}, List(Token), U64, U64 -> Try(List(Token), ParseErr)
+	parse_tag_payload = |_, _, state, index, count|
+		if count != 2 {
+			Err(Invalid)
+		} else if index == 0 {
+			consume(state, Start)
+		} else {
+			consume(state, Next)
+		}
+
+	parse_tag_end : Format, {}, List(Token), U64 -> Try(List(Token), ParseErr)
+	parse_tag_end = |_, _, state, count|
+		if count == 2 consume(state, Finish) else Err(Invalid)
+
+	unknown_tag : Format, Str -> ParseErr
+	unknown_tag = |_, _| Invalid
 
 	parse_str : Format, List(Token) -> Try({ value : Str, rest : List(Token) }, ParseErr)
 	parse_str = |_, state|

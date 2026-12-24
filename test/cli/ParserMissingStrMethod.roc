@@ -30,8 +30,17 @@ Format := [Default].{
 	skip_record_field : Format, State -> Try(State, [FormatError])
 	skip_record_field = |_, state| Ok(state)
 
-	parse_tag_union : Format, Encoding.ParseTagUnionSpec(a, Format, State, [FormatError]), State -> Try({ value : a, rest : State }, [FormatError])
-	parse_tag_union = |_, _, _| Err(FormatError)
+	parse_tag_start : Format, State -> Try({ tag : Str, container : {}, rest : State }, [FormatError])
+	parse_tag_start = |_, _| Err(FormatError)
+
+	parse_tag_payload : Format, {}, State, U64, U64 -> Try(State, [FormatError])
+	parse_tag_payload = |_, _, state, _, _| Ok(state)
+
+	parse_tag_end : Format, {}, State, U64 -> Try(State, [FormatError])
+	parse_tag_end = |_, _, state, _| Ok(state)
+
+	unknown_tag : Format, Str -> [FormatError]
+	unknown_tag = |_, _| FormatError
 }
 
 State := [Present(Str)]

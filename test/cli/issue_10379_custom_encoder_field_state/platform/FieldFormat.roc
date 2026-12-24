@@ -85,34 +85,24 @@ FieldFormat :: [].{
 		rename_field : Format, Str -> Str
 		rename_field = |_, name| name
 
-		encode_record : State, U64, (State, (State, Str, (State -> Try(State, Error)) -> Try(State, Error)) -> Try(State, Error)) -> Try(State, Error)
-		encode_record = |state, _, write_fields|
+		encode_record_start : State, U64 -> Try({ container : [Before, After(Str)], rest : State }, Error)
+		encode_record_start = |state, _|
 			match state.field {
 				Field(_) => Err(NestedParameterRecord)
-				NoField => {
-					finished = write_fields(
-						state,
-						|cursor, name, write_value| {
-							encoded = write_value({
-								bindings: cursor.bindings,
-								field: Field(name),
-								value: NoValue,
-							})?
-
-							match encoded.value {
-								Encoded(value) =>
-									Ok({
-										bindings: encoded.bindings.append({ name, value }),
-										field: NoField,
-										value: NoValue,
-									})
-								NoValue => Err(ParameterValueMissing(name))
-							}
-						},
-					)?
-					Ok(finished)
-				}
+				NoField => Ok({ container: Before, rest: state })
 			}
+
+		encode_record_field : [Before, After(Str)], State, Str -> Try({ container : [Before, After(Str)], rest : State }, Error)
+		encode_record_field = |position, state, name| {
+			bound = bind_field(position, state)?
+			Ok({
+				container: After(name),
+				rest: { bindings: bound.bindings, field: Field(name), value: NoValue },
+			})
+		}
+
+		encode_record_end : [Before, After(Str)], State -> Try(State, Error)
+		encode_record_end = |position, state| bind_field(position, state)
 
 		encode_str : Str, State -> Try(State, Error)
 		encode_str = |value, state| set_value(state, String(value))
@@ -190,6 +180,22 @@ expect {
 	bindings = FieldFormat.encode({ payload: Blob.{ bytes: [1, 2, 3] } })?
 	bindings.len() == 1
 }
+
+# Bind the value of the field before this position, if there is one.
+bind_field = |position, state|
+	match position {
+		Before => Ok(state)
+		After(name) =>
+			match state.value {
+				Encoded(value) =>
+					Ok({
+						bindings: state.bindings.append({ name, value }),
+						field: NoField,
+						value: NoValue,
+					})
+				NoValue => Err(ParameterValueMissing(name))
+			}
+	}
 
 set_value = |state, value|
 	match state.field {

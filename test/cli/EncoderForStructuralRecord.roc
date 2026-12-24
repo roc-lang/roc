@@ -9,18 +9,14 @@ Format := [Default].{
 			name
 		}
 
-	encode_record : U64, U64, (U64, (U64, Str, (U64 -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])
-	encode_record = |state, _, write_fields| {
-		started = state + 1
-		finished = write_fields(
-			started,
-			|field_state, name, write_value| {
-				named = field_state + Str.count_utf8_bytes(name)
-				write_value(named)
-			},
-		)?
-		Ok(finished + 2)
-	}
+	encode_record_start : U64, U64 -> Try({ container : {}, rest : U64 }, [])
+	encode_record_start = |state, _| Ok({ container: {}, rest: state + 1 })
+
+	encode_record_field : {}, U64, Str -> Try({ container : {}, rest : U64 }, [])
+	encode_record_field = |_, state, name| Ok({ container: {}, rest: state + Str.count_utf8_bytes(name) })
+
+	encode_record_end : {}, U64 -> Try(U64, [])
+	encode_record_end = |_, state| Ok(state + 2)
 
 	encode_str : Str, U64 -> Try(U64, [])
 	encode_str = |value, state| Ok(state + Str.count_utf8_bytes(value))

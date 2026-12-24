@@ -4,7 +4,7 @@ const TestEnv = @import("TestEnv.zig");
 // A nominal type whose `parser_for` is derived calls into a nested nominal
 // type's own derived `parser_for`. `Json.parse` at the top level of `Try(Wrap,
 // _)` checks fine, but wrapping the same shape in a `List` (or a record with an
-// empty error row) makes the checker demand the nested `parse_tag_union` call
+// empty error row) makes the checker demand the nested `parse_tag_start` call
 // have an impossible empty error row: the nested parser can genuinely produce
 // `InvalidJson(Str)`, so the `List(Wrap)` parse must type check.
 const source =

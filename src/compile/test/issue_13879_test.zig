@@ -105,8 +105,14 @@ const encoder_format =
     \\    rename_field : Format, Str -> Str
     \\    rename_field = |_, name| name
     \\
-    \\    encode_record : U64, U64, (U64, (U64, Str, (U64 -> Try(U64, err)) -> Try(U64, err)) -> Try(U64, err)) -> Try(U64, err)
-    \\    encode_record = |state, _, write_fields| write_fields(state, |field_state, name, write_value| write_value(field_state + name.count_utf8_bytes()))
+    \\    encode_record_start : U64, U64 -> Try({ container : {}, rest : U64 }, err)
+    \\    encode_record_start = |state, _| Ok({ container: {}, rest: state })
+    \\
+    \\    encode_record_field : {}, U64, Str -> Try({ container : {}, rest : U64 }, err)
+    \\    encode_record_field = |_, state, name| Ok({ container: {}, rest: state + name.count_utf8_bytes() })
+    \\
+    \\    encode_record_end : {}, U64 -> Try(U64, err)
+    \\    encode_record_end = |_, state| Ok(state)
     \\
     \\    encode_u64 : U64, U64 -> Try(U64, [Zero])
     \\    encode_u64 = |value, state| if value == 0 { Err(Zero) } else { Ok(state + value) }
@@ -162,16 +168,14 @@ fn derivedEncoderApp(comptime field_count: usize) []const u8 {
 
 fn handWrittenEncoderApp(comptime field_count: usize) []const u8 {
     @setEvalBranchQuota(100_000);
-    var body: []const u8 = std.fmt.comptimePrint("encode_rec = |rec, s0| Format.encode_record(s0, {d}, |state, write| {{\n", .{field_count});
-    var previous: []const u8 = "state";
+    var body: []const u8 = std.fmt.comptimePrint("encode_rec = |rec, s0| {{\n    p0 = Format.encode_record_start(s0, {d})?\n", .{field_count});
     for (0..field_count) |index| {
         body = body ++ std.fmt.comptimePrint(
-            "    s{d} = write({s}, \"f{d}\", |field_state| Format.encode_u64(rec.f{d}, field_state))?\n",
-            .{ index, previous, index, index },
+            "    q{d} = Format.encode_record_field(p{d}.container, p{d}.rest, \"f{d}\")?\n    p{d} = {{ container: q{d}.container, rest: Format.encode_u64(rec.f{d}, q{d}.rest)? }}\n",
+            .{ index, index, index, index, index + 1, index, index, index },
         );
-        previous = std.fmt.comptimePrint("s{d}", .{index});
     }
-    body = body ++ "    Ok(" ++ previous ++ ")\n})\n";
+    body = body ++ std.fmt.comptimePrint("    Format.encode_record_end(p{d}.container, p{d}.rest)\n}}\n", .{ field_count, field_count });
     return encoder_format ++ encoderRecordType(field_count) ++ body ++ encoderMain(field_count);
 }
 

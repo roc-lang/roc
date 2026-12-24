@@ -112,10 +112,14 @@ StrFormat := [Default].{
     parse_u64 : StrFormat, U64 -> Try({ value : U64, rest : U64 }, Str)
     parse_u64 = |_, state| if state == 7 { Err("seven") } else { Ok({ value: state, rest: state + 1 }) }
 
-    encode_record : U64, U64, (U64, (U64, Str, (U64 -> Try(U64, err)) -> Try(U64, err)) -> Try(U64, err)) -> Try(U64, err)
-    encode_record = |state, _, write_fields| {
-        write_fields(state, |field_state, _, write_value| write_value(field_state))
-    }
+    encode_record_start : U64, U64 -> Try({ container : {}, rest : U64 }, err)
+    encode_record_start = |state, _| Ok({ container: {}, rest: state })
+
+    encode_record_field : {}, U64, Str -> Try({ container : {}, rest : U64 }, err)
+    encode_record_field = |_, state, _| Ok({ container: {}, rest: state })
+
+    encode_record_end : {}, U64 -> Try(U64, err)
+    encode_record_end = |_, state| Ok(state)
 
     encode_u64 : U64, U64 -> Try(U64, Str)
     encode_u64 = |value, state| if value == 0 { Err("zero") } else { Ok(state + value) }

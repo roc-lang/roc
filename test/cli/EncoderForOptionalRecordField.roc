@@ -4,15 +4,14 @@ Format := [Default].{
 	rename_field : Format, Str -> Str
 	rename_field = |_, name| name
 
-	encode_record : List(Str), U64, (List(Str), (List(Str), Str, (List(Str) -> Try(List(Str), [])) -> Try(List(Str), [])) -> Try(List(Str), [])) -> Try(List(Str), [])
-	encode_record = |state, _, write_fields| {
-		started = List.append(state, "record")
-		finished = write_fields(
-			started,
-			|field_state, name, write_value| write_value(List.append(field_state, name)),
-		)?
-		Ok(List.append(finished, "end"))
-	}
+	encode_record_start : List(Str), U64 -> Try({ container : {}, rest : List(Str) }, [])
+	encode_record_start = |state, _| Ok({ container: {}, rest: List.append(state, "record") })
+
+	encode_record_field : {}, List(Str), Str -> Try({ container : {}, rest : List(Str) }, [])
+	encode_record_field = |_, state, name| Ok({ container: {}, rest: List.append(state, name) })
+
+	encode_record_end : {}, List(Str) -> Try(List(Str), [])
+	encode_record_end = |_, state| Ok(List.append(state, "end"))
 
 	encode_str : Str, List(Str) -> Try(List(Str), [])
 	encode_str = |value, state| Ok(List.append(state, value))

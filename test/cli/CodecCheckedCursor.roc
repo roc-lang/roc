@@ -45,64 +45,53 @@ TraceFormat := [Default].{
 		log: List.append(state.log, "enc_key_u8"),
 	})
 
-	encode_list : EState, U64, (EState, (EState, (EState -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])
-	encode_list = |state, count, write| {
-		started = {
-			tokens: List.append(state.tokens, "L[${U64.to_str(count)}]"),
-			log: List.append(state.log, "enc_list"),
-		}
-		finished = write(started, |s, write_item| write_item(s))?
-		Ok({ tokens: List.append(finished.tokens, "]L"), log: finished.log })
-	}
+	encode_list_start : EState, U64 -> Try({ container : {}, rest : EState }, [Bad(Str)])
+	encode_list_start = |state, count| Ok({ container: {}, rest: { tokens: List.append(state.tokens, "L[${U64.to_str(count)}]"), log: List.append(state.log, "enc_list"), } })
 
-	encode_tuple : EState, U64, (EState, (EState, (EState -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])
-	encode_tuple = |state, count, write| {
-		started = {
-			tokens: List.append(state.tokens, "T(${U64.to_str(count)})"),
-			log: List.append(state.log, "enc_tuple"),
-		}
-		finished = write(started, |s, write_item| write_item(s))?
-		Ok({ tokens: List.append(finished.tokens, ")T"), log: finished.log })
-	}
+	encode_list_item : {}, EState -> Try({ container : {}, rest : EState }, [Bad(Str)])
+	encode_list_item = |_, state| Ok({ container: {}, rest: state })
 
-	encode_record : EState, U64, (EState, (EState, Str, (EState -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])
-	encode_record = |state, count, write| {
-		started = {
-			tokens: List.append(state.tokens, "R{${U64.to_str(count)}}"),
-			log: List.append(state.log, "enc_record"),
-		}
-		finished = write(started, |s, name, write_field| {
-			named = {
-				tokens: List.append(s.tokens, "F:${name}"),
-				log: s.log,
-			}
-			write_field(named)
-		})?
-		Ok({ tokens: List.append(finished.tokens, "}R"), log: finished.log })
-	}
+	encode_list_end : {}, EState -> Try(EState, [Bad(Str)])
+	encode_list_end = |_, state| Ok({ tokens: List.append(state.tokens, "]L"), log: state.log })
 
-	encode_tag : EState, Str, U64, (EState, (EState, (EState -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])
-	encode_tag = |state, tag, count, write| {
-		started = {
-			tokens: List.append(state.tokens, "G:${tag}:${U64.to_str(count)}"),
-			log: List.append(state.log, "enc_tag:${tag}"),
-		}
-		finished = write(started, |s, write_payload| write_payload(s))?
-		Ok({ tokens: List.append(finished.tokens, ":G"), log: finished.log })
-	}
+	encode_tuple_start : EState, U64 -> Try({ container : {}, rest : EState }, [Bad(Str)])
+	encode_tuple_start = |state, count| Ok({ container: {}, rest: { tokens: List.append(state.tokens, "T(${U64.to_str(count)})"), log: List.append(state.log, "enc_tuple"), } })
 
-	encode_dict : EState, U64, (EState, (EState, (EState -> Try(EState, [Bad(Str)])), (EState -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])) -> Try(EState, [Bad(Str)])
-	encode_dict = |state, count, write| {
-		started = {
-			tokens: List.append(state.tokens, "D{${U64.to_str(count)}}"),
-			log: List.append(state.log, "enc_dict"),
-		}
-		finished = write(started, |s, write_key, write_val| {
-			after_k = write_key(s)?
-			write_val(after_k)
-		})?
-		Ok({ tokens: List.append(finished.tokens, "}D"), log: finished.log })
-	}
+	encode_tuple_item : {}, EState -> Try({ container : {}, rest : EState }, [Bad(Str)])
+	encode_tuple_item = |_, state| Ok({ container: {}, rest: state })
+
+	encode_tuple_end : {}, EState -> Try(EState, [Bad(Str)])
+	encode_tuple_end = |_, state| Ok({ tokens: List.append(state.tokens, ")T"), log: state.log })
+
+	encode_record_start : EState, U64 -> Try({ container : {}, rest : EState }, [Bad(Str)])
+	encode_record_start = |state, count| Ok({ container: {}, rest: { tokens: List.append(state.tokens, "R{${U64.to_str(count)}}"), log: List.append(state.log, "enc_record"), } })
+
+	encode_record_field : {}, EState, Str -> Try({ container : {}, rest : EState }, [Bad(Str)])
+	encode_record_field = |_, state, name| Ok({ container: {}, rest: { tokens: List.append(state.tokens, "F:${name}"), log: state.log, } })
+
+	encode_record_end : {}, EState -> Try(EState, [Bad(Str)])
+	encode_record_end = |_, state| Ok({ tokens: List.append(state.tokens, "}R"), log: state.log })
+
+	encode_tag_start : EState, Str, U64 -> Try({ container : {}, rest : EState }, [Bad(Str)])
+	encode_tag_start = |state, tag, count| Ok({ container: {}, rest: { tokens: List.append(state.tokens, "G:${tag}:${U64.to_str(count)}"), log: List.append(state.log, "enc_tag:${tag}"), } })
+
+	encode_tag_payload : {}, EState -> Try({ container : {}, rest : EState }, [Bad(Str)])
+	encode_tag_payload = |_, state| Ok({ container: {}, rest: state })
+
+	encode_tag_end : {}, EState -> Try(EState, [Bad(Str)])
+	encode_tag_end = |_, state| Ok({ tokens: List.append(state.tokens, ":G"), log: state.log })
+
+	encode_dict_start : EState, U64 -> Try({ container : {}, rest : EState }, [Bad(Str)])
+	encode_dict_start = |state, count| Ok({ container: {}, rest: { tokens: List.append(state.tokens, "D{${U64.to_str(count)}}"), log: List.append(state.log, "enc_dict"), } })
+
+	encode_dict_entry : {}, EState -> Try({ container : {}, rest : EState }, [Bad(Str)])
+	encode_dict_entry = |_, state| Ok({ container: {}, rest: write_key(state)? })
+
+	encode_dict_after_key : {}, EState -> Try({ container : {}, rest : EState }, [Bad(Str)])
+	encode_dict_after_key = |_, state| Ok({ container: {}, rest: state })
+
+	encode_dict_end : {}, EState -> Try(EState, [Bad(Str)])
+	encode_dict_end = |_, state| Ok({ tokens: List.append(state.tokens, "}D"), log: state.log })
 
 	parse_u8 : TraceFormat, PState -> Try({ value : U8, rest : PState }, [Bad(Str)])
 	parse_u8 = |_, state| {
@@ -327,40 +316,32 @@ TraceFormat := [Default].{
 		}
 	}
 
-	parse_tag_union : TraceFormat, Encoding.ParseTagUnionSpec(a, TraceFormat, PState, [Bad(Str)]), PState -> Try({ value : a, rest : PState }, [Bad(Str)])
-	parse_tag_union = |encoding, spec, state| {
+	parse_tag_start : TraceFormat, PState -> Try({ tag : Str, container : {}, rest : PState }, [Bad(Str)])
+	parse_tag_start = |_, state| {
 		tok = take_token(state)?
 		if Str.starts_with(tok.tok, "G:") {
 			body = Str.drop_prefix(tok.tok, "G:")
 			parts = Str.split_on(body, ":")
 			match parts {
-				[tag_name, _count_str] => {
-					logged = append_parse_log(tok.rest, "par_tag:${tag_name}")
-					parsed = Encoding.ParseTagUnionSpec.parse(
-						spec,
-						{
-							tag: tag_name,
-							encoding,
-							state: logged,
-							start_payloads: |s, _| Ok(s),
-							next_payload: |s, _, _| Ok(s),
-							finish_payloads: |s, _| Ok(s),
-							missing: Bad("missing tag"),
-						},
-					)?
-					end_tok = take_token(parsed.rest)?
-					if end_tok.tok == ":G" {
-						Ok({ value: parsed.value, rest: end_tok.rest })
-					} else {
-						Err(Bad("expected tag end"))
-					}
-				}
+				[tag, _count_str] => Ok({ tag, container: {}, rest: append_parse_log(tok.rest, "par_tag:${tag}") })
 				_ => Err(Bad("bad tag header"))
 			}
 		} else {
 			Err(Bad("expected tag"))
 		}
 	}
+
+	parse_tag_payload : TraceFormat, {}, PState, U64, U64 -> Try(PState, [Bad(Str)])
+	parse_tag_payload = |_, _, state, _, _| Ok(state)
+
+	parse_tag_end : TraceFormat, {}, PState, U64 -> Try(PState, [Bad(Str)])
+	parse_tag_end = |_, _, state, _| {
+		end_tok = take_token(state)?
+		if end_tok.tok == ":G" Ok(end_tok.rest) else Err(Bad("expected tag end"))
+	}
+
+	unknown_tag : TraceFormat, Str -> [Bad(Str)]
+	unknown_tag = |_, _| Bad("missing tag")
 }
 
 EState : { tokens : List(Str), log : List(Str) }

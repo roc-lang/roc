@@ -14,17 +14,44 @@ Format := [Default].{
 	encode_str : Str, U64 -> Try(U64, [])
 	encode_str = |value, state| Ok(state + value.count_utf8_bytes())
 
-	encode_tuple : U64, U64, (U64, (U64, (U64 -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])
-	encode_tuple = |state, _count, write| write(state, |items, write_item| write_item(items))
+	encode_tuple_start : U64, U64 -> Try({ container : {}, rest : U64 }, [])
+	encode_tuple_start = |state, _count| Ok({ container: {}, rest: state })
 
-	encode_record : U64, U64, (U64, (U64, Str, (U64 -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])
-	encode_record = |state, _count, write| write(state, |fields, _name, write_field| write_field(fields))
+	encode_tuple_item : {}, U64 -> Try({ container : {}, rest : U64 }, [])
+	encode_tuple_item = |_, state| Ok({ container: {}, rest: state })
 
-	encode_tag : U64, Str, U64, (U64, (U64, (U64 -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])
-	encode_tag = |state, tag, _count, write| write(state + 10000 + tag.count_utf8_bytes(), |payloads, write_payload| write_payload(payloads))
+	encode_tuple_end : {}, U64 -> Try(U64, [])
+	encode_tuple_end = |_, state| Ok(state)
 
-	encode_dict : U64, U64, (U64, (U64, (U64 -> Try(U64, [])), (U64 -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])
-	encode_dict = |state, _count, write| write(state, |items, write_key, write_value| write_value(write_key(items)?))
+	encode_record_start : U64, U64 -> Try({ container : {}, rest : U64 }, [])
+	encode_record_start = |state, _count| Ok({ container: {}, rest: state })
+
+	encode_record_field : {}, U64, Str -> Try({ container : {}, rest : U64 }, [])
+	encode_record_field = |_, state, _name| Ok({ container: {}, rest: state })
+
+	encode_record_end : {}, U64 -> Try(U64, [])
+	encode_record_end = |_, state| Ok(state)
+
+	encode_tag_start : U64, Str, U64 -> Try({ container : {}, rest : U64 }, [])
+	encode_tag_start = |state, tag, _count| Ok({ container: {}, rest: state + 10000 + tag.count_utf8_bytes() })
+
+	encode_tag_payload : {}, U64 -> Try({ container : {}, rest : U64 }, [])
+	encode_tag_payload = |_, state| Ok({ container: {}, rest: state })
+
+	encode_tag_end : {}, U64 -> Try(U64, [])
+	encode_tag_end = |_, state| Ok(state)
+
+	encode_dict_start : U64, U64 -> Try({ container : {}, rest : U64 }, [])
+	encode_dict_start = |state, _count| Ok({ container: {}, rest: state })
+
+	encode_dict_entry : {}, U64 -> Try({ container : {}, rest : U64 }, [])
+	encode_dict_entry = |_, state| Ok({ container: {}, rest: state })
+
+	encode_dict_after_key : {}, U64 -> Try({ container : {}, rest : U64 }, [])
+	encode_dict_after_key = |_, state| Ok({ container: {}, rest: state })
+
+	encode_dict_end : {}, U64 -> Try(U64, [])
+	encode_dict_end = |_, state| Ok(state)
 
 	encode_key_start : Format, U64 -> Try(U64, [])
 	encode_key_start = |_, state| Ok(state + 100)

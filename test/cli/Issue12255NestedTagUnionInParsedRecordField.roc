@@ -52,23 +52,20 @@ Counted := [Default].{
 		Ok(parts.rest)
 	}
 
-	parse_tag_union : Counted, Encoding.ParseTagUnionSpec(a, Counted, State, [Bad]), State -> Try({ value : a, rest : State }, [Bad])
-	parse_tag_union = |encoding, spec, state| {
+	parse_tag_start : Counted, State -> Try({ tag : Str, container : {}, rest : State }, [Bad])
+	parse_tag_start = |_, state| {
 		parts = take_token(state)?
-
-		Encoding.ParseTagUnionSpec.parse(
-			spec,
-			{
-				tag: parts.value,
-				encoding,
-				state: parts.rest,
-				start_payloads: |payload_state, _count| Ok(payload_state),
-				next_payload: |payload_state, _index, _count| Ok(payload_state),
-				finish_payloads: |payload_state, _count| Ok(payload_state),
-				missing: Bad,
-			},
-		)
+		Ok({ tag: parts.value, container: {}, rest: parts.rest })
 	}
+
+	parse_tag_payload : Counted, {}, State, U64, U64 -> Try(State, [Bad])
+	parse_tag_payload = |_, _, state, _, _| Ok(state)
+
+	parse_tag_end : Counted, {}, State, U64 -> Try(State, [Bad])
+	parse_tag_end = |_, _, state, _| Ok(state)
+
+	unknown_tag : Counted, Str -> [Bad]
+	unknown_tag = |_, _| Bad
 
 	invalid_value : Counted, State -> [Bad]
 	invalid_value = |_, _| Bad
