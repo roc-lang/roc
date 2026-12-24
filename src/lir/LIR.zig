@@ -2208,6 +2208,12 @@ pub const LirProcSpec = struct {
     /// Who wrote this procedure's body. Every procedure built from another's
     /// body keeps its source's origin.
     origin: base.ProcOrigin = .program,
+    /// Set on a procedure Heap Frames adds to continue an activation. Its
+    /// parameters, and what it loads from a record, are the bytes a local
+    /// held, which need not be a live value there: the local can be waiting
+    /// for its first value, or have given its value or part of it away.
+    /// Evaluators must not inspect those bytes as live values.
+    carries_saved_locals: bool = false,
     /// Explicit native-stack probing requirement for this proc.
     stack_probe: StackProbe = .default,
     /// Final ARC ownership signature persisted for indirect runtime dispatch.

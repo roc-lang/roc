@@ -43,6 +43,7 @@ pub fn writeProc(
     }
     if (proc.tail_group.get()) |group| try writer.print(" tail_group={d}", .{@backingInt(group)});
     if (proc.tail_carry) try writer.writeAll(" tail_carry");
+    if (proc.carries_saved_locals) try writer.writeAll(" saved_locals");
     if (proc.origin != .program) try writer.print(" origin={s}", .{@tagName(proc.origin)});
     try writer.writeAll("\n");
 

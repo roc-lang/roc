@@ -16802,9 +16802,9 @@ which overlapping row variables checking selected; lowering carries that
 substitution alongside the nested evidence rather than inferring it again.
 Field-name evidence does not authorize a different error representation.
 
-A tag union demands `parse_tag_start`, `parse_tag_end` and `unknown_tag :
-encoding, c, state, Str -> err`, and `parse_tag_payload` when some tag has a
-payload. They take the parser's own encoding and state, relate one container
+A tag union demands `parse_tag_start`, `parse_tag_payload`, `parse_tag_end` and
+`unknown_tag : encoding, c, state, Str -> err`, whichever of its tags have
+payloads. They take the parser's own encoding and state, relate one container
 type, and fail with the format's error; an operation at another type is
 rejected during checking. Custom payload validation translates domain errors
 before returning the format error.
@@ -32821,7 +32821,10 @@ stable. A crash abandons the stack as it abandons every other allocation.
 holds exactly what the local held, so every reference count, borrow and transfer
 ARC placed means the same on both sides of a cut, and no later stage learns
 anything new about reference counting. The records are not Roc values: nothing
-retains, releases or inspects them.
+retains, releases or inspects them. A saved local need not hold a live value: it
+can be waiting for its first one, or have given its value or part of it away.
+So `LirProcSpec.carries_saved_locals` marks the procedures that receive or load
+such bytes, and the interpreter does not check them as it checks a value.
 
 **Erased and runtime recursion.** The pass sees direct calls only, so a derived
 codec never hands a format method a function that descends (Structural

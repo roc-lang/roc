@@ -2241,6 +2241,8 @@ pub const Interpreter = struct {
                     );
                 }
                 frame.setLocal(param, coerced);
+            } else if (proc_spec.carries_saved_locals) {
+                frame.setLocal(param, coerced);
             } else {
                 // A borrowed struct parameter's caller may have given away
                 // the slots its body never reads (design.md "Borrowed Read
@@ -2778,7 +2780,11 @@ pub const Interpreter = struct {
                         self.conformanceSnapshotResult(obs, value, ret_layout);
                         rc_conformance.endStatement(obs);
                     }
-                    try self.setLocalChecked(frame, current, assign.target, value, assign.op == .box_alloc_zeroed);
+                    if (assign.op == .ptr_load and self.store.getProcSpecImmediate(frame.proc_id).carries_saved_locals) {
+                        frame.setLocal(assign.target, value);
+                    } else {
+                        try self.setLocalChecked(frame, current, assign.target, value, assign.op == .box_alloc_zeroed);
+                    }
                     current = assign.next;
                 },
                 .assign_list => |assign| {
