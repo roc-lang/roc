@@ -52877,9 +52877,10 @@ const BodyContext = struct {
             // reads at that row an instance checking named at the narrower
             // one. The value keeps its own row and is widened into the
             // body's, as a read of any value is (design.md "Closed Result
-            // Rows At Template Boundaries"). The body's row carries no
-            // constraint and takes no value from outside the body, so every
-            // instance whose rows the read's include holds this value.
+            // Rows At Template Boundaries"). The body's row takes no value
+            // from outside the body and carries no constraint that closing a
+            // row does not discharge, so every instance whose rows the
+            // read's include holds this value.
             if (try self.bodyRowIsRequestDetermined()) {
                 for (roots) |candidate| {
                     const root_view = &self.builder.moduleViews()[candidate.view];

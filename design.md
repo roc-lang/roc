@@ -8252,8 +8252,8 @@ called as a method of `S := { n : U64 }` is an `S -> U64`, and its instance is
 a `{ n : U64 } -> U64`. The variables the instance is forwarded over are the
 scheme's, which the specialization fixes, and every other variable of the
 instance's type is decided (Decided Variables), which checking sealed the
-instance's root at its one instantiation. The read takes that instantiation for those variables before
-it compares types (`InstGraph.specializationChoiceTypeViewForNode`), as the
+instance's root at its one instantiation. The read takes that instantiation
+for those variables before it compares types (`InstGraph.specializationChoiceTypeViewForNode`), as the
 graph's relation freeze would give them; `items = match node { Leaf(_, x)
 => [x], Empty => [] }` reads `node` at `Leaf`'s `_` payload, which no
 instance of `items` fixes. A body specialized at a result row its request
@@ -8262,9 +8262,11 @@ than the one checking instantiated its template at, and checking names no
 instance at the wider one. Its read takes an instance whose rows the read's
 include (`TypeMatchMode.right_rows_include_left`), at the instance's own row,
 under a `row_widen` to the read's (Row Joins). The variable that row ends in
-is an input of nothing in the template's type and carries no constraint, so
-every such instance holds one value. A read that finds no instance is a
-compiler bug, with one exception:
+is an input of nothing in the template's type, and the only constraints it
+can carry are the ones closing a row discharges, `is_eq` and `to_hash`, which
+behave alike at every row holding a value's tag. So every such instance holds
+one value. A read that finds no instance is a compiler bug, with one
+exception:
 inspection's call of a `to_inspect` override whose owner takes type arguments
 (`T(a) -> Str`) computes the binding it is bound to in place
 (`InstanceRead.open_inspect_override`). Inspection reaches the owner at
