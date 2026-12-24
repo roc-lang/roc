@@ -17457,7 +17457,7 @@ fn ensureBuiltinNominalDeclEntries(self: *Self) Allocator.Error!void {
         &statements,
         &self.var_map,
         .of(builtin_env),
-        self.cir,
+        .of(self.cir),
         self.gpa,
     );
 
@@ -45869,7 +45869,7 @@ fn copyImportedBindingSchemeCodecRequirements(
             &self.var_map,
             null,
             source.names(),
-            self.cir,
+            .of(self.cir),
             self.gpa,
         );
         var constraint = source_constraint;
@@ -45880,7 +45880,7 @@ fn copyImportedBindingSchemeCodecRequirements(
             &self.var_map,
             null,
             source.names(),
-            self.cir,
+            .of(self.cir),
             self.gpa,
         );
         const method_text = source.names().idents.getText(source_constraint.fn_name);
@@ -46332,7 +46332,7 @@ fn copyVarWithSourceSubstitutions(
         &self.var_map,
         source_alias_substitutions,
         source.names(),
-        self.cir,
+        .of(self.cir),
         self.gpa,
     );
 
@@ -56416,7 +56416,7 @@ fn importedOwnerContextSubstitutions(
         &.{owner_statement},
         &self.var_map,
         source.names(),
-        self.cir,
+        .of(self.cir),
         self.gpa,
     );
     try self.postProcessCopiedVars(first_new_var, Region.zero());

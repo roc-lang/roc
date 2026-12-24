@@ -3742,7 +3742,7 @@ fn copyIntoConsumer(consumer: *TestEnv, source: *DeclaringModule, var_: Var) std
         &var_mapping,
         null,
         .of(source.env),
-        consumer.module_env,
+        .of(consumer.module_env),
         consumer.module_env.gpa,
     );
 }
@@ -3771,7 +3771,7 @@ test "cross-module copy substitutes exact source vars without conflating equal r
         &var_mapping,
         null,
         .of(source.module_env),
-        consumer.module_env,
+        .of(consumer.module_env),
         gpa,
     );
     const copied_content = consumer.module_env.types.resolveVar(copied_tuple_root).desc.content;
@@ -3840,7 +3840,7 @@ test "cross-module copy substitutes every application of an explicit alias decla
         &var_mapping,
         &alias_source_mapping,
         .of(source.module_env),
-        consumer.module_env,
+        .of(consumer.module_env),
         gpa,
     );
 
@@ -3856,7 +3856,7 @@ test "cross-module copy substitutes every application of an explicit alias decla
         &var_mapping,
         &alias_source_mapping,
         .of(source.module_env),
-        consumer.module_env,
+        .of(consumer.module_env),
         gpa,
     );
     try std.testing.expect(unrelated_copy != replacement);

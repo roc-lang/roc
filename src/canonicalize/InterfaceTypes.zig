@@ -52,6 +52,48 @@ codec_requirements: CodecRequirement.SafeList,
 /// range per entry of the module's `requires_types`.
 requirement_identities: collections.SafeList(Var),
 requirement_identity_ranges: IdentityRange.SafeList,
+/// The one allocation every column above borrows, once `pack` has made it.
+/// Null while the interface is being built, and for one loaded in place inside
+/// a cache entry, which the module's environment owns.
+block: ?[]align(CompactWriter.SERIALIZATION_ALIGNMENT.toByteUnits()) u8 = null,
+
+/// An empty interface, ready to be written.
+pub fn init(gpa: Allocator) Allocator.Error!Self {
+    var types = try types_mod.Store.initCapacity(gpa, 256, 256);
+    errdefer types.deinit();
+    var idents = try Ident.Store.initCapacity(gpa, 64);
+    errdefer idents.deinit(gpa);
+    return .{
+        .types = types,
+        .idents = idents,
+        .identities = try base.SerialStringInterner.initCapacity(gpa, 16),
+        .identity_displays = .{},
+        .self_identity = .none,
+        .roots = .{},
+        .codec_requirements = .{},
+        .requirement_identities = .{},
+        .requirement_identity_ranges = .{},
+    };
+}
+
+/// Move every column of a finished interface into one block that holds exactly
+/// its entries. A module keeps its interface for as long as anything can
+/// import it, so none of the room its columns grew into is kept with it.
+pub fn pack(self: *Self, gpa: Allocator) Allocator.Error!void {
+    std.debug.assert(self.block == null);
+    var arena = base.SingleThreadArena.init(gpa);
+    defer arena.deinit();
+    var writer = CompactWriter.init();
+    const header = try writer.appendAlloc(arena.allocator(), Serialized);
+    try header.serialize(self, arena.allocator(), &writer);
+    const block = try gpa.alignedAlloc(u8, CompactWriter.SERIALIZATION_ALIGNMENT, writer.total_bytes);
+    _ = writer.writeToBuffer(block) catch unreachable; // block has exactly writer.total_bytes bytes
+    const packed_header: *const Serialized = @ptrCast(block.ptr);
+    var interface = packed_header.deserializeInto(@intFromPtr(block.ptr), gpa, .sealed);
+    interface.block = block;
+    self.deinit(gpa);
+    self.* = interface;
+}
 
 pub fn deinit(self: *Self, gpa: Allocator) void {
     self.types.deinit();
@@ -62,6 +104,8 @@ pub fn deinit(self: *Self, gpa: Allocator) void {
     self.codec_requirements.deinit(gpa);
     self.requirement_identities.deinit(gpa);
     self.requirement_identity_ranges.deinit(gpa);
+    // The columns above borrow the block, so it goes last.
+    if (self.block) |block| gpa.free(block);
 }
 
 /// Hand every variable and constraint index this interface records outside its

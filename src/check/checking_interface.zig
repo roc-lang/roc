@@ -92,7 +92,8 @@ pub fn publish(
 const Publication = struct {
     env: *const ModuleEnv,
     scope: *const dependencies.Scope,
-    projected: ModuleEnv,
+    /// The interface under construction.
+    projected: can.InterfaceTypes,
     copied: collections.EpochMap(Var, Var),
     seen_nodes: collections.DenseMap(CIR.Node.Idx, void),
     seen_annos: collections.DenseMap(CIR.TypeAnno.Idx, void),
@@ -101,15 +102,10 @@ const Publication = struct {
     annos: std.ArrayList(CIR.TypeAnno.Idx) = .empty,
     hasher: base.Sha256 = base.Sha256.init(.{}),
     rooted: collections.DenseMap(CIR.Node.Idx, void),
-    roots: can.InterfaceTypes.Root.SafeList = .{},
-    codec_requirements: ModuleEnv.BindingSchemeCodecRequirement.SafeList = .{},
-    requirement_identities: collections.SafeList(Var) = .{},
-    requirement_identity_ranges: can.InterfaceTypes.IdentityRange.SafeList = .{},
 
     fn init(env: *const ModuleEnv, scope: *const dependencies.Scope) Allocator.Error!Publication {
-        var projected = try ModuleEnv.init(env.gpa, "");
-        errdefer projected.deinit();
-        try projected.initCIRFields("CheckingInterface");
+        var projected = try can.InterfaceTypes.init(env.gpa);
+        errdefer projected.deinit(env.gpa);
         var result = Publication{
             .env = env,
             .scope = scope,
@@ -126,7 +122,7 @@ const Publication = struct {
     }
 
     fn deinit(self: *Publication) void {
-        self.projected.deinit();
+        self.projected.deinit(self.env.gpa);
         self.copied.deinit();
         self.seen_nodes.deinit();
         self.seen_annos.deinit();
@@ -134,10 +130,6 @@ const Publication = struct {
         self.references.deinit(self.env.gpa);
         self.annos.deinit(self.env.gpa);
         self.rooted.deinit();
-        self.roots.deinit(self.env.gpa);
-        self.codec_requirements.deinit(self.env.gpa);
-        self.requirement_identities.deinit(self.env.gpa);
-        self.requirement_identity_ranges.deinit(self.env.gpa);
     }
 
     fn bytes(self: *Publication, data: []const u8) Allocator.Error!void {
@@ -257,7 +249,7 @@ const Publication = struct {
     fn nodeType(self: *Publication, node_id: CIR.Node.Idx) Allocator.Error!void {
         const copied = try self.ty(ModuleEnv.varFrom(node_id));
         if ((try self.rooted.getOrPut(node_id)).found_existing) return;
-        _ = try self.roots.append(self.env.gpa, .{ .node = @backingInt(node_id), .type_var = @backingInt(copied) });
+        _ = try self.projected.roots.append(self.env.gpa, .{ .node = @backingInt(node_id), .type_var = @backingInt(copied) });
     }
 
     /// Publish one type; the result is its variable in the projected store.
@@ -269,7 +261,7 @@ const Publication = struct {
             &self.copied,
             null,
             .of(self.env),
-            &self.projected,
+            .ofInterface(&self.projected, self.env.gpa),
             self.env.gpa,
         );
         dependencies.hashU32(&self.hasher, @backingInt(copied));
@@ -298,10 +290,10 @@ const Publication = struct {
             // that names this module's expressions stays here.
             var published = constraint;
             published.fn_var = fn_var;
-            published.fn_name = try self.projected.insertIdent(base.Ident.for_text(self.env.getIdent(constraint.fn_name)));
+            published.fn_name = try self.projected.idents.insert(self.env.gpa, base.Ident.for_text(self.env.getIdent(constraint.fn_name)));
             published.provenance = .{};
             const range = try self.projected.types.appendStaticDispatchConstraints(&.{published});
-            _ = try self.codec_requirements.append(self.env.gpa, .{
+            _ = try self.projected.codec_requirements.append(self.env.gpa, .{
                 .node_idx = @backingInt(node_id),
                 .scheme_root = @backingInt(self.copied.get(self.env.types.resolveVar(ModuleEnv.varFrom(node_id)).var_).?),
                 .receiver_var = @backingInt(receiver_var),
@@ -520,7 +512,7 @@ const Publication = struct {
                 &.{@backingInt(owner.owner)},
                 &self.copied,
                 .of(env),
-                &self.projected,
+                .ofInterface(&self.projected, env.gpa),
                 env.gpa,
             );
             try self.scheme(entry.value.type_node_idx);
@@ -549,14 +541,14 @@ const Publication = struct {
             try self.nodeType(ModuleEnv.nodeIdxFrom(required.type_anno));
             const identities = try canonical_type_keys.identityVarsFromVar(env.gpa, &env.types, env, ModuleEnv.varFrom(required.type_anno));
             defer env.gpa.free(identities);
-            _ = try self.requirement_identity_ranges.append(env.gpa, .{
-                .start = @intCast(self.requirement_identities.items().len),
+            _ = try self.projected.requirement_identity_ranges.append(env.gpa, .{
+                .start = @intCast(self.projected.requirement_identities.items().len),
                 .len = @intCast(identities.len),
             });
             for (identities) |identity| {
                 const copied = self.copied.get(env.types.resolveVar(identity).var_) orelse
                     base.invariant("a platform requirement's identity variables are part of its published type", .{});
-                _ = try self.requirement_identities.append(env.gpa, copied);
+                _ = try self.projected.requirement_identities.append(env.gpa, copied);
             }
         }
         try self.section("hosted entries", env.hosted_entries.items().len);
@@ -587,72 +579,48 @@ const Publication = struct {
         const root = try writer.appendAlloc(allocator, types.Store.Serialized);
         try root.serialize(&self.projected.types, allocator, &writer);
         const names = try writer.appendAlloc(allocator, base.Ident.Store.Serialized);
-        try names.serialize(self.projected.getIdentStoreConst(), allocator, &writer);
+        try names.serialize(&self.projected.idents, allocator, &writer);
         const bytes_out = try allocator.alloc(u8, writer.total_bytes);
         _ = writer.writeToBuffer(bytes_out) catch unreachable; // bytes_out has exactly writer.total_bytes bytes
         try self.bytes(bytes_out);
-        for (0..self.projected.module_identities.count()) |i| {
-            const identity = self.projected.moduleIdentityHash(@fromBackingInt(@as(u32, @intCast(i))));
+        for (0..self.projected.identities.count()) |i| {
+            const identity = self.projected.identityHash(@fromBackingInt(@as(u32, @intCast(i))));
             dependencies.hashU32(&self.hasher, self.scope.ordinal(identity.*));
         }
         return self.hasher.finalResult();
     }
 
-    /// Hand the projected types over as the interface importers read. Hashing
-    /// named every source reference by its published slot; importers read
-    /// source nodes, so each slot is resolved back to its node first.
+    /// Finish the interface importers read, and leave this publication an
+    /// empty one. Hashing named every source reference by its published slot;
+    /// importers read source nodes, so each slot is resolved back to its node
+    /// first.
     fn takeInterface(self: *Publication) Allocator.Error!can.InterfaceTypes {
         const gpa = self.env.gpa;
+        const interface = &self.projected;
         var mapper = SlotBinding{ .publication = self };
-        try self.projected.types.rebindSourceReferences(&mapper);
+        try interface.types.rebindSourceReferences(&mapper);
+        if (interface.identities.lookup(self.env.contentIdentityHash().?)) |identity| {
+            interface.self_identity = .some(@fromBackingInt(identity));
+        }
 
-        std.mem.sort(can.InterfaceTypes.Root, self.roots.items(), {}, can.InterfaceTypes.Root.lessThan);
+        std.mem.sort(can.InterfaceTypes.Root, interface.roots.items(), {}, can.InterfaceTypes.Root.lessThan);
         const Requirement = ModuleEnv.BindingSchemeCodecRequirement;
-        std.mem.sort(Requirement, self.codec_requirements.items(), {}, struct {
+        std.mem.sort(Requirement, interface.codec_requirements.items(), {}, struct {
             fn lessThan(_: void, a: Requirement, b: Requirement) bool {
                 return a.node_idx < b.node_idx;
             }
         }.lessThan);
 
-        var interface = try self.moveInterface();
-        errdefer interface.deinit(gpa);
         // Importers read each row in one piece, exactly as every reader of a
         // checked module's own store does. No variable keeps its number: the
         // interface's tables hold every one an importer starts from.
-        try interface.types.canonicalizeAndSeal(&interface.idents, 0, &interface);
-        return interface;
-    }
+        try interface.types.canonicalizeAndSeal(&interface.idents, 0, interface);
+        try interface.pack(gpa);
 
-    /// Move the projected types and the tables over them out of this
-    /// publication, leaving it empty.
-    fn moveInterface(self: *Publication) Allocator.Error!can.InterfaceTypes {
-        const gpa = self.env.gpa;
-        var empty_types = try types.Store.initCapacity(gpa, 0, 0);
-        errdefer empty_types.deinit();
-        var empty_idents = try base.Ident.Store.initCapacity(gpa, 0);
-        errdefer empty_idents.deinit(gpa);
-        const empty_identities = try base.SerialStringInterner.initCapacity(gpa, 0);
-
-        const interface = can.InterfaceTypes{
-            .types = self.projected.types,
-            .idents = self.projected.common.idents,
-            .identities = self.projected.module_identities,
-            .identity_displays = self.projected.module_identity_displays,
-            .self_identity = if (self.projected.lookupModuleIdentity(self.env.contentIdentityHash().?)) |identity| .some(identity) else .none,
-            .roots = self.roots,
-            .codec_requirements = self.codec_requirements,
-            .requirement_identities = self.requirement_identities,
-            .requirement_identity_ranges = self.requirement_identity_ranges,
-        };
-        self.projected.types = empty_types;
-        self.projected.common.idents = empty_idents;
-        self.projected.module_identities = empty_identities;
-        self.projected.module_identity_displays = .{};
-        self.roots = .{};
-        self.codec_requirements = .{};
-        self.requirement_identities = .{};
-        self.requirement_identity_ranges = .{};
-        return interface;
+        const empty = try can.InterfaceTypes.init(gpa);
+        const finished = interface.*;
+        interface.* = empty;
+        return finished;
     }
 };
 
@@ -663,7 +631,7 @@ const SlotBinding = struct {
 
     pub fn node(self: *SlotBinding, owner: base.ModuleIdentity.Idx, published: u32) Error!u32 {
         const publication = self.publication;
-        const hash = publication.projected.moduleIdentityHash(owner);
+        const hash = publication.projected.identityHash(owner);
         if (base.ModuleIdentity.eql(hash, publication.env.contentIdentityHash().?)) return publication.references.items()[published];
         const dependency = publication.scope.environments.get(hash.*) orelse
             base.invariant("checking reference owners belong to the publication scope", .{});
@@ -678,7 +646,7 @@ const ProjectionBinding = struct {
 
     pub fn node(self: *ProjectionBinding, owner: base.ModuleIdentity.Idx, raw: u32) Error!u32 {
         const publication = self.publication;
-        const hash = publication.projected.moduleIdentityHash(owner);
+        const hash = publication.projected.identityHash(owner);
         const original = publication.env.lookupModuleIdentity(hash) orelse
             base.invariant("projected type ownership was copied from the source environment", .{});
         return publication.foreignNode(original, raw);
