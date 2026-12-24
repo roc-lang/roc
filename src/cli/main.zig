@@ -13687,6 +13687,10 @@ const CliTestPlanModule = struct {
     module: BuildEnv.CompiledModuleInfo,
     artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
     test_roots: []check.CheckedArtifact.RootRequest,
+    /// Each source root's position among all of its module's test roots
+    /// (`boxy_unit.testRootRequests`), which names its test unit's wrapper
+    /// whether or not the plan selects the roots before it.
+    unit_root_indices: []u32,
     /// Complete reporting-plan slot for each source root, independent of the subset.
     result_indices: []u32,
     /// For each source root, the index of its outcome in the module's
@@ -13705,6 +13709,7 @@ const CliTestPlanModule = struct {
 
     fn deinit(self: *CliTestPlanModule, allocator: Allocator) void {
         allocator.free(self.test_roots);
+        allocator.free(self.unit_root_indices);
         allocator.free(self.result_indices);
         allocator.free(self.reused);
         if (self.outcome_file) |*file| file.deinit(allocator);
@@ -13857,29 +13862,55 @@ fn collectTestRootRequests(
     module: BuildEnv.CompiledModuleInfo,
     artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
     selection: cli_args.PureSelection,
-    repl: ?cli_args.ReplInput,
-) Allocator.Error![]check.CheckedArtifact.RootRequest {
+    selected: CliTestExpects,
+) Allocator.Error!CollectedTestRoots {
     var roots = std.ArrayList(check.CheckedArtifact.RootRequest).empty;
     errdefer roots.deinit(allocator);
-    if (!selection.runsPure()) return try roots.toOwnedSlice(allocator);
-
-    for (artifact.root_requests.requests.items()) |root| {
-        if (root.kind != .test_expect or root.requires_pairing) continue;
-        if (!replRunsExpect(repl, module, testRootRegion(module.semantic.env, root.source))) continue;
-        try roots.append(allocator, root);
+    var unit_root_indices = std.ArrayList(u32).empty;
+    errdefer unit_root_indices.deinit(allocator);
+    if (selection.runsPure()) {
+        var next_unit_root: u32 = 0;
+        for (artifact.root_requests.requests.items()) |root| {
+            if (!compile.boxy_unit.isTestRoot(root)) continue;
+            const unit_root = next_unit_root;
+            next_unit_root += 1;
+            if (!selected.contains(module, testRootRegion(module.semantic.env, root.source))) continue;
+            try roots.append(allocator, root);
+            try unit_root_indices.append(allocator, unit_root);
+        }
     }
 
-    return try roots.toOwnedSlice(allocator);
+    const owned_roots = try roots.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_roots);
+    return .{ .roots = owned_roots, .unit_root_indices = try unit_root_indices.toOwnedSlice(allocator) };
 }
 
-/// Whether the command runs the top-level expect at `region` of `module`.
-/// Every command but `roc repl` runs each one it selects. A `roc repl`
-/// program runs the expect that holds its input and none of the expects of
-/// the root module or of the packages it loads.
-fn replRunsExpect(repl: ?cli_args.ReplInput, module: BuildEnv.CompiledModuleInfo, region: base.Region) bool {
-    const input = repl orelse return true;
-    return std.mem.eql(u8, module.source, input.source) and region.start.offset >= input.input_offset;
-}
+/// A module's selected test roots, with each one's position among all of the
+/// module's test roots (`CliTestPlanModule.unit_root_indices`).
+const CollectedTestRoots = struct {
+    roots: []check.CheckedArtifact.RootRequest,
+    unit_root_indices: []u32,
+};
+
+/// The top-level expects a run of the `roc test` pipeline selects.
+const CliTestExpects = union(enum) {
+    /// Each one of the root and its local dependencies.
+    every,
+    /// The one that holds a `roc repl` program's input, and none of the
+    /// expects of the root module or of the packages it loads.
+    repl: cli_args.ReplInput,
+    /// The ones an earlier run saw fail, run again to diagram them.
+    failed: *const ExpectDiagramPass,
+
+    /// Whether the run selects the top-level expect at `region` of `module`.
+    fn contains(self: CliTestExpects, module: BuildEnv.CompiledModuleInfo, region: base.Region) bool {
+        return switch (self) {
+            .every => true,
+            .repl => |input| std.mem.eql(u8, module.source, input.source) and region.start.offset >= input.input_offset,
+            .failed => |pass| pass.failedWithin(module.path, region),
+        };
+    }
+};
 
 /// Whether `selection` runs a top-level expect of this kind.
 fn pureSelectionRunsRootKind(selection: cli_args.PureSelection, kind: check.CheckedArtifact.RootRequestKind) bool {
@@ -13913,7 +13944,7 @@ fn buildCliTestPlan(
     modules: []const BuildEnv.CompiledModuleInfo,
     module_results: *std.ArrayList(CliModuleTestResult),
     selection: cli_args.PureSelection,
-    repl: ?cli_args.ReplInput,
+    selected: CliTestExpects,
 ) Allocator.Error!CliTestPlan {
     var planned_modules = std.ArrayList(CliTestPlanModule).empty;
     var entries = std.ArrayList(CliTestPlanEntry).empty;
@@ -13937,8 +13968,10 @@ fn buildCliTestPlan(
             .fetched, .compiler_owned => continue,
         }
         const artifact = module.semantic.checked_artifact orelse continue;
-        const test_roots = try collectTestRootRequests(ctx.gpa, module, artifact, selection, repl);
+        const collected = try collectTestRootRequests(ctx.gpa, module, artifact, selection, selected);
+        const test_roots = collected.roots;
         errdefer ctx.gpa.free(test_roots);
+        errdefer ctx.gpa.free(collected.unit_root_indices);
 
         // An expect's condition is a `Bool`, so its root is ineligible only
         // when checking rejected code in the condition itself and left it no
@@ -13950,7 +13983,7 @@ fn buildCliTestPlan(
         for (artifact.compile_time_roots.roots.items()) |root| {
             if (root.kind != .expect or root.request_eligibility != .ineligible) continue;
             if (!(if (root.effectful_expect) selection.runsEffectful() else selection.runsPure())) continue;
-            if (!replRunsExpect(repl, module, testRootRegion(module.semantic.env, root.source))) continue;
+            if (!selected.contains(module, testRootRegion(module.semantic.env, root.source))) continue;
             try checking_results.append(ctx.gpa, .{
                 .result = .compiler_error,
                 .order = @backingInt(root.id),
@@ -13962,7 +13995,7 @@ fn buildCliTestPlan(
         // value the platform `requires` has nothing to read and cannot run.
         for (artifact.root_requests.requests.items()) |root| {
             if (!pureSelectionRunsRootKind(selection, root.kind)) continue;
-            if (!replRunsExpect(repl, module, testRootRegion(module.semantic.env, root.source))) continue;
+            if (!selected.contains(module, testRootRegion(module.semantic.env, root.source))) continue;
             if (!root.requires_pairing) {
                 if (root.kind == .test_expect_effectful) {
                     runs_effectful_root = true;
@@ -13994,6 +14027,7 @@ fn buildCliTestPlan(
         }
         if (test_roots.len == 0) {
             ctx.gpa.free(test_roots);
+            ctx.gpa.free(collected.unit_root_indices);
             continue;
         }
 
@@ -14021,6 +14055,7 @@ fn buildCliTestPlan(
             .module = module,
             .artifact = artifact,
             .test_roots = test_roots,
+            .unit_root_indices = collected.unit_root_indices,
             .result_indices = result_indices,
             .reused = reused,
         });
@@ -14571,6 +14606,163 @@ fn expectFailureDiagram(
         .def, .expr, .required_binding, .hoisted, .literal, .literal_argument => null,
     };
 }
+
+/// A second run of the `roc test` pipeline over the pure expects that failed
+/// in the first one, with each module holding one compiled to record the
+/// values its expects compute (design.md "Expect Failure Diagrams").
+const ExpectDiagramPass = struct {
+    /// Each module the first run compiled.
+    first_modules: []const BuildEnv.CompiledModuleInfo,
+    /// Each module with a failed pure expect.
+    modules: compile.coordinator.ExpectDiagramDemand.Modules = .empty,
+    /// Where each module's failures were reported, ascending, by module path.
+    failures: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
+    /// The first run's results, which take the diagrams (`attach`).
+    results: []CliModuleTestResult = &.{},
+
+    /// Whether a result is a failure the pass runs again.
+    fn wants(result: CliTestResultItem) bool {
+        return result.result == .failed and !result.inline_expect and result.diagram == null and result.detail_origin != .none;
+    }
+
+    /// The failures among `pure_results`, the results of the pure expects of a
+    /// run that compiled `compiled`. The pass borrows both.
+    fn init(allocator: Allocator, pure_results: []const CliModuleTestResult, compiled: []const BuildEnv.CompiledModuleInfo) Allocator.Error!ExpectDiagramPass {
+        var self = ExpectDiagramPass{ .first_modules = compiled };
+        errdefer self.deinit(allocator);
+        for (pure_results) |module_result| {
+            for (module_result.results) |result| {
+                if (!wants(result)) continue;
+                const entry = try self.failures.getOrPutValue(allocator, module_result.path, .empty);
+                try entry.value_ptr.append(allocator, result.region.start.offset);
+            }
+        }
+        var failures = self.failures.valueIterator();
+        while (failures.next()) |offsets| std.mem.sort(u32, offsets.items, {}, std.sort.asc(u32));
+        for (compiled) |module| {
+            if (!self.failures.contains(module.path)) continue;
+            try self.modules.put(allocator, module.path, .{ .package = module.package_name, .name = module.name });
+        }
+        return self;
+    }
+
+    fn deinit(self: *ExpectDiagramPass, allocator: Allocator) void {
+        var failures = self.failures.valueIterator();
+        while (failures.next()) |offsets| offsets.deinit(allocator);
+        self.failures.deinit(allocator);
+        self.modules.deinit(allocator);
+    }
+
+    /// Whether a failure was reported inside the expect at `region` of the
+    /// module at `path`.
+    fn failedWithin(self: *const ExpectDiagramPass, path: []const u8, region: base.Region) bool {
+        const offsets = if (self.failures.get(path)) |recorded| recorded.items else return false;
+        const first = std.sort.lowerBound(u32, offsets, region.start.offset, struct {
+            fn order(start: u32, offset: u32) std.math.Order {
+                return std.math.order(start, offset);
+            }
+        }.order);
+        return first < offsets.len and offsets[first] < region.end.offset;
+    }
+
+    /// Whether every module the second run compiled has the source and the
+    /// imported files it had in the first. A value either one computes can
+    /// come from any of them.
+    fn compiledSameInputs(self: *const ExpectDiagramPass, second_modules: []const BuildEnv.CompiledModuleInfo) bool {
+        for (second_modules) |second| {
+            const first = for (self.first_modules) |module| {
+                if (std.mem.eql(u8, module.path, second.path) and std.mem.eql(u8, module.package_name, second.package_name)) break module;
+            } else return false;
+            if (!std.mem.eql(u8, first.source, second.source)) return false;
+            const first_files = first.semantic.env.file_dependencies.items();
+            const second_files = second.semantic.env.file_dependencies.items();
+            if (first_files.len != second_files.len) return false;
+            for (first_files, second_files) |a, b| {
+                if (a.state != b.state or !std.mem.eql(u8, &a.content_hash, &b.content_hash)) return false;
+            }
+        }
+        return true;
+    }
+
+    /// The second run could not check its modules. The first run checked the
+    /// same ones, so either something they are made of changed in between,
+    /// and the failures have no diagrams, or `err` is an error to report.
+    fn checkingFailed(self: *const ExpectDiagramPass, ctx: *CliCtx, err: CliMainError) CliMainError!void {
+        if (!try self.inputsChangedOnDisk(ctx)) return err;
+    }
+
+    fn inputsChangedOnDisk(self: *const ExpectDiagramPass, ctx: *CliCtx) Allocator.Error!bool {
+        for (self.first_modules) |module| {
+            // The compiler's own modules are not read from disk.
+            if (module.package_origin == .compiler_owned) continue;
+            const read = (try readUnlessGone(ctx, module.path)) orelse return true;
+            const source = try base.source_utils.normalizeLineEndingsRealloc(ctx.gpa, read);
+            defer ctx.gpa.free(source);
+            if (!std.mem.eql(u8, source, module.source)) return true;
+            const env = module.semantic.env;
+            for (env.file_dependencies.items()) |file| {
+                if (file.state != .present) continue;
+                const path = try std.fs.path.resolve(ctx.gpa, &.{ std.fs.path.dirname(module.path) orelse ".", env.fileDependencyRelativePath(file) });
+                defer ctx.gpa.free(path);
+                const bytes = (try readUnlessGone(ctx, path)) orelse return true;
+                defer ctx.gpa.free(bytes);
+                if (!std.mem.eql(u8, &base.SourceDigest.of(bytes).bytes, &file.content_hash)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// A file's bytes, or null when it can no longer be read.
+    fn readUnlessGone(ctx: *CliCtx, path: []const u8) Allocator.Error!?[]u8 {
+        return std.Io.Dir.cwd().readFileAlloc(ctx.io.std_io, path, ctx.gpa, .unlimited) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+    }
+
+    /// Give the first run's failures the diagrams the second run drew.
+    fn attach(self: *const ExpectDiagramPass, allocator: Allocator, rerun: []const CliModuleTestResult, second_modules: []const BuildEnv.CompiledModuleInfo) Allocator.Error!void {
+        if (!self.compiledSameInputs(second_modules)) return;
+        const Place = struct { start: u32, end: u32 };
+        for (rerun) |drawn_module| {
+            var drawn: std.AutoHashMapUnmanaged(Place, expect_diagram.Diagram) = .empty;
+            defer drawn.deinit(allocator);
+            for (drawn_module.results) |result| {
+                const diagram = result.diagram orelse continue;
+                try drawn.put(allocator, .{ .start = result.region.start.offset, .end = result.region.end.offset }, diagram);
+            }
+            if (drawn.count() == 0) continue;
+            for (self.results) |*module_result| {
+                if (!std.mem.eql(u8, module_result.path, drawn_module.path)) continue;
+                const updated = try allocator.dupe(CliTestResultItem, module_result.results);
+                allocator.free(module_result.results);
+                module_result.results = updated;
+                for (updated) |*result| {
+                    if (!wants(result.*)) continue;
+                    const diagram = drawn.get(.{ .start = result.region.start.offset, .end = result.region.end.offset }) orelse continue;
+                    result.diagram = try diagram.clone(allocator);
+                }
+            }
+        }
+    }
+};
+
+/// Draw the diagram of each pure expect `pass` holds, by running those expects
+/// again in modules compiled to record the values they compute. A pure
+/// expect computes the same values every time it runs.
+fn diagramFailedExpects(ctx: *CliCtx, args: cli_args.TestArgs, pass: *const ExpectDiagramPass) CliMainError!void {
+    if (pass.modules.count() == 0) return;
+    var rerun_args = args;
+    rerun_args.pure = .only;
+    rerun_args.timings = false;
+    rerun_args.verbose = false;
+    rerun_args.watch_inputs_file = null;
+    return runTestPipeline(ctx, rerun_args, pass);
+}
+
+/// Writes nothing. Everything a diagram pass's build would write, such as
+/// compile-time `dbg` output, the first run's build already wrote.
+fn discardStderr(_: ?*anyopaque, _: std.Io, _: []const u8) CoreCtx.StdioError!void {}
 
 const CliTestExecutionMode = enum {
     interpreter,
@@ -16035,6 +16227,7 @@ fn checkCliOutcomeOwnership(operation: CliOutcomeOwnershipTest) (Allocator.Error
         },
         .artifact = undefined,
         .test_roots = &roots,
+        .unit_root_indices = &indices,
         .result_indices = &indices,
         .reused = &reused,
         .outcome_file = .{ .key = identity, .outcomes = &outcomes, .bytes = null, .bytes_allocator = allocator },
@@ -16774,9 +16967,9 @@ fn runUnitImageTestPlan(
         const roots = try ctx.gpa.alloc(eval.Inspected.UnitImageBoolRoot, planned.runCount());
         errdefer ctx.gpa.free(roots);
         var cursor: usize = 0;
-        for (planned.test_roots, planned.reused, 0..) |root, reused, root_index| {
+        for (planned.test_roots, planned.reused, planned.unit_root_indices) |root, reused, root_index| {
             if (reused != .none) continue;
-            const entry = program.wrappers.get(.{ .module = module, .root_index = @intCast(root_index) }) orelse
+            const entry = program.wrappers.get(.{ .module = module, .root_index = root_index }) orelse
                 base.invariant("roc test invariant violated: no loaded test unit exports the wrapper of root {d} of module {s}", .{ root_index, planned.module.semantic.env.qualifiedModuleName() });
             roots[cursor] = .{ .entry = entry };
             cursor += 1;
@@ -17997,7 +18190,13 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     if (args.watch) {
         return runWatchCommand(ctx, arg0, .{ .test_cmd = args });
     }
+    return runTestPipeline(ctx, args, null);
+}
 
+/// Compile, run and report the expects of the resolved source `args` names,
+/// or, given a `diagram_pass`, run the failures it holds again and hand it
+/// their diagrams, reporting nothing.
+fn runTestPipeline(ctx: *CliCtx, args: cli_args.TestArgs, diagram_pass: ?*const ExpectDiagramPass) CliMainError!void {
     // Start timing
     const start_time = std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds;
 
@@ -18005,12 +18204,13 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     const stderr = ctx.io.stderr();
 
     // A REPL input shares the terminal with the command, which therefore
-    // draws no progress over it.
-    var reporter = if (args.repl != null)
+    // draws no progress over it. A diagram pass runs inside the first run's
+    // own progress phase.
+    var reporter = if (args.repl != null or diagram_pass != null)
         progress.Reporter.init(.{
             .std_io = ctx.io.std_io,
             .writer = ctx.io.stderr(),
-            .op_label = "roc repl",
+            .op_label = if (args.repl != null) "roc repl" else "roc test",
             .timings_flag = false,
             .is_tty = false,
         })
@@ -18041,6 +18241,19 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     });
     defer build_env.deinit();
     build_env.defer_post_check = true;
+    if (diagram_pass != null) build_env.filesystem.vtable.writeStderr = discardStderr;
+    // The modules of a dev or interpreter run record nothing for a pure
+    // expect, so an expect that passes costs what it says and no more; a
+    // diagram pass compiles the failures again. An optimized run prints each
+    // result as it finishes, so its expects record their values up front.
+    build_env.setExpectDiagramDemand(if (diagram_pass) |pass|
+        .{ .modules = &pass.modules }
+    else if (args.repl != null)
+        .effectful
+    else switch (cliTestExecutionMode(args.opt)) {
+        .dev, .interpreter => .effectful,
+        .llvm_size, .llvm_speed => .every,
+    });
     if (args.repl) |repl| {
         const shown = repl.source[repl.shown_offset..];
         const lines_before: u32 = @intCast(std.mem.countScalar(u8, repl.source[0..repl.shown_offset], '\n'));
@@ -18063,6 +18276,7 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
 
     reporter.begin("Resolving Dependencies");
     build_env.discoverResolvingMain(args.path, args.main) catch |err| {
+        if (diagram_pass) |pass| return pass.checkingFailed(ctx, err);
         _ = try build_env.renderDiagnostics(stderr, ctx.reportConfig(.stderr));
         if (args.watch_inputs_file) |file_path| {
             try writeWatchInputsFile(ctx, file_path, &build_env, extra_paths);
@@ -18073,6 +18287,7 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
 
     reporter.begin("Type Checking");
     build_env.compileDiscovered() catch |err| {
+        if (diagram_pass) |pass| return pass.checkingFailed(ctx, err);
         _ = try build_env.renderDiagnostics(stderr, ctx.reportConfig(.stderr));
         if (args.watch_inputs_file) |file_path| {
             try writeWatchInputsFile(ctx, file_path, &build_env, extra_paths);
@@ -18113,7 +18328,12 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
         module_results.deinit(ctx.gpa);
     }
 
-    var test_plan = try buildCliTestPlan(ctx, modules, &module_results, args.pure, args.repl);
+    var test_plan = try buildCliTestPlan(ctx, modules, &module_results, args.pure, if (diagram_pass) |pass|
+        .{ .failed = pass }
+    else if (args.repl) |repl|
+        .{ .repl = repl }
+    else
+        .every);
     defer test_plan.deinit(ctx.gpa);
 
     // Top-level `expect!`s run after the pure expects, each in a process
@@ -18199,6 +18419,7 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
         build_env.setRuntimeLowering(runtime_config);
     }
     finishCheckedProgramPhase(ctx.arena, ctx.reportConfig(.stderr), &build_env, &reporter) catch |err| {
+        if (diagram_pass) |pass| return pass.checkingFailed(ctx, err);
         _ = try build_env.renderDiagnostics(stderr, ctx.reportConfig(.stderr));
         return err;
     };
@@ -18219,7 +18440,7 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
             return error.CompilationFailed;
         }
     }
-    for (command_diagnostics) |module| for (module.reports) |*report| {
+    if (diagram_pass == null) for (command_diagnostics) |module| for (module.reports) |*report| {
         // The REPL shows an input's warnings no more than it shows a pure
         // input's.
         if (args.repl != null and !report.severity.isError()) continue;
@@ -18418,6 +18639,14 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
             total.modules_with_tests += summary.modules_with_tests;
         }
     }
+    if (diagram_pass) |pass| return pass.attach(ctx.gpa, module_results.items, modules);
+    // Every result so far is a pure expect's. An `expect!` and every expect of
+    // an optimized run recorded its values when it ran.
+    var failed_expects: ?ExpectDiagramPass = if (args.repl == null and !use_live_optimized_output)
+        try ExpectDiagramPass.init(ctx.gpa, module_results.items, modules)
+    else
+        null;
+    defer if (failed_expects) |*pass| pass.deinit(ctx.gpa);
     if (isolated_link) |link| runCliIsolatedTests(
         ctx,
         &build_env,
@@ -18433,6 +18662,15 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
         reporter.fail();
         return err;
     };
+    // The diagram pass compiles on this thread, so it starts once nothing of
+    // this run is left to compile.
+    if (failed_expects) |*pass| {
+        pass.results = module_results.items;
+        diagramFailedExpects(ctx, args, pass) catch |err| {
+            reporter.fail();
+            return err;
+        };
+    }
     try coalesceInlineExpectResults(ctx.gpa, module_results.items, &total);
     total.modules_with_tests = test_plan.modules_with_tests;
     total.diagnostic_errors = diag.errors;

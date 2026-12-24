@@ -95,6 +95,16 @@ pub const ModuleRole = enum(u8) {
     builtin,
 };
 
+/// Which top-level `expect`s of a module canonicalization rewrites to record
+/// their intermediate values (design.md "Expect Failure Diagrams").
+pub const ExpectDiagrams = enum(u8) {
+    /// Each `expect!`. Running one again would repeat its effects, so it
+    /// records its values the only time it runs.
+    effectful,
+    /// Every top-level `expect`.
+    every,
+};
+
 /// Well-known identifiers that are interned once and reused throughout compilation.
 /// These are needed for type checking, operator desugaring, and layout generation.
 /// This is an extern struct so it can be embedded in serialized ModuleEnv.
@@ -1207,6 +1217,8 @@ types: TypeStore,
 module_kind: ModuleKind,
 /// The compiler role of this module, known before header canonicalization.
 module_role: ModuleRole,
+/// Which top-level `expect`s record their intermediate values.
+expect_diagrams: ExpectDiagrams,
 /// All the definitions in the module (populated by canonicalization)
 all_defs: CIR.Def.Span,
 /// Module-global value definitions: top-level values, associated items, and
@@ -1729,6 +1741,7 @@ pub const DeferredImportRef = extern struct {
 pub fn initCIRFields(self: *Self, module_name: []const u8) Allocator.Error!void {
     self.module_kind = .module; // Placeholder - set to actual kind during header canonicalization
     self.module_role = .user;
+    self.expect_diagrams = .effectful;
     self.all_defs = .{ .span = .{ .start = 0, .len = 0 } };
     self.global_value_defs = .{ .span = .{ .start = 0, .len = 0 } };
     self.top_level_value_defs = .{ .span = .{ .start = 0, .len = 0 } };
@@ -1783,6 +1796,7 @@ pub fn initWithSourceDigest(
         .types = try TypeStore.initFromSourceLen(gpa, source_len),
         .module_kind = .module, // Placeholder - set to actual kind during header canonicalization
         .module_role = .user,
+        .expect_diagrams = .effectful,
         .all_defs = .{ .span = .{ .start = 0, .len = 0 } },
         .global_value_defs = .{ .span = .{ .start = 0, .len = 0 } },
         .top_level_value_defs = .{ .span = .{ .start = 0, .len = 0 } },
@@ -4506,6 +4520,7 @@ pub const Serialized = extern struct {
     types: TypeStore.Serialized,
     module_kind: ModuleKind.Serialized,
     module_role: ModuleRole,
+    expect_diagrams: ExpectDiagrams,
     all_defs: CIR.Def.Span,
     global_value_defs: CIR.Def.Span,
     top_level_value_defs: CIR.Def.Span,
@@ -4625,6 +4640,7 @@ pub const Serialized = extern struct {
         // Copy simple values directly
         self.module_kind = ModuleKind.Serialized.encode(env.module_kind);
         self.module_role = env.module_role;
+        self.expect_diagrams = env.expect_diagrams;
         self.all_defs = env.all_defs;
         self.global_value_defs = env.global_value_defs;
         self.top_level_value_defs = env.top_level_value_defs;
@@ -4771,6 +4787,7 @@ pub const Serialized = extern struct {
             .types = self.types.deserializeInto(base_addr, gpa, access),
             .module_kind = self.module_kind.decode(),
             .module_role = self.module_role,
+            .expect_diagrams = self.expect_diagrams,
             .all_defs = self.all_defs,
             .global_value_defs = self.global_value_defs,
             .top_level_value_defs = self.top_level_value_defs,
