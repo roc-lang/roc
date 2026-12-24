@@ -1864,6 +1864,23 @@ test "check type - record - opt - unconstrained literal field kind commits to re
     try testing.expectEqual(types.Content{ .field_presence = .required }, kind);
 }
 
+test "check type - record - opt - unconstrained instantiated field kind commits to required at finalize" {
+    // An instantiation copies `mk`'s still-flex literal kind into `x`'s type,
+    // outside every scheme, and nothing pins the copy. The finalize sweep
+    // commits it to `required` like the literal's own kind, so a module
+    // constant's type carries no undetermined kind (design.md "Field Kinds").
+    const source =
+        \\mk = |v| { a: v }
+        \\x = mk(1)
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+
+    const kind = try resolveOnlyFieldKindContent(&test_env, "x");
+    try testing.expectEqual(types.Content{ .field_presence = .required }, kind);
+}
+
 test "check type - record - opt - scheme interior kind stays flex and joins optional at instantiation" {
     // GUARD for the finalize kind sweep (design.md "Field Kinds", kind
     // defaulting): `mk` generalizes with its literal-minted kind var still
@@ -8488,7 +8505,7 @@ test "check type - mutually recursive functions - constraint propagation" {
     try checkTypesModuleDefs(
         source,
         &.{
-            .{ .def = "test", .expected = "(c -> { a: c, b: c }, d -> d)" },
+            .{ .def = "test", .expected = "((c -> { a: c, b: c }), (d -> d))" },
         },
     );
 }
