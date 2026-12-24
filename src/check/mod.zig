@@ -151,6 +151,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/derived_codec_local_record_row_test.zig"));
     std.testing.refAllDecls(@import("test/derived_codec_shared_shape_test.zig"));
     std.testing.refAllDecls(@import("test/derived_codec_undetermined_argument_test.zig"));
+    std.testing.refAllDecls(@import("test/derived_codec_optional_field_test.zig"));
     std.testing.refAllDecls(@import("test/lambda_param_pinning_frontier_test.zig"));
     std.testing.refAllDecls(@import("test/issue_10853_test.zig"));
     std.testing.refAllDecls(@import("test/issue_10875_test.zig"));
@@ -274,6 +275,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/issue_13731_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13761_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13769_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14556_test.zig"));
 
     // Cross-module monomorphization tests
     std.testing.refAllDecls(@import("test/cross_module_mono_test.zig"));

@@ -63,3 +63,37 @@ expect Json.to_str(tagged_value) == "{\"x\":4}"
 expect encode_wrapped("s") == "{\"x\":\"s\"}"
 expect encode_wrapped(6.U64) == "{\"x\":6}"
 expect wrapped.is_ok()
+
+Page(a) := { items : List(a) }.{
+    encoder_for : _
+    parser_for : _
+}
+
+# A returned record literal's fields are known, so its codec is too.
+new_order = |id| {
+    order = { id: id }
+    { order: order, json: Json.to_str(Page.{ items: [order] }) }
+}
+
+# Only field access determines the parsed record, which closes with that field.
+names = |json| match Json.parse(json) {
+    Ok(Page.{ items }) => List.map(items, |person| Str.concat(person.name, "!"))
+    Err(_) => []
+}
+
+cell : Try(a, [Null]) -> Str where [a.Json.Encodable([])]
+cell = |v| Json.to_str(v)
+
+# The nullable payload is each caller's.
+row = |name, age| "${name}: ${cell(age)}"
+
+expect new_order(7.U64).json == "{\"items\":[{\"id\":7}]}"
+expect new_order("x").json == "{\"items\":[{\"id\":\"x\"}]}"
+expect names("{\"items\":[{\"name\":\"a\"},{\"name\":\"b\"}]}") == ["a!", "b!"]
+expect row("Ann", Ok(30.U64)) == "Ann: 30"
+expect row("Bob", Ok("x")) == "Bob: \"x\""
+expect {
+    unknown : Try(U64, [Null])
+    unknown = Err(Null)
+    row("Cy", unknown) == "Cy: null"
+}

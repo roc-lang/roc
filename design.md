@@ -11406,10 +11406,13 @@ checked runtime error. A nominal whose codec is derived from its backing
 reaches its arguments through that backing: opening the backing substitutes
 the application's arguments, so a type variable the walk meets inside it is
 an argument the application has not determined. While a later use can still
-determine it, its obligation belongs to that use, and a variable a
-definition's scheme quantifies is determined by each use, which validates
-its own copy of the relation. At the final codec boundary a variable no
-scheme quantifies is never determined, and the two directions differ. A
+determine it, its obligation belongs to that use: when a definition's scheme
+carries the relation, each use substitutes the relation's variables and
+validates its own copy, and reports one that is still undetermined there. At
+the final codec boundary a variable of any other relation is never
+determined, even when the definition generalizes it (the element type of the
+empty list in `Json.parse(s) ?? List.first([])`, which nothing publishes), and
+the two directions differ. A
 generated parser reads that part of the shape whenever its input names it, so
 `MyTry(U64, _)` parsed through `[Ok(ok), Err(err)]` is reported exactly as
 `List(_)` is. A generated encoder never reaches it: the variable seals to the
@@ -12292,7 +12295,13 @@ through field or value types that request them, such as `Try(Str, [Null])` or
 `Try(a, [Null])` is the nullable JSON value shape: explicit `null` parses as
 `Err(Null)`. `Try(a, [Missing])` is the record-field-only optional shape: a
 missing field parses as `Err(Missing)`, and encoding `Err(Missing)` omits the
-field. Missing fields and `Null` are never conflated. These two shapes are
+field. Missing fields and `Null` are never conflated. An optional field
+(`a ?: T`) already says that it can be left out, so its type is an ordinary
+value's: `{ a ?: Try(U64, [Missing]) }` has no derived parser or encoder, as
+`List(Try(U64, [Missing]))` has none, because an absent field and a present
+`Err(Missing)` would be one wire form
+(`Check.codecFieldMayUseMissingTry`, pinned by
+`src/check/test/derived_codec_optional_field_test.zig`). These two shapes are
 format protocol: checking validates them against the format's methods without
 walking the `Try` backing, and Monotype and Boxy write only the `Ok` payload
 plus the format's null or missing-field condition. Any other `Try` is an
@@ -16649,8 +16658,11 @@ extension to the empty record through ordinary unification and validates the
 codec against the complete closed row. The rule applies to every record the
 codec's value shape reaches as data, not only the outermost one: a record
 nested in a field, a tuple, a tag payload, or a type argument (`rec.person.name`,
-`List.map(rec.people, |p| p.name)`) closes the same way. Parser and encoder
-derivation use the same rule.
+`List.map(rec.people, |p| p.name)`) closes the same way, a nominal type's
+argument included (`Page(a)` over `{ items : List(a) }`). Parser and encoder
+derivation use the same rule. It also holds whether the relation is still in
+the deferred queue or already parked for finalization, which a nominal
+receiver's is as soon as its format is known.
 
 Eligibility follows every concrete record extension and remains unresolved at
 a flexible tail, so generated-codec evidence is never frozen against a partial
