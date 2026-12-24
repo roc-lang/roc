@@ -20442,8 +20442,9 @@ fn customIssue10015UrlRandomTestSize(
     return null;
 }
 
-/// Every top-level `expect` of the URL package has a type or name error, and
-/// its inline `expect` passes. The app's own `expect` is checked and run.
+/// Every top-level `expect` of the URL package has a type or name error. The
+/// two tests that run are the app's own `expect` and the package's inline
+/// `expect`, which it reaches.
 fn customUrlPackageExpectsNotCompiled(
     io: std.Io,
     allocator: Allocator,
@@ -20519,14 +20520,14 @@ fn customUrlPackageExpectsNotCompiled(
         .{ .args = &.{ "build", "--no-cache", "--opt=dev", output_arg, app_path } },
         .{
             .args = &.{ "test", "--no-cache", app_path },
-            .contains = &.{.{ .stream = .stdout, .text = "All (1) tests passed" }},
+            .contains = &.{.{ .stream = .stdout, .text = "All (2) tests passed" }},
         },
         // The cached commands share the package's entries.
         .{ .args = &.{ "check", app_path } },
         .{ .args = &.{ "build", "--opt=dev", output_arg, app_path } },
         .{
             .args = &.{ "test", app_path },
-            .contains = &.{.{ .stream = .stdout, .text = "All (1) tests passed" }},
+            .contains = &.{.{ .stream = .stdout, .text = "All (2) tests passed" }},
         },
     };
     for (commands) |command| {
