@@ -53,8 +53,8 @@ Format := [Default].{
 	parse_tag_end : Format, {}, State, U64 -> Try(State, [MissingRequired])
 	parse_tag_end = |_, _, state, _| Ok(state)
 
-	unknown_tag : Format, Str -> [MissingRequired]
-	unknown_tag = |_, _| MissingRequired
+	unknown_tag : Format, {}, State, Str -> [MissingRequired]
+	unknown_tag = |_, _, _, _| MissingRequired
 }
 
 State := [Tag(Str), FieldValue(Str), Done]

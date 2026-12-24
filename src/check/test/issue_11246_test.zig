@@ -253,8 +253,8 @@ test "issue 11246: a payload's error must be the format's error" {
         \\    parse_tag_payload = |_, _, state, _, _| Ok(state)
         \\    parse_tag_end : Format, {}, Str, U64 -> Try(Str, [Syntax(Str)])
         \\    parse_tag_end = |_, _, state, _| Ok(state)
-        \\    unknown_tag : Format, Str -> [Syntax(Str)]
-        \\    unknown_tag = |_, _| Syntax("unknown tag")
+        \\    unknown_tag : Format, {}, Str, Str -> [Syntax(Str)]
+        \\    unknown_tag = |_, _, _, _| Syntax("unknown tag")
         \\}
         \\Payload := {}.{
         \\    parser_for : Format -> (Str -> Try({ value : Payload, rest : Str }, [PayloadError(Str)]))

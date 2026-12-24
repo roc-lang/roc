@@ -4039,8 +4039,8 @@ const generic_nested_structural_tuple_and_tag_key_codec: TestCase = .{
     \\    parse_tag_end : Counted, {}, State, U64 -> Try(State, [Bad, MissingRequiredField(Str)])
     \\    parse_tag_end = |_, _, state, _| Ok(state)
     \\
-    \\    unknown_tag : Counted, Str -> [Bad, MissingRequiredField(Str)]
-    \\    unknown_tag = |_, _| Bad
+    \\    unknown_tag : Counted, {}, State, Str -> [Bad, MissingRequiredField(Str)]
+    \\    unknown_tag = |_, _, _, _| Bad
     \\}
     \\
     \\State := { raw : Str }
@@ -4245,8 +4245,8 @@ const cross_module_generic_through_alias_codec: TestCase = .{
             \\    parse_tag_end : Counted, {}, State, U64 -> Try(State, [Bad, MissingRequiredField(Str)])
             \\    parse_tag_end = |_, _, state, _| Ok(state)
             \\
-            \\    unknown_tag : Counted, Str -> [Bad, MissingRequiredField(Str)]
-            \\    unknown_tag = |_, _| Bad
+            \\    unknown_tag : Counted, {}, State, Str -> [Bad, MissingRequiredField(Str)]
+            \\    unknown_tag = |_, _, _, _| Bad
             \\}
             ,
         },

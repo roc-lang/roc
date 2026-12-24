@@ -10,8 +10,8 @@ Format := {}.{
 	parse_tag_end : Format, {}, Str, U64 -> Try(Str, [Syntax(Str)])
 	parse_tag_end = |_, _, state, _| Ok(state)
 
-	unknown_tag : Format, Str -> [Syntax(Str)]
-	unknown_tag = |_, name| Syntax("unknown tag ${name}")
+	unknown_tag : Format, {}, Str, Str -> [Syntax(Str)]
+	unknown_tag = |_, _, _, name| Syntax("unknown tag ${name}")
 }
 
 Payload := {}.{

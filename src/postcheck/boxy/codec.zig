@@ -2977,7 +2977,7 @@ const Gen = struct {
             try self.ret(try self.parsedOk(ret_ty, try self.b.buildTag(value_ty, tag_info.name, payloads), after));
             self.b.hole = miss;
         }
-        const unknown = try self.callFormat(codec_protocol.unknown_tag, null, &.{ self.encoding, tag_name });
+        const unknown = try self.callFormat(codec_protocol.unknown_tag, union_ty, &.{ self.encoding, container, rest, tag_name });
         try self.failWith(unknown.value, (try requireTry(program_, ret_ty)).err, on_err);
     }
 

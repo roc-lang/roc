@@ -12,7 +12,7 @@ F := [F].{
 	parse_tag_start = |_, _| crash ""
 	parse_tag_payload = |_, _, _, _, _| crash ""
 	parse_tag_end = |_, _, _, _| crash ""
-	unknown_tag = |_, _| crash ""
+	unknown_tag = |_, _, _, _| crash ""
 }
 
 R : { a : Str }

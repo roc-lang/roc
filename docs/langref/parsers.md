@@ -210,19 +210,20 @@ parses each payload itself in between:
 parse_tag_start : encoding, state -> Try({ tag : Str, container : c, rest : state }, err)
 parse_tag_payload : encoding, c, state, U64, U64 -> Try(state, err)
 parse_tag_end : encoding, c, state, U64 -> Try(state, err)
-unknown_tag : encoding, Str -> err
+unknown_tag : encoding, c, state, Str -> err
 ```
 
 1. `parse_tag_start` reads the tag's name.
-2. If the type has no tag with that name, `unknown_tag` constructs the error, and parsing ends there.
+2. If the type has no tag with that name, `unknown_tag` receives that name and constructs the error, and
+   parsing ends there.
 3. `parse_tag_payload` moves to the next payload. It runs before every payload, including the first one,
    and it receives the payload's index and how many payloads the tag has.
 4. `parse_tag_end` runs after the last payload. It also receives the number of payloads, because for a
    tag without any payloads (like `Active`) it's the only method which finds out that there aren't any.
 
 The `container` is whatever the format wants to remember about the value being read, such as whether the
-tag was written as a string or as an object. Its type, `c`, is up to the format. A format with nothing to
-remember can use `{}`.
+tag was written as a string or as an object, or the line it was on (so that errors can mention it). Its
+type, `c`, is up to the format. A format with nothing to remember can use `{}`.
 
 ### Writing Containers
 

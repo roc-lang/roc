@@ -30,8 +30,8 @@ Format := [Default].{
 	parse_tag_end = |_, _, state, count|
 		if count == 2 consume(state, Finish) else Err(Invalid)
 
-	unknown_tag : Format, Str -> ParseErr
-	unknown_tag = |_, _| Invalid
+	unknown_tag : Format, {}, List(Token), Str -> ParseErr
+	unknown_tag = |_, _, _, _| Invalid
 
 	parse_str : Format, List(Token) -> Try({ value : Str, rest : List(Token) }, ParseErr)
 	parse_str = |_, state|

@@ -39,8 +39,8 @@ Format := [Default].{
 	parse_tag_end : Format, {}, State, U64 -> Try(State, [FormatError])
 	parse_tag_end = |_, _, state, _| Ok(state)
 
-	unknown_tag : Format, Str -> [FormatError]
-	unknown_tag = |_, _| FormatError
+	unknown_tag : Format, {}, State, Str -> [FormatError]
+	unknown_tag = |_, _, _, _| FormatError
 }
 
 State := [Present(Str)]

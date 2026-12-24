@@ -340,8 +340,8 @@ TraceFormat := [Default].{
 		if end_tok.tok == ":G" Ok(end_tok.rest) else Err(Bad("expected tag end"))
 	}
 
-	unknown_tag : TraceFormat, Str -> [Bad(Str)]
-	unknown_tag = |_, _| Bad("missing tag")
+	unknown_tag : TraceFormat, {}, PState, Str -> [Bad(Str)]
+	unknown_tag = |_, _, _, _| Bad("missing tag")
 }
 
 EState : { tokens : List(Str), log : List(Str) }

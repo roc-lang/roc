@@ -45589,12 +45589,7 @@ const BodyContext = struct {
             if (tags.len == 0) try self.debugMarkSkippedFormatCall(.parser, codec_protocol.parse_tag_end, cursor);
         }
 
-        var body = try self.tryErr(ret_ty, try self.unknownTagError(
-            cursor,
-            encoding_expr,
-            try self.localExpr(tag_local, str_ty),
-            self.tryInfo(ret_ty).err_ty,
-        ));
+        var body = try self.tryErr(ret_ty, try self.unknownTagError(position, .{ .local = tag_local, .ty = str_ty }));
         var index = tags.len;
         while (index > 0) {
             index -= 1;
@@ -45741,19 +45736,23 @@ const BodyContext = struct {
     /// The format's error for a tag name the parsed union does not have.
     fn unknownTagError(
         self: *BodyContext,
-        contract_cursor: CheckedCodecCursor,
-        encoding_expr: DraftExprId,
-        tag_name_expr: DraftExprId,
-        err_ty: Type.TypeId,
+        position: ParseTagPosition,
+        tag_name: BodyTypedLocal,
     ) Allocator.Error!DraftExprId {
-        const prepared = try self.frozenFormatCodecCallSubjectFree(.parser, codec_protocol.unknown_tag, contract_cursor);
+        const prepared = try self.frozenFormatCodecCall(.parser, codec_protocol.unknown_tag, position.cursor);
+        const err_ty = self.tryInfo(position.ret_ty).err_ty;
         const method = functionShape(self.typeStore(), prepared.callable_ty, "unknown_tag target was not a function");
         self.assertSameType(method.ret, err_ty, "unknown_tag returned a different format error");
         return try self.addExpr(.{
             .ty = err_ty,
             .data = .{ .call_proc = .{
                 .callee = try self.draftProcCalleeForSlot(prepared.callee),
-                .args = try self.addExprSpan(&.{ encoding_expr, tag_name_expr }),
+                .args = try self.addExprSpan(&.{
+                    position.encoding_expr,
+                    try self.localExpr(position.container.local, position.container.ty),
+                    try self.localExpr(position.state.local, position.state.ty),
+                    try self.localExpr(tag_name.local, tag_name.ty),
+                }),
                 .captures = try self.methodTargetCaptureSpan(prepared.lookup),
                 .is_cold = true,
             } },
@@ -65527,11 +65526,13 @@ const BodyContext = struct {
             added = true;
         }
 
-        const unknown = try self.requiredGeneratedCodecTarget(codec_protocol.unknown_tag, null);
+        const unknown = try self.requiredGeneratedCodecTarget(codec_protocol.unknown_tag, subject_cursor);
         if (!self.preparedRequiredCodecCallExists(boundary_expr, .parser, unknown)) {
             const target = try self.graph.functionNodes(unknown.callable_node);
-            if (target.args.len != 2) Common.invariant("unknown_tag target did not have two arguments");
+            if (target.args.len != 4) Common.invariant("unknown_tag target did not have four arguments");
             try relateRequestComponent(self.graph, target.args[0], encoding_node);
+            try relateRequestComponent(self.graph, target.args[1], container_node);
+            try relateRequestComponent(self.graph, target.args[2], state_node);
             try relateRequestComponent(self.graph, target.ret, outer_result.err);
             try self.appendPreparedRequiredCodecCall(boundary_expr, .parser, shape_node, unknown);
             added = true;

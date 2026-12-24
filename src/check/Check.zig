@@ -68299,7 +68299,6 @@ fn beginParseMethodCheck(self: *Self, inputs: DerivedCodecInputs, check: ParseMe
         .invalid_value => try self.beginParseErrorMethod(inputs, .invalid_value),
         .missing_field => try self.beginParseErrorMethod(inputs, .missing_field),
         .tag => |tag| try self.beginParseTagMethod(inputs, tag.union_var, tag.container_var, tag.method),
-        .unknown_tag => try self.beginParseErrorMethod(inputs, .unknown_tag),
     };
 }
 
@@ -68903,6 +68902,7 @@ fn beginParseTagMethod(
         .start => codec_protocol.parse_tag_start,
         .payload => codec_protocol.parse_tag_payload,
         .end => codec_protocol.parse_tag_end,
+        .unknown => codec_protocol.unknown_tag,
     }));
     const dispatchers_start = self.instantiation_dispatchers.items.len;
     const deferred_start = env.deferred_static_dispatch_constraints.items().len;
@@ -68912,16 +68912,18 @@ fn beginParseTagMethod(
         .erroneous => return .{ .done = .reported_error },
     };
     const child_err_var = try self.fresh(env, region);
-    const ok_var = switch (tag_method) {
-        .start => try self.freshContainerStepVar(container_var, state_var, try self.freshStr(env, region), env, region),
-        .payload, .end => state_var,
+    const expected_ret = switch (tag_method) {
+        .start => try self.freshFromContent(try self.mkTryContent(try self.freshContainerStepVar(container_var, state_var, try self.freshStr(env, region), env, region), child_err_var), env, region),
+        .payload, .end => try self.freshFromContent(try self.mkTryContent(state_var, child_err_var), env, region),
+        // Constructs the error itself.
+        .unknown => child_err_var,
     };
-    const expected_ret = try self.freshFromContent(try self.mkTryContent(ok_var, child_err_var), env, region);
     const expected_fn = try self.freshFromContent(switch (tag_method) {
         .start => try self.types.mkFuncUnbound(&.{ encoding_var, state_var }, expected_ret),
         // The payload about to be read, then how many the tag has.
         .payload => try self.types.mkFuncUnbound(&.{ encoding_var, container_var, state_var, try self.freshU64(env, region), try self.freshU64(env, region) }, expected_ret),
         .end => try self.types.mkFuncUnbound(&.{ encoding_var, container_var, state_var, try self.freshU64(env, region) }, expected_ret),
+        .unknown => try self.types.mkFuncUnbound(&.{ encoding_var, container_var, state_var, try self.freshStr(env, region) }, expected_ret),
     }, env, region);
     const result = try self.unifyInContext(method.var_, expected_fn, env, .{
         .method_type = .{
@@ -69145,7 +69147,7 @@ fn constrainDerivedParserErrorEquality(
 fn beginParseErrorMethod(
     self: *Self,
     inputs: DerivedCodecInputs,
-    comptime kind: enum { missing_field, invalid_value, unknown_tag },
+    comptime kind: enum { missing_field, invalid_value },
 ) Allocator.Error!ParseMethodBegin {
     const encoding_var = inputs.encoding_var;
     const env = inputs.env;
@@ -69160,7 +69162,7 @@ fn beginParseErrorMethod(
         .erroneous => return .{ .done = .reported_error },
     };
     const argument_var = switch (kind) {
-        .missing_field, .unknown_tag => try self.freshStr(env, region),
+        .missing_field => try self.freshStr(env, region),
         .invalid_value => inputs.state_var,
     };
     const child_err_var = try self.fresh(env, region);
@@ -69696,10 +69698,9 @@ const ParseMethodCheck = union(enum) {
     /// A method that reads the tag union `union_var`, whose payloads
     /// `container_var` holds.
     tag: struct { union_var: Var, container_var: Var, method: ParseTagMethod },
-    unknown_tag,
 };
 
-const ParseTagMethod = enum { start, payload, end };
+const ParseTagMethod = enum { start, payload, end, unknown };
 
 const DictParseMethod = enum {
     parse_dict_start,
@@ -70118,7 +70119,7 @@ fn stepDerivedParse(
                     .{ .tag = .{ .union_var = task.var_, .container_var = container_var, .method = .start } },
                     .{ .tag = .{ .union_var = task.var_, .container_var = container_var, .method = .payload } },
                     .{ .tag = .{ .union_var = task.var_, .container_var = container_var, .method = .end } },
-                    .unknown_tag,
+                    .{ .tag = .{ .union_var = task.var_, .container_var = container_var, .method = .unknown } },
                 });
             }
             if (derivedCodecFailed(input)) |failed| return .{ .done = failed };

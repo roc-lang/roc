@@ -68,7 +68,7 @@ Builtin :: [].{
 	# format-owned err type. A required field that was not read calls
 	# missing_field : encoding, Str -> err. Optional and defaulted fields retain
 	# their absent-field values. A tag name the union does not have calls
-	# unknown_tag : encoding, Str -> err.
+	# unknown_tag : encoding, c, state, Str -> err, right after parse_tag_start.
 	#
 	# A format writes a container one step at a time as well, between the
 	# parts the derived encoder writes. Its start method receives how many
@@ -1767,9 +1767,6 @@ Builtin :: [].{
 			missing_field : JsonEncoding, Str -> [InvalidJson(Str)]
 			missing_field = |_, name| InvalidJson("Missing field: ${name}")
 
-			unknown_tag : JsonEncoding, Str -> [InvalidJson(Str)]
-			unknown_tag = |_, _| Json.invalid_json({})
-
 			parse_tag_start : JsonEncoding, JsonState -> Try({ tag : Str, container : [Name, Object], rest : JsonState }, [InvalidJson(Str)])
 			parse_tag_start = |encoding, state|
 				match state {
@@ -1793,6 +1790,9 @@ Builtin :: [].{
 							JsonEncoding.parse_tuple_next(encoding, state, index, count)
 						}
 				}
+
+			unknown_tag : JsonEncoding, [Name, Object], JsonState, Str -> [InvalidJson(Str)]
+			unknown_tag = |_, _, _, _| Json.invalid_json({})
 
 			parse_tag_end : JsonEncoding, [Name, Object], JsonState, U64 -> Try(JsonState, [InvalidJson(Str)])
 			parse_tag_end = |encoding, container, state, count|

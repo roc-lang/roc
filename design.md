@@ -11974,7 +11974,7 @@ encoding.parse_u64 : encoding, state -> Try({ value : U64, rest : state }, err)
 encoding.parse_tag_start : encoding, state -> Try({ tag : Str, container : c, rest : state }, err)
 encoding.parse_tag_payload : encoding, c, state, U64, U64 -> Try(state, err)
 encoding.parse_tag_end : encoding, c, state, U64 -> Try(state, err)
-encoding.unknown_tag : encoding, Str -> err
+encoding.unknown_tag : encoding, c, state, Str -> err
 
 encoding.parse_record_start : encoding, state -> Try([Counted({ len : U64, rest : state }), Uncounted(state)], err)
 encoding.parse_record_field : encoding, Encoding.FieldName.FieldNames(_shape), state -> Try(
@@ -12124,11 +12124,12 @@ generated exact matching of the name `parse_tag_start` read over the concrete
 tag labels. The parser calls `parse_tag_payload` before each payload it parses,
 with the payload's index and the tag's payload count, then `parse_tag_end`
 with the count; `unknown_tag` constructs the error for a name that is no
-label. The generated code does not build a runtime interpretation plan, and
-does not route shape handling through a central dispatch function. Generic
-userspace format code produces record field events and iterates opaque field
-sets. The record loop, field dispatch and tag dispatch are compiler-generated
-for the concrete shape.
+label, from the container and state `parse_tag_start` returned, so a format
+can say where the name was. The generated code does not build a runtime
+interpretation plan, and does not route shape handling through a central
+dispatch function. Generic userspace format code produces record field events
+and iterates opaque field sets. The record loop, field dispatch and tag
+dispatch are compiler-generated for the concrete shape.
 
 The compiler representation of a generated record parser is a linear typed
 control-flow plan, not a tree that copies a field parser into every event route.
@@ -16766,9 +16767,9 @@ which overlapping row variables checking selected; lowering carries that
 substitution alongside the nested evidence rather than inferring it again.
 Field-name evidence does not authorize a different error representation.
 
-A tag union demands `parse_tag_start`, `parse_tag_end` and
-`unknown_tag : encoding, Str -> err`, and `parse_tag_payload` when some tag has
-a payload. They take the parser's own encoding and state, relate one container
+A tag union demands `parse_tag_start`, `parse_tag_end` and `unknown_tag :
+encoding, c, state, Str -> err`, and `parse_tag_payload` when some tag has a
+payload. They take the parser's own encoding and state, relate one container
 type, and fail with the format's error; an operation at another type is
 rejected during checking. Custom payload validation translates domain errors
 before returning the format error.

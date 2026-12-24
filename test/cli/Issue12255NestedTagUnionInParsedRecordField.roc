@@ -64,8 +64,8 @@ Counted := [Default].{
 	parse_tag_end : Counted, {}, State, U64 -> Try(State, [Bad])
 	parse_tag_end = |_, _, state, _| Ok(state)
 
-	unknown_tag : Counted, Str -> [Bad]
-	unknown_tag = |_, _| Bad
+	unknown_tag : Counted, {}, State, Str -> [Bad]
+	unknown_tag = |_, _, _, _| Bad
 
 	invalid_value : Counted, State -> [Bad]
 	invalid_value = |_, _| Bad
