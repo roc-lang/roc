@@ -2500,7 +2500,7 @@ pub const Program = struct {
         return declared;
     }
 
-    /// The scheme of root type `root` with the variables `own_vars`, closed
+    /// The scheme of root type `root` with the variables `own_vars`, named
     /// row nodes `named_row_nodes` and evidence parameters `params`, as a
     /// scope inside the one whose positions are `creator_vars`.
     pub fn rowScope(
@@ -3687,7 +3687,7 @@ pub const Program = struct {
         return try self.rewriteTypeWithRowNodes(allocator, root, bound, function_as, &.{}, .keep);
     }
 
-    /// `ty` of worker `id`'s scope at the instantiation `bound`, each closed
+    /// `ty` of worker `id`'s scope at the instantiation `bound`, each named
     /// row node in it the plain record or tag union it marks
     /// (`Store.tailNode`): the whole value of a use that relates nothing to
     /// the node.
