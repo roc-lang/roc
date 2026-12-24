@@ -8192,7 +8192,9 @@ one value, so the read takes the first such root whose value the reading
 program has, stored or evaluated by that program. A root of a module whose
 evaluation comes later has neither: the platform's evaluation, which runs
 before the app's, passes over the app's root of a platform constant the app
-also reads at that type.
+also reads at that type. Under `.boxy` a program can lower code reading an
+instance none of whose roots has a value there; that read's callable is the
+root's entry wrapper, which computes the instance where the code is reached.
 
 An instance root's value is stored whatever it holds: an image for data, and
 nodes for a value holding a function. The evaluator of the compilation's own
